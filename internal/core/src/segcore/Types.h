@@ -81,6 +81,7 @@ struct LoadIndexInfo {
     int64_t dim;
     std::string
         warmup_policy;  // "disable", "sync", or "async"; empty means use global config
+    bool support_eviction{true};
     std::string shard;
     std::optional<LoadResourceRequest> load_resource_request;
 
@@ -125,6 +126,7 @@ struct LoadIndexInfo {
           num_rows(other.num_rows),
           dim(other.dim),
           warmup_policy(other.warmup_policy),
+          support_eviction(other.support_eviction),
           shard(other.shard),
           load_resource_request(other.load_resource_request) {
     }
@@ -164,6 +166,7 @@ struct LoadIndexInfo {
             num_rows = other.num_rows;
             dim = other.dim;
             warmup_policy = other.warmup_policy;
+            support_eviction = other.support_eviction;
             shard = other.shard;
             load_resource_request = other.load_resource_request;
         }

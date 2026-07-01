@@ -278,8 +278,8 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		return merr.Status(merr.WrapErrParameterInvalidMsg("index_id must be positive when preserve_index_id is true")), nil
 	}
 
-	// Exclude mmap.enabled and warmup from field typeParams because they conflict with index-level params.
-	typeParams := index.DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
+	// Exclude runtime configurable params because they do not affect index build identity.
+	typeParams := index.DeleteParams(req.GetTypeParams(), index.RuntimeConfigTypeParamKeys())
 	idx := &model.Index{
 		CollectionID:    req.GetCollectionID(),
 		FieldID:         req.GetFieldID(),
@@ -395,6 +395,15 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	return createIndexSuccessStatus(idx.IndexName, isJSON, req.GetIndexParams()), nil
 }
 
+func validateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
+	for _, param := range params {
+		if param.GetKey() == common.EvictableKey {
+			return common.ValidateEvictableEnabled(param.GetValue())
+		}
+	}
+	return nil
+}
+
 // sortParamsByKey sorts each of lists by key in place. AlterIndex rebuilds
 // param lists from maps, in random order; sorted, equal param sets become
 // equal lists, which IndexMeta then shares as one canonical list. Each list
@@ -465,6 +474,9 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	}
 
 	reqIndexParamMap := funcutil.KeyValuePair2Map(req.GetParams())
+	if err := validateEvictableIndexParams(req.GetParams()); err != nil {
+		return merr.Status(merr.Wrap(err, "invalid evictable index params")), nil
+	}
 
 	// The indexes are shared with IndexMeta; edit shallow copies. The param
 	// lists below are replaced by new lists, never written in place.

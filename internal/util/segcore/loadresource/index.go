@@ -135,6 +135,7 @@ func indexLoadInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, p
 	}
 	indexParams := funcutil.KeyValuePair2Map(index.GetIndexParams())
 	delete(indexParams, common.MmapEnabledKey)
+	delete(indexParams, common.EvictableKey)
 
 	indexType := indexParams[common.IndexTypeKey]
 	if indexType == "" {

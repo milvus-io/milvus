@@ -62,6 +62,7 @@ func init() {
 	configableIndexParams.Insert(common.MmapEnabledKey)
 	configableIndexParams.Insert(common.IndexOffsetCacheEnabledKey)
 	configableIndexParams.Insert(common.WarmupKey)
+	configableIndexParams.Insert(common.EvictableKey)
 	configableIndexParams.Insert(common.IndexVisibleKey)
 
 	hotReloadableIndexParams.Insert(common.IndexVisibleKey)

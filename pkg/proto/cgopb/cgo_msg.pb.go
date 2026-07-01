@@ -48,6 +48,7 @@ type LoadIndexInfo struct {
 	CurrentScalarIndexVersion int32                         `protobuf:"varint,18,opt,name=current_scalar_index_version,json=currentScalarIndexVersion,proto3" json:"current_scalar_index_version,omitempty"`
 	IndexStorePathVersion     indexpb.IndexStorePathVersion `protobuf:"varint,19,opt,name=index_store_path_version,json=indexStorePathVersion,proto3,enum=milvus.proto.index.IndexStorePathVersion" json:"index_store_path_version,omitempty"`
 	EncryptionState           indexpb.IndexEncryptionState  `protobuf:"varint,20,opt,name=encryption_state,json=encryptionState,proto3,enum=milvus.proto.index.IndexEncryptionState" json:"encryption_state,omitempty"`
+	SupportEviction           bool                          `protobuf:"varint,21,opt,name=support_eviction,json=supportEviction,proto3" json:"support_eviction,omitempty"`
 }
 
 func (x *LoadIndexInfo) Reset() {
@@ -214,6 +215,13 @@ func (x *LoadIndexInfo) GetEncryptionState() indexpb.IndexEncryptionState {
 		return x.EncryptionState
 	}
 	return indexpb.IndexEncryptionState(0)
+}
+
+func (x *LoadIndexInfo) GetSupportEviction() bool {
+	if x != nil {
+		return x.SupportEviction
+	}
+	return false
 }
 
 type IndexStats struct {
