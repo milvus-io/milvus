@@ -622,6 +622,7 @@ struct ColumnGroupMaterializationParams {
         physical_column_field_ids;
     OrdinaryStructProjections struct_projections;
     bool use_mmap;
+    bool support_eviction;
     bool enable_async_load;
     bool mmap_populate;
     MmapChunkWritebackMode writeback_mode;
@@ -688,6 +689,7 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.load_priority,
             /*eager_load=*/false,
             /*warmup_policy=*/"disable",
+            context.support_eviction,
             context.cache_key_suffix,
             context.fallback_bytes_per_row,
             context.insert_channel,
@@ -734,6 +736,25 @@ static inline bool
 get_bit_if_present(const BitsetType& bitset, FieldId field_id) {
     auto pos = field_id.get() - START_USER_FIELDID;
     return pos >= 0 && static_cast<size_t>(pos) < bitset.size() && bitset[pos];
+}
+
+static inline bool
+field_evictable_enabled(const SealedFieldLayoutPtr& schema,
+                        FieldId field_id,
+                        bool is_index) {
+    const auto& field_meta = schema->operator[](field_id);
+    auto [has_setting, enabled] = schema->EvictableEnabled(
+        field_id, IsVectorDataType(field_meta.get_data_type()), is_index);
+    return has_setting ? enabled : true;
+}
+
+static inline bool
+all_fields_evictable_enabled(const SealedFieldLayoutPtr& schema,
+                             const std::vector<FieldId>& field_ids,
+                             bool is_index) {
+    return std::all_of(field_ids.begin(), field_ids.end(), [&](auto field_id) {
+        return field_evictable_enabled(schema, field_id, is_index);
+    });
 }
 
 static inline bool
@@ -3086,6 +3107,8 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .physical_column_field_ids = std::move(physical_column_field_ids),
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
+        .support_eviction = all_fields_evictable_enabled(
+            schema_snapshot, milvus_field_ids, /*is_index=*/false),
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
         .writeback_mode =
@@ -3715,6 +3738,10 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                                                mmap_dir_path,
                                                merged_in_load_list,
                                                load_info.shard);
+        column_group_info.support_eviction =
+            info.support_eviction &&
+            all_fields_evictable_enabled(
+                schema_snapshot, milvus_field_ids, /*is_index=*/false);
         LOG_INFO(
             "[StorageV2] segment {} loads column group {} with field ids "
             "{} "
@@ -3805,6 +3832,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                           mmap_dir_path,
                           schema_snapshot->ShouldLoadField(field_id),
                           load_info.shard);
+        field_data_info.support_eviction = info.support_eviction;
         LOG_INFO("segment {} loads field {} with num_rows {}, sorted by pk {}",
                  this->get_segment_id(),
                  field_id.get(),
@@ -7376,7 +7404,8 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
         info_proto.index_size(),
         num_rows,
         info_proto.warmup_policy(),
-        shard};
+        shard,
+        info_proto.support_eviction()};
 
     auto translator = std::make_unique<milvus::segcore::TextMatchIndexLoader>(
         load_info, file_ctx, config, op_ctx);
@@ -11704,6 +11733,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             segment_load_info.GetPriority(),
             task.eager_load,
             policy.warmup_policy,
+            policy.support_eviction,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),

@@ -740,3 +740,11 @@ func TestAppendPrepareLoadParamsCloudPrecedence(t *testing.T) {
 		assert.Equal(t, "default", indexParams["missing_key"])
 	})
 }
+
+func TestConfigableIndexParams(t *testing.T) {
+	assert.True(t, IsConfigableIndexParam(common.MmapEnabledKey))
+	assert.True(t, IsConfigableIndexParam(common.WarmupKey))
+	assert.True(t, IsConfigableIndexParam(common.IndexOffsetCacheEnabledKey))
+	assert.True(t, IsConfigableIndexParam(common.EvictableKey))
+	assert.False(t, IsConfigableIndexParam(common.EvictableScalarFieldKey))
+}

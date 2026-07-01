@@ -960,13 +960,15 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 		return err
 	}
 	mmapEnabled := isDataMmapEnable(fieldSchema)
+	evictableEnabled := loadresource.DataEvictionEnabled(fieldSchema)
 	fieldWarmupPolicy := getFieldWarmupPolicy(fieldSchema)
 
 	req := &segcore.LoadFieldDataRequest{
 		Fields: []segcore.LoadFieldDataInfo{{
-			Field:        field,
-			EnableMMap:   mmapEnabled,
-			WarmupPolicy: fieldWarmupPolicy,
+			Field:           field,
+			EnableMMap:      mmapEnabled,
+			SupportEviction: evictableEnabled,
+			WarmupPolicy:    fieldWarmupPolicy,
 		}},
 		RowCount:       rowCount,
 		StorageVersion: s.LoadInfo().GetStorageVersion(),

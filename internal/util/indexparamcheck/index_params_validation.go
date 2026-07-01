@@ -66,6 +66,21 @@ func ValidateIndexParams(index *model.Index, isVectorField bool) error {
 	if err := ValidateVisibleIndexParams(isVectorField, userIndexParams); err != nil {
 		return err
 	}
+	if err := validateEvictableIndexParams(index.IndexParams); err != nil {
+		return err
+	}
+	if err := validateEvictableIndexParams(index.UserIndexParams); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
+	for _, param := range params {
+		if param.GetKey() == common.EvictableKey {
+			return common.ValidateEvictableEnabled(param.GetValue())
+		}
+	}
 	return nil
 }
 

@@ -388,6 +388,9 @@ VortexColumnGroup::VortexColumnGroup(
         std::unique_ptr<
             cachinglayer::Translator<milvus_storage::vortex::VortexCellGuard>>
             translater = std::move(translater_result).ValueOrDie();
+        if (!options.support_eviction) {
+            translater->meta()->support_eviction = false;
+        }
         state.slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translater), op_ctx);
         physical_->files.emplace_back(std::move(state));

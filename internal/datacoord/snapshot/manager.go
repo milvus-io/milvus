@@ -1214,7 +1214,7 @@ func (sm *Manager) prepareRestoredIndex(
 		FieldID:         indexInfo.GetFieldID(),
 		IndexID:         indexID,
 		IndexName:       indexInfo.GetIndexName(),
-		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey}),
+		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), index.RuntimeConfigTypeParamKeys()),
 		IndexParams:     indexInfo.GetIndexParams(),
 		CreateTime:      uint64(time.Now().UnixNano()),
 		IsAutoIndex:     indexInfo.GetIsAutoIndex(),

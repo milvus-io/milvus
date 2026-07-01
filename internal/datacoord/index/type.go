@@ -166,6 +166,11 @@ func filterIndexParams(params []*commonpb.KeyValuePair, exclude func(key string,
 	return out
 }
 
+// RuntimeConfigTypeParamKeys returns field parameters that do not affect index identity.
+func RuntimeConfigTypeParamKeys() []string {
+	return []string{common.MmapEnabledKey, common.WarmupKey, common.EvictableKey}
+}
+
 func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.KeyValuePair {
 	filtered := from
 	if len(deletes) > 0 {
