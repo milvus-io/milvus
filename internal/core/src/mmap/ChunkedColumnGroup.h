@@ -255,6 +255,11 @@ class ChunkedColumnGroup {
     TestCacheWarmupPolicy() const {
         return GetMeta()->cache_warmup_policy;
     }
+
+    bool
+    TestSupportEviction() const {
+        return slot_->meta()->support_eviction;
+    }
 #endif
 
  private:
@@ -518,6 +523,11 @@ class ProxyChunkColumn : public RawColumnBase {
     CacheWarmupPolicy
     TestCacheWarmupPolicy() const {
         return group_->TestCacheWarmupPolicy();
+    }
+
+    bool
+    TestSupportEviction() const {
+        return group_->TestSupportEviction();
     }
 #endif
 

@@ -215,8 +215,12 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				loadInfo.GetSegmentID(),
 				fieldIndexInfo.GetBuildID())
 		}
-		evictable.MemoryBytes += estimate.FinalMemoryBytes
-		evictable.DiskBytes += estimate.FinalDiskBytes
+		usage := &inevictable
+		if IndexEvictionEnabled(fieldSchema, fieldIndexInfo) {
+			usage = &evictable
+		}
+		usage.MemoryBytes += estimate.FinalMemoryBytes
+		usage.DiskBytes += estimate.FinalDiskBytes
 
 		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
 			delete(id2Binlogs, fieldID)
@@ -249,6 +253,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		var containsTimestampField bool
 		var doubleMemoryDataField bool
 		mmapEnabled := true
+		evictableEnabled := true
 		isVectorType := true
 		hasLiveField := false
 		for _, fieldID := range fieldIDs {
@@ -262,6 +267,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 			hasLiveField = true
 			isVectorType = isVectorType && typeutil.IsVectorType(fieldSchema.GetDataType())
 			mmapEnabled = mmapEnabled && isDataMmapEnabled(fieldSchema, options)
+			evictableEnabled = evictableEnabled && DataEvictionEnabled(fieldSchema)
 			containsTimestampField = containsTimestampField || fieldSchema.GetFieldID() == common.TimeStampField
 			doubleMemoryDataField = doubleMemoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
 		}
@@ -277,22 +283,27 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 			inevictable.MemoryBytes += uint64(2 * timestampSize)
 		}
 
+		usage := &inevictable
+		if evictableEnabled {
+			usage = &evictable
+		}
+
 		if isVectorType {
 			if options.MmapVectorField {
-				evictable.DiskBytes += binlogSize
+				usage.DiskBytes += binlogSize
 			} else {
-				evictable.MemoryBytes += binlogSize
+				usage.MemoryBytes += binlogSize
 			}
 			continue
 		}
 
 		if !mmapEnabled {
-			evictable.MemoryBytes += binlogSize
+			usage.MemoryBytes += binlogSize
 			if doubleMemoryDataField {
-				evictable.MemoryBytes += binlogSize
+				usage.MemoryBytes += binlogSize
 			}
 		} else {
-			evictable.DiskBytes += binlogSize
+			usage.DiskBytes += binlogSize
 		}
 	}
 
@@ -308,22 +319,40 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		inevictable.MemoryBytes += uint64(float64(memSize) * expansionFactor)
 	}
 
-	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
+	for fieldID, stats := range loadInfo.GetJsonKeyStatsLogs() {
+		fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
+		if err != nil {
+			mlog.Info(ctx, "skip json stats for dropped field", mlog.FieldFieldID(fieldID), mlog.String("name", schema.GetName()))
+			continue
+		}
 		size := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor))
+		usage := &inevictable
+		if ScalarStatsEvictionEnabled(fieldSchema) {
+			usage = &evictable
+		}
 		if options.MmapJSONStats {
-			evictable.DiskBytes += size
+			usage.DiskBytes += size
 		} else {
-			evictable.MemoryBytes += size
+			usage.MemoryBytes += size
 		}
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	for _, stats := range loadInfo.GetTextStatsLogs() {
+	for fieldID, stats := range loadInfo.GetTextStatsLogs() {
+		fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
+		if err != nil {
+			mlog.Info(ctx, "skip text stats for dropped field", mlog.FieldFieldID(fieldID), mlog.String("name", schema.GetName()))
+			continue
+		}
 		indexFileBytes := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.TextIndexExpansionFactor))
-		evictable.MemoryBytes += validityBitmapBytes
-		if options.MmapScalarField {
-			evictable.DiskBytes += indexFileBytes
+		usage := &inevictable
+		if ScalarStatsEvictionEnabled(fieldSchema) {
+			usage = &evictable
+		}
+		usage.MemoryBytes += validityBitmapBytes
+		if isDataMmapEnabled(fieldSchema, options) {
+			usage.DiskBytes += indexFileBytes
 		} else {
-			evictable.MemoryBytes += indexFileBytes
+			usage.MemoryBytes += indexFileBytes
 		}
 	}
 
@@ -378,7 +407,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 					fieldIndexInfo.GetBuildID())
 			}
 
-			if !options.TieredEvictionEnabled {
+			if !options.TieredEvictionEnabled || !IndexEvictionEnabled(fieldSchema, fieldIndexInfo) {
 				indexMemorySize += estimateResult.MaxMemoryBytes
 				segDiskLoadingSize += estimateResult.MaxDiskBytes
 			}
@@ -429,6 +458,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		var doubleMomoryDataField bool
 		var legacyNilSchema bool
 		mmapEnabled := true
+		evictableEnabled := true
 		isVectorType := true
 		hasIndex := true
 
@@ -457,6 +487,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			supportInterimIndexDataType = supportInterimIndexDataType || supportInterimIndexDataTypeForLoading(fieldSchema.GetDataType())
 			isVectorType = isVectorType && typeutil.IsVectorType(fieldSchema.GetDataType())
 			mmapEnabled = mmapEnabled && isLoadingDataMmapEnabled(fieldSchema, options)
+			evictableEnabled = evictableEnabled && DataEvictionEnabled(fieldSchema)
 			containsTimestampField = containsTimestampField || fieldSchema.GetFieldID() == common.TimeStampField
 			doubleMomoryDataField = doubleMomoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
 		}
@@ -476,11 +507,11 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 
 		if isVectorType {
 			if options.MmapVectorField {
-				if !options.TieredEvictionEnabled {
+				if !options.TieredEvictionEnabled || !evictableEnabled {
 					segDiskLoadingSize += binlogSize
 				}
 			} else {
-				if !options.TieredEvictionEnabled {
+				if !options.TieredEvictionEnabled || !evictableEnabled {
 					segMemoryLoadingSize += binlogSize
 				}
 			}
@@ -496,14 +527,14 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		}
 
 		if !mmapEnabled {
-			if !options.TieredEvictionEnabled {
+			if !options.TieredEvictionEnabled || !evictableEnabled {
 				segMemoryLoadingSize += binlogSize
 				if doubleMomoryDataField {
 					segMemoryLoadingSize += binlogSize
 				}
 			}
 		} else {
-			if !options.TieredEvictionEnabled {
+			if !options.TieredEvictionEnabled || !evictableEnabled {
 				segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 			}
 		}
@@ -573,15 +604,21 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	}
 
 	// PART 5: calculate size of json key stats data
-	for _, jsonKeyStats := range loadInfo.GetJsonKeyStatsLogs() {
+	for fieldID, jsonKeyStats := range loadInfo.GetJsonKeyStatsLogs() {
+		fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
+		if err != nil {
+			mlog.Info(ctx, "skip json stats for dropped field", mlog.FieldFieldID(fieldID), mlog.String("name", schema.GetName()))
+			continue
+		}
+		if options.TieredEvictionEnabled && ScalarStatsEvictionEnabled(fieldSchema) {
+			continue
+		}
+
+		size := uint64(float64(jsonKeyStats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
 		if options.MmapJSONStats {
-			if !options.TieredEvictionEnabled {
-				segDiskLoadingSize += uint64(float64(jsonKeyStats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
-			}
+			segDiskLoadingSize += size
 		} else {
-			if !options.TieredEvictionEnabled {
-				segMemoryLoadingSize += uint64(float64(jsonKeyStats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor)
-			}
+			segMemoryLoadingSize += size
 		}
 	}
 
@@ -596,21 +633,24 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	}
 
 	// PART 7: calculate size of text index stats data
-	// text index data is managed by the caching layer when tiered eviction is enabled,
-	// so it only needs to be included when tiered eviction is disabled.
-	// Text match index mmap is driven by scalar_field_enable_mmap (same as raw scalar data).
+	// Text match index mmap and eviction follow the raw scalar field settings.
 	// memory_size is the sum of uploaded Tantivy index files, including sparse null sidecars.
 	// The materialized word-aligned validity bitmap is separate heap memory, and
 	// TextIndexExpansionFactor applies only to the index file bytes.
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	for _, textStats := range loadInfo.GetTextStatsLogs() {
-		if options.TieredEvictionEnabled {
+	for fieldID, textStats := range loadInfo.GetTextStatsLogs() {
+		fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
+		if err != nil {
+			mlog.Info(ctx, "skip text stats for dropped field", mlog.FieldFieldID(fieldID), mlog.String("name", schema.GetName()))
+			continue
+		}
+		if options.TieredEvictionEnabled && ScalarStatsEvictionEnabled(fieldSchema) {
 			continue
 		}
 
 		indexFileBytes := uint64(float64(textStats.GetMemorySize()) * options.TextIndexExpansionFactor)
 		segMemoryLoadingSize += validityBitmapBytes
-		if options.MmapScalarField {
+		if isLoadingDataMmapEnabled(fieldSchema, options) {
 			segDiskLoadingSize += indexFileBytes
 		} else {
 			segMemoryLoadingSize += indexFileBytes
@@ -641,6 +681,39 @@ func (options SegmentFinalEstimateOptions) normalized() SegmentFinalEstimateOpti
 		options.TieredEvictableDiskCacheRatio = 1
 	}
 	return options
+}
+
+// DataEvictionEnabled reports whether this asset can be evicted.
+func DataEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
+	enableEvictable, exist := common.IsEvictableEnabled(fieldSchema.GetTypeParams()...)
+	if exist {
+		return enableEvictable
+	}
+	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorField.GetAsBool()
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
+}
+
+// IndexEvictionEnabled reports whether this asset can be evicted.
+func IndexEvictionEnabled(fieldSchema *schemapb.FieldSchema, indexInfo *querypb.FieldIndexInfo) bool {
+	enableEvictable, exist := common.IsEvictableEnabled(indexInfo.GetIndexParams()...)
+	if exist {
+		return enableEvictable
+	}
+	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool()
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool()
+}
+
+// ScalarStatsEvictionEnabled reports whether this asset can be evicted.
+func ScalarStatsEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
+	enableEvictable, exist := common.IsEvictableEnabled(fieldSchema.GetTypeParams()...)
+	if exist {
+		return enableEvictable
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
 }
 
 func isDataMmapEnabled(field *schemapb.FieldSchema, options SegmentFinalEstimateOptions) bool {

@@ -122,6 +122,11 @@ func updateBuildIndexParams(indexType string, params []*commonpb.KeyValuePair) (
 	return Params.KnowhereConfig.UpdateIndexParams(indexType, paramtable.BuildStage, common.CloneKeyValuePairs(params))
 }
 
+// RuntimeConfigTypeParamKeys returns field parameters that do not affect index identity.
+func RuntimeConfigTypeParamKeys() []string {
+	return []string{common.MmapEnabledKey, common.WarmupKey, common.EvictableKey}
+}
+
 func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.KeyValuePair {
 	params := make(map[string]string)
 	for _, param := range from {

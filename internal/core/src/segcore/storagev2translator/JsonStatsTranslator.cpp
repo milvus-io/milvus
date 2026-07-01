@@ -153,6 +153,7 @@ JsonStatsTranslator::get_cells(
         config[milvus::index::WARMUP] = info_proto_->warmup_policy();
     }
     config[milvus::index::INDEX_SIZE] = info_proto_->stats_size();
+    config[milvus::index::SUPPORT_EVICTION] = info_proto_->support_eviction();
     if (!info_proto_->base_path().empty()) {
         config[STATS_BASE_PATH_KEY] = info_proto_->base_path();
     }
