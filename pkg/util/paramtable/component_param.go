@@ -4845,10 +4845,10 @@ type queryNodeConfig struct {
 	TieredWarmupScalarIndex         ParamItem `refreshable:"true"`
 	TieredWarmupVectorField         ParamItem `refreshable:"true"`
 	TieredWarmupVectorIndex         ParamItem `refreshable:"true"`
-	TieredEvictableScalarField      ParamItem `refreshable:"false"`
-	TieredEvictableScalarIndex      ParamItem `refreshable:"false"`
-	TieredEvictableVectorField      ParamItem `refreshable:"false"`
-	TieredEvictableVectorIndex      ParamItem `refreshable:"false"`
+	TieredEvictableScalarField      ParamItem `refreshable:"true"`
+	TieredEvictableScalarIndex      ParamItem `refreshable:"true"`
+	TieredEvictableVectorField      ParamItem `refreshable:"true"`
+	TieredEvictableVectorIndex      ParamItem `refreshable:"true"`
 	TieredMemoryLowWatermarkRatio   ParamItem `refreshable:"false"`
 	TieredMemoryHighWatermarkRatio  ParamItem `refreshable:"false"`
 	TieredDiskLowWatermarkRatio     ParamItem `refreshable:"false"`
@@ -5259,7 +5259,7 @@ Defaults to "sync".`,
 		Key:          "queryNode.segcore.tieredStorage.evictable.scalarField",
 		Version:      "3.0.0",
 		DefaultValue: "true",
-		Doc:          "Whether scalar field raw data participates in Tiered Storage strategy-based eviction by default. This only has runtime effect when evictionEnabled is true.",
+		Doc:          "Whether scalar field raw data participates in Tiered Storage strategy-based eviction by default. Changes apply only to cache slots created after the update. This only has runtime effect when evictionEnabled is true.",
 		Export:       true,
 	}
 	p.TieredEvictableScalarField.Init(base.mgr)
@@ -5268,7 +5268,7 @@ Defaults to "sync".`,
 		Key:          "queryNode.segcore.tieredStorage.evictable.scalarIndex",
 		Version:      "3.0.0",
 		DefaultValue: "true",
-		Doc:          "Whether scalar indexes and the system PK index participate in Tiered Storage strategy-based eviction by default. This only has runtime effect when evictionEnabled is true.",
+		Doc:          "Whether scalar indexes participate in Tiered Storage strategy-based eviction by default. Changes apply only to cache slots created after the update. This only has runtime effect when evictionEnabled is true.",
 		Export:       true,
 	}
 	p.TieredEvictableScalarIndex.Init(base.mgr)
@@ -5277,7 +5277,7 @@ Defaults to "sync".`,
 		Key:          "queryNode.segcore.tieredStorage.evictable.vectorField",
 		Version:      "3.0.0",
 		DefaultValue: "true",
-		Doc:          "Whether vector field raw data participates in Tiered Storage strategy-based eviction by default. This only has runtime effect when evictionEnabled is true.",
+		Doc:          "Whether vector field raw data participates in Tiered Storage strategy-based eviction by default. Changes apply only to cache slots created after the update. This only has runtime effect when evictionEnabled is true.",
 		Export:       true,
 	}
 	p.TieredEvictableVectorField.Init(base.mgr)
@@ -5286,7 +5286,7 @@ Defaults to "sync".`,
 		Key:          "queryNode.segcore.tieredStorage.evictable.vectorIndex",
 		Version:      "3.0.0",
 		DefaultValue: "true",
-		Doc:          "Whether vector indexes participate in Tiered Storage strategy-based eviction by default. This only has runtime effect when evictionEnabled is true.",
+		Doc:          "Whether vector indexes participate in Tiered Storage strategy-based eviction by default. Changes apply only to cache slots created after the update. This only has runtime effect when evictionEnabled is true.",
 		Export:       true,
 	}
 	p.TieredEvictableVectorIndex.Init(base.mgr)

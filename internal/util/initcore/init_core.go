@@ -469,12 +469,20 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 	maxDiskUsagePercentage := C.float(diskMaxRatio)
 
 	prefetchPoolThreads := C.uint32_t(hardware.GetCPUNum() * params.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt())
+	scalarFieldEvictable := C.bool(params.QueryNodeCfg.TieredEvictableScalarField.GetAsBool())
+	vectorFieldEvictable := C.bool(params.QueryNodeCfg.TieredEvictableVectorField.GetAsBool())
+	scalarIndexEvictable := C.bool(params.QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool())
+	vectorIndexEvictable := C.bool(params.QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool())
 
 	C.SegcoreSetLazyColumnGroupEnabled(lazyColumnGroupEnabled)
 	C.ConfigureTieredStorage(scalarFieldCacheWarmupPolicy,
 		vectorFieldCacheWarmupPolicy,
 		scalarIndexCacheWarmupPolicy,
 		vectorIndexCacheWarmupPolicy,
+		scalarFieldEvictable,
+		vectorFieldEvictable,
+		scalarIndexEvictable,
+		vectorIndexEvictable,
 		memoryLowWatermarkBytes, memoryHighWatermarkBytes, memoryMaxBytes,
 		diskLowWatermarkBytes, diskHighWatermarkBytes, diskMaxBytes,
 		storageUsageTrackingEnabled,
@@ -532,6 +540,10 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	storageUsageTrackingEnabled := C.bool(params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool())
 	lazyColumnGroupEnabled := C.bool(params.QueryNodeCfg.TieredLazyColumnGroupEnabled.GetAsBool())
 	rejectRemoteVectorOutput := C.bool(params.QueryNodeCfg.TieredRejectRemoteVectorOutput.GetAsBool())
+	scalarFieldEvictable := C.bool(params.QueryNodeCfg.TieredEvictableScalarField.GetAsBool())
+	vectorFieldEvictable := C.bool(params.QueryNodeCfg.TieredEvictableVectorField.GetAsBool())
+	scalarIndexEvictable := C.bool(params.QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool())
+	vectorIndexEvictable := C.bool(params.QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool())
 
 	C.SegcoreSetLazyColumnGroupEnabled(lazyColumnGroupEnabled)
 	C.UpdateTieredStorageConfig(
@@ -542,7 +554,11 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 		scalarFieldCacheWarmupPolicy,
 		vectorFieldCacheWarmupPolicy,
 		scalarIndexCacheWarmupPolicy,
-		vectorIndexCacheWarmupPolicy)
+		vectorIndexCacheWarmupPolicy,
+		scalarFieldEvictable,
+		vectorFieldEvictable,
+		scalarIndexEvictable,
+		vectorIndexEvictable)
 
 	return nil
 }
@@ -916,6 +932,10 @@ func SetupCoreConfigChangelCallback() {
 		paramtable.Get().QueryNodeCfg.TieredWarmupVectorIndex.RegisterCallback(updateTieredStorageConfigCallback)
 		paramtable.Get().QueryNodeCfg.TieredLazyIndexSlotEnabled.RegisterCallback(updateTieredStorageConfigCallback)
 		paramtable.Get().QueryNodeCfg.TieredLazyColumnGroupEnabled.RegisterCallback(updateTieredStorageConfigCallback)
+		paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.RegisterCallback(updateTieredStorageConfigCallback)
+		paramtable.Get().QueryNodeCfg.TieredEvictableVectorField.RegisterCallback(updateTieredStorageConfigCallback)
+		paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.RegisterCallback(updateTieredStorageConfigCallback)
+		paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.RegisterCallback(updateTieredStorageConfigCallback)
 	})
 }
 
