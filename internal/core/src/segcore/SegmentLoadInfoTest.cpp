@@ -41,6 +41,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
 #include "pb/segcore.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/Types.h"
