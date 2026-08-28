@@ -146,6 +146,7 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	}
 	defer m.mut.Unlock()
 
+	schema = materializeFieldEvictableSettings(schema)
 	collection, err := newCollection(collectionID, schema, meta, loadMeta, m.shareSchema)
 	if err != nil {
 		return err
@@ -553,6 +554,7 @@ func (c *Collection) applySchemaUpdateLocked(schema *schemapb.CollectionSchema, 
 	if !shouldUpdate {
 		return collectionSchemaUpdatePlan{}, false, nil
 	}
+	schema = materializeFieldEvictableSettings(schema)
 	if err := c.updateSchema(schema, plan.segcoreSchemaVersion); err != nil {
 		return collectionSchemaUpdatePlan{}, false, err
 	}
