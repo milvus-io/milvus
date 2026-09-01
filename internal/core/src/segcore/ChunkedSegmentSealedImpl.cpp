@@ -59,6 +59,7 @@
 #include "bitset/bitset.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
+#include "cachinglayer/TieredStorageConfig.h"
 #include "cachinglayer/Translator.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
@@ -191,6 +192,14 @@ struct ColumnSizeEstimateState {
     storagev2translator::ColumnSizeEstimateResult estimate_;
 };
 
+struct FieldDataCachePolicy {
+    CacheWarmupPolicy warmup;
+    bool support_eviction;
+
+    bool
+    operator==(const FieldDataCachePolicy&) const = default;
+};
+
 // Describes one independently loaded manifest projection. Only regular tasks
 // preopen a chunk reader when async loading is enabled.
 struct ManifestLoadTask {
@@ -198,6 +207,7 @@ struct ManifestLoadTask {
     const ColumnGroupLoadAction& action;
     bool eager_load;
     bool use_vortex;
+    FieldDataCachePolicy policy;
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
     std::unordered_map<FieldId, FieldMeta> field_metas;
@@ -209,6 +219,108 @@ field_exists_in_schema(const SealedFieldLayoutPtr& schema, FieldId field_id) {
 }
 
 namespace {
+
+struct FieldDataPolicyDefaults {
+    CacheWarmupPolicy scalar_warmup;
+    CacheWarmupPolicy vector_warmup;
+    bool scalar_support_eviction;
+    bool vector_support_eviction;
+};
+
+FieldDataPolicyDefaults
+CaptureFieldDataPolicyDefaults() {
+    const auto policies =
+        TieredStorageConfig::GetInstance().GetSnapshot().warmup_policies;
+    const auto& config = SegcoreConfig::default_config();
+    return {
+        policies.scalarFieldCacheWarmupPolicy,
+        policies.vectorFieldCacheWarmupPolicy,
+        config.get_evictable_default(/*is_vector=*/false, /*is_index=*/false),
+        config.get_evictable_default(/*is_vector=*/true, /*is_index=*/false),
+    };
+}
+
+FieldDataCachePolicy
+ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
+                            FieldId id,
+                            const std::string& warmup_setting,
+                            bool in_load_list,
+                            const FieldDataPolicyDefaults& defaults) {
+    const bool is_vector = IsVectorDataType((*schema)[id].get_data_type());
+    const auto [has_setting, evictable] =
+        schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
+    auto warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    if (in_load_list) {
+        warmup = warmup_setting.empty()
+                     ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+                     : getCacheWarmupPolicy(warmup_setting,
+                                            is_vector,
+                                            /*is_index=*/false,
+                                            /*in_load_list=*/true);
+    }
+    return {warmup,
+            has_setting ? evictable
+                        : (is_vector ? defaults.vector_support_eviction
+                                     : defaults.scalar_support_eviction)};
+}
+
+// Only the tasks for this physical group may share a projection.
+void
+AddFieldToPolicyTask(std::vector<ManifestLoadTask>& tasks,
+                     size_t group_start,
+                     int64_t group_index,
+                     FieldId field_id,
+                     bool eager_load,
+                     FieldDataCachePolicy policy) {
+    const auto matching = std::find_if(
+        tasks.begin() + group_start, tasks.end(), [&](const auto& task) {
+            return task.eager_load == eager_load && task.policy == policy;
+        });
+    if (matching == tasks.end()) {
+        tasks.push_back({group_index, {field_id}, eager_load, false, policy, {}, {}});
+    } else {
+        matching->field_ids.push_back(field_id);
+    }
+}
+
+// Vortex fields share one physical group and its file-level cache slots.
+void
+CombinePhysicalGroupPolicy(FieldDataCachePolicy& group,
+                           const FieldDataCachePolicy& field) {
+    if (field.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync ||
+        (field.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Async &&
+         group.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable)) {
+        group.warmup = field.warmup;
+    }
+    group.support_eviction = group.support_eviction && field.support_eviction;
+}
+
+std::string
+FieldDataProjectionKeySuffix(const std::vector<FieldId>& field_ids) {
+    auto sorted_ids = field_ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end(), [](FieldId a, FieldId b) {
+        return a.get() < b.get();
+    });
+    std::string key;
+    for (const auto id : sorted_ids) {
+        if (!key.empty()) {
+            key.push_back('_');
+        }
+        key.append(std::to_string(id.get()));
+    }
+    return key;
+}
+
+std::string
+ManifestWarmupSetting(CacheWarmupPolicy warmup) {
+    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
+        return "sync";
+    }
+    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Async) {
+        return "async";
+    }
+    return "disable";
+}
 
 // Formats field identifiers for manifest-load diagnostics.
 [[nodiscard]] std::string
@@ -3110,8 +3222,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .physical_column_field_ids = std::move(physical_column_field_ids),
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
-        .support_eviction = all_fields_evictable_enabled(
-            schema_snapshot, milvus_field_ids, /*is_index=*/false),
+        .support_eviction = support_eviction,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
         .writeback_mode =
@@ -3119,7 +3230,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
                                    : MmapChunkWritebackMode::Disabled),
         .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
-        .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
+        .cache_key_suffix = FieldDataProjectionKeySuffix(milvus_field_ids),
         .fallback_bytes_per_row = segment_load_info.GetEstimatedBytesPerRow(),
         .insert_channel = segment_load_info.GetInsertChannel(),
     };
@@ -11715,8 +11826,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     const auto& mmap_dir_path = policy.mmap_dir_path;
 
     std::string cache_key_suffix;
-    if (!task.eager_load) {
-        cache_key_suffix = std::to_string(milvus_field_ids.front().get());
+    if (!task.eager_load || needed_columns->size() != column_group->columns.size() ||
+        !struct_projections.empty()) {
+        cache_key_suffix = FieldDataProjectionKeySuffix(milvus_field_ids);
     }
 
     auto translator =
