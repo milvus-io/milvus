@@ -258,7 +258,7 @@ class ChunkedColumnGroup {
 
     bool
     TestSupportEviction() const {
-        return slot_->meta()->support_eviction;
+        return GetMeta()->support_eviction;
     }
 #endif
 
