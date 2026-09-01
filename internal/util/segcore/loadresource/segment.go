@@ -252,9 +252,8 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 
 		var containsTimestampField bool
 		var doubleMemoryDataField bool
-		mmapEnabled := true
+		var mmapPolicy fieldGroupMmapPolicy
 		evictableEnabled := true
-		isVectorType := true
 		hasLiveField := false
 		for _, fieldID := range fieldIDs {
 			fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
@@ -265,8 +264,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				continue
 			}
 			hasLiveField = true
-			isVectorType = isVectorType && typeutil.IsVectorType(fieldSchema.GetDataType())
-			mmapEnabled = mmapEnabled && isDataMmapEnabled(fieldSchema, options)
+			mmapPolicy.include(fieldSchema, isDataMmapEnabled(fieldSchema, options))
 			evictableEnabled = evictableEnabled && DataEvictionEnabled(fieldSchema)
 			containsTimestampField = containsTimestampField || fieldSchema.GetFieldID() == common.TimeStampField
 			doubleMemoryDataField = doubleMemoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
@@ -288,21 +286,14 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 			usage = &evictable
 		}
 
-		if isVectorType {
-			if options.MmapVectorField {
-				usage.DiskBytes += binlogSize
-			} else {
-				usage.MemoryBytes += binlogSize
-			}
-			continue
-		}
-
-		if !mmapEnabled {
+		useMemory, useDisk := mmapPolicy.resourceClasses(loadInfo.GetStorageVersion(), options.MmapVectorField, options.MmapScalarField)
+		if useMemory {
 			usage.MemoryBytes += binlogSize
 			if doubleMemoryDataField {
 				usage.MemoryBytes += binlogSize
 			}
-		} else {
+		}
+		if useDisk {
 			usage.DiskBytes += binlogSize
 		}
 	}
@@ -455,11 +446,10 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 
 		var supportInterimIndexDataType bool
 		var containsTimestampField bool
-		var doubleMomoryDataField bool
+		var doubleMemoryDataField bool
 		var legacyNilSchema bool
-		mmapEnabled := true
+		var mmapPolicy fieldGroupMmapPolicy
 		evictableEnabled := true
-		isVectorType := true
 		hasIndex := true
 
 		for _, fieldID := range fieldIDs {
@@ -485,11 +475,10 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			}
 
 			supportInterimIndexDataType = supportInterimIndexDataType || supportInterimIndexDataTypeForLoading(fieldSchema.GetDataType())
-			isVectorType = isVectorType && typeutil.IsVectorType(fieldSchema.GetDataType())
-			mmapEnabled = mmapEnabled && isLoadingDataMmapEnabled(fieldSchema, options)
+			mmapPolicy.include(fieldSchema, isLoadingDataMmapEnabled(fieldSchema, options))
 			evictableEnabled = evictableEnabled && DataEvictionEnabled(fieldSchema)
 			containsTimestampField = containsTimestampField || fieldSchema.GetFieldID() == common.TimeStampField
-			doubleMomoryDataField = doubleMomoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
+			doubleMemoryDataField = doubleMemoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
 		}
 		// legacy v2 segment without children
 		if legacyNilSchema {
@@ -505,19 +494,6 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			}
 		}
 
-		if isVectorType {
-			if options.MmapVectorField {
-				if !options.TieredEvictionEnabled || !evictableEnabled {
-					segDiskLoadingSize += binlogSize
-				}
-			} else {
-				if !options.TieredEvictionEnabled || !evictableEnabled {
-					segMemoryLoadingSize += binlogSize
-				}
-			}
-			continue
-		}
-
 		// timestamp field double in InsertRecord & TimestampIndex
 		if containsTimestampField {
 			timestampSize := lo.SumBy(fieldBinlog.GetBinlogs(), func(binlog *datapb.Binlog) int64 {
@@ -526,15 +502,15 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			segMemoryLoadingSize += 2 * uint64(timestampSize)
 		}
 
-		if !mmapEnabled {
-			if !options.TieredEvictionEnabled || !evictableEnabled {
+		useMemory, useDisk := mmapPolicy.resourceClasses(loadInfo.GetStorageVersion(), options.MmapVectorField, options.MmapScalarField)
+		if !options.TieredEvictionEnabled || !evictableEnabled {
+			if useMemory {
 				segMemoryLoadingSize += binlogSize
-				if doubleMomoryDataField {
+				if doubleMemoryDataField {
 					segMemoryLoadingSize += binlogSize
 				}
 			}
-		} else {
-			if !options.TieredEvictionEnabled || !evictableEnabled {
+			if useDisk {
 				segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 			}
 		}
@@ -714,6 +690,46 @@ func ScalarStatsEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
 		return enableEvictable
 	}
 	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
+}
+
+// fieldGroupMmapPolicy tracks the possible cache devices for the raw data.
+type fieldGroupMmapPolicy struct {
+	hasField           bool
+	hasExplicitSetting bool
+	explicitEnabled    bool
+	containsVector     bool
+	mayUseMemory       bool
+	mayUseDisk         bool
+}
+
+func (policy *fieldGroupMmapPolicy) include(field *schemapb.FieldSchema, mmapEnabled bool) {
+	policy.hasField = true
+	policy.containsVector = policy.containsVector || typeutil.IsVectorType(field.GetDataType())
+	enabled, explicit := common.IsMmapDataEnabled(field.GetTypeParams()...)
+	policy.hasExplicitSetting = policy.hasExplicitSetting || explicit
+	policy.explicitEnabled = policy.explicitEnabled || (explicit && enabled)
+	policy.mayUseDisk = policy.mayUseDisk || mmapEnabled
+	policy.mayUseMemory = policy.mayUseMemory || !mmapEnabled
+}
+
+func (policy fieldGroupMmapPolicy) resourceClasses(storageVersion int64, mmapVector, mmapScalar bool) (memory, disk bool) {
+	if !policy.hasField {
+		return false, true
+	}
+	if storageVersion == storage.StorageV3 {
+		// Storage V3 can split a physical group into cache-policy projections.
+		// Admission sees only the whole-group size. Charge it to every device
+		// class that may hold a child, and require all children to be evictable
+		// before reducing the estimate. This can overestimate mixed groups.
+		return policy.mayUseMemory, policy.mayUseDisk
+	}
+	mmapEnabled := mmapScalar
+	if policy.hasExplicitSetting {
+		mmapEnabled = policy.explicitEnabled
+	} else if policy.containsVector {
+		mmapEnabled = mmapVector
+	}
+	return !mmapEnabled, mmapEnabled
 }
 
 func isDataMmapEnabled(field *schemapb.FieldSchema, options SegmentFinalEstimateOptions) bool {
