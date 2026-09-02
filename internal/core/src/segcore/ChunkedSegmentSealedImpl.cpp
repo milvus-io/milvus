@@ -302,17 +302,6 @@ FieldDataProjectionKeySuffix(const std::vector<FieldId>& field_ids) {
     return key;
 }
 
-std::string
-ManifestWarmupSetting(CacheWarmupPolicy warmup) {
-    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
-        return "sync";
-    }
-    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Async) {
-        return "async";
-    }
-    return "disable";
-}
-
 // Formats field identifiers for manifest-load diagnostics.
 [[nodiscard]] std::string
 FormatFieldIds(const std::vector<FieldId>& field_ids) {
@@ -721,8 +710,7 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.mmap_dir_path,
             static_cast<int64_t>(context.field_metas.size()),
             context.load_priority,
-            /*eager_load=*/false,
-            /*warmup_policy=*/"disable",
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
             context.support_eviction,
             context.cache_key_suffix,
             context.fallback_bytes_per_row,
@@ -10128,8 +10116,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             mmap_dir_path,
             milvus_field_ids.size(),
             segment_load_info.GetPriority(),
-            eager_load,
-            ManifestWarmupSetting(cache_warmup_policy),
+            cache_warmup_policy,
             support_eviction,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),
