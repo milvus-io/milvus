@@ -311,17 +311,6 @@ FieldDataProjectionKeySuffix(const std::vector<FieldId>& field_ids) {
     return key;
 }
 
-std::string
-ManifestWarmupSetting(CacheWarmupPolicy warmup) {
-    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
-        return "sync";
-    }
-    if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Async) {
-        return "async";
-    }
-    return "disable";
-}
-
 // Formats field identifiers for manifest-load diagnostics.
 [[nodiscard]] std::string
 FormatFieldIds(const std::vector<FieldId>& field_ids) {
@@ -799,8 +788,7 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.mmap_dir_path,
             static_cast<int64_t>(context.field_metas.size()),
             context.load_priority,
-            /*eager_load=*/false,
-            /*warmup_policy=*/"disable",
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
             context.support_eviction,
             context.cache_key_suffix,
             context.fallback_bytes_per_row,
