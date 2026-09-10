@@ -405,13 +405,15 @@ const (
 	AutoInFilterKey           = "__auto_in_filter"
 	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
 
-	ParamsKey      = "params"
-	IndexTypeKey   = "index_type"
-	IndexUniqueKey = "unique"
-	MetricTypeKey  = "metric_type"
-	DimKey         = "dim"
-	MaxLengthKey   = "max_length"
-	MaxCapacityKey = "max_capacity"
+	ParamsKey        = "params"
+	IndexTypeKey     = "index_type"
+	IndexUniqueKey   = "unique"
+	MetricTypeKey    = "metric_type"
+	DimKey           = "dim"
+	MRLDimKey        = "mrl_dim"
+	WithMRLRefineKey = "with_mrl_refine"
+	MaxLengthKey     = "max_length"
+	MaxCapacityKey   = "max_capacity"
 
 	DropRatioBuildKey = "drop_ratio_build"
 
