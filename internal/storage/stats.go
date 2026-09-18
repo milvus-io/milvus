@@ -352,6 +352,14 @@ type BM25Stats struct {
 
 const BM25VERSION int32 = 0
 
+// Wire format written by Serialize/SerializeToWriter: a fixed header of
+// version(int32) + numRow(int64) + numToken(int64), then whole
+// key(uint32) + value(int32) entries.
+const (
+	bm25StatsHeaderSize = 4 + 8 + 8
+	bm25StatsEntrySize  = 4 + 4
+)
+
 func NewBM25Stats() *BM25Stats {
 	return &BM25Stats{}
 }
@@ -531,7 +539,7 @@ func (m *BM25Stats) SerializeToWriter(w io.Writer) error {
 }
 
 func (m *BM25Stats) Deserialize(bs []byte) error {
-	if len(bs) < 20 {
+	if len(bs) < bm25StatsHeaderSize {
 		// Match EOF at a header field boundary and truncation within a field.
 		if len(bs) == 0 || len(bs) == 4 || len(bs) == 12 {
 			return io.EOF
@@ -539,9 +547,18 @@ func (m *BM25Stats) Deserialize(bs []byte) error {
 		return io.ErrUnexpectedEOF
 	}
 
-	dim := (len(bs) - 20) / 8
+	// Reject incomplete entries before changing the destination statistics.
+	// Match DeserializeFromReader's EOF at an entry field boundary.
+	if remainder := (len(bs) - bm25StatsHeaderSize) % bm25StatsEntrySize; remainder != 0 {
+		if remainder == 4 {
+			return io.EOF
+		}
+		return io.ErrUnexpectedEOF
+	}
+
+	dim := (len(bs) - bm25StatsHeaderSize) / bm25StatsEntrySize
 	for i := 0; i < dim; i++ {
-		off := 20 + i*8
+		off := bm25StatsHeaderSize + i*bm25StatsEntrySize
 		key := common.Endian.Uint32(bs[off : off+4])
 		value := int32(common.Endian.Uint32(bs[off+4 : off+8]))
 		shard := shardOf(key)
