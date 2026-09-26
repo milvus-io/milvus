@@ -475,7 +475,7 @@ func registerCallback() {
 	params.KmsAwsRoleARN.RegisterCallback(reloadCipherConfig)
 	params.KmsAwsExternalID.RegisterCallback(reloadCipherConfig)
 	params.RotationPeriodInHours.RegisterCallback(reloadCipherConfig)
-	params.UpdatePerieldInMinutes.RegisterCallback(reloadCipherConfig)
+	params.UpdatePeriodInMinutes.RegisterCallback(reloadCipherConfig)
 	log.Info("cipher config callbacks registered")
 }
 
