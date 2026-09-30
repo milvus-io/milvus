@@ -480,7 +480,7 @@ func (m *BM25Stats) Clone() *BM25Stats {
 }
 
 func (m *BM25Stats) Serialize() ([]byte, error) {
-	buffer := bytes.NewBuffer(make([]byte, 0, m.rowsWithToken.len()*8+20))
+	buffer := bytes.NewBuffer(make([]byte, 0, bm25StatsHeaderSize+m.rowsWithToken.len()*bm25StatsEntrySize))
 
 	if err := binary.Write(buffer, common.Endian, BM25VERSION); err != nil {
 		return nil, err
