@@ -71,6 +71,7 @@ func runMain(args []string) int {
 		return superviseSubprocess(subArgs, profileEnv, defaultCleanChildSession)
 	}
 
+	startServerCoverage(args)
 	if err := runMilvus(args); err != nil {
 		return 1
 	}
