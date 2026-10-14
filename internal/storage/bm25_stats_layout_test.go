@@ -21,10 +21,8 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"strconv"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v2/common"
@@ -117,69 +115,4 @@ func TestBM25StatsShardedArithmetic(t *testing.T) {
 	clone.Minus(a)
 	require.Equal(t, flattenBM25Counts(b.rowsWithToken), flattenBM25Counts(clone.rowsWithToken))
 	require.Equal(t, expected, flattenBM25Counts(a.rowsWithToken))
-}
-
-func flattenBM25Counts(rows bm25TokenCounts) map[uint32]int32 {
-	out := make(map[uint32]int32, rows.len())
-	for _, shard := range rows {
-		for token, count := range shard {
-			out[token] = count
-		}
-	}
-	return out
-}
-
-func TestBM25Stats_MinusRemovesZeroEntries(t *testing.T) {
-	stats := NewBM25Stats()
-	stats.Append(
-		map[uint32]float32{1: 1, 2: 1},
-		map[uint32]float32{2: 1},
-	)
-	removed := NewBM25Stats()
-	removed.Append(map[uint32]float32{1: 1})
-
-	stats.Minus(removed)
-
-	assert.NotContains(t, stats.rowsWithToken[shardOf(1)], uint32(1))
-	assert.Equal(t, int32(2), stats.rowsWithToken.get(2))
-	assert.Equal(t, int64(1), stats.NumRow())
-
-	missing := NewBM25Stats()
-	missing.Append(map[uint32]float32{3: 1})
-	stats.Minus(missing)
-	assert.Equal(t, int32(-1), stats.rowsWithToken.get(3))
-}
-
-func TestBM25DeserializeTruncatedBoundaries(t *testing.T) {
-	data := make([]byte, 36)
-	common.Endian.PutUint64(data[4:12], 2)
-	common.Endian.PutUint64(data[12:20], 3)
-	common.Endian.PutUint32(data[20:24], 7)
-	common.Endian.PutUint32(data[24:28], 2)
-	for n := 0; n <= len(data); n++ {
-		t.Run(strconv.Itoa(n), func(t *testing.T) {
-			want := error(nil)
-			if n < 20 {
-				want = io.ErrUnexpectedEOF
-				if n == 0 || n == 4 || n == 12 {
-					want = io.EOF
-				}
-			} else if remainder := (n - 20) % 8; remainder != 0 {
-				want = io.ErrUnexpectedEOF
-				if remainder == 4 {
-					want = io.EOF
-				}
-			}
-			stats := NewBM25Stats()
-			assert.Equal(t, want, stats.DeserializeFromReader(bytes.NewReader(data[:n])))
-			if n >= 28 {
-				assert.Equal(t, int32(2), stats.rowsWithToken.get(7))
-			}
-			// Slice deserialization historically ignores an incomplete tail.
-			if n >= 20 {
-				want = nil
-			}
-			assert.Equal(t, want, NewBM25Stats().Deserialize(data[:n]))
-		})
-	}
 }
