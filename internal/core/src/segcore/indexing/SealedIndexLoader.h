@@ -46,7 +46,7 @@ class SealedIndexLoader {
                       milvus::storage::FileManagerContext file_manager_context,
                       Config config,
                       milvus::OpContext* op_ctx = nullptr,
-                      std::function<const void*(size_t)> vector_data_view = {});
+                      storage::VectorDataViewScope vector_data_view_scope = {});
     // Creates an Index whose concrete implementation owns its storage cache.
     index::IndexPtr
     CreateIndex(milvus::OpContext* ctx);

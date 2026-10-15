@@ -1669,7 +1669,7 @@ ParseScalarIndexRuntimeParams(std::string_view family,
 void
 PrepareLazySealedIndexSlot(
     LoadIndexInfo& load_index_info,
-    std::function<const void*(size_t)> vector_data_view) {
+    storage::VectorDataViewScope vector_data_view_scope) {
     // Validate load parameters without inspecting the artifact or deriving its
     // reader contract. HYBRID's concrete family is resolved on first use.
     (void)ValidateAndParseIndexConfig(load_index_info);
@@ -1685,7 +1685,7 @@ PrepareLazySealedIndexSlot(
     load_index_info.index = nullptr;
     load_index_info.lazy_index_factory =
         [metadata = std::move(metadata),
-         vector_data_view = std::move(vector_data_view)](milvus::OpContext* op_ctx) {
+         vector_data_view_scope = std::move(vector_data_view_scope)](milvus::OpContext* op_ctx) {
             CheckCancellation(op_ctx,
                               metadata->segment_id,
                               metadata->field_id,
@@ -1693,7 +1693,7 @@ PrepareLazySealedIndexSlot(
             // Keep each attempt private: cancellation must not retain a half-created slot.
             auto attempt = *metadata;
             milvus::tracer::TraceContext trace_ctx{};
-            LoadIndexData(trace_ctx, &attempt, op_ctx, vector_data_view);
+            LoadIndexData(trace_ctx, &attempt, op_ctx, vector_data_view_scope);
             CheckCancellation(op_ctx,
                               metadata->segment_id,
                               metadata->field_id,
@@ -1816,7 +1816,7 @@ void
 LoadIndexData(milvus::tracer::TraceContext& ctx,
               milvus::segcore::LoadIndexInfo* load_index_info,
               milvus::OpContext* op_ctx,
-              std::function<const void*(size_t)> vector_data_view) {
+              storage::VectorDataViewScope vector_data_view_scope) {
     auto config = ValidateAndParseIndexConfig(*load_index_info);
     // init file manager
     milvus::storage::FieldDataMeta field_meta{load_index_info->collection_id,
@@ -1851,7 +1851,7 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
         file_manager_context,
         config,
         op_ctx,
-        std::move(vector_data_view));
+        std::move(vector_data_view_scope));
     if (loader->IsSkipped()) {
         load_index_info->skipped = true;
         load_index_info->index_family.clear();
