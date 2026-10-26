@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -2530,6 +2531,58 @@ func TestExecuteFastReduceCanceledBetweenSlices(t *testing.T) {
 	err := task.executeFastReduce(&segcore.SearchRequest{}, nil, "IP", timerecord.NewTimeRecorder("cancel"), 0)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, encode.Times())
+}
+
+func TestFastReduceAdjacentScoresMatchArrow(t *testing.T) {
+	const vectorField = 107
+	// Squared distances to zero are 2^-5 and its next float32 neighbour.
+	// Assign the smaller PK to the farther row to distinguish a score tie.
+	ts := setupTestSegments(t, 2, 1, setupOpts{SkipSearchReq: true, MutateInsertData: func(seg int, data *storage.InsertData) {
+		data.Data[109].(*storage.Int64FieldData).Data[0] = []int64{5989, 7175}[seg]
+		v := data.Data[vectorField].(*storage.FloatVectorFieldData).Data
+		clear(v)
+		v[0], v[1] = 0.125, 0.125
+		if seg == 0 {
+			v[2] = 0x1p-14
+		}
+	}})
+	defer ts.cleanup()
+	plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		FieldId: vectorField, PlaceholderTag: "$0",
+		QueryInfo: &planpb.QueryInfo{Topk: 1, MetricType: "L2", SearchParams: "{}", RoundDecimal: -1},
+	}}})
+	require.NoError(t, err)
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 4*mock_segcore.DefaultDim)},
+	}}})
+	require.NoError(t, err)
+	ts.searchReq, err = segcore.NewSearchRequest(ts.collection.GetCCollection(), &querypb.SearchRequest{Req: &internalpb.SearchRequest{
+		SerializedExprPlan: plan, MvccTimestamp: typeutil.MaxTimestamp, Nq: 1,
+	}}, placeholder)
+	require.NoError(t, err)
+	var fastInputs []*segcore.SearchResult
+	for _, seg := range ts.segs {
+		fastInput, err := seg.Search(t.Context(), ts.searchReq)
+		require.NoError(t, err)
+		defer fastInput.Release()
+		fastInputs = append(fastInputs, fastInput)
+		reference, err := seg.Search(t.Context(), ts.searchReq)
+		require.NoError(t, err)
+		ts.searchResults = append(ts.searchResults, reference)
+	}
+	fast, err := segcore.ReduceSearchResultsFast(t.Context(), ts.searchReq.Plan(), ts.searchReq.PlaceholderGroup(), fastInputs, []int64{1}, []int64{1})
+	require.NoError(t, err)
+	reduced, frames := runGoReducePipeline(t, ts)
+	defer reduced.DF.Release()
+	for _, df := range frames {
+		defer df.Release()
+	}
+	slow, err := marshalReduceResult(reduced)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7175}, fast.Int64IDs)
+	require.Equal(t, []float32{-0x1p-5}, fast.Scores)
+	require.Equal(t, fast.Int64IDs, slow.GetIds().GetIntId().GetData())
+	require.Equal(t, fast.Scores, slow.GetScores())
 }
 
 func TestFastReduceEqualPKSourceFields(t *testing.T) {
