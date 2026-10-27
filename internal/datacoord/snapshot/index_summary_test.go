@@ -35,13 +35,14 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -96,7 +97,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 	}
 	sourceURI, err := sm.writer.Save(ctx, data)
 	require.NoError(t, err)
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, source, _, target string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
 	})
 	exportRoot := filepath.Join(cm.RootPath(), "exported")
@@ -105,7 +106,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 		SnapshotMetadataPath: sourceURI, TargetUri: exportRoot,
 		SourceStorageConfig: cfg,
 	}
-	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: cfg}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, TargetStore: targetStore, ForeignStorageConfig: cfg}
 	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 	require.NoError(t, err)
 	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,
@@ -139,7 +140,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 			FieldId: 100, ColumnName: "100", IndexId: 1000, IndexName: "vector", IndexType: "FLAT",
 		}},
 	}
-	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
+	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "",
 		&datapb.CopySegmentSource{
 			CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV3,
 			ManifestPath: segment.GetManifestPath(), ManifestHasIndex: segment.ManifestHasIndex,
@@ -327,7 +328,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	require.Empty(t, loaded.Segments[0].GetIndexFiles()[0].GetIndexFilePaths())
 	require.Equal(t, []string{buildPath}, loaded.Segments[0].GetIndexFiles()[1].GetIndexFilePaths())
 
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, source, _, target string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
 	})
 	targetRoot := filepath.Join(cm.RootPath(), "exported")
@@ -336,7 +337,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 		SnapshotMetadataPath: data.SnapshotInfo.GetS3Location(), TargetUri: targetRoot,
 		SourceStorageConfig: config,
 	}
-	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: config}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, TargetStore: targetStore, ForeignStorageConfig: config}
 	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 	require.NoError(t, err)
 	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,
@@ -363,10 +364,10 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	// resolved entries to the caller.
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.ErrorIs(t, snapshotstorage.ResolveSnapshotIndexFiles(canceled, stored, config, mt.ReadManifestIndexesWithIO), context.Canceled)
+	require.ErrorIs(t, snapshotadapter.ResolveSnapshotIndexFiles(canceled, stored, config, mt.ReadManifestIndexesWithIO), context.Canceled)
 	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
 	stored.BuildIDs = append(stored.BuildIDs, 23)
-	err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, stored, config, mt.ReadManifestIndexesWithIO)
+	err = snapshotadapter.ResolveSnapshotIndexFiles(ctx, stored, config, mt.ReadManifestIndexesWithIO)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "snapshot build 23 is missing")
 	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
