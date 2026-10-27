@@ -56,7 +56,6 @@ import (
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -66,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -3963,7 +3963,7 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockSave.UnPatch()
 		mockDropCatalog := mockey.Mock((*datacoord.Catalog).DropSnapshot).Return(nil).Build()
 		defer mockDropCatalog.UnPatch()
-		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+		mockWriter := mockey.Mock((*sharedsnapshot.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
@@ -4057,7 +4057,7 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockSave.UnPatch()
 		mockDropCatalog := mockey.Mock((*datacoord.Catalog).DropSnapshot).Return(nil).Build()
 		defer mockDropCatalog.UnPatch()
-		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+		mockWriter := mockey.Mock((*sharedsnapshot.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
@@ -5028,11 +5028,11 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		t.Cleanup(gc.Close)
 		info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
 		require.NoError(t, catalog.SaveSnapshot(ctx, info))
-		manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
-		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
-		manifestPath2 := snapshotstorage.GetSegmentManifestPath(manifestDir, 1001)
-		neighborManifestDir, neighborMetadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
-		neighborManifestPath := snapshotstorage.GetSegmentManifestPath(neighborManifestDir, 1000)
+		manifestDir, metadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		manifestPath := sharedsnapshot.GetSegmentManifestPath(manifestDir, 1000)
+		manifestPath2 := sharedsnapshot.GetSegmentManifestPath(manifestDir, 1001)
+		neighborManifestDir, neighborMetadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 50001)
+		neighborManifestPath := sharedsnapshot.GetSegmentManifestPath(neighborManifestDir, 1000)
 		for _, file := range []string{manifestPath, manifestPath2, metadataPath, neighborManifestPath, neighborMetadataPath} {
 			require.NoError(t, cm.Write(ctx, file, []byte("data")))
 		}
@@ -5084,8 +5084,8 @@ func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T
 	defer gc.Close()
 	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
 	require.NoError(t, catalog.SaveSnapshot(ctx, info))
-	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
-	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	manifestDir, metadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := sharedsnapshot.GetSegmentManifestPath(manifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath} {
 		require.NoError(t, cm.Write(ctx, file, []byte("data")))
 	}
@@ -5129,8 +5129,8 @@ func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testin
 	defer gc.Close()
 	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
 	require.NoError(t, catalog.SaveSnapshot(ctx, info))
-	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
-	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	manifestDir, metadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := sharedsnapshot.GetSegmentManifestPath(manifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath} {
 		require.NoError(t, cm.Write(ctx, file, []byte("data")))
 	}
@@ -5196,10 +5196,10 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	}
 	require.NoError(t, catalog.SaveSnapshot(ctx, info))
 
-	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
-	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
-	neighborManifestDir, neighborMetadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
-	neighborManifestPath := snapshotstorage.GetSegmentManifestPath(neighborManifestDir, 1000)
+	manifestDir, metadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := sharedsnapshot.GetSegmentManifestPath(manifestDir, 1000)
+	neighborManifestDir, neighborMetadataPath := sharedsnapshot.GetSnapshotPaths(cm.RootPath(), 100, 50001)
+	neighborManifestPath := sharedsnapshot.GetSegmentManifestPath(neighborManifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath, neighborManifestPath, neighborMetadataPath} {
 		require.NoError(t, cm.Write(ctx, file, []byte("data")))
 	}

@@ -25,10 +25,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -166,22 +168,22 @@ func (e *snapshotExportExecutor) create(req *datapb.SnapshotExportCopyRequest, r
 
 func (e *snapshotExportExecutor) execute(ctx context.Context, t *snapshotExportExecution) error {
 	req := t.req
-	sourceConfig := snapshotstorage.ObjectStorageConfigFromIndexConfig(req.GetSourceStorageConfig())
+	sourceConfig := snapshotadapter.ObjectStorageConfigFromIndexConfig(req.GetSourceStorageConfig())
 	sourceConfig.SkipBucketCheck = true
 	sourceCM, err := storage.NewRemoteChunkManager(ctx, sourceConfig)
 	if err != nil {
 		return err
 	}
 	defer closeSnapshotExportClient(sourceCM)
-	resolved, err := snapshotstorage.ResolveForeignStorage(ctx, sourceConfig, snapshotstorage.DirectionExport, req.GetTargetUri(), req.GetExternalSpec())
+	resolved, err := snapshotadapter.ResolveForeignStorage(ctx, sourceConfig, snapshotstorage.DirectionExport, req.GetTargetUri(), req.GetExternalSpec())
 	if err != nil {
 		return err
 	}
 	defer closeSnapshotExportClient(resolved.ForeignCM)
 	execResolved := resolved
-	if sized, ok := resolved.Copier.(storage.SizedCrossBucketCopier); ok {
+	if resolved.TargetStore != nil {
 		copied := *resolved
-		copied.Copier = timeoutSnapshotExportCopier{copier: sized}
+		copied.TargetStore = timeoutSnapshotExportStore{ObjectStore: resolved.TargetStore}
 		execResolved = &copied
 	}
 	permits := e.copyPermits
@@ -203,7 +205,7 @@ func (e *snapshotExportExecutor) execute(ctx context.Context, t *snapshotExportE
 	return nil
 }
 
-func closeSnapshotExportClient(cm storage.ChunkManager) {
+func closeSnapshotExportClient(cm snapshotstorage.ChunkManager) {
 	if remote, ok := cm.(*storage.RemoteChunkManager); ok {
 		if closer, ok := remote.UnderlyingObjectStorage().(io.Closer); ok {
 			_ = closer.Close()
@@ -211,28 +213,17 @@ func closeSnapshotExportClient(cm storage.ChunkManager) {
 	}
 }
 
-// timeoutSnapshotExportCopier bounds each provider-managed export copy call
+// timeoutSnapshotExportStore bounds each provider-managed export copy call
 // with DataNodeCfg.ImportCopyObjectTimeout, matching snapshot Restore.
-type timeoutSnapshotExportCopier struct {
-	copier storage.SizedCrossBucketCopier
+type timeoutSnapshotExportStore struct {
+	objectstore.ObjectStore
 }
 
-func (c timeoutSnapshotExportCopier) CopyCrossBucket(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
+func (s timeoutSnapshotExportStore) Copy(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
 	timeout := Params.DataNodeCfg.ImportCopyObjectTimeout.GetAsDuration(time.Second)
 	copyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err := c.copier.CopyCrossBucket(copyCtx, srcBucket, srcObject, dstBucket, dstObject)
-	if ctxErr := copyCtx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-	return err
-}
-
-func (c timeoutSnapshotExportCopier) CopyCrossBucketAndGetSize(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) (int64, error) {
-	timeout := Params.DataNodeCfg.ImportCopyObjectTimeout.GetAsDuration(time.Second)
-	copyCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	size, err := c.copier.CopyCrossBucketAndGetSize(copyCtx, srcBucket, srcObject, dstBucket, dstObject)
+	size, err := s.ObjectStore.Copy(copyCtx, req)
 	if ctxErr := copyCtx.Err(); ctxErr != nil {
 		return 0, ctxErr
 	}
