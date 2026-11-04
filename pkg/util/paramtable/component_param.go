@@ -446,7 +446,6 @@ type commonConfig struct {
 	Stv2SplitByAvgSize                   ParamItem `refreshable:"true"`
 	Stv2SplitAvgSizeThreshold            ParamItem `refreshable:"true"`
 	UseLoonFFI                           ParamItem `refreshable:"true"`
-	EnableGrowingSourceFlush             ParamItem `refreshable:"false"`
 	EnableCollectionWithoutVector        ParamItem `refreshable:"true"`
 
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
@@ -1497,15 +1496,6 @@ Upgrade every node, and every cluster in a CDC topology, before selecting pbkdf2
 		Export:       true,
 	}
 	p.MaxWLockConditionalWaitTime.Init(base.mgr)
-
-	p.EnableGrowingSourceFlush = ParamItem{
-		Key:          "common.storage.enableGrowingSourceFlush",
-		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          "enable flushing growing segment payload from QueryNode growing source through StorageV3 manifest path",
-		Export:       true,
-	}
-	p.EnableGrowingSourceFlush.Init(base.mgr)
 
 	p.EnableCollectionWithoutVector = ParamItem{
 		Key:          "common.enableCollectionWithoutVector",
