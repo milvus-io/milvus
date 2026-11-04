@@ -203,8 +203,7 @@ ReadSidecars(bool use_async,
                    "disk vector sidecar {} exceeds BinarySet size",
                    name);
         const auto size = static_cast<int64_t>(bytes.size());
-        auto owner =
-            std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+        auto owner = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
         std::shared_ptr<uint8_t[]> data(owner, owner->data());
         entries.Append(name, std::move(data), size);
     }
@@ -482,8 +481,8 @@ OpenEngine(bool use_async,
         }
 
         auto config = params.knowhere_config;
-        auto sidecars = co_await ReadSidecars(
-            use_async, source, plan.sidecar_names);
+        auto sidecars =
+            co_await ReadSidecars(use_async, source, plan.sidecar_names);
         PrepareCommonLoadConfig(
             config, params, open_options, prefix, stream_backend, enable_mmap);
         if (plan.has_validity) {
