@@ -151,11 +151,38 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 
 	idempotency, insert := insertSummaryOf(msg)
 	var entry *streamingpb.TransformLogEntry
-	// Barriers only advance the consumer window; Summary stores Delete payloads,
-	// not payload-free BarrierEntries.
 	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
+		// Result extraction is header-only. Delete persistence still needs the
+		// compound body and must fail before either Summary fact is published.
+		decode := func(inner message.ImmutableMessage) error {
+			if inner.MessageType() != message.MessageTypeUpsert || inner.ReplicateHeader() != nil {
+				return nil
+			}
+			typed, err := message.AsImmutableUpsertMessageV2(inner)
+			if err != nil {
+				return err
+			}
+			_, err = typed.Body(ctx)
+			return err
+		}
+		var err error
+		if txn := message.AsImmutableTxnMessage(msg); txn != nil {
+			err = txn.RangeOver(decode)
+		} else {
+			err = decode(msg)
+		}
+		if err != nil {
+			m.mu.Lock()
+			failed := m.setTerminalErrorLocked(err)
+			m.mu.Unlock()
+			if failed {
+				m.reportTerminalError(ctx, err)
+			}
+			return
+		}
 		entry = messageutil.BuildTransformLogEntry(msg, messageutil.TransformEntryOption{})
 	}
+
 	m.mu.Lock()
 	if m.terminalErr != nil {
 		m.mu.Unlock()
@@ -265,7 +292,7 @@ func insertSummaryOf(msg message.ImmutableMessage) (
 // For a transaction it is REBUILT from the insert bodies rather than read off
 // the commit: the interceptor merges the per-body results in memory and hands
 // them to the window, and nothing stamps the merged value onto the CommitTxn
-// message, so the wire has only the per-body headers. Merging them in
+// message. Insert and Upsert headers carry these results. Merging them in
 // RangeOver order reproduces exactly what the interceptor built (both go
 // through MergeIdempotentInsertResults over the bodies in append order), which
 // is what makes a post-restart duplicate answer with the same primary keys the
@@ -282,27 +309,35 @@ func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertR
 			return nil, "", true
 		}
 		return result, string(message.IdempotencyKeyOf(msg)), true
+	case message.MessageTypeUpsert:
+		typed, err := message.AsImmutableUpsertMessageV2(msg)
+		if err != nil {
+			return nil, "", true
+		}
+		result := typed.Header().GetIdempotentResult()
+		if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
+			return nil, "", true
+		}
+		return result, string(message.IdempotencyKeyOf(msg)), true
 	case message.MessageTypeTxn:
 		txnMsg := message.AsImmutableTxnMessage(msg)
 		if txnMsg == nil {
 			return nil, "", false
 		}
 		var results []*messagespb.IdempotentInsertResult
-		hasInsert := false
+		hasInsert, missing := false, false
 		_ = txnMsg.RangeOver(func(sub message.ImmutableMessage) error {
-			if sub.MessageType() != message.MessageTypeInsert {
-				return nil
-			}
-			hasInsert = true
-			insertMsg, err := message.AsImmutableInsertMessageV1(sub)
-			if err != nil {
-				return nil
-			}
-			if result, ok := message.IdempotentInsertResultFromInsertHeader(insertMsg.Header()); ok {
+			result, _, fact := insertResultOf(sub)
+			hasInsert = hasInsert || fact
+			missing = missing || (fact && result == nil)
+			if result != nil {
 				results = append(results, result)
 			}
 			return nil
 		})
+		if missing {
+			return nil, "", hasInsert
+		}
 		commit := txnMsg.Commit()
 		key := string(message.IdempotencyKeyOf(commit))
 		// A pre-upgrade WAL may still carry a key that the live interceptor
