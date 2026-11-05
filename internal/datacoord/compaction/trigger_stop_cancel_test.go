@@ -63,6 +63,13 @@ func (r *recordingInspector) GetCompactionTasksNumBySignalID(int64) int         
 func (r *recordingInspector) getCompactionTasksNum(...compactionTaskFilter) int { return 0 }
 func (r *recordingInspector) checkAndSetSegmentStating(string, int64) bool      { return false }
 func (r *recordingInspector) isFull() bool                                      { return r.full }
+func (r *recordingInspector) getRemainingCapacity() int {
+	if r.full {
+		return 0
+	}
+	return -1
+}
+
 func (r *recordingInspector) GetCompactionInfo(context.Context, int64) *policy.CompactionInfo {
 	return nil
 }
