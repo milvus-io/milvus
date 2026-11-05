@@ -1343,6 +1343,7 @@ internaltls:
   serverKeyPath: configs/cert/server.key
   caPemPath: configs/cert/ca.pem
   sni: localhost # The server name indication (SNI) for internal TLS, should be the same as the name provided by the certificates ref: https://en.wikipedia.org/wiki/Server_Name_Indication
+  serverMode:  # Protocol accepted by internal grpc servers: tls, plain or mixed. Defaults to tls when common.security.internaltlsEnabled is true, plain otherwise. Use mixed to switch internal TLS on or off with rolling restarts
 
 common:
   cloud:

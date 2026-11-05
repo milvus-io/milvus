@@ -253,3 +253,50 @@ func TestInternalTLSParams(t *testing.T) {
 	assert.Equal(t, internalTLSCfg.InternalTLSCaPemPath.GetValue(), "/ca")
 	assert.Equal(t, internalTLSCfg.InternalTLSSNI.GetValue(), "localhost")
 }
+
+func TestInternalTLSServerModeDefaultsToPlainWhenTLSDisabled(t *testing.T) {
+	// Arrange
+	internalTLSCfg := givenInternalTLSConfig(map[string]string{"common.security.internaltlsEnabled": "false"})
+
+	// Act
+	serverMode := internalTLSCfg.GetServerMode()
+
+	// Assert
+	assert.Equal(t, InternalTLSServerModePlain, serverMode)
+}
+
+func TestInternalTLSServerModeDefaultsToTLSWhenTLSEnabled(t *testing.T) {
+	// Arrange
+	internalTLSCfg := givenInternalTLSConfig(map[string]string{"common.security.internaltlsEnabled": "true"})
+
+	// Act
+	serverMode := internalTLSCfg.GetServerMode()
+
+	// Assert
+	assert.Equal(t, InternalTLSServerModeTLS, serverMode)
+}
+
+func TestInternalTLSServerModeOverridesInternalTLSEnabled(t *testing.T) {
+	// Arrange
+	internalTLSCfg := givenInternalTLSConfig(map[string]string{
+		"common.security.internaltlsEnabled": "false",
+		"internaltls.serverMode":             InternalTLSServerModeMixed,
+	})
+
+	// Act
+	serverMode := internalTLSCfg.GetServerMode()
+
+	// Assert
+	assert.Equal(t, InternalTLSServerModeMixed, serverMode)
+}
+
+func givenInternalTLSConfig(settings map[string]string) *InternalTLSConfig {
+	base := ComponentParam{}
+	base.Init(NewBaseTable(SkipRemote(true)))
+	var internalTLSCfg InternalTLSConfig
+	internalTLSCfg.Init(base.baseTable)
+	for key, value := range settings {
+		base.Save(key, value)
+	}
+	return &internalTLSCfg
+}
