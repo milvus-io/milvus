@@ -263,7 +263,7 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 		bodyCnt = message.MustAsMutableCommitTxnMessageV2(msg).Header().BodyCnt
 		result = impl.txnInsertResultBuffers.BuildIfComplete(msg, bodyCnt)
 	} else {
-		result, resultErr = getInsertResultFromInsertMessage(msg)
+		result, resultErr = getInsertResultFromInsertMessage(ctx, msg)
 	}
 	// Inserts with client-assigned primary keys can have a nil result.
 	recordable := resultErr == nil && (!isCommit || result != nil)
@@ -303,7 +303,7 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 }
 
 func (impl *idempotencyInterceptor) appendReplicatedTxnBody(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	insertResult, err := getInsertResultFromInsertMessage(msg)
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		id, appendErr := append(ctx, msg)
 		if appendErr == nil {
@@ -337,7 +337,7 @@ func logIdempotencyDuplicateHit(ctx context.Context, vchannel string, key Idempo
 }
 
 func (impl *idempotencyInterceptor) appendSingleMessage(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	key, hasIdempotencyKey, err := getIdempotencyKey(msg, impl.config)
+	key, hasIdempotencyKey, err := getIdempotencyKey(ctx, msg, impl.config)
 	if err != nil {
 		return nil, err
 	}
@@ -354,9 +354,12 @@ func (impl *idempotencyInterceptor) appendIdempotentMessage(ctx context.Context,
 			return nil, status.NewUnrecoverableError("invalid Upsert envelope: %v", err)
 		}
 	}
-	insertResult, err := getInsertResultFromInsertMessage(msg)
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		return nil, err
+	}
+	if msg.MessageType() == message.MessageTypeUpsert && insertResult == nil {
+		return nil, status.NewInvalidArgument("keyed Upsert requires a complete request row mapping")
 	}
 	window := impl.cache.acquireWindow(msg.VChannel())
 	defer window.release()
@@ -531,7 +534,7 @@ func (impl *idempotencyInterceptor) appendTxnBegin(ctx context.Context, msg mess
 }
 
 func (impl *idempotencyInterceptor) appendTxnCommit(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	key, hasIdempotencyKey, err := getIdempotencyKey(msg, impl.config)
+	key, hasIdempotencyKey, err := getIdempotencyKey(ctx, msg, impl.config)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +556,7 @@ func (impl *idempotencyInterceptor) appendTxnRollback(ctx context.Context, msg m
 }
 
 func (impl *idempotencyInterceptor) appendTxnBody(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	insertResult, err := getInsertResultFromInsertMessage(msg)
+	insertResult, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
@@ -608,10 +611,10 @@ func idempotencyKeyOf(msg message.MutableMessage) IdempotencyKey {
 }
 
 // getIdempotencyKey reads and validates the key of a native write.
-func getIdempotencyKey(msg message.MutableMessage, config WindowConfig) (key IdempotencyKey, hasIdempotencyKey bool, err error) {
+func getIdempotencyKey(ctx context.Context, msg message.MutableMessage, config WindowConfig) (key IdempotencyKey, hasIdempotencyKey bool, err error) {
 	rawKey := idempotencyKeyOf(msg)
 	if rawKey == "" {
-		if err := rejectInsertResultWithoutKey(msg); err != nil {
+		if err := rejectInsertResultWithoutKey(ctx, msg); err != nil {
 			return "", false, err
 		}
 		return "", false, nil
@@ -626,8 +629,8 @@ func getIdempotencyKey(msg message.MutableMessage, config WindowConfig) (key Ide
 // halves of an idempotent insert travel together: an insert carrying a duplicate
 // insert result but no key would be appended outside the window, so its result
 // could never be served and a later retry would duplicate the rows.
-func rejectInsertResultWithoutKey(msg message.MutableMessage) error {
-	result, err := getInsertResultFromInsertMessage(msg)
+func rejectInsertResultWithoutKey(ctx context.Context, msg message.MutableMessage) error {
+	result, err := getInsertResultFromInsertMessage(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -646,7 +649,7 @@ func isTxnMessage(msg message.MutableMessage) bool {
 	}
 }
 
-func getInsertResultFromInsertMessage(msg message.MutableMessage) (*messagespb.IdempotentInsertResult, error) {
+func getInsertResultFromInsertMessage(ctx context.Context, msg message.MutableMessage) (*messagespb.IdempotentInsertResult, error) {
 	var result *messagespb.IdempotentInsertResult
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -660,7 +663,16 @@ func getInsertResultFromInsertMessage(msg message.MutableMessage) (*messagespb.I
 		if err != nil {
 			return nil, status.NewInvalidArgument("malformed Upsert message header")
 		}
-		result = typed.Header().GetIdempotentResult()
+		result, err = message.UpsertRetryResult(ctx, typed)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, message.ErrMalformedBody) {
+				return nil, status.NewInvalidArgument("malformed Upsert retry metadata")
+			}
+			return nil, err
+		}
 	default:
 		return nil, nil
 	}

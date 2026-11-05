@@ -149,20 +149,25 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		return
 	}
 
-	idempotency, insert := insertSummaryOf(msg)
+	idempotency, insert, resultErr := insertSummaryOf(ctx, msg)
+	if resultErr != nil {
+		m.mu.Lock()
+		failed := m.setTerminalErrorLocked(resultErr)
+		m.mu.Unlock()
+		if failed {
+			m.reportTerminalError(ctx, resultErr)
+		}
+		return
+	}
 	var entry *streamingpb.TransformLogEntry
 	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
-		// Result extraction is header-only. Delete persistence still needs the
-		// compound body and must fail before either Summary fact is published.
+		// Result and delete projections skip ordinary columns. Validate all
+		// explicit effects before publishing either Summary record.
 		decode := func(inner message.ImmutableMessage) error {
-			if inner.MessageType() != message.MessageTypeUpsert || inner.ReplicateHeader() != nil {
+			if inner.MessageType() != message.MessageTypeUpsert {
 				return nil
 			}
-			typed, err := message.AsImmutableUpsertMessageV2(inner)
-			if err != nil {
-				return err
-			}
-			_, err = typed.Body(ctx)
+			_, err := messageutil.DeleteRequests(ctx, inner)
 			return err
 		}
 		var err error
@@ -263,98 +268,101 @@ func stagedRecordSize(msg message.ImmutableMessage, record *stagedRecord) uint64
 
 // insertSummaryOf records every committed insert unit. Keyless writes retain
 // their WAL positions without acquiring an idempotency identity. Optional
-// results come from headers; recording an insert never decodes its Body.
-func insertSummaryOf(msg message.ImmutableMessage) (
-	*streamingpb.VChannelSummaryIdempotencyRecord,
-	*streamingpb.VChannelSummaryInsertRecord,
-) {
-	result, key, hasInsert := insertResultOf(msg)
-	if !hasInsert {
-		return nil, nil
+// Insert results come from headers; Upsert results use the metadata projection.
+func insertSummaryOf(ctx context.Context, msg message.ImmutableMessage) (*streamingpb.VChannelSummaryIdempotencyRecord, *streamingpb.VChannelSummaryInsertRecord, error) {
+	result, key, hasInsert, err := insertResultOf(ctx, msg)
+	if err != nil {
+		return nil, nil, err
 	}
+	if !hasInsert {
+		return nil, nil, nil
+	}
+
 	insert := &streamingpb.VChannelSummaryInsertRecord{
 		SourceMessageId:        messageIDProto(msg.MessageID()),
 		SourceTimetick:         msg.TimeTick(),
 		LastConfirmedMessageId: messageIDProto(msg.LastConfirmedMessageID()),
+	}
+	if result == nil && msg.MessageType() == message.MessageTypeTxn {
+		// Keep the write fact, but never restore a duplicate response from an
+		// incomplete transaction result.
+		key = ""
 	}
 	keys := &streamingpb.VChannelSummaryIdempotencyRecord{Key: key}
 	if result != nil {
 		insert.Ids = result.GetIds()
 		keys.RowOffsets = result.GetRowOffsets()
 	}
-	return keys, insert
+	return keys, insert, nil
 }
 
-// insertResultOf returns the insert result, the key eligible for recovery,
-// and whether the message contains committed inserts. A replicated write restores the result
-// the source cluster stamped; missing results do not erase the write fact.
+// insertResultOf reports whether the message contains committed inserts and
+// returns their optional result and recoverable key, including replicated writes.
+// Missing results do not erase the write fact.
 //
 // For a transaction it is REBUILT from the insert bodies rather than read off
 // the commit: the interceptor merges the per-body results in memory and hands
 // them to the window, and nothing stamps the merged value onto the CommitTxn
-// message. Insert and Upsert headers carry these results. Merging them in
+// message. Insert headers and Upsert PK/mapping carry these results. Merging them in
 // RangeOver order reproduces exactly what the interceptor built (both go
 // through MergeIdempotentInsertResults over the bodies in append order), which
 // is what makes a post-restart duplicate answer with the same primary keys the
 // first attempt returned.
-func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, string, bool) {
+func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, string, bool, error) {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		insertMsg, err := message.AsImmutableInsertMessageV1(msg)
+		typed, err := message.AsImmutableInsertMessageV1(msg)
 		if err != nil {
-			return nil, "", true
-		}
-		result, _ := message.IdempotentInsertResultFromInsertHeader(insertMsg.Header())
-		if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
-			return nil, "", true
-		}
-		return result, string(message.IdempotencyKeyOf(msg)), true
-	case message.MessageTypeUpsert:
-		typed, err := message.AsImmutableUpsertMessageV2(msg)
-		if err != nil {
-			return nil, "", true
+			return nil, "", true, nil
 		}
 		result := typed.Header().GetIdempotentResult()
 		if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
-			return nil, "", true
+			return nil, "", true, nil
 		}
-		return result, string(message.IdempotencyKeyOf(msg)), true
+		return result, string(message.IdempotencyKeyOf(msg)), true, nil
+	case message.MessageTypeUpsert:
+		result, err := message.UpsertRetryResult(ctx, msg)
+		return result, string(message.IdempotencyKeyOf(msg)), true, err
 	case message.MessageTypeTxn:
-		txnMsg := message.AsImmutableTxnMessage(msg)
-		if txnMsg == nil {
-			return nil, "", false
+		txn := message.AsImmutableTxnMessage(msg)
+		if txn == nil {
+			return nil, "", false, nil
 		}
 		var results []*messagespb.IdempotentInsertResult
 		hasInsert, missing := false, false
-		_ = txnMsg.RangeOver(func(sub message.ImmutableMessage) error {
-			result, _, fact := insertResultOf(sub)
-			hasInsert = hasInsert || fact
-			missing = missing || (fact && result == nil)
+		err := txn.RangeOver(func(body message.ImmutableMessage) error {
+			result, _, insert, err := insertResultOf(ctx, body)
+			if err != nil {
+				return err
+			}
+			hasInsert = hasInsert || insert
+			missing = missing || (insert && result == nil)
 			if result != nil {
 				results = append(results, result)
 			}
 			return nil
 		})
-		if missing {
-			return nil, "", hasInsert
+		if err != nil {
+			return nil, "", hasInsert, err
 		}
-		commit := txnMsg.Commit()
+		if missing {
+			return nil, "", hasInsert, nil
+		}
+		commit := txn.Commit()
 		key := string(message.IdempotencyKeyOf(commit))
-		// A pre-upgrade WAL may still carry a key that the live interceptor
-		// would strip today. Never restore partial primary keys for that write.
 		if key != "" && commit.ReplicateHeader() != nil {
 			bodyCnt := message.MustAsImmutableCommitTxnMessageV2(commit).Header().BodyCnt
-			if bodyCnt == 0 || uint64(len(results)) != bodyCnt || txnMsg.Size() != len(results) {
-				return nil, "", hasInsert
+			if bodyCnt == 0 || uint64(len(results)) != bodyCnt || txn.Size() != len(results) {
+				return nil, "", hasInsert, nil
 			}
 		}
 		merged, _, err := message.MergeIdempotentInsertResults(results...)
 		if err != nil || merged == nil {
-			return nil, "", hasInsert
+			return nil, "", hasInsert, err
 		}
-		return merged, key, hasInsert
+		return merged, key, hasInsert, nil
 	default:
-		return nil, "", false
+		return nil, "", false, nil
 	}
 }
 

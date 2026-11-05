@@ -1097,7 +1097,8 @@ func TestStagedRecordSizeChargesTheRecordNotTheMessage(t *testing.T) {
 	// orders of magnitude too early.
 	vchannel := "by-dev-rootcoord-dml_0_40451v0"
 	msg := newTestIdempotentInsertMessage(t, vchannel, 100, "key-a", []int64{1, 2}, []uint32{0, 1})
-	keys, insert := insertSummaryOf(msg)
+	keys, insert, err := insertSummaryOf(context.Background(), msg)
+	require.NoError(t, err)
 	require.NotNil(t, insert)
 
 	record := &stagedRecord{idempotency: keys, insert: insert}
