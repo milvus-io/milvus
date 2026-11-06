@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -88,6 +89,74 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 			require.NoError(t, catalog.AlterSegments(ctx, []*datapb.SegmentInfo{input, target}, metastore.BinlogsIncrement{Segment: target}))
 			require.EqualValues(t, 200, read(target).GetTransformStartAfterTimetick())
 			require.Equal(t, commonpb.SegmentState_Dropped, read(input).GetState())
+		})
+	}
+}
+
+func TestL0PublicationRetiresInputsAfterEveryV3Target(t *testing.T) {
+	for _, failureAt := range []int{1, 2, 3, 4, 0} {
+		t.Run(strconv.Itoa(failureAt), func(t *testing.T) {
+			mockey.PatchConvey("all manifest pointers precede every input retirement", t, func() {
+				ctx := t.Context()
+				kv := newCatalogCompactionTargetMemoryKV()
+				catalog := NewCatalog(kv, "", "")
+				targets := []*datapb.SegmentInfo{
+					{ID: 20, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, ManifestPath: "old-20"},
+					{ID: 30, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, ManifestPath: "old-30"},
+				}
+				inputs := []*datapb.SegmentInfo{
+					{ID: 10, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed},
+					{ID: 11, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed},
+				}
+				segments := append(inputs, targets...)
+				for _, segment := range segments {
+					require.NoError(t, catalog.AddSegment(ctx, segment))
+				}
+				for _, target := range targets {
+					target.ManifestPath = "new-" + strconv.FormatInt(target.ID, 10)
+				}
+				for _, input := range inputs {
+					input.State, input.Compacted = commonpb.SegmentState_Dropped, true
+				}
+				mockey.Mock(mockey.GetMethod(kv, "MaxTxnOps")).Return(1).Build()
+				writes := 0
+				failure := merr.WrapErrServiceUnavailableMsg("injected manifest publication failure")
+				write := mockey.Mock((*memkv.MemoryKV).MultiSave).To(func(_ *memkv.MemoryKV, ctx context.Context, values map[string]string) error {
+					writes++
+					if writes == failureAt {
+						return failure
+					}
+					for key, value := range values {
+						require.NoError(t, kv.Save(ctx, key, value))
+					}
+					return nil
+				}).Build()
+				err := catalog.AlterSegments(ctx, segments)
+				if failureAt == 0 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, failure)
+				}
+				read := func(id int64) *datapb.SegmentInfo {
+					data, err := kv.Load(ctx, buildSegmentPath(100, 1, id))
+					require.NoError(t, err)
+					segment := &datapb.SegmentInfo{}
+					require.NoError(t, proto.Unmarshal([]byte(data), segment))
+					return segment
+				}
+				for _, input := range inputs {
+					if read(input.ID).GetCompacted() {
+						for _, target := range targets {
+							require.Equal(t, target.ManifestPath, read(target.ID).GetManifestPath())
+						}
+					}
+				}
+				write.UnPatch()
+				require.NoError(t, catalog.AlterSegments(ctx, segments))
+				for _, input := range inputs {
+					require.True(t, read(input.ID).GetCompacted())
+				}
+			})
 		})
 	}
 }

@@ -60,11 +60,15 @@ func (m *CollectionManager) GetCollectionSchema(ctx context.Context, collectionI
 }
 
 // GetCollectionInfo returns RootCoord's view of a Created collection, with a
-// miss or a Dropping collection reported as ErrCollectionNotFound, as the
-// public describe does. The returned info is shared and must not be
+// miss or a Dropping collection reported as ErrCollectionNotFound. Restoring
+// is retriable so a following replicated Load cannot be acknowledged as a drop.
+// The returned info is shared and must not be
 // modified.
 func (m *CollectionManager) GetCollectionInfo(collectionID typeutil.UniqueID) (*metacache.CollectionInfo, error) {
 	info, _ := m.metaView.GetCollection(collectionID)
+	if info.IsRestoring() {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d is being restored", collectionID)
+	}
 	if !info.IsCreated() {
 		return nil, merr.WrapErrCollectionNotFound(collectionID)
 	}

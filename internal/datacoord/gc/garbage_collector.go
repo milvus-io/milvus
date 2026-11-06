@@ -1655,7 +1655,8 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 		}
 		// A Dropping collection counts as dropped here: its checkpoints go as
 		// soon as GcConfirm sees its segment meta removed.
-		if gc.Meta.GetCollection(collectionID).IsCreated() {
+		collection := gc.Meta.GetCollection(collectionID)
+		if collection.IsCreated() || collection.IsRestoring() {
 			skippedCnt++
 			continue
 		}
@@ -3237,40 +3238,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 			)
 
 			gc.ackSignal(signal)
-			// Compute paths from collection_id + snapshot_id
-			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
-				gc.Option.Cli.RootPath(),
-				snap.GetCollectionId(),
-				snap.GetId(),
-			)
-
-			snapshotLog.Info(ctx, "cleaning up pending snapshot",
-				mlog.String("manifestDir", manifestDir),
-				mlog.String("metadataPath", metadataPath))
-
-			// Delete manifest directory using RemoveWithPrefix (no list needed)
-			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
+			cleaned, err := gc.recyclePendingSnapshot(ctx, snap)
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to clean pending snapshot, retry next cycle", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot metadata file", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
-				continue
+			if cleaned {
+				snapshotLog.Info(ctx, "successfully cleaned up pending snapshot")
+				cleanedCount++
 			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupPendingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop pending snapshot from catalog", mlog.Err(err))
-				continue
-			}
-
-			snapshotLog.Info(ctx, "successfully cleaned up pending snapshot")
-			cleanedCount++
 		}
 
 		log.Info(ctx, "pending snapshots cleanup completed",
@@ -3361,7 +3337,8 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			// Step 2: if the collection was dropped, cascade-delete orphan
 			// snapshots. A Dropping collection counts as dropped.
-			if gc.Meta.GetCollection(collectionID).IsCreated() {
+			collection := gc.Meta.GetCollection(collectionID)
+			if collection.IsCreated() || collection.IsRestoring() {
 				// Collection still exists, not an orphan — expired pins already reaped above.
 				continue
 			}
@@ -3393,4 +3370,11 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 	}
 
 	metrics.GarbageCollectorRunCount.WithLabelValues(paramtable.GetStringNodeID()).Add(1)
+}
+
+// A creation retry may have published the same ID since the Pending scan.
+// Hold its publication lock through object and catalog deletion; a later retry
+// then writes a complete new bundle after cleanup rather than racing deletion.
+func (gc *GarbageCollector) recyclePendingSnapshot(ctx context.Context, info *datapb.SnapshotInfo) (bool, error) {
+	return gc.Option.SnapshotMeta.CleanupPendingSnapshotFiles(ctx, info, gc.Option.Cli)
 }

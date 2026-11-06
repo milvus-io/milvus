@@ -935,9 +935,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
-	// Collections come from RootCoord's MetaTable through the shared
-	// CollectionSource. Recover DataViews for live collections only, as the
-	// ShowCollections walk this replaced did.
 	// Resolve interrupted group writes before RecoverManager projects any
 	// SegmentMeta or starts its asynchronous recompute worker.
 	if err := meta.RetrySegmentChangeRecovery(s.ctx, func() error {
@@ -946,7 +943,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
-	collections := recoveredMeta.GetCollections()
+	// Restoring collections retain their WAL/DataView origin
+	// through recovery even though they are not publicly available yet.
+	collections := lo.Filter(recoveredMeta.GetAllCollections(), func(c *meta.CollectionInfo, _ int) bool {
+		return c.IsCreated() || c.IsRestoring()
+	})
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
 		return c.ID, c.VChannelNames

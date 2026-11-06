@@ -30,6 +30,7 @@ import (
 
 // SnapshotSource is the snapshot metadata that copy-segment code reads and unpins.
 type SnapshotSource interface {
+	ReadSnapshotDataByID(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool, snapshotID int64) (*snapshotstorage.SnapshotData, error)
 	// ReadSnapshotData reads the snapshot data of a named snapshot of a collection from object storage.
 	ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error)
 	// ReadExternalSnapshotDataWithChunkManager reads the snapshot data at an external location through the given chunk manager.
@@ -46,7 +47,7 @@ type SnapshotSource interface {
 }
 
 func IsPermanentSnapshotError(err error) bool {
-	return errors.Is(err, merr.ErrDataIntegrity) ||
+	return errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrSnapshotNotFound) ||
 		merr.GetErrorType(err) == merr.InputError ||
 		merr.IsNonRetryableErr(err)
 }
