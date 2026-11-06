@@ -52,7 +52,7 @@ import (
 // STATE TRANSITIONS:
 // 1. Pending → Executing: Create tasks by grouping segment ID mappings
 // 2. Executing → Completed: All tasks completed, update segments to Flushed
-// 3. Executing → Failed: Any task failed or job timeout
+// 3. Executing → Failed: Permanent task failure, or legacy job timeout
 // 4. Completed/Failed → GC: Remove job and tasks after retention period
 //
 // TASK CREATION:
@@ -358,6 +358,13 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 
 	if job.(*Job).GetCreatesCollection() && len(job.GetIdMappings()) > 0 {
 		if err := c.registerRestoreSegments(job); err != nil {
+			if IsPermanentSnapshotError(err) {
+				if saveErr := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
+					UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed), UpdateCopyJobReason(err.Error())); saveErr != nil {
+					log.Warn(c.Ctx, "failed to persist permanent restore registration failure", mlog.Err(saveErr))
+				}
+				return
+			}
 			log.Warn(c.Ctx, "retrying restored segment registration", mlog.Err(err))
 			return
 		}
@@ -826,12 +833,8 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 // Job Timeout and Garbage Collection
 // ============================================================================
 
-// tryTimeoutJob checks if job has exceeded timeout and marks it as failed.
-//
-// Only applies to non-terminal jobs (Pending/Executing).
-// Timeout prevents jobs from running indefinitely due to stuck tasks.
-//
-// Timeout is set when job is created based on configuration.
+// tryTimeoutJob expires legacy restore jobs in Pending/Executing states.
+// New collection-creating Restore DDL uses forward retry without a deadline.
 func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
 	job = c.CopyMeta.GetJob(c.Ctx, job.GetJobId())
 	if job == nil {
@@ -847,8 +850,10 @@ func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
 		return
 	}
 
-	if job.(*Job).GetCreatesCollection() && allRestoreSegmentsCopied(job, c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())) {
-		return // Only idempotent metadata publication remains.
+	if job.(*Job).GetCreatesCollection() {
+		// A durable Restore DDL uses forward retry, including its copy phase.
+		// Elapsed time alone does not establish an unrecoverable failure.
+		return
 	}
 	timeoutTime := tsoutil.PhysicalTime(job.GetTimeoutTs())
 	if job.GetTimeoutTs() == 0 || time.Now().Before(timeoutTime) {

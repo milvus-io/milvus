@@ -26,12 +26,16 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	dcindex "github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -52,11 +56,28 @@ type RestoreCollectionManager interface {
 type restorePublication struct {
 	starts            map[string]uint64
 	createsCollection bool
+	replicated        bool
+	snapshotID        int64
 }
 
 func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *snapshotstorage.SnapshotData, name string, sourceID int64, target, db string, pinID int64, external bool, location, spec string) (int64, error) {
-	b, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(db), message.NewExclusiveCollectionNameResourceKey(db, target))
+	if err := validateRestoreSnapshotRecipe(snapshot); err != nil {
+		return 0, err
+	}
+	if external {
+		if _, err := copysegment.DeriveSnapshotSourceRootURI(location, snapshot.Layout); err != nil {
+			return 0, err
+		}
+	}
+
+	keys := []message.ResourceKey{
+		message.NewSharedDBNameResourceKey(db), message.NewExclusiveCollectionNameResourceKey(db, target),
+	}
+	if !external {
+		// Order source acquisition after CreateSnapshot and before DropSnapshot.
+		keys = append(keys, message.NewSharedSnapshotNameResourceKey(sourceID, name))
+	}
+	b, err := broadcast.StartBroadcastWithResourceKeys(ctx, keys...)
 	if err != nil {
 		return 0, err
 	}
@@ -106,6 +127,7 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 	header := &message.RestoreSnapshotMessageHeader{
 		SnapshotName: name, CollectionId: collectionID, JobId: jobID,
 		SourceCollectionId: sourceID, PinId: pinID, External: external, SnapshotS3Location: location, ExternalSpec: spec,
+		SnapshotId: snapshot.SnapshotInfo.GetId(),
 	}
 	if external {
 		header.SnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshot)
@@ -114,7 +136,7 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 		}
 	}
 	msg := message.NewRestoreSnapshotMessageBuilderV2().WithHeader(header).WithBody(body).
-		WithUnreplicable().WithBroadcast(body.GetCollection().GetVirtualChannelNames(), message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+		WithBroadcast(body.GetCollection().GetVirtualChannelNames(), message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
 	_, err = b.Broadcast(ctx, msg)
 	if err != nil && broadcaster.IsBroadcastTaskNotCreated(err) {
 		return 0, err
@@ -143,6 +165,44 @@ func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.Br
 	h := result.Message.Header()
 	_, err := sm.restoreData(ctx, h.GetSourceCollectionId(), h.GetSnapshotName(), h.GetSnapshotS3Location(), h.GetCollectionId(),
 		h.GetJobId(), h.GetPinId(), h.GetExternal(), h.GetExternalSpec(), h.GetSnapshotFingerprint(),
-		&restorePublication{starts: starts, createsCollection: true})
+		&restorePublication{starts: starts, createsCollection: true, replicated: result.Message.ReplicateHeader() != nil, snapshotID: h.GetSnapshotId()})
 	return err
+}
+
+// Check the already loaded recipe before reserving IDs or broadcasting DDL.
+// This uses only snapshot metadata; file copying and manifest I/O stay async.
+func validateRestoreSnapshotRecipe(snapshot *snapshotstorage.SnapshotData) error {
+	partitions := make(map[int64]struct{}, len(snapshot.Collection.GetPartitions()))
+	for _, id := range snapshot.Collection.GetPartitions() {
+		if _, exists := partitions[id]; exists {
+			return merr.WrapErrDataIntegrityMsg("snapshot has duplicate partition ID %d", id)
+		}
+		partitions[id] = struct{}{}
+	}
+	if len(snapshot.Segments) == 0 {
+		return nil
+	}
+	channels := make(map[string]struct{}, len(snapshot.Collection.GetVirtualChannelNames()))
+	for _, channel := range snapshot.Collection.GetVirtualChannelNames() {
+		if _, exists := channels[channel]; exists || channel == "" {
+			return merr.WrapErrDataIntegrityMsg("snapshot has invalid or duplicate channel %q", channel)
+		}
+		channels[channel] = struct{}{}
+	}
+	if snapshot.Collection.GetNumShards() > 0 && int64(len(channels)) != snapshot.Collection.GetNumShards() {
+		return merr.WrapErrDataIntegrityMsg("snapshot shard count %d does not match its %d channels", snapshot.Collection.GetNumShards(), len(channels))
+	}
+	for _, segment := range snapshot.Segments {
+		if _, exists := partitions[segment.GetPartitionId()]; !exists && segment.GetSegmentLevel() != datapb.SegmentLevel_L0 {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment %d has unknown partition %d", segment.GetSegmentId(), segment.GetPartitionId())
+		}
+		if _, exists := channels[segment.GetChannelName()]; !exists {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment %d has unknown channel %q", segment.GetSegmentId(), segment.GetChannelName())
+		}
+		hasManifest := segment.GetStorageVersion() >= storage.StorageV3 && segment.GetManifestPath() != ""
+		if len(segment.GetBinlogs()) == 0 && len(segment.GetDeltalogs()) == 0 && !hasManifest {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment %d has no insert/delete data", segment.GetSegmentId())
+		}
+	}
+	return nil
 }
