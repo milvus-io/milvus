@@ -161,7 +161,7 @@ func (s *ackCallbackScheduler) triggerAckCallback() {
 	pendingTasks := make([]*broadcastTask, 0, len(s.pendingAckedTasks))
 	// An earlier task may be blocked on just one of its keys. Reserve its
 	// other conflicting keys for this pass too, or a later callback can
-	// overtake it.
+	// overtake it (for example, Restore can pass a blocked CreateSnapshot).
 	blockedKeys := make(map[resourceLockKey]bool) // whether a pending writer needs the key
 	for _, task := range s.pendingAckedTasks {
 		if task.IsForcePromoteMessage() {

@@ -267,30 +267,25 @@ collection and row checks use `MilvusClient`.
 | File | Contracts checked |
 | --- | --- |
 | `test_api_mutations.py` | Add/drop scalar and struct fields; function/output-index lifecycle; rejected legacy Function calls; truncate; partial update; field/index properties; secondary write rejection; FlushAll |
-| `test_api_boundaries.py` | Eight unimplemented RPCs on both roles; snapshot local lifecycle; primary-only snapshot/manifest calls; complete primary restore, secondary destination absence and continued source DML replication |
+| `test_api_boundaries.py` | Eight unimplemented RPCs on both roles; replicated snapshot lifecycle and identity; primary-only snapshot/manifest admission; restored data/DDL IDs, deletes, partitions, continued DML and chained restore |
 | `test_api_control.py` | RestoreRBAC, AlterRole, restored credentials and effective permissions; phrase slop; local heartbeat/telemetry/client commands |
-| `test_api_storage.py` | Replicated file-resource registration/removal and rejected secondary mutations; local external refresh across two rounds and secondary rejection without side effects; snapshot export/state and local external restore |
+| `test_api_storage.py` | Replicated file-resource registration/removal and rejected secondary mutations; local external refresh across two rounds and secondary rejection without side effects; snapshot export/state and replicated external restore data/identity |
 | `test_import_2pc.py` | Manual import commit/abort, rejected auto-commit without visible rows, and subsequent successful imports |
 | `test_resource_group.py` | Actual create/update/drop/transfer calls, with local/replicated-state assertions |
 
-On current master, CreateSnapshot, DropSnapshot, RestoreSnapshot and
-RestoreExternalSnapshot messages are explicitly unreplicable. Snapshot creation
-and deletion remain local. Both restore cases verify the primary destination's
-field definitions, index definition and exact rows, then verify that the
-destination and corresponding restore job remain absent on the secondary after
-a control-channel barrier. Destination creation and its indexes belong to the
-same unreplicable restore recipe; the secondary must not contain an empty copy.
+CreateSnapshot and new RestoreSnapshot/RestoreExternalSnapshot creation recipes
+replicate. Tests compare SnapshotID from the published metadata object key,
+Restore JobID, CollectionID, Partition IDs and Index IDs on both clusters, together
+with complete restored rows and continued DML. Physical segment and compaction
+layouts remain local. DropSnapshot also replicates, including same-name reuse;
+API pin/unpin leases remain local. Snapshot export jobs and external refresh
+tasks remain local. The external-refresh boundary checks still require no
+secondary refresh job or refreshed rows after a control-channel barrier.
 
-Subsequent writes target the original, independently replicated collection and
-must reach the secondary. This checks that local restore does not interrupt
-existing CDC; it does not establish replication of writes to the restored
-destination. Ordinary collection and index DDL still replicate independently.
-RefreshExternalCollection has its own local-data boundary tests.
-
-These assertions document the current implementation boundary, not complete
-snapshot CDC support. Revisit them when snapshot replication work such as
-[PR #54997](https://github.com/milvus-io/milvus/pull/54997) lands, alongside positive
-coverage for replicated snapshot lifecycle and restored-destination writes.
+Upgrade both coordinators and the receiving replication path before using the
+new snapshot contract. Historical WAL records marked `_ur` remain skipped;
+these tests create their snapshots after topology setup rather than assuming
+old local snapshots were copied by an upgrade.
 
 Run from `tests/python_client` with the repository virtual environment active:
 
@@ -327,7 +322,7 @@ CChannel progress barrier. This barrier does not prove progress on every data
 channel; data cases additionally wait for exact row contents.
 
 Supported replication cases require complete business data on the secondary.
-Local restore and refresh cases instead verify the documented nonreplication
-boundary and continued CDC progress. Collection/format checks do not establish
+Local refresh cases verify the documented nonreplication boundary and continued
+CDC progress. Collection/format checks do not establish
 an E2E pass, and adding these files does not by itself verify a recurring
 Jenkins selection.

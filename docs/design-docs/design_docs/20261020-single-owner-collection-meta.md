@@ -194,8 +194,11 @@ GenSnapshot copies what it writes into a snapshot.
 VChannelNames, Properties, DatabaseName, DatabaseID, StartPositions,
 CreatedAt). It gains:
 
-- `State` (Created or Dropping), so a reader can tell a dropping
-  collection from a live one.
+- `State` (Created, Restoring or Dropping). Restoring stays distinct from
+  Dropping: its DataViews and channel checkpoints remain owned during recovery
+  and GC. Public/admission reads still require Created. Restore completion
+  publishes Created and notifies collection-added consumers after releasing
+  `ddLock`; replay does not repeat that transition.
 - `Partitions` lists only Created partitions, and a new
   `DroppingPartitions` lists the Dropping ones, until RemovePartition
   removes them. A DropPartition ack therefore moves the ID from one
@@ -283,7 +286,7 @@ Rules:
   `garbage_collector.go` treat a Dropping collection as not found
   today, and GC runs `GcConfirm`, channel-checkpoint cleanup and
   orphan-snapshot cleanup on that. With B they become
-  "present in the view and `State == Created`". A presence-only check
+  "present in the view and `State == Created` or `State == Restoring`". A presence-only check
   would postpone those steps until after `RemoveCollection` instead of
   running them during the Dropping window. It would not block
   `RemoveCollection`: the sweeper's `GcConfirm` checks only that the
@@ -439,7 +442,8 @@ each one off.
 GC's `HasCollection` checks need care, because GC reclaims data on a
 negative answer. Today's `HasCollection` is negative for a Dropping
 collection (RC's public describe, `allowUnavailable=false`). The
-replacement is "in the view and `State == Created`", not presence (see
+replacement retains Created and Restoring, but not Dropping, rather than
+using presence alone (see
 "Lifetime and drop semantics"). M1.8 adds a test per GC call site
 that a Dropping collection gets the same answer as today.
 

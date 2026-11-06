@@ -103,3 +103,13 @@ func TestCollectionManager_GetCollectionLoadInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoringCollectionRemainsRetriable(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	manager := NewCollectionManager(nil, store)
+	store.PutCollection(&metacache.CollectionInfo{ID: 1000, State: etcdpb.CollectionState_CollectionRestoring})
+	for range 3 {
+		_, err := manager.GetCollectionInfo(1000)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+	}
+}

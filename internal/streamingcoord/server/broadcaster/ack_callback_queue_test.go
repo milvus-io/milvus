@@ -115,6 +115,8 @@ func TestAckQueueBlockedDependenciesCannotBeOvertaken(t *testing.T) {
 		first := s.rkLocker.Lock(key("collection"))
 		var release sync.Once
 		defer release.Do(first.Unlock)
+		// Load holds collection. Snapshot waits for collection + snapshot;
+		// Restore waits for snapshot + target. Its successor also waits on target.
 		s.pendingAckedTasks = []*broadcastTask{
 			{msg: createNewBroadcastMsg([]string{"p0_vcchan"}, key("collection"), key("snapshot")).WithBroadcastID(1)},
 			{msg: createNewBroadcastMsg([]string{"p0_vcchan"}, key("snapshot"), key("target")).WithBroadcastID(2)},
@@ -168,7 +170,7 @@ func TestAckQueuePendingReadersKeepCompatibleConcurrency(t *testing.T) {
 					return nil
 				}).Build()
 				blocked := message.NewExclusiveCollectionNameResourceKey("db", "collection")
-				firstKey := message.NewExclusiveCollectionNameResourceKey("db", "other")
+				firstKey := message.NewExclusiveSnapshotNameResourceKey(100, "snapshot")
 				firstKey.Shared = tc.firstShared
 				nextKey := firstKey
 				nextKey.Shared = tc.nextShared
