@@ -321,7 +321,7 @@ func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*message
 		}
 		return result, string(message.IdempotencyKeyOf(msg)), true, nil
 	case message.MessageTypeUpsert:
-		result, err := message.UpsertRetryResult(ctx, msg)
+		result, err := message.BuildUpsertResult(ctx, msg)
 		return result, string(message.IdempotencyKeyOf(msg)), true, err
 	case message.MessageTypeTxn:
 		txn := message.AsImmutableTxnMessage(msg)
