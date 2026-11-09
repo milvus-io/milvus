@@ -268,7 +268,7 @@ func stagedRecordSize(msg message.ImmutableMessage, record *stagedRecord) uint64
 
 // insertSummaryOf records every committed insert unit. Keyless writes retain
 // their WAL positions without acquiring an idempotency identity. Optional
-// Insert results come from headers; Upsert results use the metadata projection.
+// Insert V1 results come from headers; new-format results use the row projection.
 func insertSummaryOf(ctx context.Context, msg message.ImmutableMessage) (*streamingpb.VChannelSummaryIdempotencyRecord, *streamingpb.VChannelSummaryInsertRecord, error) {
 	result, key, hasInsert, err := insertResultOf(ctx, msg)
 	if err != nil {
@@ -311,17 +311,25 @@ func insertSummaryOf(ctx context.Context, msg message.ImmutableMessage) (*stream
 func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, string, bool, error) {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		typed, err := message.AsImmutableInsertMessageV1(msg)
-		if err != nil {
-			return nil, "", true, nil
+		switch msg.Version() {
+		case message.VersionOld, message.VersionV1:
+			typed, err := message.AsImmutableInsertMessageV1(msg)
+			if err != nil {
+				return nil, "", true, nil
+			}
+			result := typed.Header().GetIdempotentResult()
+			if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
+				return nil, "", true, nil
+			}
+			return result, string(message.IdempotencyKeyOf(msg)), true, nil
+		case message.VersionV2:
+			result, err := message.BuildInsertOrUpsertResult(ctx, msg)
+			return result, string(message.IdempotencyKeyOf(msg)), true, err
+		default:
+			panic("unexpected Insert message version")
 		}
-		result := typed.Header().GetIdempotentResult()
-		if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
-			return nil, "", true, nil
-		}
-		return result, string(message.IdempotencyKeyOf(msg)), true, nil
 	case message.MessageTypeUpsert:
-		result, err := message.BuildUpsertResult(ctx, msg)
+		result, err := message.BuildInsertOrUpsertResult(ctx, msg)
 		return result, string(message.IdempotencyKeyOf(msg)), true, err
 	case message.MessageTypeTxn:
 		txn := message.AsImmutableTxnMessage(msg)

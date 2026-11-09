@@ -275,9 +275,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 }
 
 // appendWithOptionalChunking appends a logical message, splitting it into WAL
-// records only when streaming.splitChunkSN is enabled. During a rolling
-// upgrade, proxy.splitChunk stays enabled until every StreamingNode has been
-// upgraded and observed streaming.splitChunkSN=true.
+// records when the payload exceeds the selected backend's payload budget.
 //
 // The timetick durability barrier does not depend on record adjacency: a
 // TimeTick(T) message is only published after every message with ts <= T has
@@ -288,7 +286,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
-	if msg.MessageType() == message.MessageTypeAlterWAL || !paramtable.Get().StreamingCfg.SplitChunkSN.GetAsBool() {
+	if msg.MessageType() == message.MessageTypeAlterWAL {
 		return w.appendOne(ctx, msg)
 	}
 
