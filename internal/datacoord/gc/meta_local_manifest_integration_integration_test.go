@@ -80,7 +80,7 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 	// Segment GC and partition-level LOB GC may reclaim the canonical files.
 	removePool := conc.NewPool[struct{}](1)
 	t.Cleanup(removePool.Release)
-	gc := &GarbageCollector{Option: GcOption{Cli: f.Cm, RemoveObjectPool: removePool}}
+	gc := &GarbageCollector{Meta: mt, Option: GcOption{Cli: f.Cm, RemoveObjectPool: removePool}}
 	dropped := proto.Clone(f.Segment).(*datapb.SegmentInfo)
 	dropped.State = commonpb.SegmentState_Dropped
 	for range 2 {

@@ -67,6 +67,7 @@ func (c *Callbacks) RegisterIndexCallbacks() {
 }
 
 func (c *Callbacks) RegisterSnapshotCallbacks() {
+	registry.RegisterCreateSnapshotV2AckOnceMetaCallback(c.CreateSnapshotV2AckOnceCallback)
 	registry.RegisterCreateSnapshotV2AckCallback(c.CreateSnapshotV2AckCallback)
 	registry.RegisterDropSnapshotV2AckCallback(c.DropSnapshotV2AckCallback)
 	registry.RegisterRestoreSnapshotV2AckCallback(c.RestoreSnapshotV2AckCallback)

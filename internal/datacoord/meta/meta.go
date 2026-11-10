@@ -3741,12 +3741,16 @@ func (m *Meta) GetSegmentsMetrics(collectionID int64) []*metricsinfo.Segment {
 }
 
 func (m *Meta) DropSegmentsOfPartition(ctx context.Context, partitionIDs []int64) error {
+	return m.DropPartitionSegmentsInChannel(ctx, "", partitionIDs)
+}
+
+func (m *Meta) DropPartitionSegmentsInChannel(ctx context.Context, channel string, partitionIDs []int64) error {
 	locks := newSegmentLockSet(m.GetSegmentLocks())
 	defer locks.release()
 	selected := lockSelection(locks, func() []int64 {
 		var ids []int64
 		for _, seg := range m.Segments.GetSegments() {
-			if Contains(partitionIDs, seg.PartitionID) {
+			if (channel == "" || seg.GetInsertChannel() == channel) && Contains(partitionIDs, seg.PartitionID) {
 				ids = append(ids, seg.GetID())
 			}
 		}

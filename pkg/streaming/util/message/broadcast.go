@@ -2,6 +2,7 @@ package message
 
 import (
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -105,6 +106,8 @@ func (br *BroadcastResult[H, B]) GetVChannelsWithoutControlChannel() []string {
 
 // AppendResult is the result of append operation.
 type AppendResult struct {
+	// AckOnceMeta is local coordinator metadata persisted with this ACK.
+	AckOnceMeta            *anypb.Any
 	MessageID              MessageID
 	LastConfirmedMessageID MessageID
 	TimeTick               uint64

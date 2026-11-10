@@ -10,6 +10,13 @@ contracts. QueryView placement, SegmentMeta, Balancer, snapshot I/O and physical
 Segment GC have separate owners; the publication and retention interfaces
 between those owners are described below.
 
+User CreateSnapshot uses a separate durable
+[shard-capture protocol](../wal/snapshot.md). Its AckOnce captures the exact
+sealed bases and L0 resources while the WAL's suffix Flush barrier is held;
+the final callback assembles those immutable recipes. A sampled latest
+DataView or collection DataVersion cannot substitute for this ordered cut,
+and local DataVersions need not match between replication peers.
+
 ## Model
 
 Every snapshot also carries its supported read `SchemaVersion`. The explicit
@@ -257,13 +264,14 @@ views or unacknowledged publications; this change does not enable that GC protoc
 
 ## Import publication
 
-Coordinator-owned CommitImport callbacks synchronously reconcile the committed
-SegmentMeta projection before marking ImportJob Completed. The collection broadcast
-resource lock orders commits through this durable publication. Failure leaves the
-job Committing and retries idempotently. Load/Refresh owns QueryView Up waiting;
-import completion itself is independent of QN readiness. Pending uncommitted
-imports constrain W advancement without blocking membership publication; see the
-[Transform frontier contract](transform_start_after_timetick.md).
+Coordinator-owned CommitImport uses SyncUp. Each shard AckOnce persists its
+commit fence, enters Committing under ImportMeta's mutex, clears IsImporting for
+that shard, saves its committed marker, and synchronously publishes DataView
+outside the mutex. Later Snapshot AckOnce on that shard therefore sees the import
+even if the final callback has not run. The CChannel-ordered final callback repairs
+legacy fence-only ACKs and marks Completed. Pending transform bounds stay
+conservative until completion; QueryView Up remains a Load/Refresh obligation.
+See the [Transform frontier contract](transform_start_after_timetick.md).
 
 ## Async reconciliation
 

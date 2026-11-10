@@ -522,37 +522,13 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	if result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator() {
 		source = model.SegmentChangeSourceCDCReplicated
 	}
-	// Each business vchannel has its own WAL commit fence. Use that channel's
-	// append timetick, not the broadcast maximum (which may come from CChannel).
-	ops := make([]meta.UpdateOperator, 0)
-	for vchannel, appendResult := range result.Results {
-		if funcutil.IsControlChannel(vchannel) {
-			// The control channel carries no data segments; its timetick must
-			// not be used as a segment commit timestamp.
+	// Older persisted tasks may already have shard ACKs from the fence-only
+	// protocol. Reconcile their missing shard commits before reporting Completed.
+	for channel, appendResult := range result.Results {
+		if funcutil.IsControlChannel(channel) {
 			continue
 		}
-		segIDs := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, vchannel)
-		if c.StageImportChange != nil {
-			if staged, err := c.StageImportChange(ctx, job, vchannel, segIDs, appendResult.TimeTick, source); staged {
-				if err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if len(segIDs) == 0 {
-			continue
-		}
-		commitTs := appendResult.TimeTick
-		for _, segID := range segIDs {
-			ops = append(ops,
-				meta.UpdateCommitTimestamp(segID, commitTs),
-				meta.UpdateIsImporting(segID, false),
-			)
-		}
-	}
-	if len(ops) > 0 {
-		if err := c.Meta.UpdateSegmentsInfo(ctx, ops...); err != nil {
+		if err := c.commitImportShard(ctx, jobID, channel, appendResult.TimeTick, result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator()); err != nil {
 			return err
 		}
 	}
@@ -803,10 +779,8 @@ func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.
 	return nil
 }
 
-// CommitImportV2AckOnceCallback durably installs each channel's commit fence
-// before FastAck/consumer Ack allows the full publication callback to run.
-// Before this fence is known, pendingTransformBounds freezes the accepted W.
-// This also covers replicated commits arriving before local tasks finish.
+// CommitImportV2AckOnceCallback completes the shard's import publication before
+// a later shard ACK (including Snapshot capture) can observe its data.
 func (c *Callbacks) CommitImportV2AckOnceCallback(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
 	msg := result.Message
 	if funcutil.IsControlChannel(msg.VChannel()) {
@@ -815,18 +789,87 @@ func (c *Callbacks) CommitImportV2AckOnceCallback(ctx context.Context, result me
 	jobID := msg.Header().GetJobId()
 	job := c.ImportMeta.GetJob(ctx, jobID)
 	if job == nil {
+		forgotten, err := ImportJobForgotten(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		if forgotten {
+			return nil
+		}
 		return merr.WrapErrServiceNotReadyMsg("import job %d is not registered", jobID)
 	}
-	return c.ImportMeta.UpdateJob(ctx, jobID, func(job bulkimport.ImportJob) {
+	// Keep the Transform constraint durable even while local import files are
+	// still being prepared. Publication transfers it to the committed bases.
+	if err := c.ImportMeta.UpdateJob(ctx, jobID, func(job bulkimport.ImportJob) {
 		stored := job.(*bulkimport.Job)
+		if msg.Header().GetCommitByCoordinator() && stored.GetState() == internalpb.ImportJobState_Uncommitted {
+			bulkimport.UpdateJobState(internalpb.ImportJobState_Committing)(job)
+		}
 		if stored.TransformCommitTimeticks == nil {
 			stored.TransformCommitTimeticks = make(map[string]uint64)
 		}
-		// A retried broadcast may use a later fence. Retain the earliest until
-		// publication so the previous successful append remains protected.
 		old := stored.TransformCommitTimeticks[msg.VChannel()]
 		if old == 0 || msg.TimeTick() < old {
 			stored.TransformCommitTimeticks[msg.VChannel()] = msg.TimeTick()
 		}
+	}); err != nil {
+		return err
+	}
+	if !msg.Header().GetCommitByCoordinator() {
+		return nil
+	}
+	if err := c.commitImportShard(ctx, jobID, msg.VChannel(), msg.TimeTick(), msg.ReplicateHeader() != nil); err != nil {
+		return err
+	}
+	// Retry publication even when a previous attempt already saved the channel marker.
+	ref, err := c.publishImportDataView(ctx, job.GetCollectionID())
+	if ref != nil {
+		ref.Deref()
+	}
+	return err
+}
+
+func (c *Callbacks) commitImportShard(ctx context.Context, jobID int64, channel string, tick uint64, replicated bool) error {
+	job := c.ImportMeta.GetJob(ctx, jobID)
+	if job == nil {
+		return merr.WrapErrServiceNotReadyMsg("import job %d is not registered", jobID)
+	}
+	switch job.GetState() {
+	case internalpb.ImportJobState_Completed:
+		return nil
+	case internalpb.ImportJobState_Failed:
+		return merr.WrapErrDataIntegrityMsg("cannot publish failed import job %d: %s", jobID, job.GetReason())
+	case internalpb.ImportJobState_Committing:
+		// The persisted commit phase protects staged publication from cleanup.
+	default:
+		return merr.WrapErrServiceNotReadyMsg("import job %d is waiting for the commit phase", jobID)
+	}
+	ids := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, channel)
+	// Group publication takes the DataView lock and reads pending imports.
+	// Run it outside ImportMeta's write lock, after entering Committing.
+	staged := false
+	if c.StageImportChange != nil {
+		source := model.SegmentChangeSourceImportJob
+		if replicated {
+			source = model.SegmentChangeSourceCDCReplicated
+		}
+		var err error
+		staged, err = c.StageImportChange(ctx, job, channel, ids, tick, source)
+		if err != nil {
+			return err
+		}
+	}
+	return c.ImportMeta.HandleCommitVchannel(ctx, jobID, channel, func() error {
+		if staged {
+			return nil
+		}
+		ops := make([]meta.UpdateOperator, 0, len(ids)*2)
+		for _, id := range ids {
+			ops = append(ops, meta.UpdateCommitTimestamp(id, tick), meta.UpdateIsImporting(id, false))
+		}
+		if len(ops) == 0 {
+			return nil
+		}
+		return c.Meta.UpdateSegmentsInfo(ctx, ops...)
 	})
 }

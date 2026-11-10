@@ -317,9 +317,11 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	logger.Debug(ctx, "all vchannels are acked")
 
 	msg, result := bt.BroadcastResult()
+	metadata := bt.AckOnceMetadata()
 	makeMap := make(map[string]*message.AppendResult, len(result))
 	for vchannel, result := range result {
 		makeMap[vchannel] = &message.AppendResult{
+			AckOnceMeta:            metadata[vchannel],
 			MessageID:              result.MessageID,
 			LastConfirmedMessageID: result.LastConfirmedMessageID,
 			TimeTick:               result.TimeTick,

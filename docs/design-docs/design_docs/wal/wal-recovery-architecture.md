@@ -14,6 +14,7 @@ This document is the entry point for the WAL recovery design. Detailed rules
 are split by responsibility:
 
 - [Checkpoint And Snapshot Persistence](checkpoint-persistence.md)
+- [Snapshot Cut And Shard Capture](snapshot.md)
 - [Message Workflow](message-workflow.md)
 - [WAL Message Ack Design](message_ack.md)
 - [Recovery Tail Controller](recovery-tail-controller.md)
@@ -295,3 +296,14 @@ feature branch receives a reader, writer, migration path, or fallback.
     require Summary persistence.
 13. The current L0 consumer rebuilds unfinished Delete handles from WAL replay.
     The alternative Summary L0 consumer needs a barrier to expose pre-checkpoint Deletes.
+
+Broadcast synchronization is selected by the common [ACK ordering mode](broadcast_ack_mode.md),
+which supersedes the deprecated `ack_sync_up` bool and supplies two-way Flush isolation.
+
+### Broadcast ACK execution lanes
+
+BroadcastAck queues callbacks in VChannel order, with an independent CChannel
+lane. PChannel-level requests additionally order all local business shards. ACK
+RPC waiting/retry never holds a NodeScheduler worker. The coordinator performs
+shard effects in AckOnce and final collection effects in CChannel/ResourceKey
+order; see [Broadcast Ack](broadcast_ack_module.md).

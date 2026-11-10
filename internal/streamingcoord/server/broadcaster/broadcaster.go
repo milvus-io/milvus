@@ -22,6 +22,14 @@ func IsBroadcastTaskNotCreated(err error) bool {
 }
 
 type Broadcaster interface {
+	// AcquireResourceKeys enters a local critical section on either cluster role.
+	// It waits for conflicting DDL/local work, or context cancellation.
+	// The caller must release the Guard after its small unit of work.
+	AcquireResourceKeys(ctx context.Context, keys ...message.ResourceKey) (Guard, error)
+
+	// TryAcquireResourceKeys returns immediately when a conflicting request exists.
+	TryAcquireResourceKeys(ctx context.Context, keys ...message.ResourceKey) (Guard, error)
+
 	// WithResourceKeys sets the resource keys of the broadcast operation.
 	// It will acquire locks of the resource keys and return the broadcast api.
 	// Once the broadcast api is returned, the Close() method of the broadcast api should be called to release the resource safely.
@@ -70,3 +78,6 @@ type BroadcastAPI interface {
 type AppendOperator interface {
 	AppendMessages(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses
 }
+
+// Guard owns a local resource critical section. Release is idempotent.
+type Guard interface{ Release() }

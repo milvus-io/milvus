@@ -79,7 +79,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			CollectionID:   collMeta.CollectionID,
 			PartitionID:    partID,
 		}).
-		WithBroadcast(channels).
+		WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err = broadcaster.Broadcast(ctx, msg)
 	return err
@@ -89,15 +89,18 @@ func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result mes
 	header := result.Message.Header()
 	body := result.Message.MustBody()
 
-	for vchannel := range result.Results {
-		if funcutil.IsControlChannel(vchannel) {
-			continue
-		}
-		// drop all historical partition data when the vchannel is acknowledged.
-		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
-			return err
+	if result.Message.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
+		for vchannel := range result.Results {
+			if funcutil.IsControlChannel(vchannel) {
+				continue
+			}
+			// drop all historical partition data when the vchannel is acknowledged.
+			if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
+				return err
+			}
 		}
 	}
+
 	if err := c.meta.DropPartition(ctx, header.CollectionId, header.PartitionId, result.GetControlChannelResult().TimeTick); err != nil {
 		return err
 	}
@@ -141,4 +144,13 @@ func (t *partitionTombstone) ConfirmCanBeRemoved(ctx context.Context) (bool, err
 
 func (t *partitionTombstone) Remove(ctx context.Context) error {
 	return t.meta.RemovePartition(ctx, t.collectionID, t.partitionID, 0)
+}
+
+// Drop one shard only after its preceding consumers and AckOnce callbacks finish.
+func (c *DDLCallback) dropPartitionV1AckOnceCallback(ctx context.Context, result message.AckResultDropPartitionMessageV1) error {
+	msg := result.Message
+	if funcutil.IsControlChannel(msg.VChannel()) || msg.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
+		return nil
+	}
+	return c.mixCoord.NotifyDropPartition(ctx, msg.VChannel(), msg.Header().CollectionId, []int64{msg.Header().PartitionId})
 }

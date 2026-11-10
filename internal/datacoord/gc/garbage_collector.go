@@ -820,7 +820,7 @@ func (gc *GarbageCollector) recycleUnusedImportV3Prefixes(ctx context.Context) {
 			continue
 		}
 		prefix := path.Join(gc.Option.Cli.RootPath(), metautil.BuildImportV3JobPath(jobID)) + "/"
-		if err := gc.Option.Cli.RemoveWithPrefix(ctx, prefix); err != nil {
+		if err := gc.removeResourcePrefix(ctx, prefix); err != nil {
 			mlog.Warn(ctx, "remove orphan import v3 prefix failed",
 				mlog.Int64("jobID", jobID), mlog.Err(err))
 			continue
@@ -957,23 +957,23 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 		file := chunkInfo.FilePath
 
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			if indexBuildID != 0 {
-				release, ok := gc.guardIndexGC(indexCollectionID)
-				if !ok {
-					return struct{}{}, nil
-				}
-				defer release()
-				if snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(indexCollectionID, indexBuildID) {
-					return struct{}{}, nil
-				}
-			}
 			logger := logger.With(mlog.String("file", file))
 			logger.Info(ctx, "garbageCollector recycleUnusedBinlogFiles remove file...")
 
-			if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+			var didRemove bool
+			var err error
+			if indexBuildID != 0 {
+				didRemove, err = gc.removeIndexFile(ctx, file, indexCollectionID, indexBuildID)
+			} else {
+				didRemove, err = gc.removeResourceFile(ctx, file)
+			}
+			if err != nil {
 				logger.Warn(ctx, "garbageCollector recycleUnusedBinlogFiles remove file failed", mlog.Err(err))
 				unexpectedFailure.Inc()
 				return struct{}{}, err
+			}
+			if !didRemove {
+				return struct{}{}, nil
 			}
 			logger.Info(ctx, "garbageCollector recycleUnusedBinlogFiles remove file success")
 			removed.Inc()
@@ -1024,7 +1024,13 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 			continue
 		}
 
-		if err := gc.Option.DataViewGC.GarbageCollect(ctx, collectionID, 1); err != nil {
+		gcCtx, release, admitted := gc.beginResourceGC(ctx, collectionID)
+		if !admitted {
+			continue
+		}
+		err := gc.Option.DataViewGC.GarbageCollect(gcCtx, collectionID, 1)
+		release()
+		if err != nil {
 			logger.Warn(ctx, "DataView GC failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		}
 	}
@@ -1265,16 +1271,28 @@ func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]in
 // keyLock — must preserve these invariants, otherwise dropped-segment GC
 // will silently break under load.
 func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) {
+	segment := gc.Meta.GetSegment(ctx, segmentID)
+	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped {
+		return
+	}
+	ctx, release, admitted := gc.tryBeginIndexGC(ctx, segment.GetCollectionID())
+	if !admitted {
+		return
+	}
+	defer release()
 	// Rollback may advance a retained Dropped segment's manifest while keeping
 	// its files. Serialize prefix deletion with that metadata transfer.
 	locks := gc.Meta.GetSegmentManifestLocks()
 	locks.Lock(segmentID)
 	defer locks.Unlock(segmentID)
-	segment := gc.Meta.GetSegment(ctx, segmentID)
+	segment = gc.Meta.GetSegment(ctx, segmentID)
 	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped {
 		return
 	}
 	log := mlog.With(mlog.Int64("segmentID", segmentID), mlog.Int64("collectionID", segment.GetCollectionID()))
+	if gc.resourceFileProtected(segment.GetCollectionID(), segmentID, -1) {
+		return
+	}
 
 	if ctx.Err() != nil {
 		return
@@ -1571,7 +1589,7 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 			return err
 		}
 		prefix := strings.TrimSuffix(basePath, "/") + "/"
-		if err := gc.Option.Cli.RemoveWithPrefix(ctx, prefix); err != nil && !copysegment.IsAbsentLocalPrefix(gc.Option.Cli, prefix, err) {
+		if err := gc.removeResourcePrefix(ctx, prefix); err != nil && !copysegment.IsAbsentLocalPrefix(gc.Option.Cli, prefix, err) {
 			log.Warn(ctx, "GC V3 segment remove basePath failed",
 				mlog.String("basePath", basePath),
 				mlog.Err(err))
@@ -1698,6 +1716,11 @@ func (gc *GarbageCollector) collectionRecyclable(ctx context.Context, collection
 // RootCoord removes the collection itself, and DataCoord cleans up its
 // metrics on OnCollectionRemoved.
 func (gc *GarbageCollector) recycleDroppedCollection(ctx context.Context, collectionID int64, vChannels []string) error {
+	ctx, release, admitted := gc.beginResourceGC(ctx, collectionID)
+	if !admitted {
+		return nil
+	}
+	defer release()
 	if err := gc.Meta.DropSegmentChangeGroupsOfCollection(ctx, collectionID); err != nil {
 		return err
 	}
@@ -1870,7 +1893,7 @@ func (gc *GarbageCollector) RemoveObjectFiles(ctx context.Context, filePaths map
 	for filePath := range filePaths {
 		filePath := filePath
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			err := gc.Option.Cli.Remove(ctx, filePath)
+			_, err := gc.removeResourceFile(ctx, filePath)
 			// ignore the error Key Not Found
 			if err != nil {
 				if !errors.Is(err, merr.ErrIoKeyNotFound) {
@@ -1908,7 +1931,13 @@ func (gc *GarbageCollector) recycleUnusedIndexes(ctx context.Context, signal <-c
 		gc.ackSignal(signal)
 
 		log := mlog.With(mlog.Int64("collectionID", idx.CollectionID), mlog.Int64("fieldID", idx.FieldID), mlog.Int64("indexID", idx.IndexID))
-		if err := gc.Option.IndexMeta.RemoveIndex(ctx, idx.CollectionID, idx.IndexID); err != nil {
+		gcCtx, release, admitted := gc.tryBeginIndexGC(ctx, idx.CollectionID)
+		if !admitted {
+			continue
+		}
+		err := gc.Option.IndexMeta.RemoveIndex(gcCtx, idx.CollectionID, idx.IndexID)
+		release()
+		if err != nil {
 			log.Warn(ctx, "remove index on collection fail", mlog.Err(err))
 			continue
 		}
@@ -1967,6 +1996,14 @@ func (gc *GarbageCollector) RecycleUnusedSegIndexes(ctx context.Context, signal 
 func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64,
 	candidates []*model.SegmentIndexSummary, signal <-chan gcCmd,
 ) {
+	if len(candidates) == 0 {
+		return
+	}
+	ctx, release, admitted := gc.tryBeginIndexGC(ctx, candidates[0].CollectionID)
+	if !admitted {
+		return
+	}
+	defer release()
 	segment := gc.Meta.GetSegment(ctx, segmentID)
 	indexMeta := gc.Option.IndexMeta
 	usesSummaries := indexMeta.UsesSegmentSummaries()
@@ -2442,9 +2479,13 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 					logger := logger.With(mlog.String("file", file))
 					logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove file...")
 
-					if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+					didRemove, err := gc.removeIndexFile(ctx, file, segIdx.CollectionID, buildID)
+					if err != nil {
 						logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove file failed", mlog.Err(err))
 						return struct{}{}, err
+					}
+					if !didRemove {
+						return struct{}{}, nil
 					}
 					deletedFilesNum.Inc()
 					logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove file success")
@@ -2536,6 +2577,11 @@ func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, b
 	// A row may have been retired after a snapshot captured its files.
 	// Without collection context, pending snapshots and unloaded ref indexes
 	// anywhere block deletion.
+	ctx, releaseOuter, admitted := gc.tryBeginIndexGC(ctx, -1)
+	if !admitted {
+		return
+	}
+	defer releaseOuter()
 	release, ok := gc.guardIndexGC(-1)
 	if !ok {
 		return
@@ -2730,17 +2776,13 @@ func (gc *GarbageCollector) recycleUnusedIndexFilesV1(ctx context.Context) {
 			return true
 		}
 		futures = append(futures, gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			release, ok := gc.guardIndexGC(collectionID)
-			if !ok {
-				return struct{}{}, nil
-			}
-			defer release()
-			if gc.Option.SnapshotMeta != nil && gc.Option.SnapshotMeta.IsBuildIDGCBlocked(collectionID, buildID) {
-				return struct{}{}, nil
-			}
-			if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+			didRemove, err := gc.removeIndexFile(ctx, file, collectionID, buildID)
+			if err != nil {
 				log.Warn(ctx, "recycleUnusedIndexFiles remove file failed", mlog.String("file", file), mlog.Err(err))
 				return struct{}{}, err
+			}
+			if !didRemove {
+				return struct{}{}, nil
 			}
 			removed.Inc()
 			log.Info(ctx, "recycleUnusedIndexFiles removed orphan index file",
@@ -2931,9 +2973,13 @@ func (gc *GarbageCollector) RecycleUnusedTextIndexFiles(ctx context.Context, sig
 						log := mlog.With(mlog.String("file", file))
 						log.Info(ctx, "garbageCollector recycleUnusedTextIndexFiles remove file...")
 
-						if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+						didRemove, err := gc.removeResourceFile(ctx, file)
+						if err != nil {
 							log.Warn(ctx, "garbageCollector recycleUnusedTextIndexFiles remove file failed", mlog.Err(err))
 							return struct{}{}, err
+						}
+						if !didRemove {
+							return struct{}{}, nil
 						}
 						deletedFilesNum.Inc()
 						log.Info(ctx, "garbageCollector recycleUnusedTextIndexFiles remove file success")
@@ -3018,9 +3064,13 @@ func (gc *GarbageCollector) RecycleUnusedJSONStatsFiles(ctx context.Context, sig
 						log := mlog.With(mlog.String("file", file))
 						log.Info(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file...")
 
-						if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+						didRemove, err := gc.removeResourceFile(ctx, file)
+						if err != nil {
 							log.Warn(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file failed", mlog.Err(err))
 							return struct{}{}, err
+						}
+						if !didRemove {
+							return struct{}{}, nil
 						}
 						deletedFilesNum.Inc()
 						log.Info(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file success")
@@ -3067,9 +3117,13 @@ func (gc *GarbageCollector) RecycleUnusedJSONStatsFiles(ctx context.Context, sig
 				log := mlog.With(mlog.String("file", file))
 				log.Info(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file...")
 
-				if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+				didRemove, err := gc.removeResourceFile(ctx, file)
+				if err != nil {
 					log.Warn(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file failed", mlog.Err(err))
 					return struct{}{}, err
+				}
+				if !didRemove {
+					return struct{}{}, nil
 				}
 				deletedFilesNum.Inc()
 				log.Info(ctx, "garbageCollector recycleUnusedJSONStatsFiles remove file success")
@@ -3148,9 +3202,13 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 						log := mlog.With(mlog.String("file", file))
 						log.Info(ctx, "garbageCollector recycleUnusedJSONIndexFiles remove file...")
 
-						if err := gc.Option.Cli.Remove(ctx, file); err != nil {
+						didRemove, err := gc.removeResourceFile(ctx, file)
+						if err != nil {
 							log.Warn(ctx, "garbageCollector recycleUnusedJSONIndexFiles remove file failed", mlog.Err(err))
 							return struct{}{}, err
+						}
+						if !didRemove {
+							return struct{}{}, nil
 						}
 						deletedFilesNum.Inc()
 						log.Info(ctx, "garbageCollector recycleUnusedJSONIndexFiles remove file success")
@@ -3376,5 +3434,10 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 // Hold its publication lock through object and catalog deletion; a later retry
 // then writes a complete new bundle after cleanup rather than racing deletion.
 func (gc *GarbageCollector) recyclePendingSnapshot(ctx context.Context, info *datapb.SnapshotInfo) (bool, error) {
+	ctx, release, admitted := gc.beginResourceGC(ctx, info.GetCollectionId())
+	if !admitted {
+		return false, nil
+	}
+	defer release()
 	return gc.Option.SnapshotMeta.CleanupPendingSnapshotFiles(ctx, info, gc.Option.Cli)
 }

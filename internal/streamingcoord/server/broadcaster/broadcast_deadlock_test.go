@@ -406,7 +406,7 @@ func TestCloseCancelsBroadcastWaitingForDuplicateOwner(t *testing.T) {
 	ackScheduler.Initialize(nil, nil, bm)
 	broadcastDone := make(chan error, 1)
 	go func() {
-		_, err := bm.broadcast(context.Background(), newImportMsgWithKey("pending-owner"), 110, &lockGuards{})
+		_, err := bm.broadcast(context.Background(), newImportMsgWithKey("pending-owner"), 110, newResourceKeyLocker().Lock())
 		broadcastDone <- err
 	}()
 	requireNoResult(t, broadcastDone, 50*time.Millisecond, "duplicate waits for its pending owner")

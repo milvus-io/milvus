@@ -53,3 +53,15 @@ bool. Older consumers therefore enforce SYNC_UP for either value. Deploy
 BARRIER-capable consumers before relying on suffix isolation.
 
 See [Broadcast ACK module](broadcast_ack_module.md) for lane ordering and retry.
+
+## Snapshot integration
+
+CreateSnapshot selects Barrier. Its AckOnce freezes precise L1/base/manifest
+and L0/delta recipes, with durable GC protection; the final callback assembles
+those records. `SnapshotShardCapture` remains business metadata. There is no
+Snapshot-specific synchronization flag in its header. See [Snapshot cut and
+shard capture](snapshot.md) and [Broadcast ACK](broadcast_ack_module.md).
+
+Key packages: `pkg/streaming/util/message`, `streamingcoord/server/broadcaster`,
+`wal/interceptors/lock`, `wal/interceptors/shard`, `wal/recovery`,
+`wal/vchannel`, `wal/vchannel/l0materializer` and `wal/moduleapi`.

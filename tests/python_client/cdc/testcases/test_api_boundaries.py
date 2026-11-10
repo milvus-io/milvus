@@ -1,5 +1,8 @@
 """Explicit unsupported-RPC boundaries and snapshot replication contracts."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import grpc
 import pytest
 from common.common_type import CaseLabel
@@ -67,6 +70,68 @@ class TestCDCUnsupportedAPI:
 
 
 class TestCDCSnapshotBoundary:
+    def test_snapshot_concurrent_writes_restore_the_same_cut(self, cdc_contract):
+        """Different physical Flush layouts must preserve one replicated cut."""
+        c = cdc_contract
+        name = c.name("snapshot_cut")
+        c.request.addfinalizer(lambda: c.upstream.drop_collection(name))
+        # Two business shards also exercise the control copy sharing one WAL
+        # with a business copy. Its ACK must progress while Flush is fenced.
+        c.upstream.create_collection(name, schema=c.schema(), shards_num=2, consistency_level="Strong")
+        indexes = c.upstream.prepare_index_params()
+        indexes.add_index("vector", index_type="FLAT", metric_type="L2")
+        c.upstream.create_index(name, indexes)
+        c.upstream.load_collection(name)
+        c.sync_schema(name)
+        c.upstream.insert(name, c.data(0, 256))
+        c.upstream.delete(name, ids=list(range(16)))
+        c.assert_rows(name, c.data(16, 240))
+        # Flush is local on either replication role. Seal the replica's prefix
+        # while the primary keeps it growing, before the concurrent writes.
+        c.downstream.flush(name)
+        started = Event()
+
+        def write_suffix():
+            for batch in range(16):
+                c.upstream.insert(name, c.data(1000 + batch * 64, 64))
+                started.set()
+                if batch == 4:
+                    c.upstream.delete(name, ids=[31])
+
+        snapshot = c.name("concurrent_cut")
+        c.request.addfinalizer(lambda: c.upstream.drop_snapshot(snapshot, name))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(write_suffix)
+            assert started.wait(c.timeout), "concurrent writer did not start"
+            c.upstream.create_snapshot(snapshot, name, timeout=c.timeout)
+            writer.result(timeout=c.timeout)
+        # These effects are definitely after the cut and must not change it.
+        c.upstream.insert(name, c.data(900000, 16))
+        c.upstream.delete(name, ids=[200])
+        c.upstream.flush(name)
+        identity = snapshot_identity(c.upstream, snapshot, name)
+        c.wait(lambda: self.assert_snapshot_identity(c, snapshot, name, identity), "captured snapshot identity")
+        target = c.name("cut_restored")
+        c.request.addfinalizer(lambda: c.upstream.drop_collection(target))
+        job = c.upstream.restore_snapshot(snapshot, name, target, timeout=c.timeout)
+
+        def completed():
+            for client in (c.upstream, c.downstream):
+                state = client.get_restore_snapshot_state(job)
+                assert state.state == "RestoreSnapshotCompleted", state
+
+        c.wait(completed, "both captured restores complete")
+        assert_restore_identity(c.upstream, c.downstream, target)
+        c.upstream.load_collection(target)
+        fields = ["id", "value", "text"]
+        restored = c.upstream.query(target, filter="id >= 0", output_fields=fields, limit=4096)
+        expected = [{field: row[field] for field in fields} for row in restored]
+        ids = {row["id"] for row in restored}
+        assert set(range(16, 256)) - {31} <= ids
+        assert not set(range(16)) & ids
+        assert not set(range(900000, 900016)) & ids
+        c.assert_rows(target, expected, fields)
+
     def test_snapshot_create_and_drop_replicate_with_stable_identity(self, cdc_contract):
         c = cdc_contract
         name = c.collection()

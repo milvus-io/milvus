@@ -2224,7 +2224,7 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
 	// release all segments of the partition.
-	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
+	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
@@ -2347,11 +2347,17 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+	current := s.meta.GetCollection(req.GetCollectionId())
+	if !current.IsCreated() {
 		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
+
+	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection renamed before snapshot lock acquisition; retry")), nil
+	}
+	coll = current
 
 	// Double-check after acquiring lock — another goroutine may have created it.
 	// Same error-handling discipline as the pre-lock check above: only treat
@@ -2382,7 +2388,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast(),
 	); err != nil {
 		mlog.Error(context.TODO(), "CreateSnapshot broadcast failed", mlog.Err(err))

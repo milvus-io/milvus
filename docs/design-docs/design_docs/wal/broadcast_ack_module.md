@@ -16,6 +16,9 @@ The common lifetime contract is defined in
 handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
 is retained for future QueryView wiring; the two implementations are not run together.
 
+The common [ACK ordering modes](broadcast_ack_mode.md) supersede the deprecated
+`ack_sync_up` bool and define None, SyncUp and bidirectional Barrier.
+
 ## 1. Ownership
 
 ```go
@@ -146,6 +149,11 @@ as before; they are recovery positions, not proof of this Flush's completion.
 
 ## Snapshot API Completion
 
+New messages selecting the common `ack_mode = BARRIER` additionally use the bidirectional Flush barrier
+and durable per-shard AckOnce recipe described in [Snapshot cut and shard capture](snapshot.md).
+Their final callback assembles registered recipes, not live SegmentMeta. The
+legacy flow below remains applicable to messages without that mode.
+
 CreateSnapshot broadcasts with `AckSyncUp` to every collection VChannel plus
 CChannel under the existing collection/snapshot resource locks. The append
 interceptor fences segment allocation, and business-channel consuming-side Acks
@@ -179,10 +187,14 @@ is pinned. Zero-ID historical messages retain their legacy name lookup.
 
 ## Truncate API Completion
 
-TruncateCollection broadcasts with `AckSyncUp` to all collection VChannels and
+New TruncateCollection messages use `BARRIER` so suffix Flush cannot publish
+before shard retirement and compaction cannot mix data across the cut. Legacy
+messages retain SyncUp compatibility. The broadcast includes all VChannels and
 CChannel. Business-channel consuming-side Acks wait for pre-truncate L1 final
-commits and L0 output/registration, so the all-Ack callback can drop segments
-without waiting for DataCoord channel checkpoints. Recovery checkpoint and
+commits and L0 output/registration, then AckOnce drops that shard’s pre-cut
+segments. The final callback retains idempotent segment-drop reconciliation for
+legacy persisted ACKs and performs collection metadata/QueryView completion.
+Neither phase waits for DataCoord channel checkpoints. Recovery checkpoint and
 Summary backlog publication are independent of this completion boundary.
 
 The callback retains each business channel's own Truncate TimeTick as the
@@ -198,32 +210,37 @@ plus CChannel. Business-channel append results supply their own commit fences;
 CChannel supplies the common ordering point for replicated callbacks. These
 Import and RollbackImport can FastAck after durable WAL append. Coordinator-owned
 CommitImport requests AckSyncUp: query MVCC publication precedes consumer ACK,
-which must precede the callback publishing imported segments in DataView. This
+which must precede AckOnce publishing that shard’s imported segments in DataView. This
 applies to both explicit CommitImport RPCs and automatic import commits. Legacy
 consumer-owned CommitImport retains FastAck so its callback can enter Committing
 before the consumer calls HandleCommitVchannel.
 
 New Import messages set `commit_by_coordinator=true` in ImportHeader. The Import
 callback persists this choice in ImportJob, and CommitImportHeader inherits it.
-DataCoord's CommitImport callback owns the complete commit flow for these jobs:
+DataCoord owns the complete commit flow for these jobs:
 
-1. Wait for the job to reach Uncommitted. Persist Committing before changing
-   segment visibility; a replay in Committing resumes the same callback.
-2. For each business VChannel, set its imported segments' CommitTimestamp to
-   that channel's append TimeTick and clear IsImporting. CChannel's timestamp
-   and the maximum timestamp across channels must not replace this fence.
-3. After segment metadata succeeds, synchronously publish its loadable projection
-   through DataViewManager, then persist Completed and completion time. Publication
-   runs outside ImportMeta's lock and inside the collection broadcast resource
-   lock. Later CommitImport callbacks cannot overtake this publication.
+1. Each shard AckOnce waits for local Uncommitted preparation, persisting its
+   TransformCommitTimeticks fence first. Under ImportMeta's mutex it durably
+   enters Committing before changing segment visibility.
+2. Set only that shard's segments' CommitTimestamp to its append TimeTick, clear
+   IsImporting, then persist the committed-vchannel marker. Retrying is idempotent.
+3. Outside ImportMeta's mutex, synchronously publish DataView. Publication must
+   succeed even on retry after the shard marker was already saved. Only then may
+   the shard ACK complete and the next Snapshot capture run.
+4. The globally ordered final callback reconciles older fence-only persisted ACKs
+   and persists Completed. Until then pending transform bounds remain conservative
+   for the whole job; one shard success never releases another shard's constraint.
+
+Failed coordinator-owned jobs cannot acknowledge shard publication as successful.
+Legacy consumer-owned jobs retain their old completion behavior. New strict
+ordering requires all participating nodes to implement shard publication.
 
 Import completion does not wait for QueryView Up. Load/Refresh owns serving
 readiness: a fresh Load sees the committed DataView, and refresh waits for the
 corresponding serving publication on an already loaded collection. QN availability
 must not hold the import commit's collection lock.
 
-Committing is a durable protection against timeout/cleanup during a partial
-commit, not a wait for per-channel RPC acknowledgements. Failed writes return
+Committing protects against timeout/cleanup during partial shard publication. Failed writes return
 errors to the broadcast callback scheduler. Its persisted task retries after
 failure/restart; segment updates are idempotent. Completed replay leaves segment
 and job metadata unchanged but synchronously reconciles DataView again (including
@@ -232,9 +249,8 @@ The segment and job writes are ordered, not one atomic transaction.
 
 For these new messages, RecoveryStorage has no Import-specific RPC task, Flush
 request, or retained completion handle. CommitImport is an ordinary Barrier for Summary/L0 window
-observation; it does not force L1/L0 output. RecoveryStorage checkpoint progress
-is independent of callback completion because the broadcast task owns recovery
-of the coordinator-side effect. HandleCommitVchannel returns success without
+observation; it does not force L1/L0 output. RecoveryStorage checkpoint progress waits for shard ACK completion, but not
+for the final callback; the broadcast task owns recovery of that final effect. HandleCommitVchannel returns success without
 mutating coordinator-owned jobs, including when an old StreamingNode sends the
 RPC before the callback runs. The checker never completes these jobs.
 
@@ -294,3 +310,13 @@ it, including transitive dependencies; independent keys and compatible shared
 readers can still run concurrently. Control-channel order therefore also covers
 a Snapshot blocked behind Load and a Restore waiting for that Snapshot, even
 before their business-channel ACKs have all arrived.
+
+## Local AckOnce results
+
+Coordinator callbacks may return a typed proto, packed as Any in the matching
+BroadcastTask AckedCheckpoint.ack_once_meta. Callback success and metadata are
+prepared before a single Task KV update commits both the result and ACK.
+AckAll receives the recovered local Any in AppendResult.AckOnceMeta. The Any
+is not added to the original message or replicated WAL. Business handlers own
+version dispatch; Broadcaster preserves opaque payloads. Resource lifetime can
+be protected by [Broadcaster resource reservations](broadcast_gc_assertion.md).

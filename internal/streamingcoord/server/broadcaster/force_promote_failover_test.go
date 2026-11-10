@@ -215,6 +215,7 @@ type forcePromoteTestEnv struct {
 // at the top level of TestForcePromoteFailover to avoid race conditions between sub-tests.
 func initForcePromoteTestGlobals(t *testing.T) {
 	registry.ResetRegistration()
+	registry.RegisterDropPartitionV1AckOnceCallback(func(context.Context, message.AckResultDropPartitionMessageV1) error { return nil })
 	paramtable.Init()
 	balance.ResetBalancer()
 	// These scheduling tests have no persisted WAL checkpoints. GC must retain

@@ -29,6 +29,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -3114,9 +3115,16 @@ func TestGenSnapshot_MixedIndexesNeedNoManifestRead(t *testing.T) {
 	}
 }
 
+// This test exercises the manager's local admission without a running broadcaster.
+type snapshotGCGuard struct{}
+
+func (snapshotGCGuard) Release() {}
+
 func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 	const collectionID, buildID = 1, 51
 	ctx := t.Context()
+	guard := mockey.Mock(broadcast.TryAcquireResourceKeys).Return(snapshotGCGuard{}, nil).Build()
+	defer guard.UnPatch()
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)

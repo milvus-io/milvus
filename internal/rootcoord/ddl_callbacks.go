@@ -91,6 +91,7 @@ func (c *DDLCallback) registerCollectionCallbacks() {
 func (c *DDLCallback) registerPartitionCallbacks() {
 	registry.RegisterCreatePartitionV1AckCallback(c.createPartitionV1AckCallback)
 	registry.RegisterDropPartitionV1AckCallback(c.dropPartitionV1AckCallback)
+	registry.RegisterDropPartitionV1AckOnceCallback(c.dropPartitionV1AckOnceCallback)
 }
 
 // DDLCallback is the callback of ddl.

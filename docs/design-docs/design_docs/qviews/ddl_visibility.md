@@ -177,16 +177,13 @@ internal/views/coord/resource/resource.go; internal/views/coord/loadstatus/wait.
 
 ## Import completion and serving readiness
 
-CommitImport completes the storage publication, not the query-node load.
-Coordinator-owned jobs use AckSyncUp: query MVCC publication precedes consumer
-ACK, so the callback cannot publish imported segments ahead of their Transform
-query frontier. Legacy consumer-owned jobs retain FastAck because their consumer
-commit depends on the callback first entering Committing. The full ACK callback
-persists Committing, applies each business channel's commit TimeTick
-to the imported segments, synchronously publishes their DataView, then persists
-Completed. The existing collection broadcast resource lock serializes these
-publications. Persistence failures retry in Committing; no QueryView Up wait is
-performed while holding this lock.
+Coordinator-owned CommitImport uses SyncUp. Each shard AckOnce persists its
+commit fence, enters Committing under ImportMeta's mutex, clears IsImporting for
+that shard, saves its committed marker, and synchronously publishes DataView
+outside the mutex. Later Snapshot AckOnce on that shard therefore sees the import
+even if the final callback has not run. The CChannel-ordered final callback repairs
+legacy fence-only ACKs and marks Completed. Pending transform bounds stay
+conservative until completion; QueryView Up remains a Load/Refresh obligation.
 
 If DataView reconciliation returns no version, DataCoord checks the collection
 by ID directly against RootCoord metadata, including unavailable states. Only

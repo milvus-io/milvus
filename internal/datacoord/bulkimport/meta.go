@@ -507,7 +507,12 @@ func (m *Meta) HandleCommitVchannel(ctx context.Context, jobID int64, vchannel s
 	switch job.GetState() {
 	case internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
 		// continue
-	case internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed:
+	case internalpb.ImportJobState_Failed:
+		if job.GetCommitByCoordinator() {
+			return merr.WrapErrDataIntegrityMsg("cannot publish failed import job %d: %s", jobID, job.GetReason())
+		}
+		return nil
+	case internalpb.ImportJobState_Completed:
 		return nil
 	default:
 		// Do not record committed_vchannels while the import task is still

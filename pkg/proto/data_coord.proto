@@ -2209,6 +2209,18 @@ message SnapshotInfo {
   repeated msg.MsgPosition channel_seek_positions = 13;
 }
 
+// Local AckOnce result, packed as Any in the BroadcastTask ACK checkpoint.
+// metadata_path names immutable descriptors; the unfinished task owns GC protection.
+message SnapshotShardCapture {
+  int64 snapshot_id = 1;
+  int64 collection_id = 2;
+  string vchannel = 3;
+  msg.MsgPosition local_cut = 4;
+  string source_cluster_id = 5;
+  uint64 source_time_tick = 6;
+  string metadata_path = 7;
+}
+
 // StorageV2SegmentManifest maps a segment ID to its plain manifest object path.
 // Unlike StorageV3, this path is not a packed manifest descriptor.
 message StorageV2SegmentManifest {

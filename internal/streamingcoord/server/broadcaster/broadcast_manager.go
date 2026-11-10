@@ -165,13 +165,16 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
+			// Replicated tasks retain a task Guard below; they do not take the
+			// entrance execution lock. ackCallbackScheduler preserves CChannel order.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE:
 			tombstoneIDs = append(tombstoneIDs, task.Header().BroadcastID)
+		}
+		if task.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
+			task.guards = rkLocker.reserve(task.Header().ResourceKeys.Collect())
 		}
 		tasks[task.Header().BroadcastID] = task
 		task.schemaTasks = schemaTasks
@@ -566,6 +569,7 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	newBroadcastTask.SetLogger(bm.Logger())
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks
+	newBroadcastTask.guards = bm.resourceKeyLocker.reserve(bh.ResourceKeys.Collect())
 	bm.idempotencyIndex.Add(newBroadcastTask.IdempotencyScope(), bh.BroadcastID)
 	bm.mu.Unlock()
 	return newBroadcastTask, true

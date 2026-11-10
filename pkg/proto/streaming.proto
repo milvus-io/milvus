@@ -117,6 +117,8 @@ message AckedCheckpoint {
     common.MessageID message_id = 1;  // the message id that has been acked.
     common.MessageID last_confirmed_message_id = 2; // the last confirmed message id that has been acked.
     uint64 time_tick = 3; // the time tick of the message that has been acked.
+    // Local AckOnce result, committed atomically with this checkpoint.
+    google.protobuf.Any ack_once_meta = 4;
 }
 
 //

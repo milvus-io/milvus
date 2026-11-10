@@ -42,7 +42,7 @@ func TestReplicatedSnapshotPendingGCDoesNotDeletePublishedRetry(t *testing.T) {
 	require.NoError(t, snapshot.SnapshotCatalogForTest(m).SaveSnapshot(t.Context(), stale))
 	// The GC list captured stale before the callback retried and committed.
 	require.NoError(t, m.SaveSnapshot(t.Context(), snapshot.ReplicaSnapshotTestData()))
-	gc := &GarbageCollector{Option: GcOption{SnapshotMeta: m, Cli: nil}}
+	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{SnapshotMeta: m, Cli: nil}}
 	cleaned, err := gc.recyclePendingSnapshot(t.Context(), stale)
 	require.NoError(t, err)
 	require.False(t, cleaned)
@@ -75,7 +75,7 @@ func TestReplicatedSnapshotPendingGCRetry(t *testing.T) {
 				case "catalog":
 					patch = mockey.Mock((*kvdatacoord.Catalog).DropSnapshot).Return(merr.ErrServiceUnavailable).Build()
 				}
-				gc := &GarbageCollector{Option: GcOption{SnapshotMeta: m, Cli: cli}}
+				gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{SnapshotMeta: m, Cli: cli}}
 				// Exercise the real sweep as well as retrying the failed entry.
 				mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return([]*datapb.SnapshotInfo{pending}, nil).Build()
 				gc.recycleSnapshots(t.Context(), nil)
@@ -102,7 +102,7 @@ func TestReplicatedSnapshotPendingGCRetry(t *testing.T) {
 }
 
 func TestRestoreL0RetirementProofIsRetained(t *testing.T) {
-	collector := &GarbageCollector{}
+	collector := &GarbageCollector{Meta: meta.NewEmptyTestMeta()}
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Dropped, Compacted: true, IsImporting: true})
 	require.False(t, collector.checkDroppedSegmentGC(segment, nil, nil, 0))
 }

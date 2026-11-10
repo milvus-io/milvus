@@ -301,6 +301,9 @@ pytest cdc/testcases --tags L3 -n 0 \
   --sync-timeout 120 --timeout 600
 ```
 
+When HTTP and gRPC use separate ports, set `--upstream-rest-uri` for the
+Snapshot-after-Import test; it defaults to `--upstream-uri`.
+
 Import cases require `dataCoord.import.enableInReplicatingCluster=true` on both
 clusters. They verify manual commit/abort and rejection of `auto_commit=true`.
 Keep the effective `dataCoord.import.enableIDRangeMsg` value consistent across

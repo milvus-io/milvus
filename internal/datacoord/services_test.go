@@ -3832,7 +3832,11 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		VChannelNames: []string{"p1_100v0", "p2_100v1"},
 	}, nil).Build()
 	defer patchCollection.UnPatch()
-	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build()
+	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			require.Contains(t, keys, message.NewExclusiveCollectionNameResourceKey("default", "collection"))
+			return &embeddedBroadcastAPI{}, nil
+		}).Build()
 	defer patchStart.UnPatch()
 	patchClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 	defer patchClose.UnPatch()
@@ -3845,7 +3849,7 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 			require.Equal(t, message.MessageTypeCreateSnapshot, msg.MessageType())
 			require.False(t, msg.IsUnreplicable())
 			require.EqualValues(t, 9001, message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header().GetSnapshotId())
-			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
+			require.Equal(t, message.BroadcastAckModeBarrier, msg.BroadcastHeader().AckMode)
 			// Broadcaster adds CChannel after receiving the caller's data channels.
 			require.ElementsMatch(t, []string{"p1_100v0", "p2_100v1"}, msg.BroadcastHeader().VChannels)
 			return &types2.BroadcastAppendResult{}, nil
@@ -3855,7 +3859,7 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		allocator:       &restoreAllocatorTarget{},
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 		handler:         &embeddedHandler{},
-		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"}, VChannelNames: []string{"p1_100v0", "p2_100v1"}}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4030,7 +4034,7 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -7992,7 +7996,7 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			}).Build()
 			defer allocate.UnPatch()
 			server := seedCollections(&Server{allocator: &restoreAllocatorTarget{}, snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}},
-				&meta.CollectionInfo{ID: 100})
+				&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_100v0"}})
 
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: 100, Description: "daily"})

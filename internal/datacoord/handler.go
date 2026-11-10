@@ -568,14 +568,21 @@ func (h *ServerHandler) ListLoadedSegments(ctx context.Context) ([]int64, error)
 // - Point-in-time restore for data rollback
 // - Collection cloning to different database/cluster
 func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, channelSeekPositions []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
-	// get coll info
+	return h.genSnapshot(ctx, collectionID, channelSeekPositions, "")
+}
+
+// GenSnapshotShard captures one acknowledged shard while its WAL Flush barrier
+// still excludes the suffix. SelectSegments clones a coherent metadata frontier;
+// the returned descriptors, rather than the mutable latest DataView, are retained.
+func (h *ServerHandler) GenSnapshotShard(ctx context.Context, collectionID UniqueID, position *msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+	return h.genSnapshot(ctx, collectionID, []*msgpb.MsgPosition{position}, position.GetChannelName())
+}
+
+func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, channelSeekPositions []*msgpb.MsgPosition, shard string) (*snapshotstorage.SnapshotData, error) {
 	collInfo, err := h.s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
-	partitionIDs := append(slices.Clone(collInfo.Partitions), collInfo.DroppingPartitions...)
-	partitionMapping := maps.Clone(collInfo.PartitionIDsByName)
-
 	// These positions come from the consuming-acked CreateSnapshot broadcast.
 	// Recovery checkpoints may lag behind this collection's durable data.
 	if len(channelSeekPositions) == 0 {
@@ -595,27 +602,19 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
 	physical := h.s.indexMeta.PhysicalIndexFilter(collectionID)
 	indexDefinitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
-	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))
+
 	for _, idx := range indexes {
-		info := &indexpb.IndexInfo{
-			IndexID:         idx.IndexID,
-			CollectionID:    idx.CollectionID,
-			FieldID:         idx.FieldID,
-			IndexName:       idx.IndexName,
-			TypeParams:      idx.TypeParams,
-			IndexParams:     idx.IndexParams,
-			IsAutoIndex:     idx.IsAutoIndex,
-			UserIndexParams: idx.UserIndexParams,
-		}
-		indexInfos = append(indexInfos, info)
 		if physical(idx) {
-			indexDefinitions[idx.IndexID] = info
+			indexDefinitions[idx.IndexID] = snapshotIndexInfo(idx)
 		}
 	}
 
 	segmentInfos := make([]*datapb.SegmentInfo, 0, len(candidateSegments))
 	tasks := make(map[int64]map[int64]*model.SegmentIndex, len(candidateSegments))
 	for _, candidate := range candidateSegments {
+		if shard != "" && candidate.GetInsertChannel() != shard {
+			continue
+		}
 		info, records := h.captureSnapshotSegment(ctx, collectionID, candidate.GetID(), physical)
 		if info == nil {
 			return nil, merr.WrapErrServiceNotReadyMsg("snapshot segment %d changed during capture", candidate.GetID())
@@ -672,6 +671,9 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
+			if shard != "" {
+				return nil, err
+			}
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
 				mlog.FieldCollectionID(collectionID),
 				mlog.Uint64("snapshotTs", snapshotTs),
@@ -691,6 +693,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	if h.s.meta.ChunkManager != nil {
 		rootPath = h.s.meta.ChunkManager.RootPath()
 	}
+	segmentIDs := make([]int64, 0, len(segmentInfos))
 	var manifestBuildIDs []int64
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
 	for _, segInfo := range segmentInfos {
@@ -698,6 +701,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		if err != nil {
 			return nil, err
 		}
+		segmentIDs = append(segmentIDs, segInfo.GetID())
 		manifestBuildIDs = append(manifestBuildIDs, buildIDs...)
 		uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
 		for id, jsonStats := range segInfo.GetJsonKeyStats() {
@@ -742,6 +746,58 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		})
 	}
 
+	data := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: collectionID, CreateTs: int64(snapshotTs), ChannelSeekPositions: channelSeekPositions},
+		// The private shard descriptor deliberately contains no collection recipe.
+		Collection: &datapb.CollectionDescription{}, Segments: segDescList,
+		SegmentIDs: segmentIDs, BuildIDs: manifestBuildIDs, IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
+	}
+	if shard == "" {
+		populateSnapshotMetadata(data, collInfo, indexes)
+	}
+	return data, nil
+}
+
+// PopulateSnapshotMetadata is called under the final CChannel-ordered callback.
+// It does not read or replace the shard data frozen by AckOnce.
+func (h *ServerHandler) PopulateSnapshotMetadata(ctx context.Context, data *snapshotstorage.SnapshotData) error {
+	collectionID := data.SnapshotInfo.GetCollectionId()
+	// get coll info
+	collInfo, err := h.s.meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return err
+	}
+	populateSnapshotMetadata(data, collInfo, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
+	return nil
+}
+
+func snapshotIndexInfo(idx *model.Index) *indexpb.IndexInfo {
+	return &indexpb.IndexInfo{
+		IndexID:         idx.IndexID,
+		CollectionID:    idx.CollectionID,
+		FieldID:         idx.FieldID,
+		IndexName:       idx.IndexName,
+		TypeParams:      idx.TypeParams,
+		IndexParams:     idx.IndexParams,
+		IsAutoIndex:     idx.IsAutoIndex,
+		UserIndexParams: idx.UserIndexParams,
+	}
+}
+
+func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta.CollectionInfo, indexes []*model.Index) {
+	partitionIDs := slices.Clone(collInfo.Partitions)
+	partitionMapping := maps.Clone(collInfo.PartitionIDsByName)
+	for name, id := range partitionMapping {
+		if !slices.Contains(partitionIDs, id) {
+			delete(partitionMapping, name)
+		}
+	}
+
+	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))
+	for _, idx := range indexes {
+		indexInfos = append(indexInfos, snapshotIndexInfo(idx))
+	}
+
 	// Clone schema and add consistency level to properties
 	// This is needed because mustConsumeConsistencyLevel in restore expects consistency level in schema.Properties
 	schema := proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
@@ -750,27 +806,17 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
 	})
 
-	return &snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{
-			CollectionId:         collectionID,
-			PartitionIds:         partitionIDs,
-			CreateTs:             int64(snapshotTs),
-			ChannelSeekPositions: channelSeekPositions,
-		},
-		Collection: &datapb.CollectionDescription{
-			Schema:              schema,
-			NumShards:           int64(collInfo.ShardsNum),
-			NumPartitions:       int64(len(partitionIDs)),
-			ConsistencyLevel:    collInfo.ConsistencyLevel,
-			Properties:          common.CloneKeyValuePairs(collInfo.Properties),
-			Partitions:          partitionMapping,
-			VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
-		},
-		Indexes:                indexInfos,
-		Segments:               segDescList,
-		BuildIDs:               manifestBuildIDs,
-		IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
-	}, nil
+	data.Collection = &datapb.CollectionDescription{
+		Schema:              schema,
+		NumShards:           int64(collInfo.ShardsNum),
+		NumPartitions:       int64(len(partitionIDs)),
+		ConsistencyLevel:    collInfo.ConsistencyLevel,
+		Properties:          common.CloneKeyValuePairs(collInfo.Properties),
+		Partitions:          partitionMapping,
+		VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
+	}
+	data.SnapshotInfo.PartitionIds = partitionIDs
+	data.Indexes = indexInfos
 }
 
 func (h *ServerHandler) captureSnapshotSegment(ctx context.Context, collectionID, segmentID int64, physical func(*model.Index) bool) (*meta.SegmentInfo, map[int64]*model.SegmentIndex) {
