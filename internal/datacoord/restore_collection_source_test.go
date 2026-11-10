@@ -43,7 +43,7 @@ func TestRestoreCollectionDataViewRecoveryFromSource(t *testing.T) {
 			meta.MockManifestIndexSubmissions(t)
 			kv := meta.NewMetaMemoryKV()
 			require.NoError(t, kv.Save(t.Context(), kvdatacoord.MetaPrefix+"/index-metadata-mode", "legacy"))
-			catalog := kvdatacoord.NewCatalog(kv, "", "")
+			catalog := kvdatacoord.NewCatalog(kv, "")
 			channel := "target_100v0"
 			require.NoError(t, catalog.SaveChannelCheckpoint(t.Context(), channel, &msgpb.MsgPosition{ChannelName: channel, Timestamp: 123}))
 			store := metacache.NewMetaStore(catalog)

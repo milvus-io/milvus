@@ -32,7 +32,7 @@ import (
 func NewReplicaSnapshotTestMeta(t *testing.T) *SnapshotMeta {
 	m := CreateTestSnapshotMetaLoaded(t)
 	t.Cleanup(m.LoaderCancel)
-	m.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	m.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m.ensurePinMaps()
 	return m
 }
@@ -46,5 +46,5 @@ func ReplicaSnapshotTestData() *snapshotstorage.SnapshotData {
 
 var (
 	EnsureRestorePinByIDForTest = (*SnapshotMeta).ensureRestorePinByID
-	SnapshotCatalogForTest      = func(m *SnapshotMeta) metastore.DataCoordCatalog { return m.catalog }
+	SnapshotCatalogForTest      = func(m *SnapshotMeta) metastore.GenericCatalog { return m.catalog }
 )

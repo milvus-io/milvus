@@ -135,3 +135,23 @@ func (gc *GarbageCollector) guardIndexGC(collectionID int64) (func(), bool) {
 	}
 	return gc.Option.SnapshotMeta.TryGuardIndexGC(collectionID)
 }
+
+// removeIndexFile rechecks the captured build after both snapshot admission gates.
+// Async workers acquire the guards here, immediately before removing the object.
+func (gc *GarbageCollector) removeIndexFile(ctx context.Context, file string, collectionID, buildID int64) (bool, error) {
+	ctx, release, admitted := gc.tryBeginIndexGC(ctx, collectionID)
+	if !admitted {
+		return false, nil
+	}
+	defer release()
+	releaseIndex, ok := gc.guardIndexGC(collectionID)
+	if !ok {
+		return false, nil
+	}
+	defer releaseIndex()
+	if gc.resourceFileProtected(collectionID, -1, buildID) {
+		return false, nil
+	}
+	err := gc.Option.Cli.Remove(ctx, file)
+	return err == nil, err
+}

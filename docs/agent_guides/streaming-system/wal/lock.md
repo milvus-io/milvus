@@ -13,6 +13,11 @@ Broadcaster's ResourceKey lock. PChannel-level messages sent through the CChanne
 
 See [Message Semantic Docs](../message/message.md) for per-message lock requirements.
 
+ACK mode is orthogonal to these locks. `AckBarrier` does not upgrade shared
+append access or add transaction termination; both depend on the message type.
+Its suffix Flush fence belongs to the consuming path and does not hold an
+append mutex until ACK completion.
+
 ## Pre-TimeTick Write Guards
 
 Under the shared VChannel lock and before `TimeTick` allocates the write
@@ -33,6 +38,7 @@ fixed order:
 
 Guards release in LIFO order (`RowLock` -> `PKIndexGuard` -> WAL locks) after
 the downstream append returns.
+
 ## Local flush and replication
 
 With partial-update CAS enabled, the lock interceptor also acquires local row

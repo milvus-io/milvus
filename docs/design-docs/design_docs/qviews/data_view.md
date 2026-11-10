@@ -257,13 +257,14 @@ views or unacknowledged publications; this change does not enable that GC protoc
 
 ## Import publication
 
-Coordinator-owned CommitImport callbacks synchronously reconcile the committed
-SegmentMeta projection before marking ImportJob Completed. The collection broadcast
-resource lock orders commits through this durable publication. Failure leaves the
-job Committing and retries idempotently. Load/Refresh owns QueryView Up waiting;
-import completion itself is independent of QN readiness. Pending uncommitted
-imports constrain W advancement without blocking membership publication; see the
-[Transform frontier contract](transform_start_after_timetick.md).
+Coordinator-owned CommitImport uses SYNC_UP. Each shard AckOnce persists its
+commit fence, enters Committing under ImportMeta's mutex, clears IsImporting for
+that shard, saves its committed marker, and synchronously publishes DataView
+outside the mutex. A later Snapshot pin on that shard therefore sees the import
+even if the final callback has not run. The CChannel-ordered final callback repairs
+legacy fence-only ACKs and marks Completed. Pending transform bounds stay
+conservative until completion; QueryView Up remains a Load/Refresh obligation.
+See the [Transform frontier contract](transform_start_after_timetick.md).
 
 ## Async reconciliation
 
