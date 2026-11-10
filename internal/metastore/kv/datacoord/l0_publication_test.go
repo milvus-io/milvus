@@ -103,7 +103,7 @@ func TestL0PublicationRetiresInputsAfterEveryV3Target(t *testing.T) {
 			mockey.PatchConvey("all manifest pointers precede every input retirement", t, func() {
 				ctx := t.Context()
 				kv := newCatalogCompactionTargetMemoryKV()
-				catalog := NewCatalog(kv, "", "")
+				catalog := NewCatalog(kv, "")
 				targets := []*datapb.SegmentInfo{
 					{ID: 20, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, ManifestPath: "old-20"},
 					{ID: 30, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, ManifestPath: "old-30"},

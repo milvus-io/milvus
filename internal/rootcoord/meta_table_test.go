@@ -3850,7 +3850,7 @@ func TestMetaTable_TruncateCollection(t *testing.T) {
 			CollectionId: 1,
 		}).
 		WithBody(&message.TruncateCollectionMessageBody{}).
-		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckMode(message.BroadcastAckModeSyncUp)).
 		MustBuildBroadcast()
 
 	meta.TruncateCollection(context.Background(), message.BroadcastResultTruncateCollectionMessageV2{

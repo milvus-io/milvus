@@ -460,6 +460,14 @@ func (sm *Manager) CreateSnapshotWithID(
 	positions []*msgpb.MsgPosition,
 	snapshotID int64,
 ) (int64, error) {
+	return sm.createSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, snapshotID, nil)
+}
+
+func (sm *Manager) CreateSnapshotFromCaptures(ctx context.Context, collectionID int64, name, description string, protectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture) (int64, error) {
+	return sm.createSnapshotWithID(ctx, collectionID, name, description, protectionSeconds, positions, snapshotID, captures)
+}
+
+func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
 	defer sm.createSnapshotLocks.Unlock(collectionID)
@@ -475,6 +483,9 @@ func (sm *Manager) CreateSnapshotWithID(
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		if snapshotID != 0 {
 			if existing.GetId() == snapshotID {
+				if captures != nil {
+					return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
+				}
 				return snapshotID, nil
 			}
 			return 0, merr.WrapErrDataIntegrityMsg("snapshot %s in collection %d has ID %d, expected %d",
@@ -524,7 +535,16 @@ func (sm *Manager) CreateSnapshotWithID(
 	}
 
 	// Generate snapshot data
-	snapshotData, err := sm.handler.GenSnapshot(ctx, collectionID, positions)
+	var snapshotData *snapshotstorage.SnapshotData
+	var err error
+	if captures != nil {
+		snapshotData, err = sm.snapshotMeta.assembleCaptures(ctx, collectionID, snapshotID, positions, captures)
+		if err == nil {
+			err = sm.handler.(shardSnapshotGenerator).PopulateSnapshotMetadata(ctx, snapshotData)
+		}
+	} else {
+		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
+	}
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to generate snapshot", mlog.Err(err))
 		return 0, err
@@ -547,6 +567,9 @@ func (sm *Manager) CreateSnapshotWithID(
 	}
 
 	mlog.Info(context.TODO(), "snapshot created successfully", mlog.Int64("snapshotID", snapshotID))
+	if captures != nil {
+		return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
+	}
 	return snapshotID, nil
 }
 

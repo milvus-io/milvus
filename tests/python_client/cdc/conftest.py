@@ -38,6 +38,7 @@ def pytest_addoption(parser):
         default="http://10.104.17.154:19530",
         help="Upstream Milvus uri",
     )
+    parser.addoption("--upstream-rest-uri", default=None, help="Upstream HTTP endpoint; defaults to --upstream-uri")
     parser.addoption(
         "--upstream-token",
         action="store",
@@ -190,6 +191,12 @@ def sync_timeout(request):
 def upstream_uri(request):
     """Get upstream uri from command line."""
     return request.config.getoption("--upstream-uri")
+
+
+@pytest.fixture(scope="session")
+def upstream_rest_uri(request, upstream_uri):
+    """Support isolated deployments with separate HTTP and gRPC ports."""
+    return request.config.getoption("--upstream-rest-uri") or upstream_uri
 
 
 @pytest.fixture(scope="session")

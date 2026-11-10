@@ -149,7 +149,7 @@ func TestRestoreCopyCoverageRequiresEveryExpectedSegment(t *testing.T) {
 
 func TestRestoreSegmentRegistrationResumesFromJob(t *testing.T) {
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(nil)
 	m := &restoreTestMeta{Meta: &meta.Meta{MetaStore: store, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}, snapshotMeta: &SnapshotMeta{}}
 	copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m.Meta, nil, m.snapshotMeta, nil)
