@@ -146,7 +146,10 @@ impl FileResourcePathHelper {
         with_file_in_root(&root, path, limit, parse)
     }
 
-    #[cfg(feature = "analyzer-remote-tls")]
+    #[cfg(any(
+        feature = "analyzer-remote-tls",
+        feature = "analyzer-remote-tls-openssl"
+    ))]
     pub(crate) fn read_tls_file(&self, path: &str) -> Result<Vec<u8>> {
         self.with_file("tls_allowed_path", Path::new(path), 1024 * 1024, |reader| {
             let mut bytes = Vec::new();
