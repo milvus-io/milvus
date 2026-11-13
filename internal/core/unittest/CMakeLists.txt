@@ -310,6 +310,10 @@ include(CheckIncludeFileCXX)
 check_cxx_compiler_flag("-march=armv8-a+sve" COMPILER_SUPPORTS_SVE)
 check_include_file_cxx("arm_sve.h" COMPILER_HAS_ARM_SVE_HEADER)
 
+# RISC-V V extension probe (for the bitset RVV kernels)
+check_cxx_compiler_flag("-march=rv64gcv" COMPILER_SUPPORTS_RVV)
+check_include_file_cxx("riscv_vector.h" COMPILER_HAS_RISCV_VECTOR_HEADER)
+
 add_executable(bitset_test
         ${CMAKE_HOME_DIRECTORY}/src/bitset/BitsetTest.cpp
 )
@@ -321,6 +325,15 @@ if (COMPILER_SUPPORTS_SVE AND COMPILER_HAS_ARM_SVE_HEADER)
         set_source_files_properties(${CMAKE_HOME_DIRECTORY}/src/bitset/BitsetTest.cpp PROPERTIES COMPILE_FLAGS "-march=armv8-a+sve")
 else()
         message(STATUS "SVE support for the bitset library UT is disabled")
+endif()
+
+if (COMPILER_SUPPORTS_RVV AND COMPILER_HAS_RISCV_VECTOR_HEADER)
+        message(STATUS "RVV support for the bitset library UT is enabled")
+        target_compile_definitions(bitset_test PRIVATE BITSET_ENABLE_RVV_SUPPORT=1)
+
+        set_source_files_properties(${CMAKE_HOME_DIRECTORY}/src/bitset/BitsetTest.cpp PROPERTIES COMPILE_FLAGS "-march=rv64gcv -mabi=lp64d")
+else()
+        message(STATUS "RVV support for the bitset library UT is disabled")
 endif()
 
 target_link_libraries(bitset_test
