@@ -290,6 +290,9 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	if err := dql.ValidateTextStorageV3Enabled(dr.schema.CollectionSchema); err != nil {
 		return ErrWithLog(log, "TEXT field requires StorageV3", err)
 	}
+	if err := dql.ValidateNoBlobField(dr.schema.CollectionSchema); err != nil {
+		return ErrWithLog(log, "BLOB field is not supported yet", err)
+	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
 	// Count the user's filter before the rewriter changes it.

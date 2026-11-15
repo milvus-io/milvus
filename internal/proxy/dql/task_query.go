@@ -875,6 +875,9 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
+	if err := ValidateNoBlobField(t.schema.CollectionSchema); err != nil {
+		return err
+	}
 	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
 		return err
 	}
