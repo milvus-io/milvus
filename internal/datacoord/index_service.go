@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -113,6 +114,23 @@ func setIndexParam(indexParams []*commonpb.KeyValuePair, key, value string) {
 			p.Value = value
 		}
 	}
+}
+
+// segmentIndexParams returns indexParams followed by typeParams, with every
+// index_type pair set to indexType when indexType is not empty. The inputs
+// are IndexMeta's shared, read-only lists, so the result is a new list and
+// an overridden pair is a new element.
+func segmentIndexParams(indexParams, typeParams []*commonpb.KeyValuePair, indexType string) []*commonpb.KeyValuePair {
+	params := slices.Concat(indexParams, typeParams)
+	if indexType == "" {
+		return params
+	}
+	for i, p := range params {
+		if p.GetKey() == common.IndexTypeKey && p.GetValue() != indexType {
+			params[i] = &commonpb.KeyValuePair{Key: p.GetKey(), Value: indexType}
+		}
+	}
+	return params
 }
 
 // CreateIndex create an index on collection.
@@ -415,7 +433,12 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 
 	reqIndexParamMap := funcutil.KeyValuePair2Map(req.GetParams())
 
-	for _, idx := range indexes {
+	// The indexes are shared with IndexMeta; edit shallow copies. The param
+	// lists below are replaced by new lists, never written in place.
+	for i, idx := range indexes {
+		c := *idx
+		idx = &c
+		indexes[i] = idx
 		if len(req.GetParams()) > 0 {
 			fieldSchema, err := schemaHelper.GetFieldFromID(idx.FieldID)
 			if err != nil {
@@ -1318,14 +1341,14 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 					if err != nil {
 						return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 					}
-					indexParams := s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID)
-					indexParams = append(indexParams, s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
+					indexParams := segmentIndexParams(s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID),
+						s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID), segIdx.IndexType)
 					definition := &indexpb.IndexInfo{
 						FieldID:   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
 						IndexName: s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID),
 					}
 					if segIdx.LegacyRowDomain {
-						indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+						indexParams = append(indexParams, &commonpb.KeyValuePair{
 							Key:   common.LegacyRowDomainKey,
 							Value: "true",
 						})
@@ -1377,9 +1400,10 @@ func projectIndexResourceInfo(collectionID int64, segments []*datapb.SegmentInfo
 }
 
 func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *indexpb.IndexInfo, params []*commonpb.KeyValuePair) *indexpb.IndexFilePathInfo {
-	for _, param := range params {
+	// params may hold pairs shared with IndexMeta; replace, never write.
+	for i, param := range params {
 		if param.GetKey() == common.IndexTypeKey && record.IndexType != "" && record.IndexType != param.GetValue() {
-			param.Value = record.IndexType
+			params[i] = &commonpb.KeyValuePair{Key: param.GetKey(), Value: record.IndexType}
 			break
 		}
 	}

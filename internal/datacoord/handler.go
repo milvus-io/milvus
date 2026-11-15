@@ -791,13 +791,10 @@ func uncompressIndexFiles(h *ServerHandler, segment *datapb.SegmentInfo) ([]*ind
 			if err != nil {
 				return nil, err
 			}
-			indexParams := h.s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID)
-			indexParams = append(indexParams, h.s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
-			if segIdx.IndexType != "" {
-				setIndexParam(indexParams, common.IndexTypeKey, segIdx.IndexType)
-			}
+			indexParams := segmentIndexParams(h.s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID),
+				h.s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID), segIdx.IndexType)
 			if segIdx.LegacyRowDomain {
-				indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+				indexParams = append(indexParams, &commonpb.KeyValuePair{
 					Key:   common.LegacyRowDomainKey,
 					Value: "true",
 				})
