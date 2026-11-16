@@ -349,6 +349,9 @@ message GetQueryPlanRequest {
         // SN counts growing data during this call; the returned plan targets QNs only.
         StatisticsRequest statistics_request = 9;
     }
+    // Retry planning on the newest eligible View rather than sampling a handoff
+    // source. Exact schema, load configuration and MVCC constraints still apply.
+    bool bypass_handoff = 10;
 }
 
 message GetMVCCTimestampRequest {

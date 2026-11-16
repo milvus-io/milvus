@@ -641,7 +641,8 @@ type shardRetryState struct {
 	tried             map[qviews.Replica]bool // Attempted replica versions; true requires a newer plan/session.
 	deadNodes         map[int64]struct{}      // QNs excluded only for missing sessions, not raw Unavailable.
 	sessionChanged    <-chan struct{}         // Wakes routing when excluded worker sessions change.
-	previousReplicas  map[int64]struct{}      // Replicas to defer after earlier whole-Proxy failures.
+	previousReplicas   map[int64]struct{}      // Replicas to defer after earlier whole-Proxy failures.
+	lastPlannedMaximum bool                    // Whether the latest plan matched candidate.MaxUpViewVersion.
 }
 
 func (r *shardRetryState) prepareStreamRetry(err error) error {
@@ -659,11 +660,11 @@ func (r *shardRetryState) prepareStreamRetry(err error) error {
 			}
 		}
 	}
-	r.recordFailure(err)
+	r.recordFailure(err, r.lastPlannedMaximum)
 	return nil
 }
 
-func (r *shardRetryState) recordFailure(err error) {
+func (r *shardRetryState) recordFailure(err error, plannedMaximum bool) {
 	r.lastErr = err
 	var failed *workNodeFailure
 	var sessionError *viewerror.NodeSessionUnavailable
@@ -676,7 +677,7 @@ func (r *shardRetryState) recordFailure(err error) {
 			}
 			for candidate := range r.tried {
 				if candidate.ReplicaID == failed.shardID.ReplicaID {
-					r.tried[candidate] = true
+					r.tried[candidate] = r.tried[candidate] || plannedMaximum
 				}
 			}
 		}
@@ -726,7 +727,7 @@ func (s *shardViewQueryClient) executeShard(
 				continue
 			}
 			retry.previousReplicas[failed.shardID.ReplicaID] = struct{}{}
-			retry.recordFailure(retryErr)
+			retry.recordFailure(retryErr, true)
 		}
 	}
 	overloadErr := retry.pendingOverload
@@ -776,6 +777,7 @@ func (s *shardViewQueryClient) executeShard(
 
 		// Phase 1: GetQueryPlan with consistency routing.
 		planReq := params.buildPlanReq(targetShardID)
+		planReq.BypassHandoff = retry.attempt > 0
 		planTimer := clientPlan.Begin()
 		response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 		planTimer.End(err)
@@ -797,6 +799,12 @@ func (s *shardViewQueryClient) executeShard(
 		}
 
 		plan := response.GetPlan()
+		// Handoff (or an exact old schema) may select a version below the
+		// advertised maximum. Failure of that version does not exclude the
+		// maximum: retry planning within the existing budget without waiting
+		// for a directory update that ending the handoff does not publish.
+		plannedMaximum := qviews.FromProtoQueryViewVersion(plan.GetVersion()) == candidate.MaxUpViewVersion
+		retry.lastPlannedMaximum = plannedMaximum
 		if err := qviews.RestoreQueryPlanPayloads(response, planReq); err != nil {
 			return nil, err
 		}
@@ -812,7 +820,7 @@ func (s *shardViewQueryClient) executeShard(
 			}
 		}
 		if blocked {
-			retry.tried[candidate] = true
+			retry.tried[candidate] = retry.tried[candidate] || plannedMaximum
 			continue
 		}
 		if params.consumeResponse != nil {
@@ -864,7 +872,7 @@ func (s *shardViewQueryClient) executeShard(
 				return nil, err
 			}
 			if retryableQueryError(err) {
-				retry.recordFailure(err)
+				retry.recordFailure(err, plannedMaximum)
 				params.resetShard(shardID)
 				continue
 			}
@@ -886,9 +894,10 @@ func (s *shardViewQueryClient) executeShard(
 
 // executeReplica completes one replica attempt. Only the caller decides whether
 // its results are published or another replica is tried.
-func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID qviews.ShardID, params *shardExecParams, deadNodes map[int64]struct{}) (*ShardPlan, bool, error) {
+func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID qviews.ShardID, params *shardExecParams, deadNodes map[int64]struct{}, bypassHandoff bool) (*ShardPlan, bool, error) {
 	metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 	planReq := params.buildPlanReq(targetShardID)
+	planReq.BypassHandoff = bypassHandoff
 	planTimer := clientPlan.Begin()
 	response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 	planTimer.End(err)
@@ -902,7 +911,7 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	for _, worker := range plan.GetWorkNodes() {
 		if qn := worker.GetQueryNode(); qn != nil {
 			if _, dead := deadNodes[qn.GetNodeId()]; dead {
-				return nil, true, nil
+				return &ShardPlan{ShardID: qviews.FromProtoShardID(plan.ShardId), Version: plan.Version}, true, nil
 			}
 		}
 	}

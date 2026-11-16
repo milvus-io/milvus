@@ -215,6 +215,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 	// permitted across all retry rounds for this shard read.
 	extraUsed := false
 	retryOverload := false
+	retryRound := false
 	for attempts := 0; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -247,7 +248,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
-		launch := func(candidate qviews.Replica) *replicaObservation {
+		launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
 			tried[candidate] = false
 			attempts++
 			var observation *replicaObservation
@@ -258,7 +259,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			knownDead := maps.Clone(deadNodes)
 			attemptStarted := time.Now()
 			go func() {
-				plan, blocked, err := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead)
+				plan, blocked, err := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead, bypassHandoff)
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
 				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
@@ -266,7 +267,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}()
 			return observation
 		}
-		primaryObservation := launch(primary)
+		primaryObservation := launch(primary, retryRound)
 		pending := 1
 		var terminalErr error
 		roundRefused := false
@@ -300,7 +301,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					continue
 				}
 				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
-					launch(candidate)
+					launch(candidate, retryRound)
 					pending++
 					hedgeSent = true
 					extraUsed = true
@@ -310,8 +311,9 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				}
 			case result := <-results:
 				pending--
+				plannedMaximum := result.plan == nil || qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
 				if result.blocked {
-					tried[result.candidate] = true
+					tried[result.candidate] = tried[result.candidate] || plannedMaximum
 					continue
 				}
 				if result.err == nil {
@@ -355,7 +357,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				if errors.As(result.err, &failure) && (missingSession || picker.IsErrSubConnNoExist(failure.err)) {
 					if node, ok := failure.node.(qviews.QueryNode); ok {
 						deadNodes[node.ID] = struct{}{}
-						tried[result.candidate] = true
+						tried[result.candidate] = tried[result.candidate] || plannedMaximum
 						if missingSession && sessionChanged == nil {
 							sessionChanged = missing.Changed
 						}
@@ -365,6 +367,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		}
 		stopTimer()
 		recordCompleted(time.Since(started), false, false)
+		retryRound = true
 		if terminalErr != nil {
 			return nil, terminalErr
 		}

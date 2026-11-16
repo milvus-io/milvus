@@ -134,9 +134,9 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	leaseTimer := planLease.Begin()
 	var lease *snview.QueryViewLease
 	if req.GetStatisticsRequest() != nil {
-		lease, err = views.AcquireLatestUpView(ctx, shardID)
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, req.GetBypassHandoff())
 	} else {
-		lease, err = views.AcquireUpViewAtSchema(ctx, shardID, schemaVersion)
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, req.GetBypassHandoff())
 	}
 	leaseTimer.End(err)
 	if err != nil {

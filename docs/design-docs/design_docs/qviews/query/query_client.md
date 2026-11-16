@@ -103,9 +103,22 @@ for Proxy's outer recovery (including AutoLoad). Waiting for an empty/uninitiali
 not consume attempts. After all temporary candidates fail, wait 100 ms or a
 route change before retrying. Request cancellation bounds all waits.
 
-A QN missing from the session resolver is not retried on that timer. Record the
-node and the attempted replica/advertised version; try other replicas, or wait
-for a new maximum Up version or QN session-directory revision. A newly planned
+A QN missing from the session resolver is not dispatched again on that timer.
+A QN ownership mismatch (including an address reused by a replacement NodeID)
+uses the same client-local session-unavailable signal. Record the node and the
+attempted replica/advertised version. When the failed plan selected the advertised
+maximum, try other replicas or wait for a new maximum Up version or QN
+session-directory revision. When the actual plan differs from that maximum,
+keep the candidate eligible for bounded planning retries: an old handoff source
+or exact-schema View cannot certify failure of the newer advertised View, and
+ending a handoff need not change the directory. These retries retain the existing
+100 ms backoff and attempt budget. After the first failed attempt,
+`GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
+exact schema, greatest already-Up LoadInfoVersion and MVCC constraints. This
+request-local flag does not end the handoff window for other queries. Older SNs
+ignore the additive flag; the existing retry budget still bounds repeated old
+plans, but deterministic target selection requires an upgraded SN.
+A newly planned
 View still containing a known missing QN is rejected before accepting inline SN
 results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
 resolver revisions without copying topology or creating per-query watches.
