@@ -49,6 +49,8 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
+	handoff       *linearHandoff
+	recovered     bool                     // Reconstructed from a persisted Up, even if recovery fails.
 	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
 	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
 	preparing     bool
@@ -85,6 +87,7 @@ func recoverSnShardView(
 		entries[version] = &snViewEntry{
 			ApplyView: handler.ApplyView{View: view},
 			sm:        sm,
+			recovered: true,
 		}
 	}
 	s := &snShardView{
@@ -244,6 +247,9 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 		},
 	})
 	s.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
+	if before == qviews.QueryViewStateReady && entry.sm.State() == qviews.QueryViewStateUp && entry.servingView != nil {
+		s.startHandoffLocked(key.QueryViewVersion, entry)
+	}
 }
 
 // A replica's resource manager owns the local retry policy across role changes.
@@ -504,23 +510,43 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
 	}
 
+	var generation *snViewEntry
+	for version, entry := range s.views {
+		s.advancePendingDownLocked(version, entry)
+		if schema != nil && entry.sm.meta.GetSchemaVersion() != *schema {
+			continue
+		}
+		// Recovering (or failed recovery of) a persisted Up must not admit
+		// new plans at an older LoadInfoVersion while its resources catch up.
+		state := entry.sm.State()
+		wasUp := state == qviews.QueryViewStateUp || (entry.recovered && (entry.sm.IsRecovering() || state == qviews.QueryViewStateUnrecoverable))
+		if !wasUp {
+			continue
+		}
+		if generation == nil || newerPlanningCandidate(entry, generation) {
+			generation = entry
+		}
+	}
 	var selected *snViewEntry
 	var selectedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
-		s.advancePendingDownLocked(version, entry)
-		if entry.sm.IsRecovering() && (schema == nil || entry.sm.meta.GetSchemaVersion() == *schema) {
-			recovering = true
-		}
-		if entry.servingView == nil || (schema != nil && entry.servingView.Meta.GetSchemaVersion() != *schema) {
+		if generation == nil || entry.sm.meta.GetSchemaVersion() != generation.sm.meta.GetSchemaVersion() || entry.sm.meta.GetLoadInfoVersion() != generation.sm.meta.GetLoadInfoVersion() {
 			continue
 		}
-		if selected == nil || version.GT(selectedVersion) {
+		if entry.sm.IsRecovering() {
+			recovering = true
+		}
+		if entry.servingView == nil {
+			continue
+		}
+		if selected == nil || newerPlanningCandidate(entry, selected) {
 			selected = entry
 			selectedVersion = version
 		}
 	}
 	if selected != nil {
+		selectedVersion, selected = s.selectHandoffLocked(selectedVersion, selected)
 		return s.newQueryViewLeaseLocked(selectedVersion, selected, true), nil, nil
 	}
 	if recovering {

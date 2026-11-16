@@ -37,6 +37,12 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	entries := shard.SegmentsBySize
 	// Published-schema recovery uses every segment of the retained view.
 	retained := p.recovery != nil && p.recovery.shardID == shardID
+	dataVersion, _ := p.DataVersionForCollection(desired.CollectionID)
+	// Published-schema recovery references its historical LoadInfo; the final
+	// View admission validates that exact config rather than today's desired one.
+	if !retained && !dataVersion.GTE(desired.MinimumDataVersion) {
+		return nil
+	}
 	if !retained && !collection.LoadsAllPartitions() {
 		var loaded []*SegmentDataView
 		for _, segment := range entries {
