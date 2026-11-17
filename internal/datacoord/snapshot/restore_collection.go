@@ -20,7 +20,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -32,7 +31,6 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
-	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -68,6 +66,9 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 	}
 	schema := proto.Clone(snapshot.Collection.GetSchema()).(*schemapb.CollectionSchema)
 	schema.Name, schema.DbName = target, db
+	if err := dcindex.ValidateRestoredIndexes(schema, snapshot.Indexes); err != nil {
+		return 0, err
+	}
 	encoded, err := proto.Marshal(schema)
 	if err != nil {
 		return 0, err
@@ -92,26 +93,8 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 	}()
 	collectionID := body.GetCollectionHeader().GetCollectionId()
 	for _, source := range snapshot.Indexes {
-		id, err := sm.Allocator.AllocID(ctx)
+		index, err := sm.prepareRestoredIndex(ctx, schema, collectionID, source)
 		if err != nil {
-			return 0, err
-		}
-		index := &model.Index{
-			CollectionID: collectionID, FieldID: source.GetFieldID(), IndexID: id,
-			CreateTime: uint64(time.Now().UnixNano()), IndexName: source.GetIndexName(), TypeParams: dcindex.DeleteParams(source.GetTypeParams(), []string{common.MmapEnabledKey}),
-			IndexParams: source.GetIndexParams(), UserIndexParams: source.GetUserIndexParams(), IsAutoIndex: source.GetIsAutoIndex(),
-		}
-		if err := indexparamcheck.ValidateIndexParams(index); err != nil {
-			return 0, err
-		}
-		if err := sm.CheckJSONPathIndexVersion(index); err != nil {
-			return 0, err
-		}
-		var version int32
-		if sm.IndexEngineVersionManager != nil {
-			version = sm.IndexEngineVersionManager.ResolveScalarIndexVersion()
-		}
-		if err := dcindex.CheckFMIndexEngineVersion(index.IndexParams, version); err != nil {
 			return 0, err
 		}
 		body.Indexes = append(body.Indexes, model.MarshalIndexModel(index))

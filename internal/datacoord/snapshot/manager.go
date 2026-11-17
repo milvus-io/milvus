@@ -1198,6 +1198,54 @@ func (sm *Manager) RestoreCollection(
 //
 // Note: Each broadcaster can only be used once due to resource key lock consumption,
 // so we need to create a new broadcaster for each index.
+func (sm *Manager) prepareRestoredIndex(
+	ctx context.Context,
+	schema *schemapb.CollectionSchema,
+	collectionID int64,
+	indexInfo *indexpb.IndexInfo,
+) (*model.Index, error) {
+	indexID, err := sm.Allocator.AllocID(ctx)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to allocate index ID")
+	}
+
+	idx := &model.Index{
+		CollectionID:    collectionID,
+		FieldID:         indexInfo.GetFieldID(),
+		IndexID:         indexID,
+		IndexName:       indexInfo.GetIndexName(),
+		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey}),
+		IndexParams:     indexInfo.GetIndexParams(),
+		CreateTime:      uint64(time.Now().UnixNano()),
+		IsAutoIndex:     indexInfo.GetIsAutoIndex(),
+		UserIndexParams: indexInfo.GetUserIndexParams(),
+	}
+
+	restoredField := typeutil.GetField(schema, idx.FieldID)
+	if indexType := meta.GetIndexType(idx.IndexParams); indexType != "" {
+		if _, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexType); err != nil {
+			return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+		}
+	}
+	if err := indexparamcheck.ValidateIndexParams(idx, restoredField != nil && typeutil.IsVectorType(restoredField.GetDataType())); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	if err := index.CheckOrdinaryArraySortIndex(restoredField, meta.GetIndexType(idx.IndexParams), sm.IndexEngineVersionManager); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	if err := sm.CheckJSONPathIndexVersion(idx); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	resolvedScalarVersion := int32(0)
+	if sm.IndexEngineVersionManager != nil {
+		resolvedScalarVersion = sm.IndexEngineVersionManager.ResolveScalarIndexVersion()
+	}
+	if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	return idx, nil
+}
+
 func (sm *Manager) RestoreIndexes(
 	ctx context.Context,
 	snapshotData *snapshotstorage.SnapshotData,
@@ -1211,51 +1259,15 @@ func (sm *Manager) RestoreIndexes(
 		return merr.Wrapf(err, "failed to get collection %d", collectionID)
 	}
 
+	// Apply the same index policy (multi-scalar gate, per-field cap, dedup) as CreateIndex.
+	if err := index.ValidateRestoredIndexes(coll.Schema, snapshotData.Indexes); err != nil {
+		return err
+	}
+
 	for _, indexInfo := range snapshotData.Indexes {
-		// Allocate new index ID
-		indexID, err := sm.Allocator.AllocID(ctx)
+		idx, err := sm.prepareRestoredIndex(ctx, coll.Schema, collectionID, indexInfo)
 		if err != nil {
-			return merr.Wrap(err, "failed to allocate index ID")
-		}
-
-		// Build index model from snapshot data
-		// Note: TypeParams may contain mmap_enabled which should be filtered out
-		idx := &model.Index{
-			CollectionID:    collectionID,
-			FieldID:         indexInfo.GetFieldID(),
-			IndexID:         indexID,
-			IndexName:       indexInfo.GetIndexName(),
-			TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey}),
-			IndexParams:     indexInfo.GetIndexParams(),
-			CreateTime:      uint64(time.Now().UnixNano()),
-			IsAutoIndex:     indexInfo.GetIsAutoIndex(),
-			UserIndexParams: indexInfo.GetUserIndexParams(),
-		}
-
-		// Validate the index params (basic validation without JSON path parsing)
-		if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		if err := index.CheckOrdinaryArraySortIndex(typeutil.GetField(coll.Schema, idx.FieldID), meta.GetIndexType(idx.IndexParams), sm.IndexEngineVersionManager); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		// Check scalar index engine version for JSON path indexes with new types
-		if err := sm.CheckJSONPathIndexVersion(idx); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		// Check scalar index engine version for FMINDEX — restore broadcasts the
-		// same CreateIndex DDL directly, so it must apply the same gate
-		// Server.CreateIndex does (checkFMIndexEngineVersion), otherwise a
-		// snapshot could create an FMINDEX an old QueryNode cannot load.
-		resolvedScalarVersion := int32(0)
-		if sm.IndexEngineVersionManager != nil {
-			resolvedScalarVersion = sm.IndexEngineVersionManager.ResolveScalarIndexVersion()
-		}
-		if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+			return err
 		}
 
 		// Create a new broadcaster for each index
@@ -1271,7 +1283,7 @@ func (sm *Manager) RestoreIndexes(
 				DbId:         coll.DatabaseID,
 				CollectionId: collectionID,
 				FieldId:      indexInfo.GetFieldID(),
-				IndexId:      indexID,
+				IndexId:      idx.IndexID,
 				IndexName:    indexInfo.GetIndexName(),
 			}).
 			WithBody(&message.CreateIndexMessageBody{
@@ -1288,7 +1300,7 @@ func (sm *Manager) RestoreIndexes(
 		mlog.Info(ctx, "index restored via DDL WAL broadcast",
 			mlog.String("indexName", indexInfo.GetIndexName()),
 			mlog.Int64("fieldID", indexInfo.GetFieldID()),
-			mlog.Int64("indexID", indexID))
+			mlog.Int64("indexID", idx.IndexID))
 	}
 	return nil
 }

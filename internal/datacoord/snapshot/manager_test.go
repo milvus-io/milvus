@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -2375,7 +2376,13 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 	mockBroker := broker.NewMockBroker(t)
 
 	sm := NewSnapshotManager(
-		meta.NewMetaWithCollections(&meta.CollectionInfo{ID: collectionID, DatabaseName: "default"}),
+		meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar}},
+			},
+		}),
 		nil,
 		nil,
 		mockAllocator,
@@ -2405,6 +2412,86 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 
 	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 	assert.False(t, broadcasterCalled)
+}
+
+func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
+	ctx := context.Background()
+	const collectionID = int64(100)
+
+	newSM := func(t *testing.T) *Manager {
+		mockBroker := broker.NewMockBroker(t)
+		mockAllocator := allocator.NewMockAllocator(t)
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
+		catalog := catalogmocks.NewDataCoordCatalog(t)
+		metaStore := metacache.NewMetaStore(catalog)
+		metaStore.PutCollection(&metacache.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64}},
+			},
+		})
+		return NewSnapshotManager(&meta.Meta{MetaStore: metaStore}, nil, nil, mockAllocator, nil, mockBroker, nil, nil)
+	}
+
+	// a snapshot that carries two indexes on one field: the same gate CreateIndex
+	// applies has to hold here, or a restore would hand a segment with two indexes on
+	// one field to a QueryNode that cannot load it
+	twoIndexes := &snapshotstorage.SnapshotData{
+		Indexes: []*indexpb.IndexInfo{
+			{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+			{IndexName: "scalar_bitmap", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}},
+		},
+	}
+	broadcasterCalled := false
+	startBroadcaster := func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
+		broadcasterCalled = true
+		return nil, merr.WrapErrServiceInternal("fixture stops the restore here")
+	}
+
+	t.Run("pending software upgrade gate (auto) refuses the restore as invalid", func(t *testing.T) {
+		setMultiScalarIndex(t, "auto")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+		assert.False(t, broadcasterCalled, "must be refused before broadcasting")
+	})
+
+	t.Run("switch off refuses the restore the way it always did", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+		assert.False(t, broadcasterCalled, "must be refused before broadcasting")
+	})
+
+	t.Run("switch on allows the restore past the gate", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.True(t, broadcasterCalled)
+		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("a single index per field is never gated", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+		sm := newSM(t)
+		broadcasterCalled = false
+		err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+			Indexes: []*indexpb.IndexInfo{
+				{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+			},
+		}, collectionID, startBroadcaster, "snapshot")
+		assert.True(t, broadcasterCalled)
+		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
 }
 
 // --- Test ReadSnapshotData ---
@@ -8640,4 +8727,44 @@ func TestSnapshotExportInspector_TerminalTransitionDuringScan(t *testing.T) {
 	require.True(t, confirmed)
 	saved, _ := meta.GetJob(1)
 	require.Zero(t, saved.copyTasks[0].NodeId)
+}
+
+// setMultiScalarIndex flips dataCoord.index.multiScalarIndex.enable for the duration of a test.
+func setMultiScalarIndex(t *testing.T, value string) {
+	t.Helper()
+	orig := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(value)
+	t.Cleanup(func() {
+		paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(orig)
+	})
+}
+
+func TestSnapshotManager_PrepareRestoredIndex_RejectsRetiredLegacyAliases(t *testing.T) {
+	ctx := context.Background()
+	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Times(2)
+	sm := &Manager{Allocator: mockAllocator}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "num", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "str", DataType: schemapb.DataType_VarChar},
+		},
+	}
+
+	for _, tc := range []struct {
+		fieldID   int64
+		indexName string
+		indexType string
+	}{
+		{fieldID: 101, indexName: "legacy_sort", indexType: "Asceneding"},
+		{fieldID: 102, indexName: "legacy_trie", indexType: "marisa-trie"},
+	} {
+		_, err := sm.prepareRestoredIndex(ctx, schema, 100, &indexpb.IndexInfo{
+			FieldID:   tc.fieldID,
+			IndexName: tc.indexName,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: tc.indexType},
+			},
+		})
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid, tc.indexType)
+	}
 }
