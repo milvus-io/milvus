@@ -8842,3 +8842,141 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
 }
+
+func TestRESTfulV2ExplainPassthrough(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         buildElementNullableStructTestSchema(false),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+
+	explainJSONStr := `{"level":"summary","segments":2,"rows_total":1000}`
+	explainTextStr := "query (segments=2, rows_total=1000)\n"
+
+	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetQueryParams())
+		return err == nil && v == "summary"
+	})).Return(&milvuspb.QueryResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "2"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainJSONStr,
+		},
+		OutputFields: []string{"id"},
+		FieldsData: []*schemapb.FieldData{{
+			FieldName: "id",
+			FieldId:   100,
+			Type:      schemapb.DataType_Int64,
+			Field:     &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}}},
+		}},
+	}, nil).Twice()
+
+	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetSearchParams())
+		return err == nil && (v == "default" || v == "true")
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "1"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "text",
+			Text:   explainTextStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       0,
+			Topks:      []int64{0},
+			Ids:        &schemapb.IDs{},
+		},
+	}, nil).Twice()
+
+	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
+		v, err := funcutil.GetAttrByKeyFromRepeatedKV("explain", req.GetRankParams())
+		fmtV, fmtErr := funcutil.GetAttrByKeyFromRepeatedKV("explain_format", req.GetRankParams())
+		return err == nil && v == "summary" && fmtErr == nil && fmtV == "json"
+	})).Return(&milvuspb.SearchResults{
+		Status: &commonpb.Status{
+			ErrorCode: commonpb.ErrorCode_Success,
+			ExtraInfo: map[string]string{"report_value": "3"},
+		},
+		Explain: &milvuspb.ExplainResult{
+			Format: "json",
+			Text:   explainJSONStr,
+		},
+		Results: &schemapb.SearchResultData{
+			NumQueries:   1,
+			TopK:         1,
+			Topks:        []int64{1},
+			Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			Scores:       []float32{0.9},
+			OutputFields: []string{},
+		},
+	}, nil).Once()
+
+	testEngine := initHTTPServerV2(mp, false)
+	send := func(action, body string) map[string]interface{} {
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+		resp := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+
+	// 1. query forwards top-level explain/explainFormat and embeds JSON explain as structured object.
+	qResp := send(QueryAction, `{"collectionName":"book","filter":"id > 0","outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, qResp[HTTPReturnCode])
+	explainMap, ok := qResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "summary", explainMap["level"])
+	assert.EqualValues(t, 2, explainMap["segments"])
+
+	// 2. get forwards top-level explain/explainFormat and embeds JSON explain.
+	gResp := send(GetAction, `{"collectionName":"book","id":[1],"outputFields":["id"],"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, gResp[HTTPReturnCode])
+	_, ok = gResp[HTTPReturnExplain].(map[string]interface{})
+	assert.True(t, ok)
+
+	// 3. search forwards top-level string or boolean explain and embeds text explain.
+	sResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"default"}`)
+	assert.EqualValues(t, 0, sResp[HTTPReturnCode])
+	assert.Equal(t, explainTextStr, sResp[HTTPReturnExplain])
+	sBoolResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true}`)
+	assert.EqualValues(t, 0, sBoolResp[HTTPReturnCode])
+	assert.Equal(t, explainTextStr, sBoolResp[HTTPReturnExplain])
+
+	// 4. hybrid_search forwards top-level explain/explainFormat onto RankParams and embeds JSON explain.
+	hResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2,"explain":"summary","explainFormat":"json"}`)
+	assert.EqualValues(t, 0, hResp[HTTPReturnCode])
+	hExplain, ok := hResp[HTTPReturnExplain].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 1000, hExplain["rows_total"])
+
+	// 5. Ambiguous top-level explain + searchParams.explain or rerank.params.explain is rejected.
+	ambResp := send(SearchAction, `{"collectionName":"book","data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":true,"searchParams":{"explain":"summary"}}`)
+	assert.NotEqualValues(t, 0, ambResp[HTTPReturnCode])
+	assert.Contains(t, ambResp[HTTPReturnMessage], "ambiguous explain parameters")
+
+	ambHybridResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2}],"rerank":{"strategy":"rrf","params":{"k":60,"explain":"summary"}},"limit":2,"explain":"summary"}`)
+	assert.NotEqualValues(t, 0, ambHybridResp[HTTPReturnCode])
+	assert.Contains(t, ambHybridResp[HTTPReturnMessage], "ambiguous explain parameters")
+
+	// 6. Top-level explain / explainFormat on hybrid_search sub-requests are rejected.
+	subExplainResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2,"explain":"summary"}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2}`)
+	assert.NotEqualValues(t, 0, subExplainResp[HTTPReturnCode])
+	assert.Contains(t, subExplainResp[HTTPReturnMessage], "only supported on top-level hybrid search request")
+
+	subExplainFmtResp := send(HybridSearchAction, `{"collectionName":"book","search":[{"data":[[0.1,0.2]],"annsField":"vec","limit":2,"explainFormat":"json"}],"rerank":{"strategy":"rrf","params":{"k":60}},"limit":2}`)
+	assert.NotEqualValues(t, 0, subExplainFmtResp[HTTPReturnCode])
+	assert.Contains(t, subExplainFmtResp[HTTPReturnMessage], "only supported on top-level hybrid search request")
+}

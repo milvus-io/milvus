@@ -77,7 +77,7 @@ PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
     stats.PrefetchExistsColumns(op_ctx_, pointer);
 }
 
-std::optional<ExprIndexRequirement>
+IndexRequirementResult
 PhyExistsFilterExpr::GetIndexRequirement() const {
     auto req = MakeIndexRequirement(RequiredReader::JsonPath);
     // EXISTS has no cast requirement. Multi-path JSON and projected exact-path
@@ -108,13 +108,10 @@ PhyExistsFilterExpr::DetermineExecPath() {
 
 void
 PhyExistsFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto eval_guard = PrepareLeafEval(context);
     tracer::AutoSpan span(
         "PhyExistsFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput((input != nullptr));
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         data_type = expr_->column_.element_type_;
@@ -167,6 +164,12 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 ? &flight_options
                 : nullptr);
         cached_index_chunk_res_ = cached.result;
+        if (cached.from_cache) {
+            served_from_cache_ = true;
+        }
+    }
+    if (!served_from_cache_) {
+        MarkIndexUsedInEval();
     }
     auto res = MoveOrSliceBitmap(
         *cached_index_chunk_res_, current_index_chunk_pos_, real_batch_size);
@@ -286,6 +289,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
                 TargetBitmap res(active_count_);
                 TargetBitmapView res_view(res);
+                int64_t shredded_scanned = 0;
+                int64_t shared_scanned = 0;
 
                 // process shredding data
                 {
@@ -307,8 +312,9 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         }
                         TargetBitmap temp_valid(active_count_, true);
                         TargetBitmapView temp_valid_view(temp_valid);
-                        index->ExecutorForGettingValid(
+                        const auto scanned = index->ExecutorForGettingValid(
                             op_ctx_, field, temp_valid_view);
+                        shredded_scanned = std::max(shredded_scanned, scanned);
                         res_view |= temp_valid_view;
                     }
 
@@ -325,13 +331,16 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         // Fully resolved cells need neither payload nor
                         // validity. Mixed cells still skip resolved rows in
                         // the evaluator; its validity output is unused.
-                        index->ExecutorForUnresolvedShreddingData<
-                            std::string_view>(op_ctx_,
-                                              field,
-                                              EvaluateShreddedArrayExists,
-                                              TargetBitmapView(array_exists),
-                                              TargetBitmapView(array_exists),
-                                              res_view);
+                        const auto scanned =
+                            index->ExecutorForUnresolvedShreddingData<
+                                std::string_view>(
+                                op_ctx_,
+                                field,
+                                EvaluateShreddedArrayExists,
+                                TargetBitmapView(array_exists),
+                                TargetBitmapView(array_exists),
+                                res_view);
+                        shredded_scanned = std::max(shredded_scanned, scanned);
                         res_view |= TargetBitmapView(array_exists);
                     }
                 }
@@ -342,7 +351,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         "exists_json_stats_shared_data", [this](double us) {
                             json_stats_shared_latency_us_ += us;
                         });
-                    index->ExecuteForSharedData(
+                    shared_scanned = index->ExecuteForSharedData(
                         op_ctx_,
                         bson_index_,
                         pointer,
@@ -355,6 +364,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                 }
 
+                RecordRawScan(std::min<int64_t>(
+                    active_count_, shredded_scanned + shared_scanned));
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
             },
@@ -362,6 +373,9 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
             feature_recorder_,
             !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
+        if (cached.from_cache) {
+            served_from_cache_ = true;
+        }
     }
 
     auto res = MoveOrSliceBitmap(

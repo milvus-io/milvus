@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
@@ -50,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -111,6 +113,7 @@ type SearchTask struct {
 	// on its first line, so a request that will not be counted pays for no
 	// parameter scan, no expression walk and no JSON decode.
 	collectFeatures bool
+	explain         explainTracker
 	// countFeatures is set only on the first task built for a user request, so
 	// the repeat runs above add nothing.
 	countFeatures          bool
@@ -139,6 +142,7 @@ type SearchTask struct {
 	reducedSubResults      []*milvuspb.SearchResults
 	reducedSubScoreInfos   []searchScoreInfo
 	reducedFeatureBits     uint64
+	reducedExplains        []*explainpb.ExecutionExplain
 
 	partitionIDsSet *typeutil.ConcurrentSet[UniqueID]
 
@@ -759,6 +763,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
 	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
 	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	t.explain.reset()
 
 	var err error
 	var filterPlanSize int64
@@ -870,6 +875,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			membershipPreflightBudget,
 			planFunctionScore,
 			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
+			index,
 		)
 		if err != nil {
 			return err
@@ -884,6 +890,14 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			isIterativeFilterSearch(queryInfo.GetHints(), queryInfo.GetSearchParams()),
 		); err != nil {
 			return err
+		}
+		if len(hintRes.explainHints) > 0 {
+			for i := range t.explain.subSearches {
+				if t.explain.subSearches[i].SubReqIndex == index {
+					t.explain.subSearches[i].Hints = hintRes.explainHints
+					break
+				}
+			}
 		}
 		collectIndexHintFeatures(plan, t.featureSink())
 		if queryInfo.GetSearchIteratorV2Info() != nil {
@@ -1039,6 +1053,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	if err := hintRes.validateHybridOuterInherited(ctx, t.node, t.GetCollectionID(), outerIndexHint); err != nil {
 		return err
 	}
+	t.explain.colIndexes = hintRes.colIndexes
 	collectHybridShape(len(t.request.GetSubReqs()), families, t.featureSink())
 
 	t.hybridElementLevel = inferElementLevelHybrid(t.hybridSubSearchInfos)
@@ -1218,6 +1233,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
 	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
 	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	t.explain.reset()
 
 	plan, queryInfo, offset, isIterator, orderByFields, searchType, err := t.tryGeneratePlan(
 		t.request.GetSearchParams(),
@@ -1226,6 +1242,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		nil,
 		t.request.GetFunctionScore(),
 		hasFunctionRerank(t.request),
+		-1,
 	)
 	if err != nil {
 		return err
@@ -1519,6 +1536,7 @@ func (t *SearchTask) tryGeneratePlan(
 	membershipBudget *planparserv2.MembershipPreflightBudget,
 	functionScore *schemapb.FunctionScore,
 	functionRerank bool,
+	subReqIndex int,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
 	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
 	if err != nil || len(annsFieldName) == 0 {
@@ -1580,12 +1598,38 @@ func (t *SearchTask) tryGeneratePlan(
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
 	}
+	if subReqIndex >= 0 {
+		if err := rejectSubSearchExplain(params); err != nil {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+		}
+	}
+	hasUserExpr := strings.TrimSpace(dsl) != ""
+	disableExplain := t.GetIsRecallEvaluation()
+	var explainCfg ExplainConfig
+	if !disableExplain {
+		explainCfg, err = t.explain.config(t.request.GetSearchParams())
+		if err != nil {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+		}
+	}
+	configureExplainPlan(plan, explainCfg, disableExplain, hasUserExpr, subReqIndex, t.schema.CollectionSchema, &t.explain.nextExprID, &t.explain.leaves, &t.explain.asts)
+	if subReqIndex >= 0 && plan.GetPlanOptions().GetExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
+		t.explain.subSearches = append(t.explain.subSearches, explain.SubSearchMeta{
+			SubReqIndex: subReqIndex,
+			AnnsField:   annField.GetName(),
+		})
+	}
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)
 	metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	if !t.IsAdvanced {
-		if err := applySearchIndexHint(t.ctx, t.node, t.GetCollectionID(), t.schema.CollectionSchema, plan, params, searchInfo.iterativeFilter); err != nil {
-			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+		hintRes, hintErr := applySearchIndexHint(t.ctx, t.node, t.GetCollectionID(), t.schema.CollectionSchema, plan, params, searchInfo.iterativeFilter)
+		if hintErr != nil {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, hintErr
+		}
+		if hintRes != nil {
+			t.explain.colIndexes = hintRes.colIndexes
+			t.explain.hints = hintRes.explainHints
 		}
 		collectIndexHintFeatures(plan, t.featureSink())
 	}
@@ -1686,6 +1730,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	var lastErr error
 	var retryErrors []error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		t.reducedExplains = nil
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
@@ -1718,9 +1763,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		var relatedDataSize int64
 		var featureBits uint64
 		var isTopkReduce, isRecallEvaluation bool
+		var streamExplains []*explainpb.ExecutionExplain
 		storageCost := segcore.StorageCost{}
 		metricType := t.GetMetricType()
-		collectMetadata := func(r *internalpb.SearchResults) {
+		collectCommonMetadata := func(r *internalpb.SearchResults) {
 			featureBits |= r.GetFeatureBits()
 			isTopkReduce = isTopkReduce || r.GetIsTopkReduce()
 			isRecallEvaluation = isRecallEvaluation || r.GetIsRecallEvaluation()
@@ -1737,11 +1783,17 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		var reducedSubResults []*milvuspb.SearchResults
 		var reducedSubScoreInfos []searchScoreInfo
 		var recvErr, closeErr error
+		t.reducedExplains = nil
 		if result.SubStreams != nil {
-			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
+			reducedSubResults, reducedSubScoreInfos, streamExplains, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectCommonMetadata)
 		} else {
 			scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
-			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
+			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, func(r *internalpb.SearchResults) {
+				collectCommonMetadata(r)
+				if r.GetExplain() != nil {
+					streamExplains = append(streamExplains, r.GetExplain())
+				}
+			})
 			closeErr = result.Stream.Close()
 		}
 		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
@@ -1776,6 +1828,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		t.reducedScoreInfo = reducedScoreInfo
 		t.reducedSubResults, t.reducedSubScoreInfos = reducedSubResults, reducedSubScoreInfos
 		t.reducedFeatureBits = featureBits
+		t.reducedExplains = streamExplains
 		t.queryChannelsTs = queryChannelsTs
 		t.relatedDataSize = relatedDataSize
 		t.isTopkReduce = isTopkReduce
@@ -2036,7 +2089,7 @@ func (t *SearchTask) consumeSearchResultStream(
 func (t *SearchTask) consumeHybridResultStreams(
 	streams []searchreducestream.ReduceStream,
 	collectMetadata func(*internalpb.SearchResults),
-) (results []*milvuspb.SearchResults, scoreInfos []searchScoreInfo, err error) {
+) (results []*milvuspb.SearchResults, scoreInfos []searchScoreInfo, explains []*explainpb.ExecutionExplain, err error) {
 	var closeOnce, failOnce sync.Once
 	var closeErr, receiveErr error
 	closeStreams := func() {
@@ -2058,26 +2111,31 @@ func (t *SearchTask) consumeHybridResultStreams(
 	}()
 	requests, err := viewquery.BuildSubSearchRequests(t.SearchRequest)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if len(streams) != len(requests) {
-		return nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result stream count does not match sub-search count")
+		return nil, nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result stream count does not match sub-search count")
 	}
 	for _, stream := range streams {
 		if stream == nil {
-			return nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result contains a nil sub-search stream")
+			return nil, nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result contains a nil sub-search stream")
 		}
 	}
 	results = make([]*milvuspb.SearchResults, len(streams))
 	scoreInfos = make([]searchScoreInfo, len(streams))
+	subExplains := make([]*explainpb.ExecutionExplain, len(streams))
 	rewritten := t.subSearchScoresRewritten()
 	var metadataMu sync.Mutex
 	var group errgroup.Group
 	for index, stream := range streams {
 		group.Go(func() error {
 			var recvErr error
+			var collected []*explainpb.ExecutionExplain
 			scoreInfo := newSearchScoreInfo(requests[index].GetMetricType(), scoreRewrittenAt(rewritten, index))
 			results[index], scoreInfos[index], recvErr = t.consumeSearchResultStream(stream, requests[index], scoreInfo, func(chunk *internalpb.SearchResults) {
+				if chunk.GetExplain() != nil {
+					collected = append(collected, chunk.GetExplain())
+				}
 				metadataMu.Lock()
 				defer metadataMu.Unlock()
 				collectMetadata(chunk)
@@ -2087,14 +2145,19 @@ func (t *SearchTask) consumeHybridResultStreams(
 					receiveErr = recvErr
 					closeStreams()
 				})
+				return recvErr
 			}
-			return recvErr
+			subExplains[index] = explain.WrapSubSearch(index, collected)
+			return nil
 		})
 	}
 	if group.Wait() != nil {
-		return nil, nil, receiveErr
+		return nil, nil, nil, receiveErr
 	}
-	return results, scoreInfos, nil
+	if assembled := explain.AssembleHybrid(subExplains...); assembled != nil {
+		explains = []*explainpb.ExecutionExplain{assembled}
+	}
+	return results, scoreInfos, explains, nil
 }
 
 // regroupFinalSearchResult arranges already-selected hits by group without ranking them again.
@@ -2236,10 +2299,12 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		toReduceResults   []*internalpb.SearchResults
 		reducedResult     = t.reducedResult
 		reducedSubResults = t.reducedSubResults
+		reducedExplains   = t.reducedExplains
 		err               error
 	)
 	t.reducedResult = nil
 	t.reducedSubResults = nil
+	t.reducedExplains = nil
 	if reducedResult == nil && reducedSubResults == nil {
 		t.queryChannelsTs = make(map[string]uint64)
 		t.relatedDataSize = 0
@@ -2419,6 +2484,33 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			rd.GroupByFieldValue = rd.GroupByFieldValues[0]
 			rd.GroupByFieldValues = nil
 		}
+	}
+
+	// Execution explain: what the shards did, rendered for the client.
+	explains := reducedExplains
+	if len(explains) == 0 && len(toReduceResults) > 0 {
+		explains = make([]*explainpb.ExecutionExplain, 0, len(toReduceResults))
+		for _, result := range toReduceResults {
+			if result.GetExplain() != nil {
+				explains = append(explains, result.GetExplain())
+			}
+		}
+	}
+	var collectionSchema *schemapb.CollectionSchema
+	if t.schema != nil {
+		collectionSchema = t.schema.CollectionSchema
+	}
+	if err := t.explain.attach(
+		ctx,
+		&t.result.Explain,
+		t.request.GetSearchParams(),
+		t.GetIsRecallEvaluation(),
+		t.node,
+		t.GetCollectionID(),
+		collectionSchema,
+		explains,
+	); err != nil {
+		return err
 	}
 
 	log.Debug(ctx, "Search post execute done",

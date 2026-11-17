@@ -58,13 +58,10 @@ namespace exec {
 
 void
 PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto eval_guard = PrepareLeafEval(context);
     tracer::AutoSpan span(
         "PhyTermFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput((input != nullptr));
     if (exec_path_ == ExprExecPath::PkIndex && !has_offset_input_) {
         result = ExecPkTermImpl();
         return;
@@ -233,6 +230,7 @@ PhyTermFilterExpr::InitPkCacheOffset() {
 
 VectorPtr
 PhyTermFilterExpr::ExecPkTermImpl() {
+    MarkIndexUsedInEval();
     if (!cached_bits_inited_) {
         InitPkCacheOffset();
     }
@@ -589,6 +587,7 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
     }
 
     if (arg_set_->Empty()) {
+        is_constant_folded_ = true;
         MoveCursor();
         return std::make_shared<ColumnVector>(
             TargetBitmap(real_batch_size, false),
@@ -612,6 +611,8 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
         TargetBitmapView valid_res_view(*cached_index_chunk_valid_res_);
 
         // process shredding data
+        int64_t shredded_scanned = 0;
+        int64_t shared_scanned = 0;
         auto try_execute = [&](milvus::index::JSONType json_type,
                                auto get_type) {
             auto target_field = index->GetShreddingField(pointer, json_type);
@@ -642,12 +643,14 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                         }
                     }
                 };
-                index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                         target_field,
-                                                         shredding_executor,
-                                                         nullptr,
-                                                         target_res_view,
-                                                         target_valid_view);
+                const auto scanned =
+                    index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                             target_field,
+                                                             shredding_executor,
+                                                             nullptr,
+                                                             target_res_view,
+                                                             target_valid_view);
+                shredded_scanned = std::max(shredded_scanned, scanned);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -730,9 +733,11 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                 "term_json_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
 
-            index->ExecuteForSharedData(
+            shared_scanned = index->ExecuteForSharedData(
                 op_ctx_, bson_index_, pointer, shared_executor);
         }
+        RecordRawScan(std::min<int64_t>(active_count_,
+                                        shredded_scanned + shared_scanned));
         cached_index_chunk_id_ = 0;
         CachePut(CacheElapsedUs(cache_compute_start));
     }
@@ -965,6 +970,7 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
     auto args =
         std::dynamic_pointer_cast<FlatVectorElement<ReaderType>>(arg_set_);
     if (field_type_ == DataType::JSON && args->values_.empty()) {
+        is_constant_folded_ = true;
         MoveCursor();
         return std::make_shared<ColumnVector>(
             TargetBitmap(real_batch_size, false),
@@ -1011,6 +1017,7 @@ PhyTermFilterExpr::ExecVisitorImplForIndex<bool>() {
         };
     auto args = std::dynamic_pointer_cast<FlatVectorElement<uint8_t>>(arg_set_);
     if (field_type_ == DataType::JSON && args->values_.empty()) {
+        is_constant_folded_ = true;
         MoveCursor();
         return std::make_shared<ColumnVector>(
             TargetBitmap(real_batch_size, false),
@@ -1232,26 +1239,28 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     return res_vec;
 }
 
-std::optional<ExprIndexRequirement>
+IndexRequirementResult
 PhyTermFilterExpr::GetIndexRequirement() const {
     if ((expr_->column_.element_level_ ||
          (expr_->column_.data_type_ == DataType::JSON &&
           !expr_->is_in_field_)) &&
         expr_->vals_.empty()) {
-        return std::nullopt;
+        return IndexRequirementResult::Declined(DeclineReason::ConstantFolded);
     }
     if (expr_->column_.data_type_ == DataType::JSON &&
         expr_->vals_.size() > 1) {
         const auto expected_type = expr_->vals_[0].val_case();
         for (size_t i = 1; i < expr_->vals_.size(); ++i) {
             if (expr_->vals_[i].val_case() != expected_type) {
-                return std::nullopt;
+                return IndexRequirementResult::Declined(
+                    DeclineReason::ValueTypeMismatch);
             }
         }
     }
 
     if (expr_->column_.data_type_ == DataType::JSON && expr_->is_in_field_) {
-        return std::nullopt;
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
 
     auto data_type = expr_->column_.data_type_;
@@ -1261,7 +1270,8 @@ PhyTermFilterExpr::GetIndexRequirement() const {
 
     // ARRAY type cannot use scalar index.
     if (data_type == DataType::ARRAY) {
-        return std::nullopt;
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
 
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
@@ -1271,7 +1281,8 @@ PhyTermFilterExpr::GetIndexRequirement() const {
                 expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
                     return !IsInt64SafeForJsonDoubleIndex(val.int64_val());
                 })) {
-            return std::nullopt;
+            return IndexRequirementResult::Declined(
+                DeclineReason::IndexUnusable);
         }
     }
 
@@ -1318,6 +1329,7 @@ PhyTermFilterExpr::DetermineExecPath() {
     // FallbackToJsonStatsIfEligible().
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
+        decline_reason_ = req.decline_reason;
         exec_path_ =
             is_pk_field_ ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;

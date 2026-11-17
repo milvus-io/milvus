@@ -73,6 +73,9 @@ enum	milvus.proto.plan.BinaryExpr.BinaryOp.LogicalAnd
 enum	milvus.proto.plan.BinaryExpr.BinaryOp.LogicalOr
 enum	milvus.proto.plan.BoostMode.BoostModeMultiply
 enum	milvus.proto.plan.BoostMode.BoostModeSum
+enum	milvus.proto.plan.ExplainLevel.ExplainLevelDetail
+enum	milvus.proto.plan.ExplainLevel.ExplainLevelNone
+enum	milvus.proto.plan.ExplainLevel.ExplainLevelSummary
 enum	milvus.proto.plan.FunctionMode.FunctionModeMultiply
 enum	milvus.proto.plan.FunctionMode.FunctionModeSum
 enum	milvus.proto.plan.FunctionType.FunctionTypeRandom
@@ -135,6 +138,7 @@ enum	milvus.proto.schema.DataType.ArrayOfStruct
 enum	milvus.proto.schema.DataType.ArrayOfVector
 enum	milvus.proto.schema.DataType.BFloat16Vector
 enum	milvus.proto.schema.DataType.BinaryVector
+enum	milvus.proto.schema.DataType.Blob
 enum	milvus.proto.schema.DataType.Bool
 enum	milvus.proto.schema.DataType.Date
 enum	milvus.proto.schema.DataType.Decimal
@@ -1021,6 +1025,7 @@ field	milvus.proto.plan.Expr.column_expr
 field	milvus.proto.plan.Expr.compare_expr
 field	milvus.proto.plan.Expr.element_filter_expr
 field	milvus.proto.plan.Expr.exists_expr
+field	milvus.proto.plan.Expr.expr_id
 field	milvus.proto.plan.Expr.gisfunction_filter_expr
 field	milvus.proto.plan.Expr.is_template
 field	milvus.proto.plan.Expr.json_contains_expr
@@ -1077,6 +1082,7 @@ field	milvus.proto.plan.PlanNode.score_option
 field	milvus.proto.plan.PlanNode.scorers
 field	milvus.proto.plan.PlanNode.vector_anns
 field	milvus.proto.plan.PlanOption.collect_feature_bits
+field	milvus.proto.plan.PlanOption.explain_level
 field	milvus.proto.plan.PlanOption.expr_use_json_stats
 field	milvus.proto.plan.PlanOption.index_hint_strict
 field	milvus.proto.plan.PlanOption.index_hints

@@ -271,10 +271,11 @@ namespace exec {
                real_batch_size);                                                 \
     return res_vec;
 
-std::optional<ExprIndexRequirement>
+IndexRequirementResult
 PhyGISFunctionFilterExpr::GetIndexRequirement() const {
     if (expr_->op_ == proto::plan::GISFunctionFilterExpr_GISOp_STIsValid) {
-        return std::nullopt;
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
     auto req = MakeIndexRequirement(RequiredReader::Spatial);
     req.value_type = DataType::GEOMETRY;
@@ -285,6 +286,7 @@ void
 PhyGISFunctionFilterExpr::DetermineExecPath() {
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
+        decline_reason_ = req.decline_reason;
         exec_path_ = ExprExecPath::RawData;
         return;
     }
@@ -293,7 +295,8 @@ PhyGISFunctionFilterExpr::DetermineExecPath() {
 
 void
 PhyGISFunctionFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     AssertInfo(expr_->column_.data_type_ == DataType::GEOMETRY,
                "unsupported data type: {}",
                expr_->column_.data_type_);
@@ -542,6 +545,7 @@ PhyGISFunctionFilterExpr::EvalForIndexSegment(
         const bool index_is_short =
             PromoteShortGISCoarseBitmap(coarse_global_, covered);
         if (index_is_short) {
+            short_index_degraded_ = true;
             static std::atomic<int64_t> last_short_index_log_us{0};
             if (ShouldLogGeometryThrottled(last_short_index_log_us)) {
                 LOG_WARN(
@@ -588,6 +592,9 @@ PhyGISFunctionFilterExpr::EvalForIndexSegment(
 
         coarse_cached_ = true;
     }
+    if (!short_index_degraded_) {
+        MarkIndexUsedInEval();
+    }
 
     const auto batch_start = current_index_chunk_pos_;
     AssertInfo(batch_start >= 0 &&
@@ -617,6 +624,7 @@ PhyGISFunctionFilterExpr::EvalForIndexSegment(
     if (candidates.any()) {
         auto geometry_cache = segment_->GetGeometryCache(field_id_);
         if (geometry_cache) {
+            RecordRawScan(static_cast<int64_t>(candidates.count()));
             for (auto hit = candidates.find_first(); hit.has_value();
                  hit = candidates.find_next(*hit)) {
                 const auto* geometry =
@@ -638,6 +646,7 @@ PhyGISFunctionFilterExpr::EvalForIndexSegment(
                 // cannot materialize WKB for a later batch or a masked row.
                 auto data_array = segment_->bulk_subscript(
                     op_ctx_, field_id_, hit_offsets.data(), hit_offsets.size());
+                RecordRawScan(static_cast<int64_t>(hit_offsets.size()));
                 const auto& geometry_array =
                     data_array->scalars().geometry_data();
                 const auto& valid_data = GetFieldDataRowValidData(*data_array);

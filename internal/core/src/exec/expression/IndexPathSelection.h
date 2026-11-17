@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/EasyAssert.h"
 #include "common/QueryInfo.h"
 #include "common/Types.h"
 #include "exec/expression/IndexDeclineReason.h"
@@ -141,9 +142,56 @@ struct HintRejectRecord {
     DeclineReason reason{DeclineReason::None};
 };
 
+// Return value of GetIndexRequirement(): either a valid metadata requirement
+// or the specific DeclineReason explaining why index selection is bypassed.
+struct IndexRequirementResult {
+    std::optional<ExprIndexRequirement> req;
+    DeclineReason decline_reason{DeclineReason::CapabilityMismatch};
+
+    IndexRequirementResult() = default;
+
+    IndexRequirementResult(ExprIndexRequirement r)
+        : req(std::move(r)), decline_reason(DeclineReason::None) {
+    }
+
+    static IndexRequirementResult
+    Declined(DeclineReason reason) noexcept {
+        IndexRequirementResult out;
+        out.decline_reason = reason;
+        return out;
+    }
+
+    bool
+    has_value() const noexcept {
+        return req.has_value();
+    }
+
+    const ExprIndexRequirement&
+    operator*() const noexcept {
+        return *req;
+    }
+
+    ExprIndexRequirement&
+    operator*() noexcept {
+        return *req;
+    }
+
+    const ExprIndexRequirement*
+    operator->() const noexcept {
+        return &*req;
+    }
+
+    ExprIndexRequirement*
+    operator->() noexcept {
+        return &*req;
+    }
+};
+
 struct ExecPathDecision {
     ExprExecPath path{ExprExecPath::RawData};
 
+    // Most specific gate rejection across candidates on this field (for explain).
+    DeclineReason fallback_reason{DeclineReason::None};
     // Per-hint decline reasons recorded for loaded hinted candidates on this
     // target (empty when no hint targets this field/path).
     std::vector<HintRejectRecord> hint_rejects;
@@ -595,7 +643,6 @@ DetermineExecPath(const ExprIndexRequirement& req,
         segcore::IndexKey key;
     };
     std::vector<RankedCandidate> ranked;
-
     DeclineReason best_reject = DeclineReason::None;
     std::vector<HintRejectRecord> hint_rejects;
     bool saw_field_entry = false;
@@ -675,6 +722,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
                   DeclineReasonName(reason));
         return {
             .path = ExprExecPath::RawData,
+            .fallback_reason = reason,
             .hint_rejects = std::move(hint_rejects),
         };
     }
@@ -694,6 +742,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
+        .fallback_reason = best_reject,
         .hint_rejects = std::move(hint_rejects),
         .candidates = std::move(candidates),
     };

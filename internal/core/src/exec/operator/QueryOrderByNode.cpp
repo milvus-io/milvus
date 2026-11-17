@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "exec/ExplainRecorder.h"
 #include "log/Log.h"
 
 namespace milvus {
@@ -140,6 +141,13 @@ PhyQueryOrderByNode::NoMoreInput() {
 
     // Trigger sorting
     sort_buffer_->NoMoreInput();
+    if (const auto& explain =
+            operator_context_->get_exec_context()->get_explain();
+        explain != nullptr) {
+        explain->SetOpRows(get_operator_id(),
+                           sort_buffer_->NumInputRows(),
+                           sort_buffer_->NumOutputRows());
+    }
 
     LOG_DEBUG("QueryOrderByNode: NoMoreInput called, {} rows sorted",
               sort_buffer_->NumInputRows());
@@ -166,6 +174,13 @@ PhyQueryOrderByNode::GetOutput() {
 
     // Wrap columns in RowVector
     auto row_vector = std::make_shared<RowVector>(std::move(output_columns));
+    if (const auto& explain =
+            operator_context_->get_exec_context()->get_explain();
+        explain != nullptr) {
+        explain->SetOpRows(get_operator_id(),
+                           sort_buffer_->NumInputRows(),
+                           sort_buffer_->NumOutputRows());
+    }
 
     LOG_DEBUG("QueryOrderByNode: GetOutput returned {} rows, total output={}",
               row_vector->size(),

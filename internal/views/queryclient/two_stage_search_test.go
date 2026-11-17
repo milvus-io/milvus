@@ -16,6 +16,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -500,4 +501,75 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			require.Equal(t, []int32{2, 2, 2}, counts)
 		})
 	}
+}
+
+func TestTwoStageSearchMergesStage1ExplainOnlyWhenCompleted(t *testing.T) {
+	stage1Explain := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Operators: []*explainpb.ExplainOpStats{{
+				Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+				Segments: 1,
+				RowsIn:   100,
+				RowsOut:  20,
+				Conditions: []*explainpb.ExplainConditionStats{{
+					ExprId:   1,
+					FieldId:  101,
+					Segments: 1,
+					RowsIn:   100,
+					RowsOut:  20,
+					IdxScan:  100,
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:  901,
+						Family:   "sort",
+						Segments: 1,
+						IdxScan:  100,
+					}},
+				}},
+			}},
+		},
+	}
+	makeStage2Response := func() *viewpb.SearchOnViewResponse {
+		return &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Explain: &explainpb.ExecutionExplain{
+					Group: &explainpb.ExplainSegmentGroup{
+						Segments:       1,
+						SealedSegments: 1,
+						RowsTotal:      100,
+						Operators: []*explainpb.ExplainOpStats{{
+							Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+							Segments:       1,
+							CachedSegments: 1,
+							RowsIn:         100,
+							RowsOut:        20,
+						}},
+					},
+				},
+			},
+		}
+	}
+
+	incomplete := twoStageSearch{
+		completed: false,
+		filters:   map[int64]*internalpb.SearchResults{11: {Explain: stage1Explain}},
+	}
+	respFallback := makeStage2Response()
+	incomplete.mergeFeatures(qviews.NewQueryNode(11), respFallback)
+	require.Len(t, respFallback.GetLegacyResults().GetExplain().GetGroup().GetOperators(), 1)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, respFallback.GetLegacyResults().GetExplain().GetGroup().GetOperators()[0].GetKind())
+
+	complete := twoStageSearch{
+		completed: true,
+		filters:   map[int64]*internalpb.SearchResults{11: {Explain: stage1Explain}},
+	}
+	respMerged := makeStage2Response()
+	complete.mergeFeatures(qviews.NewQueryNode(11), respMerged)
+	grp := respMerged.GetLegacyResults().GetExplain().GetGroup()
+	require.Equal(t, int64(1), grp.GetSegments())
+	require.Equal(t, int64(100), grp.GetRowsTotal())
+	require.Len(t, grp.GetOperators(), 2)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, grp.GetOperators()[0].GetKind())
+	require.Len(t, grp.GetOperators()[0].GetConditions(), 1)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, grp.GetOperators()[1].GetKind())
+	require.Equal(t, int64(1), grp.GetOperators()[1].GetCachedSegments())
 }

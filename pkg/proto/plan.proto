@@ -358,6 +358,7 @@ message Expr {
     RoaringFilterExpr roaring_filter_expr = 23;
   };
   bool is_template = 20;
+  int64 expr_id = 24;
 }
 
 message VectorANNS {
@@ -448,6 +449,12 @@ message IndexHint {
    string index_name = 3;
 }
 
+enum ExplainLevel {
+   ExplainLevelNone = 0;
+   ExplainLevelSummary = 1;
+   ExplainLevelDetail = 2;
+}
+
 message PlanOption {
    bool expr_use_json_stats = 1;
    // Record which execution features (filter paths, scalar index types,
@@ -461,6 +468,9 @@ message PlanOption {
    // have not loaded the hinted index (unloaded, growing, or small segments)
    // pass through with normal selection.
    bool index_hint_strict = 4;
+   // Controls ExplainRecorder creation, leaf attribution, and per-segment
+   // detail retention when non-zero (ExplainLevelNone disables explain).
+   ExplainLevel explain_level = 5;
 };
 
 message PlanNode {
