@@ -100,7 +100,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void

@@ -85,6 +85,8 @@ void
 PhyColumnExpr::Eval(EvalCtx& context, VectorPtr& result) {
     tracer::AutoSpan span("PhyColumnExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->type()));
+    last_raw_read_rows_ = 0;
+    last_batch_used_value_reader_ = false;
 
     auto input = context.get_offset_input();
     SetHasOffsetInput(input != nullptr);
@@ -139,6 +141,7 @@ PhyColumnExpr::DoEval(OffsetVector* input) {
     if (count == 0) {
         return nullptr;
     }
+    last_raw_read_rows_ = count;
     if (!data_column_) {
         const auto field = expr_->GetColumn().field_id_;
         data_column_ = snapshot_ ? snapshot_->GetDataScanResources(field).first
@@ -231,10 +234,12 @@ PhyColumnExpr::DoEvalFromValueReader(OffsetVector* input) {
     auto* values = result->template RawAsValues<T>();
     TargetBitmapView valid(result->GetValidRawData(), real_batch_size);
     valid.set();
-    if (!GatherFromValueReader(
-            offsets.data(), real_batch_size, values, valid)) {
+    if (GatherFromValueReader(offsets.data(), real_batch_size, values, valid)) {
+        last_batch_used_value_reader_ = true;
+    } else {
         AssertInfo(segment_->type() == SegmentType::Growing,
                    "sealed value reader does not cover the requested offsets");
+        last_raw_read_rows_ = real_batch_size;
         using Value = std::
             conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
         const auto field = expr_->GetColumn().field_id_;

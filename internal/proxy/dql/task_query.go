@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
@@ -42,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -124,6 +126,7 @@ type QueryTask struct {
 	// on its first line.
 	features             featureusage.FeatureSet
 	collectFeatures      bool
+	explain              explainTracker
 	allQueryCnt          int64
 	totalRelatedDataSize int64
 	mustUsePartitionKey  bool
@@ -702,11 +705,31 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		collectExprTemplateFeatures(t.request.GetExprTemplateValues(), t.featureSink())
 		collectExecFeatureBits(t.plan, t.collectFeatures)
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
-		t.strictHintItems, err = applyQueryStrictIndexHint(ctx, t.node, t.GetCollectionID(), schema.CollectionSchema, t.plan, t.request.GetQueryParams())
+		hasUserExpr := strings.TrimSpace(t.request.Expr) != ""
+		disableExplain := t.reQuery || t.internalTask
+		t.explain.reset()
+		var explainCfg ExplainConfig
+		if !disableExplain {
+			explainCfg, err = t.explain.config(t.request.GetQueryParams())
+			if err != nil {
+				return err
+			}
+		}
+		configureExplainPlan(t.plan, explainCfg, disableExplain, hasUserExpr, -1, schema.CollectionSchema, &t.explain.nextExprID, &t.explain.leaves, &t.explain.asts)
+		var hintRes *hintResolver
+		hintRes, err = applyQueryIndexHint(ctx, t.node, t.GetCollectionID(), schema.CollectionSchema, t.plan, t.request.GetQueryParams())
 		if err != nil {
 			return err
 		}
+		if hintRes != nil {
+			t.strictHintItems = hintRes.strictItems
+			t.explain.colIndexes = hintRes.colIndexes
+			t.explain.hints = hintRes.explainHints
+		}
 		collectIndexHintFeatures(t.plan, t.featureSink())
+	} else if t.reQuery || t.internalTask {
+		t.explain.reset()
+		configureExplainPlan(t.plan, ExplainConfig{}, true, false, -1, nil, nil, nil, nil)
 	}
 	// parse output fields names
 	originalOuputFields := t.request.GetOutputFields()
@@ -1387,6 +1410,32 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		metrics.ProxyQueryExecuteLatency.WithLabelValues(paramtable.GetStringNodeID(), t.getQueryLabel(), t.executePath).
 			Observe(float64(time.Since(t.executeStart).Microseconds()) / 1000.0)
 	}
+	// Execution explain: what the shards did, rendered for the client.
+	if !t.reQuery && !t.internalTask {
+		explains := make([]*explainpb.ExecutionExplain, 0, len(toReduceResults))
+		for _, result := range toReduceResults {
+			if result.GetExplain() != nil {
+				explains = append(explains, result.GetExplain())
+			}
+		}
+		var collectionSchema *schemapb.CollectionSchema
+		if t.schema != nil {
+			collectionSchema = t.schema.CollectionSchema
+		}
+		if err := t.explain.attach(
+			ctx,
+			&t.result.Explain,
+			t.request.GetQueryParams(),
+			false,
+			t.node,
+			t.GetCollectionID(),
+			collectionSchema,
+			explains,
+		); err != nil {
+			return err
+		}
+	}
+
 	log.Debug(ctx, "Query PostExecute done")
 	return nil
 }
@@ -1536,6 +1585,13 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		output.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
 		output.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 		output.FeatureBits |= chunk.GetFeatureBits()
+		if chunk.GetExplain() != nil {
+			if output.GetExplain() == nil {
+				output.Explain = chunk.GetExplain()
+			} else {
+				output.Explain = explain.Merge(output.GetExplain(), chunk.GetExplain())
+			}
+		}
 		output.MvccTimestamp = max(output.GetMvccTimestamp(), chunk.GetMvccTimestamp())
 		if cost := chunk.GetCostAggregation(); cost != nil {
 			totalRelatedDataSize := output.GetCostAggregation().GetTotalRelatedDataSize() + cost.GetTotalRelatedDataSize()

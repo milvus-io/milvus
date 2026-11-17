@@ -1647,6 +1647,44 @@ GetSearchResultFeatureBits(CSearchResult result) {
 }
 
 void
+GetSearchResultExplain(CSearchResult c_search_result,
+                       void** out_blob,
+                       int* out_size) {
+    if (out_blob == nullptr || out_size == nullptr) {
+        return;
+    }
+    *out_blob = nullptr;
+    *out_size = 0;
+    if (c_search_result == nullptr) {
+        return;
+    }
+    try {
+        auto* result = static_cast<SearchResult*>(c_search_result);
+        const auto& blob = result->explain_blob_;
+        if (blob.empty()) {
+            return;
+        }
+        if (blob.size() >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+            LOG_WARN(
+                "GetSearchResultExplain: explain blob size {} exceeds INT_MAX",
+                blob.size());
+            return;
+        }
+        void* buf = malloc(blob.size());
+        if (buf == nullptr) {
+            LOG_WARN("GetSearchResultExplain: failed to allocate {} bytes",
+                     blob.size());
+            return;
+        }
+        std::memcpy(buf, blob.data(), blob.size());
+        *out_blob = buf;
+        *out_size = static_cast<int>(blob.size());
+    }
+    CGO_CATCH_AND_LOG("GetSearchResultExplain")
+}
+
+void
 GetSearchResultMetadata(CSearchResult c_search_result,
                         bool* has_group_by,
                         int64_t* group_size,

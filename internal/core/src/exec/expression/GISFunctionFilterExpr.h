@@ -180,7 +180,7 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void
@@ -192,6 +192,46 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
     bool
     ReportsIndexDecline() const override {
         return expr_->op_ != proto::plan::GISFunctionFilterExpr_GISOp_STIsValid;
+    }
+
+    void
+    RecordExplainDecision() override {
+        auto* explain = explain_;
+        if (explain == nullptr) {
+            return;
+        }
+        const bool used_index =
+            exec_path_ == ExprExecPath::ScalarIndex && !short_index_degraded_;
+        int64_t index_id = 0;
+        std::string family;
+        std::string path;
+        bool nested = false;
+        if (used_index && selected_index_entry_.has_value()) {
+            if (auto id = selected_index_entry_->key.identity.pre_built_id();
+                id.has_value()) {
+                index_id = *id;
+            }
+            family = selected_index_entry_->family;
+            path = selected_index_entry_->json_path;
+            nested = selected_index_entry_->caps.nested;
+        }
+        DeclineReason reason = DeclineReason::None;
+        if (!used_index) {
+            reason = short_index_degraded_
+                         ? DeclineReason::IndexUnusable
+                         : ResolveExplainDeclineReason(
+                               /*offset_bypassed=*/false,
+                               /*served_from_cache=*/served_from_cache_);
+        }
+        explain->RecordDecision(field_id_,
+                                expr_id_,
+                                used_index,
+                                index_id,
+                                family,
+                                nested,
+                                path,
+                                reason);
+        FlushExplainHintOutcomes(explain, used_index, index_id, reason);
     }
 
     std::optional<milvus::expr::ColumnInfo>
@@ -257,6 +297,7 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
      */
     // whether coarse results have been prefetched once
     bool coarse_cached_ = false;
+    bool short_index_degraded_ = false;
     // global coarse bitmap (segment-level)
     TargetBitmap coarse_global_;
     // global not-null bitmap (segment-level)

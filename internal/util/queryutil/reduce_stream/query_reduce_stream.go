@@ -28,9 +28,11 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -191,11 +193,12 @@ type OrderedReduceStream struct {
 	computedFields    []*schemapb.FieldData // QueryScan: empty computed-column templates, without input rows.
 	computedKnown     bool                  // Whether input established the QueryScan computed-column layout.
 
-	metadata        *internalpb.RetrieveResults // Metadata accumulated from child Chunks.
-	metadataEmitted bool                        // Whether metadata has been attached to an output Chunk.
-	closed          bool                        // Whether child streams and retained buffers were released.
-	finished        bool                        // Whether subsequent Recv calls return EOF.
-	closeErr        error                       // Result of closing child streams.
+	metadata        *internalpb.RetrieveResults   // Metadata accumulated from child Chunks.
+	explains        []*explainpb.ExecutionExplain // Per-child explain payloads merged once on metadata emission.
+	metadataEmitted bool                          // Whether metadata has been attached to an output Chunk.
+	closed          bool                          // Whether child streams and retained buffers were released.
+	finished        bool                          // Whether subsequent Recv calls return EOF.
+	closeErr        error                         // Result of closing child streams.
 }
 
 // NewReduceStream creates the Query ReduceStream selected by request semantics.
@@ -475,6 +478,9 @@ func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults) 
 	s.metadata.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
 	s.metadata.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 	s.metadata.FeatureBits |= chunk.GetFeatureBits()
+	if exp := chunk.GetExplain(); exp != nil {
+		s.explains = append(s.explains, exp)
+	}
 	s.metadata.MvccTimestamp = max(s.metadata.GetMvccTimestamp(), chunk.GetMvccTimestamp())
 	s.metadata.CostAggregation = mergeQueryCost(s.metadata.GetCostAggregation(), chunk.GetCostAggregation())
 }
@@ -496,9 +502,22 @@ func (s *OrderedReduceStream) attachMetadata(chunk *internalpb.RetrieveResults) 
 	chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
 	chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
 	chunk.FeatureBits = metadata.GetFeatureBits()
+	chunk.Explain = mergeStreamExplains(s.explains)
 	chunk.MvccTimestamp = metadata.GetMvccTimestamp()
 	s.metadataEmitted = true
 	s.metadata = nil
+	s.explains = nil
+}
+
+func mergeStreamExplains(explains []*explainpb.ExecutionExplain) *explainpb.ExecutionExplain {
+	switch len(explains) {
+	case 0:
+		return nil
+	case 1:
+		return explains[0]
+	default:
+		return explain.Merge(explains...)
+	}
 }
 
 func buildRetrieveChunk(units []queryReduceUnit) (*internalpb.RetrieveResults, error) {
@@ -534,6 +553,7 @@ type UnOrderedReduceStream struct {
 	outputChunks []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
 	outputIndex  int                           // Index of the next prepared Chunk.
 	metadata     *internalpb.RetrieveResults   // Metadata accumulated from child Chunks.
+	explains     []*explainpb.ExecutionExplain // Per-child explain payloads merged once on metadata emission.
 	closed       bool                          // Whether child streams and retained buffers were released.
 	finished     bool                          // Whether subsequent Recv calls return EOF.
 	closeErr     error                         // Result of closing child streams.
@@ -695,6 +715,9 @@ func (s *UnOrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults
 	s.metadata.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
 	s.metadata.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 	s.metadata.FeatureBits |= chunk.GetFeatureBits()
+	if exp := chunk.GetExplain(); exp != nil {
+		s.explains = append(s.explains, exp)
+	}
 	s.metadata.MvccTimestamp = max(s.metadata.GetMvccTimestamp(), chunk.GetMvccTimestamp())
 	s.metadata.CostAggregation = mergeQueryCost(s.metadata.GetCostAggregation(), chunk.GetCostAggregation())
 }
@@ -715,8 +738,10 @@ func (s *UnOrderedReduceStream) attachMetadata(chunk *internalpb.RetrieveResults
 	chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
 	chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
 	chunk.FeatureBits = metadata.GetFeatureBits()
+	chunk.Explain = mergeStreamExplains(s.explains)
 	chunk.MvccTimestamp = metadata.GetMvccTimestamp()
 	s.metadata = nil
+	s.explains = nil
 }
 
 func (s *UnOrderedReduceStream) fail(err error) error {
@@ -749,6 +774,7 @@ func (s *UnOrderedReduceStream) closeChildren() error {
 	s.reducer = nil
 	s.outputBuffer = nil
 	s.metadata = nil
+	s.explains = nil
 	return s.closeErr
 }
 
@@ -826,6 +852,7 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int) ([]
 	first.ScannedRemoteBytes = result.GetScannedRemoteBytes()
 	first.ScannedTotalBytes = result.GetScannedTotalBytes()
 	first.FeatureBits = result.GetFeatureBits()
+	first.Explain = result.GetExplain()
 	first.MvccTimestamp = result.GetMvccTimestamp()
 	return chunks, nil
 }
@@ -874,6 +901,7 @@ func (s *OrderedReduceStream) closeChildren() error {
 	s.outputChunks = nil
 	s.seenPKs = nil
 	s.metadata = nil
+	s.explains = nil
 	return s.closeErr
 }
 

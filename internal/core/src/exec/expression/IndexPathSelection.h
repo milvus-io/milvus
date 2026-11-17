@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/EasyAssert.h"
 #include "common/QueryInfo.h"
 #include "common/Types.h"
 #include "exec/expression/IndexDeclineReason.h"
@@ -136,9 +137,56 @@ struct ExprIndexRequirement {
     bool require_nested{false};
 };
 
+// Return value of GetIndexRequirement(): either a valid metadata requirement
+// or the specific DeclineReason explaining why index selection is bypassed.
+struct IndexRequirementResult {
+    std::optional<ExprIndexRequirement> req;
+    DeclineReason decline_reason{DeclineReason::CapabilityMismatch};
+
+    IndexRequirementResult() = default;
+
+    IndexRequirementResult(ExprIndexRequirement r)
+        : req(std::move(r)), decline_reason(DeclineReason::None) {
+    }
+
+    static IndexRequirementResult
+    Declined(DeclineReason reason) noexcept {
+        IndexRequirementResult out;
+        out.decline_reason = reason;
+        return out;
+    }
+
+    bool
+    has_value() const noexcept {
+        return req.has_value();
+    }
+
+    const ExprIndexRequirement&
+    operator*() const noexcept {
+        return *req;
+    }
+
+    ExprIndexRequirement&
+    operator*() noexcept {
+        return *req;
+    }
+
+    const ExprIndexRequirement*
+    operator->() const noexcept {
+        return &*req;
+    }
+
+    ExprIndexRequirement*
+    operator->() noexcept {
+        return &*req;
+    }
+};
+
 struct ExecPathDecision {
     ExprExecPath path{ExprExecPath::RawData};
 
+    // Most specific gate rejection across candidates on this field (for explain).
+    DeclineReason fallback_reason{DeclineReason::None};
     // Why a loaded hinted index for this target was declined, if any.
     DeclineReason hint_reject_reason{DeclineReason::None};
     // All eligible inventory entries ordered best-first (preserving lowest
@@ -559,6 +607,35 @@ ParamRank(const ExprIndexRequirement& req,
 
 }  // namespace index_path_detail
 
+inline std::optional<DeclineReason>
+CheckEntryGate(const ExprIndexRequirement& req,
+               const segcore::IndexCapabilityEntry& entry) {
+    if (!index_path_detail::PathMatches(req, entry)) {
+        return DeclineReason::JsonPathNotCovered;
+    }
+    if (req.require_nested && !entry.caps.nested) {
+        return DeclineReason::CapabilityMismatch;
+    }
+    if (!index_path_detail::ReaderMatches(req, entry)) {
+        return DeclineReason::CapabilityMismatch;
+    }
+    if (index_path_detail::NeedsCandidateRefine(req, entry) &&
+        !req.accepts_candidates) {
+        return DeclineReason::CandidatesNeedRefine;
+    }
+    if (req.has_offset_input && req.reader == RequiredReader::PatternMatch &&
+        entry.caps.ngram_candidates) {
+        return DeclineReason::CapabilityMismatch;
+    }
+    if (!index_path_detail::ValueTypeMatches(req, entry)) {
+        return DeclineReason::ValueTypeMismatch;
+    }
+    if (!index_path_detail::LiteralSupported(req, entry)) {
+        return DeclineReason::LiteralNotSupported;
+    }
+    return std::nullopt;
+}
+
 inline ExecPathDecision
 DetermineExecPath(const ExprIndexRequirement& req,
                   const segcore::FieldIndexCapability& capabilities) {
@@ -571,7 +648,8 @@ DetermineExecPath(const ExprIndexRequirement& req,
         segcore::IndexKey key;
     };
     std::vector<RankedCandidate> ranked;
-
+    // Most specific gate reached across candidates on this field, plus the
+    // most specific gate reached among hinted candidates for strict-hint errors.
     DeclineReason best_reject = DeclineReason::None;
     DeclineReason hint_reject = DeclineReason::None;
     bool saw_field_entry = false;
@@ -581,46 +659,18 @@ DetermineExecPath(const ExprIndexRequirement& req,
         }
         saw_field_entry = true;
         const int hint_rank = has_field_hint ? HintRank(req, entry) : -1;
+        if (const auto gate_reject = CheckEntryGate(req, entry);
+            gate_reject.has_value()) {
+            if (*gate_reject > best_reject) {
+                best_reject = *gate_reject;
+            }
+            if (hint_rank >= 0 && *gate_reject > hint_reject) {
+                hint_reject = *gate_reject;
+            }
+            continue;
+        }
         const bool needs_refine =
             index_path_detail::NeedsCandidateRefine(req, entry);
-        const auto reject = [&](DeclineReason reason) {
-            if (reason > best_reject) {
-                best_reject = reason;
-            }
-            if (hint_rank >= 0 && reason > hint_reject) {
-                hint_reject = reason;
-            }
-        };
-        if (!index_path_detail::PathMatches(req, entry)) {
-            reject(DeclineReason::JsonPathNotCovered);
-            continue;
-        }
-        if (req.require_nested && !entry.caps.nested) {
-            reject(DeclineReason::CapabilityMismatch);
-            continue;
-        }
-        if (!index_path_detail::ReaderMatches(req, entry)) {
-            reject(DeclineReason::CapabilityMismatch);
-            continue;
-        }
-        if (needs_refine && !req.accepts_candidates) {
-            reject(DeclineReason::CandidatesNeedRefine);
-            continue;
-        }
-        if (req.has_offset_input &&
-            req.reader == RequiredReader::PatternMatch &&
-            entry.caps.ngram_candidates) {
-            reject(DeclineReason::CapabilityMismatch);
-            continue;
-        }
-        if (!index_path_detail::ValueTypeMatches(req, entry)) {
-            reject(DeclineReason::ValueTypeMismatch);
-            continue;
-        }
-        if (!index_path_detail::LiteralSupported(req, entry)) {
-            reject(DeclineReason::LiteralNotSupported);
-            continue;
-        }
         // Hint priority precedes rule-based preference; remaining ties are
         // broken by exactness, family priority, same-family parameter rank,
         // and ascending IndexIdentity via std::stable_sort.
@@ -647,6 +697,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
                   ToString(reason));
         return {
             .path = ExprExecPath::RawData,
+            .fallback_reason = reason,
             .hint_reject_reason = hint_reject,
         };
     }
@@ -666,6 +717,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
+        .fallback_reason = best_reject,
         .hint_reject_reason = hint_reject,
         .candidates = std::move(candidates),
     };

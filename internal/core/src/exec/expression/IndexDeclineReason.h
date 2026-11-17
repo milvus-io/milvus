@@ -16,52 +16,12 @@
 
 #pragma once
 
-#include <cstdint>
+#include "common/IndexDecision.h"
 
 namespace milvus::exec {
 
-// Why a candidate index was not usable for one leaf. Ordered by gate
-// specificity so later-gate declines compare higher directly. Strings exist
-// for logs, strict errors, and tests (see ToString).
-enum class DeclineReason : uint8_t {
-    None = 0,
-    // Nothing to choose from: the field carries no index entry on this segment.
-    NoIndexOnField,
-    // The index covers a different JSON path than the leaf asks for.
-    JsonPathNotCovered,
-    // The index cannot serve this kind of predicate at all (family capability).
-    CapabilityMismatch,
-    // The index serves predicates of another value type.
-    ValueTypeMismatch,
-    // The index returns a superset and the leaf cannot refine it.
-    CandidatesNeedRefine,
-    // The index refused this literal (for example NGRAM shorter than min_gram).
-    LiteralNotSupported,
-    // Reached past metadata gates and failed post-pin runtime validation.
-    IndexUnusable,
-};
-
-inline const char*
-ToString(DeclineReason reason) {
-    switch (reason) {
-        case DeclineReason::NoIndexOnField:
-            return "no_index_on_field";
-        case DeclineReason::JsonPathNotCovered:
-            return "json_path_not_covered";
-        case DeclineReason::CapabilityMismatch:
-            return "capability_mismatch";
-        case DeclineReason::ValueTypeMismatch:
-            return "value_type_mismatch";
-        case DeclineReason::CandidatesNeedRefine:
-            return "candidate_needs_refine";
-        case DeclineReason::LiteralNotSupported:
-            return "literal_not_supported";
-        case DeclineReason::IndexUnusable:
-            return "index_unusable";
-        case DeclineReason::None:
-        default:
-            return "none";
-    }
-}
+using milvus::DeclineReason;
+using milvus::IndexDecision;
+using milvus::ToString;
 
 }  // namespace milvus::exec

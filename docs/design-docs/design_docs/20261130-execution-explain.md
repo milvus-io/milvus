@@ -120,11 +120,18 @@ Each filter leaf reports `segments`, `skipped_segments` (completely short-circui
 | `type_mismatch` | Predicate value type or JSON cast shape does not match the index |
 | `path_uncovered` | Queried JSON path is not covered by any loaded JSON index on the segment |
 | `unusable` | Index declined at runtime (cost guard, cannot refine candidates, or flat JSON required) |
-| `hint_mismatch` | A hint targeted the field, no eligible index ran, and the hinted index was absent on this segment |
 | `cached` | Satisfied from the segment filter or leaf expression cache |
 | `not_nullable` | Null check short-circuited on a non-nullable schema field |
+| `constant_folded` | Predicate folded to a constant without touching storage or an index (e.g., empty JSON `IN []`, empty `json_contains`, or non-nullable type overflow) |
 
 All counts come from runtime execution rather than estimates. Fused two-stage expressions (batched `LIKE` and `GIS` coarse-plus-refine) still attribute Phase 1 coarse scans (`idx_scan`) and Phase 2 candidate refinement (`rows_in`, `raw_scan`, `rows_out`) back to each original `expr_id`. Rescore boost sub-expressions are excluded from main filter explain.
+
+### Index Hint Diagnostics (`hints`)
+
+When a request passes `index_hints`, Explain attaches an ordered `hints` diagnostic block at the `query` level (or per `sub_search` for `HybridSearch`, and per `[segment <id>]` in `segments_detail`), omitted completely when no `index_hints` are supplied:
+
+- **Proxy static ignore (`ignored_reason`)**: Hints discarded before plan dispatch report `unknown_index`, `vector_index`, `invisible_index`, `unsupported_index`, `unreferenced`, or `lookup_failed`.
+- **Segcore per-segment outcome (`used_segments` + `unused`)**: Dispatched hints are tracked individually in caller priority order across segments, reporting `used_segments` and `unused` counts across `growing`, `not_loaded`, `superseded` (a higher-priority hint on the same target already satisfied the leaf), `unsupported_op`, `unsupported_literal`, `type_mismatch`, `path_uncovered`, `unusable`, `cached`, `constant_folded`, `not_nullable`, and `skipped`. Two-Stage Search pairs Stage 1 filter outcomes with Stage 2 so Stage 2 whole-filter cache hits do not double-count sealed segments.
 
 ## Latency Timing
 
