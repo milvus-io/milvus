@@ -16,6 +16,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -500,4 +501,161 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			require.Equal(t, []int32{2, 2, 2}, counts)
 		})
 	}
+}
+
+func TestTwoStageSearchMergesStage1ExplainOnlyWhenCompleted(t *testing.T) {
+	stage1Explain := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Operators: []*explainpb.ExplainOpStats{{
+				Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+				Segments: 1,
+				RowsIn:   100,
+				RowsOut:  20,
+				Conditions: []*explainpb.ExplainConditionStats{{
+					ExprId:   1,
+					FieldId:  101,
+					Segments: 1,
+					RowsIn:   100,
+					RowsOut:  20,
+					IdxScan:  100,
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:  901,
+						Family:   "sort",
+						Segments: 1,
+						IdxScan:  100,
+					}},
+				}},
+			}},
+		},
+	}
+	makeStage2Response := func() *viewpb.SearchOnViewResponse {
+		return &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Explain: &explainpb.ExecutionExplain{
+					Group: &explainpb.ExplainSegmentGroup{
+						Segments:       1,
+						SealedSegments: 1,
+						RowsTotal:      100,
+						Operators: []*explainpb.ExplainOpStats{{
+							Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+							Segments:       1,
+							CachedSegments: 1,
+							RowsIn:         100,
+							RowsOut:        20,
+						}},
+					},
+				},
+			},
+		}
+	}
+
+	incomplete := twoStageSearch{
+		completed: false,
+		filters:   map[int64]*internalpb.SearchResults{11: {Explain: stage1Explain}},
+	}
+	respFallback := makeStage2Response()
+	incomplete.mergeFeatures(qviews.NewQueryNode(11), respFallback)
+	require.Len(t, respFallback.GetLegacyResults().GetExplain().GetGroup().GetOperators(), 1)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, respFallback.GetLegacyResults().GetExplain().GetGroup().GetOperators()[0].GetKind())
+
+	complete := twoStageSearch{
+		completed: true,
+		filters:   map[int64]*internalpb.SearchResults{11: {Explain: stage1Explain}},
+	}
+	respMerged := makeStage2Response()
+	complete.mergeFeatures(qviews.NewQueryNode(11), respMerged)
+	grp := respMerged.GetLegacyResults().GetExplain().GetGroup()
+	require.Equal(t, int64(1), grp.GetSegments())
+	require.Equal(t, int64(100), grp.GetRowsTotal())
+	require.Len(t, grp.GetOperators(), 2)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, grp.GetOperators()[0].GetKind())
+	require.Len(t, grp.GetOperators()[0].GetConditions(), 1)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, grp.GetOperators()[1].GetKind())
+	require.Equal(t, int64(1), grp.GetOperators()[1].GetCachedSegments())
+
+	// StreamingNode results must never receive QueryNode Stage-1 explain.
+	respSN := makeStage2Response()
+	complete.mergeFeatures(qviews.NewStreamingNode("p"), respSN)
+	require.Len(t, respSN.GetLegacyResults().GetExplain().GetGroup().GetOperators(), 1)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, respSN.GetLegacyResults().GetExplain().GetGroup().GetOperators()[0].GetKind())
+}
+
+func TestTwoStageSearchStreamsExplainMergedOnceAndRetryDiscardsStale(t *testing.T) {
+	enableTwoStageSearch(t)
+	setupTestReplicaRouting(t)
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	var filters, streams int
+	plan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		response := twoStageResponse(id)
+		response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+		response.Primary.Plan.GetLegacySearchRequest().Nq = 1
+		response.Primary.Plan.GetLegacySearchRequest().MetricType = "IP"
+		return response, nil
+	}).Build()
+	defer plan.UnPatch()
+	filter := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		filters++
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+			Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{2, 3},
+			Explain: &explainpb.ExecutionExplain{
+				Group: &explainpb.ExplainSegmentGroup{
+					Operators: []*explainpb.ExplainOpStats{{
+						Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+						Segments: 1,
+						RowsIn:   int64(filters * 100),
+						RowsOut:  20,
+					}},
+				},
+			},
+		}}, nil
+	}).Build()
+	defer filter.UnPatch()
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+		return req, nil
+	}).Build()
+	defer tune.UnPatch()
+	service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+		streams++
+		if streams == 1 {
+			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: viewerror.NewViewNotFound("retry")}}}, nil
+		}
+		first := newTestSearchChunk(5, []int64{1}, []float32{0.9})
+		first.Explain = &explainpb.ExecutionExplain{
+			Group: &explainpb.ExplainSegmentGroup{
+				Segments: 1, SealedSegments: 1, RowsTotal: 200,
+				Operators: []*explainpb.ExplainOpStats{{
+					Kind: explainpb.ExplainOp_EXPLAIN_OP_FILTER, Segments: 1, CachedSegments: 1, RowsIn: 200, RowsOut: 20,
+				}},
+			},
+		}
+		second := newTestSearchChunk(5, []int64{2}, []float32{0.8})
+		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: first}, {chunk: second}}}, nil
+	}}
+	client := newShardViewQueryClient(3, &fakeQueryPlanClient{}, service)
+	defer client.replicas.Close()
+	request := &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}
+	results, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: request}, 1)
+	require.NoError(t, err)
+	defer results[0].Close()
+
+	var explains []*explainpb.ExecutionExplain
+	for {
+		chunk, err := results[0].Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if chunk.GetExplain() != nil {
+			explains = append(explains, chunk.GetExplain())
+		}
+	}
+	require.Equal(t, 2, filters)
+	require.Equal(t, 2, streams)
+	// Stage-1 explain is attached only on chunk 0 and reflects attempt 2 (RowsIn=200), not attempt 1.
+	require.Len(t, explains, 1)
+	ops := explains[0].GetGroup().GetOperators()
+	require.Len(t, ops, 2)
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER, ops[0].GetKind())
+	require.EqualValues(t, 200, ops[0].GetRowsIn())
+	require.Equal(t, explainpb.ExplainOp_EXPLAIN_OP_FILTER, ops[1].GetKind())
 }

@@ -114,11 +114,16 @@ PhyElementFilterBitsNode::GetOutput() {
         query_context_->get_active_count());
     query_context_->set_active_element_count(first_elem);
 
-    if (element_exprs_->NeedsStrictIndexHintValidation()) {
+    if (element_exprs_ != nullptr &&
+        element_exprs_->NeedsStrictIndexHintValidation()) {
         element_exprs_->ValidateStrictIndexHints();
     }
 
     if (first_elem == 0) {
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            explain->SetOpRows(get_operator_id(), 0, 0);
+        }
         // No active row has struct elements. Keep the output as a doc-level
         // all-filtered bitmap so downstream operators can still consume a
         // non-empty filter and convert it if they need element-level input.
@@ -186,6 +191,13 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
     // Eval (expressions return nullptr on empty input) and mark all elements as
     // filtered out.
     if (count == 0) {
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            explain->SetOpRows(get_operator_id(), 0, 0);
+            if (total_elements > 0 && element_exprs_ != nullptr) {
+                MarkExplainEvalEntered(element_exprs_->exprs(), explain.get());
+            }
+        }
         TargetBitmap bitset(total_elements, true);
         TargetBitmap valid_bitset(total_elements, true);
         return std::make_pair(std::move(bitset), std::move(valid_bitset));
@@ -231,6 +243,14 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         // (expressions return nullptr on empty input) and mark all elements
         // as filtered out.
         if (element_offsets.empty()) {
+            if (const auto& explain = query_context_->get_explain();
+                explain != nullptr) {
+                explain->SetOpRows(get_operator_id(), 0, 0);
+                if (total_elements > 0 && element_exprs_ != nullptr) {
+                    MarkExplainEvalEntered(element_exprs_->exprs(),
+                                           explain.get());
+                }
+            }
             TargetBitmap bitset(total_elements, true);
             TargetBitmap valid_bitset(total_elements, true);
             return std::make_pair(std::move(bitset), std::move(valid_bitset));
@@ -275,6 +295,13 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         }
 
         bitset.flip();
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            explain->SetOpRows(
+                get_operator_id(),
+                static_cast<int64_t>(element_offsets.size()),
+                total_elements - static_cast<int64_t>(bitset.count()));
+        }
 
         tracer::AddEvent(
             fmt::format("evaluated_elements: {}, total_elements: {}",
@@ -366,6 +393,16 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         }
 
         eval_bitset.flip();
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            const int64_t input_elements =
+                all_parents ? total_elements
+                            : static_cast<int64_t>(elem_bitset.count());
+            explain->SetOpRows(
+                get_operator_id(),
+                input_elements,
+                total_elements - static_cast<int64_t>(eval_bitset.count()));
+        }
 
         tracer::AddEvent(
             fmt::format("evaluated_elements: {}, total_elements: {}",

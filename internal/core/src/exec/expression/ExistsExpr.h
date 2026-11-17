@@ -100,7 +100,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void
@@ -125,7 +125,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
     VectorPtr
     EvalJsonExistsForDataSegmentByStats();
 
-    void
+    int64_t
     RecheckLegacyJsonStatsExists(TargetBitmapView result);
 
  private:

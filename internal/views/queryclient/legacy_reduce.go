@@ -7,9 +7,11 @@ import (
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -136,11 +138,15 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 			}
 		}
 		result, err = segments.ReduceAdvancedSearchResults(ctx, reduced)
+		if err != nil {
+			return nil, err
+		}
+		result.Explain = mergeExplain(inputs)
 	} else {
 		result, err = segments.ReduceSearchOnQueryNode(ctx, inputs, info)
-	}
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Preserve accounting even for empty worker results discarded by reducers.
 	result.ScannedRemoteBytes, result.ScannedTotalBytes = scannedRemote, scannedTotal
@@ -149,6 +155,25 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	result.CostAggregation = cost
 	result.Status = merr.Success()
 	return result, nil
+}
+
+// mergeExplain preserves worker-assembled advanced search explains across the
+// sub-result re-bucketing above (plain search reduction merges Explain inside
+// ReduceSearchResults).
+func mergeExplain(inputs []*internalpb.SearchResults) *explainpb.ExecutionExplain {
+	nodes := make([]*explainpb.ExecutionExplain, 0, len(inputs))
+	for _, input := range inputs {
+		if node := input.GetExplain(); node != nil {
+			nodes = append(nodes, node)
+		}
+	}
+	if len(nodes) == 0 {
+		return nil
+	}
+	if len(nodes) == 1 {
+		return nodes[0]
+	}
+	return explain.Merge(nodes...)
 }
 
 func mergeLegacyCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {

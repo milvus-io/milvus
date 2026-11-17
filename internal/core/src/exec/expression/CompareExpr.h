@@ -254,6 +254,11 @@ class PhyCompareFilterExpr : public Expr {
         return std::nullopt;
     }
 
+    const std::shared_ptr<const milvus::expr::CompareExpr>&
+    compare_expr() const noexcept {
+        return expr_;
+    }
+
     bool
     CanExecuteAllAtOnce() const override {
         return false;
@@ -562,6 +567,11 @@ class PhyCompareFilterExpr : public Expr {
     VectorPtr
     ExecCompareRightType(EvalCtx& context);
 
+    void
+    RecordCompareExplain(bool left_used_index,
+                         bool right_used_index,
+                         int64_t batch_rows);
+
  private:
     const FieldId left_field_;
     const FieldId right_field_;
@@ -573,6 +583,9 @@ class PhyCompareFilterExpr : public Expr {
     const int64_t active_count_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     int64_t batch_size_;
+    bool explain_recorded_{false};
+    IndexDecision left_explain_;
+    IndexDecision right_explain_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;
     ValueLookupSource left_value_lookup_;
     ValueLookupSource right_value_lookup_;

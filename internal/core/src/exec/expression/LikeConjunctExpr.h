@@ -51,6 +51,11 @@ class PhyLikeConjunctExpr : public Expr {
         return "PhyLikeConjunctExpr";
     }
 
+    const std::vector<std::shared_ptr<PhyUnaryRangeFilterExpr>>&
+    ngram_exprs() const {
+        return ngram_exprs_;
+    }
+
  private:
     int64_t
     GetNextBatchSize();

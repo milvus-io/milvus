@@ -3,8 +3,10 @@ package viewquery
 import (
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -129,6 +131,7 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 	}
 	var selectedCost *internalpb.CostAggregation
 	var relatedDataSize int64
+	var explains []*explainpb.ExecutionExplain
 
 	for index, result := range results {
 		if result.GetIsTopkReduce() {
@@ -147,6 +150,9 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 		if cost := result.GetCostAggregation(); cost != nil && (selectedCost == nil || selectedCost.GetResponseTime() < cost.GetResponseTime()) {
 			selectedCost = cost
 		}
+		if node := result.GetExplain(); node != nil {
+			explains = append(explains, explain.WrapSubSearch(index, []*explainpb.ExecutionExplain{node}))
+		}
 
 		searchResults.NumQueries = result.GetNumQueries()
 		searchResults.SubResults = append(searchResults.SubResults, &internalpb.SubSearchResults{
@@ -159,6 +165,14 @@ func assembleAdvancedSearchResults(results []*internalpb.SearchResults) *interna
 			SlicedOffset:   result.GetSlicedOffset(),
 			ReqIndex:       int64(index),
 		})
+	}
+
+	// Non-streaming advanced search reduces all sub-searches locally on the
+	// worker, so AssembleHybrid computes the worker-local segment union and
+	// strips SegmentStats here (streaming hybrid search instead streams raw
+	// sub-search explains with SegmentStats to Proxy for cross-stream union).
+	if len(explains) > 0 {
+		searchResults.Explain = explain.AssembleHybrid(explains...)
 	}
 
 	searchResults.ChannelsMvcc = channelsMVCC
