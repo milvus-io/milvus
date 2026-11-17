@@ -3693,22 +3693,66 @@ func TestIndexMeta_NestedParamsAndVisibleConflictAndRestoredPolicy(t *testing.T)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Contains(t, err.Error(), "same definition")
 
-		// 2. Unnamed request colliding with derived base name "title" -> ErrParameterInvalid.
+		// 2. Unnamed second scalar index on the same field hits the closed multi-scalar gate
+		// directly instead of prompting to specify index_name explicitly.
 		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
 			CollectionID: 10,
 			FieldID:      101,
 			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
 		}, "title", false, false)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.Contains(t, err.Error(), "specify index_name explicitly")
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
 
-		// 3. Explicit name colliding with another field's index -> ErrParameterInvalid.
+		// 2b. Explicit false gate also rejects unnamed second scalar index directly.
+		origFalse := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("false")
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "title", false, false)
+		paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origFalse)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+
+		// 3. Explicit colliding name is a permanent error and rejects with name collision
+		// even when the target field already has an index and the multi-scalar gate is closed.
 		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
 			CollectionID: 10,
 			FieldID:      101,
 			IndexName:    "other_field_idx",
 			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
 		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "already used by another index")
+
+		// 3a. Reusing the existing index's own explicit name on the same field with a different
+		// definition also rejects with name collision rather than the multi-scalar gate error.
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "title",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "already used by another index")
+
+		// 3b. Distinct explicit name on a field that already has an index hits the closed gate.
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "title_bitmap_new",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+
+		// 3c. Cross-field name collision on a field with no existing indexes still rejects with name collision.
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      103,
+			IndexName:    "other_field_idx",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "third_field", false, false)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Contains(t, err.Error(), "already used by another index")
 
@@ -3930,6 +3974,10 @@ func TestIndexMeta_NestedParamsAndVisibleConflictAndRestoredPolicy(t *testing.T)
 	})
 
 	t.Run("NGRAM build key matches leading zeros but not unbuildable legacy leading plus", func(t *testing.T) {
+		paramtable.Init()
+		origGate := Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+		defer Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+
 		kZero, ok := normalizeScalarBuildKey([]*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
 			{Key: indexparamcheck.MinGramKey, Value: "02"},

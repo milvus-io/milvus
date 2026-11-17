@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -120,11 +121,25 @@ enum class IndexKind : uint8_t {
     Ngram,
 };
 
+struct StaticIndexCapability {
+    std::string family;
+    DataType value_type{DataType::NONE};
+    index::ReaderCaps caps;
+};
+
+struct CapabilityResolveOption {
+    // Target JSON path when selecting for a JSON expression; unrelated lazy
+    // typed JSON path entries stay cold instead of inspecting remote metadata.
+    std::optional<std::string_view> json_path;
+};
+
 struct IndexRegistration {
     IndexKey key;
     IndexKind kind{IndexKind::Scalar};
     std::string json_path;
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
+    // Set for eager scalar indexes that can serve raw column values.
+    bool has_raw_data{false};
 };
 
 // Copies registration metadata and classifies the resolved family.
