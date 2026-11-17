@@ -66,6 +66,10 @@ class IndexIdentity {
     bool
     operator<(const IndexIdentity& other) const;
 
+    // The persisted index id when this identity names a pre-built index.
+    std::optional<int64_t>
+    pre_built_id() const;
+
     // Renders the identity for logs: the pre-built index id, or "local:<n>"
     // for a segment-local registration.
     std::string
@@ -163,6 +167,11 @@ struct IndexCapabilityEntry {
 
     // Missing or unsupported validity evidence for predicates, not EXISTS.
     bool incompatible_json_projection_validity{false};
+
+    // True when a typed JSON projection applies a cast function (e.g.
+    // STRING_TO_DOUBLE) that changes predicate semantics relative to plain
+    // casts or JsonStats on the same path.
+    bool has_json_cast_function{false};
 };
 
 struct StaticIndexCapability {
@@ -191,6 +200,7 @@ struct IndexRegistration {
     // Registered family key when known without opening the artifact (e.g.
     // "inverted", "sort", "bitmap", "hybrid").
     std::string family;
+    bool has_json_cast_function{false};
 
     bool
     IsInterimVector() const {

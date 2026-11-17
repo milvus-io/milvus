@@ -34,6 +34,7 @@
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/FieldMeta.h"
+#include "common/JsonCastFunction.h"
 #include "common/JsonCastType.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
@@ -1742,6 +1743,14 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
         registration.json_path = path->second;
         registration.json_cast_type = index::RuntimeJsonCastType(
             is_ngram ? index::NGRAM_INDEX_TYPE : "", cast_type);
+        if (!is_ngram &&
+            cast_type.data_type() == JsonCastType::DataType::DOUBLE) {
+            if (const auto fn_it = info.index_params.find(JSON_CAST_FUNCTION);
+                fn_it != info.index_params.end()) {
+                registration.has_json_cast_function =
+                    JsonCastFunction::FromString(fn_it->second).match<double>();
+            }
+        }
     }
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
@@ -1806,6 +1815,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     meta.params = registration.params;
     meta.incompatible_json_projection_validity =
         info.incompatible_json_projection_validity;
+    meta.has_json_cast_function = registration.has_json_cast_function;
     return meta;
 }
 

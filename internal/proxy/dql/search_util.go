@@ -717,6 +717,19 @@ func isSearchIterator(params []*commonpb.KeyValuePair) bool {
 	return value == "True" || value == "true"
 }
 
+// effectiveFilterHint matches C++ ProtoParser::ParseSearchInfo: top-level
+// hints takes precedence when non-empty; otherwise params.hints (if string) is used.
+func effectiveFilterHint(hints, searchParamStr string) string {
+	if hints != "" {
+		return hints
+	}
+	res := gjson.Get(searchParamStr, common.HintsKey)
+	if res.Exists() && res.Type == gjson.String {
+		return res.String()
+	}
+	return ""
+}
+
 // parseSearchInfo returns QueryInfo and offset
 func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled bool) (*SearchInfo, error) {
 	var topK int64
