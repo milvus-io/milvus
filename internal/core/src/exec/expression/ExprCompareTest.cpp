@@ -19,6 +19,7 @@
 #include <folly/FBVector.h>
 #include <stddef.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -42,6 +43,7 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
 #include "gtest/gtest.h"
@@ -1536,6 +1538,137 @@ TEST_P(ExprTest, TestCompareExprNullable2) {
     expr = build_expr(DataType::DOUBLE);
     plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
     final = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+}
+
+TEST(SortedInt64PkValueLookupTest, SkipsColdUserIndexesAndReadsRawColumn) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto other_fid = schema->AddDebugField("other_int", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    constexpr int64_t N = 16;
+    auto raw_data = DataGen(schema, N);
+    auto pk_col = raw_data.get_col<int64_t>(pk_fid);
+    auto other_col = raw_data.get_col<int64_t>(other_fid);
+
+    auto make_cold_pk_index = [&](int64_t index_id,
+                                  const std::string& index_type,
+                                  std::atomic<int>& calls) {
+        LoadIndexInfo info{};
+        info.field_id = pk_fid.get();
+        info.field_type = DataType::INT64;
+        info.index_id = index_id;
+        info.index_engine_version = 5;
+        info.index_params = {{index::INDEX_TYPE, index_type}};
+        info.schema = (*schema)[pk_fid].ToProto();
+        info.lazy_index_factory =
+            [&calls](
+                milvus::OpContext*) -> segcore::IndexInventory::ResolvedData {
+            ++calls;
+            ThrowInfo(ErrorCode::UnexpectedError,
+                      "cold PK lazy slot must not be resolved");
+        };
+        return info;
+    };
+
+    // Sorted INT64 PK segment: both HYBRID (no static_capability) and STL_SORT
+    // (static value_lookup) cold slots must stay untouched across ValueLookup
+    // consumers while raw column reads produce exact results.
+    auto sorted_seg = CreateSealedSegment(schema,
+                                          empty_index_meta,
+                                          -1,
+                                          SegcoreConfig::default_config(),
+                                          /*is_sorted_by_pk=*/true);
+    LoadGeneratedDataIntoSegment(raw_data, sorted_seg.get(), false);
+    auto* sorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(sorted_seg.get());
+    ASSERT_NE(sorted_sealed, nullptr);
+    EXPECT_TRUE(sorted_sealed->is_sorted_by_pk());
+    EXPECT_TRUE(sorted_sealed->HasFieldData(pk_fid));
+    EXPECT_TRUE(
+        sorted_sealed->PreferRawColumnForValueLookup(pk_fid, DataType::INT64));
+    EXPECT_FALSE(sorted_sealed->PreferRawColumnForValueLookup(other_fid,
+                                                              DataType::INT64));
+
+    std::atomic<int> sorted_factory_calls{0};
+    auto hybrid_info = make_cold_pk_index(
+        9001, index::HYBRID_INDEX_TYPE, sorted_factory_calls);
+    auto sort_info =
+        make_cold_pk_index(9002, index::ASCENDING_SORT, sorted_factory_calls);
+    sorted_sealed->LoadIndex(hybrid_info);
+    sorted_sealed->LoadIndex(sort_info);
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 1. Direct ValueLookupSource skips user indexes on sorted INT64 PK.
+    exec::ValueLookupSource pk_lookup(
+        sorted_sealed, nullptr, pk_fid, DataType::INT64, N);
+    EXPECT_FALSE(pk_lookup.HasReader());
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 2. CompareExpr (pk > other_int) uses raw column without waking cold slots.
+    {
+        auto cmp_expr =
+            std::make_shared<expr::CompareExpr>(pk_fid,
+                                                other_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                OpType::GreaterThan);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           cmp_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], pk_col[i] > other_col[i]) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // 3. BinaryArithOpEvalRangeExpr (pk + 1 > threshold) uses raw column
+    // without waking cold slots.
+    {
+        const int64_t threshold = pk_col[N / 2] + 1;
+        proto::plan::GenericValue right_op;
+        right_op.set_int64_val(1);
+        proto::plan::GenericValue val;
+        val.set_int64_val(threshold);
+        auto arith_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(pk_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            proto::plan::ArithOpType::Add,
+            val,
+            right_op);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           arith_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], (pk_col[i] + 1) > threshold) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // Control: unsorted sealed segment still resolves cold PK index normally.
+    auto unsorted_seg = CreateSealedSegment(schema,
+                                            empty_index_meta,
+                                            -1,
+                                            SegcoreConfig::default_config(),
+                                            /*is_sorted_by_pk=*/false);
+    LoadGeneratedDataIntoSegment(raw_data, unsorted_seg.get(), false);
+    auto* unsorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(unsorted_seg.get());
+    ASSERT_NE(unsorted_sealed, nullptr);
+    EXPECT_FALSE(unsorted_sealed->is_sorted_by_pk());
+    EXPECT_FALSE(unsorted_sealed->PreferRawColumnForValueLookup(
+        pk_fid, DataType::INT64));
+
+    std::atomic<int> unsorted_factory_calls{0};
+    auto unsorted_hybrid = make_cold_pk_index(
+        9003, index::HYBRID_INDEX_TYPE, unsorted_factory_calls);
+    unsorted_sealed->LoadIndex(unsorted_hybrid);
+    EXPECT_THROW(exec::ValueLookupSource(
+                     unsorted_sealed, nullptr, pk_fid, DataType::INT64, N),
+                 SegcoreError);
+    EXPECT_EQ(unsorted_factory_calls.load(), 1);
 }
 
 TEST_P(ExprTest, TestCompareNullableLeftWithOffsetInputSealed) {
