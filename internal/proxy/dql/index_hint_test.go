@@ -378,7 +378,7 @@ func TestApplyIndexHint(t *testing.T) {
 			err := applyIndexHint(context.Background(), newNode(t, infos...), collID, schema, plan, params)
 			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-			err = applySearchIndexHint(context.Background(), newNode(t, infos...), collID, schema, plan, params, "")
+			_, err = applySearchIndexHint(context.Background(), newNode(t, infos...), collID, schema, plan, params, "")
 			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		}
 	})

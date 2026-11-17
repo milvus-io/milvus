@@ -1661,6 +1661,18 @@ func (h *HandlersV2) addCollectionStructField(ctx context.Context, c *gin.Contex
 	return resp, err
 }
 
+func attachExplainToHTTPBody(body gin.H, explainRes *milvuspb.ExplainResult) {
+	raw := explainRes.GetText()
+	if raw == "" {
+		return
+	}
+	if strings.EqualFold(explainRes.GetFormat(), "json") {
+		body[HTTPReturnExplain] = json.RawMessage(raw)
+		return
+	}
+	body[HTTPReturnExplain] = raw
+}
+
 func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
@@ -1730,6 +1742,11 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return nil, err
 	}
+	req.QueryParams, err = appendExplainParams(req.QueryParams, httpReq.Explain, httpReq.ExplainFormat, nil, "")
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
 	})
@@ -1748,22 +1765,18 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 			})
 		} else {
 			scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, isValid := proxy.GetStorageCost(queryResp.GetStatus())
-			if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-				HTTPReturnStream(c, http.StatusOK, gin.H{
-					HTTPReturnCode:               merr.Code(nil),
-					HTTPReturnData:               outputData,
-					HTTPReturnCost:               proxy.GetCostValue(queryResp.GetStatus()),
-					HTTPReturnScannedRemoteBytes: scannedRemoteBytes,
-					HTTPReturnScannedTotalBytes:  scannedTotalBytes,
-					HTTPReturnCacheHitRatio:      cacheHitRatio,
-				})
-			} else {
-				HTTPReturnStream(c, http.StatusOK, gin.H{
-					HTTPReturnCode: merr.Code(nil),
-					HTTPReturnData: outputData,
-					HTTPReturnCost: proxy.GetCostValue(queryResp.GetStatus()),
-				})
+			respBody := gin.H{
+				HTTPReturnCode: merr.Code(nil),
+				HTTPReturnData: outputData,
+				HTTPReturnCost: proxy.GetCostValue(queryResp.GetStatus()),
 			}
+			if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
+				respBody[HTTPReturnScannedRemoteBytes] = scannedRemoteBytes
+				respBody[HTTPReturnScannedTotalBytes] = scannedTotalBytes
+				respBody[HTTPReturnCacheHitRatio] = cacheHitRatio
+			}
+			attachExplainToHTTPBody(respBody, queryResp.GetExplain())
+			HTTPReturnStream(c, http.StatusOK, respBody)
 		}
 	}
 	return resp, err
@@ -1789,6 +1802,11 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		})
 		return nil, err
 	}
+	queryParams, err := appendExplainParams(nil, httpReq.Explain, httpReq.ExplainFormat, nil, "")
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	req := &milvuspb.QueryRequest{
 		DbName:             dbName,
 		CollectionName:     httpReq.CollectionName,
@@ -1796,6 +1814,7 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		PartitionNames:     httpReq.PartitionNames,
 		Expr:               filter,
 		ExprTemplateValues: idTemplateValues,
+		QueryParams:        queryParams,
 	}
 	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
 	if err != nil {
@@ -1822,22 +1841,18 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 			})
 		} else {
 			scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, isValid := proxy.GetStorageCost(queryResp.GetStatus())
-			if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-				HTTPReturnStream(c, http.StatusOK, gin.H{
-					HTTPReturnCode:               merr.Code(nil),
-					HTTPReturnData:               outputData,
-					HTTPReturnCost:               proxy.GetCostValue(queryResp.GetStatus()),
-					HTTPReturnScannedRemoteBytes: scannedRemoteBytes,
-					HTTPReturnScannedTotalBytes:  scannedTotalBytes,
-					HTTPReturnCacheHitRatio:      cacheHitRatio,
-				})
-			} else {
-				HTTPReturnStream(c, http.StatusOK, gin.H{
-					HTTPReturnCode: merr.Code(nil),
-					HTTPReturnData: outputData,
-					HTTPReturnCost: proxy.GetCostValue(queryResp.GetStatus()),
-				})
+			respBody := gin.H{
+				HTTPReturnCode: merr.Code(nil),
+				HTTPReturnData: outputData,
+				HTTPReturnCost: proxy.GetCostValue(queryResp.GetStatus()),
 			}
+			if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
+				respBody[HTTPReturnScannedRemoteBytes] = scannedRemoteBytes
+				respBody[HTTPReturnScannedTotalBytes] = scannedTotalBytes
+				respBody[HTTPReturnCacheHitRatio] = cacheHitRatio
+			}
+			attachExplainToHTTPBody(respBody, queryResp.GetExplain())
+			HTTPReturnStream(c, http.StatusOK, respBody)
 		}
 	}
 	return resp, err
@@ -2270,6 +2285,38 @@ func appendIndexHintParams(
 	return params, nil
 }
 
+func appendExplainParams(
+	params []*commonpb.KeyValuePair,
+	explainVal any,
+	explainFormat string,
+	rawSearchParams map[string]interface{},
+	rawParamsField string,
+) ([]*commonpb.KeyValuePair, error) {
+	trimmedFmt := strings.TrimSpace(explainFormat)
+	if explainVal == nil && trimmedFmt == "" {
+		return params, nil
+	}
+	if rawParamsField != "" && searchParamsContainAny(rawSearchParams, proxy.ExplainKey, proxy.ExplainFormatKey) {
+		return nil, merr.WrapErrParameterInvalidMsg(
+			"ambiguous explain parameters: use either explain/explainFormat or %s.%s/%s, not both",
+			rawParamsField, proxy.ExplainKey, proxy.ExplainFormatKey)
+	}
+	if explainVal != nil {
+		switch v := explainVal.(type) {
+		case bool:
+			params = append(params, &commonpb.KeyValuePair{Key: proxy.ExplainKey, Value: strconv.FormatBool(v)})
+		case string:
+			params = append(params, &commonpb.KeyValuePair{Key: proxy.ExplainKey, Value: v})
+		default:
+			return nil, merr.WrapErrParameterInvalidMsg("explain must be a boolean or string")
+		}
+	}
+	if trimmedFmt != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: proxy.ExplainFormatKey, Value: explainFormat})
+	}
+	return params, nil
+}
+
 type restSearchError struct {
 	responseError error
 	message       string
@@ -2449,6 +2496,10 @@ func prepareRESTSearch(ctx context.Context, req *milvuspb.SearchRequest, httpReq
 	if err != nil {
 		return err
 	}
+	searchParams, err = appendExplainParams(searchParams, httpReq.Explain, httpReq.ExplainFormat, httpReq.SearchParams, "searchParams")
+	if err != nil {
+		return err
+	}
 	if len(httpReq.FunctionScore.Functions) != 0 {
 		if req.FunctionScore, err = genFunctionScore(ctx, &httpReq.FunctionScore); err != nil {
 			return restSearchError{responseError: merr.ErrParameterInvalid, message: err.Error(), cause: err}
@@ -2576,7 +2627,9 @@ func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResul
 	cost := proxy.GetCostValue(response.GetStatus())
 	aggregated := hasSearchAggregationResult(result)
 	if !aggregated && result.GetTopK() == 0 {
-		return gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []any{}, HTTPReturnCost: cost}, false
+		body := gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []any{}, HTTPReturnCost: cost}
+		attachExplainToHTTPBody(body, response.GetExplain())
+		return body, false
 	}
 
 	var output any
@@ -2614,6 +2667,7 @@ func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResul
 			body[HTTPReturnCacheHitRatio] = ratio
 		}
 	}
+	attachExplainToHTTPBody(body, response.GetExplain())
 	return body, true
 }
 
@@ -2739,6 +2793,12 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 	body, _ := c.Get(gin.BodyBytesKey)
 	searchArray := gjson.Get(string(body.([]byte)), "search").Array()
 	for i, subReq := range httpReq.Search {
+		if subReq.Explain != nil || subReq.ExplainFormat != nil {
+			err := merr.WrapErrParameterInvalidMsg(
+				"explain and explainFormat are only supported on top-level hybrid search request, not on individual search sub-requests")
+			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+			return nil, err
+		}
 		if searchParamsContainAny(subReq.SearchParams, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
 			err := merr.WrapErrParameterInvalidMsg(
 				"search.params cannot contain %s or %s; use top-level indexHints/indexHintStrict",
@@ -2839,6 +2899,11 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return nil, err
 	}
+	req.RankParams, err = appendExplainParams(req.RankParams, httpReq.Explain, httpReq.ExplainFormat, httpReq.Rerank.Params, "rerank.params")
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	if len(httpReq.FunctionScore.Functions) != 0 {
 		if req.FunctionScore, err = genFunctionScore(ctx, &httpReq.FunctionScore); err != nil {
 			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(merr.ErrParameterInvalid), HTTPReturnMessage: err.Error()})
@@ -2853,7 +2918,9 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		cost := proxy.GetCostValue(searchResp.GetStatus())
 		scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, isValid := proxy.GetStorageCost(searchResp.GetStatus())
 		if searchResp.Results.TopK == int64(0) {
-			HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []interface{}{}, HTTPReturnCost: cost})
+			respBody := gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []interface{}{}, HTTPReturnCost: cost}
+			attachExplainToHTTPBody(respBody, searchResp.GetExplain())
+			HTTPReturn(c, http.StatusOK, respBody)
 		} else {
 			allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
 			outputData, err := buildQueryRespWithEncoding(0, searchResp.Results.OutputFields, searchResp.Results.FieldsData, searchResp.Results.Ids, searchResp.Results.Scores, allowJS, collSchema, vectorEncoding)
@@ -2867,11 +2934,19 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 					HTTPReturnMessage: resultErrMessage(err),
 				})
 			} else {
-				if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-					HTTPReturnStream(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: outputData, HTTPReturnCost: cost, HTTPReturnTopks: searchResp.Results.Topks, HTTPReturnScannedRemoteBytes: scannedRemoteBytes, HTTPReturnScannedTotalBytes: scannedTotalBytes, HTTPReturnCacheHitRatio: cacheHitRatio})
-				} else {
-					HTTPReturnStream(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: outputData, HTTPReturnCost: cost, HTTPReturnTopks: searchResp.Results.Topks})
+				respBody := gin.H{
+					HTTPReturnCode:  merr.Code(nil),
+					HTTPReturnData:  outputData,
+					HTTPReturnCost:  cost,
+					HTTPReturnTopks: searchResp.Results.Topks,
 				}
+				if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
+					respBody[HTTPReturnScannedRemoteBytes] = scannedRemoteBytes
+					respBody[HTTPReturnScannedTotalBytes] = scannedTotalBytes
+					respBody[HTTPReturnCacheHitRatio] = cacheHitRatio
+				}
+				attachExplainToHTTPBody(respBody, searchResp.GetExplain())
+				HTTPReturnStream(c, http.StatusOK, respBody)
 			}
 		}
 	}

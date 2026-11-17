@@ -65,6 +65,42 @@ DispatchCompareType(DataType type, F&& evaluate) {
     }
 }
 
+void
+PhyCompareFilterExpr::RecordCompareExplain(bool left_used_index,
+                                           bool right_used_index,
+                                           int64_t batch_rows) {
+    if (explain_ == nullptr || expr_id() == 0) {
+        return;
+    }
+    if (!explain_recorded_) {
+        explain_recorded_ = true;
+        left_explain_ = left_value_lookup_.ResolveExplainDecision(left_field_);
+        right_explain_ =
+            right_value_lookup_.ResolveExplainDecision(right_field_);
+        explain_->RecordDecision(expr_id(), left_explain_);
+        explain_->AddOperandScan(expr_id(), left_explain_, 0, 0);
+        if (!right_explain_.SameGroup(left_explain_)) {
+            explain_->RecordDecision(expr_id(), right_explain_);
+            explain_->AddOperandScan(expr_id(), right_explain_, 0, 0);
+        }
+    }
+    if (batch_rows <= 0) {
+        return;
+    }
+    const int64_t left_idx = left_used_index ? batch_rows : 0;
+    const int64_t left_raw = left_used_index ? 0 : batch_rows;
+    const int64_t right_idx = right_used_index ? batch_rows : 0;
+    const int64_t right_raw = right_used_index ? 0 : batch_rows;
+    explain_->AddOperandScan(expr_id(), left_explain_, left_idx, left_raw);
+    if (!right_explain_.SameGroup(left_explain_)) {
+        explain_->AddOperandScan(
+            expr_id(), right_explain_, right_idx, right_raw);
+    }
+    if (left_raw > 0 || right_raw > 0) {
+        explain_->AddRawScan(expr_id(), batch_rows);
+    }
+}
+
 ColumnVectorPtr
 PhyCompareFilterExpr::GatherValues(const ValueLookupSource& source,
                                    DataType data_type,
@@ -261,6 +297,14 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
             }
         });
     });
+    if (explain_ != nullptr && expr_id() != 0) {
+        const auto& bitmap_input = context.get_bitmap_input();
+        const int64_t active_rows =
+            !bitmap_input.empty() ? static_cast<int64_t>(bitmap_input.count())
+                                  : real_batch_size;
+        RecordCompareExplain(
+            left_values != nullptr, right_values != nullptr, active_rows);
+    }
     // The sequential cursor (current_data_global_pos_) is advanced once per
     // Eval by the caller, so this path must not move it again.
     return result;
@@ -282,13 +326,32 @@ PhyCompareFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     // keep using the Column path when both operands still come from data.
     // For segments where both fields have no index, this also lets SIMD run
     // without a deep call stack in between.
-    if (!is_left_indexed_ && !is_right_indexed_ && CanUseBothDataCompare()) {
+    const bool use_both_data =
+        !is_left_indexed_ && !is_right_indexed_ && CanUseBothDataCompare();
+    if (use_both_data) {
         result = ExecCompareExprDispatcherForBothDataSegment(context);
-        current_data_global_pos_ += sequential_batch_size;
-        return;
+    } else {
+        result = ExecCompareExprDispatcherForHybridSegment(context);
     }
-    result = ExecCompareExprDispatcherForHybridSegment(context);
     current_data_global_pos_ += sequential_batch_size;
+
+    if (explain_ != nullptr && expr_id() != 0) {
+        if (use_both_data) {
+            int64_t rows = 0;
+            if (auto col = std::dynamic_pointer_cast<ColumnVector>(result);
+                col != nullptr) {
+                const auto& bitmap_input = context.get_bitmap_input();
+                rows = !bitmap_input.empty()
+                           ? static_cast<int64_t>(bitmap_input.count())
+                           : static_cast<int64_t>(col->size());
+            }
+            if (rows > 0 || !explain_recorded_) {
+                RecordCompareExplain(false, false, rows);
+            }
+        } else if (result == nullptr && !explain_recorded_) {
+            RecordCompareExplain(is_left_indexed_, is_right_indexed_, 0);
+        }
+    }
 }
 
 VectorPtr

@@ -67,6 +67,7 @@ class PhyFilterBitsNode : public Operator {
     void
     Close() override {
         Operator::Close();
+        prefetched_cached_output_.reset();
         if (exprs_ != nullptr) {
             exprs_->Clear();
         }
@@ -91,9 +92,12 @@ class PhyFilterBitsNode : public Operator {
 
     void
     WaitPrefetch() override {
-        if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
-            exprs_->WaitPrefetch();
+        if (query_context_->offset_predicate != nullptr ||
+            (whole_filter_cache_hit_ && !prefetch_started_) ||
+            exprs_ == nullptr) {
+            return;
         }
+        exprs_->WaitPrefetch();
     }
 
  private:
@@ -102,16 +106,26 @@ class PhyFilterBitsNode : public Operator {
     void
     EnsureDeferredFilterAdmitted();
 
+    bool
+    CanUseExprCache() const;
+
+    bool
+    EnsureOperatorCacheLookup();
+
     std::shared_ptr<const plan::FilterBitsNode> filter_node_;
     expr::TypedExprPtr filter_expr_;
     bool deferred_admission_checked_ = false;
     std::unique_ptr<ExprSet> exprs_;
     QueryContext* query_context_;
-    int64_t num_processed_rows_;
     int64_t need_process_rows_;
+    int64_t num_processed_rows_;
     // Expression filter cache for two-stage search.
     // Cache backend is the process-level ExprResCacheManager.
     bool enable_expr_cache_ = false;
+    bool cache_lookup_done_ = false;
+    bool prefetch_started_ = false;
+    bool whole_filter_cache_hit_ = false;
+    RowVectorPtr prefetched_cached_output_;
     std::optional<ExprCacheSignature> expr_cache_key_;
 };
 }  // namespace exec

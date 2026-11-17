@@ -90,6 +90,7 @@ pushd ${PROTO_DIR}
 mkdir -p ./etcdpb
 mkdir -p ./indexcgopb
 mkdir -p ./cgopb
+mkdir -p ./explainpb
 mkdir -p ./internalpb
 mkdir -p ./rootcoordpb
 mkdir -p ./modelservicepb
@@ -118,6 +119,7 @@ ${protoc_opt} --go_out=paths=source_relative:./indexcgopb --go-grpc_out=require_
 ${protoc_opt} --go_out=paths=source_relative:./cgopb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./cgopb cgo_msg.proto || { echo 'generate cgo_msg failed '; exit 1; }
 ${protoc_opt} --go_out=paths=source_relative:./rootcoordpb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./rootcoordpb root_coord.proto || { echo 'generate root_coord.proto failed'; exit 1; }
 ${protoc_opt} --go_out=paths=source_relative:./modelservicepb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./modelservicepb model_service.proto || { echo 'generate model_service.proto failed'; exit 1; }
+${protoc_opt} --go_out=paths=source_relative:./explainpb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./explainpb explain.proto || { echo 'generate explain.proto failed'; exit 1; }
 ${protoc_opt} --go_out=paths=source_relative:./internalpb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./internalpb internal.proto || { echo 'generate internal.proto failed'; exit 1; }
 ${protoc_opt} --go_out=paths=source_relative:./proxypb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./proxypb proxy.proto|| { echo 'generate proxy.proto failed'; exit 1; }
 ${protoc_opt} --go_out=paths=source_relative:./indexpb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./indexpb index_coord.proto|| { echo 'generate index_coord.proto failed'; exit 1; }
@@ -151,6 +153,7 @@ ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb plan.proto|| { echo 'generate plan.p
 # index_coord.proto and its transitive deps are needed in C++ because segcore.proto,
 # index_cgo_msg.proto and cgo_msg.proto now reference milvus.proto.index.IndexStorePathVersion.
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb index_coord.proto|| { echo 'generate index_coord.proto failed'; exit 1; }
+${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb explain.proto|| { echo 'generate explain.proto failed'; exit 1; }
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb internal.proto|| { echo 'generate internal.proto failed'; exit 1; }
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb milvus.proto|| { echo 'generate milvus.proto failed'; exit 1; }
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb rg.proto|| { echo 'generate rg.proto failed'; exit 1; }

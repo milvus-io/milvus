@@ -470,6 +470,8 @@ type QueryReqV2 struct {
 	GroupByFields    []string                   `json:"groupByFields"`
 	IndexHints       []json.RawMessage          `json:"indexHints"`
 	IndexHintStrict  *bool                      `json:"indexHintStrict"`
+	Explain          any                        `json:"explain"`
+	ExplainFormat    string                     `json:"explainFormat"`
 	ExprParams       map[string]json.RawMessage `json:"exprParams"`
 	ConsistencyLevel string                     `json:"consistencyLevel"`
 }
@@ -484,6 +486,8 @@ type CollectionIDReq struct {
 	PartitionNames   []string    `json:"partitionNames"`
 	OutputFields     []string    `json:"outputFields"`
 	ID               interface{} `json:"id" binding:"required"`
+	Explain          any         `json:"explain"`
+	ExplainFormat    string      `json:"explainFormat"`
 	ConsistencyLevel string      `json:"consistencyLevel"`
 }
 
@@ -646,6 +650,8 @@ type SearchReqV2 struct {
 	OrderByFields   []string          `json:"orderByFields"`
 	IndexHints      []json.RawMessage `json:"indexHints"`
 	IndexHintStrict *bool             `json:"indexHintStrict"`
+	Explain         any               `json:"explain"`
+	ExplainFormat   string            `json:"explainFormat"`
 	// not use Params any more, just for compatibility
 	Params map[string]float64 `json:"params"`
 }
@@ -783,6 +789,8 @@ type SubSearchReq struct {
 	SearchAggregation *SearchAggregationReq      `json:"searchAggregation"`
 	IndexHints        []json.RawMessage          `json:"indexHints"`
 	IndexHintStrict   *bool                      `json:"indexHintStrict"`
+	Explain           any                        `json:"explain"`
+	ExplainFormat     *string                    `json:"explainFormat"`
 }
 
 type HybridSearchReq struct {
@@ -803,6 +811,8 @@ type HybridSearchReq struct {
 	SearchAggregation *SearchAggregationReq `json:"searchAggregation"`
 	IndexHints        []json.RawMessage     `json:"indexHints"`
 	IndexHintStrict   *bool                 `json:"indexHintStrict"`
+	Explain           any                   `json:"explain"`
+	ExplainFormat     string                `json:"explainFormat"`
 }
 
 func (req *HybridSearchReq) GetDbName() string         { return req.DbName }

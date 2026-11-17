@@ -92,10 +92,27 @@ class PhyAlwaysTrueExpr : public Expr {
     }
 
  private:
+    void
+    RecordExplainDecision() {
+        if (explain_ == nullptr || explain_recorded_ || expr_id() == 0) {
+            return;
+        }
+        explain_recorded_ = true;
+        explain_->RecordDecision(FieldId(0),
+                                 expr_id(),
+                                 /*used_index=*/false,
+                                 /*index_id=*/0,
+                                 /*family=*/"",
+                                 /*nested=*/false,
+                                 /*path=*/"",
+                                 DeclineReason::ConstantFolded);
+    }
+
     std::shared_ptr<const milvus::expr::AlwaysTrueExpr> expr_;
     int64_t active_count_;
     int64_t current_pos_{0};
     int64_t batch_size_;
+    bool explain_recorded_{false};
 };
 
 }  //namespace exec

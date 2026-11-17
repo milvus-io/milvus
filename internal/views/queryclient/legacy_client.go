@@ -568,6 +568,9 @@ func (req *LegacyQueryRequest) retainedRequest(plan ShardPlan) (*internalpb.Retr
 	query.Aggregates = req.Req.Aggregates
 	query.OrderByFields = nil
 	query.Limit = -1
+	if expr.PlanOptions != nil {
+		expr.PlanOptions.ExplainLevel = planpb.ExplainLevel_ExplainLevelNone
+	}
 	payload, err := proto.Marshal(expr)
 	if err != nil {
 		return nil, err

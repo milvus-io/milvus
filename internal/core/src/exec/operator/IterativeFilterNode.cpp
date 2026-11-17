@@ -114,6 +114,7 @@ PhyIterativeFilterNode::GetOutput() {
     knowhere::MetricType metric_type = query_context_->get_metric_type();
     bool large_is_better = PositivelyRelated(metric_type);
     TargetBitmap bitset;
+    bool any_eval_batch = !is_native_supported_;
     // get bitset of whole segment first
     if (!is_native_supported_) {
         EvalCtx eval_ctx(operator_context_->get_exec_context());
@@ -254,6 +255,7 @@ PhyIterativeFilterNode::GetOutput() {
                 }
 
                 if (is_native_supported_) {
+                    any_eval_batch = true;
                     eval_ctx.set_offset_input(eval_offsets);
                     std::vector<VectorPtr> results;
                     exprs_->Eval(0, 1, true, eval_ctx, results);
@@ -359,6 +361,19 @@ PhyIterativeFilterNode::GetOutput() {
             }
             nq_index++;
         }
+        search_result.vector_iterators_.reset();
+    }
+    if (!any_eval_batch && need_process_rows_ > 0 && exprs_ != nullptr) {
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            MarkExplainEvalEntered(exprs_->exprs(), explain.get());
+        }
+    }
+    if (const auto& explain = query_context_->get_explain();
+        explain != nullptr) {
+        explain->AddOpRowsOut(
+            get_operator_id(),
+            CountValidSearchOffsets(search_result.seg_offsets_));
     }
     query_context_->set_search_result(std::move(search_result));
     std::chrono::high_resolution_clock::time_point scalar_end =
