@@ -3831,18 +3831,12 @@ TEST_P(TestChunkSegmentStorageV2, TestColumnExprWithScalarIndexValueLookup) {
 
 // A system PK lookup index load (DataCoord-declared pk_indexed, STL_SORT
 // marker in the system-reserved index-param key) and a user scalar index on
-// the SAME primary-key field must not corrupt each other (design 20261119
-// §Bonus, review #4830548591). The system load is replace-tolerant: it erases
-// only user (UNKNOWN pk_index_type) registrations and never erases a coexisting
-// PK lookup registration. A later user scalar index on the PK field is skipped
-// entirely whenever a PK access path (sorted column or registered PK lookup
-// index) exists.
+// the SAME primary-key field coexist under distinct index identities without
+// corrupting each other: both registrations remain present (one UNKNOWN, one
+// STL_SORT), and PK lookups continue using the system STL_SORT index.
 TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
-    // The review scenario is an UNSORTED pk_indexed segment: a user scalar
-    // index on the PK field and the system PK lookup index on the same field
-    // must coexist. The fixture's default `segment` is sorted by PK, which
-    // would skip the user index via the legacy is_sorted_by_pk_ gate, so the
-    // test builds its own unsorted segments (one per scenario).
+    // Build unsorted segments so user scalar indexes and the system PK lookup
+    // index on the PK field are tested in both load orders.
     const auto pk_field_id = fields.at("pk");
     auto pk_registrations = [&](const segcore::SegmentSealedUPtr& seg)
         -> std::vector<segcore::IndexRegistration> {
@@ -3852,6 +3846,41 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         }
         auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
         return snapshot->runtime->indexes.Entries(pk_field_id);
+    };
+
+    auto expect_coexistence = [&](const segcore::SegmentSealedUPtr& seg) {
+        auto regs = pk_registrations(seg);
+        ASSERT_EQ(regs.size(), 2u);
+        size_t unknown_count = 0;
+        size_t stl_sort_count = 0;
+        for (const auto& reg : regs) {
+            if (reg.pk_index_type == PkIndexType::UNKNOWN) {
+                ++unknown_count;
+            } else if (reg.pk_index_type == PkIndexType::STL_SORT) {
+                ++stl_sort_count;
+            }
+        }
+        EXPECT_EQ(unknown_count, 1u);
+        EXPECT_EQ(stl_sort_count, 1u);
+
+        auto* segment_impl = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+        ASSERT_NE(segment_impl, nullptr);
+        EXPECT_TRUE(segment_impl->HasPkIndex());
+        const auto caps = seg->ResolveIndexCapability(nullptr, pk_field_id);
+        ASSERT_EQ(caps.entries().size(), 2u);
+        size_t cap_stl_sort = 0;
+        for (const auto& entry : caps.entries()) {
+            if (entry.pk_index_type == PkIndexType::STL_SORT) {
+                ++cap_stl_sort;
+            }
+        }
+        EXPECT_EQ(cap_stl_sort, 1u);
+
+        if (GetParam()) {
+            EXPECT_TRUE(seg->Contain(string_data.front()));
+        } else {
+            EXPECT_TRUE(seg->Contain(int_pk_data.front()));
+        }
     };
 
     // A plain user scalar index on the PK field: never carries the PK lookup
@@ -3904,37 +3933,30 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         return info;
     };
 
-    // Scenario B: user scalar index first (the fresh unsorted segment has no
-    // PK access path yet, so it is not skipped), then the system PK lookup
-    // index replaces it without asserting and without leaving a stale UNKNOWN
-    // registration.
+    // Scenario B: user scalar index first, then the system PK lookup index.
+    // Both coexist under distinct index identities without replacing each other.
     {
         auto segment_b = CreateSegment(false);
         auto user = make_user_pk_index();
         ASSERT_NO_THROW(segment_b->LoadIndex(user));
         auto before = pk_registrations(segment_b);
-        ASSERT_EQ(before.size(), 1);
+        ASSERT_EQ(before.size(), 1u);
         EXPECT_EQ(before.front().pk_index_type, PkIndexType::UNKNOWN);
 
         auto system = make_system_pk_index();
         ASSERT_NO_THROW(segment_b->LoadIndex(system));
-        auto after = pk_registrations(segment_b);
-        ASSERT_EQ(after.size(), 1);
-        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+        expect_coexistence(segment_b);
     }
 
-    // Scenario A: the system PK lookup index is loaded first; a later user
-    // scalar index on the PK field is skipped (PK access path exists), so the
-    // PK lookup registration survives untouched and no second entry appears.
+    // Scenario A: system PK lookup index first, then a user scalar index on
+    // the same PK field. Both coexist without corrupting the PK lookup index.
     {
         auto segment_a = CreateSegment(false);
         auto system = make_system_pk_index();
         ASSERT_NO_THROW(segment_a->LoadIndex(system));
         auto user = make_user_pk_index();
         ASSERT_NO_THROW(segment_a->LoadIndex(user));
-        auto after = pk_registrations(segment_a);
-        ASSERT_EQ(after.size(), 1);
-        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+        expect_coexistence(segment_a);
     }
 }
 
@@ -3946,7 +3968,11 @@ TEST_P(TestChunkSegmentStorageV2,
     for (const bool indexed : {false, true}) {
         if (indexed) {
             LoadString1ScalarIndex(index::INVERTED_INDEX_TYPE);
-            ASSERT_FALSE(segment->HasRawData(fields.at("string1").get()));
+            auto* sealed =
+                dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+            ASSERT_NE(sealed, nullptr);
+            ASSERT_FALSE(sealed->IndexHasRawData(fields.at("string1")));
+            ASSERT_TRUE(segment->HasRawData(fields.at("string1").get()));
         }
         auto config = std::make_shared<exec::QueryConfig>(
             std::unordered_map<std::string, std::string>{
@@ -4032,7 +4058,10 @@ TEST_P(TestChunkSegmentStorageV2, IndexOnlyFieldDoesNotExposeRawColumn) {
 TEST_P(TestChunkSegmentStorageV2,
        TestColumnExprOffsetInputFallsBackWhenScalarIndexHasNoRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     auto query_config = std::make_shared<exec::QueryConfig>(
         std::unordered_map<std::string, std::string>{
@@ -4106,7 +4135,10 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2,
        TestCompareExprSkippedCursorWithScalarIndexWithoutRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     proto::plan::GenericValue threshold;
     threshold.set_int64_val(12000);
