@@ -2701,5 +2701,100 @@ TEST_F(SegmentResourceEstimatorTest,
     ReleaseProtoLayout(output);
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       MultiScalarIndexAndPrimaryKeyKeepRawColumnInEstimate) {
+    auto make_request = [](int64_t pk_mem,
+                           int64_t val_mem,
+                           bool two_val_indexes,
+                           bool has_manifest) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* segment = request.add_segments();
+        segment->set_has_manifest(has_manifest);
+
+        auto* pk = segment->mutable_schema()->add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("pk");
+        pk->set_data_type(proto::schema::VarChar);
+        pk->set_is_primary_key(true);
+        auto* pk_len = pk->add_type_params();
+        pk_len->set_key("max_length");
+        pk_len->set_value("64");
+
+        auto* val = segment->mutable_schema()->add_fields();
+        val->set_fieldid(101);
+        val->set_name("val");
+        val->set_data_type(proto::schema::VarChar);
+        auto* val_len = val->add_type_params();
+        val_len->set_key("max_length");
+        val_len->set_value("64");
+
+        auto* pk_binlog = segment->add_fields();
+        pk_binlog->set_fieldid(100);
+        auto* pk_log = pk_binlog->add_binlogs();
+        pk_log->set_memory_size(pk_mem);
+        pk_log->set_log_size(pk_mem);
+        pk_log->set_entries_num(10);
+
+        auto* val_binlog = segment->add_fields();
+        val_binlog->set_fieldid(101);
+        auto* val_log = val_binlog->add_binlogs();
+        val_log->set_memory_size(val_mem);
+        val_log->set_log_size(val_mem);
+        val_log->set_entries_num(10);
+
+        // Raw-data TRIE index on primary key must never skip PK raw column.
+        auto* pk_idx = segment->add_indexes();
+        *pk_idx->mutable_field() = *pk;
+        pk_idx->set_index_file_size(50);
+        pk_idx->set_num_rows(10);
+        (*pk_idx->mutable_index_params())["index_type"] = "TRIE";
+
+        // Raw-data TRIE index on non-PK scalar field.
+        auto* val_idx1 = segment->add_indexes();
+        *val_idx1->mutable_field() = *val;
+        val_idx1->set_index_file_size(50);
+        val_idx1->set_num_rows(10);
+        (*val_idx1->mutable_index_params())["index_type"] = "TRIE";
+
+        if (two_val_indexes) {
+            auto* val_idx2 = segment->add_indexes();
+            *val_idx2->mutable_field() = *val;
+            val_idx2->set_index_file_size(50);
+            val_idx2->set_num_rows(10);
+            (*val_idx2->mutable_index_params())["index_type"] = "STL_SORT";
+        }
+        return request;
+    };
+
+    // Single raw-data scalar index skips non-PK raw column in non-manifest mode,
+    // while PK raw column is always retained.
+    const auto single_zero_val =
+        EstimateSegmentResources(make_request(400, 0, false, false))[0];
+    const auto single_with_val =
+        EstimateSegmentResources(make_request(400, 600, false, false))[0];
+    EXPECT_EQ(single_with_val.final_memory_bytes,
+              single_zero_val.final_memory_bytes);
+    const auto single_zero_pk =
+        EstimateSegmentResources(make_request(0, 600, false, false))[0];
+    EXPECT_GT(single_with_val.final_memory_bytes,
+              single_zero_pk.final_memory_bytes);
+
+    // Two scalar indexes on non-PK field keep its raw column loaded.
+    const auto multi_zero_val =
+        EstimateSegmentResources(make_request(400, 0, true, false))[0];
+    const auto multi_with_val =
+        EstimateSegmentResources(make_request(400, 600, true, false))[0];
+    EXPECT_GT(multi_with_val.final_memory_bytes,
+              multi_zero_val.final_memory_bytes);
+
+    // Manifest mode never skips scalar raw columns even with a single raw index.
+    const auto manifest_zero_val =
+        EstimateSegmentResources(make_request(400, 0, false, true))[0];
+    const auto manifest_with_val =
+        EstimateSegmentResources(make_request(400, 600, false, true))[0];
+    EXPECT_GT(manifest_with_val.final_memory_bytes,
+              manifest_zero_val.final_memory_bytes);
+}
+
 }  // namespace
 }  // namespace milvus::segcore

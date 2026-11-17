@@ -329,15 +329,18 @@ class SealedDataGetter : public DataGetter<OutputType> {
             .reader = RequiredReader::ValueLookup,
             .value_type = value_type,
         };
+        segcore::CapabilityResolveOption option{};
         if constexpr (is_json) {
             requirement.value_type = json_type.value();
             requirement.is_json_field = true;
             requirement.json_path = json_path.value();
+            option.json_path = requirement.json_path;
         }
 
         const auto capabilities =
-            snapshot_ ? snapshot_->ResolveIndexCapability(op_ctx_, field_id_)
-                      : segment_.ResolveIndexCapability(op_ctx_, field_id_);
+            snapshot_
+                ? snapshot_->ResolveIndexCapability(op_ctx_, field_id_, option)
+                : segment_.ResolveIndexCapability(op_ctx_, field_id_, option);
         const auto decision = DetermineExecPath(requirement, capabilities);
         if (!decision.key.has_value()) {
             return false;
