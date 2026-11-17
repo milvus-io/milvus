@@ -48,37 +48,42 @@ class ValueLookupSource final {
                                .reader = RequiredReader::ValueLookup,
                                .value_type = data_type},
                               capabilities);
-        if (!decision.key.has_value()) {
+        if (decision.candidates.empty()) {
             return;
         }
 
-        const auto* entry = capabilities.Find(*decision.key);
-        AssertInfo(
-            entry != nullptr,
-            "selected value index for field {} disappeared from metadata",
-            field_id.get());
-        const index::IIndexReaderBase* reader = nullptr;
-        if (segment->type() == SegmentType::Growing) {
-            growing_pin_ = segment->PinGrowingIndex(op_ctx, field_id);
-            if (!growing_pin_) {
-                return;
+        for (const auto& candidate_key : decision.candidates) {
+            const auto* entry = capabilities.Find(candidate_key);
+            AssertInfo(
+                entry != nullptr,
+                "selected value index for field {} disappeared from metadata",
+                field_id.get());
+            const index::IIndexReaderBase* reader = nullptr;
+            if (segment->type() == SegmentType::Growing) {
+                growing_pin_ = segment->PinGrowingIndex(op_ctx, field_id);
+                if (!growing_pin_) {
+                    return;
+                }
+                reader = &growing_pin_.Reader();
+                covered_end_ =
+                    std::min(active_count, growing_pin_.CoveredRowEnd());
+            } else {
+                index_reader_ =
+                    segment->CreateIndexReader(op_ctx, candidate_key);
+                if (!index_reader_) {
+                    continue;
+                }
+                reader = index_reader_.get();
+                covered_end_ = active_count;
             }
-            reader = &growing_pin_.Reader();
-            covered_end_ = std::min(active_count, growing_pin_.CoveredRowEnd());
-        } else {
-            index_reader_ = segment->CreateIndexReader(op_ctx, *decision.key);
-            if (!index_reader_) {
-                return;
-            }
-            reader = index_reader_.get();
-            covered_end_ = active_count;
+            AssertInfo(segcore::SameCaps(entry->caps, reader->Caps()),
+                       "value index metadata for field {} does not match "
+                       "reader capabilities",
+                       field_id.get());
+            ValidateReader(field_id, data_type, reader);
+            reader_ = reader;
+            return;
         }
-        AssertInfo(segcore::SameCaps(entry->caps, reader->Caps()),
-                   "value index metadata for field {} does not match reader "
-                   "capabilities",
-                   field_id.get());
-        ValidateReader(field_id, data_type, reader);
-        reader_ = reader;
     }
 
     ValueLookupSource(const ValueLookupSource&) = delete;

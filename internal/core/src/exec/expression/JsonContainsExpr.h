@@ -506,11 +506,8 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         return true;
     }
 
-    void
-    DetermineExecPath() override {
-        // JsonStats is the fallback applied by EnsureExecPathDetermined()
-        // when no index below serves this expression; see SegmentExpr::
-        // FallbackToJsonStatsIfEligible().
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override {
         if (expr_->column_.data_type_ == DataType::JSON &&
             (!expr_->same_type_ ||
              std::any_of(expr_->vals_.begin(),
@@ -519,32 +516,42 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
                              return value.val_case() ==
                                     proto::plan::GenericValue::kArrayVal;
                          }))) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
         if (expr_->column_.data_type_ == DataType::ARRAY &&
             (expr_->column_.element_level_ || expr_->vals_.empty() ||
              is_native_list_array_)) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
         if (expr_->column_.data_type_ == DataType::JSON &&
             value_type_ == DataType::INT64 &&
             std::any_of(expr_->vals_.begin(),
                         expr_->vals_.end(),
-                        [this](const auto& value) {
+                        [](const auto& value) {
                             return !IsInt64SafeForJsonDoubleIndex(
                                 value.int64_val());
                         })) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
         auto req = MakeIndexRequirement(RequiredReader::Predicate);
         req.value_type = expr_->column_.data_type_ == DataType::JSON
                              ? value_type_
                              : expr_->column_.element_type_;
         req.json_array_cast = expr_->column_.data_type_ == DataType::JSON;
-        SelectAndCreateIndexReader(req);
+        return req;
+    }
+
+    void
+    DetermineExecPath() override {
+        // JsonStats is the fallback applied by EnsureExecPathDetermined()
+        // when no index below serves this expression; see SegmentExpr::
+        // FallbackToJsonStatsIfEligible().
+        auto req = GetIndexRequirement();
+        if (!req.has_value()) {
+            exec_path_ = ExprExecPath::RawData;
+            return;
+        }
+        SelectAndCreateIndexReader(*req);
     }
 
  private:

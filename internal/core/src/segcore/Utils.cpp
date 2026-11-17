@@ -1609,6 +1609,26 @@ ValidateAndParseIndexConfig(const LoadIndexInfo& load_index_info) {
     return config;
 }
 
+ScalarIndexRuntimeParams
+ParseScalarIndexRuntimeParams(std::string_view family,
+                              const LoadIndexInfo& info) {
+    ScalarIndexRuntimeParams params;
+    if (family == index::families::kNgram) {
+        if (const auto it = info.index_params.find(index::MIN_GRAM);
+            it != info.index_params.end() && !it->second.empty()) {
+            const auto parsed = index::TryParseInt64Value(it->second);
+            if (!parsed.has_value() || *parsed < 0) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid min_gram '{}' for index {}",
+                          it->second,
+                          info.index_id);
+            }
+            params.ngram.min_gram = static_cast<size_t>(*parsed);
+        }
+    }
+    return params;
+}
+
 }  // namespace
 
 void
@@ -1666,10 +1686,12 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
 
     IndexRegistration registration{IndexKey{
         FieldId(info.field_id), IndexIdentity::PreBuiltIndex(info.index_id)}};
-    bool is_ngram = !info.index_family.empty()
-                        ? info.index_family == index::families::kNgram
-                        : adapted.has_value() && adapted->adapted.family ==
-                                                     index::families::kNgram;
+    const std::string_view family =
+        !info.index_family.empty()
+            ? std::string_view(info.index_family)
+            : (adapted.has_value() ? std::string_view(adapted->adapted.family)
+                                   : std::string_view{});
+    const bool is_ngram = family == index::families::kNgram;
     if (info.field_type == DataType::JSON) {
         const auto path = info.index_params.find(JSON_PATH);
         const auto cast = info.index_params.find(JSON_CAST_TYPE);
@@ -1686,6 +1708,7 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
                                                           : IndexKind::Scalar;
+    registration.params = ParseScalarIndexRuntimeParams(family, info);
 
     // Typed JSON projections determine caps.json_paths from persisted artifact
     // completeness metadata at load time; leave static_capability unset for them
@@ -1725,6 +1748,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     meta.family = info.index_family;
     meta.value_type = info.index_value_type;
     meta.caps = info.index_caps;
+    meta.params = registration.params;
     return meta;
 }
 

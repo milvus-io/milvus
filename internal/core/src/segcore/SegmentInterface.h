@@ -295,6 +295,12 @@ class SegmentInterface {
     virtual std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const = 0;
 
+    // Reads registrations with any already-known or static capability without
+    // initializing lazy indexes.
+    virtual std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const = 0;
+
     // Creates a sealed request reader. Missing keys return nullptr;
     // initialization failures propagate. The reader retains its Index version.
     virtual index::IIndexReaderBasePtr

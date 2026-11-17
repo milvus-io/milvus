@@ -344,45 +344,48 @@ class SealedDataGetter : public DataGetter<OutputType> {
         const auto capabilities =
             segment_.ResolveIndexCapability(op_ctx_, field_id_, option);
         const auto decision = DetermineExecPath(requirement, capabilities);
-        if (!decision.key.has_value()) {
-            return false;
-        }
-        const auto* entry = capabilities.Find(*decision.key);
-        AssertInfo(
-            entry != nullptr,
-            "selected group-by index for field {} is absent from metadata",
-            field_id_.get());
-        index_reader_ = segment_.CreateIndexReader(op_ctx_, *decision.key);
-        if (!index_reader_) {
-            return false;
-        }
-        AssertInfo(segcore::SameCaps(entry->caps, index_reader_->Caps()),
-                   "group-by index metadata for field {} does not match reader "
-                   "capabilities",
-                   field_id_.get());
-
-        const index::IIndexReaderBase* reader = index_reader_.get();
-        if constexpr (is_json) {
-            if (entry->caps.json_paths) {
-                auto* json_reader =
-                    dynamic_cast<const index::IJsonIndexReader*>(reader);
-                AssertInfo(json_reader != nullptr,
-                           "selected JSON group-by index has no path reader");
-                json_view_ = json_reader->Resolve(requirement.json_path,
-                                                  entry->json_cast_type);
-                if (!json_view_) {
-                    return false;
-                }
-                reader = json_view_.get();
+        for (const auto& candidate_key : decision.candidates) {
+            const auto* entry = capabilities.Find(candidate_key);
+            AssertInfo(
+                entry != nullptr,
+                "selected group-by index for field {} is absent from metadata",
+                field_id_.get());
+            index_reader_ = segment_.CreateIndexReader(op_ctx_, candidate_key);
+            if (!index_reader_) {
+                continue;
             }
+            AssertInfo(segcore::SameCaps(entry->caps, index_reader_->Caps()),
+                       "group-by index metadata for field {} does not match "
+                       "reader capabilities",
+                       field_id_.get());
+
+            const index::IIndexReaderBase* reader = index_reader_.get();
+            if constexpr (is_json) {
+                if (entry->caps.json_paths) {
+                    auto* json_reader =
+                        dynamic_cast<const index::IJsonIndexReader*>(reader);
+                    AssertInfo(
+                        json_reader != nullptr,
+                        "selected JSON group-by index has no path reader");
+                    json_view_ = json_reader->Resolve(requirement.json_path,
+                                                      entry->json_cast_type);
+                    if (!json_view_) {
+                        index_reader_.reset();
+                        continue;
+                    }
+                    reader = json_view_.get();
+                }
+            }
+            value_reader_ =
+                dynamic_cast<const index::IScalarValueReader<IndexValueType>*>(
+                    reader);
+            AssertInfo(
+                value_reader_ != nullptr,
+                "selected group-by index for field {} has no value reader",
+                field_id_.get());
+            return true;
         }
-        value_reader_ =
-            dynamic_cast<const index::IScalarValueReader<IndexValueType>*>(
-                reader);
-        AssertInfo(value_reader_ != nullptr,
-                   "selected group-by index for field {} has no value reader",
-                   field_id_.get());
-        return true;
+        return false;
     }
 };
 

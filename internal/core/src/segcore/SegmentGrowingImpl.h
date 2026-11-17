@@ -528,6 +528,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return registrations;
     }
 
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        std::vector<
+            std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+            result;
+        const auto capability = growing_indexes_.Capability(field_id);
+        result.reserve(capability.entries().size());
+        for (const auto& entry : capability.entries()) {
+            result.emplace_back(RegistrationFromCapability(entry),
+                                StaticIndexCapability{
+                                    .family = entry.family,
+                                    .value_type = entry.value_type,
+                                    .caps = entry.caps,
+                                });
+        }
+        return result;
+    }
+
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext*, const IndexKey&) const override {
         return {};

@@ -190,6 +190,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const override;
 
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override;
+
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext* op_ctx,
                       const IndexKey& key) const override;

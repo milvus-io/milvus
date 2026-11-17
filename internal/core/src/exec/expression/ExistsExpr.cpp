@@ -77,23 +77,26 @@ PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
     stats.PrefetchExistsColumns(op_ctx_, pointer);
 }
 
-void
-PhyExistsFilterExpr::DetermineExecPath() {
-    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
-    // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
+std::optional<ExprIndexRequirement>
+PhyExistsFilterExpr::GetIndexRequirement() const {
     auto req = MakeIndexRequirement(RequiredReader::JsonPath);
     // EXISTS has no cast requirement. Multi-path JSON and projected exact-path
     // readers both answer Exists(Any); path matching still prevents a projected
     // reader from serving a sibling path.
     req.value_type = DataType::NONE;
-    if (!SelectAndCreateIndexReader(req)) {
-        return;
-    }
+    return req;
+}
+
+void
+PhyExistsFilterExpr::DetermineExecPath() {
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
+    auto req = GetIndexRequirement();
     const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
-    if (json_reader_->CastTypesOf(pointer).empty()) {
-        ClearSelectedIndex();
-        exec_path_ = ExprExecPath::RawData;
-    }
+    SelectAndCreateIndexReader(*req, [&]() {
+        return json_reader_ != nullptr &&
+               !json_reader_->CastTypesOf(pointer).empty();
+    });
 }
 
 void

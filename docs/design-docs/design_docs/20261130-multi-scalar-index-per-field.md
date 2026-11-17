@@ -1,7 +1,7 @@
 # MEP: Multiple Scalar Indexes per Field
 
 - **Created:** 2026-11-30
-- **Status:** Stage 1 (Creation Policy & DDL Surface) and Stage 2 (Load Path & Segment Lifecycle) implemented behind the `dataCoord.index.multiScalarIndex.enable` version gate (`3.1.0`)
+- **Status:** Stage 1 (Creation Policy & DDL Surface), Stage 2 (Load Path & Segment Lifecycle), and Stage 3 (Index Selection & Conjunction Reordering) implemented behind the `dataCoord.index.multiScalarIndex.enable` version gate (`3.1.0`)
 - **Component:** Proxy, DataCoord, RootCoord, QueryCoord, QueryNode, Segcore, ParamTable
 
 ## Summary
@@ -11,8 +11,9 @@ Milvus previously enforced a single-index-per-field limit on non-JSON scalar fie
 The full feature is delivered incrementally as a multi-stage PR stack:
 
 1. **Creation Policy & DDL Surface (Stage 1):** Per-field scalar index cap, normalized duplicate detection, per-index `visible` property with hot-reloadable `AlterIndex`, backward-compatible omitted `index_name` resolution, `DescribeIndex` deterministic ordering and field/path filtering, and rolling-upgrade gating across `CreateIndex` and snapshot restore.
-2. **Load Path & Segment Lifecycle (Stage 2, this stage):** QueryView/LoadConfig visibility filtering and hot-reload refresh on `AlterIndex`, aligned Go/C++ single-index raw-column skipping policy, `(field_id, index_id)`-keyed sealed segment loading/reopening/dropping, and cold-slot-friendly static capability resolution.
-3. **Subsequent stages (to be added to this document in follow-up PRs):** Metadata-driven index selection, query-time index hints (`index_hints` / `index_hint_strict`), execution explain (pipeline, timing, per-segment detail), per-index load status reporting, and Go client SDK support.
+2. **Load Path & Segment Lifecycle (Stage 2):** QueryView/LoadConfig visibility filtering and hot-reload refresh on `AlterIndex`, aligned Go/C++ single-index raw-column skipping policy, `(field_id, index_id)`-keyed sealed segment loading/reopening/dropping, and cold-slot-friendly static capability resolution.
+3. **Index Selection & Conjunction Reordering (Stage 3, this stage):** Pure metadata-only eligibility gating and deterministic family-priority ranking in `DetermineExecPath`, unified `PatternMatch` selection with pre-pin `NGRAM` `min_gram` filtering, ordered post-pin candidate walk across expression and value-lookup consumers, and zero-I/O `GetIndexRequirement`-driven conjunction reordering over `PeekIndexCapabilities`.
+4. **Subsequent stages (to be added to this document in follow-up PRs):** Query-time index hints (`index_hints` / `index_hint_strict`), execution explain (pipeline, timing, per-segment detail), per-index load status reporting, and Go client SDK support.
 
 ## Motivation
 
@@ -20,7 +21,7 @@ The full feature is delivered incrementally as a multi-stage PR stack:
 - **No safe way to stage or retire an index online:** Without a per-index `visible` switch, creating an additional scalar index on a loaded collection cannot be decoupled from exposing it to query traffic.
 - **Inconsistent `DescribeIndex` and error semantics:** Map-order `DescribeIndex` results, ignored `field_name` filters, and generic `"at most one distinct index is allowed per field"` errors (even for cross-field name collisions) must be normalized before multiple indexes coexist on one field.
 
-## Goals and Non-Goals (Stages 1–2)
+## Goals and Non-Goals (Stages 1–3)
 
 ### Goals
 
@@ -36,11 +37,16 @@ The full feature is delivered incrementally as a multi-stage PR stack:
   - Enforce a single, aligned raw-column skipping rule across Go resource estimation and C++ Segcore loading: skip a field's raw column only when a non-primary field carries a single resident raw-data-capable index (and only vector fields on StorageV3).
   - Key sealed-segment scalar index loading, reopening, dropping, and QueryNode segment metrics by `(field_id, index_id)` so sibling indexes coexist and drop independently without field-level assertions or JSON-path special cases.
   - Populate static capability metadata at index registration time so capability resolution avoids opening cold lazy index slots and skips unrelated typed JSON paths.
+- **Stage 3 (Index Selection & Conjunction Reordering):**
+  - Select deterministically among multiple scalar indexes on the same field via a pure metadata-only selector (`DetermineExecPath`) without pinning payloads, casting reader objects, or probing support by exception.
+  - Rank eligible candidates by path specificity, exactness, JSON root prefix length, operator-specific family priority (equality/`IN`, ordered range, prefix, anchored substring/suffix, two-phase LIKE/regex, and cheap value lookup), and ascending `IndexIdentity` tie-break.
+  - Walk the ordered candidate list once across post-pin runtime guards (`FMINDEX` count-first cost guard, legacy `NGRAM` `CanHandle`, JSON `CastTypesOf` / path view resolution, and cheap `ValueLookup` consumers) before falling back to `RawData` / `JsonStats`.
+  - Align conjunction reordering (`ReorderConjunctExpr`) with `DetermineExecPath` through a shared `GetIndexRequirement()` contract and zero-I/O `PeekIndexCapabilities`, keeping cold lazy slots unpinned while promoting single-phase exact pattern lookups and preserving two-phase LIKE batch fusion.
 
-### Non-Goals (Stages 1–2)
+### Non-Goals (Stages 1–3)
 
 - **Multiple vector indexes per field:** Vector fields retain their single-index, vector-only replacement (`indexes_to_replace`), and `visible=true` invariants.
-- **Metadata-driven multi-index expression selection, query hints, execution explain, per-index load status, and SDK APIs:** Covered by subsequent stages in this stack, which will extend this document.
+- **Query hints, execution explain, per-index load status, and SDK APIs:** Covered by subsequent stages in this stack, which will extend this document.
 
 ---
 
@@ -167,6 +173,73 @@ To avoid ambiguous raw-data ownership across sibling scalar indexes, Go resource
 
 ---
 
+## 3. Index Selection & Conjunction Reordering
+
+### 3.1 Metadata-Only Eligibility Gates (`DetermineExecPath`)
+
+`DetermineExecPath(req, capabilities)` ([IndexPathSelection.h](../../../internal/core/src/exec/expression/IndexPathSelection.h)) is a pure function of `ExprIndexRequirement` and `FieldIndexCapability` — it never pins index payloads, casts reader objects, or probes support by exception. It returns `ExecPathDecision{path, candidates}` where `candidates` holds all eligible `IndexKey` entries ordered best-first (replacing the earlier single-key `std::optional<IndexKey>` result). `RequiredReader::Ngram` is folded into `RequiredReader::PatternMatch` so `NGRAM`, `FMINDEX`, `TRIE`/`MARISA`, `STL_SORT`, `INVERTED`, and `BITMAP` compete in a single unified ranking pass.
+
+Every entry in `FieldIndexCapability` for `req.field_id` passes through the following metadata-only gates before ranking:
+
+- **Path matching (`PathMatchScore`):** Non-JSON fields require an empty `entry.json_path` (score `1`); JSON fields require an exact `entry.json_path == req.json_path` match (score `2`).
+- **Nested domain (`require_nested` & `Null`):** Element-level predicates on StructArray sub-fields require `caps.nested == true`. Conversely, `RequiredReader::Null` rejects nested indexes (`!caps.nested`) pre-pin rather than falling back after pinning.
+- **Reader & operator capability (`ReaderMatches`):**
+  - **Whole-array equality (`req.is_whole_array`):** `SupportsWholeArrayPredicate` requires `caps.predicate` and excludes `bitmap` pre-pin (removing the legacy post-pin `CanUseIndexForArray` filter). `ExecArrayEqualForIndex` evaluates the full segment without `bitmap_input` and verifies candidates via random `Take`, which underperforms masked sequential scans on low-cardinality bitmap columns; excluding `bitmap` before pinning also lets a sibling `INVERTED` index win instead of failing back to `RawData`. Floating-point arrays, native list arrays, empty array literals, and segments without raw data rows are rejected up front in `PhyUnaryRangeFilterExpr::GetIndexRequirement()`.
+  - **`PatternMatch` (`SupportsPatternOp`):** Accepts `caps.ngram_candidates` or `caps.pattern_match`, restricting `inverted` to `Match` and `PrefixMatch`.
+  - **`Null`:** Accepts any non-nested index exposing `predicate`, `pattern_match`, `ngram_candidates` (`NGRAM`), `spatial`, or `json_paths`.
+  - **`ValueLookup`:** Uniformly requires `caps.value_lookup && caps.cheap_value_lookup` so `BITMAP` without an offset cache (whose per-row reverse lookup scans all bitmaps in `O(cardinality)`) is excluded pre-pin without per-caller boolean flags.
+- **Candidate refinement & offset input:** `NeedsCandidateRefine` marks `!caps.exact` entries (on `Predicate`, `PatternMatch`, `Spatial`) and `FMINDEX` on `Match`/`RegexMatch` as candidate-producing; entries requiring refinement are filtered out when `req.accepts_candidates == false` (for example, `PatternMatch` on growing segments, under `has_offset_input`, or without raw data rows). When `req.has_offset_input` is set, `NGRAM` is rejected for `PatternMatch` while remaining eligible for `Null`.
+- **Value type & JSON cast shape (`ValueTypeMatches`):** Non-JSON comparisons normalize `TIMESTAMPTZ` to `INT64` storage type (`ScalarIndexStorageType`). JSON comparisons normalize numeric types to `DOUBLE` and `STRING`/`TEXT` to `VARCHAR`, and match `entry.json_cast_type` scalar vs. `ARRAY` shape against `req.json_array_cast` (legacy `UNKNOWN` cast shape allows scalar predicates only).
+- **Pre-pin `NGRAM` literal gate (`LiteralSupported`):** `MakeSealedIndexRegistration` populates `IndexRegistration::params` via `ParseScalarIndexRuntimeParams` ([FieldIndexCapability.h](../../../internal/core/src/segcore/indexing/FieldIndexCapability.h), [Utils.cpp](../../../internal/core/src/segcore/Utils.cpp), parsing and validating `min_gram >= 0` with `TryParseInt64Value`), which flows into `IndexCapabilityEntry::params`. When `entry.params.ngram.min_gram > 0`, `LiteralSupported` evaluates the shared `index::AcceptsNgramLiteral(pattern, pattern_op, min_gram)` ([INgramReader.h](../../../internal/core/src/index/contracts/query/INgramReader.h), [NgramIndexReader.cpp](../../../internal/core/src/index/scalar/ngram/NgramIndexReader.cpp)) before pinning, keeping ineligible cold lazy `NGRAM` slots unpinned and selecting cleanly among multiple `NGRAM` indexes with different `min_gram` bounds. When `min_gram == 0` (legacy metadata without `min_gram`), selection defers to post-pin `INgramReader::CanHandle`.
+
+### 3.2 Deterministic Family Priority Ranking
+
+Eligible candidates are ranked lexicographically by `CandidateRank = (path_score, exact_rank, root_length, FamilyPriority)` using `std::stable_sort` descending, preserving the ascending `IndexIdentity` tie-break established by `FieldIndexCapability`:
+
+- `exact_rank` is `1` when `req.reader != RequiredReader::PatternMatch && entry.caps.exact && !needs_refine`, and `0` otherwise. For `PatternMatch`, exactness vs. two-phase preference is operator-dependent and captured directly by `FamilyPriority`:
+
+| `RequiredReader` | Operator / Condition | `FamilyPriority` Order (Highest to Lowest) |
+| --- | --- | --- |
+| `Predicate` | Equality / `IN` / `NotIn` (`is_range == false`) | `BITMAP (3) > INVERTED (2) > STL_SORT / MARISA / others (0)` |
+| `Predicate` | Ordered range `>` / `>=` / `<` / `<=` (`is_range == true`) | `STL_SORT (3) > INVERTED (1) > BITMAP / others (0)` |
+| `PatternMatch` | `PrefixMatch` | `STL_SORT / MARISA (5) > INVERTED (4) > FMINDEX (3) > BITMAP (2) > NGRAM (1)` |
+| `PatternMatch` | `InnerMatch` / `PostfixMatch` | `FMINDEX (4) > NGRAM (3) > BITMAP / MARISA (2) > STL_SORT / INVERTED (1)` |
+| `PatternMatch` | `Match` / `RegexMatch` (two-phase) | `NGRAM (4) > FMINDEX (3) > BITMAP / MARISA (2) > STL_SORT / INVERTED (1)` |
+| `ValueLookup` | Cheap reverse lookup (`cheap_value_lookup == true`) | `STL_SORT (3) > others (0)` |
+| `TextMatch` | Text match | `TEXT (3)` |
+| `Spatial` | Spatial predicate | `RTREE (3)` |
+
+### 3.3 Ordered Post-Pin Candidate Walk and Execution Consumers
+
+Callers with post-pin runtime checks walk `decision.candidates` once without re-running metadata selection:
+
+- **`SegmentExpr::SelectAndCreateIndexReader`** ([Expr.h](../../../internal/core/src/exec/expression/Expr.h)): Resolves capabilities once with `CapabilityResolveOption{json_path}`, calls `DetermineExecPath`, and iterates `decision.candidates` through `TryOpenSelectedIndexReader(...) && post_pin_validator()`. `TryOpenSelectedIndexReader` opens the reader, verifies `SameCaps`, resolves `IJsonIndexReader::Resolve` for JSON path predicates, and validates `NeedsCandidateRefine(req, entry->family, reader_caps)` and required reader interfaces; only after `post_pin_validator()` succeeds does `SelectAndCreateIndexReader` emit one `LOG_DEBUG` line (`fieldID`, `indexID` via `IndexIdentity::ToString()` in [FieldIndexCapability.cpp](../../../internal/core/src/segcore/indexing/FieldIndexCapability.cpp), `family`, `reader`). If every candidate fails, `exec_path_` falls back to `RawData` (which `EnsureExecPathDetermined()` may upgrade to `JsonStats` when eligible).
+- **Pattern & JSON post-pin validators:**
+  - `PhyUnaryRangeFilterExpr` ([UnaryExpr.cpp](../../../internal/core/src/exec/expression/UnaryExpr.cpp)) checks `ngram_reader_->CanHandle` when `min_gram == 0`, and `pattern_reader_->ShouldUseForOp(req->pattern_op, req->pattern)` for pattern readers. When `FMINDEX`'s count-first cost guard declines a degenerate high-hit substring/suffix literal, the candidate loop falls through immediately to a sibling `NGRAM` (or dictionary) index instead of dropping straight to `RawData`.
+  - `PhyExistsFilterExpr` ([ExistsExpr.cpp](../../../internal/core/src/exec/expression/ExistsExpr.cpp)) verifies `!json_reader_->CastTypesOf(pointer).empty()` inside the candidate loop so an index without the target path yields to sibling candidates.
+- **Value-lookup and GIS consumers:**
+  - `PhyMembershipFilterExpr` ([MembershipFilterExpr.h](../../../internal/core/src/exec/expression/MembershipFilterExpr.h)) relies directly on pre-pin `RequiredReader::ValueLookup` (`caps.value_lookup && caps.cheap_value_lookup`), removing its redundant post-pin reverse-lookup guards.
+  - `ValueLookupSource` ([ValueLookupSource.h](../../../internal/core/src/exec/expression/ValueLookupSource.h)) and `SealedDataGetter` ([SearchGroupByOperator.h](../../../internal/core/src/exec/operator/search-groupby/SearchGroupByOperator.h)) walk `decision.candidates` in ranked order (continuing to the next candidate if opening or JSON view resolution returns null).
+  - `PhyGISCoarseConjunctExpr` ([GISConjunctExpr.h](../../../internal/core/src/exec/expression/GISConjunctExpr.h), [GISConjunctExpr.cpp](../../../internal/core/src/exec/expression/GISConjunctExpr.cpp)) selects its `Spatial` reader in `DetermineExecPath()` via `SelectAndCreateIndexReader` (instead of lazily inside `RunRTreeQuery`) and explicitly overrides `CanExecuteAllAtOnce()` to `false` so coarse+refine GIS conjunctions stay batched.
+  - `SegmentExpr::ProcessIndexChunksForValid()` ([Expr.h](../../../internal/core/src/exec/expression/Expr.h)) removes its unused template parameter and `ArrayView` type dispatch because `INullReader` is type-erased.
+
+### 3.4 Shared `GetIndexRequirement()` and Zero-I/O Conjunction Reordering
+
+Previously, `ReorderConjunctExpr` ([Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)) promoted any non-LIKE leaf on a field where `segment->HasIndex(field_id)` was true, which misclassified expressions when a field carried only an incompatible index (for example, `==` on an `NGRAM`-only column or `ARRAY` predicates that always scan raw data) and failed to promote single-phase exact `LIKE` lookups (`PrefixMatch` on `TRIE`/`STL_SORT`/`INVERTED`, or `InnerMatch`/`PostfixMatch` on `FMINDEX`). Stage 3 replaces that heuristic with a single shared contract:
+
+- **Unified `SegmentExpr::GetIndexRequirement() const`** ([Expr.h](../../../internal/core/src/exec/expression/Expr.h)): Returns `std::optional<ExprIndexRequirement>` (`std::nullopt` when the expression must scan raw data) and is implemented by all 7 index-filtering expression subclasses — `PhyUnaryRangeFilterExpr` ([UnaryExpr.cpp](../../../internal/core/src/exec/expression/UnaryExpr.cpp)), `PhyBinaryRangeFilterExpr` ([BinaryRangeExpr.cpp](../../../internal/core/src/exec/expression/BinaryRangeExpr.cpp)), `PhyTermFilterExpr` ([TermExpr.cpp](../../../internal/core/src/exec/expression/TermExpr.cpp), returning `std::nullopt` on mixed-type JSON arrays without throwing at compile time so `DetermineExecPath()` still raises `DataTypeInvalid` during evaluation), `PhyJsonContainsFilterExpr` ([JsonContainsExpr.h](../../../internal/core/src/exec/expression/JsonContainsExpr.h)), `PhyExistsFilterExpr` ([ExistsExpr.cpp](../../../internal/core/src/exec/expression/ExistsExpr.cpp)), `PhyNullExpr` ([NullExpr.cpp](../../../internal/core/src/exec/expression/NullExpr.cpp)), and `PhyGISFunctionFilterExpr` ([GISFunctionFilterExpr.cpp](../../../internal/core/src/exec/expression/GISFunctionFilterExpr.cpp)). Both `DetermineExecPath()` and `CanPromoteToIndexedExpr` consume the exact same requirement.
+- **Zero-I/O `PeekIndexCapabilities`:** `IndexInventory::PeekCapabilities(FieldId)` ([IndexInventory.h](../../../internal/core/src/segcore/indexing/IndexInventory.h), [IndexInventory.cpp](../../../internal/core/src/segcore/indexing/IndexInventory.cpp)) and `SegmentInterface::PeekIndexCapabilities(FieldId)` ([SegmentInterface.h](../../../internal/core/src/segcore/SegmentInterface.h), [ChunkedSegmentSealedImpl.cpp](../../../internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp), [SegmentGrowingImpl.h](../../../internal/core/src/segcore/SegmentGrowingImpl.h)) return `std::vector<std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>` without triggering lazy initialization. Already-resolved entries return their resolved capabilities (skipping entries whose resolved index is null), while cold lazy entries return their private `static_capability_` when available.
+- **Promotion rule (`CanPromoteToIndexedExpr` in [Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)):**
+  - Builds a temporary `FieldIndexCapability` from `PeekIndexCapabilities`. For unresolved cold lazy entries lacking static capability (`HYBRID`, typed JSON projections, or nested StructArray scalar indexes), it synthesizes a zero-I/O placeholder from `IndexRegistration` (`kind`, `json_path`, `json_cast_type`, `params`) so first-query reordering matches warm state without remote I/O.
+  - Runs `DetermineExecPath(*req, capabilities)`. Non-pattern leaves promote to `indexed_expr` whenever `decision.candidates` is non-empty (so `IS NULL` promotes on `NGRAM`-only fields while raw-only `ARRAY` predicates and `==` on `NGRAM`-only fields do not).
+  - `PatternMatch` leaves promote to `indexed_expr` only when the top candidate satisfies `SupportsFastExactPatternLookup` (single-phase exact `PrefixMatch`, or `FMINDEX` on `InnerMatch`/`PostfixMatch`); promoted LIKE leaves inside `AND` conjunctions are still recorded in `like_indices` so that if runtime `FMINDEX` cost guards decline and fall back to `NGRAM`, `PhyConjunctFilterExpr` can still fuse them via `PhyLikeConjunctExpr`. Two-phase pattern predicates (`NGRAM`, or `Match`/`RegexMatch` on `FMINDEX`) stay in the LIKE tier directly.
+
+### 3.5 CDC / Replication (Stage 3)
+
+Stage 3 is pure read-path query planning and execution inside Segcore (`exec` and read-only `segcore` capability inspection). It introduces no DDL, WAL, or metadata changes and behaves identically on primary and secondary clusters.
+
+---
+
 ## Compatibility, Upgrade, and Rollback
 
 - **Rolling upgrade:** `dataCoord.index.multiScalarIndex.enable` defaults to `auto` (`3.1.0`, 1-minute delay), preventing a second scalar index on any field until all cluster nodes run `3.1.0+` (older QueryNodes assert on a second scalar index per field). Operators can explicitly set `false` to keep multi-scalar creation disabled.
@@ -178,6 +251,7 @@ To avoid ambiguous raw-data ownership across sibling scalar indexes, Go resource
   - Legacy `LoadFieldConfig.index_id` continues to be populated deterministically with the smallest visible `IndexID` for older message readers, while `LoadConfigStore` resolves authoritative multi-index `IndexIds` from `IndexMeta` and `EqualAlterLoadConfigHeaders` ignores `LoadFieldConfig.IndexId` during header equality checks.
   - Single-index fields retain existing raw-column skipping behavior (`!isPrimaryKey && indexCount == 1 && (!isStorageV3 || isVector)`).
 - **Existing callers:** Single-index workflows omitting `index_name` continue to work unchanged. Callers passing `field_name` to `DescribeIndex` now receive only that field's indexes.
+- **Query-time index selection (Stage 3):** Single-index fields retain existing operator eligibility and `RawData`/`JsonStats` fallback behavior; fields with multiple scalar indexes automatically select the highest-priority compatible index per operator and fall through ranked candidates on post-pin declines without requiring query hints.
 - **Retired legacy scalar aliases:** `"Asceneding"` and `"marisa-trie"` are rejected across index creation and snapshot restore paths (`"Trie"` remains supported); existing persisted definitions can still be described, altered, and dropped, and the C++ `kSort` fallback remains in place until a follow-up migration cleans up any legacy metadata.
 
 ## Verification Coverage
@@ -193,3 +267,8 @@ To avoid ambiguous raw-data ownership across sibling scalar indexes, Go resource
 
 - **Go LoadConfig, QueryCoord, DataCoord, QueryNode, and loadresource:** [collection_load_info_versions_test.go](../../../internal/views/coord/loadmgr/collection_load_info_versions_test.go), [queryview_auto_load_config_test.go](../../../internal/querycoordv2/queryview_auto_load_config_test.go), [index_service_test.go](../../../internal/datacoord/index_service_test.go), [segment_resource_metrics_test.go](../../../internal/querynodev2/qnview/segment_resource_metrics_test.go), [segment_test.go](../../../internal/util/segcore/loadresource/segment_test.go)
 - **C++ Segcore loading, reopen diff, and capability resolution:** [ChunkedSegmentSealedTest.cpp](../../../internal/core/src/segcore/ChunkedSegmentSealedTest.cpp), [SegmentLoadInfoTest.cpp](../../../internal/core/src/segcore/SegmentLoadInfoTest.cpp), [FieldIndexCapabilityTest.cpp](../../../internal/core/src/segcore/indexing/FieldIndexCapabilityTest.cpp), [test_sealed.cpp](../../../internal/core/unittest/test_sealed.cpp)
+
+### Stage 3 (Index Selection & Conjunction Reordering)
+
+- **Multi-index selection matrix, post-pin candidate walk, E2E family priority, and conjunction reordering:** [ExprMultiScalarIndexTest.cpp](../../../internal/core/src/exec/expression/ExprMultiScalarIndexTest.cpp)
+- **Unit & sealed-segment selection regressions:** [test_determine_use_index.cpp](../../../internal/core/unittest/test_determine_use_index.cpp), [ChunkedSegmentSealedTest.cpp](../../../internal/core/src/segcore/ChunkedSegmentSealedTest.cpp)

@@ -828,6 +828,108 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     expr->RebuildInputs(std::move(rebuilt));
 }
 
+static bool
+CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
+                        const std::shared_ptr<Expr>& input) {
+    const auto* seg_expr = dynamic_cast<const SegmentExpr*>(input.get());
+    if (seg_expr == nullptr) {
+        return false;
+    }
+    const auto req = seg_expr->GetIndexRequirement();
+    if (!req.has_value()) {
+        return false;
+    }
+    const auto peeked = segment->PeekIndexCapabilities(req->field_id);
+    if (peeked.empty()) {
+        return false;
+    }
+
+    std::vector<segcore::IndexCapabilityEntry> entries;
+    entries.reserve(peeked.size());
+    for (const auto& [reg, cap] : peeked) {
+        if (cap.has_value()) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = cap->family,
+                .value_type = cap->value_type,
+                .caps = cap->caps,
+                .params = reg.params,
+            });
+            continue;
+        }
+        // Unresolved lazy entry without static capability (cold HYBRID, cold
+        // JSON path projection, or cold nested StructArray index): build a
+        // zero-I/O placeholder so first-query reordering matches warm state.
+        if (reg.kind == segcore::IndexKind::Vector) {
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Ngram) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = index::families::kNgram,
+                .value_type = DataType::VARCHAR,
+                .caps = {.ngram_candidates = true, .exact = false},
+                .params = reg.params,
+            });
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Scalar) {
+            DataType placeholder_type = req->value_type;
+            index::ReaderCaps placeholder_caps{
+                .predicate = true,
+                .pattern_match = IsStringDataType(req->value_type),
+                .nested = req->require_nested,
+                .exact = !req->require_nested,
+            };
+            if (reg.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+                const auto elem = reg.json_cast_type.element_type();
+                placeholder_type = (elem == JsonCastType::DataType::BOOL ||
+                                    elem == JsonCastType::DataType::DOUBLE ||
+                                    elem == JsonCastType::DataType::VARCHAR)
+                                       ? reg.json_cast_type.ToMilvusDataType()
+                                       : DataType::NONE;
+                placeholder_caps.pattern_match =
+                    reg.json_cast_type.data_type() ==
+                    JsonCastType::DataType::VARCHAR;
+                placeholder_caps.nested = false;
+                placeholder_caps.json_paths = true;
+                placeholder_caps.exact = true;
+            }
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = {},
+                .value_type = placeholder_type,
+                .caps = placeholder_caps,
+                .params = reg.params,
+            });
+        }
+    }
+
+    const segcore::FieldIndexCapability capabilities(req->field_id,
+                                                     std::move(entries));
+    const auto decision = exec::DetermineExecPath(*req, capabilities);
+    if (decision.candidates.empty()) {
+        return false;
+    }
+    if (req->reader == RequiredReader::PatternMatch) {
+        if (!req->has_pattern) {
+            return false;
+        }
+        const auto* top = capabilities.Find(decision.candidates.front());
+        return top != nullptr &&
+               index_path_detail::SupportsFastExactPatternLookup(
+                   top->family, top->caps, req->pattern_op);
+    }
+    return true;
+}
+
 void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
@@ -927,8 +1029,11 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if (CanPromoteToIndexedExpr(segment, input)) {
                 indexed_expr.push_back(i);
+                if (and_conjunction && IsLikeExpr(input)) {
+                    like_indices.push_back(i);
+                }
                 continue;
             }
 

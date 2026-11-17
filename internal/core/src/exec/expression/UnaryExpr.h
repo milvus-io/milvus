@@ -957,6 +957,9 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
     }
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 
@@ -998,15 +1001,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     GetLogicalExpr() {
         return expr_;
     }
-
-    // The concrete string pattern to hand to a reader's ShouldUseForOp cost
-    // guard, for the anchored pattern ops (PrefixMatch/PostfixMatch/InnerMatch)
-    // and LIKE/regex whose index cost depends on the pattern. Empty
-    // for every other op (including the equality family, which FMINDEX declines
-    // outright), so the guard is judged on the op alone. Lets FMINDEX decline
-    // degenerate high-hit patterns to the raw-data scan on the VARCHAR path.
-    std::string
-    StringLiteralForCostGuard() const;
 
     // Check if ngram index can be used (index exists + literal is valid + no offset input)
     bool
@@ -1079,10 +1073,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     template <typename T>
     ColumnVectorPtr
     PreCheckOverflow(int64_t batch_size, OffsetVector* input = nullptr);
-
-    template <typename T>
-    bool
-    CanUseIndexForArray();
 
     VectorPtr
     ExecTextMatch();

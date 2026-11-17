@@ -3910,25 +3910,26 @@ TEST(MultiScalarIndexOnSameField, JsonPinSkipsNgramAndPicksTyped) {
         .accepts_candidates = false,
     };
     auto eq_decision = exec::DetermineExecPath(eq_req, capability);
-    ASSERT_TRUE(eq_decision.key.has_value());
-    EXPECT_EQ(*eq_decision.key,
+    ASSERT_FALSE(eq_decision.candidates.empty());
+    EXPECT_EQ(eq_decision.candidates.front(),
               (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(22)}));
     milvus::OpContext op_ctx;
-    auto pinned_eq = seg->CreateIndexReader(&op_ctx, *eq_decision.key);
+    auto pinned_eq =
+        seg->CreateIndexReader(&op_ctx, eq_decision.candidates.front());
     ASSERT_NE(pinned_eq, nullptr);
 
     // A pattern operator on the same path does take the NGRAM candidate.
     exec::ExprIndexRequirement prefix_req{
         .field_id = json_fid,
-        .reader = exec::RequiredReader::Ngram,
+        .reader = exec::RequiredReader::PatternMatch,
         .value_type = DataType::VARCHAR,
         .is_json_field = true,
         .json_path = "/a",
         .accepts_candidates = true,
     };
     auto prefix_decision = exec::DetermineExecPath(prefix_req, capability);
-    ASSERT_TRUE(prefix_decision.key.has_value());
-    EXPECT_EQ(*prefix_decision.key,
+    ASSERT_FALSE(prefix_decision.candidates.empty());
+    EXPECT_EQ(prefix_decision.candidates.front(),
               (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(21)}));
 }
 
@@ -4160,7 +4161,7 @@ TEST(MultiScalarIndexOnSameField, EqualNeverUsesAnNgramOnlyField) {
         .is_json_field = false,
         .accepts_candidates = false,
     };
-    EXPECT_FALSE(exec::DetermineExecPath(eq_req, capability).key.has_value());
+    EXPECT_TRUE(exec::DetermineExecPath(eq_req, capability).candidates.empty());
 
     proto::plan::GenericValue equal_value;
     equal_value.set_string_val("prefix_a");
