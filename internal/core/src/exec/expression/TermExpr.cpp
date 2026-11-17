@@ -1234,6 +1234,12 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
 
 std::optional<ExprIndexRequirement>
 PhyTermFilterExpr::GetIndexRequirement() const {
+    if ((expr_->column_.element_level_ ||
+         (expr_->column_.data_type_ == DataType::JSON &&
+          !expr_->is_in_field_)) &&
+        expr_->vals_.empty()) {
+        return std::nullopt;
+    }
     if (expr_->column_.data_type_ == DataType::JSON &&
         expr_->vals_.size() > 1) {
         const auto expected_type = expr_->vals_[0].val_case();
@@ -1276,6 +1282,14 @@ PhyTermFilterExpr::GetIndexRequirement() const {
 
 void
 PhyTermFilterExpr::DetermineExecPath() {
+    if ((expr_->column_.element_level_ ||
+         (expr_->column_.data_type_ == DataType::JSON &&
+          !expr_->is_in_field_)) &&
+        expr_->vals_.empty()) {
+        is_constant_folded_ = true;
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
     // Validate before execution-path selection or asynchronous prefetch can
     // consume values using the type selected from vals_[0].
     if (expr_->column_.data_type_ == DataType::JSON &&
@@ -1294,7 +1308,7 @@ PhyTermFilterExpr::DetermineExecPath() {
     }
 
     // PkIndex
-    if (is_pk_field_) {
+    if (is_pk_field_ && !HasHintForField(index_hints_, field_id_)) {
         exec_path_ = ExprExecPath::PkIndex;
         return;
     }
@@ -1304,10 +1318,14 @@ PhyTermFilterExpr::DetermineExecPath() {
     // FallbackToJsonStatsIfEligible().
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
-        exec_path_ = ExprExecPath::RawData;
+        exec_path_ =
+            is_pk_field_ ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
-    SelectAndCreateIndexReader(*req);
+    if (!SelectAndCreateIndexReader(*req, /*hinted_only=*/is_pk_field_) &&
+        is_pk_field_) {
+        exec_path_ = ExprExecPath::PkIndex;
+    }
 }
 
 void

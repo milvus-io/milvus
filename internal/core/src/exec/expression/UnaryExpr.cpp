@@ -2091,9 +2091,11 @@ PhyUnaryRangeFilterExpr::GetIndexRequirement() const {
 
 void
 PhyUnaryRangeFilterExpr::DetermineExecPath() {
-    // PkIndex: use primary key index for compare operations on PK fields.
-    if (!IsTextIndexOpType(expr_->op_type_) && is_pk_field_ &&
-        IsCompareOp(expr_->op_type_)) {
+    // PkIndex: use primary key index for compare operations on PK fields unless
+    // a query hint explicitly asks for a scalar index on this field.
+    const bool use_pk_fallback = !IsTextIndexOpType(expr_->op_type_) &&
+                                 is_pk_field_ && IsCompareOp(expr_->op_type_);
+    if (use_pk_fallback && !HasHintForField(index_hints_, field_id_)) {
         exec_path_ = ExprExecPath::PkIndex;
         return;
     }
@@ -2104,7 +2106,8 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     // shredded-column scan.
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
-        exec_path_ = ExprExecPath::RawData;
+        exec_path_ =
+            use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
     if (req->reader == RequiredReader::TextMatch) {
@@ -2112,20 +2115,39 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         return;
     }
 
-    SelectAndCreateIndexReader(*req, [&]() {
-        if (ngram_reader_ != nullptr) {
-            return (!selected_index_entry_.has_value() ||
-                    selected_index_entry_->params.ngram.min_gram == 0)
-                       ? ngram_reader_->CanHandle(req->pattern, req->pattern_op)
-                       : true;
-        }
-        if (req->has_pattern) {
-            return pattern_reader_ != nullptr &&
-                   pattern_reader_->ShouldUseForOp(req->pattern_op,
-                                                   req->pattern);
-        }
-        return true;
-    });
+    const bool selected = SelectAndCreateIndexReader(
+        *req,
+        [&]() {
+            if (ngram_reader_ != nullptr) {
+                const bool can =
+                    (!selected_index_entry_.has_value() ||
+                     selected_index_entry_->params.ngram.min_gram == 0)
+                        ? ngram_reader_->CanHandle(req->pattern,
+                                                   req->pattern_op)
+                        : true;
+                if (!can) {
+                    decline_reason_ = DeclineReason::LiteralNotSupported;
+                }
+                return can;
+            }
+            if (req->has_pattern) {
+                if (pattern_reader_ == nullptr) {
+                    decline_reason_ = DeclineReason::CapabilityMismatch;
+                    return false;
+                }
+                const bool can = pattern_reader_->ShouldUseForOp(
+                    req->pattern_op, req->pattern);
+                if (!can) {
+                    decline_reason_ = DeclineReason::IndexUnusable;
+                }
+                return can;
+            }
+            return true;
+        },
+        /*hinted_only=*/use_pk_fallback);
+    if (!selected && use_pk_fallback) {
+        exec_path_ = ExprExecPath::PkIndex;
+    }
 }
 
 VectorPtr

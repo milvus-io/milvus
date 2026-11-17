@@ -72,6 +72,25 @@ class PhyColumnExpr : public Expr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            const auto& col = expr_->GetColumn();
+            const bool is_json = col.data_type_ == DataType::JSON;
+            out.push_back(IndexAccess{
+                .target =
+                    HintTarget{
+                        .field_id = col.field_id_,
+                        .is_json = is_json,
+                        .json_path =
+                            is_json ? milvus::Json::pointer(col.nested_path_)
+                                    : std::string{},
+                    },
+            });
+        }
+        Expr::CollectIndexAccesses(out);
+    }
+
+    void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
         snapshot_ = snapshot;
     }
