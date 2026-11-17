@@ -60,6 +60,10 @@ class IndexIdentity {
     bool
     operator<(const IndexIdentity& other) const;
 
+    // The persisted index id when this identity names a pre-built index.
+    std::optional<int64_t>
+    pre_built_id() const;
+
     // Renders the identity for logs: the pre-built index id, or "local:<n>"
     // for a segment-local registration.
     std::string
@@ -128,6 +132,11 @@ struct IndexCapabilityEntry {
 
     // Pre-pin runtime parameters (e.g. NGRAM min_gram) consulted by selection.
     ScalarIndexRuntimeParams params;
+
+    // True when a typed JSON projection applies a cast function (e.g.
+    // STRING_TO_DOUBLE) that changes predicate semantics relative to plain
+    // casts or JsonStats on the same path.
+    bool has_json_cast_function{false};
 };
 
 // Index category available without initializing a lazy entry.
@@ -158,6 +167,7 @@ struct IndexRegistration {
     ScalarIndexRuntimeParams params;
     // Set for eager scalar indexes that can serve raw column values.
     bool has_raw_data{false};
+    bool has_json_cast_function{false};
 };
 
 // Copies registration metadata and classifies the resolved family.

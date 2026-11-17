@@ -472,6 +472,18 @@ RawExprCacheAdapter::GetColumnInfo() const {
     return input_->GetColumnInfo();
 }
 
+bool
+RawExprCacheAdapter::UsesHintedIndex() const {
+    return input_ != nullptr && input_->UsesHintedIndex();
+}
+
+void
+RawExprCacheAdapter::CollectIndexAccesses(std::vector<IndexAccess>& out) const {
+    if (input_ != nullptr) {
+        input_->CollectIndexAccesses(out);
+    }
+}
+
 void
 RawExprCacheAdapter::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {

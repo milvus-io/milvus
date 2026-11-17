@@ -81,6 +81,14 @@ IndexIdentity::ToString() const {
     return "local:" + std::to_string(std::get<uint64_t>(value_));
 }
 
+std::optional<int64_t>
+IndexIdentity::pre_built_id() const {
+    if (kind() != Kind::PreBuiltIndex) {
+        return std::nullopt;
+    }
+    return std::get<int64_t>(value_);
+}
+
 size_t
 IndexKeyHash::operator()(const IndexKey& key) const {
     size_t identity_hash;
@@ -163,8 +171,13 @@ RegistrationFromCapability(const IndexCapabilityEntry& entry) {
     } else if (entry.family == index::families::kNgram) {
         kind = IndexKind::Ngram;
     }
-    return IndexRegistration{
-        entry.key, kind, entry.json_path, entry.json_cast_type, entry.params};
+    return IndexRegistration{entry.key,
+                             kind,
+                             entry.json_path,
+                             entry.json_cast_type,
+                             entry.params,
+                             /*has_raw_data=*/false,
+                             entry.has_json_cast_function};
 }
 
 }  // namespace milvus::segcore

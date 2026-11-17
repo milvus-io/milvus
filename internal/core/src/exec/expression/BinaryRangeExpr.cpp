@@ -1202,7 +1202,9 @@ PhyBinaryRangeFilterExpr::GetIndexRequirement() const {
 void
 PhyBinaryRangeFilterExpr::DetermineExecPath() {
     // PkIndex (binary range only supports PK on sealed segments)
-    if (is_pk_field_ && segment_->type() == SegmentType::Sealed) {
+    const bool use_pk_fallback =
+        is_pk_field_ && segment_->type() == SegmentType::Sealed;
+    if (use_pk_fallback && !HasHintForField(index_hints_, field_id_)) {
         exec_path_ = ExprExecPath::PkIndex;
         return;
     }
@@ -1212,10 +1214,14 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
     // FallbackToJsonStatsIfEligible().
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
-        exec_path_ = ExprExecPath::RawData;
+        exec_path_ =
+            use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
-    SelectAndCreateIndexReader(*req);
+    if (!SelectAndCreateIndexReader(*req, /*hinted_only=*/use_pk_fallback) &&
+        use_pk_fallback) {
+        exec_path_ = ExprExecPath::PkIndex;
+    }
 }
 
 void

@@ -273,6 +273,17 @@ class PhyGISRefineConjunctExpr : public SegmentExpr {
         exec_path_ = ExprExecPath::RawData;
     }
 
+    bool
+    ReportsExecPath() const override {
+        return false;
+    }
+
+    // Companion raw-data refinement for PhyGISCoarseConjunctExpr; the coarse
+    // pass owns index selection and strict hint accounting for the group.
+    void
+    CollectIndexAccesses(std::vector<IndexAccess>&) const override {
+    }
+
     // Refine reads only survivors -- via the geometry cache or a bulk_subscript
     // over specific offsets -- never a sequential full-column scan, so the base
     // full-column prefetch (prefetch_chunks over every chunk) is mostly wasted.

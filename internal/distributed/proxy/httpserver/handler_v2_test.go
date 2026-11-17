@@ -5925,6 +5925,132 @@ func TestSearchOrderByFields(t *testing.T) {
 	assert.Equal(t, []string{"word_count:desc,book_id:asc", "book_id:asc", "book_id:asc"}, orderByValues)
 }
 
+func TestIndexHintsRESTv2(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Maybe()
+
+	var capturedQuery map[string]string
+	mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		capturedQuery = make(map[string]string)
+		for _, pair := range req.GetQueryParams() {
+			capturedQuery[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.QueryResults{Status: commonSuccessStatus, OutputFields: []string{}, FieldsData: []*schemapb.FieldData{}}, nil
+	}).Once()
+
+	var capturedSearch map[string]string
+	mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		capturedSearch = make(map[string]string)
+		for _, pair := range req.GetSearchParams() {
+			capturedSearch[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Times(2)
+
+	var capturedOuter, capturedSub map[string]string
+	mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+		capturedOuter = make(map[string]string)
+		for _, pair := range req.GetRankParams() {
+			capturedOuter[pair.GetKey()] = pair.GetValue()
+		}
+		capturedSub = make(map[string]string)
+		for _, pair := range req.GetRequests()[0].GetSearchParams() {
+			capturedSub[pair.GetKey()] = pair.GetValue()
+		}
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Once()
+
+	testEngine := initHTTPServerV2(mp, false)
+	validateTestCases(t, testEngine, []requestBodyTestCase{
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": ["idx_a", "idx_b"], "indexHintStrict": true}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": ["idx_s"], "indexHintStrict": false}`),
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": ["idx_sub"]}], "rerank": {"strategy": "rrf", "params": {"k": 10}}, "limit": 4, "indexHints": ["idx_outer"], "indexHintStrict": true}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "searchParams": {"index_hints": ["idx_dup"]}}`),
+			errCode:     1100,
+			errMsg:      "searchParams cannot contain",
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "searchParams": {"params": {"index_hint_strict": true}}}`),
+			errCode:     1100,
+			errMsg:      "searchParams cannot contain",
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "params": {"index_hints": ["idx_sub"]}}], "rerank": {"strategy": "rrf", "params": {"k": 10}}, "limit": 4}`),
+			errCode:     1100,
+			errMsg:      "search.params cannot contain",
+		},
+		{
+			path:        HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4}], "rerank": {"strategy": "rrf", "params": {"k": 10, "index_hints": ["idx_sneaky"]}}, "limit": 4}`),
+			errCode:     1100,
+			errMsg:      "rerank.params cannot contain",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": [null]}`),
+			errCode:     1100,
+			errMsg:      "indexHints elements must be strings",
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": [123]}`),
+			errCode:     1100,
+			errMsg:      "indexHints elements must be strings",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": {"book_id": "idx_a"}}`),
+			errCode:     1801,
+			errMsg:      "cannot unmarshal",
+		},
+		{
+			path:        QueryAction,
+			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "limit": 10, "indexHints": "idx_a"}`),
+			errCode:     1801,
+			errMsg:      "cannot unmarshal",
+		},
+	}, false)
+
+	assert.Equal(t, `["idx_a","idx_b"]`, capturedQuery[proxy.IndexHintsKey])
+	assert.Equal(t, "true", capturedQuery[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_s"]`, capturedSearch[proxy.IndexHintsKey])
+	assert.Equal(t, "false", capturedSearch[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_outer"]`, capturedOuter[proxy.IndexHintsKey])
+	assert.Equal(t, "true", capturedOuter[proxy.IndexHintStrictKey])
+	assert.Equal(t, `["idx_sub"]`, capturedSub[proxy.IndexHintsKey])
+
+	// Explicit empty indexHints array forwards "[]" so sub-requests can clear outer hints.
+	validateTestCases(t, testEngine, []requestBodyTestCase{
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 4, "indexHints": []}`),
+		},
+	}, false)
+	assert.Equal(t, `[]`, capturedSearch[proxy.IndexHintsKey])
+}
+
 func TestAllowInt64(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit

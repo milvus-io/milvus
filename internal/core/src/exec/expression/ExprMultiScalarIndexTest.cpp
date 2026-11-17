@@ -31,6 +31,7 @@
 #include "common/FieldData.h"
 #include "common/Types.h"
 #include "exec/expression/ConjunctExpr.h"
+#include "exec/expression/ExprCache.h"
 #include "exec/expression/LikeConjunctExpr.h"
 #include "exec/expression/ValueLookupSource.h"
 #include "gtest/gtest.h"
@@ -1421,5 +1422,1557 @@ TEST(MultiScalarIndexExprTest, ConjunctionReorderingAndLikeFusion) {
         EXPECT_LT(rendered.find(plain_tag), rendered.find(tag(fid)))
             << "raw-only ARRAY predicate must stay behind plain_str: "
             << rendered;
+    }
+}
+
+// A query hint outranks the rule-based score: the named index is used even when
+// another one scores better, and the hint's own order decides among several.
+TEST(MultiScalarIndexExprTest, HintOutranksScore) {
+    constexpr FieldId kField(100);
+    const auto make_entry = [](int64_t id, const char* family) {
+        milvus::segcore::IndexCapabilityEntry entry{milvus::segcore::IndexKey{
+            kField, milvus::segcore::IndexIdentity::PreBuiltIndex(id)}};
+        entry.family = family;
+        entry.value_type = DataType::INT64;
+        entry.caps.predicate = true;
+        entry.caps.exact = true;
+        return entry;
+    };
+    milvus::segcore::FieldIndexCapability caps(
+        kField, {make_entry(6001, "inverted"), make_entry(6002, "bitmap")});
+
+    milvus::exec::ExprIndexRequirement req;
+    req.field_id = kField;
+    req.reader = milvus::exec::RequiredReader::Predicate;
+    req.value_type = DataType::INT64;
+    EXPECT_EQ(
+        milvus::exec::DetermineExecPath(req, caps).candidates.front().identity,
+        milvus::segcore::IndexIdentity::PreBuiltIndex(6002));
+
+    const std::vector<milvus::IndexHintOption> hint{
+        {.field_id = kField.get(), .index_id = 6001}};
+    req.index_hints = &hint;
+    EXPECT_EQ(
+        milvus::exec::DetermineExecPath(req, caps).candidates.front().identity,
+        milvus::segcore::IndexIdentity::PreBuiltIndex(6001));
+
+    const std::vector<milvus::IndexHintOption> other_field{
+        {.field_id = 999, .index_id = 6001}};
+    req.index_hints = &other_field;
+    EXPECT_EQ(
+        milvus::exec::DetermineExecPath(req, caps).candidates.front().identity,
+        milvus::segcore::IndexIdentity::PreBuiltIndex(6002));
+}
+
+TEST(MultiScalarIndexExprTest,
+     StrictHintRejectsLoadedIncompatibleAndAllowsAbsentIndex) {
+    constexpr int64_t kNgramIndexId = 6101;
+    constexpr int64_t kInvertedIndexId = 6102;
+    constexpr int64_t kUnloadedIndexId = 6199;
+
+    auto schema = std::make_shared<Schema>();
+    auto varchar_fid =
+        schema->AddDebugField("varchar_field", DataType::VARCHAR);
+    auto varchar_data = milvus::test::expr_index::StringField(kVarCharValues);
+
+    auto run_strict_eq = [&](const segcore::SegmentInternalInterface* seg,
+                             int64_t hinted_index_id,
+                             bool strict) {
+        proto::plan::GenericValue eq_val;
+        eq_val.set_string_val("prefix_alpha");
+        auto eq_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            eq_val);
+        query::PlanOptions opts;
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = hinted_index_id}};
+        opts.index_hint_strict = strict;
+
+        std::vector<expr::TypedExprPtr> filters{eq_expr};
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       seg,
+                                                       kVarCharValues.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        exprs->Eval(0, 1, true, eval_ctx, results);
+        return milvus::test::GetColumnVectorForTest(results[0]);
+    };
+
+    RawFieldFiles ngram_files;
+    auto ngram_segment = CreateSealedSegment(schema);
+    ngram_segment->LoadFieldData(
+        ngram_files.Prepare(varchar_fid, {varchar_data}));
+    InstallIndexWithId(*ngram_segment,
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       kNgramIndexId,
+                       BuildIndex(varchar_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {varchar_data},
+                                  {{milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}));
+
+    // Non-strict falls back to raw scan; strict fails with capability_mismatch.
+    ExpectHitRows(run_strict_eq(ngram_segment.get(), kNgramIndexId, false),
+                  {0},
+                  "non-strict fallback over loaded incompatible NGRAM");
+    try {
+        (void)run_strict_eq(ngram_segment.get(), kNgramIndexId, true);
+        FAIL() << "expected SegcoreError when loaded NGRAM cannot serve Equal";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+        EXPECT_NE(std::string(err.what()).find("capability_mismatch"),
+                  std::string::npos)
+            << err.what();
+    }
+
+    // When a segment does NOT carry the hinted index (6199) at all (for example
+    // a newly flushed, low-cardinality, or <1024-row segment), strict mode lets
+    // the segment proceed with normal selection instead of failing the query.
+    RawFieldFiles inv_files;
+    auto inv_segment = CreateSealedSegment(schema);
+    inv_segment->LoadFieldData(inv_files.Prepare(varchar_fid, {varchar_data}));
+    InstallIndexWithId(*inv_segment,
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       kInvertedIndexId,
+                       BuildIndex(varchar_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::INVERTED_INDEX_TYPE,
+                                  {varchar_data}));
+    ExpectHitRows(run_strict_eq(inv_segment.get(), kUnloadedIndexId, true),
+                  {0},
+                  "strict hint on unloaded index passes through to INVERTED");
+}
+
+TEST(MultiScalarIndexExprTest, HintOrderOutranksFamilyPriority) {
+    constexpr FieldId kField(100);
+    auto make_entry = [&](int64_t index_id, const char* family) {
+        milvus::segcore::IndexCapabilityEntry entry{milvus::segcore::IndexKey{
+            kField, milvus::segcore::IndexIdentity::PreBuiltIndex(index_id)}};
+        entry.family = family;
+        entry.value_type = DataType::INT64;
+        entry.caps.predicate = true;
+        entry.caps.exact = true;
+        return entry;
+    };
+    milvus::segcore::FieldIndexCapability caps(
+        kField, {make_entry(6101, "bitmap"), make_entry(6102, "inverted")});
+
+    milvus::exec::ExprIndexRequirement req;
+    req.field_id = kField;
+    req.reader = milvus::exec::RequiredReader::Predicate;
+    req.value_type = DataType::INT64;
+    const std::vector<milvus::IndexHintOption> hint{
+        {.field_id = kField.get(), .index_id = 6102},
+        {.field_id = kField.get(), .index_id = 6101},
+    };
+    req.index_hints = &hint;
+
+    auto decision = milvus::exec::DetermineExecPath(req, caps);
+    ASSERT_FALSE(decision.candidates.empty());
+    EXPECT_EQ(decision.candidates.front().identity,
+              milvus::segcore::IndexIdentity::PreBuiltIndex(6102));
+}
+
+TEST(MultiScalarIndexExprTest, StrictHintAllowsRawWhenFieldHasNoEntry) {
+    auto schema = std::make_shared<Schema>();
+    auto int_fid = schema->AddDebugField("int_field", DataType::INT64);
+    auto int_data =
+        std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+    int_data->FillFieldData(kInt64Values.data(), kInt64Values.size());
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(int_fid, {int_data}));
+
+    auto eq_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(int_fid, DataType::INT64),
+        proto::plan::OpType::Equal,
+        Int64Literal(40));
+    query::PlanOptions opts;
+    opts.index_hints = {{.field_id = int_fid.get(), .index_id = 6101}};
+    opts.index_hint_strict = true;
+
+    std::vector<expr::TypedExprPtr> filters{eq_expr};
+    auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                   segment.get(),
+                                                   kInt64Values.size(),
+                                                   MAX_TIMESTAMP,
+                                                   0,
+                                                   0,
+                                                   opts);
+    auto ec = std::make_unique<exec::ExecContext>(qc.get());
+    auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+    std::vector<VectorPtr> results;
+    exec::EvalCtx eval_ctx(ec.get());
+    ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+    ExpectHitRows(milvus::test::GetColumnVectorForTest(results[0]),
+                  {3, 4},
+                  "unindexed segment passes strict hint via raw scan");
+}
+
+TEST(MultiScalarIndexExprTest, StrictHintIsScopedToItsJsonPath) {
+    constexpr int64_t kIndexA = 6101;
+    constexpr int64_t kIndexB = 6102;
+    constexpr int64_t kUnloadedB = 6199;
+
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    const std::vector<std::string> json_rows = {
+        R"({"a": 1, "b": 10})",
+        R"({"a": 2, "b": 20})",
+        R"({"a": 1, "b": 30})",
+    };
+    auto json_field = milvus::test::expr_index::JsonField(json_rows);
+
+    RawFieldFiles both_files;
+    auto both_segment = CreateSealedSegment(schema);
+    both_segment->LoadFieldData(both_files.Prepare(json_fid, {json_field}));
+    InstallIndexWithId(
+        *both_segment,
+        json_fid,
+        DataType::JSON,
+        kIndexA,
+        BuildIndex(json_fid,
+                   DataType::JSON,
+                   milvus::index::INVERTED_INDEX_TYPE,
+                   {json_field},
+                   {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}),
+        {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}});
+    InstallIndexWithId(
+        *both_segment,
+        json_fid,
+        DataType::JSON,
+        kIndexB,
+        BuildIndex(json_fid,
+                   DataType::JSON,
+                   milvus::index::INVERTED_INDEX_TYPE,
+                   {json_field},
+                   {{JSON_PATH, "/b"}, {JSON_CAST_TYPE, "DOUBLE"}}),
+        {{JSON_PATH, "/b"}, {JSON_CAST_TYPE, "DOUBLE"}});
+
+    auto eq_a = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"a"}),
+        proto::plan::OpType::Equal,
+        Int64Literal(1));
+    auto eq_b = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"b"}),
+        proto::plan::OpType::Equal,
+        Int64Literal(20));
+    auto both_expr = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::Or, eq_a, eq_b);
+
+    auto eval_expr = [&](const segcore::SegmentInternalInterface* seg,
+                         const expr::TypedExprPtr& expr,
+                         int64_t hinted_id) {
+        query::PlanOptions opts;
+        opts.index_hints = {
+            {.field_id = json_fid.get(), .index_id = hinted_id}};
+        opts.index_hint_strict = true;
+        std::vector<expr::TypedExprPtr> filters{expr};
+        auto qc = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg, json_rows.size(), MAX_TIMESTAMP, 0, 0, opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        exprs->Eval(0, 1, true, eval_ctx, results);
+        return milvus::test::GetColumnVectorForTest(results[0]);
+    };
+
+    // Strict hint on /a succeeds while sibling /b uses its own /b index.
+    ExpectHitRows(eval_expr(both_segment.get(), both_expr, kIndexA),
+                  {0, 1, 2},
+                  "strict /a hint does not block /b index");
+
+    // Hinting an unloaded index on /b lets the segment fall back to raw data
+    // on /b without failing strict mode even when /a is loaded on the segment.
+    RawFieldFiles only_a_files;
+    auto only_a_segment = CreateSealedSegment(schema);
+    only_a_segment->LoadFieldData(only_a_files.Prepare(json_fid, {json_field}));
+    InstallIndexWithId(
+        *only_a_segment,
+        json_fid,
+        DataType::JSON,
+        kIndexA,
+        BuildIndex(json_fid,
+                   DataType::JSON,
+                   milvus::index::INVERTED_INDEX_TYPE,
+                   {json_field},
+                   {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}),
+        {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}});
+    ExpectHitRows(eval_expr(only_a_segment.get(), eq_b, kUnloadedB),
+                  {1},
+                  "unloaded /b hint passes strict mode via raw scan");
+}
+
+TEST(MultiScalarIndexExprTest,
+     StrictHintConstantFoldValueLookupAndOffsetContract) {
+    constexpr int64_t kNgramIndexId = 7451;
+    constexpr int64_t kSortIndexId = 7452;
+
+    auto schema = std::make_shared<Schema>();
+    auto varchar_fid =
+        schema->AddDebugField("varchar_field", DataType::VARCHAR);
+    auto left_int_fid = schema->AddDebugField("left_int", DataType::INT64);
+    auto right_int_fid = schema->AddDebugField("right_int", DataType::INT64);
+
+    auto varchar_data = milvus::test::expr_index::StringField(kVarCharValues);
+    auto int_data =
+        std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+    int_data->FillFieldData(kInt64Values.data(), kInt64Values.size());
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(varchar_fid, {varchar_data}));
+    segment->LoadFieldData(files.Prepare(left_int_fid, {int_data}));
+    segment->LoadFieldData(files.Prepare(right_int_fid, {int_data}));
+
+    InstallIndexWithId(*segment,
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       kNgramIndexId,
+                       BuildIndex(varchar_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {varchar_data},
+                                  {{milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}));
+    InstallIndexWithId(*segment,
+                       left_int_fid,
+                       DataType::INT64,
+                       kSortIndexId,
+                       BuildIndex(left_int_fid,
+                                  DataType::INT64,
+                                  milvus::index::ASCENDING_SORT,
+                                  {int_data}));
+
+    // 1. Non-nullable IS NOT NULL is constant-folded from schema: no index
+    //    requirement, no brute-force metric, and passes strict mode.
+    {
+        auto is_not_null = std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(
+                varchar_fid, DataType::VARCHAR, {}, /*nullable=*/false),
+            proto::plan::NullExpr_NullOp_IsNotNull);
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId}};
+        opts.index_hint_strict = true;
+
+        std::vector<expr::TypedExprPtr> filters{is_not_null};
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       kVarCharValues.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        auto seg_expr =
+            std::dynamic_pointer_cast<exec::SegmentExpr>(exprs->expr(0));
+        ASSERT_NE(seg_expr, nullptr);
+        EXPECT_FALSE(seg_expr->GetIndexRequirement().has_value());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+        auto col = milvus::test::GetColumnVectorForTest(results[0]);
+        ASSERT_NE(col, nullptr);
+        EXPECT_EQ(col->size(), kVarCharValues.size());
+        const uint64_t bits = opts.feature_recorder->Bits();
+        EXPECT_EQ(bits & (uint64_t{1} << static_cast<uint32_t>(
+                              FeatureBit::FilterPathBruteForce)),
+                  0u);
+    }
+
+    // 2. ValueLookup expressions (PhyCompareFilterExpr) are full-scan value
+    //    reads rather than index-pruning paths: strict hints on a column read
+    //    only by CompareExpr fail with InvalidParameter even if the hinted
+    //    index supports ValueLookup (STL_SORT), whereas combining with a
+    //    pruning predicate on the same field satisfies strict mode.
+    {
+        auto str_cmp =
+            std::make_shared<expr::CompareExpr>(varchar_fid,
+                                                varchar_fid,
+                                                DataType::VARCHAR,
+                                                DataType::VARCHAR,
+                                                proto::plan::OpType::Equal);
+        query::PlanOptions bad_opts;
+        bad_opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId}};
+        bad_opts.index_hint_strict = true;
+
+        std::vector<expr::TypedExprPtr> bad_filters{str_cmp};
+        auto bad_qc =
+            std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                 segment.get(),
+                                                 kVarCharValues.size(),
+                                                 MAX_TIMESTAMP,
+                                                 0,
+                                                 0,
+                                                 bad_opts);
+        auto bad_ec = std::make_unique<exec::ExecContext>(bad_qc.get());
+        auto fallback_exprs =
+            std::make_unique<exec::ExprSet>(bad_filters, bad_ec.get());
+        std::vector<VectorPtr> fallback_results;
+        exec::EvalCtx fallback_eval_ctx(bad_ec.get());
+        EXPECT_THROW(fallback_exprs->Eval(
+                         0, 1, true, fallback_eval_ctx, fallback_results),
+                     SegcoreError);
+
+        // Multi-predicate tree-level consumption: when another leaf on the same
+        // field consumes the hinted NGRAM index, an incompatible sibling leaf
+        // falls back cleanly under strict.
+        proto::plan::GenericValue eq_lit;
+        eq_lit.set_string_val("prefix_alpha");
+        auto str_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            eq_lit);
+        proto::plan::GenericValue like_lit;
+        like_lit.set_string_val("alpha");
+        auto str_like = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            like_lit);
+        auto mixed_and = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, str_eq, str_like);
+        std::vector<expr::TypedExprPtr> mixed_filters{mixed_and};
+        auto mixed_ec = std::make_unique<exec::ExecContext>(bad_qc.get());
+        auto mixed_exprs =
+            std::make_unique<exec::ExprSet>(mixed_filters, mixed_ec.get());
+        std::vector<VectorPtr> mixed_results;
+        exec::EvalCtx mixed_eval_ctx(mixed_ec.get());
+        ASSERT_NO_THROW(
+            mixed_exprs->Eval(0, 1, true, mixed_eval_ctx, mixed_results));
+        ExpectHitRows(
+            milvus::test::GetColumnVectorForTest(mixed_results[0]),
+            {0},
+            "v == prefix_alpha AND v LIKE %alpha% under strict ngram");
+
+        // CompareExpr alone with strict STL_SORT hint rejects because
+        // ValueLookup does not satisfy pruning index_hints.
+        auto int_cmp =
+            std::make_shared<expr::CompareExpr>(left_int_fid,
+                                                right_int_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                proto::plan::OpType::Equal);
+        query::PlanOptions sort_opts;
+        sort_opts.index_hints = {
+            {.field_id = left_int_fid.get(), .index_id = kSortIndexId}};
+        sort_opts.index_hint_strict = true;
+
+        auto sort_qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                            segment.get(),
+                                                            kInt64Values.size(),
+                                                            MAX_TIMESTAMP,
+                                                            0,
+                                                            0,
+                                                            sort_opts);
+        auto sort_ec = std::make_unique<exec::ExecContext>(sort_qc.get());
+        auto cmp_only = std::make_unique<exec::ExprSet>(
+            std::vector<expr::TypedExprPtr>{int_cmp}, sort_ec.get());
+        std::vector<VectorPtr> cmp_results;
+        exec::EvalCtx cmp_eval_ctx(sort_ec.get());
+        try {
+            cmp_only->Eval(0, 1, true, cmp_eval_ctx, cmp_results);
+            FAIL() << "expected strict failure for CompareExpr-only query";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(err.what()).find("raw data scan"),
+                      std::string::npos)
+                << err.what();
+        }
+
+        // Adding a pruning predicate on left_int consumes kSortIndexId and
+        // satisfies strict mode across the tree.
+        auto int_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(left_int_fid, DataType::INT64),
+            proto::plan::OpType::Equal,
+            Int64Literal(kInt64Values[0]));
+        auto cmp_and_eq = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, int_cmp, int_eq);
+        auto ok_ec = std::make_unique<exec::ExecContext>(sort_qc.get());
+        auto ok_exprs = std::make_unique<exec::ExprSet>(
+            std::vector<expr::TypedExprPtr>{cmp_and_eq}, ok_ec.get());
+        std::vector<VectorPtr> ok_results;
+        exec::EvalCtx ok_eval_ctx(ok_ec.get());
+        ASSERT_NO_THROW(ok_exprs->Eval(0, 1, true, ok_eval_ctx, ok_results));
+    }
+
+    // 3. SupportOffsetInput() stays a pure structural capability probe while
+    //    UsesHintedIndex() lets ElementFilterBitsNode disable offset mode when
+    //    a hinted index was selected.
+    {
+        auto eq_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(left_int_fid, DataType::INT64),
+            proto::plan::OpType::Equal,
+            Int64Literal(kInt64Values[0]));
+        query::PlanOptions strict_opts;
+        strict_opts.index_hints = {
+            {.field_id = left_int_fid.get(), .index_id = kSortIndexId}};
+        strict_opts.index_hint_strict = true;
+
+        std::vector<expr::TypedExprPtr> filters{eq_expr};
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       kInt64Values.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       strict_opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        EXPECT_TRUE(exprs->expr(0)->SupportOffsetInput());
+        EXPECT_TRUE(exprs->expr(0)->UsesHintedIndex());
+        EXPECT_TRUE(exprs->expr(0)->CanExecuteAllAtOnce());
+    }
+}
+
+TEST(MultiScalarIndexExprTest, PatternMatchHintOrderAndStrictNgramReason) {
+    constexpr int64_t kTrieIndexId = 7401;
+    constexpr int64_t kNgramIndexId = 7402;
+
+    auto schema = std::make_shared<Schema>();
+    auto varchar_fid =
+        schema->AddDebugField("varchar_field", DataType::VARCHAR);
+    auto field_data = milvus::test::expr_index::StringField(kVarCharValues);
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(varchar_fid, {field_data}));
+    InstallIndexWithId(*segment,
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       kTrieIndexId,
+                       BuildIndex(varchar_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::MARISA_TRIE,
+                                  {field_data}));
+    InstallIndexWithId(*segment,
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       kNgramIndexId,
+                       BuildIndex(varchar_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {field_data},
+                                  {{milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}));
+
+    auto eval_with_options = [&](const expr::TypedExprPtr& expr,
+                                 const query::PlanOptions& opts) {
+        std::vector<expr::TypedExprPtr> filters{expr};
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       kVarCharValues.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        exprs->Eval(0, 1, true, eval_ctx, results);
+        return milvus::test::GetColumnVectorForTest(results[0]);
+    };
+
+    proto::plan::GenericValue alpha_pat;
+    alpha_pat.set_string_val("alpha");
+    auto inner_alpha = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+        proto::plan::OpType::InnerMatch,
+        alpha_pat,
+        std::vector<proto::plan::GenericValue>{});
+
+    // 1. Hint [Trie, Ngram] must pick Marisa Trie (index 0 in hint order)
+    //    rather than letting Ngram preempt it.
+    {
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kTrieIndexId},
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId},
+        };
+        auto res = eval_with_options(inner_alpha, opts);
+        ExpectHitRows(res, {0, 1}, "InnerMatch alpha via hinted Trie");
+        const uint64_t bits = opts.feature_recorder->Bits();
+        const auto has_bit = [bits](FeatureBit b) {
+            return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+        };
+        EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexTrie));
+        EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexNgram));
+    }
+
+    // 2. Reversing the hint [Ngram, Trie] must pick Ngram.
+    {
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId},
+            {.field_id = varchar_fid.get(), .index_id = kTrieIndexId},
+        };
+        auto res = eval_with_options(inner_alpha, opts);
+        ExpectHitRows(res, {0, 1}, "InnerMatch alpha via hinted Ngram");
+        const uint64_t bits = opts.feature_recorder->Bits();
+        const auto has_bit = [bits](FeatureBit b) {
+            return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+        };
+        EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexNgram));
+        EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexTrie));
+    }
+
+    // 3. Single NGRAM strict hint on a too-short literal ("al", min_gram=3)
+    //    must preserve "literal_not_supported" instead of "capability_mismatch".
+    {
+        proto::plan::GenericValue short_pat;
+        short_pat.set_string_val("al");
+        auto inner_short = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            short_pat,
+            std::vector<proto::plan::GenericValue>{});
+
+        query::PlanOptions opts;
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId}};
+        opts.index_hint_strict = true;
+        try {
+            eval_with_options(inner_short, opts);
+            FAIL() << "expected SegcoreError for strict too-short ngram hint";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(err.what()).find("literal_not_supported"),
+                      std::string::npos)
+                << err.what();
+        }
+    }
+
+    // 4. Conjunction of >=2 LIKE predicates (batch PhyLikeConjunctExpr fusion)
+    //    satisfies strict NGRAM hint when literals >= min_gram, and fails with
+    //    literal_not_supported when literals < min_gram.
+    {
+        proto::plan::GenericValue prefix_pat;
+        prefix_pat.set_string_val("prefix");
+        auto inner_prefix = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            prefix_pat,
+            std::vector<proto::plan::GenericValue>{});
+        auto like_and_ok = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, inner_prefix, inner_alpha);
+
+        query::PlanOptions strict_ngram_opts;
+        strict_ngram_opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramIndexId}};
+        strict_ngram_opts.index_hint_strict = true;
+        ExpectHitRows(eval_with_options(like_and_ok, strict_ngram_opts),
+                      {0},
+                      "fused LIKE conjunction under strict NGRAM hint");
+
+        proto::plan::GenericValue short_a;
+        short_a.set_string_val("al");
+        auto like_short_a = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            short_a,
+            std::vector<proto::plan::GenericValue>{});
+        proto::plan::GenericValue short_b;
+        short_b.set_string_val("be");
+        auto like_short_b = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            short_b,
+            std::vector<proto::plan::GenericValue>{});
+        auto like_and_short = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, like_short_a, like_short_b);
+        try {
+            eval_with_options(like_and_short, strict_ngram_opts);
+            FAIL() << "expected SegcoreError for strict short LIKE conjunction";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(err.what()).find("literal_not_supported"),
+                      std::string::npos)
+                << err.what();
+        }
+    }
+}
+
+TEST(MultiScalarIndexExprTest,
+     PkPredicateKeepsPkIndexOnUnrelatedSameFieldHint) {
+    constexpr int64_t kNgramIndexId = 7501;
+    constexpr int64_t kTrieIndexId = 7502;
+
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::VARCHAR);
+    schema->set_primary_field_id(pk_fid);
+    const std::vector<std::string> pk_vals = {
+        "a_alpha", "b_beta", "c_alpha", "d_gamma"};
+    auto pk_data = milvus::test::expr_index::StringField(pk_vals);
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(pk_fid, {pk_data}));
+    InstallIndexWithId(*segment,
+                       pk_fid,
+                       DataType::VARCHAR,
+                       kNgramIndexId,
+                       BuildIndex(pk_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {pk_data},
+                                  {{milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}));
+    InstallIndexWithId(
+        *segment,
+        pk_fid,
+        DataType::VARCHAR,
+        kTrieIndexId,
+        BuildIndex(
+            pk_fid, DataType::VARCHAR, milvus::index::MARISA_TRIE, {pk_data}));
+
+    auto gt_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(pk_fid, DataType::VARCHAR),
+        proto::plan::OpType::GreaterThan,
+        StringLiteral("a_alpha"));
+    auto like_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(pk_fid, DataType::VARCHAR),
+        proto::plan::OpType::InnerMatch,
+        StringLiteral("alpha"));
+    auto combined = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And, gt_expr, like_expr);
+
+    // Hinting only kNgramIndexId: pk > 'a_alpha' must stay on PkIndex instead
+    // of opening the unhinted sibling Marisa Trie index.
+    {
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = pk_fid.get(), .index_id = kNgramIndexId}};
+        opts.index_hint_strict = true;
+
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       pk_vals.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(
+            std::vector<expr::TypedExprPtr>{combined}, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+        ExpectHitRows(milvus::test::GetColumnVectorForTest(results[0]),
+                      {2},
+                      "pk > a_alpha AND pk LIKE %alpha% keeps PkIndex");
+        const uint64_t bits = opts.feature_recorder->Bits();
+        const auto has_bit = [bits](FeatureBit b) {
+            return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+        };
+        EXPECT_TRUE(has_bit(FeatureBit::FilterPathPkIndex));
+        EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexNgram));
+        EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexTrie));
+    }
+
+    // Explicitly hinting kTrieIndexId overrides PkIndex for pk > 'a_alpha'.
+    {
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = pk_fid.get(), .index_id = kTrieIndexId}};
+        opts.index_hint_strict = true;
+
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       pk_vals.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(
+            std::vector<expr::TypedExprPtr>{gt_expr}, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+        ExpectHitRows(milvus::test::GetColumnVectorForTest(results[0]),
+                      {1, 2, 3},
+                      "explicit Trie hint overrides PkIndex");
+        const uint64_t bits = opts.feature_recorder->Bits();
+        const auto has_bit = [bits](FeatureBit b) {
+            return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+        };
+        EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexTrie));
+        EXPECT_FALSE(has_bit(FeatureBit::FilterPathPkIndex));
+    }
+}
+
+TEST(MultiScalarIndexExprTest,
+     LeafCacheSignaturePreservesDefaultAndIsolatesJsonCastFunction) {
+    constexpr int64_t kPlainDoubleIdx = 7511;
+    constexpr int64_t kCastDoubleIdx = 7512;
+
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    const std::vector<std::string> json_rows = {
+        R"({"a": 1.0})",
+        R"({"a": "1.0"})",
+        R"({"a": 2.0})",
+    };
+    auto json_field = milvus::test::expr_index::JsonField(json_rows);
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema, milvus::empty_index_meta, 7510);
+    segment->LoadFieldData(files.Prepare(json_fid, {json_field}));
+    InstallIndexWithId(
+        *segment,
+        json_fid,
+        DataType::JSON,
+        kPlainDoubleIdx,
+        BuildIndex(json_fid,
+                   DataType::JSON,
+                   milvus::index::INVERTED_INDEX_TYPE,
+                   {json_field},
+                   {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}),
+        {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}});
+    InstallIndexWithId(*segment,
+                       json_fid,
+                       DataType::JSON,
+                       kCastDoubleIdx,
+                       BuildIndex(json_fid,
+                                  DataType::JSON,
+                                  milvus::index::INVERTED_INDEX_TYPE,
+                                  {json_field},
+                                  {{JSON_PATH, "/a"},
+                                   {JSON_CAST_TYPE, "DOUBLE"},
+                                   {JSON_CAST_FUNCTION, "STRING_TO_DOUBLE"}}),
+                       {{JSON_PATH, "/a"},
+                        {JSON_CAST_TYPE, "DOUBLE"},
+                        {JSON_CAST_FUNCTION, "STRING_TO_DOUBLE"}});
+
+    auto& manager = exec::ExprResCacheManager::Instance();
+    const bool prev_enabled = exec::ExprResCacheManager::IsEnabled();
+    exec::ExprResCacheManager::SetEnabled(false);
+    manager.Clear();
+    exec::CacheConfig cfg;
+    cfg.mode = exec::CacheMode::Memory;
+    cfg.mem_max_bytes = 1U << 20;
+    cfg.materialization_max_bytes = 1U << 20;
+    cfg.compression_enabled = false;
+    cfg.admission_threshold = 1;
+    ASSERT_TRUE(manager.SetConfig(cfg));
+    exec::ExprResCacheManager::SetEnabled(true);
+    auto restore_cache = [&]() {
+        exec::ExprResCacheManager::SetEnabled(false);
+        manager.Clear();
+        exec::ExprResCacheManager::SetEnabled(prev_enabled);
+    };
+
+    proto::plan::GenericValue one;
+    one.set_float_val(1.0);
+    auto eq_one = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"a"}),
+        proto::plan::OpType::Equal,
+        one);
+
+    auto run = [&](int64_t hinted_id) {
+        query::PlanOptions opts;
+        opts.index_hints = {
+            {.field_id = json_fid.get(), .index_id = hinted_id}};
+        opts.index_hint_strict = true;
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       json_rows.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(segment->CaptureReadSnapshot());
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(
+            std::vector<expr::TypedExprPtr>{eq_one}, ec.get());
+        auto seg_expr =
+            std::dynamic_pointer_cast<exec::SegmentExpr>(exprs->expr(0));
+        EXPECT_NE(seg_expr, nullptr);
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        exprs->Eval(0, 1, true, eval_ctx, results);
+        return std::make_pair(
+            milvus::test::GetColumnVectorForTest(results[0]),
+            seg_expr->MakeLeafCacheSignature() == seg_expr->CacheSignature());
+    };
+
+    try {
+        // Plain DOUBLE index keeps raw CacheSignature() and matches only 1.0.
+        auto [plain_res, plain_uses_raw_sig] = run(kPlainDoubleIdx);
+        EXPECT_TRUE(plain_uses_raw_sig);
+        ExpectHitRows(plain_res, {0}, "plain DOUBLE index matches numeric 1.0");
+
+        // STRING_TO_DOUBLE index isolates its leaf cache signature and matches
+        // both numeric 1.0 and string "1.0" without hitting the plain entry.
+        auto [cast_res, cast_uses_raw_sig] = run(kCastDoubleIdx);
+        EXPECT_FALSE(cast_uses_raw_sig);
+        ExpectHitRows(
+            cast_res, {0, 1}, "STRING_TO_DOUBLE index matches 1.0 and \"1.0\"");
+    } catch (...) {
+        restore_cache();
+        throw;
+    }
+    restore_cache();
+}
+
+TEST(MultiScalarIndexExprTest, NamespacePredicateIgnoresUserIndexHints) {
+    constexpr int64_t kNsNgramId = 7521;
+
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+    auto ns_fid =
+        schema->AddDebugField(NAMESPACE_FIELD_NAME, DataType::VARCHAR);
+
+    const std::vector<int64_t> pks = {1, 2, 3};
+    const std::vector<std::string> nss = {"ns_alpha", "ns_beta", "ns_alpha"};
+    auto pk_data = std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+    pk_data->FillFieldData(pks.data(), pks.size());
+    auto ns_data = milvus::test::expr_index::StringField(nss);
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(pk_fid, {pk_data}));
+    segment->LoadFieldData(files.Prepare(ns_fid, {ns_data}));
+    InstallIndexWithId(*segment,
+                       ns_fid,
+                       DataType::VARCHAR,
+                       kNsNgramId,
+                       BuildIndex(ns_fid,
+                                  DataType::VARCHAR,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {ns_data},
+                                  {{milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}));
+
+    auto pk_gt = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(pk_fid, DataType::INT64),
+        proto::plan::OpType::GreaterThan,
+        Int64Literal(0));
+    auto ns_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(ns_fid, DataType::VARCHAR),
+        proto::plan::OpType::Equal,
+        StringLiteral("ns_alpha"));
+    ns_eq->SetIndexHintsAllowed(false);
+    auto combined = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And, pk_gt, ns_eq);
+
+    query::PlanOptions opts;
+    opts.index_hints = {{.field_id = ns_fid.get(), .index_id = kNsNgramId}};
+    opts.index_hint_strict = true;
+
+    auto qc = std::make_shared<exec::QueryContext>(
+        DEAFULT_QUERY_ID, segment.get(), pks.size(), MAX_TIMESTAMP, 0, 0, opts);
+    auto ec = std::make_unique<exec::ExecContext>(qc.get());
+    auto exprs = std::make_unique<exec::ExprSet>(
+        std::vector<expr::TypedExprPtr>{combined}, ec.get());
+    std::vector<VectorPtr> results;
+    exec::EvalCtx eval_ctx(ec.get());
+    ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+    ExpectHitRows(milvus::test::GetColumnVectorForTest(results[0]),
+                  {0, 2},
+                  "internal namespace predicate ignores user strict hints");
+}
+
+TEST(MultiScalarIndexExprTest,
+     TextMatchAndEntityTTLIgnoreStrictScalarIndexHints) {
+    // 1. TEXT_MATCH always binds its dedicated full-text index rather than
+    //    routing through scalar index_hints: non-strict scalar hints let
+    //    TEXT_MATCH succeed via the text index, whereas strict scalar hints on
+    //    the same field fail with capability_mismatch when unconsumed.
+    {
+        constexpr FieldId kTextField(101);
+        constexpr int64_t kNgramIndexId = 7601;
+
+        auto schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta(FieldName("pk"),
+                                   FieldId(100),
+                                   DataType::INT64,
+                                   /*nullable=*/false,
+                                   std::nullopt));
+        schema->set_primary_field_id(FieldId(100));
+        std::map<std::string, std::string> analyzer_params;
+        schema->AddField(FieldMeta(FieldName("str"),
+                                   kTextField,
+                                   DataType::VARCHAR,
+                                   65536,
+                                   /*nullable=*/false,
+                                   /*enable_match=*/true,
+                                   /*enable_analyzer=*/true,
+                                   analyzer_params,
+                                   std::nullopt));
+
+        const std::vector<std::string> docs = {"football basketball",
+                                               "swimming tennis"};
+        auto str_data = milvus::test::expr_index::StringField(docs);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(kTextField, {str_data}));
+        segment->CreateTextIndex(kTextField);
+        InstallIndexWithId(*segment,
+                           kTextField,
+                           DataType::VARCHAR,
+                           kNgramIndexId,
+                           BuildIndex(kTextField,
+                                      DataType::VARCHAR,
+                                      milvus::index::NGRAM_INDEX_TYPE,
+                                      {str_data},
+                                      {{milvus::index::MIN_GRAM, 3},
+                                       {milvus::index::MAX_GRAM, 4}}));
+
+        proto::plan::GenericValue query_val;
+        query_val.set_string_val("football");
+        auto text_match_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(kTextField, DataType::VARCHAR),
+            proto::plan::OpType::TextMatch,
+            query_val,
+            std::vector<proto::plan::GenericValue>{Int64Literal(0)});
+
+        auto eval_text_match = [&](bool strict) {
+            query::PlanOptions opts;
+            opts.index_hints = {
+                {.field_id = kTextField.get(), .index_id = kNgramIndexId}};
+            opts.index_hint_strict = strict;
+            std::vector<expr::TypedExprPtr> filters{text_match_expr};
+            auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                           segment.get(),
+                                                           docs.size(),
+                                                           MAX_TIMESTAMP,
+                                                           0,
+                                                           0,
+                                                           opts);
+            auto ec = std::make_unique<exec::ExecContext>(qc.get());
+            auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+            std::vector<VectorPtr> results;
+            exec::EvalCtx eval_ctx(ec.get());
+            exprs->Eval(0, 1, true, eval_ctx, results);
+            return milvus::test::GetColumnVectorForTest(results[0]);
+        };
+
+        ExpectHitRows(eval_text_match(/*strict=*/false),
+                      {0},
+                      "non-strict scalar hint lets TEXT_MATCH use text index");
+        try {
+            (void)eval_text_match(/*strict=*/true);
+            FAIL() << "expected strict scalar hint to reject unconsumed NGRAM "
+                      "under TEXT_MATCH";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+            EXPECT_NE(std::string(err.what()).find("capability_mismatch"),
+                      std::string::npos)
+                << err.what();
+        }
+    }
+
+    // 2. Internal Entity-TTL expression compiled alongside a user filter must
+    //    not inherit user index_hints / index_hint_strict when evaluated with
+    //    OffsetVector input (IterativeFilterNode).
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto ttl_fid =
+            schema->AddDebugField("ttl_ts", DataType::TIMESTAMPTZ, true);
+        schema->set_ttl_field_id(ttl_fid);
+
+        const std::vector<int64_t> pks = {1, 2, 3, 4};
+        const std::vector<int64_t> ttls = {1000, 2000, 3000, 4000};
+        const uint8_t valid = 0x0F;
+        auto pk_data =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_data->FillFieldData(pks.data(), pks.size());
+        auto ttl_data =
+            std::make_shared<FieldData<int64_t>>(DataType::TIMESTAMPTZ, true);
+        ttl_data->FillFieldData(ttls.data(), &valid, ttls.size(), 0);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(pk_fid, {pk_data}));
+        segment->LoadFieldData(files.Prepare(ttl_fid, {ttl_data}));
+        InstallIndexWithId(*segment,
+                           ttl_fid,
+                           DataType::TIMESTAMPTZ,
+                           7603,
+                           BuildIndex(ttl_fid,
+                                      DataType::TIMESTAMPTZ,
+                                      milvus::index::ASCENDING_SORT,
+                                      {ttl_data}));
+
+        auto pk_gt = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(pk_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            Int64Literal(1));
+        query::PlanOptions opts;
+        opts.index_hints = {{.field_id = ttl_fid.get(), .index_id = 7603}};
+        opts.index_hint_strict = true;
+
+        std::vector<expr::TypedExprPtr> filters{pk_gt};
+        auto qc = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID,
+            segment.get(),
+            pks.size(),
+            MAX_TIMESTAMP,
+            0,
+            0,
+            opts,
+            std::make_shared<exec::QueryConfig>(),
+            nullptr,
+            std::unordered_map<std::string,
+                               std::shared_ptr<exec::BaseConfig>>{},
+            /*entity_ttl_physical_time_us=*/2500);
+        qc->set_read_schema(schema);
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(
+            filters, ec.get(), /*null_rejecting=*/true);
+
+        exec::OffsetVector offsets{0, 1, 2, 3};
+        exec::EvalCtx eval_ctx(ec.get(), &offsets);
+        std::vector<VectorPtr> results;
+        ASSERT_NO_THROW(exprs->Eval(0, 1, true, eval_ctx, results));
+        auto col = milvus::test::GetColumnVectorForTest(results[0]);
+        ExpectHitRows(
+            col, {2, 3}, "pk > 1 AND ttl > 2500 with strict hint on ttl");
+    }
+}
+
+TEST(MultiScalarIndexExprTest,
+     StrictHintJsonSiblingPathsDoNotCrossMaskWhileSamePathFallbackPasses) {
+    constexpr int64_t kIndexA = 7701;
+    constexpr int64_t kIndexBNgram = 7702;
+    constexpr int64_t kIndexBShortNgram = 7703;
+
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    const std::vector<std::string> json_rows = {
+        R"({"a": 1, "b": "axb"})",
+        R"({"a": 1, "b": "axyb"})",
+        R"({"a": 2, "b": "axb"})",
+    };
+    auto json_field = milvus::test::expr_index::JsonField(json_rows);
+
+    RawFieldFiles files;
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(files.Prepare(json_fid, {json_field}));
+    InstallIndexWithId(
+        *segment,
+        json_fid,
+        DataType::JSON,
+        kIndexA,
+        BuildIndex(json_fid,
+                   DataType::JSON,
+                   milvus::index::INVERTED_INDEX_TYPE,
+                   {json_field},
+                   {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}),
+        {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}});
+    InstallIndexWithId(*segment,
+                       json_fid,
+                       DataType::JSON,
+                       kIndexBNgram,
+                       BuildIndex(json_fid,
+                                  DataType::JSON,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {json_field},
+                                  {{JSON_PATH, "/b"},
+                                   {JSON_CAST_TYPE, "VARCHAR"},
+                                   {milvus::index::MIN_GRAM, 3},
+                                   {milvus::index::MAX_GRAM, 4}}),
+                       {{JSON_PATH, "/b"}, {JSON_CAST_TYPE, "VARCHAR"}});
+    InstallIndexWithId(*segment,
+                       json_fid,
+                       DataType::JSON,
+                       kIndexBShortNgram,
+                       BuildIndex(json_fid,
+                                  DataType::JSON,
+                                  milvus::index::NGRAM_INDEX_TYPE,
+                                  {json_field},
+                                  {{JSON_PATH, "/b"},
+                                   {JSON_CAST_TYPE, "VARCHAR"},
+                                   {milvus::index::MIN_GRAM, 2},
+                                   {milvus::index::MAX_GRAM, 4}}),
+                       {{JSON_PATH, "/b"}, {JSON_CAST_TYPE, "VARCHAR"}});
+
+    auto eval_json = [&](const expr::TypedExprPtr& expr,
+                         const std::vector<IndexHintOption>& hints,
+                         bool strict) {
+        query::PlanOptions opts;
+        opts.index_hints = hints;
+        opts.index_hint_strict = strict;
+        std::vector<expr::TypedExprPtr> filters{expr};
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       json_rows.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(segment->CaptureReadSnapshot());
+        auto ec = std::make_unique<exec::ExecContext>(qc.get());
+        auto exprs = std::make_unique<exec::ExprSet>(filters, ec.get());
+        std::vector<VectorPtr> results;
+        exec::EvalCtx eval_ctx(ec.get());
+        exprs->Eval(0, 1, true, eval_ctx, results);
+        return milvus::test::GetColumnVectorForTest(results[0]);
+    };
+
+    auto eq_a = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"a"}),
+        proto::plan::OpType::Equal,
+        Int64Literal(1));
+
+    // 1. j["a"] == 1 AND j["b"] LIKE "%x%" with index_hints=[idx_a, idx_b_ngram]
+    //    where j["b"] literal "x" < min_gram(3) (or capability mismatch) must
+    //    fail strict validation rather than letting idx_a on /a mask /b.
+    proto::plan::GenericValue x_pat;
+    x_pat.set_string_val("x");
+    auto like_b_short = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"b"}),
+        proto::plan::OpType::InnerMatch,
+        x_pat);
+    auto a_and_short_b = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And, eq_a, like_b_short);
+
+    const std::vector<IndexHintOption> sibling_hints = {
+        {.field_id = json_fid.get(), .index_id = kIndexA},
+        {.field_id = json_fid.get(), .index_id = kIndexBNgram},
+    };
+    ExpectHitRows(eval_json(a_and_short_b, sibling_hints, /*strict=*/false),
+                  {0, 1},
+                  "advisory [idx_a, idx_b_ngram] falls back on /b");
+    try {
+        (void)eval_json(a_and_short_b, sibling_hints, /*strict=*/true);
+        FAIL() << "expected strict failure when j[\"b\"] cannot consume "
+                  "idx_b_ngram";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+        EXPECT_NE(std::string(err.what()).find("literal_not_supported"),
+                  std::string::npos)
+            << err.what();
+    }
+
+    proto::plan::GenericValue axb_val;
+    axb_val.set_string_val("axb");
+    auto eq_b_str = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"b"}),
+        proto::plan::OpType::Equal,
+        axb_val);
+    auto a_and_eq_b = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And, eq_a, eq_b_str);
+    try {
+        (void)eval_json(a_and_eq_b, sibling_hints, /*strict=*/true);
+        FAIL() << "expected strict failure when j[\"b\"] == 'axb' fails NGRAM "
+                  "capability";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter);
+        EXPECT_NE(std::string(err.what()).find("capability_mismatch"),
+                  std::string::npos)
+            << err.what();
+    }
+
+    // 2. Target-level OR fallback on the SAME JSON path /b remains valid:
+    //    [kIndexBNgram(min=3), kIndexBShortNgram(min=2)] on "%xy%" uses rank-1
+    //    kIndexBShortNgram and passes strict mode!
+    proto::plan::GenericValue xy_pat;
+    xy_pat.set_string_val("xy");
+    auto like_b_xy = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(json_fid, DataType::JSON, {"b"}),
+        proto::plan::OpType::InnerMatch,
+        xy_pat);
+    auto a_and_xy_b = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And, eq_a, like_b_xy);
+    const std::vector<IndexHintOption> same_path_fallback = {
+        {.field_id = json_fid.get(), .index_id = kIndexA},
+        {.field_id = json_fid.get(), .index_id = kIndexBNgram},
+        {.field_id = json_fid.get(), .index_id = kIndexBShortNgram},
+    };
+    ExpectHitRows(eval_json(a_and_xy_b, same_path_fallback, /*strict=*/true),
+                  {1},
+                  "same-path JSON NGRAM fallback list passes strict mode");
+}
+
+TEST(MultiScalarIndexExprTest,
+     CanPromoteToIndexedExprHonorsIndexHintsForNgramFusionAndFmIndex) {
+    // (a) Hinted NGRAM on PrefixMatch (s LIKE 'prefix%' AND s LIKE 'pre%') stays
+    //     in like_indices for PhyLikeConjunctExpr batch fusion even when
+    //     unhinted MARISA and INVERTED indexes exist on the field.
+    {
+        constexpr int64_t kTrieId = 7801;
+        constexpr int64_t kInvId = 7802;
+        constexpr int64_t kNgramId = 7803;
+
+        auto schema = std::make_shared<Schema>();
+        auto varchar_fid =
+            schema->AddDebugField("varchar_field", DataType::VARCHAR);
+        auto field_data = milvus::test::expr_index::StringField(kVarCharValues);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(varchar_fid, {field_data}));
+        InstallIndexWithId(*segment,
+                           varchar_fid,
+                           DataType::VARCHAR,
+                           kTrieId,
+                           BuildIndex(varchar_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::MARISA_TRIE,
+                                      {field_data}));
+        InstallIndexWithId(*segment,
+                           varchar_fid,
+                           DataType::VARCHAR,
+                           kInvId,
+                           BuildIndex(varchar_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::INVERTED_INDEX_TYPE,
+                                      {field_data}));
+        InstallIndexWithId(*segment,
+                           varchar_fid,
+                           DataType::VARCHAR,
+                           kNgramId,
+                           BuildIndex(varchar_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::NGRAM_INDEX_TYPE,
+                                      {field_data},
+                                      {{milvus::index::MIN_GRAM, 3},
+                                       {milvus::index::MAX_GRAM, 4}}));
+
+        proto::plan::GenericValue p1;
+        p1.set_string_val("prefix");
+        auto prefix_a = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::PrefixMatch,
+            p1);
+        proto::plan::GenericValue p2;
+        p2.set_string_val("pre");
+        auto prefix_b = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::PrefixMatch,
+            p2);
+        auto prefix_and = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, prefix_a, prefix_b);
+
+        query::PlanOptions opts;
+        opts.feature_recorder = std::make_shared<FeatureRecorder>();
+        opts.index_hints = {
+            {.field_id = varchar_fid.get(), .index_id = kNgramId}};
+
+        auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                       segment.get(),
+                                                       kVarCharValues.size(),
+                                                       MAX_TIMESTAMP,
+                                                       0,
+                                                       0,
+                                                       opts);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(segment->CaptureReadSnapshot());
+        exec::ExecContext ec(qc.get());
+        auto compiled = exec::CompileExpressions({prefix_and}, &ec, {}, false);
+        ASSERT_EQ(compiled.size(), 1u);
+        auto conjunct =
+            std::dynamic_pointer_cast<exec::PhyConjunctFilterExpr>(compiled[0]);
+        ASSERT_NE(conjunct, nullptr);
+        exec::EvalCtx eval_ctx(&ec);
+        VectorPtr out;
+        conjunct->Eval(eval_ctx, out);
+        ExpectHitRows(std::dynamic_pointer_cast<ColumnVector>(out),
+                      {0, 2, 4, 6, 8},
+                      "hinted NGRAM fuses PrefixMatch conjunction");
+        ASSERT_EQ(conjunct->GetInputsRef().size(), 3u);
+        EXPECT_NE(std::dynamic_pointer_cast<exec::PhyLikeConjunctExpr>(
+                      conjunct->GetInputsRef().back()),
+                  nullptr);
+        const uint64_t bits = opts.feature_recorder->Bits();
+        const auto has_bit = [bits](FeatureBit b) {
+            return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+        };
+        EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexNgram));
+        EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexTrie));
+        EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexInverted));
+    }
+
+    // (b) Hinted FMINDEX on InnerMatch / PostfixMatch promotes to indexed_expr
+    //     ahead of unindexed predicates (and skips PhyLikeConjunctExpr on
+    //     multi-LIKE) even when unhinted NGRAM exists on the field.
+    {
+        constexpr int64_t kFmId = 7811;
+        constexpr int64_t kNgramId = 7812;
+
+        std::vector<std::string> rows(200, std::string(400, 'x'));
+        rows[3] = "hdr_needle_one_sfx";
+        rows[7] = "hdr_needle_one_tail";
+
+        auto schema = std::make_shared<Schema>();
+        auto varchar_fid =
+            schema->AddDebugField("varchar_field", DataType::VARCHAR);
+        auto plain_fid =
+            schema->AddDebugField("plain_field", DataType::VARCHAR);
+        auto field_data = milvus::test::expr_index::StringField(rows);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(varchar_fid, {field_data}));
+        segment->LoadFieldData(files.Prepare(plain_fid, {field_data}));
+        InstallIndexWithId(*segment,
+                           varchar_fid,
+                           DataType::VARCHAR,
+                           kFmId,
+                           BuildIndex(varchar_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::FMINDEX_INDEX_TYPE,
+                                      {field_data}));
+        InstallIndexWithId(*segment,
+                           varchar_fid,
+                           DataType::VARCHAR,
+                           kNgramId,
+                           BuildIndex(varchar_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::NGRAM_INDEX_TYPE,
+                                      {field_data},
+                                      {{milvus::index::MIN_GRAM, 3},
+                                       {milvus::index::MAX_GRAM, 4}}));
+
+        proto::plan::GenericValue plain_lit;
+        plain_lit.set_string_val("hdr_needle_one_sfx");
+        auto plain_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(plain_fid, DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            plain_lit);
+
+        proto::plan::GenericValue inner_lit;
+        inner_lit.set_string_val("needle_one");
+        auto inner_like = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            inner_lit);
+
+        proto::plan::GenericValue suffix_lit;
+        suffix_lit.set_string_val("_sfx");
+        auto postfix_like = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+            proto::plan::OpType::PostfixMatch,
+            suffix_lit);
+
+        // Single-LIKE InnerMatch promoted ahead of unindexed plain_eq.
+        {
+            auto single_and = std::make_shared<expr::LogicalBinaryExpr>(
+                expr::LogicalBinaryExpr::OpType::And, plain_eq, inner_like);
+            query::PlanOptions opts;
+            opts.feature_recorder = std::make_shared<FeatureRecorder>();
+            opts.index_hints = {
+                {.field_id = varchar_fid.get(), .index_id = kFmId}};
+            auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                           segment.get(),
+                                                           rows.size(),
+                                                           MAX_TIMESTAMP,
+                                                           0,
+                                                           0,
+                                                           opts);
+            qc->set_read_schema(schema);
+            qc->set_read_snapshot(segment->CaptureReadSnapshot());
+            exec::ExecContext ec(qc.get());
+            auto compiled =
+                exec::CompileExpressions({single_and}, &ec, {}, false);
+            ASSERT_EQ(compiled.size(), 1u);
+            const auto rendered = compiled[0]->ToString();
+            const auto fm_pos =
+                rendered.find("FieldId:" + std::to_string(varchar_fid.get()));
+            const auto plain_pos =
+                rendered.find("FieldId:" + std::to_string(plain_fid.get()));
+            ASSERT_NE(fm_pos, std::string::npos);
+            ASSERT_NE(plain_pos, std::string::npos);
+            EXPECT_LT(fm_pos, plain_pos) << rendered;
+
+            exec::EvalCtx eval_ctx(&ec);
+            VectorPtr out;
+            compiled[0]->Eval(eval_ctx, out);
+            ExpectHitRows(std::dynamic_pointer_cast<ColumnVector>(out),
+                          {3},
+                          "single InnerMatch via hinted FMINDEX");
+            const uint64_t bits = opts.feature_recorder->Bits();
+            const auto has_bit = [bits](FeatureBit b) {
+                return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+            };
+            EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexFmindex));
+            EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexNgram));
+        }
+
+        // Multi-LIKE (InnerMatch + PostfixMatch) promoted to indexed_expr
+        // without PhyLikeConjunctExpr when FMINDEX is hinted.
+        {
+            auto inner_and_postfix = std::make_shared<expr::LogicalBinaryExpr>(
+                expr::LogicalBinaryExpr::OpType::And, inner_like, postfix_like);
+            auto multi_and = std::make_shared<expr::LogicalBinaryExpr>(
+                expr::LogicalBinaryExpr::OpType::And,
+                plain_eq,
+                inner_and_postfix);
+            query::PlanOptions opts;
+            opts.feature_recorder = std::make_shared<FeatureRecorder>();
+            opts.index_hints = {
+                {.field_id = varchar_fid.get(), .index_id = kFmId}};
+            auto qc = std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                           segment.get(),
+                                                           rows.size(),
+                                                           MAX_TIMESTAMP,
+                                                           0,
+                                                           0,
+                                                           opts);
+            qc->set_read_schema(schema);
+            qc->set_read_snapshot(segment->CaptureReadSnapshot());
+            exec::ExecContext ec(qc.get());
+            auto compiled =
+                exec::CompileExpressions({multi_and}, &ec, {}, false);
+            ASSERT_EQ(compiled.size(), 1u);
+            auto conjunct =
+                std::dynamic_pointer_cast<exec::PhyConjunctFilterExpr>(
+                    compiled[0]);
+            ASSERT_NE(conjunct, nullptr);
+            const auto rendered = conjunct->ToString();
+            const auto fm_pos =
+                rendered.find("FieldId:" + std::to_string(varchar_fid.get()));
+            const auto plain_pos =
+                rendered.find("FieldId:" + std::to_string(plain_fid.get()));
+            ASSERT_NE(fm_pos, std::string::npos);
+            ASSERT_NE(plain_pos, std::string::npos);
+            EXPECT_LT(fm_pos, plain_pos) << rendered;
+
+            exec::EvalCtx eval_ctx(&ec);
+            VectorPtr out;
+            conjunct->Eval(eval_ctx, out);
+            ExpectHitRows(
+                std::dynamic_pointer_cast<ColumnVector>(out),
+                {3},
+                "multi-LIKE InnerMatch+PostfixMatch via hinted FMINDEX");
+            ASSERT_EQ(conjunct->GetInputsRef().size(), 3u);
+            EXPECT_EQ(std::dynamic_pointer_cast<exec::PhyLikeConjunctExpr>(
+                          conjunct->GetInputsRef().back()),
+                      nullptr);
+            const uint64_t bits = opts.feature_recorder->Bits();
+            const auto has_bit = [bits](FeatureBit b) {
+                return (bits & (uint64_t{1} << static_cast<uint32_t>(b))) != 0;
+            };
+            EXPECT_TRUE(has_bit(FeatureBit::ScalarIndexFmindex));
+            EXPECT_FALSE(has_bit(FeatureBit::ScalarIndexNgram));
+        }
     }
 }

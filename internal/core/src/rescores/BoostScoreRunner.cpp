@@ -47,8 +47,12 @@ BuildFilterExprSet(const expr::TypedExprPtr& filter,
     // Boost scoring reads only the data bits of the filter output — an
     // UNKNOWN (NULL) row never receives a boost, exactly like FALSE — so
     // the consumer is null-rejecting, same as PhyIterativeFilterNode.
-    return std::make_unique<exec::ExprSet>(
-        filters, exec_context, /*null_rejecting=*/true);
+    // Scorer filters are not query filter predicates, so they never inherit
+    // query-level index_hints or strict hint enforcement.
+    return std::make_unique<exec::ExprSet>(filters,
+                                           exec_context,
+                                           /*null_rejecting=*/true,
+                                           /*apply_index_hints=*/false);
 }
 
 bool

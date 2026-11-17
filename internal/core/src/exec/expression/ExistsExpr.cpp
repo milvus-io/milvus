@@ -143,7 +143,7 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
-            [this]() { return CacheSignature(); },
+            [this]() { return this->MakeLeafCacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto pointer =

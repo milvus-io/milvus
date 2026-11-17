@@ -110,6 +110,8 @@ const (
 	GroupByFieldsKey       = dql.GroupByFieldsKey
 	GroupSizeKey           = dql.GroupSizeKey
 	IgnoreGrowingKey       = dql.IgnoreGrowingKey
+	IndexHintsKey          = dql.IndexHintsKey
+	IndexHintStrictKey     = dql.IndexHintStrictKey
 	IteratorField          = dql.IteratorField
 	LimitKey               = dql.LimitKey
 	MetricTypeKey          = dql.MetricTypeKey

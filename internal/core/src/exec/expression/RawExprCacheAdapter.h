@@ -79,6 +79,12 @@ class RawExprCacheAdapter final : public Expr {
     double
     PrefetchWaitMicros() const override;
 
+    bool
+    UsesHintedIndex() const override;
+
+    void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override;
+
     const std::shared_ptr<SegmentExpr>&
     wrapped_expr() const {
         return input_;
