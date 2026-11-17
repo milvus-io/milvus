@@ -4365,25 +4365,26 @@ TEST(MultiScalarIndexOnSameField, JsonPinSkipsNgramAndPicksTyped) {
         .accepts_candidates = false,
     };
     auto eq_decision = exec::DetermineExecPath(eq_req, capability);
-    ASSERT_TRUE(eq_decision.key.has_value());
-    EXPECT_EQ(*eq_decision.key,
+    ASSERT_FALSE(eq_decision.candidates.empty());
+    EXPECT_EQ(eq_decision.candidates.front(),
               (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(22)}));
     milvus::OpContext op_ctx;
-    auto pinned_eq = seg->CreateIndexReader(&op_ctx, *eq_decision.key);
+    auto pinned_eq =
+        seg->CreateIndexReader(&op_ctx, eq_decision.candidates.front());
     ASSERT_NE(pinned_eq, nullptr);
 
     // A pattern operator on the same path does take the NGRAM candidate.
     exec::ExprIndexRequirement prefix_req{
         .field_id = json_fid,
-        .reader = exec::RequiredReader::Ngram,
+        .reader = exec::RequiredReader::PatternMatch,
         .value_type = DataType::VARCHAR,
         .is_json_field = true,
         .json_path = "/a",
         .accepts_candidates = true,
     };
     auto prefix_decision = exec::DetermineExecPath(prefix_req, capability);
-    ASSERT_TRUE(prefix_decision.key.has_value());
-    EXPECT_EQ(*prefix_decision.key,
+    ASSERT_FALSE(prefix_decision.candidates.empty());
+    EXPECT_EQ(prefix_decision.candidates.front(),
               (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(21)}));
 }
 
@@ -4615,7 +4616,7 @@ TEST(MultiScalarIndexOnSameField, EqualNeverUsesAnNgramOnlyField) {
         .is_json_field = false,
         .accepts_candidates = false,
     };
-    EXPECT_FALSE(exec::DetermineExecPath(eq_req, capability).key.has_value());
+    EXPECT_TRUE(exec::DetermineExecPath(eq_req, capability).candidates.empty());
 
     proto::plan::GenericValue equal_value;
     equal_value.set_string_val("prefix_a");
@@ -4692,8 +4693,75 @@ TEST(MultiScalarIndexOnSameField,
     };
     const auto reg = MakeSealedIndexRegistration(lazy_ngram);
     EXPECT_EQ(reg.registration.kind, IndexKind::Ngram);
+    EXPECT_EQ(reg.registration.family, index::families::kNgram);
+    EXPECT_EQ(reg.registration.params.ngram.min_gram, 2u);
+    EXPECT_EQ(reg.registration.params.ngram.max_gram, 5u);
     ASSERT_TRUE(reg.static_capability.has_value());
     EXPECT_EQ(reg.static_capability->family, index::families::kNgram);
+
+    // Omitted min_gram / max_gram keep legacy 0 sentinel; explicit empty/zero/
+    // negative/non-numeric values fail fast with DataFormatBroken.
+    {
+        auto legacy_ngram = lazy_ngram;
+        legacy_ngram.index_params.erase(index::MIN_GRAM);
+        legacy_ngram.index_params.erase(index::MAX_GRAM);
+        const auto parsed =
+            MakeSealedIndexRegistration(legacy_ngram).registration.params.ngram;
+        EXPECT_EQ(parsed.min_gram, 0u);
+        EXPECT_EQ(parsed.max_gram, 0u);
+    }
+    for (const char* key : {index::MIN_GRAM, index::MAX_GRAM}) {
+        for (const char* bad_val : {"", "0", "-1", "abc"}) {
+            auto bad_ngram = lazy_ngram;
+            bad_ngram.index_params[key] = bad_val;
+            try {
+                (void)MakeSealedIndexRegistration(bad_ngram);
+                FAIL() << "expected DataFormatBroken for " << key << "="
+                       << bad_val;
+            } catch (const SegcoreError& e) {
+                EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken)
+                    << key << "=" << bad_val;
+            }
+        }
+    }
+
+    // Verify lazy FMINDEX registration parses sa_sample_rate / block_bytes
+    // with defaults (8, 64) and rejects non-positive / non-numeric values.
+    {
+        LoadIndexInfo lazy_fm{};
+        lazy_fm.field_id = varchar_fid.get();
+        lazy_fm.field_type = DataType::VARCHAR;
+        lazy_fm.index_id = 44;
+        lazy_fm.index_params = {
+            {index::INDEX_TYPE, index::FMINDEX_INDEX_TYPE},
+        };
+        const auto default_fm = MakeSealedIndexRegistration(lazy_fm);
+        EXPECT_EQ(default_fm.registration.family, index::families::kFmIndex);
+        EXPECT_EQ(default_fm.registration.params.fmindex.sa_sample_rate, 8);
+        EXPECT_EQ(default_fm.registration.params.fmindex.block_bytes, 64);
+
+        lazy_fm.index_params[index::FM_SA_SAMPLE_RATE] = "4";
+        lazy_fm.index_params[index::FM_BLOCK_BYTES] = "32";
+        const auto custom_fm = MakeSealedIndexRegistration(lazy_fm);
+        EXPECT_EQ(custom_fm.registration.params.fmindex.sa_sample_rate, 4);
+        EXPECT_EQ(custom_fm.registration.params.fmindex.block_bytes, 32);
+
+        for (const char* key :
+             {index::FM_SA_SAMPLE_RATE, index::FM_BLOCK_BYTES}) {
+            for (const char* bad_val : {"", "0", "-4", "xyz"}) {
+                auto bad_fm = lazy_fm;
+                bad_fm.index_params[key] = bad_val;
+                try {
+                    (void)MakeSealedIndexRegistration(bad_fm);
+                    FAIL() << "expected DataFormatBroken for " << key << "="
+                           << bad_val;
+                } catch (const SegcoreError& e) {
+                    EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken)
+                        << key << "=" << bad_val;
+                }
+            }
+        }
+    }
 
     std::atomic<int> factory_calls{0};
     lazy_ngram.lazy_index_factory =

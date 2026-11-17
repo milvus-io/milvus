@@ -167,7 +167,8 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
                                                    registration.json_cast_type,
                                                    sc.family,
                                                    sc.value_type,
-                                                   sc.caps});
+                                                   sc.caps,
+                                                   registration.params});
             continue;
         }
         const auto& resolved = entry->Resolve(op_ctx);
@@ -179,7 +180,8 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
                                                registration.json_cast_type,
                                                resolved.family,
                                                resolved.value_type,
-                                               resolved.caps});
+                                               resolved.caps,
+                                               registration.params});
     }
     return FieldIndexCapability(field_id, std::move(entries));
 }
@@ -220,6 +222,26 @@ IndexInventory::Entries(FieldId field_id) const {
         registrations.push_back(entry->registration());
     }
     return registrations;
+}
+
+std::vector<std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+IndexInventory::PeekCapabilities(FieldId field_id) const {
+    const auto field_it = entries_.find(field_id);
+    if (field_it == entries_.end()) {
+        return {};
+    }
+    const auto& field_entries = field_it->second;
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+        result;
+    result.reserve(field_entries.size());
+    for (const auto& [key, entry] : field_entries) {
+        if (entry->IsResolved() && entry->Peek() == nullptr) {
+            continue;
+        }
+        result.emplace_back(entry->registration(), entry->KnownCapability());
+    }
+    return result;
 }
 
 std::vector<std::shared_ptr<IndexInventory::Entry>>

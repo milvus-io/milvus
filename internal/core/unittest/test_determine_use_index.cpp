@@ -56,7 +56,7 @@ TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
     const auto rejected = exec::DetermineExecPath(
         requirement, segcore::FieldIndexCapability(field_id, {row_entry}));
     EXPECT_EQ(rejected.path, exec::ExprExecPath::RawData);
-    EXPECT_FALSE(rejected.key.has_value());
+    EXPECT_TRUE(rejected.candidates.empty());
 
     auto nested_entry = row_entry;
     nested_entry.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
@@ -66,8 +66,9 @@ TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
         requirement,
         segcore::FieldIndexCapability(field_id, {row_entry, nested_entry}));
     EXPECT_EQ(accepted.path, exec::ExprExecPath::ScalarIndex);
-    ASSERT_TRUE(accepted.key.has_value());
-    EXPECT_TRUE(accepted.key->identity == nested_entry.key.identity);
+    ASSERT_FALSE(accepted.candidates.empty());
+    EXPECT_TRUE(accepted.candidates.front().identity ==
+                nested_entry.key.identity);
 }
 
 class DetermineExecPathTest : public ::testing::Test {
