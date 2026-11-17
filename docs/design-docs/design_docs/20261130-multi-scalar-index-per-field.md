@@ -221,7 +221,7 @@ Requests without `index_hints` incur zero index metadata lookup. When hints are 
 
 | Condition | Best-Effort (`index_hint_strict=false`) | Strict (`index_hint_strict=true`) |
 | --- | --- | --- |
-| Unknown name, vector index, `visible=false`, or logical flat-JSON index | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
+| Unknown name, vector index, or `visible=false` | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
 | Hinted `(field_id, json_path)` target absent from compiled filter AST | Ignored; normal execution proceeds | Fails at Proxy before shard dispatch |
 | Target touched only by `TextMatch` or row-scan `ValueLookup` | Normal operator execution | Fails on sealed segments carrying the hinted index |
 | Hinted index loaded on sealed segment but declined by gates or runtime guard | Falls back to normal ranking and sibling indexes | Fails on that segment with the most specific decline reason |

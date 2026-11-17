@@ -24,7 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/QueryInfo.h"
 #include "common/Types.h"
+#include "exec/expression/IndexDeclineReason.h"
 #include "index/Families.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
@@ -120,6 +122,9 @@ struct ExprIndexRequirement {
     // which underperforms masked sequential scan on low-cardinality columns.
     bool is_whole_array{false};
 
+    // Ordered query-level index hints. Null or empty means rule-based selection.
+    const std::vector<IndexHintOption>* index_hints{nullptr};
+
     // The upstream operator already handed down candidate offsets
     // (`has_offset_input_`). Some paths are unavailable then — e.g. today's
     // `CanUseNgramIndex()` (exec/expression/UnaryExpr.cpp:2346) refuses.
@@ -131,14 +136,94 @@ struct ExprIndexRequirement {
     bool require_nested{false};
 };
 
+struct HintRejectRecord {
+    int64_t index_id{0};
+    DeclineReason reason{DeclineReason::None};
+};
+
 struct ExecPathDecision {
     ExprExecPath path{ExprExecPath::RawData};
 
+    // Per-hint decline reasons recorded for loaded hinted candidates on this
+    // target (empty when no hint targets this field/path).
+    std::vector<HintRejectRecord> hint_rejects;
     // All eligible inventory entries ordered best-first (preserving lowest
     // IndexIdentity on ties). Callers with post-pin runtime guards walk this
     // list once without re-running metadata selection.
     std::vector<segcore::IndexKey> candidates;
 };
+
+struct IndexAccess {
+    HintTarget target;
+    bool consumed_hint{false};
+    std::vector<HintRejectRecord> hint_rejects;
+
+    DeclineReason
+    ReasonForHint(int64_t index_id) const noexcept {
+        for (const auto& rec : hint_rejects) {
+            if (rec.index_id == index_id && rec.reason != DeclineReason::None) {
+                return rec.reason;
+            }
+        }
+        return DeclineReason::CapabilityMismatch;
+    }
+};
+
+inline HintTarget
+HintTargetFromRegistration(const segcore::IndexRegistration& reg) {
+    const bool is_json =
+        reg.json_cast_type.data_type() != JsonCastType::DataType::UNKNOWN;
+    return HintTarget{
+        .field_id = reg.key.field_id,
+        .is_json = is_json,
+        .json_path = is_json ? reg.json_path : std::string{},
+    };
+}
+
+inline bool
+HasHintForField(const std::vector<IndexHintOption>* index_hints,
+                FieldId field_id) {
+    if (index_hints == nullptr || index_hints->empty()) {
+        return false;
+    }
+    return std::any_of(index_hints->begin(),
+                       index_hints->end(),
+                       [&](const IndexHintOption& hint) {
+                           return hint.field_id == field_id.get();
+                       });
+}
+
+inline bool
+HasHintForField(const ExprIndexRequirement& req) {
+    if (req.reader == RequiredReader::TextMatch ||
+        req.reader == RequiredReader::ValueLookup) {
+        return false;
+    }
+    return HasHintForField(req.index_hints, req.field_id);
+}
+
+inline int
+HintRank(const ExprIndexRequirement& req,
+         const segcore::IndexCapabilityEntry& entry) {
+    if (req.index_hints == nullptr || entry.key.field_id != req.field_id) {
+        return -1;
+    }
+    const bool path_matches = req.is_json_field
+                                  ? entry.json_path == req.json_path
+                                  : entry.json_path.empty();
+    if (!path_matches) {
+        return -1;
+    }
+    for (size_t i = 0; i < req.index_hints->size(); ++i) {
+        const auto& hint = (*req.index_hints)[i];
+        if (hint.field_id == entry.key.field_id.get() &&
+            entry.key.identity ==
+                segcore::IndexIdentity::PreBuiltIndex(hint.index_id)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
 
 // Pure function of requirements and metadata: no pin, cast, or exception probe.
 // TODO: consolidate the base and subclass path-selection logic in Expr,
@@ -501,50 +586,78 @@ ParamRank(const ExprIndexRequirement& req,
 inline ExecPathDecision
 DetermineExecPath(const ExprIndexRequirement& req,
                   const segcore::FieldIndexCapability& capabilities) {
+    const bool has_field_hint = HasHintForField(req);
+
     using CandidateRank =
-        std::tuple<int, int, index_path_detail::ParamRankTuple>;
+        std::tuple<int, int, int, int, index_path_detail::ParamRankTuple>;
     struct RankedCandidate {
         CandidateRank rank;
         segcore::IndexKey key;
     };
     std::vector<RankedCandidate> ranked;
 
+    DeclineReason best_reject = DeclineReason::None;
+    std::vector<HintRejectRecord> hint_rejects;
+    bool saw_field_entry = false;
     for (const auto& entry : capabilities.entries()) {
         if (entry.key.field_id != req.field_id) {
             continue;
         }
+        saw_field_entry = true;
+        const int hint_rank = has_field_hint ? HintRank(req, entry) : -1;
         const bool needs_refine =
             index_path_detail::NeedsCandidateRefine(req, entry);
+        const auto reject = [&](DeclineReason reason) {
+            if (reason > best_reject) {
+                best_reject = reason;
+            }
+            if (hint_rank >= 0) {
+                if (const auto pre_id = entry.key.identity.pre_built_id();
+                    pre_id.has_value()) {
+                    hint_rejects.push_back(HintRejectRecord{.index_id = *pre_id,
+                                                            .reason = reason});
+                }
+            }
+        };
         if (!index_path_detail::PathMatches(req, entry)) {
+            reject(DeclineReason::JsonPathNotCovered);
             continue;
         }
         if (req.require_nested && !entry.caps.nested) {
+            reject(DeclineReason::CapabilityMismatch);
             continue;
         }
         if (!index_path_detail::ReaderMatches(req, entry)) {
+            reject(DeclineReason::CapabilityMismatch);
             continue;
         }
         if (needs_refine && !req.accepts_candidates) {
+            reject(DeclineReason::CandidatesNeedRefine);
             continue;
         }
         if (req.has_offset_input &&
             req.reader == RequiredReader::PatternMatch &&
             entry.caps.ngram_candidates) {
+            reject(DeclineReason::CapabilityMismatch);
             continue;
         }
         if (!index_path_detail::ValueTypeMatches(req, entry)) {
+            reject(DeclineReason::ValueTypeMismatch);
             continue;
         }
         if (!index_path_detail::LiteralSupported(req, entry)) {
+            reject(DeclineReason::LiteralNotSupported);
             continue;
         }
-        // Rank by exactness, family priority, and same-family parameter
-        // preference; std::stable_sort preserves ascending IndexIdentity on
-        // remaining ties.
+        // Hint priority precedes rule-based preference; remaining ties are
+        // broken by exactness, family priority, same-family parameter rank,
+        // and ascending IndexIdentity via std::stable_sort.
         const int exact_rank =
             (req.reader != RequiredReader::PatternMatch && !needs_refine) ? 1
                                                                           : 0;
         const CandidateRank rank{
+            hint_rank >= 0 ? 1 : 0,
+            hint_rank >= 0 ? -hint_rank : 0,
             exact_rank,
             index_path_detail::FamilyPriority(req, entry.family),
             index_path_detail::ParamRank(req, entry),
@@ -552,10 +665,18 @@ DetermineExecPath(const ExprIndexRequirement& req,
         ranked.push_back(RankedCandidate{.rank = rank, .key = entry.key});
     }
     if (ranked.empty()) {
-        LOG_DEBUG("scalar index fallback, fieldID:{}, reader:{}",
+        const DeclineReason reason =
+            !saw_field_entry ? DeclineReason::NoIndexOnField : best_reject;
+        // One line per expression node per segment, at DEBUG: the FeatureBit
+        // accounting already counts the fallback, this only explains it.
+        LOG_DEBUG("scalar index fallback, fieldID:{}, reader:{}, reason:{}",
                   req.field_id.get(),
-                  static_cast<int>(req.reader));
-        return {.path = ExprExecPath::RawData};
+                  static_cast<int>(req.reader),
+                  DeclineReasonName(reason));
+        return {
+            .path = ExprExecPath::RawData,
+            .hint_rejects = std::move(hint_rejects),
+        };
     }
 
     std::stable_sort(
@@ -573,6 +694,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
+        .hint_rejects = std::move(hint_rejects),
         .candidates = std::move(candidates),
     };
 }

@@ -24,6 +24,8 @@
 
 #include "common/Common.h"
 #include "common/EasyAssert.h"
+#include "common/Json.h"
+#include "common/JsonUtils.h"
 #include "common/Tracer.h"
 #include "exec/expression/AlwaysTrueExpr.h"
 #include "exec/expression/BinaryArithOpEvalRangeExpr.h"
@@ -172,6 +174,146 @@ SegmentExpr::~SegmentExpr() {
     }
 }
 
+std::string
+HintTarget::ToString(const Schema* schema) const {
+    if (schema != nullptr && schema->get_dynamic_field_id().has_value() &&
+        *schema->get_dynamic_field_id() == field_id) {
+        std::vector<std::string> tokens;
+        if (!json_path.empty() && json_path[0] == '/') {
+            tokens = milvus::parse_json_pointer(json_path);
+        }
+        if (tokens.empty()) {
+            return "dynamic field";
+        }
+        if (tokens.size() == 1) {
+            return fmt::format("field \"{}\"", tokens[0]);
+        }
+        std::vector<std::string> sub_tokens(tokens.begin() + 1, tokens.end());
+        return fmt::format(
+            "field \"{}\" path \"{}\"", tokens[0], Json::pointer(sub_tokens));
+    }
+
+    std::string field_label;
+    if (schema != nullptr) {
+        const auto& fields = schema->get_fields();
+        if (auto it = fields.find(field_id); it != fields.end()) {
+            field_label = it->second.get_name().get();
+        }
+    }
+    if (field_label.empty()) {
+        field_label = std::to_string(field_id.get());
+    }
+    if (is_json && !json_path.empty()) {
+        return fmt::format("field \"{}\" path \"{}\"", field_label, json_path);
+    }
+    return fmt::format("field \"{}\"", field_label);
+}
+
+void
+ExprSet::ValidateStrictIndexHints() {
+    if (!NeedsStrictIndexHintValidation()) {
+        return;
+    }
+    strict_hints_validated_ = true;
+    if (query_context_ == nullptr || query_context_->get_active_count() <= 0 ||
+        query_context_->get_segment() == nullptr) {
+        return;
+    }
+    const auto& hints = query_context_->get_plan_options().index_hints;
+    if (hints.empty()) {
+        return;
+    }
+
+    std::vector<IndexAccess> accesses;
+    for (const auto& root : exprs_) {
+        if (root != nullptr) {
+            root->CollectIndexAccesses(accesses);
+        }
+    }
+    if (accesses.empty()) {
+        return;
+    }
+
+    // Strict mode enforces hint consumption on sealed segments that have loaded
+    // the hinted index; unloaded, growing, or small unindexed segments carry no
+    // matching PreBuiltIndex registration and pass through with normal selection.
+    const auto* segment = query_context_->get_segment();
+    std::unordered_map<int64_t, std::vector<segcore::IndexRegistration>>
+        regs_by_field;
+
+    const IndexHintOption* failed_hint = nullptr;
+    HintTarget failed_target;
+    DeclineReason failed_reason = DeclineReason::None;
+
+    for (const auto& hint : hints) {
+        auto [regs_it, inserted] = regs_by_field.try_emplace(hint.field_id);
+        if (inserted) {
+            regs_it->second =
+                segment->IndexRegistrations(FieldId(hint.field_id));
+        }
+        const auto id_target =
+            segcore::IndexIdentity::PreBuiltIndex(hint.index_id);
+        const auto reg_it = std::find_if(
+            regs_it->second.begin(),
+            regs_it->second.end(),
+            [&](const auto& reg) { return reg.key.identity == id_target; });
+        if (reg_it == regs_it->second.end()) {
+            continue;
+        }
+        const HintTarget target = HintTargetFromRegistration(*reg_it);
+        if (failed_hint != nullptr && !(target == failed_target)) {
+            continue;
+        }
+
+        bool touched = false;
+        bool satisfied = false;
+        DeclineReason reason = DeclineReason::None;
+        for (const auto& access : accesses) {
+            if (!(access.target == target)) {
+                continue;
+            }
+            touched = true;
+            if (access.consumed_hint) {
+                satisfied = true;
+                break;
+            }
+            reason = std::max(reason, access.ReasonForHint(hint.index_id));
+        }
+        if (!touched || satisfied) {
+            continue;
+        }
+        if (failed_hint == nullptr || reason > failed_reason) {
+            failed_hint = &hint;
+            failed_target = target;
+            failed_reason = reason;
+        }
+    }
+
+    if (failed_hint != nullptr) {
+        const std::string index_label =
+            failed_hint->index_name.empty()
+                ? std::to_string(failed_hint->index_id)
+                : failed_hint->index_name;
+        const auto schema = query_context_->get_read_schema();
+        const char* reason_name = DeclineReasonName(failed_reason);
+        LOG_WARN(
+            "strict index_hints unsatisfied, segmentID:{}, fieldID:{}, "
+            "jsonPath:{}, indexID:{}, indexName:{}, reason:{}",
+            segment->get_segment_id(),
+            failed_hint->field_id,
+            failed_target.json_path,
+            failed_hint->index_id,
+            index_label,
+            reason_name);
+        ThrowInfo(InvalidParameter,
+                  "index_hints index \"{}\" on {} cannot be satisfied "
+                  "(strict mode): {}",
+                  index_label,
+                  failed_target.ToString(schema.get()),
+                  reason_name);
+    }
+}
+
 void
 ExprSet::Eval(int32_t begin,
               int32_t end,
@@ -179,6 +321,9 @@ ExprSet::Eval(int32_t begin,
               EvalCtx& context,
               std::vector<VectorPtr>& results) {
     tracer::AutoSpan span("ExprSet::Eval", tracer::GetRootSpan(), true);
+    if (NeedsStrictIndexHintValidation()) {
+        ValidateStrictIndexHints();
+    }
 
     results.resize(exprs_.size());
     auto* exec_ctx = context.get_exec_context();
@@ -229,40 +374,54 @@ CreateTTLFieldFilterExpression(QueryContext* query_context) {
 
     // The comparison and its enclosing OR depend on the request's physical
     // time. Skip their result-cache work, but leave the stable IS NULL child
-    // and the user filter under their normal cache policies.
+    // and the user filter under their normal cache policies. Internal TTL
+    // predicates also never inherit user index_hints / strict enforcement.
     ttl_greater_expr->SetResultCacheAllowed(false);
     ttl_or_expr->SetResultCacheAllowed(false);
+    ttl_or_expr->SetIndexHintsAllowed(false);
 
     return ttl_or_expr;
 }
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints);
 
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
                    bool enable_constant_folding,
-                   ExprScope scope) {
+                   ExprScope scope,
+                   bool apply_index_hints) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Entity TTL is a parent-row predicate, never an element predicate.
-    auto ttl_expr =
-        scope == ExprScope::Row
-            ? CreateTTLFieldFilterExpression(context->get_query_context())
-            : nullptr;
+    auto* query_context = context->get_query_context();
+    const auto& plan_hints = query_context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (apply_index_hints && !plan_hints.empty()) ? &plan_hints : nullptr;
 
-    // Merge TTL expression with the first source expression if TTL exists
+    // Entity TTL is a parent-row predicate, never an element predicate.
+    auto ttl_expr = scope == ExprScope::Row
+                        ? CreateTTLFieldFilterExpression(query_context)
+                        : nullptr;
+
+    // Merge TTL expression with the first source expression if TTL exists.
     for (size_t i = 0; i < sources.size(); ++i) {
         expr::TypedExprPtr expr_to_compile = sources[i];
         if (i == 0 && ttl_expr != nullptr) {
-            // Merge TTL expression with the first expression using AND
             expr_to_compile = std::make_shared<expr::LogicalBinaryExpr>(
                 expr::LogicalBinaryExpr::OpType::And, sources[i], ttl_expr);
         }
-        exprs.emplace_back(CompileExpression(expr_to_compile,
-                                             context->get_query_context(),
-                                             flatten_candidate,
-                                             enable_constant_folding));
+        exprs.emplace_back(CompileExpressionImpl(expr_to_compile,
+                                                 query_context,
+                                                 flatten_candidate,
+                                                 enable_constant_folding,
+                                                 index_hints));
     }
 
     if (OPTIMIZE_EXPR_ENABLED.load()) {
@@ -270,7 +429,6 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
     }
 
     if (ExprResCacheManager::IsEnabled()) {
-        auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,
                              query_context->get_op_context(),
                              query_context->get_enable_sub_expr_cache_write());
@@ -316,7 +474,8 @@ static void
 FlattenInput(const expr::TypedExprPtr& input,
              const std::string& flatten_call,
              std::vector<expr::TypedExprPtr>& flat) {
-    if (IsCall(input, flatten_call) && AllInputTypeEqual(input)) {
+    if (IsCall(input, flatten_call) && AllInputTypeEqual(input) &&
+        input->IsIndexHintsAllowed()) {
         for (auto& child : input->inputs()) {
             FlattenInput(child, flatten_call, flat);
         }
@@ -325,10 +484,11 @@ FlattenInput(const expr::TypedExprPtr& input,
     }
 }
 
-std::vector<ExprPtr>
-CompileInputs(const expr::TypedExprPtr& expr,
-              QueryContext* context,
-              const std::unordered_set<std::string>& flatten_cadidates) {
+static std::vector<ExprPtr>
+CompileInputsImpl(const expr::TypedExprPtr& expr,
+                  QueryContext* context,
+                  const std::unordered_set<std::string>& flatten_cadidates,
+                  const std::vector<IndexHintOption>* index_hints) {
     std::vector<ExprPtr> compiled_inputs;
     auto flatten = ShouldFlatten(expr);
     for (auto& input : expr->inputs()) {
@@ -341,16 +501,31 @@ CompileInputs(const expr::TypedExprPtr& expr,
                 std::vector<expr::TypedExprPtr> flat_exprs;
                 FlattenInput(input, flatten.value(), flat_exprs);
                 for (auto& flat_input : flat_exprs) {
-                    compiled_inputs.push_back(CompileExpression(
-                        flat_input, context, flatten_cadidates, false));
+                    compiled_inputs.push_back(
+                        CompileExpressionImpl(flat_input,
+                                              context,
+                                              flatten_cadidates,
+                                              false,
+                                              index_hints));
                 }
             } else {
-                compiled_inputs.push_back(CompileExpression(
-                    input, context, flatten_cadidates, false));
+                compiled_inputs.push_back(CompileExpressionImpl(
+                    input, context, flatten_cadidates, false, index_hints));
             }
         }
     }
     return compiled_inputs;
+}
+
+std::vector<ExprPtr>
+CompileInputs(const expr::TypedExprPtr& expr,
+              QueryContext* context,
+              const std::unordered_set<std::string>& flatten_cadidates) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (expr->IsIndexHintsAllowed() && !plan_hints.empty()) ? &plan_hints
+                                                             : nullptr;
+    return CompileInputsImpl(expr, context, flatten_cadidates, index_hints);
 }
 
 ExprPtr
@@ -358,8 +533,26 @@ CompileExpression(const expr::TypedExprPtr& expr,
                   QueryContext* context,
                   const std::unordered_set<std::string>& flatten_candidates,
                   bool enable_constant_folding) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints = plan_hints.empty() ? nullptr : &plan_hints;
+    return CompileExpressionImpl(expr,
+                                 context,
+                                 flatten_candidates,
+                                 enable_constant_folding,
+                                 index_hints);
+}
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints) {
+    const auto* node_hints =
+        expr->IsIndexHintsAllowed() ? index_hints : nullptr;
     ExprPtr result;
-    auto compiled_inputs = CompileInputs(expr, context, flatten_candidates);
+    auto compiled_inputs =
+        CompileInputsImpl(expr, context, flatten_candidates, node_hints);
 
     auto GetTypes = [](const std::vector<ExprPtr>& exprs) {
         std::vector<DataType> types;
@@ -595,11 +788,12 @@ CompileExpression(const expr::TypedExprPtr& expr,
         ThrowInfo(UnexpectedError, "unsupport expr: {}", expr->ToString());
     }
     // Bind the request-scoped sealed read snapshot (nullptr for growing /
-    // non-pinned paths) to this expression. Runs for the whole compiled tree
-    // because CompileExpression is recursive over inputs.
+    // non-pinned paths) and query index hints to this expression. Runs for the
+    // whole compiled tree because CompileExpressionImpl is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
     result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
     result->SetLogicalExpression(expr);
+    result->SetIndexHints(node_hints);
     if (plan_options.feature_recorder) {
         result->SetFeatureRecorder(plan_options.feature_recorder.get(),
                                    *context->get_read_schema());
@@ -730,6 +924,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl);
+            coarse->SetIndexHints(leaves.front()->GetIndexHints());
             // The coarse pass is where the R-Tree serves the group. The refine
             // pass always re-checks its candidates on raw data by design, so
             // it records nothing.

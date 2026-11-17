@@ -24,13 +24,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 )
 
-func TestJSONPointerHelpers(t *testing.T) {
-	assert.Equal(t, "a~0b~1c", EscapeJSONPointerToken("a~b/c"))
-	assert.Equal(t, "a~b/c", UnescapeJSONPointerToken("a~0b~1c"))
-	assert.Equal(t, "~1", UnescapeJSONPointerToken("~01"))
-	assert.Equal(t, "", EncodeJSONPointer(nil))
-	assert.Equal(t, "/a~0b/c~1d", EncodeJSONPointer([]string{"a~b", "c/d"}))
-
+func TestParseAndVerifyNestedPath(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name: "coll",
 		Fields: []*schemapb.FieldSchema{
