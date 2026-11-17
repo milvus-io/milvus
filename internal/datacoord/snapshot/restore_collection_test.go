@@ -18,12 +18,14 @@ package snapshot
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
@@ -33,11 +35,14 @@ import (
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
@@ -111,5 +116,89 @@ func TestRestoreCallbackPersistsJobBeforeSegments(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 77, id)
 		require.Equal(t, 1, allocated.Times())
+	})
+}
+
+func TestRestoreCollectionEnforcesMultiIndexGateAndCap(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+	twoScalar := []*indexpb.IndexInfo{
+		{IndexName: "idx_inv", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+		{IndexName: "idx_sort", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}},
+	}
+
+	t.Run("production broadcastRestoreCollection refuses when switch is off", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+		mockey.PatchConvey("switch off", t, func() {
+			capture := &meta.CaptureBroadcastAPI{}
+			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
+			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
+
+			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
+			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema},
+				Indexes:    twoScalar,
+			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+			require.Zero(t, prepare.Times())
+		})
+	})
+
+	t.Run("production broadcastRestoreCollection refuses when software upgrade gate is pending (auto)", func(t *testing.T) {
+		setMultiScalarIndex(t, "auto")
+		mockey.PatchConvey("auto gate pending", t, func() {
+			capture := &meta.CaptureBroadcastAPI{}
+			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
+			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
+
+			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
+			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema},
+				Indexes:    twoScalar,
+			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+			require.Zero(t, prepare.Times())
+		})
+	})
+
+	t.Run("production broadcastRestoreCollection refuses exceeding per-field scalar index cap", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		capLimit := paramtable.Get().DataCoordCfg.MultiScalarIndexMaxNumPerField.GetAsInt()
+		tooMany := make([]*indexpb.IndexInfo, 0, capLimit+1)
+		for i := 0; i <= capLimit; i++ {
+			tooMany = append(tooMany, &indexpb.IndexInfo{
+				IndexName: fmt.Sprintf("idx_%d", i),
+				FieldID:   101,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "NGRAM"},
+					{Key: "min_gram", Value: "2"},
+					{Key: "max_gram", Value: fmt.Sprint(2 + i)},
+				},
+			})
+		}
+		mockey.PatchConvey("cap exceeded", t, func() {
+			capture := &meta.CaptureBroadcastAPI{}
+			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
+			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
+
+			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
+			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema},
+				Indexes:    tooMany,
+			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Contains(t, err.Error(), "the limit is")
+			require.Zero(t, prepare.Times())
+		})
 	})
 }

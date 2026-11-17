@@ -41,7 +41,9 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	mockkv "github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -57,7 +59,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
-	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -77,7 +78,17 @@ import (
 func initStreamingSystem(t *testing.T) {
 	// DDL-only fixtures have no loaded collections. Index callbacks still use
 	// the real load owner to decide whether a new requirements version is needed.
-	configs, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	// In-memory load-config catalog: the etcd-backed dependency would block for the
+	// full dial timeout in a unit-test environment without etcd.
+	mockMetaKv := mockkv.NewMetaKv(t)
+	mockMetaKv.EXPECT().WalkWithPrefix(mock.Anything, "coord/load_info/", mock.Anything, mock.Anything).
+		Return(nil).Maybe()
+	configs, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgr.LoadConfigStoreDependencies{
+		Catalog: catalogkv.NewCollectionLoadInfoCatalog(mockMetaKv),
+		AllocateVersion: func(context.Context) (uint64, error) {
+			return 1, nil
+		},
+	})
 	require.NoError(t, err)
 	previous := qvresource.Resource()
 	qvresource.Init(&qvresource.Resources{
@@ -176,6 +187,9 @@ func TestServer_CreateIndex(t *testing.T) {
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
 	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil).Maybe()
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -937,6 +951,18 @@ func TestServer_AlterIndex(t *testing.T) {
 		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
 		indexParams[0].Value = "IVF_FLAT"
+	})
+
+	t.Run("vector_visible_false_rejected", func(t *testing.T) {
+		mockGetCollectionInfo()
+		hideVecReq := &indexpb.AlterIndexRequest{
+			CollectionID: collID,
+			IndexName:    indexName,
+			Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+		}
+		resp, err := s.AlterIndex(ctx, hideVecReq)
+		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		assert.Contains(t, resp.GetReason(), "hiding vector index")
 	})
 
 	t.Run("param_value_invalied", func(t *testing.T) {
@@ -3112,4 +3138,515 @@ func TestJsonIndex(t *testing.T) {
 	}
 	resp, err = s.CreateIndex(context.Background(), req)
 	assert.Error(t, merr.CheckRPCCall(resp, err))
+}
+
+func newIndexMetaForMultiIndexTest(t *testing.T, indexes ...*model.Index) *index.IndexMeta {
+	t.Helper()
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	// NewIndexMeta loads the meta cache, which asks the catalog for its snapshot.
+	catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil).Maybe()
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	m, err := index.NewIndexMeta(context.Background(), catalog, nil)
+	require.NoError(t, err)
+	for _, idx := range indexes {
+		require.NoError(t, m.CreateIndex(context.Background(), idx))
+	}
+	return m
+}
+
+// storedIndex builds an index as it would be persisted by CreateIndex.
+func storedIndex(collID, fieldID, indexID int64, name string, params ...*commonpb.KeyValuePair) *model.Index {
+	return &model.Index{
+		CollectionID:    collID,
+		FieldID:         fieldID,
+		IndexID:         indexID,
+		IndexName:       name,
+		IndexParams:     params,
+		UserIndexParams: params,
+	}
+}
+
+// setMultiScalarIndex sets dataCoord.index.multiScalarIndex.enable for the test.
+func setMultiScalarIndex(t *testing.T, value string) {
+	orig := Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(value)
+	t.Cleanup(func() {
+		Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(orig)
+	})
+}
+
+// Fixture ids shared by the multi-index creation tests.
+const (
+	multiIndexCollID    = UniqueID(1)
+	multiIndexPKFID     = UniqueID(1)
+	multiIndexScalarFID = UniqueID(100)
+	multiIndexVectorFID = UniqueID(101)
+	multiIndexJSONFID   = UniqueID(102)
+)
+
+// multiIndexSchema is the collection schema the fixture requests are written
+// against: one scalar, one vector and one JSON field, matching the fixture ids.
+func multiIndexSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name: "multi_index",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: multiIndexPKFID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: multiIndexScalarFID, Name: "scalar", DataType: schemapb.DataType_Int64},
+			{
+				FieldID: multiIndexVectorFID, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+			{FieldID: multiIndexJSONFID, Name: "json", DataType: schemapb.DataType_JSON},
+		},
+	}
+}
+
+func newMultiIndexPolicyTestServer(t *testing.T) (*Server, func(int32)) {
+	initStreamingSystem(t)
+	setMultiScalarIndex(t, "true")
+
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	// The collection registry lives in the shared MetaStore; building it from the
+	// same catalog keeps this fixture's one mock in charge of collection lookups.
+	metaStore := metacache.NewMetaStore(catalog)
+	// CreateIndex resolves the field type from the collection schema, so the fixture
+	// collection carries the same schema the requests are written against.
+	metaStore.PutCollection(&metacache.CollectionInfo{ID: multiIndexCollID, Schema: multiIndexSchema()})
+
+	resolvedVersion := common.CurrentScalarIndexEngineVersion
+	mockVM := index.NewMockVersionManager(t)
+	mockVM.EXPECT().ResolveScalarIndexVersion().RunAndReturn(func() int32 { return resolvedVersion }).Maybe()
+
+	// meta.NewMeta loads the meta cache, which asks the catalog for its snapshot.
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil).Maybe()
+	catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil).Maybe()
+	catalog.EXPECT().ListSegments(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	brk := broker.NewMockBroker(t)
+	mt, err := meta.NewMeta(context.Background(), catalog, nil, metaStore, brk,
+		index.LoadIndexTestMetas(catalog, &index.IndexTestMetas{}))
+	require.NoError(t, err)
+
+	s := &Server{
+		meta:        mt,
+		domainMetas: domainMetas{indexMeta: newIndexMetaForMultiIndexTest(t)},
+		broker:      brk,
+		allocator: func() allocator.Allocator {
+			a := allocator.NewMockAllocator(t)
+			a.EXPECT().AllocID(mock.Anything).Return(int64(2001), nil).Maybe()
+			return a
+		}(),
+		notifyIndexChan:           make(chan UniqueID, 1),
+		indexEngineVersionManager: mockVM,
+	}
+	RegisterDDLCallbacks(s)
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	return s, func(version int32) { resolvedVersion = version }
+}
+
+func multiIndexIndexType(indexType string) []*commonpb.KeyValuePair {
+	return []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}}
+}
+
+func multiIndexDimParams() []*commonpb.KeyValuePair {
+	return []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}
+}
+
+func multiIndexJSONParams(path string) []*commonpb.KeyValuePair {
+	return []*commonpb.KeyValuePair{
+		{Key: common.JSONPathKey, Value: path},
+		{Key: common.JSONCastTypeKey, Value: "varchar"},
+	}
+}
+
+func multiIndexCreateReq(fieldID int64, name string, params, typeParams []*commonpb.KeyValuePair) *indexpb.CreateIndexRequest {
+	return &indexpb.CreateIndexRequest{
+		CollectionID:    multiIndexCollID,
+		FieldID:         fieldID,
+		IndexName:       name,
+		TypeParams:      typeParams,
+		IndexParams:     params,
+		UserIndexParams: params,
+		Timestamp:       100,
+	}
+}
+
+// TestServer_CreateIndex_MultiIndexPolicy covers G1 and G2 end to end through
+// Server.CreateIndex: the policy runs before any metadata is written, so the
+// rejection is visible to the client and no index is persisted.
+func TestServer_CreateIndex_MultiIndexPolicy(t *testing.T) {
+	// CreateIndex only broadcasts: the index is persisted by the DDL callback that
+	// consumes the WAL message. These cases therefore assert the RPC contract of the
+	// policy (accepted / refused with which error), not the persisted row count --
+	// persistence is covered by the DDL callback tests.
+	s, _ := newMultiIndexPolicyTestServer(t)
+	ctx := context.Background()
+
+	t.Run("first index on the scalar field accepted", func(t *testing.T) {
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "scalar_inverted", multiIndexIndexType("INVERTED"), nil))
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("second index on the scalar field accepted once the gate has opened", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		defer setMultiScalarIndex(t, "true")
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "scalar_stl_sort", multiIndexIndexType("STL_SORT"), nil))
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("second index on the scalar field rejected while the switch is off", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "scalar_bitmap_off", multiIndexIndexType("BITMAP"), nil))
+		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		assert.Contains(t, resp.GetReason(), "creating multiple indexes on same field is not supported")
+		assert.False(t, resp.GetRetriable())
+	})
+
+	t.Run("pending software upgrade gate (auto) rejects second index as invalid", func(t *testing.T) {
+		setMultiScalarIndex(t, "auto")
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "scalar_bitmap", multiIndexIndexType("BITMAP"), nil))
+		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		assert.Contains(t, resp.GetReason(), "creating multiple indexes on same field is not supported")
+		assert.False(t, resp.GetRetriable())
+	})
+
+	t.Run("json indexes on different paths are not gated", func(t *testing.T) {
+		setMultiScalarIndex(t, "auto")
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "json_a", multiIndexJSONParams(`json["a"]`), nil))
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+		// a second path on the same json field is the pre-existing capability
+		resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "json_b", multiIndexJSONParams(`json["b"]`), nil))
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("second index on the vector field rejected", func(t *testing.T) {
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexVectorFID, "vec_ivf", multiIndexIndexType("IVF_FLAT"), multiIndexDimParams()))
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+		resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexVectorFID, "vec_hnsw", multiIndexIndexType("HNSW"), multiIndexDimParams()))
+		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		assert.Contains(t, resp.GetReason(), "creating multiple indexes on a vector field is not supported")
+	})
+}
+
+// TestServer_CreateIndex_IdenticalReplayIsNotASecondIndex pins the pre-existing
+// invariant that replaying a CreateIndex stays idempotent -- same name, same
+// field, same params -> a no-op (TestServer_CreateIndex/success_with_index_exist
+// has covered the vector case long before this feature). A client retry, an SDK
+// retry, a DDL replay and a snapshot restore all rely on it.
+//
+// It goes through Server.CreateIndex, so it pins the wiring as well:
+// PlanCreateIndex recognizes the replay before the readiness gate, reuses the
+// existing name, and reports ErrIndexOperationIgnored.
+func TestServer_CreateIndex_IdenticalReplayIsNotASecondIndex(t *testing.T) {
+	s, _ := newMultiIndexPolicyTestServer(t)
+	ctx := context.Background()
+
+	t.Run("identical replay on a vector field stays idempotent", func(t *testing.T) {
+		req := multiIndexCreateReq(multiIndexVectorFID, "vec_replay", multiIndexIndexType("IVF_FLAT"), multiIndexDimParams())
+		resp, err := s.CreateIndex(ctx, req)
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+		// the very same request again: no new index, the call is a no-op
+		replay := multiIndexCreateReq(multiIndexVectorFID, "vec_replay", multiIndexIndexType("IVF_FLAT"), multiIndexDimParams())
+		resp, err = s.CreateIndex(ctx, replay)
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("identical replay on a scalar field is not gated by auto or false", func(t *testing.T) {
+		req := multiIndexCreateReq(multiIndexScalarFID, "scalar_replay", multiIndexIndexType("INVERTED"), nil)
+		resp, err := s.CreateIndex(ctx, req)
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+		// a replay creates a second index only if it is NOT recognized as a
+		// replay, so the rolling-upgrade gate must not apply to it
+		setMultiScalarIndex(t, "auto")
+		replay := multiIndexCreateReq(multiIndexScalarFID, "scalar_replay", multiIndexIndexType("INVERTED"), nil)
+		resp, err = s.CreateIndex(ctx, replay)
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+		setMultiScalarIndex(t, "false")
+		resp, err = s.CreateIndex(ctx, replay)
+		assert.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("idempotent replay still rejects invalid index params such as offset cache on INVERTED", func(t *testing.T) {
+		invalidParams := []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "INVERTED"},
+			{Key: common.IndexOffsetCacheEnabledKey, Value: "true"},
+		}
+		badReplay := multiIndexCreateReq(multiIndexScalarFID, "scalar_replay", invalidParams, nil)
+		resp, err := s.CreateIndex(ctx, badReplay)
+		assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		assert.Contains(t, resp.GetReason(), "invalid offset cache index params")
+	})
+}
+
+// TestServer_DescribeIndexReturnsAscendingIndexID pins a deterministic response
+// order. The store behind DescribeIndex is a map, so before this it changed
+// between calls -- and anything deriving "the field's index" from the list (the
+// proxy building a load config) would flap. Ordering is a convenience for every
+// client; selecting a specific index still has to be done by indexID.
+func TestServer_DescribeIndexReturnsAscendingIndexID(t *testing.T) {
+	s, setResolvedVersion := newMultiIndexPolicyTestServer(t)
+	setResolvedVersion(common.CurrentScalarIndexEngineVersion)
+	setMultiScalarIndex(t, "true")
+	ctx := context.Background()
+
+	// CreateIndex only broadcasts; the rows come from the DDL callback. DescribeIndex
+	// is about the order of the rows that exist, so the fixture writes them directly.
+	seed := func(fieldID, indexID int64, name string, params ...*commonpb.KeyValuePair) {
+		t.Helper()
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, storedIndex(multiIndexCollID, fieldID, indexID, name, params...)))
+	}
+
+	// three indexes on one scalar field
+	seed(multiIndexScalarFID, 3001, "ord_inverted", multiIndexIndexType("INVERTED")...)
+	seed(multiIndexScalarFID, 3002, "ord_bitmap", multiIndexIndexType("BITMAP")...)
+	seed(multiIndexScalarFID, 3003, "ord_stl_sort", multiIndexIndexType("STL_SORT")...)
+
+	// one more index on a later field: the result is field-major, so an index on a
+	// later field never precedes one on an earlier field
+	jsonParams := append(multiIndexIndexType("INVERTED"),
+		&commonpb.KeyValuePair{Key: common.JSONCastTypeKey, Value: "varchar"},
+		&commonpb.KeyValuePair{Key: common.JSONPathKey, Value: `json["a"]`})
+	seed(multiIndexJSONFID, 3004, "ord_json", jsonParams...)
+
+	// the same call twice: sorted each time, and identical between calls even
+	// though the underlying iteration order is not deterministic
+	var first []int64
+	for round := 0; round < 2; round++ {
+		resp, err := s.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+			CollectionID: multiIndexCollID,
+		})
+		if !assert.NoError(t, merr.CheckRPCCall(resp, err)) {
+			return
+		}
+		ids := make([]int64, 0, len(resp.GetIndexInfos()))
+		for _, info := range resp.GetIndexInfos() {
+			ids = append(ids, (info.GetFieldID()<<32)|(info.GetIndexID()&0xffffffff))
+		}
+		if !assert.Len(t, ids, 4) {
+			return
+		}
+		for i := 1; i < len(ids); i++ {
+			assert.Less(t, ids[i-1], ids[i],
+				"index infos must come back sorted by (fieldID, indexID), got %v", ids)
+		}
+		if round == 0 {
+			first = ids
+		} else {
+			assert.Equal(t, first, ids, "the order must not change between calls")
+		}
+	}
+}
+
+func TestServer_CreateIndex_MultiIndexNamingAndCap(t *testing.T) {
+	s, setResolvedVersion := newMultiIndexPolicyTestServer(t)
+	setResolvedVersion(common.CurrentScalarIndexEngineVersion)
+	ctx := context.Background()
+
+	ngram := func(n int) []*commonpb.KeyValuePair {
+		return append(multiIndexIndexType("NGRAM"),
+			&commonpb.KeyValuePair{Key: "min_gram", Value: "2"},
+			&commonpb.KeyValuePair{Key: "max_gram", Value: fmt.Sprint(3 + n)})
+	}
+
+	// The first unnamed index takes the fixed name derived from the field.
+	resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("INVERTED"), nil))
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Eventually(t, func() bool {
+		return len(s.indexMeta.GetIndexesForCollection(multiIndexCollID, "")) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	infos := s.indexMeta.GetIndexesForCollection(multiIndexCollID, "")
+	require.Len(t, infos, 1)
+	assert.Equal(t, "scalar", infos[0].IndexName)
+
+	// A second unnamed index derives the same name and hits derived-name collision, not an ordinal suffix.
+	resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", ngram(1), nil))
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	assert.Contains(t, resp.GetReason(), "specify index_name explicitly")
+
+	// The same unnamed request again is a replay: same name, same definition.
+	resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("INVERTED"), nil))
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	// Dynamic MultiScalarIndexMaxNumPerField override enforces the configured cap.
+	origCap := Params.DataCoordCfg.MultiScalarIndexMaxNumPerField.SwapTempValue("3")
+	for i := len(s.indexMeta.GetFieldIndexes(multiIndexCollID, multiIndexScalarFID, "")); i < 3; i++ {
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, &model.Index{
+			CollectionID: multiIndexCollID,
+			FieldID:      multiIndexScalarFID,
+			IndexName:    fmt.Sprintf("cap_index_%d", i),
+			IndexID:      int64(9000 + i),
+			IndexParams:  ngram(i),
+		}))
+	}
+	resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "cap_overflow_3", multiIndexIndexType("BITMAP"), nil))
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	assert.Contains(t, resp.GetReason(), "the limit is 3")
+	Params.DataCoordCfg.MultiScalarIndexMaxNumPerField.SwapTempValue(origCap)
+
+	// Default ten indexes per field at most, whatever their names.
+	capLimit := Params.DataCoordCfg.MultiScalarIndexMaxNumPerField.GetAsInt()
+	require.Equal(t, 10, capLimit)
+	for i := len(s.indexMeta.GetFieldIndexes(multiIndexCollID, multiIndexScalarFID, "")); i < capLimit; i++ {
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, &model.Index{
+			CollectionID: multiIndexCollID,
+			FieldID:      multiIndexScalarFID,
+			IndexName:    fmt.Sprintf("cap_index_%d", i),
+			IndexID:      int64(9000 + i),
+			IndexParams:  ngram(i),
+		}))
+	}
+	require.Len(t, s.indexMeta.GetFieldIndexes(multiIndexCollID, multiIndexScalarFID, ""), capLimit)
+	resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "cap_index_11", ngram(11), nil))
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid, "the eleventh index on one field must be refused")
+	assert.Contains(t, resp.GetReason(), "the limit is 10")
+}
+
+// TestServer_CreateIndex_JSONCapPerPath pins the cap scope: the per-key limit
+// applies to one JSON path, so a field that already indexes ten distinct paths
+// still accepts an eleventh path (that freedom predates multi-index), while an
+// eleventh index on a single path is refused.
+func TestServer_CreateIndex_JSONCapPerPath(t *testing.T) {
+	s, setResolvedVersion := newMultiIndexPolicyTestServer(t)
+	setResolvedVersion(common.CurrentScalarIndexEngineVersion)
+	setMultiScalarIndex(t, "true")
+	ctx := context.Background()
+
+	seed := func(path string, i int) {
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, &model.Index{
+			CollectionID: multiIndexCollID,
+			FieldID:      multiIndexJSONFID,
+			IndexName:    fmt.Sprintf("json_%s_%d", path, i),
+			IndexID:      int64(7000 + len(path)*10 + i),
+			IndexParams: append(multiIndexIndexType("INVERTED"),
+				&commonpb.KeyValuePair{Key: common.JSONPathKey, Value: path},
+				&commonpb.KeyValuePair{Key: common.JSONCastTypeKey, Value: "DOUBLE"}),
+			IsDeleted: false,
+		}))
+	}
+
+	capLimit := Params.DataCoordCfg.MultiScalarIndexMaxNumPerField.GetAsInt()
+	// Ten indexes spread over ten paths.
+	for i := 0; i < capLimit; i++ {
+		seed(fmt.Sprintf("/p%d", i), i)
+	}
+
+	// A new path is still accepted.
+	resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "json_new_path",
+		append(multiIndexIndexType("INVERTED"),
+			&commonpb.KeyValuePair{Key: common.JSONPathKey, Value: `json["fresh"]`},
+			&commonpb.KeyValuePair{Key: common.JSONCastTypeKey, Value: "DOUBLE"}), nil))
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	// A tenth+ first index on one path is refused: fill /p0 up to the cap.
+	for i := 1; i < capLimit; i++ {
+		seed("/p0", 100+i)
+	}
+	// A different cast so this is a new definition, not a replay of a seeded one.
+	resp, err = s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "json_p0_overflow",
+		append(multiIndexIndexType("INVERTED"),
+			&commonpb.KeyValuePair{Key: common.JSONPathKey, Value: `json["p0"]`},
+			&commonpb.KeyValuePair{Key: common.JSONCastTypeKey, Value: "varchar"}), nil))
+	assert.Error(t, merr.CheckRPCCall(resp, err), "an eleventh index on one path must be refused")
+}
+
+func TestServer_AlterIndex_ScalarVisiblePropertyAndEmptyIndexName(t *testing.T) {
+	s, _ := newMultiIndexPolicyTestServer(t)
+	s.indexMeta.Catalog.(*catalogmocks.DataCoordCatalog).EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockHandler := meta.NewNMockHandler(t)
+	mockHandler.EXPECT().GetCollection(mock.Anything, multiIndexCollID).Return(&meta.CollectionInfo{
+		ID:     multiIndexCollID,
+		Schema: multiIndexSchema(),
+	}, nil).Maybe()
+	s.handler = mockHandler
+	ctx := context.Background()
+
+	// Empty index_name on AlterIndex is rejected with ErrParameterInvalid.
+	resp, err := s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "",
+		Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	assert.Contains(t, resp.GetReason(), "index name is empty")
+
+	require.NoError(t, s.indexMeta.CreateIndex(ctx, storedIndex(
+		multiIndexCollID, multiIndexScalarFID, 8001, "title_ngram", multiIndexIndexType("INVERTED")...)))
+
+	// Empty index_name on AlterIndex remains rejected even when the collection has a single index.
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "",
+		Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+	// Explicit index_name alters visible=false and DeleteKeys restores default visible=true.
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	idx := s.indexMeta.GetIndexesForCollection(multiIndexCollID, "title_ngram")[0]
+	visible, ok := common.IsIndexVisible(idx.IndexParams...)
+	assert.True(t, ok)
+	assert.False(t, visible)
+
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		DeleteKeys:   []string{common.IndexVisibleKey},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	idx = s.indexMeta.GetIndexesForCollection(multiIndexCollID, "title_ngram")[0]
+	visible, ok = common.IsIndexVisible(idx.IndexParams...)
+	assert.False(t, ok)
+	assert.True(t, visible)
+
+	require.NoError(t, s.indexMeta.CreateIndex(ctx, storedIndex(
+		multiIndexCollID, multiIndexVectorFID, 8002, "vec_hnsw", multiIndexIndexType("HNSW")...)))
+
+	// DropIndex with empty index_name and DropAll=false reports ErrIndexDuplicate when >=2 indexes exist.
+	resp, err = s.DropIndex(ctx, &indexpb.DropIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "",
+		DropAll:      false,
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrIndexDuplicate)
+}
+
+func TestServer_CreateIndex_Stage1EdgeCases(t *testing.T) {
+	s, setResolvedVersion := newMultiIndexPolicyTestServer(t)
+	ctx := context.Background()
+
+	t.Run("retired Asceneding and marisa-trie aliases are rejected in CreateIndex", func(t *testing.T) {
+		setResolvedVersion(3)
+		for _, tc := range []struct {
+			fieldID   int64
+			indexName string
+			indexType string
+		}{
+			{fieldID: multiIndexScalarFID, indexName: "int_asceneding", indexType: "Asceneding"},
+			{fieldID: multiIndexScalarFID, indexName: "str_marisa", indexType: "marisa-trie"},
+		} {
+			resp, err := s.CreateIndex(ctx, multiIndexCreateReq(tc.fieldID, tc.indexName, []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: tc.indexType},
+			}, nil))
+			assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid, tc.indexType)
+		}
+	})
 }
