@@ -42,6 +42,31 @@ namespace exec {
 namespace {
 
 ExprCacheSignature
+DeriveIndexHintsForCacheKey(ExprCacheSignature key,
+                            const query::PlanOptions& opts) {
+    if (opts.index_hints.empty()) {
+        return key;
+    }
+    std::vector<IndexHintOption> sorted = opts.index_hints;
+    // Sort across distinct fields while keeping intra-field hint priority order.
+    std::stable_sort(sorted.begin(),
+                     sorted.end(),
+                     [](const IndexHintOption& a, const IndexHintOption& b) {
+                         return a.field_id < b.field_id;
+                     });
+    // Dedicated domain separator + strict flag so strict hits only reuse
+    // entries that passed strict validation on this immutable generation.
+    constexpr uint64_t kIndexHintsCacheDomain = 0x49445848494E5453ULL;
+    key = key.Derive(kIndexHintsCacheDomain)
+              .Derive(opts.index_hint_strict ? uint64_t{1} : uint64_t{0});
+    for (const auto& hint : sorted) {
+        key = key.Derive(static_cast<uint64_t>(hint.field_id))
+                  .Derive(static_cast<uint64_t>(hint.index_id));
+    }
+    return key;
+}
+
+ExprCacheSignature
 BuildExprCacheKey(const plan::FilterBitsNode& filter,
                   QueryContext* query_context) {
     // Keep the excluded-row whole-filter bitmap distinct from predicate
@@ -53,6 +78,8 @@ BuildExprCacheKey(const plan::FilterBitsNode& filter,
             key = key.Derive(schema->get_ttl_field_id()->get())
                       .Derive(query_context->get_entity_ttl_physical_time_us());
         }
+        key = DeriveIndexHintsForCacheKey(std::move(key),
+                                          query_context->get_plan_options());
     }
     return key;
 }
@@ -108,7 +135,8 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     need_process_rows_ = query_context_->get_active_count();
     num_processed_rows_ = 0;
 
-    if (!query_context_->get_search_info().in_filter_execution) {
+    if (!query_context_->get_search_info().in_filter_execution ||
+        !query_context_->get_plan_options().index_hints.empty()) {
         EnsureSequentialExprSetInitialized();
     }
 }
@@ -164,7 +192,8 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 
     const auto* placeholders = query_context_->get_placeholder_group();
     const auto& info = query_context_->get_search_info();
-    if (placeholders == nullptr || !info.in_filter_execution) {
+    if (placeholders == nullptr || !info.in_filter_execution ||
+        !query_context_->get_plan_options().index_hints.empty()) {
         EnsureSequentialExprSetInitialized();
         return;
     }
@@ -245,7 +274,8 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 void
 PhyFilterBitsNode::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
-    if (query_context_->get_search_info().in_filter_execution) {
+    if (query_context_->get_search_info().in_filter_execution &&
+        query_context_->get_plan_options().index_hints.empty()) {
         try {
             EnsureDeferredFilterAdmitted();
         } catch (...) {
@@ -332,6 +362,7 @@ PhyFilterBitsNode::GetOutput() {
             cache_segment, query_context_->get_read_snapshot().get()) &&
         cache_segment->type() == SegmentType::Sealed &&
         ExprResCacheManager::IsEnabled();
+
     if (can_use_cache) {
         RowVectorPtr cached_output;
         RunExprCacheBestEffort([&]() {

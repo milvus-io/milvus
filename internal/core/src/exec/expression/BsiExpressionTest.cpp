@@ -223,9 +223,11 @@ class BsiExpressionTest : public ::testing::Test {
                 Column(*sealed), proto::plan::NullExpr_NullOp_IsNull);
             const auto is_not_null = std::make_shared<expr::NullExpr>(
                 Column(*sealed), proto::plan::NullExpr_NullOp_IsNotNull);
-            EXPECT_EQ(UsesScalarIndex(is_null, *sealed), sealed == &indexed_);
-            EXPECT_EQ(UsesScalarIndex(is_not_null, *sealed),
-                      sealed == &indexed_);
+            // Non-nullable IS NULL / IS NOT NULL constant-folds without pinning
+            // any scalar index; nullable columns still evaluate through BSI.
+            const bool expect_index = sealed == &indexed_ && column_.Nullable();
+            EXPECT_EQ(UsesScalarIndex(is_null, *sealed), expect_index);
+            EXPECT_EQ(UsesScalarIndex(is_not_null, *sealed), expect_index);
             const auto null_rows = Execute(is_null, *sealed);
             const auto valid_rows = Execute(is_not_null, *sealed);
             ASSERT_EQ(null_rows.size(), kRows);
