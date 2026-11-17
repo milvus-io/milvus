@@ -69,7 +69,31 @@ EstimateValidityBitmapBytes(int64_t num_rows) {
     return ((num_rows - 1) / kBitsPerWord + 1) * kWordBytes;
 }
 
+void
+FillTextCapabilityConfig(milvus::Config& config, DataType value_type) {
+    config["field_type"] = static_cast<int32_t>(value_type);
+    config["value_type"] = static_cast<int32_t>(value_type);
+    config["nested"] = false;
+    config["is_nested"] = false;
+}
+
 }  // namespace
+
+std::optional<StaticIndexCapability>
+TextMatchIndexLoader::DeriveStaticCapability(DataType value_type) {
+    const auto loader_entry = milvus::index::LoaderRegistry::Instance().Lookup(
+        milvus::index::families::kText);
+    if (!static_cast<bool>(loader_entry)) {
+        return std::nullopt;
+    }
+    milvus::Config config;
+    FillTextCapabilityConfig(config, value_type);
+    return StaticIndexCapability{
+        .family = std::string(milvus::index::families::kText),
+        .value_type = value_type,
+        .caps = loader_entry.derive_caps(config),
+    };
+}
 
 TextMatchIndexLoader::TextMatchIndexLoader(
     TextMatchIndexLoadInfo load_info,
@@ -98,10 +122,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
     AssertInfo(IsStringDataType(value_type),
                "text index requires a string field type");
     config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
-    config_["field_type"] = static_cast<int32_t>(value_type);
-    config_["value_type"] = static_cast<int32_t>(value_type);
-    config_["nested"] = false;
-    config_["is_nested"] = false;
+    FillTextCapabilityConfig(config_, value_type);
     config_["analyzer_name"] = "milvus_tokenizer";
     config_["analyzer_params"] = load_info_.analyzer_params;
     config_[milvus::index::ENABLE_MMAP] = load_info_.enable_mmap;

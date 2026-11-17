@@ -173,6 +173,26 @@ func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
 	return len(info.GetIndexFilePaths()) > 0
 }
 
+// countFieldIndexesWithArtifacts counts persisted indexes per field on a segment.
+func countFieldIndexesWithArtifacts(indexInfos []*querypb.FieldIndexInfo) map[int64]int {
+	counts := make(map[int64]int, len(indexInfos))
+	for _, idx := range indexInfos {
+		if hasIndexArtifact(idx) {
+			counts[idx.GetFieldID()]++
+		}
+	}
+	return counts
+}
+
+// canSkipRawColumn reports whether an index covers a field's raw column.
+// Multi-index fields and primary keys keep raw data; StorageV3 skips vector fields only.
+func canSkipRawColumn(field *schemapb.FieldSchema, hasRawData bool, fieldIndexCount map[int64]int, isStorageV3, preferFieldData bool) bool {
+	if preferFieldData || !hasRawData || field.GetIsPrimaryKey() || fieldIndexCount[field.GetFieldID()] != 1 {
+		return false
+	}
+	return !isStorageV3 || typeutil.IsVectorType(field.GetDataType())
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	if schema == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
@@ -180,6 +200,10 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	if loadInfo == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("segment load info is nil")
 	}
+
+	isStorageV3 := loadInfo.GetStorageVersion() == storage.StorageV3 || loadInfo.GetManifestPath() != ""
+	fieldIndexCount := countFieldIndexesWithArtifacts(loadInfo.GetIndexInfos())
+	skipRawFields := typeutil.NewSet[int64]()
 
 	options = options.normalized()
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
@@ -190,10 +214,6 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	var inevictable SegmentResourceUsage
 	var evictable SegmentResourceUsage
 	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
-	id2Binlogs := make(map[int64]*datapb.FieldBinlog, len(binlogs))
-	for _, fieldBinlog := range binlogs {
-		id2Binlogs[fieldBinlog.GetFieldID()] = fieldBinlog
-	}
 
 	for _, fieldIndexInfo := range loadInfo.GetIndexInfos() {
 		if !hasIndexArtifact(fieldIndexInfo) {
@@ -218,8 +238,8 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
 		evictable.DiskBytes += estimate.FinalDiskBytes
 
-		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
-			delete(id2Binlogs, fieldID)
+		if canSkipRawColumn(fieldSchema, estimate.HasRawData, fieldIndexCount, isStorageV3, options.PreferFieldDataWhenIndexHasRawData) {
+			skipRawFields.Insert(fieldID)
 			continue
 		}
 
@@ -235,14 +255,17 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				fieldIndexInfo.GetBuildID())
 		}
 		if metricType == metric.BM25 {
-			delete(id2Binlogs, fieldID)
+			skipRawFields.Insert(fieldID)
 		}
 	}
 
-	for fieldID, fieldBinlog := range id2Binlogs {
+	for _, fieldBinlog := range binlogs {
 		fieldIDs := fieldBinlog.GetChildFields()
 		if len(fieldIDs) == 0 {
-			fieldIDs = []int64{fieldID}
+			fieldIDs = []int64{fieldBinlog.GetFieldID()}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(fieldBinlogMemorySize(fieldBinlog))
 
@@ -340,14 +363,14 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 //   - when tiered eviction is disabled, the result is the max resource usage of both
 //     the segment evictable and inevictable part
 func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
+	isStorageV3 := loadInfo.GetStorageVersion() == storage.StorageV3 || loadInfo.GetManifestPath() != ""
+	fieldIndexCount := countFieldIndexesWithArtifacts(loadInfo.IndexInfos)
+	skipRawFields := typeutil.NewSet[int64]()
 	var segMemoryLoadingSize, segDiskLoadingSize uint64
 	var indexMemorySize uint64
 	var fieldGPUMemorySize []uint64
 
 	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
-	id2Binlogs := lo.SliceToMap(binlogs, func(fieldBinlog *datapb.FieldBinlog) (int64, *datapb.FieldBinlog) {
-		return fieldBinlog.GetFieldID(), fieldBinlog
-	})
 
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
 	if err != nil {
@@ -387,11 +410,8 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				fieldGPUMemorySize = append(fieldGPUMemorySize, estimateResult.MaxMemoryBytes)
 			}
 
-			// could skip binlog or
-			// could be missing for new field or storage v2 group 0
-			if estimateResult.HasRawData &&
-				!options.PreferFieldDataWhenIndexHasRawData {
-				delete(id2Binlogs, fieldID)
+			if canSkipRawColumn(fieldSchema, estimateResult.HasRawData, fieldIndexCount, isStorageV3, options.PreferFieldDataWhenIndexHasRawData) {
+				skipRawFields.Insert(fieldID)
 				continue
 			}
 
@@ -410,17 +430,20 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			}
 			// skip raw data for BM25 index
 			if metricType == metric.BM25 {
-				delete(id2Binlogs, fieldID)
+				skipRawFields.Insert(fieldID)
 			}
 		}
 	}
 
 	// PART 2: calculate size of binlogs
-	for fieldID, fieldBinlog := range id2Binlogs {
+	for _, fieldBinlog := range binlogs {
 		fieldIDs := fieldBinlog.GetChildFields()
 		// legacy default split
 		if len(fieldIDs) == 0 {
-			fieldIDs = []int64{fieldID}
+			fieldIDs = []int64{fieldBinlog.GetFieldID()}
+		}
+		if skipRawFields.Contain(fieldIDs...) {
+			continue
 		}
 		binlogSize := uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 

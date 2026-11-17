@@ -2882,8 +2882,13 @@ class SegmentExpr : public Expr {
 
     bool
     SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
-        auto capabilities =
-            segment_->ResolveIndexCapability(op_ctx_, field_id_);
+        const segcore::CapabilityResolveOption resolve_option{
+            .json_path = req.is_json_field
+                             ? std::optional<std::string_view>(req.json_path)
+                             : std::nullopt,
+        };
+        auto capabilities = segment_->ResolveIndexCapability(
+            op_ctx_, field_id_, resolve_option);
         auto decision = exec::DetermineExecPath(req, capabilities);
         exec_path_ = decision.path;
         if (!decision.key.has_value()) {

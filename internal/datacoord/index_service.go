@@ -408,6 +408,17 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 		return merr.Status(merr.WrapErrParameterInvalidMsg("cannot provide both DeleteKeys and ExtraParams")), nil
 	}
 
+	if s.mixCoord != nil && !indexparams.OnlyHotReloadableIndexParams(req.GetParams(), req.GetDeleteKeys()) {
+		loaded, err := isCollectionLoaded(ctx, s.mixCoord, req.GetCollectionID())
+		if err != nil {
+			mlog.Warn(ctx, "fail to check if collection is loaded", mlog.String("indexName", req.GetIndexName()), mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			return merr.Status(err), nil
+		}
+		if loaded {
+			return merr.Status(merr.WrapErrCollectionLoaded(fmt.Sprintf("%d", req.GetCollectionID()), "can't alter index on loaded collection, please release the collection first")), nil
+		}
+	}
+
 	collInfo, err := s.handler.GetCollection(ctx, req.GetCollectionID())
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to get collection", mlog.Err(err))
@@ -1180,8 +1191,11 @@ func isCollectionLoaded(ctx context.Context, mc types.MixCoord, collID int64) (b
 	resp, err := mc.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{
 		CollectionIDs: []int64{collID},
 	})
-	if merr.CheckRPCCall(resp, err) != nil {
-		return false, err
+	if respErr := merr.CheckRPCCall(resp, err); respErr != nil {
+		if errors.Is(respErr, merr.ErrCollectionNotLoaded) {
+			return false, nil
+		}
+		return false, respErr
 	}
 
 	for _, loadedCollID := range resp.GetCollectionIDs() {

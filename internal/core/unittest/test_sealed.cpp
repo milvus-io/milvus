@@ -847,7 +847,7 @@ TEST(SealedLazyIndexSlot, CleanLoadedIndexClearsLazyFactory) {
     EXPECT_FALSE(info.lazy_index_factory);
 }
 
-TEST(SealedLazyIndexSlot, SortedPrimaryKeyDoesNotRegisterLazyIndex) {
+TEST(SealedLazyIndexSlot, SortedPrimaryKeyRegistersColdLazyIndex) {
     LazyIndexSlotConfigGuard enabled(true);
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -881,10 +881,33 @@ TEST(SealedLazyIndexSlot, SortedPrimaryKeyDoesNotRegisterLazyIndex) {
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
     indexes[pk].push_back(std::move(info));
     sealed->TestLoadBatchIndexes(indexes);
-    EXPECT_FALSE(sealed->HasIndex(pk));
-    EXPECT_TRUE(sealed->IndexRegistrations(pk).empty());
+    EXPECT_TRUE(sealed->HasIndex(pk));
+    EXPECT_EQ(sealed->IndexRegistrations(pk).size(), 1u);
     EXPECT_TRUE(ResolvedIndexes(
                     sealed->TestGetPublishedStateSnapshot()->runtime->indexes)
+                    .empty());
+
+    // Even with global lazy index slots disabled and warmup="sync", a sorted
+    // INT64 PK user scalar index still stays cold until explicitly needed.
+    LazyIndexSlotConfigGuard disabled(false);
+    auto segment2 = CreateSealedSegment(
+        schema, empty_index_meta, 3, SegcoreConfig::default_config(), true);
+    auto* sealed2 = dynamic_cast<ChunkedSegmentSealedImpl*>(segment2.get());
+    ASSERT_NE(sealed2, nullptr);
+    auto sync_info = MakeLazyLoadInfo(schema,
+                                      pk,
+                                      7003,
+                                      index::ASCENDING_SORT,
+                                      fixture.Publish(prepared),
+                                      values.size());
+    sync_info.warmup_policy = "sync";
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> sync_indexes;
+    sync_indexes[pk].push_back(std::move(sync_info));
+    sealed2->TestLoadBatchIndexes(sync_indexes);
+    EXPECT_TRUE(sealed2->HasIndex(pk));
+    EXPECT_EQ(sealed2->IndexRegistrations(pk).size(), 1u);
+    EXPECT_TRUE(ResolvedIndexes(
+                    sealed2->TestGetPublishedStateSnapshot()->runtime->indexes)
                     .empty());
 }
 
@@ -1028,6 +1051,8 @@ TEST(SealedLazyIndexSlot, ReplacementKeepsOldSnapshotArtifactUsable) {
     LazyIndexSourceFixture replacement_fixture;
     auto first = build_info(first_fixture, {10, 20, 30}, 7004);
     auto replacement = build_info(replacement_fixture, {40, 50, 60}, 7005);
+    // Scalar replacement is keyed by logical index_id while index_build_id advances.
+    replacement.index_id = first.index_id;
 
     auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
@@ -1046,7 +1071,7 @@ TEST(SealedLazyIndexSlot, ReplacementKeepsOldSnapshotArtifactUsable) {
     auto new_snapshot = sealed->TestGetPublishedStateSnapshot();
     ASSERT_NE(new_snapshot, nullptr);
     const auto new_key = OnlyIndexKey(*sealed, scalar);
-    EXPECT_NE(old_key, new_key);
+    EXPECT_EQ(old_key, new_key);
     EXPECT_TRUE(ResolvedIndexes(old_snapshot->runtime->indexes).empty());
     EXPECT_TRUE(ResolvedIndexes(new_snapshot->runtime->indexes).empty());
     // Readers can open either generation after the owning segment is gone.
@@ -6645,9 +6670,13 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
 
+    // A field carries one entry per indexID: reusing the id of the loaded index is
+    // what makes the second load replace it instead of adding a sibling.
+    constexpr int64_t kPayloadIndexId = 1;
     LoadIndexInfo first_index{};
     first_index.field_id = payload.get();
     first_index.field_type = DataType::INT64;
+    first_index.index_id = kPayloadIndexId;
     first_index.index_params["index_type"] = "STL_SORT";
     auto payload_data = dataset.get_col<int64_t>(payload);
     auto first_impl = GenScalarIndexing<int64_t>(dataset.raw_->num_rows(),
@@ -6675,6 +6704,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     LoadIndexInfo replacement_index{};
     replacement_index.field_id = payload.get();
     replacement_index.field_type = DataType::INT64;
+    replacement_index.index_id = kPayloadIndexId;
     replacement_index.index_params["index_type"] = "STL_SORT";
     auto replacement_impl = GenScalarIndexing<int64_t>(dataset.raw_->num_rows(),
                                                        payload_data.data());
@@ -6950,9 +6980,11 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
     std::array<double, 4> values = {1, 2, 3, 4};
     auto indexing = BuildTestScalarIndex<double>(
         index::families::kInverted, values.size(), values.data());
+    constexpr int64_t kJsonIndexId = 1;
     LoadIndexInfo load_info{};
     load_info.field_id = json.get();
     load_info.field_type = DataType::JSON;
+    load_info.index_id = kJsonIndexId;
     load_info.index_params = {
         {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
         {JSON_PATH, "a"},
@@ -7021,19 +7053,26 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
     ASSERT_NE(sealed, nullptr);
 
     std::array<double, 4> values = {1, 2, 3, 4};
+    // The indexID is the identity of a loaded index: replacing one means loading
+    // the new index under the id of the index it displaces.
+    constexpr int64_t kSiblingIndexId = 1;
+    constexpr int64_t kReplacedIndexId = 2;
     auto make_load_info = [&](std::string key,
+                              int64_t index_id,
                               std::string path,
                               bool is_ngram) {
         LoadIndexInfo info{};
         info.field_id = json.get();
         info.field_type = DataType::JSON;
+        info.index_id = index_id;
         info.index_params = {
             {index::INDEX_TYPE,
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
+            // A JSON path index always carries a cast type; an ngram one is
+            // VARCHAR by construction.
+            {JSON_CAST_TYPE, is_ngram ? "VARCHAR" : "DOUBLE"},
         };
-        info.index_id = info.index_params.at(JSON_PATH) == "a" ? 1001 : 1002;
-        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         const std::array<std::string, 4> text_values = {
             "alpha", "beta", "gamma", "delta"};
         auto indexing =
@@ -7056,11 +7095,12 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
         return info;
     };
 
-    auto sibling = make_load_info("json-scalar-b", "b", false);
+    auto sibling = make_load_info("json-scalar-b", kSiblingIndexId, "b", false);
     auto sibling_index = sibling.index;
     sealed->LoadIndex(sibling);
 
-    auto original = make_load_info("json-scalar-a", "a", false);
+    auto original =
+        make_load_info("json-scalar-a", kReplacedIndexId, "a", false);
     auto original_index = original.index;
     sealed->LoadIndex(original);
 
@@ -7082,7 +7122,8 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
-    auto replacement = make_load_info("json-ngram-a", "a", true);
+    auto replacement =
+        make_load_info("json-ngram-a", kReplacedIndexId, "a", true);
     auto replacement_index = replacement.index;
     ChunkedSegmentSealedImpl::StateDelta final_delta;
     final_delta.fields = current->fields;
@@ -7177,19 +7218,26 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
     ASSERT_NE(sealed, nullptr);
 
     std::array<double, 4> values = {1, 2, 3, 4};
+    // The indexID is the identity of a loaded index: replacing one means loading
+    // the new index under the id of the index it displaces.
+    constexpr int64_t kSiblingIndexId = 1;
+    constexpr int64_t kReplacedIndexId = 2;
     auto make_load_info = [&](std::string key,
+                              int64_t index_id,
                               std::string path,
                               bool is_ngram) {
         LoadIndexInfo info{};
         info.field_id = json.get();
         info.field_type = DataType::JSON;
+        info.index_id = index_id;
         info.index_params = {
             {index::INDEX_TYPE,
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
+            // A JSON path index always carries a cast type; an ngram one is
+            // VARCHAR by construction.
+            {JSON_CAST_TYPE, is_ngram ? "VARCHAR" : "DOUBLE"},
         };
-        info.index_id = info.index_params.at(JSON_PATH) == "a" ? 1001 : 1002;
-        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         const std::array<std::string, 4> text_values = {
             "alpha", "beta", "gamma", "delta"};
         auto indexing =
@@ -7212,11 +7260,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
         return info;
     };
 
-    auto sibling = make_load_info("json-scalar-b", "b", false);
+    auto sibling = make_load_info("json-scalar-b", kSiblingIndexId, "b", false);
     auto sibling_index = sibling.index;
     sealed->LoadIndex(sibling);
 
-    auto original = make_load_info("json-ngram-a", "a", true);
+    auto original = make_load_info("json-ngram-a", kReplacedIndexId, "a", true);
     auto original_index = original.index;
     sealed->LoadIndex(original);
 
@@ -7243,7 +7291,8 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
-    auto replacement = make_load_info("json-scalar-a", "a", false);
+    auto replacement =
+        make_load_info("json-scalar-a", kReplacedIndexId, "a", false);
     auto replacement_index = replacement.index;
     ChunkedSegmentSealedImpl::StateDelta final_delta;
     final_delta.fields = current->fields;
