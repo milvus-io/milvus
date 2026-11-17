@@ -72,4 +72,17 @@ class INgramReader {
                TargetBitmap& candidates) const = 0;
 };
 
+// Metadata-only literal eligibility check shared by pre-pin selection and
+// NgramIndexReader::CanHandle so selection and execution never drift apart.
+bool
+AcceptsNgramLiteral(std::string_view literal, PatternOp op, size_t min_gram);
+
+// Metadata-only exact-hit check shared by pre-pin ranking and
+// NgramIndexReader::CandidatesAreExact so selection and execution stay aligned.
+bool
+IsExactNgramLiteral(std::string_view literal,
+                    PatternOp op,
+                    size_t min_gram,
+                    size_t max_gram);
+
 }  // namespace milvus::index

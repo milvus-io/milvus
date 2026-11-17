@@ -60,6 +60,11 @@ class IndexIdentity {
     bool
     operator<(const IndexIdentity& other) const;
 
+    // Renders the identity for logs: the pre-built index id, or "local:<n>"
+    // for a segment-local registration.
+    std::string
+    ToString() const;
+
  private:
     explicit IndexIdentity(std::variant<int64_t, uint64_t> value);
 
@@ -95,14 +100,27 @@ enum class IndexKind : uint8_t {
     Ngram,
 };
 
-// PK lookup index type carried by DataCoord-set pk_indexed segments (design
-// 20261119). The implementation is fixed to STL_SORT (fixed-type decision
-// 2026-12-08: the OTHER placeholder is removed). UNKNOWN (0) is reserved: user
-// scalar indexes on the PK field never carry it, so HasPkIndex stays false for
-// them.
+// PK lookup index type carried by DataCoord-set pk_indexed segments. The
+// implementation is fixed to STL_SORT. UNKNOWN (0) is reserved: user scalar
+// indexes on the PK field never carry it, so HasPkIndex stays false for them.
 enum class PkIndexType : uint8_t {
     UNKNOWN = 0,
     STL_SORT = 1,
+};
+
+// Runtime parameters of one scalar index, grouped by family.
+struct ScalarIndexRuntimeParams {
+    struct Ngram {
+        // 0 means metadata did not carry the bound; selection defers min_gram
+        // gating to the reader's post-pin check and skips exact-window ranking.
+        size_t min_gram{0};
+        size_t max_gram{0};
+    } ngram;
+
+    struct FmIndex {
+        int64_t sa_sample_rate{8};
+        int64_t block_bytes{64};
+    } fmindex;
 };
 
 // Resolved metadata for one index, used to select and validate its reader.
@@ -130,9 +148,12 @@ struct IndexCapabilityEntry {
     // checks that invariant after pinning.
     index::ReaderCaps caps;
 
-    // PK lookup index type (design 20261119). Copied through for eager entries
-    // so RegistrationFromCapability preserves the DataCoord-declared fact.
+    // PK lookup index type. Copied through for eager entries so
+    // RegistrationFromCapability preserves the DataCoord-declared fact.
     PkIndexType pk_index_type{PkIndexType::UNKNOWN};
+
+    // Pre-pin runtime parameters (e.g. NGRAM min_gram) consulted by selection.
+    ScalarIndexRuntimeParams params;
 };
 
 struct StaticIndexCapability {
@@ -155,8 +176,12 @@ struct IndexRegistration {
     // Meaningful only when the registration is the DataCoord-declared PK lookup
     // index; otherwise UNKNOWN.
     PkIndexType pk_index_type{PkIndexType::UNKNOWN};
-    // Set for eager scalar indexes that can serve raw column values.
+    ScalarIndexRuntimeParams params;
+    // Set for scalar indexes (eager or lazy) that can serve raw column values.
     bool has_raw_data{false};
+    // Registered family key when known without opening the artifact (e.g.
+    // "inverted", "sort", "bitmap", "hybrid").
+    std::string family;
 
     bool
     IsInterimVector() const {
