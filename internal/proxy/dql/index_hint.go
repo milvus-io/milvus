@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -61,6 +63,7 @@ type resolvedHintItem struct {
 
 type collectionIndexes struct {
 	ByName map[string]*indexpb.IndexInfo
+	ByID   map[int64]*indexpb.IndexInfo
 }
 
 type hintResolver struct {
@@ -70,6 +73,7 @@ type hintResolver struct {
 	fetchErr                   error
 	outerInheritedCols         []planparserv2.ReferencedColumn
 	anySubInheritedStrictOuter bool
+	explainHints               []explain.HintSpec
 }
 
 var indexLookupGroup conc.Singleflight[*collectionIndexes]
@@ -231,6 +235,7 @@ func fetchCollectionIndexes(
 	}
 	infos := resp.GetIndexInfos()
 	byName := make(map[string]*indexpb.IndexInfo, len(infos))
+	byID := make(map[int64]*indexpb.IndexInfo, len(infos))
 	for _, info := range infos {
 		if info == nil {
 			continue
@@ -238,9 +243,13 @@ func fetchCollectionIndexes(
 		if name := info.GetIndexName(); name != "" {
 			byName[name] = info
 		}
+		if id := info.GetIndexID(); id != 0 {
+			byID[id] = info
+		}
 	}
 	return &collectionIndexes{
 		ByName: byName,
+		ByID:   byID,
 	}, nil
 }
 
@@ -293,9 +302,9 @@ func (r *hintResolver) resolveItems(
 	collectionID int64,
 	names []string,
 	strict bool,
-) ([]resolvedHintItem, error) {
+) ([]resolvedHintItem, []explain.HintSpec, error) {
 	if len(names) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if !r.fetched {
 		r.colIndexes, r.fetchErr = resolveCollectionIndexes(ctx, node, collectionID)
@@ -303,48 +312,68 @@ func (r *hintResolver) resolveItems(
 	}
 	if r.fetchErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, nil, ctxErr
 		}
 		if strict {
-			return nil, merr.Wrapf(r.fetchErr, "failed to resolve %s", IndexHintsKey)
+			return nil, nil, merr.Wrapf(r.fetchErr, "failed to resolve %s", IndexHintsKey)
 		}
 		mlog.RatedWarn(ctx, 10, "index hints ignored: cannot resolve index names",
 			mlog.FieldCollectionID(collectionID),
 			mlog.String("hint", IndexHintsKey),
 			mlog.Err(r.fetchErr))
-		return nil, nil
+		specs := make([]explain.HintSpec, len(names))
+		for i, name := range names {
+			specs[i] = explain.HintSpec{
+				IndexName:     name,
+				IgnoredReason: "lookup_failed",
+			}
+		}
+		return nil, specs, nil
 	}
 
 	byName := r.colIndexes.ByName
 	items := make([]resolvedHintItem, 0, len(names))
+	specs := make([]explain.HintSpec, 0, len(names))
 	for _, name := range names {
 		info, ok := byName[name]
 		if !ok {
 			if strict {
-				return nil, merr.WrapErrParameterInvalidMsg("%s names unknown index %q", IndexHintsKey, name)
+				return nil, nil, merr.WrapErrParameterInvalidMsg("%s names unknown index %q", IndexHintsKey, name)
 			}
 			mlog.RatedWarn(ctx, 10, "index hint ignored: unknown index name",
 				mlog.FieldCollectionID(collectionID),
 				mlog.String("index_name", name))
+			specs = append(specs, explain.HintSpec{
+				IndexName:     name,
+				IgnoredReason: "unknown_index",
+			})
 			continue
 		}
 		field := typeutil.GetField(r.schema, info.GetFieldID())
 		if field != nil && typeutil.IsVectorType(field.GetDataType()) {
 			if strict {
-				return nil, merr.WrapErrParameterInvalidMsg("%s names vector index %q; only scalar indexes are supported", IndexHintsKey, name)
+				return nil, nil, merr.WrapErrParameterInvalidMsg("%s names vector index %q; only scalar indexes are supported", IndexHintsKey, name)
 			}
 			mlog.RatedWarn(ctx, 10, "index hint ignored: vector index is not supported",
 				mlog.FieldCollectionID(collectionID),
 				mlog.String("index_name", name))
+			specs = append(specs, explain.HintSpec{
+				IndexName:     name,
+				IgnoredReason: "vector_index",
+			})
 			continue
 		}
 		if visible, _ := common.IsIndexVisible(info.GetIndexParams()...); !visible {
 			if strict {
-				return nil, merr.WrapErrParameterInvalidMsg("%s names invisible index %q", IndexHintsKey, name)
+				return nil, nil, merr.WrapErrParameterInvalidMsg("%s names invisible index %q", IndexHintsKey, name)
 			}
 			mlog.RatedWarn(ctx, 10, "index hint ignored: index is not visible",
 				mlog.FieldCollectionID(collectionID),
 				mlog.String("index_name", name))
+			specs = append(specs, explain.HintSpec{
+				IndexName:     name,
+				IgnoredReason: "invisible_index",
+			})
 			continue
 		}
 		isJSON := field != nil && field.GetDataType() == schemapb.DataType_JSON
@@ -359,8 +388,12 @@ func (r *hintResolver) resolveItems(
 			jsonPath: jsonPath,
 			isJSON:   isJSON,
 		})
+		specs = append(specs, explain.HintSpec{
+			IndexName: name,
+			IndexID:   info.GetIndexID(),
+		})
 	}
-	return items, nil
+	return items, specs, nil
 }
 
 func (r *hintResolver) apply(
@@ -372,27 +405,45 @@ func (r *hintResolver) apply(
 	strict bool,
 	checkReferenced bool,
 ) error {
+	r.explainHints = nil
 	if len(names) == 0 || plan == nil {
 		return nil
 	}
-	items, err := r.resolveItems(ctx, node, collectionID, names, strict)
-	if err != nil || len(items) == 0 {
+	items, specs, err := r.resolveItems(ctx, node, collectionID, names, strict)
+	if err != nil {
 		return err
 	}
+	if len(items) == 0 {
+		r.explainHints = specs
+		return nil
+	}
+	cols := planparserv2.CollectPlanFilterColumns(plan)
 	if strict && checkReferenced {
-		if err := checkStrictHintTargetsReferenced(items, planparserv2.CollectPlanFilterColumns(plan)); err != nil {
+		if err := checkStrictHintTargetsReferenced(items, cols); err != nil {
 			return err
 		}
 	}
-
 	hints := make([]*planpb.IndexHint, len(items))
-	for i, item := range items {
-		hints[i] = &planpb.IndexHint{
+	itemIdx := 0
+	for i := range specs {
+		if specs[i].IgnoredReason != "" {
+			continue
+		}
+		item := items[itemIdx]
+		itemIdx++
+		if !slices.ContainsFunc(cols, func(col planparserv2.ReferencedColumn) bool {
+			return hintMatchesReferencedColumn(item, col)
+		}) {
+			specs[i].IgnoredReason = "unreferenced"
+		}
+		hints[itemIdx-1] = &planpb.IndexHint{
 			FieldId:   item.fieldID,
 			IndexId:   item.indexID,
 			IndexName: item.name,
 		}
 	}
+	r.explainHints = specs
+
 	if plan.GetPlanOptions() == nil {
 		plan.PlanOptions = &planpb.PlanOption{}
 	}
@@ -419,6 +470,7 @@ func (r *hintResolver) applyHybridSubSearch(
 	sub parsedIndexHint,
 	filterHint string,
 ) error {
+	r.explainHints = nil
 	hintNames, hintStrict := mergeIndexHint(outer, sub)
 	if hintStrict && len(hintNames) == 0 {
 		return merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
@@ -453,13 +505,13 @@ func (r *hintResolver) validateHybridOuterInherited(
 		if len(outer.names) > 0 {
 			// Validate outer index names even when every sub-request overrides
 			// the outer hint so typos in strict outer hints are still caught.
-			if _, err := r.resolveItems(ctx, node, collectionID, outer.names, outer.strict); err != nil {
+			if _, _, err := r.resolveItems(ctx, node, collectionID, outer.names, outer.strict); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	outerResolvedHints, err := r.resolveItems(ctx, node, collectionID, outer.names, true)
+	outerResolvedHints, _, err := r.resolveItems(ctx, node, collectionID, outer.names, true)
 	if err != nil {
 		return err
 	}
@@ -478,14 +530,9 @@ func hintMatchesReferencedColumn(item resolvedHintItem, col planparserv2.Referen
 
 func checkStrictHintTargetsReferenced(items []resolvedHintItem, cols []planparserv2.ReferencedColumn) error {
 	for _, item := range items {
-		matched := false
-		for _, col := range cols {
-			if hintMatchesReferencedColumn(item, col) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !slices.ContainsFunc(cols, func(col planparserv2.ReferencedColumn) bool {
+			return hintMatchesReferencedColumn(item, col)
+		}) {
 			return merr.WrapErrParameterInvalidMsg(
 				"%s index %q (strict mode) targets a field or JSON path not referenced in filter expression",
 				IndexHintsKey, item.name)
@@ -504,17 +551,33 @@ func applyIndexHint(
 	plan *planpb.PlanNode,
 	params []*commonpb.KeyValuePair,
 ) error {
+	_, err := applyQueryIndexHint(ctx, node, collectionID, schema, plan, params)
+	return err
+}
+
+func applyQueryIndexHint(
+	ctx context.Context,
+	node taskmodel.TaskNode,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+	plan *planpb.PlanNode,
+	params []*commonpb.KeyValuePair,
+) (*hintResolver, error) {
 	names, strict, err := indexHintNames(params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strict && len(names) == 0 {
-		return merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
+		return nil, merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
 	}
 	if len(names) == 0 || plan == nil {
-		return nil
+		return nil, nil
 	}
-	return newHintResolver(schema).apply(ctx, node, collectionID, plan, names, strict, true)
+	r := newHintResolver(schema)
+	if err := r.apply(ctx, node, collectionID, plan, names, strict, true); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func applySearchIndexHint(
@@ -525,21 +588,25 @@ func applySearchIndexHint(
 	plan *planpb.PlanNode,
 	params []*commonpb.KeyValuePair,
 	filterHint string,
-) error {
+) (*hintResolver, error) {
 	names, strict, err := indexHintNames(params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strict && len(names) == 0 {
-		return merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
+		return nil, merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
 	}
 	if len(names) > 0 {
 		if err := validateIndexHintFilterCompatibility(filterHint); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(names) == 0 || plan == nil {
-		return nil
+		return nil, nil
 	}
-	return newHintResolver(schema).apply(ctx, node, collectionID, plan, names, strict, true)
+	r := newHintResolver(schema)
+	if err := r.apply(ctx, node, collectionID, plan, names, strict, true); err != nil {
+		return nil, err
+	}
+	return r, nil
 }

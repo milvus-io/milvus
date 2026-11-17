@@ -40,12 +40,11 @@ namespace exec {
 
 void
 PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto* input = context.get_offset_input();
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     tracer::AutoSpan span("PhyNullExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput(input != nullptr);
     if (expr_->column_.element_level_) {
         result = ExecElementLevelNull(input);
         return;
@@ -119,7 +118,7 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-std::optional<ExprIndexRequirement>
+IndexRequirementResult
 PhyNullExpr::GetIndexRequirement() const {
     // A field without null values/elements produces a constant result without
     // touching raw data or pinning an index. Non-element-level ARRAY stays on
@@ -133,7 +132,8 @@ PhyNullExpr::GetIndexRequirement() const {
         expr_->column_.data_type_ == DataType::JSON ||
         (!expr_->column_.element_level_ &&
          expr_->column_.data_type_ == DataType::ARRAY)) {
-        return std::nullopt;
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
@@ -149,12 +149,13 @@ PhyNullExpr::DetermineExecPath() {
                                          ? !is_element_nullable_
                                          : !expr_->column_.nullable_;
     if (schema_not_nullable) {
-        is_constant_folded_ = true;
+        SetSchemaNotNullable();
         exec_path_ = ExprExecPath::RawData;
         return;
     }
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
+        decline_reason_ = req.decline_reason;
         exec_path_ = ExprExecPath::RawData;
         return;
     }
@@ -251,6 +252,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                offsets.size(),
                                                TargetBitmapView(valid_res),
                                                snapshot_);
+        RecordRawScan(static_cast<int64_t>(offsets.size()));
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -263,6 +265,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          batch_size,
                                          TargetBitmapView(valid_res),
                                          snapshot_);
+    RecordRawScan(batch_size);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }

@@ -30,10 +30,13 @@
 #include "common/protobuf_utils.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
+#include "pb/explain.pb.h"
 #include "pb/plan.pb.h"
 #include "rescores/Scorer.h"
 
 namespace milvus {
+using ExplainOp = proto::explain::ExplainOp;
+
 namespace plan {
 
 typedef std::string PlanNodeId;
@@ -66,6 +69,11 @@ class PlanNode {
 
     virtual std::string_view
     name() const = 0;
+
+    virtual ExplainOp
+    explain_op() const noexcept {
+        return proto::explain::EXPLAIN_OP_UNKNOWN;
+    }
 
     virtual expr::ExprInfo
     GatherInfo() const {
@@ -120,6 +128,11 @@ class FilterBitsNode : public PlanNode {
     std::string_view
     name() const override {
         return "FilterBits";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_FILTER;
     }
 
     std::string
@@ -183,6 +196,11 @@ class ElementFilterBitsNode : public PlanNode {
         return "ElementFilterBits";
     }
 
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_ELEMENT_FILTER;
+    }
+
     std::string
     ToString() const override {
         return fmt::format(
@@ -233,6 +251,11 @@ class ProjectNode : public PlanNode {
         return "ProjectNode";
     }
 
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_PROJECT;
+    }
+
     std::string
     ToString() const override {
         return fmt::format("ProjectNode:\n\t[source node:{}]",
@@ -272,6 +295,11 @@ class MvccNode : public PlanNode {
         return "MvccNode";
     }
 
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_MVCC;
+    }
+
     std::string
     ToString() const override {
         return fmt::format("MvccNode:[source_node:{}]", SourceToString());
@@ -303,6 +331,11 @@ class RandomSampleNode : public PlanNode {
     std::string_view
     name() const override {
         return "RandomSampleNode";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_RANDOM_SAMPLE;
     }
 
     std::string
@@ -343,6 +376,11 @@ class VectorSearchNode : public PlanNode {
         return "VectorSearchNode";
     }
 
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_VECTOR_SEARCH;
+    }
+
     std::string
     ToString() const override {
         return fmt::format("VectorSearchNode:[source_node:{}]",
@@ -374,6 +412,11 @@ class SearchGroupByNode : public PlanNode {
     std::string_view
     name() const override {
         return "SearchGroupByNode";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_GROUP_BY;
     }
 
     std::string
@@ -424,6 +467,11 @@ class RescoresNode : public PlanNode {
     std::string_view
     name() const override {
         return "RescoresNode";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_RESCORE;
     }
 
     std::string
@@ -479,6 +527,11 @@ class AggregationNode : public PlanNode {
     std::string_view
     name() const override {
         return "agg";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_AGGREGATION;
     }
 
     const std::vector<expr::FieldAccessTypeExprPtr>&
@@ -571,6 +624,11 @@ class OrderByNode : public PlanNode {
     std::string_view
     name() const override {
         return "OrderBy";
+    }
+
+    ExplainOp
+    explain_op() const noexcept override {
+        return proto::explain::EXPLAIN_OP_ORDER_BY;
     }
 
     std::string

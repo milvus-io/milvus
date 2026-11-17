@@ -19,6 +19,7 @@
 #include <folly/ScopeGuard.h>
 #include <algorithm>
 #include <cassert>
+#include <optional>
 
 #include "LikeConjunctExpr.h"
 #include "RawExprCacheAdapter.h"
@@ -88,6 +89,9 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         "PhyConjunctFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("is_and", is_and_);
 
+    auto* explain = context.get_exec_context() == nullptr
+                        ? nullptr
+                        : context.get_exec_context()->get_explain().get();
     EvalCtx::BitmapInput inherited_bitmap;
 #ifndef NDEBUG
     std::optional<TargetBitmap> borrowed_snapshot;
@@ -120,6 +124,10 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // instance's offset mode is fixed for its lifetime, so no later
         // call could have used the batch path anyway.)
         std::vector<std::shared_ptr<PhyUnaryRangeFilterExpr>> ngram_exprs;
+        // The fused batch path evaluates eligible LIKE leaves through a shared
+        // Phase 1 candidate bitmap and refines survivors sequentially in
+        // Phase 2 per batch, attributing funnel row counts without disabling
+        // fusion when explain is active.
         if (!has_input_offset) {
             for (size_t idx : like_indices_) {
                 auto input = inputs_[idx];
@@ -190,7 +198,7 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
 
         VectorPtr input_result;
-        inputs_[idx]->Eval(context, input_result);
+        EvalChildWithExplain(inputs_[idx], context, input_result, explain);
 #ifndef NDEBUG
         if (borrowed_snapshot) {
             auto parent = GetColumnVector(result);

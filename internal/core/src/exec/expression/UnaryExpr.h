@@ -986,7 +986,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     bool
     ConsumesBitmapInput() const override;
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void
