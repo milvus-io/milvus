@@ -240,7 +240,8 @@ class ITypeExpr {
     ITypeExpr(const ITypeExpr& other)
         : type_(other.type_),
           inputs_(other.inputs_),
-          result_cache_allowed_(other.result_cache_allowed_) {
+          result_cache_allowed_(other.result_cache_allowed_),
+          index_hints_allowed_(other.index_hints_allowed_) {
     }
 
     virtual ~ITypeExpr() = default;
@@ -286,6 +287,18 @@ class ITypeExpr {
         return result_cache_allowed_;
     }
 
+    // Opt internal predicates (TTL, namespace isolation) out of query-level
+    // index_hints and strict hint enforcement across their subtree.
+    void
+    SetIndexHintsAllowed(bool allowed) {
+        index_hints_allowed_ = allowed;
+    }
+
+    bool
+    IsIndexHintsAllowed() const {
+        return index_hints_allowed_;
+    }
+
     const std::vector<std::shared_ptr<const ITypeExpr>>&
     inputs() {
         return inputs_;
@@ -298,6 +311,7 @@ class ITypeExpr {
     DataType type_;
     std::vector<std::shared_ptr<const ITypeExpr>> inputs_;
     bool result_cache_allowed_{true};
+    bool index_hints_allowed_{true};
     mutable std::once_flag signature_once_;
     mutable ExprCacheSignature signature_;
 };

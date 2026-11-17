@@ -133,6 +133,7 @@ type QueryTask struct {
 	usageBytes           int64
 	aggregationFieldMap  *agg.AggregationFieldMap
 	chMgr                channelmgr.ChannelsMgr
+	strictHintItems      map[int64]resolvedHintItem
 }
 
 // NewQueryTask constructs a query task. The retrieve request carries the
@@ -701,6 +702,11 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		collectExprTemplateFeatures(t.request.GetExprTemplateValues(), t.featureSink())
 		collectExecFeatureBits(t.plan, t.collectFeatures)
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+		t.strictHintItems, err = applyQueryStrictIndexHint(ctx, t.node, t.GetCollectionID(), schema.CollectionSchema, t.plan, t.request.GetQueryParams())
+		if err != nil {
+			return err
+		}
+		collectIndexHintFeatures(t.plan, t.featureSink())
 	}
 	// parse output fields names
 	originalOuputFields := t.request.GetOutputFields()
@@ -1112,6 +1118,14 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 	}
 	if err == nil {
 		t.executePath = path
+		return nil
+	}
+	var colSchema *schemapb.CollectionSchema
+	if t.schema != nil {
+		colSchema = t.schema.CollectionSchema
+	}
+	if translated, ok := translateStrictHintError(err, colSchema, t.strictHintItems); ok {
+		return translated
 	}
 	return err
 }

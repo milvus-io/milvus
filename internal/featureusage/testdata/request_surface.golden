@@ -1043,6 +1043,8 @@ field	milvus.proto.plan.GenericValue.bytes_val
 field	milvus.proto.plan.GenericValue.float_val
 field	milvus.proto.plan.GenericValue.int64_val
 field	milvus.proto.plan.GenericValue.string_val
+field	milvus.proto.plan.IndexHint.field_id
+field	milvus.proto.plan.IndexHint.index_id
 field	milvus.proto.plan.Interval.days
 field	milvus.proto.plan.Interval.hours
 field	milvus.proto.plan.Interval.minutes
@@ -1075,6 +1077,8 @@ field	milvus.proto.plan.PlanNode.scorers
 field	milvus.proto.plan.PlanNode.vector_anns
 field	milvus.proto.plan.PlanOption.collect_feature_bits
 field	milvus.proto.plan.PlanOption.expr_use_json_stats
+field	milvus.proto.plan.PlanOption.index_hint_strict
+field	milvus.proto.plan.PlanOption.index_hints
 field	milvus.proto.plan.QueryInfo.bm25_avgdl
 field	milvus.proto.plan.QueryInfo.group_by_field_id
 field	milvus.proto.plan.QueryInfo.group_by_field_ids

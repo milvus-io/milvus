@@ -162,26 +162,30 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
         }
         if (!entry->IsResolved() && entry->static_capability().has_value()) {
             const auto& sc = *entry->static_capability();
-            entries.push_back(IndexCapabilityEntry{key,
-                                                   registration.json_path,
-                                                   registration.json_cast_type,
-                                                   sc.family,
-                                                   sc.value_type,
-                                                   sc.caps,
-                                                   registration.params});
+            entries.push_back(
+                IndexCapabilityEntry{key,
+                                     registration.json_path,
+                                     registration.json_cast_type,
+                                     sc.family,
+                                     sc.value_type,
+                                     sc.caps,
+                                     registration.params,
+                                     registration.has_json_cast_function});
             continue;
         }
         const auto& resolved = entry->Resolve(op_ctx);
         if (resolved.index == nullptr) {
             continue;
         }
-        entries.push_back(IndexCapabilityEntry{key,
-                                               registration.json_path,
-                                               registration.json_cast_type,
-                                               resolved.family,
-                                               resolved.value_type,
-                                               resolved.caps,
-                                               registration.params});
+        entries.push_back(
+            IndexCapabilityEntry{key,
+                                 registration.json_path,
+                                 registration.json_cast_type,
+                                 resolved.family,
+                                 resolved.value_type,
+                                 resolved.caps,
+                                 registration.params,
+                                 registration.has_json_cast_function});
     }
     return FieldIndexCapability(field_id, std::move(entries));
 }

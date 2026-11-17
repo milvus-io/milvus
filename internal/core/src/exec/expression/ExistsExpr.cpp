@@ -94,8 +94,15 @@ PhyExistsFilterExpr::DetermineExecPath() {
     auto req = GetIndexRequirement();
     const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
     SelectAndCreateIndexReader(*req, [&]() {
-        return json_reader_ != nullptr &&
-               !json_reader_->CastTypesOf(pointer).empty();
+        if (json_reader_ == nullptr) {
+            decline_reason_ = DeclineReason::IndexUnusable;
+            return false;
+        }
+        if (json_reader_->CastTypesOf(pointer).empty()) {
+            decline_reason_ = DeclineReason::JsonPathNotCovered;
+            return false;
+        }
+        return true;
     });
 }
 
@@ -143,7 +150,7 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
-            [this]() { return CacheSignature(); },
+            [this]() { return this->MakeLeafCacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto pointer =
