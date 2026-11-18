@@ -100,6 +100,10 @@ type CollectionWorkLoad struct {
 	// read-only workload has failed, Execute cancels the others; a workload
 	// that writes keeps every channel running, see Execute.
 	ReadOnly bool
+
+	// CancelOnFailure stops sibling stream opens after a channel exhausts
+	// its retries. Successful opens must outlive Execute.
+	CancelOnFailure context.CancelCauseFunc
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -629,7 +633,9 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 	// then retry like any failed attempt.
 	wg, gCtx := errgroup.WithContext(ctx)
 	channelCtx := ctx
-	if workload.ReadOnly {
+	// Stream opens outlive Execute and cancel sibling shards via CancelOnFailure;
+	// errgroup.WithContext cancels gCtx as soon as wg.Wait returns, even on success.
+	if workload.ReadOnly && workload.CancelOnFailure == nil {
 		channelCtx = gCtx
 	}
 	var unknownOnce sync.Once
@@ -639,6 +645,9 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 			err := lb.ExecuteWithRetry(channelCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 				unknownOnce.Do(func() { unknownErr = err })
+			}
+			if err != nil && workload.CancelOnFailure != nil {
+				workload.CancelOnFailure(err)
 			}
 			return err
 		})
