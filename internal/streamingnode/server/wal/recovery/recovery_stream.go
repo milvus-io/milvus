@@ -39,7 +39,7 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 	rs := recoveryStreamBuilder.Build(BuildRecoveryStreamParam{
 		StartCheckpoint: r.checkpoint.MessageID,
 		RecoveryBarrier: lastTimeTickMessage,
-		StopAtWALSwitch: true,
+		StopAtWALSwitch: !r.writerBarrierObserved,
 	})
 	r.recoveryStream = rs
 	defer func() {
@@ -68,17 +68,11 @@ L:
 			// Filter after scanner ordering and transaction assembly so older txn
 			// fragments can still contribute to a commit beyond the checkpoint.
 			if msg.TimeTick() > recoveryTimeTick {
-				if msg.MessageType() == message.MessageTypeCreateSegment {
-					header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
-					if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
-						return nil, err
-					}
-				}
-				if err := r.observeMessage(ctx, msg); err != nil {
-					return nil, merr.Wrap(err, "failed to dispatch recovery message")
+				if err := r.observeRecoveryMessage(ctx, msg); err != nil {
+					return nil, err
 				}
 			}
-			if message.IsWALSwitch(msg) {
+			if !r.writerBarrierObserved && message.IsWALSwitch(msg) {
 				start, switchErr := message.WALSwitchStart(msg)
 				if switchErr != nil {
 					return nil, switchErr
@@ -133,6 +127,20 @@ L:
 	}
 	r.Logger().Info(context.TODO(), "recovery from wal stream done", logFields...)
 	return snapshot, nil
+}
+
+// observeRecoveryMessage validates replayed segment metadata before applying it.
+func (r *recoveryStorageImpl) observeRecoveryMessage(ctx context.Context, msg message.ImmutableMessage) error {
+	if msg.MessageType() == message.MessageTypeCreateSegment {
+		header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
+		if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
+			return err
+		}
+	}
+	if err := r.observeMessage(ctx, msg); err != nil {
+		return merr.Wrap(err, "failed to dispatch recovery message")
+	}
+	return nil
 }
 
 func (r *recoveryStorageImpl) buildInitialRecoverySnapshot() *RecoverySnapshot {

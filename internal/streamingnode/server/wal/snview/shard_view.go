@@ -411,8 +411,8 @@ func (s *snShardView) detachIfEmptyLocked() {
 // The catalog handles save vs delete based on the view's state.
 // Caller must hold s.mu.
 func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
-	persist := entry.sm.pendingPersist
-	if persist == nil {
+	persist := entry.sm.ConsumePersist()
+	if persist == nil || s.catalog == nil {
 		return true
 	}
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodePersistViewEvent{View: entry.View.QueryViewKey(), State: qviews.QueryViewState(persist.Meta.State)})

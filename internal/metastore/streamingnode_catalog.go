@@ -73,11 +73,9 @@ var ErrRecoveryWriterFenced = errors.New("recovery catalog writer fenced")
 // snapshot: absent sections mean "unchanged", and deletion is carried by
 // explicit Removed* sections, not by omission. See SaveRecoverySnapshot.
 type WALRecoverySnapshot struct {
-	// CreateOnly initializes the first published position with an absent-key CAS.
-	CreateOnly bool
-	// LegacyReplayAnchor pins the inclusive V1 seek before component batches and
-	// is removed atomically with the final V2 checkpoint. Only the migration sets it.
-	LegacyReplayAnchor *streamingpb.WALCheckpoint
+	// ExpectedCheckpoint guards a term claim against changes to the baseline,
+	// including control metadata that advanced without moving its TimeTick.
+	ExpectedCheckpoint *streamingpb.WALCheckpoint
 	// SegmentAssignments are the segment assignments to save; skipped if empty.
 	SegmentAssignments map[int64]*streamingpb.SegmentAssignmentMeta
 	// RemovedSegmentIDs are the segment assignments to remove; skipped if empty.
