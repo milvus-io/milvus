@@ -10,6 +10,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
@@ -838,10 +839,10 @@ func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
 	}).Build()
 	defer mockGetClusterChannels.UnPatch()
 
-	// UpdateReplicateConfiguration reads the latest assignment three times: once
-	// to fill the redacted connection tokens, once for the validation before the
-	// cluster resource key is acquired, and once for the validation after it.
-	// Only the third read must observe the configuration as already applied.
+	// UpdateReplicateConfiguration reads the latest assignment twice: once for
+	// the validation before the cluster resource key is acquired and once for
+	// the validation after it. Only the second read must observe the
+	// configuration as already applied.
 	callCount := 0
 	cfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
@@ -862,7 +863,7 @@ func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
 	b.EXPECT().Close().Return().Maybe()
 	b.EXPECT().GetLatestChannelAssignment().RunAndReturn(func() (*balancer.WatchChannelAssignmentsCallbackParam, error) {
 		callCount++
-		if callCount <= 2 {
+		if callCount <= 1 {
 			// Before the resource key: config is different (nil)
 			return &balancer.WatchChannelAssignmentsCallbackParam{
 				PChannelView: &channel.PChannelView{
@@ -1314,8 +1315,8 @@ func TestSecondValidateNonSameError(t *testing.T) {
 	}).Build()
 	defer mockGetClusterChannels.UnPatch()
 
-	// As above, the first two reads serve the token filling and the validation
-	// before the resource key is acquired; the failure belongs to the third.
+	// As above, the first read serves the validation before the resource key is
+	// acquired; the failure belongs to the second.
 	callCount := 0
 	b := mock_balancer.NewMockBalancer(t)
 	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
@@ -1326,7 +1327,7 @@ func TestSecondValidateNonSameError(t *testing.T) {
 	b.EXPECT().Close().Return().Maybe()
 	b.EXPECT().GetLatestChannelAssignment().RunAndReturn(func() (*balancer.WatchChannelAssignmentsCallbackParam, error) {
 		callCount++
-		if callCount <= 2 {
+		if callCount <= 1 {
 			return &balancer.WatchChannelAssignmentsCallbackParam{
 				PChannelView: &channel.PChannelView{
 					Channels: map[channel.ChannelID]*channel.PChannelMeta{
@@ -1481,4 +1482,421 @@ func useTestClusterPrefix(t *testing.T) {
 	prefix := &paramtable.Get().CommonCfg.ClusterPrefix
 	oldPrefix := prefix.SwapTempValue("by-dev")
 	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
+}
+
+// tokenFillClusters are the two clusters the token-filling tests share: the
+// current cluster, and a replication peer reachable at its own uri with a token
+// the caller is never given back.
+func tokenFillCluster(id, uri, token string) *commonpb.MilvusCluster {
+	return &commonpb.MilvusCluster{
+		ClusterId:       id,
+		Pchannels:       []string{id + "-1"},
+		ConnectionParam: &commonpb.ConnectionParam{Uri: uri, Token: token},
+	}
+}
+
+func tokenFillEdge(target string) *commonpb.CrossClusterTopology {
+	return &commonpb.CrossClusterTopology{SourceClusterId: "by-dev", TargetClusterId: target}
+}
+
+// runTokenFillUpdate drives UpdateReplicateConfiguration with the stored
+// configuration served per GetLatestChannelAssignment call (1-based, the last
+// entry repeats), and returns the configuration that reached the broadcast, if
+// any, together with the call's error.
+func runTokenFillUpdate(t *testing.T, snapshots []*commonpb.ReplicateConfiguration, incoming *commonpb.ReplicateConfiguration) (*commonpb.ReplicateConfiguration, error) {
+	resource.InitForTest()
+
+	mw := mock_streaming.NewMockWALAccesser(t)
+	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
+	streaming.SetWALForTest(mw)
+
+	broadcast.ResetBroadcaster()
+	snmanager.ResetStreamingNodeManager()
+
+	mockGetClusterChannels := mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{
+		Channels:       []string{"by-dev-1"},
+		ControlChannel: "by-dev-1_vcchan",
+	}).Build()
+	defer mockGetClusterChannels.UnPatch()
+
+	pchannelView := &channel.PChannelView{
+		Channels: map[channel.ChannelID]*channel.PChannelMeta{
+			{Name: "by-dev-1"}: channel.NewPChannelMeta("by-dev-1", types.AccessModeRW),
+		},
+	}
+
+	callCount := 0
+	b := mock_balancer.NewMockBalancer(t)
+	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}).Maybe()
+	b.EXPECT().Close().Return().Maybe()
+	b.EXPECT().GetLatestChannelAssignment().RunAndReturn(func() (*balancer.WatchChannelAssignmentsCallbackParam, error) {
+		callCount++
+		snapshot := snapshots[len(snapshots)-1]
+		if callCount <= len(snapshots) {
+			snapshot = snapshots[callCount-1]
+		}
+		return &balancer.WatchChannelAssignmentsCallbackParam{PChannelView: pchannelView, ReplicateConfiguration: snapshot}, nil
+	})
+	balance.Register(b)
+
+	var broadcasted *commonpb.ReplicateConfiguration
+	mba := mock_broadcaster.NewMockBroadcastAPI(t)
+	mba.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		broadcasted = message.MustAsBroadcastAlterReplicateConfigMessageV2(msg).Header().GetReplicateConfiguration()
+		return &types.BroadcastAppendResult{BroadcastID: 1}, nil
+	}).Maybe()
+	mba.EXPECT().Close().Return().Maybe()
+
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(mba, nil).Maybe()
+	mb.EXPECT().Close().Return().Maybe()
+	broadcast.Register(mb)
+
+	as := NewAssignmentService()
+	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
+		Configuration: incoming,
+	})
+	return broadcasted, err
+}
+
+func tokenOf(cfg *commonpb.ReplicateConfiguration, clusterID string) (string, bool) {
+	for _, cluster := range cfg.GetClusters() {
+		if cluster.GetClusterId() == clusterID {
+			return cluster.GetConnectionParam().GetToken(), true
+		}
+	}
+	return "", false
+}
+
+func TestUpdateReplicateConfigTokenFillUsesValidationSnapshot(t *testing.T) {
+	// A cluster removed between the token filling and the validation must not be
+	// re-addable with the token it used to hold. The connection-parameter
+	// consistency check only covers clusters present in the current
+	// configuration, so a token taken from an older snapshot than the one the
+	// validation reads would be bound to a uri nobody checked.
+	//
+	// The stored configuration replicates to "peer". The caller re-adds "peer"
+	// under a uri it controls, with the token redacted as every read hands it
+	// back. The first read, inside the validation that runs before the cluster
+	// resource key is acquired, still sees "peer"; filling and validating from
+	// that same snapshot catches the uri change right there, so no later read
+	// happens and nothing is broadcast.
+	withPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+			tokenFillCluster("peer", "http://peer:19530", "peer-secret"),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+	withoutPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+		},
+	}
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", ""),
+			tokenFillCluster("peer", "http://elsewhere:19530", ""),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withPeer, withoutPeer}, incoming)
+
+	// Whatever the outcome, the token of the removed cluster must not reach a uri
+	// no consistency check ever saw.
+	for _, cluster := range broadcasted.GetClusters() {
+		assert.NotEqual(t, "peer-secret", cluster.GetConnectionParam().GetToken(),
+			"stored token broadcast under uri %s", cluster.GetConnectionParam().GetUri())
+	}
+	// The uri change is caught, because the filling and the validation agree on
+	// which configuration is current. Filling before the first read instead let
+	// this through and broadcast "peer-secret" bound to the new uri.
+	assert.Nil(t, broadcasted)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "connection_param.uri cannot be changed")
+	}
+}
+
+func TestUpdateReplicateConfigTokenFillLeavesUnknownClusterEmpty(t *testing.T) {
+	// "peer" is in no stored snapshot, so there is no token to fill: it is a new
+	// cluster, accepted with the empty token the caller sent, while the current
+	// cluster's own redacted token is filled from the snapshot.
+	withoutPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+		},
+	}
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", ""),
+			tokenFillCluster("peer", "http://peer:19530", ""),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withoutPeer}, incoming)
+
+	assert.NoError(t, err)
+	if assert.NotNil(t, broadcasted) {
+		token, ok := tokenOf(broadcasted, "by-dev")
+		assert.True(t, ok)
+		assert.Equal(t, "by-dev", token)
+		token, ok = tokenOf(broadcasted, "peer")
+		assert.True(t, ok)
+		assert.Empty(t, token)
+	}
+}
+
+func TestUpdateReplicateConfigTokenFillDropsTokenOfClusterRemovedUnderKey(t *testing.T) {
+	// The first read still has "peer" at an unchanged uri, so the validation
+	// before the resource key fills "peer-secret" and passes. A concurrent
+	// update then removes "peer", and the validation under the key reads a
+	// snapshot without it. That validation fills from its own snapshot, so the
+	// broadcast carries "peer" as a new cluster with an empty token, not the
+	// token the earlier snapshot held.
+	withPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+			tokenFillCluster("peer", "http://peer:19530", "peer-secret"),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer")},
+	}
+	withoutPeer := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", "by-dev"),
+		},
+	}
+	// Adding "third" keeps the request different from the stored configuration,
+	// so neither validation short-circuits as "same".
+	incoming := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			tokenFillCluster("by-dev", "http://test:19530", ""),
+			tokenFillCluster("peer", "http://peer:19530", ""),
+			tokenFillCluster("third", "http://third:19530", ""),
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{tokenFillEdge("peer"), tokenFillEdge("third")},
+	}
+
+	broadcasted, err := runTokenFillUpdate(t, []*commonpb.ReplicateConfiguration{withPeer, withoutPeer}, incoming)
+
+	assert.NoError(t, err)
+	if assert.NotNil(t, broadcasted) {
+		token, ok := tokenOf(broadcasted, "by-dev")
+		assert.True(t, ok)
+		assert.Equal(t, "by-dev", token)
+		token, ok = tokenOf(broadcasted, "peer")
+		assert.True(t, ok)
+		assert.Empty(t, token, "token of a cluster the validated snapshot no longer holds")
+		token, ok = tokenOf(broadcasted, "third")
+		assert.True(t, ok)
+		assert.Empty(t, token)
+	}
+}
+
+func TestUpdateReplicateConfigSecondaryWaitMatchesRedactedTokens(t *testing.T) {
+	topology := []*commonpb.CrossClusterTopology{{SourceClusterId: "test2", TargetClusterId: "by-dev"}}
+	b, mb := setupUpdateReplicateConfigTest(t, nil)
+	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(nil, broadcaster.ErrNotPrimary)
+	// The balancer pushes the replicated configuration once and then blocks, as
+	// the real one does, until the callback ends the watch or the context ends.
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).Unset()
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+		if err := cb(balancer.WatchChannelAssignmentsCallbackParam{ReplicateConfiguration: storedTestConfig(topology)}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	as := NewAssignmentService()
+	_, err := as.UpdateReplicateConfiguration(ctx, &streamingpb.UpdateReplicateConfigurationRequest{
+		Configuration: redactedTestConfig(topology),
+	})
+	assert.NoError(t, err)
+}
+
+// A token the caller did supply is not redacted and must match. A cluster that
+// has never stored its peers cannot reject the mismatch during validation, so
+// the wait is the only place left that can tell the caller the configuration
+// stored cluster-wide is not the one it sent.
+func TestUpdateReplicateConfigSecondaryWaitKeepsSuppliedToken(t *testing.T) {
+	topology := []*commonpb.CrossClusterTopology{{SourceClusterId: "test2", TargetClusterId: "by-dev"}}
+	b, mb := setupUpdateReplicateConfigTest(t, nil)
+	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(nil, broadcaster.ErrNotPrimary)
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).Unset()
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+		if err := cb(balancer.WatchChannelAssignmentsCallbackParam{ReplicateConfiguration: storedTestConfig(topology)}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	incoming := redactedTestConfig(topology)
+	incoming.Clusters[1].ConnectionParam.Token = "another-token"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	as := NewAssignmentService()
+	_, err := as.UpdateReplicateConfiguration(ctx, &streamingpb.UpdateReplicateConfigurationRequest{
+		Configuration: incoming,
+	})
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestUpdateReplicateConfigBroadcastCarriesStoredTokens(t *testing.T) {
+	stored := storedTestConfig([]*commonpb.CrossClusterTopology{{SourceClusterId: "by-dev", TargetClusterId: "test2"}})
+	_, mb := setupUpdateReplicateConfigTest(t, stored)
+
+	var broadcasted message.BroadcastMutableMessage
+	mba := mock_broadcaster.NewMockBroadcastAPI(t)
+	mba.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		broadcasted = msg
+		return &types.BroadcastAppendResult{}, nil
+	})
+	mba.EXPECT().Close().Return().Maybe()
+	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(mba, nil)
+
+	as := NewAssignmentService()
+	// Same clusters, redacted tokens, reversed edge: a topology change read back
+	// from the cluster and written again.
+	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
+		Configuration: redactedTestConfig([]*commonpb.CrossClusterTopology{{SourceClusterId: "test2", TargetClusterId: "by-dev"}}),
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, broadcasted)
+
+	alterMsg, err := message.AsMutableAlterReplicateConfigMessageV2(broadcasted)
+	assert.NoError(t, err)
+	tokens := map[string]string{}
+	for _, cluster := range alterMsg.Header().GetReplicateConfiguration().GetClusters() {
+		tokens[cluster.GetClusterId()] = cluster.GetConnectionParam().GetToken()
+	}
+	assert.Equal(t, map[string]string{"by-dev": "by-dev", "test2": "test2"}, tokens)
+}
+
+func TestUpdateReplicateConfigFillAndValidateSameSnapshot(t *testing.T) {
+	twoClusters := storedTestConfig([]*commonpb.CrossClusterTopology{{SourceClusterId: "test2", TargetClusterId: "by-dev"}})
+	threeClusters := storedTestConfig([]*commonpb.CrossClusterTopology{
+		{SourceClusterId: "test2", TargetClusterId: "by-dev"},
+		{SourceClusterId: "test2", TargetClusterId: "test3"},
+	})
+	threeClusters.Clusters = append(threeClusters.Clusters, &commonpb.MilvusCluster{
+		ClusterId: "test3", Pchannels: []string{"test3"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test3:19530", Token: "test3"},
+	})
+	incoming := proto.Clone(threeClusters).(*commonpb.ReplicateConfiguration)
+	for _, cluster := range incoming.GetClusters() {
+		cluster.ConnectionParam.Token = ""
+	}
+
+	b, mb := setupUpdateReplicateConfigTest(t, nil)
+	// The first read still sees the two-cluster configuration; CDC applies the
+	// three-cluster one right after it.
+	reads := 0
+	b.EXPECT().GetLatestChannelAssignment().Unset()
+	b.EXPECT().GetLatestChannelAssignment().RunAndReturn(func() (*balancer.WatchChannelAssignmentsCallbackParam, error) {
+		reads++
+		stored := twoClusters
+		if reads > 1 {
+			stored = threeClusters
+		}
+		return &balancer.WatchChannelAssignmentsCallbackParam{
+			PChannelView: &channel.PChannelView{
+				Channels: map[channel.ChannelID]*channel.PChannelMeta{
+					{Name: "by-dev-1"}: channel.NewPChannelMeta("by-dev-1", types.AccessModeRW),
+				},
+			},
+			ReplicateConfiguration: stored,
+		}, nil
+	})
+	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(nil, broadcaster.ErrNotPrimary)
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).Unset()
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+		if err := cb(balancer.WatchChannelAssignmentsCallbackParam{ReplicateConfiguration: threeClusters}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	as := NewAssignmentService()
+	_, err := as.UpdateReplicateConfiguration(ctx, &streamingpb.UpdateReplicateConfigurationRequest{Configuration: incoming})
+	assert.NoError(t, err)
+
+	// And when the newer configuration is already stored at the first read, the
+	// request is recognized as applied: every token, including the added
+	// cluster's, is filled from that read.
+	reads = 1
+	_, err = as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{Configuration: incoming})
+	assert.NoError(t, err)
+}
+
+func setupUpdateReplicateConfigTest(t *testing.T, stored *commonpb.ReplicateConfiguration) (*mock_balancer.MockBalancer, *mock_broadcaster.MockBroadcaster) {
+	resource.InitForTest()
+
+	mw := mock_streaming.NewMockWALAccesser(t)
+	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
+	streaming.SetWALForTest(mw)
+
+	broadcast.ResetBroadcaster()
+	snmanager.ResetStreamingNodeManager()
+
+	mockGetClusterChannels := mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{
+		Channels:       []string{"by-dev-1"},
+		ControlChannel: "by-dev-1_vcchan",
+	}).Build()
+	t.Cleanup(func() { mockGetClusterChannels.UnPatch() })
+
+	b := mock_balancer.NewMockBalancer(t)
+	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
+	// The streaming node manager watches the assignments as soon as the balancer
+	// is registered; a test that needs the watch to push something replaces this.
+	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}).Maybe()
+	b.EXPECT().Close().Return().Maybe()
+	b.EXPECT().GetLatestChannelAssignment().Return(&balancer.WatchChannelAssignmentsCallbackParam{
+		PChannelView: &channel.PChannelView{
+			Channels: map[channel.ChannelID]*channel.PChannelMeta{
+				{Name: "by-dev-1"}: channel.NewPChannelMeta("by-dev-1", types.AccessModeRW),
+			},
+		},
+		ReplicateConfiguration: stored,
+	}, nil).Maybe()
+	balance.Register(b)
+
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().Close().Return().Maybe()
+	broadcast.Register(mb)
+	return b, mb
+}
+
+func storedTestConfig(topology []*commonpb.CrossClusterTopology) *commonpb.ReplicateConfiguration {
+	return &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: "by-dev"}},
+			{ClusterId: "test2", Pchannels: []string{"test2"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test2:19530", Token: "test2"}},
+		},
+		CrossClusterTopology: topology,
+	}
+}
+
+func redactedTestConfig(topology []*commonpb.CrossClusterTopology) *commonpb.ReplicateConfiguration {
+	return &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530"}},
+			{ClusterId: "test2", Pchannels: []string{"test2"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test2:19530"}},
+		},
+		CrossClusterTopology: topology,
+	}
 }
