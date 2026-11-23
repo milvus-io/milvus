@@ -262,7 +262,7 @@ func (s *WriteSuite) TestRowWriteRetriesWithNewStructField() {
 		{"Upsert/known_child", true, false},
 	} {
 		s.Run(tc.name, func() {
-			s.client.collCache.collections.Insert(collName,
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
 				&entity.Collection{Name: collName, Schema: stale, UpdateTimestamp: staleTS})
 			s.resetMock()
 			s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
@@ -351,7 +351,7 @@ func (s *WriteSuite) TestUpsertRejectsStructSubFieldReplaceWithoutRetry() {
 	} {
 		s.Run(tc.name, func() {
 			s.resetMock()
-			s.client.collCache.collections.Insert(collName,
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
 				&entity.Collection{Name: collName, Schema: schema, UpdateTimestamp: 10})
 
 			_, err := s.client.Upsert(context.Background(), tc.opt)
@@ -399,7 +399,7 @@ func (s *WriteSuite) TestWriteRejectsMixedRowAndColumnOptionsWithoutRetry() {
 	} {
 		s.Run(tc.name, func() {
 			s.resetMock()
-			s.client.collCache.collections.Insert(collName,
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
 				&entity.Collection{Name: collName, Schema: schema, UpdateTimestamp: 10})
 
 			opt := NewRowBasedInsertOption(collName, map[string]any{})

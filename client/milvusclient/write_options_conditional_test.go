@@ -208,7 +208,7 @@ func TestConditionalWriteClient(t *testing.T) {
 	coll := buildConditionalUpsertTestCollection()
 	c := &Client{
 		service:   &service{},
-		collCache: NewCollectionCache(func(context.Context, string) (*entity.Collection, error) { return coll, nil }),
+		collCache: newCollectionCache(func(_ context.Context, _, _ string) (*entity.Collection, error) { return coll, nil }),
 	}
 	ctx := context.Background()
 	opt := NewColumnBasedInsertOption(coll.Name).
