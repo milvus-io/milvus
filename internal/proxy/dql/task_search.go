@@ -1399,12 +1399,14 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
 		StatsClass:     "search/" + t.ConsistencyLevel.String(),
-		Hedgeable:      true,
 	}
 	cfg := &paramtable.Get().ProxyCfg
 	if cfg.EnableReduceStream.GetAsBool() && t.supportsStreamingReduce() {
 		return t.executeSearchStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
 	}
+	// Only the unary callback publishes through shardclient.CommitAttempt and
+	// completes before LBPolicyImpl.Execute's errgroup cancels its derived ctx.
+	workload.Hedgeable = true
 	workload.ReadOnly = true
 	return t.executeSearch(ctx, workload)
 }
