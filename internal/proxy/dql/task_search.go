@@ -978,7 +978,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			plan.DynamicFields = t.userDynamicFields
 		}
 		t.retainRerankDynamicFields(plan)
-		plan.QuerynodeFunctionChains = querynodeFunctionChains
+		t.attachQueryNodeFunctionChains(plan, querynodeFunctionChains)
 
 		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
 		if err != nil {
@@ -1338,7 +1338,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 	}
 	t.retainRerankDynamicFields(plan)
-	plan.QuerynodeFunctionChains = querynodeFunctionChains
+	t.attachQueryNodeFunctionChains(plan, querynodeFunctionChains)
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
 	// segcore sees the derived topK / groupSize and plural GroupByFieldIds.
@@ -1449,6 +1449,19 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
 
 	return nil
+}
+
+// attachQueryNodeFunctionChains forwards the timezone only to plans with
+// L0/L1 chains. Hybrid sub-searches make this decision independently.
+func (t *SearchTask) attachQueryNodeFunctionChains(plan *planpb.PlanNode, chains []*schemapb.FunctionChain) {
+	if len(chains) == 0 {
+		return
+	}
+	plan.QuerynodeFunctionChains = chains
+	if plan.PlanOptions == nil {
+		plan.PlanOptions = &planpb.PlanOption{}
+	}
+	plan.PlanOptions.ResolvedTimezone = t.resolvedTimezoneStr
 }
 
 // retainRerankDynamicFields keeps hidden L2 inputs in the materialized dynamic

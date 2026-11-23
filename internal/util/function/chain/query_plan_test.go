@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -87,6 +88,10 @@ func TestPrepareQueryChainRejectsInvalidStructure(t *testing.T) {
 		},
 		"missing input": func(p *schemapb.FunctionChain, _ *schemapb.CollectionSchema) { p.Ops[0].Inputs = nil },
 		"unknown input": func(p *schemapb.FunctionChain, _ *schemapb.CollectionSchema) { p.Ops[0].Inputs[0] = "missing" },
+		// Keep the input Text so the type check alone cannot hide this regression.
+		"system field ID": func(_ *schemapb.FunctionChain, s *schemapb.CollectionSchema) {
+			s.Fields[1].FieldID = common.TimeStampField
+		},
 		"unknown type": func(_ *schemapb.FunctionChain, s *schemapb.CollectionSchema) {
 			s.Fields[1].DataType = schemapb.DataType_JSON
 		},
