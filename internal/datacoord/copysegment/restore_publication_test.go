@@ -361,7 +361,7 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			}
 			copyFiles := func(removeBeforeCopy string) (*datapb.CopySegmentResult, []string, error) {
 				copier := restoreLocalIndexCopier{LocalChunkManager: cm, removeBeforeCopy: removeBeforeCopy}
-				return importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, copier, "", "",
+				return importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
 					request.GetSources()[0], target, nil)
 			}
 			_, _, err = copyFiles(dataFile)
