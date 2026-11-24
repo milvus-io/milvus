@@ -62,6 +62,7 @@ func NewXGBoostExpr(modelResource string, output string, cache *xgboostModelCach
 			types.StageL0Rerank,
 			types.StageL1Rerank,
 			types.StageL2Rerank,
+			types.StagePostProcess,
 		}),
 		modelResource: modelResource,
 		output:        output,

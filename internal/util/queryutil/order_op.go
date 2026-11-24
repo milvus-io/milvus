@@ -265,47 +265,5 @@ func compareFieldDataRows(left *schemapb.FieldData, leftIndex int, right *schema
 
 // reorderResult reorders result rows by given indices.
 func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults, indices []int) (*internalpb.RetrieveResults, error) {
-	var computed []*schemapb.FieldData
-	if result.GetComputedResults() != nil {
-		refs := make([]rowRef, len(indices))
-		for i, index := range indices {
-			refs[i] = rowRef{rowIdx: int64(index)}
-		}
-		var err error
-		computed, err = selectComputedResults([]*internalpb.RetrieveResults{result}, refs)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	newResult := &internalpb.RetrieveResults{
-		ComputedResults: computed,
-		FieldsData:      make([]*schemapb.FieldData, len(result.GetFieldsData())),
-	}
-
-	if result.GetIds() != nil {
-		newResult.Ids = sliceIDs(result.GetIds(), indices)
-	}
-
-	for i, fd := range result.GetFieldsData() {
-		sliced, err := sliceFieldData(fd, indices)
-		if err != nil {
-			return nil, err
-		}
-		newResult.FieldsData[i] = sliced
-	}
-
-	// Propagate element-level metadata (defensive: ORDER BY and element-level
-	// are currently mutually exclusive, but this prevents silent data loss
-	// if the two features overlap in the future).
-	newResult.ElementLevel = result.GetElementLevel()
-	if len(result.GetElementIndices()) > 0 {
-		newElemIndices := make([]*internalpb.ElementIndices, len(indices))
-		for i, idx := range indices {
-			newElemIndices[i] = result.GetElementIndices()[idx]
-		}
-		newResult.ElementIndices = newElemIndices
-	}
-
-	return newResult, nil
+	return SelectRetrieveResultsRows(result, indices)
 }

@@ -20,6 +20,7 @@ package chain
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/arrowconv"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -569,6 +571,18 @@ func importFieldDataWithName(builder *DataFrameBuilder, fieldData *schemapb.Fiel
 		}
 		chunks = importChunkedBatch(data, offsets, getValidSlice, array.NewStringBuilder, alloc)
 
+	case schemapb.DataType_JSON:
+		data, err := getScalarJSONData(fieldData, fieldName)
+		if err != nil {
+			return err
+		}
+		if err := validateLen(len(data)); err != nil {
+			return err
+		}
+		chunks = importChunkedBatch(data, offsets, getValidSlice, func(alloc memory.Allocator) *array.BinaryBuilder {
+			return array.NewBinaryBuilder(alloc, arrow.BinaryTypes.Binary)
+		}, alloc)
+
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported field type: %s", fieldData.GetType().String())
 	}
@@ -1018,4 +1032,364 @@ func ToRetrieveResults(df *DataFrame) (*segcorepb.RetrieveResults, error) {
 		}},
 	})
 	return result, nil
+}
+
+// FromRetrieveResults imports the resolved inputs and row identities for one
+// final Query page. The caller must complete field metadata before conversion.
+func FromRetrieveResults(result *internalpb.RetrieveResults, alloc memory.Allocator, repr *ChainRepr, proj RetrieveProjection) (*DataFrame, error) {
+	if alloc == nil || result == nil {
+		return nil, merr.WrapErrServiceInternalMsg("retrieve conversion requires result and allocator")
+	}
+	ids := result.GetIds()
+	if ids.GetIdField() == nil && len(result.GetFieldsData()) > 0 {
+		return nil, merr.WrapErrServiceInternalMsg("retrieve result has fields but no IDs")
+	}
+	byName, err := indexRetrieveColumns(result)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := typeutil.GetSizeOfIDs(ids)
+	builder := NewDataFrameBuilder().SetChunkSizes([]int64{int64(rows)})
+	defer builder.Release()
+	offsets := []int64{0, int64(rows)}
+	if err := importRetrieveRowIdentity(builder, ids, offsets, alloc); err != nil {
+		return nil, err
+	}
+	if repr == nil {
+		return builder.Build(), nil
+	}
+
+	metaField := byName[common.MetaFieldName].field
+	hasMeta := proj.HasDynamic && metaField.GetType() == schemapb.DataType_JSON
+	fullMeta := hasMeta && len(proj.DynamicFields) == 0 && rows > 0
+	var outputCollisionKeys []string
+	if rows > 0 {
+		for _, name := range repr.OutputColumns {
+			if src, found := byName[name]; found {
+				if src.computed {
+					return nil, merr.WrapErrParameterInvalidMsg("PostProcess output %q conflicts with a returned computed column", name)
+				}
+				return nil, merr.WrapErrParameterInvalidMsg("PostProcess output %q conflicts with a returned field", name)
+			}
+			if slices.Contains(proj.DynamicFields, name) {
+				return nil, merr.WrapErrParameterInvalidMsg("PostProcess output %q conflicts with a projected dynamic key", name)
+			}
+		}
+		if fullMeta {
+			outputCollisionKeys = repr.OutputColumns
+		}
+	}
+	bindings, bindingErr := bindRetrieveInputs(repr.Info, proj, byName, rows, hasMeta, fullMeta)
+	// A full-$meta output collision takes precedence over an input binding error.
+	if err := bindings.projectRetrieveMeta(builder, metaField, repr.Info.RequiredInputs, byName, outputCollisionKeys, bindingErr, offsets, alloc); err != nil {
+		return nil, err
+	}
+	for _, name := range bindings.directInputs {
+		if err := importRetrieveInput(builder, byName[name], repr.Info.InputHints[name], offsets, alloc); err != nil {
+			return nil, err
+		}
+	}
+	for _, field := range bindings.jsonRoots {
+		if field == metaField {
+			continue
+		}
+		if err := projectJSONFieldData(builder, field, bindings.paths[field], offsets, alloc, nil); err != nil {
+			return nil, err
+		}
+	}
+	return builder.Build(), nil
+}
+
+func importRetrieveRowIdentity(builder *DataFrameBuilder, ids *schemapb.IDs, offsets []int64, alloc memory.Allocator) error {
+	rows := typeutil.GetSizeOfIDs(ids)
+	if rows == 0 {
+		return nil
+	}
+	if err := importIDs(builder, ids, offsets, alloc); err != nil {
+		return err
+	}
+	if err := builder.SetFieldType(types.SourceRowFieldName, schemapb.DataType_Int64); err != nil {
+		return err
+	}
+	builder.SetFieldNullable(types.SourceRowFieldName, false)
+	rowBuilder := array.NewInt64Builder(alloc)
+	defer rowBuilder.Release()
+	rowBuilder.Reserve(rows)
+	for i := range rows {
+		rowBuilder.Append(int64(i))
+	}
+	return builder.AddColumnFromChunks(types.SourceRowFieldName, []arrow.Array{rowBuilder.NewArray()})
+}
+
+type retrieveInputBindings struct {
+	directInputs    []string
+	jsonRoots       []*schemapb.FieldData
+	paths           map[*schemapb.FieldData][]ResolvedChainInput
+	fullMetaKeys    map[string]bool
+	aliasHintErrors map[string]error
+}
+
+func bindRetrieveInputs(
+	info ChainReprInfo,
+	proj RetrieveProjection,
+	byName map[string]retrieveColumn,
+	rows int,
+	hasMeta, fullMeta bool,
+) (*retrieveInputBindings, error) {
+	metaField := byName[common.MetaFieldName].field
+	bindings := &retrieveInputBindings{
+		paths:           make(map[*schemapb.FieldData][]ResolvedChainInput),
+		fullMetaKeys:    make(map[string]bool),
+		aliasHintErrors: make(map[string]error),
+	}
+	addPath := func(field *schemapb.FieldData, input ResolvedChainInput) {
+		if _, exists := bindings.paths[field]; !exists {
+			bindings.jsonRoots = append(bindings.jsonRoots, field)
+		}
+		bindings.paths[field] = append(bindings.paths[field], input)
+	}
+	for _, name := range info.RequiredInputs {
+		if name == types.IDFieldName {
+			continue
+		}
+		root, _, nested := strings.Cut(name, "[")
+		if nested {
+			root = strings.TrimSpace(root)
+		}
+		hint := info.InputHints[name]
+		src, found := byName[root]
+		if src.ambiguous {
+			return bindings, merr.WrapErrParameterInvalidMsg("input %q is ambiguous in query results", name)
+		}
+		if nested {
+			if !found {
+				if rows == 0 {
+					continue
+				}
+				return bindings, merr.WrapErrParameterInvalidMsg("input %q is absent from query results", name)
+			}
+			if src.field.GetType() != schemapb.DataType_JSON {
+				return bindings, merr.WrapErrParameterInvalidMsg("input %q requires a JSON source", name)
+			}
+			nestedPath, cached := info.ParsedJSONPaths[name]
+			if !cached {
+				input, err := retrieveJSONPath(name, hint)
+				if err != nil {
+					return bindings, err
+				}
+				nestedPath = input.NestedPath
+			}
+			if root == common.MetaFieldName && !proj.allowsDynamicKey(nestedPath[0]) {
+				return bindings, merr.WrapErrParameterInvalidMsg("input %q is outside the dynamic field projection", name)
+			}
+			addPath(src.field, ResolvedChainInput{
+				LogicalName: name, SourceFieldID: src.field.GetFieldId(), FieldName: root,
+				DataType: schemapb.DataType_JSON, NestedPath: nestedPath, DataTypeHint: hint,
+			})
+			continue
+		}
+		if name == common.MetaFieldName {
+			return bindings, merr.WrapErrParameterInvalidMsg("complete JSON root input %q is not supported; specify a JSON path", name)
+		}
+		explicitAlias := hasMeta && slices.Contains(proj.DynamicFields, name)
+		if found && explicitAlias {
+			return bindings, merr.WrapErrParameterInvalidMsg("input %q is ambiguous in query results", name)
+		}
+		if fullMeta && (!found || src.computed) {
+			bindings.fullMetaKeys[name] = false
+		}
+		switch {
+		case found:
+			bindings.directInputs = append(bindings.directInputs, name)
+		case explicitAlias || fullMeta:
+			path := []string{name}
+			if err := validateResolvedInputHint(schemapb.DataType_JSON, path, hint); err != nil {
+				if explicitAlias {
+					return bindings, merr.Wrapf(err, "input %q", name)
+				}
+				// Resolve existence first so an unknown full-$meta name reports
+				// the same missing-input error regardless of the supplied hint.
+				bindings.aliasHintErrors[name] = err
+				continue
+			}
+			addPath(metaField, ResolvedChainInput{
+				LogicalName: name, SourceFieldID: metaField.GetFieldId(), FieldName: common.MetaFieldName,
+				DataType: schemapb.DataType_JSON, NestedPath: path, DataTypeHint: hint,
+			})
+		case rows > 0:
+			return bindings, merr.WrapErrParameterInvalidMsg("input %q is absent from query results", name)
+		}
+	}
+	return bindings, nil
+}
+
+func (bindings *retrieveInputBindings) projectRetrieveMeta(
+	builder *DataFrameBuilder,
+	metaField *schemapb.FieldData,
+	requiredInputs []string,
+	byName map[string]retrieveColumn,
+	outputCollisionKeys []string,
+	bindingErr error,
+	offsets []int64,
+	alloc memory.Allocator,
+) error {
+	if bindingErr != nil && len(outputCollisionKeys) == 0 {
+		return bindingErr
+	}
+
+	if len(outputCollisionKeys) > 0 || len(bindings.fullMetaKeys) > 0 || len(bindings.paths[metaField]) > 0 {
+		metaPaths := bindings.paths[metaField]
+		if bindingErr != nil {
+			metaPaths = nil
+		}
+		inspect := func(document any) error {
+			object, ok := document.(map[string]any)
+			if !ok {
+				return nil
+			}
+			for _, name := range outputCollisionKeys {
+				if _, exists := object[name]; exists {
+					return merr.WrapErrParameterInvalidMsg("PostProcess output %q conflicts with a returned dynamic key", name)
+				}
+			}
+			if bindingErr == nil {
+				for name, seen := range bindings.fullMetaKeys {
+					if !seen {
+						_, bindings.fullMetaKeys[name] = object[name]
+					}
+				}
+			}
+			return nil
+		}
+		if err := projectJSONFieldData(builder, metaField, metaPaths, offsets, alloc, inspect); err != nil {
+			return err
+		}
+	}
+	if bindingErr != nil {
+		return bindingErr
+	}
+	if len(bindings.fullMetaKeys) > 0 {
+		for _, name := range requiredInputs {
+			seen, candidate := bindings.fullMetaKeys[name]
+			if !candidate {
+				continue
+			}
+			_, found := byName[name]
+			if found && seen {
+				return merr.WrapErrParameterInvalidMsg("input %q is ambiguous in query results", name)
+			}
+			if !found && !seen {
+				return merr.WrapErrParameterInvalidMsg("input %q is absent from query results", name)
+			}
+			if err := bindings.aliasHintErrors[name]; err != nil {
+				return merr.Wrapf(err, "input %q", name)
+			}
+		}
+	}
+	return nil
+}
+
+type retrieveColumn struct {
+	field     *schemapb.FieldData
+	computed  bool
+	ambiguous bool
+}
+
+func indexRetrieveColumns(result *internalpb.RetrieveResults) (map[string]retrieveColumn, error) {
+	byName := make(map[string]retrieveColumn)
+	for _, computed := range []bool{false, true} {
+		fields := result.GetFieldsData()
+		if computed {
+			fields = result.GetComputedResults()
+		}
+		for _, fd := range fields {
+			name := fd.GetFieldName()
+			if computed && (name == "" || IsFunctionChainSystemName(name) || name == common.MetaFieldName) {
+				return nil, merr.WrapErrServiceInternalMsg("invalid computed column name %q", name)
+			}
+			previous, duplicate := byName[name]
+			if duplicate && previous.computed == computed {
+				return nil, merr.WrapErrServiceInternalMsg("duplicate returned column %q", name)
+			}
+			byName[name] = retrieveColumn{field: fd, computed: computed, ambiguous: duplicate}
+		}
+	}
+	return byName, nil
+}
+
+func importRetrieveInput(builder *DataFrameBuilder, src retrieveColumn, hint schemapb.DataType, offsets []int64, alloc memory.Allocator) error {
+	field := src.field
+	name, fieldType := field.GetFieldName(), field.GetType()
+	arrowType, err := ToArrowType(fieldType)
+	if err != nil {
+		return merr.WrapErrParameterInvalidMsg("input %q has unsupported field type %s", name, fieldType.String())
+	}
+	if fieldType == schemapb.DataType_JSON && src.computed {
+		if hint != schemapb.DataType_None && hint != schemapb.DataType_JSON {
+			return merr.WrapErrParameterInvalidMsg("input %q has incompatible data type hint %s for JSON", name, hint.String())
+		}
+	} else if err := validateResolvedInputHint(fieldType, nil, hint); err != nil {
+		return merr.Wrapf(err, "input %q", name)
+	}
+	if err := importFieldData(builder, field, offsets, alloc); err != nil {
+		return merr.Wrap(err, "import retrieve input")
+	}
+	if !src.computed {
+		return nil
+	}
+	return builder.SetComputedField(arrow.Field{
+		Name: name, Type: arrowType,
+		Nullable: len(typeutil.GetFieldDataValidData(field)) > 0,
+		Metadata: arrow.NewMetadata([]string{ArrowDataTypeMetadataKey}, []string{strconv.Itoa(int(fieldType))}),
+	})
+}
+
+// ExtractSourceRowIndices maps a post-processed page back to its original rows.
+func ExtractSourceRowIndices(df *DataFrame, originalRows int) ([]int, bool, error) {
+	if err := validateFrameLayout(df); err != nil {
+		return nil, false, err
+	}
+	if df.NumChunks() != 1 {
+		return nil, false, merr.WrapErrServiceInternalMsg("post-processed page must have one chunk")
+	}
+	col := df.Column(types.SourceRowFieldName)
+	if col == nil {
+		return nil, false, merr.WrapErrServiceInternalMsg("post-processed page is missing source row indices")
+	}
+	rows, ok := col.Chunk(0).(*array.Int64)
+	if !ok || rows.NullN() != 0 {
+		return nil, false, merr.WrapErrServiceInternalMsg("source row indices must be non-null Int64")
+	}
+	indices := make([]int, rows.Len())
+	isIdentity := len(indices) == originalRows
+	for i, row := range rows.Int64Values() {
+		if row < 0 || row >= int64(originalRows) {
+			return nil, false, merr.WrapErrServiceInternalMsg("source row index %d out of bounds for %d rows", row, originalRows)
+		}
+		indices[i] = int(row)
+		isIdentity = isIdentity && indices[i] == i
+	}
+	return indices, isIdentity, nil
+}
+
+// ExportComputedColumns exports only the requested computed columns, in order.
+// All returned payloads are Go-owned and survive DataFrame.Release.
+func ExportComputedColumns(df *DataFrame, outputColumns []string) ([]*schemapb.FieldData, error) {
+	if err := validateFrameLayout(df); err != nil {
+		return nil, err
+	}
+	fields := make([]*schemapb.FieldData, 0, len(outputColumns))
+	for _, name := range outputColumns {
+		col := df.Column(name)
+		if col == nil || IsFunctionChainSystemName(name) || !df.IsComputedColumn(name) {
+			return nil, merr.WrapErrServiceInternalMsg("missing or non-computed export column %q", name)
+		}
+		fd, err := exportComputedFieldData(df, name, col)
+		if err != nil {
+			return nil, merr.Wrapf(err, "export computed column %q", name)
+		}
+		fields = append(fields, fd)
+	}
+	return fields, nil
 }

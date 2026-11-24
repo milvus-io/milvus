@@ -86,14 +86,18 @@ func TestQueryChainPlanRejectsUnsupportedQueryModes(t *testing.T) {
 		"order_by":  func(t *QueryTask) { t.plan.GetQuery().OrderByFields = []*planpb.OrderByField{{FieldId: 100}} },
 		"iterator":  func(t *QueryTask) { t.queryParams.isIterator = true },
 	} {
-		t.Run(name, func(t *testing.T) {
-			task := queryStageTestTask()
-			task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
-			mutate(task)
-			err := task.prepareQueryFunctionChains()
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.Empty(t, task.plan.GetQuerynodeFunctionChains())
-		})
+		for _, pb := range []*schemapb.FunctionChain{queryStageTestChain(), queryPostProcessTestChain()} {
+			t.Run(name+"/"+pb.GetStage().String(), func(t *testing.T) {
+				task := queryStageTestTask()
+				task.request.FunctionChains = []*schemapb.FunctionChain{pb}
+				task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
+				mutate(task)
+				err := task.prepareQueryFunctionChains()
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.Empty(t, task.plan.GetQuerynodeFunctionChains())
+				require.Nil(t, task.postProcessPlan)
+			})
+		}
 	}
 	task := queryStageTestTask()
 	require.ErrorIs(t, task.prepareQueryFunctionChains(), merr.ErrServiceInternal)
@@ -153,5 +157,159 @@ func TestQueryChainProxyRejectsInvalidEnvelope(t *testing.T) {
 			require.ErrorIs(t, task.prepareQueryFunctionChains(), merr.ErrParameterInvalid)
 			require.Empty(t, task.plan.QuerynodeFunctionChains)
 		})
+	}
+}
+
+func queryPostProcessTestChain() *schemapb.FunctionChain {
+	return &schemapb.FunctionChain{
+		Name: "post", Stage: schemapb.FunctionChainStage_FunctionChainStagePostProcess,
+		Ops:           []*schemapb.FunctionChainOp{mapOp("combined", "num_combine", columnArg("id"), columnArg("id"))},
+		OutputColumns: []string{"combined"},
+	}
+}
+
+func TestQueryChainStageRouting(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name                              string
+		scan, post, reverse, emptyExports bool
+	}{
+		{name: "no chains"},
+		{name: "QueryScan", scan: true},
+		{name: "PostProcess", post: true},
+		{name: "both", scan: true, post: true},
+		{name: "both reversed", scan: true, post: true, reverse: true},
+		{name: "PostProcess without exports", post: true, emptyExports: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := queryStageTestTask()
+			task.request.FunctionChains = nil
+			var qs, pp *schemapb.FunctionChain
+			if tc.scan {
+				qs = queryStageTestChain()
+				task.request.FunctionChains = append(task.request.FunctionChains, qs)
+			}
+			if tc.post {
+				pp = queryPostProcessTestChain()
+				if tc.emptyExports {
+					pp.Name = ""
+					pp.OutputColumns = nil
+				}
+				task.request.FunctionChains = append(task.request.FunctionChains, pp)
+			}
+			if tc.reverse {
+				task.request.FunctionChains[0], task.request.FunctionChains[1] = task.request.FunctionChains[1], task.request.FunctionChains[0]
+			}
+			before := proto.Clone(task.request)
+			require.NoError(t, task.createPlan(context.Background()))
+			require.True(t, proto.Equal(before, task.request))
+			// The distributed plan carries QueryScan only, in either input order.
+			wire, err := proto.Marshal(task.plan)
+			require.NoError(t, err)
+			decoded := &planpb.PlanNode{}
+			require.NoError(t, proto.Unmarshal(wire, decoded))
+			if tc.scan {
+				require.Len(t, decoded.QuerynodeFunctionChains, 1)
+				require.True(t, proto.Equal(qs, decoded.QuerynodeFunctionChains[0]))
+				require.NotSame(t, qs, task.plan.QuerynodeFunctionChains[0])
+			} else {
+				require.Empty(t, decoded.QuerynodeFunctionChains)
+			}
+			if tc.post {
+				require.NotNil(t, task.postProcessPlan)
+				require.Equal(t, "post_process", task.postProcessPlan.Repr.Stage)
+				require.Equal(t, pp.Name, task.postProcessPlan.Repr.Name)
+				require.Equal(t, pp.OutputColumns, task.postProcessPlan.OutputColumns)
+				require.Equal(t, []string{"id"}, task.postProcessPlan.Repr.Info.RequiredInputs)
+				// Mutating the request does not mutate either prepared representation.
+				pp.Ops[0].Expr.Args[0].GetColumn().Name = "message"
+				pp.Ops[0].Expr.Params["mode"] = chainStringParam("max")
+				require.Equal(t, "id", task.postProcessPlan.Repr.Operators[0].Function.Args[0].GetColumn().Name)
+				require.Empty(t, task.postProcessPlan.Repr.Operators[0].Function.Params)
+			} else {
+				require.Nil(t, task.postProcessPlan)
+			}
+			require.NotContains(t, task.plan.OutputFieldIds, int64(101))
+			require.Equal(t, []string{"id"}, task.userOutputFields)
+		})
+	}
+}
+
+func TestQueryPostProcessRoutingRejectsInvalidChains(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*schemapb.FunctionChain)
+		want   error
+	}{
+		{"nil op", func(p *schemapb.FunctionChain) { p.Ops[0] = nil }, merr.ErrParameterInvalid},
+		{"empty ops", func(p *schemapb.FunctionChain) { p.Ops = nil }, merr.ErrParameterInvalid},
+		{"unsupported op", func(p *schemapb.FunctionChain) { p.Ops[0].Op = "sort" }, merr.ErrParameterInvalid},
+		{"invalid parameter", func(p *schemapb.FunctionChain) { p.Ops[0].Expr.Params["mode"] = chainStringParam("bad") }, merr.ErrParameterInvalid},
+		{"system input", func(p *schemapb.FunctionChain) { p.Ops[0].Expr.Args[0] = columnArg("$score") }, merr.ErrParameterInvalid},
+		{"schema collision", func(p *schemapb.FunctionChain) { p.Ops[0].Outputs = []string{"id"} }, merr.ErrParameterInvalid},
+		{"constructor error code", func(p *schemapb.FunctionChain) { p.Ops[0].Outputs = []string{"combined", "extra"} }, merr.ErrServiceInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := queryStageTestTask()
+			pp := queryPostProcessTestChain()
+			tc.change(pp)
+			task.request.FunctionChains = append(task.request.FunctionChains, pp)
+			task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
+			err := task.prepareQueryFunctionChains()
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, merr.Status(tc.want).GetCode(), merr.Status(err).GetCode())
+			require.Nil(t, task.postProcessPlan)
+			require.Empty(t, task.plan.QuerynodeFunctionChains)
+		})
+	}
+	for _, stage := range []schemapb.FunctionChainStage{
+		schemapb.FunctionChainStage_FunctionChainStageUnspecified,
+		schemapb.FunctionChainStage_FunctionChainStageIngestion,
+		schemapb.FunctionChainStage_FunctionChainStagePreProcess,
+		schemapb.FunctionChainStage_FunctionChainStageL0Rerank,
+		schemapb.FunctionChainStage_FunctionChainStageL1Rerank,
+		schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
+		schemapb.FunctionChainStage(99),
+	} {
+		t.Run(stage.String(), func(t *testing.T) {
+			task := queryStageTestTask()
+			other := queryPostProcessTestChain()
+			other.Stage = stage
+			task.request.FunctionChains = []*schemapb.FunctionChain{queryPostProcessTestChain(), other}
+			task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
+			require.ErrorIs(t, task.prepareQueryFunctionChains(), merr.ErrParameterInvalid)
+			require.Nil(t, task.postProcessPlan)
+			require.Empty(t, task.plan.QuerynodeFunctionChains)
+		})
+	}
+	for _, pb := range []*schemapb.FunctionChain{queryStageTestChain(), queryPostProcessTestChain()} {
+		t.Run("duplicate/"+pb.Stage.String(), func(t *testing.T) {
+			task := queryStageTestTask()
+			task.request.FunctionChains = []*schemapb.FunctionChain{pb, proto.Clone(pb).(*schemapb.FunctionChain)}
+			task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
+			err := task.prepareQueryFunctionChains()
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "appears more than once")
+			require.Nil(t, task.postProcessPlan)
+			require.Empty(t, task.plan.QuerynodeFunctionChains)
+		})
+	}
+}
+
+func TestQueryRejectsDuplicateExportingChainNames(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		task := queryStageTestTask()
+		post := queryPostProcessTestChain()
+		post.Name = " errors "
+		task.request.FunctionChains = append(task.request.FunctionChains, post)
+		if reverse {
+			task.request.FunctionChains[0], task.request.FunctionChains[1] = task.request.FunctionChains[1], task.request.FunctionChains[0]
+		}
+		task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}}
+		err := task.prepareQueryFunctionChains()
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, `duplicate exporting query function chain name "errors"`)
+		post.OutputColumns = nil
+		require.NoError(t, task.prepareQueryFunctionChains())
 	}
 }

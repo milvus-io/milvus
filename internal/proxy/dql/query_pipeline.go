@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
@@ -55,7 +56,7 @@ const (
 //
 // Plain query:
 //
-//	input -> [sort_and_check_pk_page] -> [complement_fields] -> output
+//	input -> [sort_and_check_pk_page] -> [complement_fields] -> [optional post_process] -> output
 //
 // ORDER BY (no aggregation):
 //
@@ -85,9 +86,14 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
+	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
 	hasAggregation := len(groupByFieldIDs) > 0 || len(aggregates) > 0
 	hasOrderBy := len(orderByFields) > 0
+	hasPostProcess := postProcessPlan != nil
+	if hasPostProcess && (hasAggregation || hasOrderBy) {
+		return nil, merr.WrapErrServiceInternalMsg("PostProcess requires a plain Query pipeline")
+	}
 
 	var p *queryutil.Pipeline
 	var err error
@@ -98,7 +104,7 @@ func NewQueryPipeline(
 	} else if hasOrderBy {
 		p = buildOrderByPipeline(schema, limit, offset, orderByFields, outputFieldIDs)
 	} else {
-		p = buildPlainQueryPipeline(schema, limit, offset, reduceType)
+		p = buildPlainQueryPipeline(schema, limit, offset, reduceType, postProcessPlan)
 	}
 	if err != nil {
 		return nil, err
@@ -111,15 +117,21 @@ func NewQueryPipeline(
 	}, nil
 }
 
-// buildPlainQueryPipeline: sort_and_check_pk_page -> complement_fields -> output
+// buildPlainQueryPipeline adds PostProcess after pagination and field completion.
 func buildPlainQueryPipeline(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
 	reduceType reduce.IReduceType,
+	postProcessPlan *chain.QueryPostProcessPlan,
 ) *queryutil.Pipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-plain")
 	b.Add(queryutil.OpReduceByPK, in(), ch(chanSliced), queryutil.NewSortAndCheckPKPageOperator(reduceType, schema, limit, offset))
-	b.Add("complement_fields", ch(chanSliced), out(), newComplementFieldOperator(schema))
+	if postProcessPlan == nil {
+		b.Add("complement_fields", ch(chanSliced), out(), newComplementFieldOperator(schema))
+	} else {
+		b.Add("complement_fields", ch(chanSliced), ch("complemented"), newComplementFieldOperator(schema))
+		b.Add("post_process", ch("complemented"), out(), newPostProcessOperator(postProcessPlan))
+	}
 	return b.Build()
 }
 
@@ -187,7 +199,7 @@ func ch(name string) []string { return []string{name} }
 
 // Execute runs the pipeline on input results.
 func (p *QueryPipeline) Execute(ctx context.Context, results []*internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {
-	_, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "QueryPipeline.Execute")
+	ctx, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "QueryPipeline.Execute")
 	defer span.End()
 
 	msg := queryutil.OpMsg{chanInput: results}
