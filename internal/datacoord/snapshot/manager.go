@@ -1962,7 +1962,7 @@ func (sm *Manager) buildRestoreInfo(job copysegment.CopySegmentJob) *datapb.Rest
 		timeCost = 0
 		reason = ""
 	}
-	return &datapb.RestoreSnapshotInfo{
+	info := &datapb.RestoreSnapshotInfo{
 		JobId:        job.GetJobId(),
 		SnapshotName: job.GetSnapshotName(),
 		CollectionId: job.GetCollectionId(),
@@ -1972,7 +1972,15 @@ func (sm *Manager) buildRestoreInfo(job copysegment.CopySegmentJob) *datapb.Rest
 		Reason:       reason,
 		TimeCost:     timeCost,
 		StartTime:    job.GetStartTs() / 1e6, // Convert nanoseconds to milliseconds
+		External:     job.GetExternal(),
 	}
+	// An external snapshot records the ID its collection had on the cluster it
+	// came from. That ID can name an unrelated local collection, so it must
+	// not be reported as this job's source.
+	if !job.GetExternal() {
+		info.SourceCollectionId = job.GetSourceCollectionId()
+	}
+	return info
 }
 
 // convertJobState converts CopySegmentJobState to RestoreSnapshotState.
