@@ -12,10 +12,12 @@
 #include <folly/FBVector.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,8 @@
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
+#include "exec/ExplainRecorder.h"
+#include "exec/operator/Utils.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
@@ -305,6 +309,19 @@ TEST(Rescorer, ExplainOperatorPipelineAndScorerFilterIsolation) {
     // internal boost-scorer filter expression is completely isolated.
     EXPECT_EQ(if_op.conditions_size(), 1);
     EXPECT_EQ(rs_op.conditions_size(), 0);
+    for (int i = 0; i < seg_group.operators_size(); ++i) {
+        const auto& op_pb = seg_group.operators(i);
+        ASSERT_TRUE(op_pb.has_time());
+        EXPECT_EQ(op_pb.time().count(), 1);
+        EXPECT_GE(op_pb.time().sum_ns(), 0);
+        ASSERT_TRUE(op_pb.has_prefetch_wait_time());
+        EXPECT_EQ(op_pb.prefetch_wait_time().count(), 1);
+        EXPECT_LE(op_pb.prefetch_wait_time().sum_ns(), op_pb.time().sum_ns());
+    }
+    const auto& if_cond = if_op.conditions(0);
+    ASSERT_TRUE(if_cond.has_eval_time());
+    EXPECT_EQ(if_cond.eval_time().count(), 1);
+    EXPECT_GE(if_cond.eval_time().sum_ns(), 0);
 
     // Empty-segment Search (active_count = 0 on an empty growing segment) still
     // registers the full operator pipeline skeleton with 0 -> 0 counters.
@@ -321,4 +338,74 @@ TEST(Rescorer, ExplainOperatorPipelineAndScorerFilterIsolation) {
     EXPECT_EQ(empty_group.operators(0).kind(), proto::explain::EXPLAIN_OP_MVCC);
     EXPECT_EQ(empty_group.operators(1).rows_in(), 0);
     EXPECT_EQ(empty_group.operators(1).rows_out(), 0);
+    ASSERT_TRUE(empty_group.operators(1).has_time());
+    EXPECT_EQ(empty_group.operators(1).time().sum_ns(), 0);
+}
+
+TEST(Rescorer, CountingVectorIteratorTransfersLazyTimeWithoutUnderflow) {
+    class DelayedVectorIterator final : public VectorIterator {
+     public:
+        explicit DelayedVectorIterator(int count,
+                                       std::chrono::milliseconds per_next_delay)
+            : total_(count), delay_(per_next_delay) {
+        }
+        bool
+        HasNext() override {
+            return pos_ < total_;
+        }
+        std::optional<std::pair<int64_t, float>>
+        Next() override {
+            if (pos_ >= total_) {
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(delay_);
+            const int64_t off = pos_++;
+            return std::make_pair(off, static_cast<float>(off));
+        }
+
+     private:
+        int total_;
+        int pos_{0};
+        std::chrono::milliseconds delay_;
+    };
+
+    auto explain = std::make_shared<exec::ExplainRecorder>(100);
+    explain->RegisterOp(1, proto::explain::EXPLAIN_OP_VECTOR_SEARCH);
+    explain->RegisterOp(2, proto::explain::EXPLAIN_OP_ITERATIVE_FILTER);
+    explain->SetOpRows(1, 100, 0);
+
+    const auto op2_start = std::chrono::steady_clock::now();
+    {
+        auto iter = std::make_shared<exec::CountingVectorIterator>(
+            std::make_shared<DelayedVectorIterator>(
+                2, std::chrono::milliseconds(3)),
+            explain,
+            /*out_step=*/1,
+            /*in_step=*/2);
+        while (iter->HasNext()) {
+            ASSERT_TRUE(iter->Next().has_value());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        // ~CountingVectorIterator runs here BEFORE Driver flushes op 2's wall
+        // duration, verifying delegated time transfers directly on signed time_ns.
+    }
+    const auto op2_wall_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - op2_start)
+            .count();
+    explain->AddOpTimeNs(2, op2_wall_ns);
+
+    proto::explain::ExecutionExplain seg_node;
+    ASSERT_TRUE(seg_node.ParseFromString(explain->Finish()));
+    const auto& seg_group = seg_node.group();
+    ASSERT_EQ(seg_group.operators_size(), 2);
+    const auto& vs_op = seg_group.operators(0);
+    const auto& if_op = seg_group.operators(1);
+    EXPECT_EQ(vs_op.rows_out(), 2);
+    EXPECT_EQ(if_op.rows_in(), 2);
+    EXPECT_GE(vs_op.time().sum_ns(), 5'000'000);
+    EXPECT_GE(if_op.time().sum_ns(), 2'000'000);
+    // Neither operator double-counts the full ~9ms wall window.
+    EXPECT_LE(vs_op.time().sum_ns() + if_op.time().sum_ns(),
+              op2_wall_ns + 200'000);
 }

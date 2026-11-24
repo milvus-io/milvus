@@ -19,6 +19,7 @@ package explain
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -474,6 +475,68 @@ func TestPartialSkippedNotNullableAndCompareFieldAttribution(t *testing.T) {
 	assert.NotContains(t, cfText, "raw (constant_folded)")
 }
 
+func TestBareSingleLeafColdAndWholeOperatorCachedTiming(t *testing.T) {
+	leaves := map[int64]LeafInfo{
+		1: {Condition: "a == 1", Type: "equal", FieldID: 101, Field: "a"},
+	}
+	asts := map[int]PlanAST{
+		-1: {DocAST: &ExprAST{ExprID: 1}},
+	}
+	mixedTimed := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       3,
+			SealedSegments: 3,
+			RowsTotal:      300,
+			Operators: []*explainpb.ExplainOpStats{{
+				Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+				Segments:       3,
+				CachedSegments: 2,
+				RowsIn:         300,
+				RowsOut:        30,
+				Time:           &explainpb.ExplainTimeAccum{Count: 3, SumNs: 520_000, MinNs: 8_000, MaxNs: 500_000},
+				Conditions: []*explainpb.ExplainConditionStats{{
+					ExprId:       1,
+					FieldId:      101,
+					Segments:     3,
+					RowsIn:       300,
+					IdxScan:      100,
+					RowsOut:      30,
+					EvalTime:     &explainpb.ExplainTimeAccum{Count: 3, SumNs: 500_000, MinNs: 8_000, MaxNs: 480_000},
+					PrefetchTime: &explainpb.ExplainTimeAccum{Count: 3, SumNs: 150_000, MinNs: 0, MaxNs: 150_000},
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:  501,
+						Family:   "sort",
+						Segments: 1,
+						IdxScan:  100,
+						EvalTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 480_000, MinNs: 480_000, MaxNs: 480_000},
+					}},
+					Reasons: []*explainpb.ExplainDeclineStats{{
+						Reason:       "cached",
+						Segments:     2,
+						EvalTime:     &explainpb.ExplainTimeAccum{Count: 2, SumNs: 20_000, MinNs: 8_000, MaxNs: 12_000},
+						PrefetchTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 0, MinNs: 0, MaxNs: 0},
+					}},
+				}},
+			}},
+		},
+	}
+	summary := Summarize([]*explainpb.ExecutionExplain{mixedTimed}, SummarizeOptions{
+		Leaves: leaves,
+		ASTs:   asts,
+	})
+	require.Len(t, summary.Operators, 1)
+	assert.Equal(t, &TimeStats{SumNs: 520_000, MinNs: 8_000, AvgNs: 173_333, MaxNs: 500_000}, summary.Operators[0].TimeNs)
+	all := collectLeavesForTest(summary.Operators[0].Conditions)
+	require.Len(t, all, 1)
+	assert.Equal(t, 3, all[0].Segments)
+	assert.Equal(t, &TimeStats{SumNs: 500_000, MinNs: 8_000, AvgNs: 166_666, MaxNs: 480_000}, all[0].EvalTimeNs)
+	assert.Equal(t, &TimeStats{SumNs: 150_000, MinNs: 0, AvgNs: 50_000, MaxNs: 150_000}, all[0].PrefetchTimeNs)
+	require.Len(t, all[0].Used, 1)
+	assert.Equal(t, &TimeStats{SumNs: 480_000, MinNs: 480_000, AvgNs: 480_000, MaxNs: 480_000}, all[0].Used[0].EvalTimeNs)
+	require.Len(t, all[0].Reasons, 1)
+	assert.Equal(t, &TimeStats{SumNs: 20_000, MinNs: 8_000, AvgNs: 10_000, MaxNs: 12_000}, all[0].Reasons[0].EvalTimeNs)
+}
+
 func TestMatchZeroCountAndMultiOperandSubItemRendering(t *testing.T) {
 	leaves := map[int64]LeafInfo{
 		1: {Condition: "items[score] in (90, +inf)", Type: "range", FieldID: 101, Field: "items[score]"},
@@ -676,4 +739,307 @@ func TestHintsSummaryAndRendering(t *testing.T) {
 			"    hints:\n"+
 			"      idx_a: used_segments=2\n")
 	assert.NotContains(t, hybridText, "[sub 1] sub_search sparse_vec (segments=0 [sealed=0, growing=0], rows_total=0)\n    hints:")
+}
+
+func TestSummarizeTimingStatsPrefetchWaitAndTextJSONFormatting(t *testing.T) {
+	leaves := map[int64]LeafInfo{
+		1: {Condition: `title contains "%降噪%"`, Type: "contains", FieldID: 101, Field: "title"},
+		2: {Condition: "stock > 0", Type: "range", FieldID: 102, Field: "stock"},
+	}
+
+	// Segment 1: evaluated both leaves; filter blocked 79ms waiting on 80ms async prefetch.
+	seg1 := singleSegmentExplain(false, 50000,
+		&explainpb.ExplainOpStats{
+			Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments:         1,
+			RowsIn:           50000,
+			RowsOut:          30,
+			Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 81_000_000, MinNs: 81_000_000, MaxNs: 81_000_000},
+			PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 79_000_000, MinNs: 79_000_000, MaxNs: 79_000_000},
+			Conditions: []*explainpb.ExplainConditionStats{
+				{
+					ExprId:       1,
+					FieldId:      101,
+					Segments:     1,
+					RowsIn:       50000,
+					IdxScan:      50000,
+					RawScan:      30,
+					RowsOut:      30,
+					EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+					PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 80_000_000, MinNs: 80_000_000, MaxNs: 80_000_000},
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:      501,
+						Family:       "ngram",
+						Segments:     1,
+						IdxScan:      50000,
+						RawScan:      30,
+						EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+						PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 80_000_000, MinNs: 80_000_000, MaxNs: 80_000_000},
+					}},
+				},
+				{
+					ExprId:       2,
+					FieldId:      102,
+					Segments:     1,
+					RowsIn:       30,
+					IdxScan:      30,
+					RowsOut:      30,
+					EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 200_000, MinNs: 200_000, MaxNs: 200_000},
+					PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+				},
+			},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:             explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments:         1,
+			RowsIn:           30,
+			RowsOut:          10,
+			Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 4_000_000, MinNs: 4_000_000, MaxNs: 4_000_000},
+			PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+		},
+	)
+
+	// Segment 2: leaf 1 returned 0 rows so leaf 2 was short-circuited (skipped_segments=1),
+	// though leaf 2's background prefetch still ran for 400us.
+	seg2 := singleSegmentExplain(true, 10000,
+		&explainpb.ExplainOpStats{
+			Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments:         1,
+			RowsIn:           10000,
+			RowsOut:          0,
+			Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_000_000, MinNs: 1_000_000, MaxNs: 1_000_000},
+			PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+			Conditions: []*explainpb.ExplainConditionStats{
+				{
+					ExprId:          1,
+					FieldId:         101,
+					Segments:        1,
+					RawScanSegments: 1,
+					RowsIn:          10000,
+					RawScan:         10000,
+					RowsOut:         0,
+					EvalTime:        &explainpb.ExplainTimeAccum{Count: 1, SumNs: 900_000, MinNs: 900_000, MaxNs: 900_000},
+					PrefetchTime:    &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+					Reasons: []*explainpb.ExplainDeclineStats{{
+						Reason:       "growing",
+						Segments:     1,
+						RawScan:      10000,
+						EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 900_000, MinNs: 900_000, MaxNs: 900_000},
+						PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+					}},
+				},
+				{
+					ExprId:          2,
+					FieldId:         102,
+					Segments:        1,
+					SkippedSegments: 1,
+					PrefetchTime:    &explainpb.ExplainTimeAccum{Count: 1, SumNs: 400_000, MinNs: 400_000, MaxNs: 400_000},
+				},
+			},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:             explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments:         1,
+			RowsIn:           0,
+			RowsOut:          0,
+			Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 100_000, MinNs: 100_000, MaxNs: 100_000},
+			PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+		},
+	)
+
+	summary := Summarize(
+		[]*explainpb.ExecutionExplain{seg1, seg2},
+		SummarizeOptions{
+			Leaves:     leaves,
+			IndexNames: map[int64]string{501: "title_ngram"},
+		},
+	)
+
+	require.Len(t, summary.Operators, 2)
+	fOp := summary.Operators[0]
+	assert.Equal(t, &TimeStats{SumNs: 82_000_000, MinNs: 1_000_000, AvgNs: 41_000_000, MaxNs: 81_000_000}, fOp.TimeNs)
+	assert.Equal(t, &TimeStats{SumNs: 79_000_000, MinNs: 0, AvgNs: 39_500_000, MaxNs: 79_000_000}, fOp.PrefetchWaitTimeNs)
+
+	// vector_search had prefetch_wait_time sum=0, so PrefetchWaitTimeNs is omitted (nil).
+	vsOp := summary.Operators[1]
+	assert.Equal(t, &TimeStats{SumNs: 4_100_000, MinNs: 100_000, AvgNs: 2_050_000, MaxNs: 4_000_000}, vsOp.TimeNs)
+	assert.Nil(t, vsOp.PrefetchWaitTimeNs)
+
+	// Leaf 2 has 1 evaluated segment (200us) and 1 skipped segment (prefetch 400us).
+	leaf2 := fOp.Conditions[1].(*LeafCondition)
+	assert.Equal(t, 1, leaf2.SkippedSegments)
+	assert.Equal(t, &TimeStats{SumNs: 200_000, MinNs: 200_000, AvgNs: 200_000, MaxNs: 200_000}, leaf2.EvalTimeNs)
+	assert.Equal(t, &TimeStats{SumNs: 400_000, MinNs: 0, AvgNs: 200_000, MaxNs: 400_000}, leaf2.PrefetchTimeNs)
+
+	text := RenderText(summary)
+	assert.Contains(t, text, "[op 0] filter (segments=2, rows: 60000 -> 30, time: avg=41ms, max=81ms, min=1ms, sum=82ms, prefetch_wait: avg=39.5ms, max=79ms, min=0ns, sum=79ms)")
+	assert.Contains(t, text, "[op 1] vector_search (segments=2, rows: 30 -> 10, time: avg=2.05ms, max=4ms, min=100us, sum=4.1ms)")
+	assert.NotContains(t, text, "prefetch_wait_us")
+	assert.Contains(t, text, "expr: stock > 0 (segments=2, skipped_segments=1, rows: 30 -> 30, idx_scan=30, raw_scan=0, eval=200us, prefetch: avg=200us, max=400us, min=0ns, sum=400us)")
+
+	rawJSON, err := RenderJSON(summary)
+	require.NoError(t, err)
+	assert.Contains(t, rawJSON, `"prefetch_wait_time_ns":{"sum_ns":79000000,"min_ns":0,"avg_ns":39500000,"max_ns":79000000}`)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rawJSON), &decoded))
+	ops := decoded["operators"].([]any)
+	op0 := ops[0].(map[string]any)
+	assert.Equal(t, float64(79_000_000), op0["prefetch_wait_time_ns"].(map[string]any)["sum_ns"])
+	cond1 := op0["conditions"].([]any)[1].(map[string]any)
+	assert.Equal(t, float64(200_000), cond1["eval_time_ns"].(map[string]any)["sum_ns"])
+	assert.Equal(t, float64(400_000), cond1["prefetch_time_ns"].(map[string]any)["sum_ns"])
+}
+
+func TestAdaptiveDurationFormattingAndMultiLeafWholeFilterCacheTiming(t *testing.T) {
+	cases := []struct {
+		ns   int64
+		want string
+	}{
+		{0, "0ns"},
+		{-5, "0ns"},
+		{1, "1ns"},
+		{420, "420ns"},
+		{999, "999ns"},
+		{1_000, "1us"},
+		{12_500, "12.5us"},
+		{12_345, "12.35us"},
+		{999_994, "999.99us"},
+		{999_995, "1ms"},
+		{8_100_000, "8.1ms"},
+		{999_994_999, "999.99ms"},
+		{999_995_000, "1s"},
+		{1_250_000_000, "1.25s"},
+		{9_223_372_036_849_999_999, "9223372036.85s"},
+		{math.MaxInt64, "9223372036.85s"},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, string(appendDurationNs(nil, tc.ns)), "ns=%d", tc.ns)
+	}
+
+	// Multi-leaf whole-filter cache hit on sealed segment omits unmeasured leaf eval_time,
+	// so condition-level eval_time is suppressed across the mixed 2-segment group while
+	// the evaluated growing child still reports its measured eval_time.
+	leaves := map[int64]LeafInfo{
+		1: {Condition: "a > 10", Type: "range", FieldID: 101, Field: "a"},
+	}
+	sealedCached := singleSegmentExplain(false, 1000, &explainpb.ExplainOpStats{
+		Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+		Segments:       1,
+		CachedSegments: 1,
+		RowsIn:         1000,
+		RowsOut:        50,
+		Time:           &explainpb.ExplainTimeAccum{Count: 1, SumNs: 420, MinNs: 420, MaxNs: 420},
+		Conditions: []*explainpb.ExplainConditionStats{{
+			ExprId:       1,
+			FieldId:      101,
+			Segments:     1,
+			PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+			Reasons: []*explainpb.ExplainDeclineStats{{
+				Reason:   "cached",
+				Segments: 1,
+			}},
+		}},
+	})
+	growingEval := singleSegmentExplain(true, 200, &explainpb.ExplainOpStats{
+		Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+		Segments: 1,
+		RowsIn:   200,
+		RowsOut:  10,
+		Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 15_000, MinNs: 15_000, MaxNs: 15_000},
+		Conditions: []*explainpb.ExplainConditionStats{{
+			ExprId:          1,
+			FieldId:         101,
+			Segments:        1,
+			RawScanSegments: 1,
+			RowsIn:          200,
+			RawScan:         200,
+			RowsOut:         10,
+			EvalTime:        &explainpb.ExplainTimeAccum{Count: 1, SumNs: 12_500, MinNs: 12_500, MaxNs: 12_500},
+			PrefetchTime:    &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+			Reasons: []*explainpb.ExplainDeclineStats{{
+				Reason:       "growing",
+				Segments:     1,
+				RowsSegments: 1,
+				RowsIn:       200,
+				RowsOut:      10,
+				RawScan:      200,
+				EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 12_500, MinNs: 12_500, MaxNs: 12_500},
+				PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+			}},
+		}},
+	})
+
+	summary := Summarize([]*explainpb.ExecutionExplain{sealedCached, growingEval}, SummarizeOptions{
+		Leaves: leaves,
+	})
+	require.Len(t, summary.Operators, 1)
+	cond := summary.Operators[0].Conditions[0].(*LeafCondition)
+	assert.Nil(t, cond.EvalTimeNs)
+	require.Len(t, cond.Reasons, 2)
+	assert.Equal(t, "cached", cond.Reasons[0].Reason)
+	assert.Nil(t, cond.Reasons[0].EvalTimeNs)
+	assert.Equal(t, "growing", cond.Reasons[1].Reason)
+	assert.Equal(t, &TimeStats{SumNs: 12_500, MinNs: 12_500, AvgNs: 12_500, MaxNs: 12_500}, cond.Reasons[1].EvalTimeNs)
+
+	text := RenderText(summary)
+	assert.Contains(t, text, "expr: a > 10 (segments=2, rows: 200 -> 10, idx_scan=0, raw_scan=200)\n")
+	assert.Contains(t, text, "cached: segments=1, idx_scan=0, raw_scan=0\n")
+	assert.Contains(t, text, "raw (growing): segments=1, rows: 200 -> 10, idx_scan=0, raw_scan=200, eval=12.5us\n")
+
+	// Mixed-version rolling upgrade: 1 legacy segment without timing + 1 new segment
+	// with timing must suppress both OpSummary.TimeNs and LeafCondition.EvalTimeNs.
+	legacySeg := singleSegmentExplain(false, 500, &explainpb.ExplainOpStats{
+		Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+		Segments: 1,
+		RowsIn:   500,
+		RowsOut:  25,
+		Conditions: []*explainpb.ExplainConditionStats{{
+			ExprId:          1,
+			FieldId:         101,
+			Segments:        1,
+			RawScanSegments: 1,
+			RowsIn:          500,
+			RawScan:         500,
+			RowsOut:         25,
+			Reasons: []*explainpb.ExplainDeclineStats{{
+				Reason:       "no_index",
+				Segments:     1,
+				RowsSegments: 1,
+				RowsIn:       500,
+				RowsOut:      25,
+				RawScan:      500,
+			}},
+		}},
+	})
+	mixed := Summarize([]*explainpb.ExecutionExplain{legacySeg, growingEval}, SummarizeOptions{
+		Leaves: leaves,
+	})
+	require.Len(t, mixed.Operators, 1)
+	assert.Nil(t, mixed.Operators[0].TimeNs)
+	mixedCond := mixed.Operators[0].Conditions[0].(*LeafCondition)
+	assert.Nil(t, mixedCond.EvalTimeNs)
+
+	// RenderText depends strictly on exported Summary fields (JSON round-trip invariant).
+	opOnly := Summarize([]*explainpb.ExecutionExplain{
+		singleSegmentExplain(false, 100, &explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   100,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 2_500_000, MinNs: 2_500_000, MaxNs: 2_500_000},
+		}),
+		singleSegmentExplain(false, 100, &explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   100,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 4_500_000, MinNs: 4_500_000, MaxNs: 4_500_000},
+		}),
+	}, SummarizeOptions{})
+	rawJSON, err := RenderJSON(opOnly)
+	require.NoError(t, err)
+	var roundTripped Summary
+	require.NoError(t, json.Unmarshal([]byte(rawJSON), &roundTripped))
+	assert.Equal(t, RenderText(opOnly), RenderText(&roundTripped))
 }

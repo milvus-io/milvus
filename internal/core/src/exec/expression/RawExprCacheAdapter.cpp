@@ -75,6 +75,8 @@ RawExprCacheAdapter::RawExprCacheAdapter(std::shared_ptr<SegmentExpr> input,
       enable_cache_write_(enable_cache_write) {
     AssertInfo(input_ != nullptr,
                "RawExprCacheAdapter requires a SegmentExpr input");
+    explain_ = input_->explain_recorder();
+    explain_slot_ = input_->explain_slot();
 }
 
 void
@@ -99,11 +101,27 @@ RawExprCacheAdapter::EnsureLookup(bool on_prefetch_thread) {
                 return;
             }
 
+            const bool track_lookup = on_prefetch_thread &&
+                                      explain_ != nullptr &&
+                                      explain_slot_ != nullptr;
+            const auto lookup_start =
+                track_lookup ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
             state_.key.emplace(input_->MakeExprCacheKey(
                 input_->GetSignatureForRawExprCache()));
             ExprResCacheManager::Value cached;
             cached.active_count = input_->GetActiveCount();
             const auto lookup = manager.GetWithStatus(*state_.key, cached);
+            if (track_lookup) {
+                const auto lookup_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - lookup_start)
+                        .count();
+                if (lookup_ns > 0) {
+                    ExplainRecorder::AddSlotPrefetchNs(explain_slot_,
+                                                       lookup_ns);
+                }
+            }
             if (lookup == ExprResCacheManager::LookupResult::Hit &&
                 cached.result != nullptr && cached.valid_result != nullptr &&
                 cached.result->size() ==
@@ -356,7 +374,8 @@ RawExprCacheAdapter::TryPutCapturedResult() {
 
 void
 RawExprCacheAdapter::Eval(EvalCtx& context, VectorPtr& result) {
-    const bool has_offset_input = context.get_offset_input() != nullptr;
+    const auto* offsets = context.get_offset_input();
+    const bool has_offset_input = offsets != nullptr;
     SetHasOffsetInput(has_offset_input);
     if (has_offset_input && !prefetch_future_) {
         input_->SetHasOffsetInput(true);
@@ -365,11 +384,18 @@ RawExprCacheAdapter::Eval(EvalCtx& context, VectorPtr& result) {
     // A cache hit bypasses input_->Eval(), so mirror the offset mode that the
     // wrapped evaluator would otherwise record for its MoveCursor() guard.
     input_->SetHasOffsetInput(has_offset_input);
+    if (has_offset_input && offsets->empty()) {
+        result = nullptr;
+        return;
+    }
 
     EnsureLookup();
     const bool had_hit = state_.lookup_state == LookupState::Hit;
     if (TryServeCacheHit(context, result)) {
-        input_->RecordCachedExplainDecision();
+        if (explain_ != nullptr && result != nullptr) {
+            input_->FlushSyncPrepareNs();
+            input_->RecordCachedExplainDecision();
+        }
         return;
     }
     if (had_hit) {
@@ -515,8 +541,10 @@ RawExprCacheAdapter::PrefetchAsync(
                 self->state_.lookup_state == LookupState::Miss;
             // Measure where the work executes: WaitPrefetch() observes only
             // whatever wait remains when the Driver eventually joins it.
-            const auto prefetch_start = std::chrono::steady_clock::now();
-            self->input_->PrefetchOnCurrentThread();
+            const auto prefetch_start =
+                measure_prefetch ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
+            self->input_->PrefetchOnCurrentThread(/*on_prefetch_thread=*/true);
             if (measure_prefetch) {
                 self->state_.prefetch_duration_us = std::max<int64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -532,18 +560,13 @@ void
 RawExprCacheAdapter::WaitPrefetch() {
     if (prefetch_future_.has_value()) {
         JoinPrefetch(prefetch_future_);
-    } else {
-        EnsureLookup();
     }
-
-    if (state_.lookup_state != LookupState::Hit) {
-        input_->WaitPrefetch();
-    }
+    input_->WaitPrefetch();
 }
 
-double
-RawExprCacheAdapter::PrefetchWaitMicros() const {
-    return Expr::PrefetchWaitMicros() + input_->PrefetchWaitMicros();
+int64_t
+RawExprCacheAdapter::PrefetchWaitNs() const {
+    return Expr::PrefetchWaitNs() + input_->PrefetchWaitNs();
 }
 
 void

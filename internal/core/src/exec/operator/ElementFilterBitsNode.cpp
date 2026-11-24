@@ -324,6 +324,20 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         if (!all_parents) {
             elem_bitset =
                 struct_element_offsets->RowBitsetToElementBitset(doc_bitset, 0);
+            if (elem_bitset.none()) {
+                if (const auto& explain = query_context_->get_explain();
+                    explain != nullptr) {
+                    explain->SetOpRows(get_operator_id(), 0, 0);
+                    if (total_elements > 0 && element_exprs_ != nullptr) {
+                        MarkExplainEvalEntered(element_exprs_->exprs(),
+                                               explain.get());
+                    }
+                }
+                TargetBitmap bitset(total_elements, true);
+                TargetBitmap valid_bitset(total_elements, true);
+                return std::make_pair(std::move(bitset),
+                                      std::move(valid_bitset));
+            }
         }
 
         TargetBitmap eval_bitset;
