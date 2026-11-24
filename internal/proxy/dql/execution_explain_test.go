@@ -1258,3 +1258,79 @@ func TestExplainIndexHintsDiagnostics(t *testing.T) {
 		{IndexName: "idx_b", IgnoredReason: "lookup_failed"},
 	}, failRes.explainHints)
 }
+
+func TestRenderExplainTimingAndPrefetchWaitInJSONAndText(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "title"}},
+	}
+	leaves := map[int64]explain.LeafInfo{
+		3: {Condition: `title contains "%降噪%"`, Type: "contains", FieldID: 101, Field: "title"},
+	}
+	seg := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       1,
+			SealedSegments: 1,
+			RowsTotal:      50000,
+			Operators: []*explainpb.ExplainOpStats{
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+					Segments:         1,
+					RowsIn:           50000,
+					RowsOut:          31,
+					Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 8_100_000, MinNs: 8_100_000, MaxNs: 8_100_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 6_300_000, MinNs: 6_300_000, MaxNs: 6_300_000},
+					Conditions: []*explainpb.ExplainConditionStats{{
+						ExprId:       3,
+						FieldId:      101,
+						Segments:     1,
+						RowsIn:       50000,
+						IdxScan:      50000,
+						RawScan:      31,
+						RowsOut:      31,
+						EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+						PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 6_500_000, MinNs: 6_500_000, MaxNs: 6_500_000},
+						Used: []*explainpb.ExplainIndexUseStats{{
+							IndexId:      459123456789100001,
+							Family:       "ngram",
+							Segments:     1,
+							IdxScan:      50000,
+							RawScan:      31,
+							RowsSegments: 1,
+							RowsIn:       50000,
+							RowsOut:      31,
+							EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+							PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 6_500_000, MinNs: 6_500_000, MaxNs: 6_500_000},
+						}},
+					}},
+				},
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments:         1,
+					RowsIn:           31,
+					RowsOut:          10,
+					Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 4_200_000, MinNs: 4_200_000, MaxNs: 4_200_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+				},
+			},
+		},
+	}
+
+	textOut, err := renderExplainForTest(enableExplainKV(), []*explainpb.ExecutionExplain{seg}, leaves, schema, nil, func([]int64) map[int64]string {
+		return map[int64]string{459123456789100001: "title_ngram"}
+	})
+	require.NoError(t, err)
+	assert.Contains(t, textOut, "[op 0] filter (segments=1, rows: 50000 -> 31, time=8.1ms, prefetch_wait=6.3ms)")
+	assert.Contains(t, textOut, `expr: title contains "%降噪%" (segments=1, rows: 50000 -> 31, idx_scan=50000, raw_scan=31, eval=1.5ms, prefetch=6.5ms)`)
+	assert.Contains(t, textOut, "index title_ngram (ngram): segments=1, rows: 50000 -> 31, idx_scan=50000, raw_scan=31, eval=1.5ms, prefetch=6.5ms")
+	assert.Contains(t, textOut, "[op 1] vector_search (segments=1, rows: 31 -> 10, time=4.2ms)")
+
+	jsonOut, err := renderExplainForTest(enableJSONExplainKV(), []*explainpb.ExecutionExplain{seg}, leaves, schema, nil, func([]int64) map[int64]string {
+		return map[int64]string{459123456789100001: "title_ngram"}
+	})
+	require.NoError(t, err)
+	assert.Contains(t, jsonOut, `"time_ns":{"sum_ns":8100000,"min_ns":8100000,"avg_ns":8100000,"max_ns":8100000}`)
+	assert.Contains(t, jsonOut, `"prefetch_wait_time_ns":{"sum_ns":6300000,"min_ns":6300000,"avg_ns":6300000,"max_ns":6300000}`)
+	assert.Contains(t, jsonOut, `"eval_time_ns":{"sum_ns":1500000,"min_ns":1500000,"avg_ns":1500000,"max_ns":1500000}`)
+	assert.Contains(t, jsonOut, `"prefetch_time_ns":{"sum_ns":6500000,"min_ns":6500000,"avg_ns":6500000,"max_ns":6500000}`)
+	assert.NotContains(t, jsonOut, "459123456789100001")
+}

@@ -12,6 +12,7 @@
 #include "exec/expression/GISConjunctExpr.h"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -155,7 +156,9 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
 
 void
 PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Join this leaf's prefetch before RunRTreeQuery reads spatial_reader_.
+    // Self-guard like every other SegmentExpr subclass: block until the
+    // prefetch-pool DetermineExecPath() has finished before RunRTreeQuery()
+    // selects and pins the exact spatial entry on the query thread.
     WaitPrefetch();
     EnsureExecPathDetermined();
     auto real_batch_size = NextBatchSize();
@@ -167,12 +170,22 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     // Phase 1: build B_coarse once for the whole segment.
     if (!st_->coarse_done) {
+        const int64_t setup_ns = explain_ != nullptr ? TakeSyncPrepareNs() : 0;
         TargetBitmap cand(active_count_, st_->is_and);  // AND -> 1s / OR -> 0s
         int unusable_index = 0;  // preds whose R-Tree pin came up empty
         int short_index = 0;     // preds whose legacy R-Tree is short
         int no_index = 0;        // preds with no geometry index at all
-        for (auto& p : st_->preds) {
+        std::vector<int64_t> pred_rtree_ns;
+        if (explain_ != nullptr) {
+            pred_rtree_ns.assign(st_->preds.size(), 0);
+        }
+        for (size_t i = 0; i < st_->preds.size(); ++i) {
+            auto& p = st_->preds[i];
             if (p.has_index) {
+                const auto rtree_start =
+                    explain_ != nullptr
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
                 switch (RunRTreeQuery(p)) {
                     case CoarseOutcome::kIndexUnusable:
                         ++unusable_index;
@@ -182,6 +195,12 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         break;
                     case CoarseOutcome::kPruned:
                         break;
+                }
+                if (explain_ != nullptr) {
+                    pred_rtree_ns[i] =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - rtree_start)
+                            .count();
                 }
             } else {
                 // No R-Tree index: coarse degenerates to the full set; the
@@ -202,15 +221,33 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         coarse_index_degraded_ = (unusable_index > 0 || short_index > 0);
         EnsureExplainDecisionRecorded();
-        if (explain_ != nullptr && st_->explain_used_index) {
-            for (auto& p : st_->preds) {
-                if (p.expr_id != 0) {
-                    if (p.explain_slot != nullptr) {
-                        ExplainRecorder::AddSlotPhase1IdxScan(p.explain_slot,
-                                                              active_count_);
-                    } else {
-                        explain_->AddPhase1IdxScan(p.expr_id, active_count_);
+        if (explain_ != nullptr) {
+            if (st_->explain_used_index) {
+                int64_t active = 0;
+                for (const auto& p : st_->preds) {
+                    if (p.expr_id != 0) {
+                        ++active;
                     }
+                }
+                const int64_t setup_share =
+                    (active > 0 && setup_ns > 0) ? setup_ns / active : 0;
+                for (size_t i = 0; i < st_->preds.size(); ++i) {
+                    auto& p = st_->preds[i];
+                    if (p.expr_id == 0) {
+                        continue;
+                    }
+                    ExplainRecorder::AddSlotPhase1IdxScan(p.explain_slot,
+                                                          active_count_);
+                    ExplainRecorder::AddSlotEvalNs(
+                        p.explain_slot, pred_rtree_ns[i] + setup_share);
+                }
+            } else {
+                int64_t total_coarse_ns = setup_ns;
+                for (int64_t ns : pred_rtree_ns) {
+                    total_coarse_ns += ns;
+                }
+                if (total_coarse_ns > 0) {
+                    st_->pending_degraded_coarse_ns += total_coarse_ns;
                 }
             }
         }
@@ -365,6 +402,9 @@ PhyGISRefineConjunctExpr::PrefetchRawData() {
 
 void
 PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
+    // Self-guard like every other SegmentExpr subclass (see the Coarse node):
+    // drain the prefetch future before reading the raw column so a direct
+    // caller that skipped the operator-level wait still sees a warmed column.
     WaitPrefetch();
     EnsureExecPathDetermined();
     EnsureExplainDecisionRecorded();
@@ -411,6 +451,10 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 
     if (!survivors.none()) {
+        const bool track_explain = explain_ != nullptr;
+        const auto refine_start = track_explain
+                                      ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
         // Build per-thread query geometries + prepared forms ONCE per batch.
         // qgeoms is reserved so it never reallocates (prepared references it).
         GEOSContextHandle_t qctx = GetThreadLocalGEOSContext();
@@ -426,7 +470,6 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // shared_ptr: an in-flight query keeps the published cache snapshot
         // alive across a concurrent sealed-segment reopen/drop.
         auto geometry_cache = segment_->GetGeometryCache(st_->field_id);
-        const bool track_explain = explain_ != nullptr;
         std::vector<int64_t> in_cnt;
         std::vector<int64_t> out_cnt;
         if (track_explain) {
@@ -531,19 +574,27 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
 
         if (track_explain) {
+            const auto refine_ns =
+                std::exchange(st_->pending_degraded_coarse_ns, 0) +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - refine_start)
+                    .count();
+            int64_t active_preds = 0;
+            for (size_t j = 0; j < st_->preds.size(); ++j) {
+                if (st_->preds[j].expr_id != 0 && in_cnt[j] > 0) {
+                    ++active_preds;
+                }
+            }
+            const int64_t share_ns =
+                active_preds > 0 ? refine_ns / active_preds : 0;
             for (size_t j = 0; j < st_->preds.size(); ++j) {
                 auto& p = st_->preds[j];
                 if (p.expr_id != 0 && in_cnt[j] > 0) {
                     st_->RecordPredDecision(explain_, p);
-                    if (p.explain_slot != nullptr) {
-                        ExplainRecorder::AddSlotRawScan(p.explain_slot,
-                                                        in_cnt[j]);
-                        ExplainRecorder::AddSlotRows(
-                            p.explain_slot, in_cnt[j], out_cnt[j]);
-                    } else {
-                        explain_->AddRawScan(p.expr_id, in_cnt[j]);
-                        explain_->AddRows(p.expr_id, in_cnt[j], out_cnt[j]);
-                    }
+                    ExplainRecorder::AddSlotEvalNs(p.explain_slot, share_ns);
+                    ExplainRecorder::AddSlotRawScan(p.explain_slot, in_cnt[j]);
+                    ExplainRecorder::AddSlotRows(
+                        p.explain_slot, in_cnt[j], out_cnt[j]);
                 }
             }
         }

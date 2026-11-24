@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -179,6 +180,23 @@ class Operator : public std::enable_shared_from_this<Operator> {
     }
 
  protected:
+    template <typename Fn>
+    void
+    RecordPrefetchWait(QueryContext* qc, Fn&& fn) {
+        auto* explain = qc != nullptr ? qc->get_explain().get() : nullptr;
+        if (explain == nullptr) {
+            fn();
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        explain->AddOpPrefetchWaitNs(
+            get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    }
+
     std::unique_ptr<OperatorContext> operator_context_;
 
     RowTypePtr output_type_;

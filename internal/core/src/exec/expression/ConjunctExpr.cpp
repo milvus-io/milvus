@@ -124,15 +124,18 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // instance's offset mode is fixed for its lifetime, so no later
         // call could have used the batch path anyway.)
         std::vector<std::shared_ptr<PhyUnaryRangeFilterExpr>> ngram_exprs;
+        std::vector<ExprPtr> ngram_sources;
         // The fused batch path evaluates eligible LIKE leaves through a shared
         // Phase 1 candidate bitmap and refines survivors sequentially in
         // Phase 2 per batch, attributing funnel row counts without disabling
         // fusion when explain is active.
         if (!has_input_offset) {
             for (size_t idx : like_indices_) {
-                auto input = inputs_[idx];
+                auto source = inputs_[idx];
+                auto input = source;
                 if (auto cached =
-                        std::dynamic_pointer_cast<RawExprCacheAdapter>(input)) {
+                        std::dynamic_pointer_cast<RawExprCacheAdapter>(input);
+                    cached) {
                     input = cached->wrapped_expr();
                 }
                 auto unary_expr =
@@ -142,6 +145,7 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                 }
                 if (unary_expr && unary_expr->CanUseNgramIndex()) {
                     ngram_exprs.push_back(unary_expr);
+                    ngram_sources.push_back(std::move(source));
                     batch_ngram_indices_.insert(idx);
                 }
             }
@@ -161,7 +165,8 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                                                       op_ctx_,
                                                       active_count,
                                                       batch_size,
-                                                      start_pos);
+                                                      start_pos,
+                                                      std::move(ngram_sources));
             inputs_.push_back(like_conjunct);
         } else {
             batch_ngram_indices_.clear();

@@ -98,6 +98,7 @@ struct PredicateCase {
     // eight-row dataset. These expectations do not use the cache or evaluator.
     uint8_t result;
     uint8_t valid;
+    bool expects_raw_prefetch = true;
 };
 
 class RawExprCacheExtendedTest : public ::testing::TestWithParam<Backend> {
@@ -211,12 +212,14 @@ class RawExprCacheExtendedTest : public ::testing::TestWithParam<Backend> {
                             bool same_type,
                             std::vector<proto::plan::GenericValue> values,
                             uint8_t bits,
-                            uint8_t valid) {
+                            uint8_t valid,
+                            bool expects_raw_prefetch = true) {
             cases.push_back({std::move(name),
                              std::make_shared<expr::JsonContainsExpr>(
                                  column, op, same_type, values),
                              bits,
-                             valid});
+                             valid,
+                             expects_raw_prefetch});
         };
         const auto one = IntValue(1);
         const auto two = IntValue(2);
@@ -268,7 +271,8 @@ class RawExprCacheExtendedTest : public ::testing::TestWithParam<Backend> {
                      true,
                      {},
                      op == Op::ContainsAll ? 0xff : 0,
-                     0xff);
+                     0xff,
+                     /*expects_raw_prefetch=*/false);
             contains("array_empty_" + suffix,
                      array,
                      op,
@@ -491,7 +495,9 @@ TEST_P(RawExprCacheExtendedTest, MissHitAndOffsetsPreserveRawResults) {
         EvalCtx context(exec_.get());
         Check(ReadAll(miss, context), c);
         EXPECT_EQ(miss_calls->eval, 3);
-        EXPECT_EQ(miss_calls->prefetch.load(), 1);
+        // Constant-folded predicates (empty JSON_CONTAINS_ANY/ALL) skip eager
+        // raw-column prefetch on a cache miss.
+        EXPECT_EQ(miss_calls->prefetch.load(), c.expects_raw_prefetch ? 1 : 0);
         EXPECT_EQ(miss_recorder.Bits() & (uint64_t{1} << static_cast<uint32_t>(
                                               FeatureBit::ExprCacheHit)),
                   0u)
