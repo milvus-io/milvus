@@ -152,6 +152,14 @@ func (t *Search) executeGoReduce(
 		mlog.Warn(t.ctx, "failed to heapMergeReduce", mlog.Err(err))
 		return nil, err
 	}
+	// The segment frames are released after the last reduction, so $distance
+	// is read here.
+	if err := t.placement.gatherDistances(result, segDFs, nqOffset); err != nil {
+		if result.DF != nil {
+			result.DF.Release()
+		}
+		return nil, err
+	}
 	return result, nil
 }
 
