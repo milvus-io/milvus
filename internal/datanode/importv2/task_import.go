@@ -58,6 +58,7 @@ type ImportTask struct {
 	syncMgr    syncmgr.SyncManager
 	cm         storage.ChunkManager
 	metaCaches map[string]metacache.MetaCache
+	picker     *SegmentPicker
 }
 
 func NewImportTask(req *datapb.ImportRequest,
@@ -94,6 +95,7 @@ func NewImportTask(req *datapb.ImportRequest,
 		manager:      manager,
 		syncMgr:      syncMgr,
 		cm:           cm,
+		picker:       NewSegmentPicker(),
 	}
 	task.metaCaches = NewMetaCache(req, req.GetStorageVersion(), req.GetUseLoonFfi())
 	return task
@@ -161,6 +163,7 @@ func (t *ImportTask) Clone() Task {
 		syncMgr:      t.syncMgr,
 		cm:           t.cm,
 		metaCaches:   t.metaCaches,
+		picker:       t.picker,
 	}
 }
 
@@ -319,7 +322,7 @@ func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs
 				return err
 			}
 			selected, size := src.Select(rows, outputs.spill.Share)
-			id, err := PickSegment(t.req.GetRequestSegments(), t.GetVchannels()[c], t.GetPartitionIDs()[p])
+			id, err := t.picker.PickSegment(t.req.GetRequestSegments(), t.GetVchannels()[c], t.GetPartitionIDs()[p], size)
 			if err != nil {
 				return err
 			}
