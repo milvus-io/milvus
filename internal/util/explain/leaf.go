@@ -108,6 +108,15 @@ type SubSearchMeta struct {
 	Hints       []HintSpec
 }
 
+// TimeStats is the per-segment latency distribution in nanoseconds across
+// participating segments.
+type TimeStats struct {
+	SumNs int64 `json:"sum_ns"`
+	MinNs int64 `json:"min_ns"`
+	AvgNs int64 `json:"avg_ns"`
+	MaxNs int64 `json:"max_ns"`
+}
+
 // ConditionNode is implemented by *LogicCondition and *LeafCondition.
 type ConditionNode interface {
 	isConditionNode()
@@ -140,6 +149,8 @@ type LeafCondition struct {
 	RowsIn          int64         `json:"rows_in"`
 	RowsOut         int64         `json:"rows_out"`
 	ElementHits     int64         `json:"element_hits,omitempty"`
+	EvalTimeNs      *TimeStats    `json:"eval_time_ns,omitempty"`
+	PrefetchTimeNs  *TimeStats    `json:"prefetch_time_ns,omitempty"`
 	Used            []IndexUse    `json:"used"`
 	RawScanSegments int           `json:"raw_scan_segments"`
 	Reasons         []ReasonCount `json:"reasons"`
@@ -149,14 +160,16 @@ func (*LeafCondition) isConditionNode() {}
 
 // OpSummary is the cross-segment summary of one physical pipeline operator.
 type OpSummary struct {
-	Operator       string          `json:"operator"`
-	Step           int             `json:"step"`
-	Domain         string          `json:"domain,omitempty"`
-	Segments       int             `json:"segments"`
-	RowsIn         int64           `json:"rows_in"`
-	RowsOut        int64           `json:"rows_out"`
-	CachedSegments int             `json:"cached_segments,omitempty"`
-	Conditions     []ConditionNode `json:"conditions,omitempty"`
+	Operator           string          `json:"operator"`
+	Step               int             `json:"step"`
+	Domain             string          `json:"domain,omitempty"`
+	Segments           int             `json:"segments"`
+	RowsIn             int64           `json:"rows_in"`
+	RowsOut            int64           `json:"rows_out"`
+	TimeNs             *TimeStats      `json:"time_ns,omitempty"`
+	PrefetchWaitTimeNs *TimeStats      `json:"prefetch_wait_time_ns,omitempty"`
+	CachedSegments     int             `json:"cached_segments,omitempty"`
+	Conditions         []ConditionNode `json:"conditions,omitempty"`
 
 	kind    explainpb.ExplainOp
 	ordinal int32
@@ -189,28 +202,32 @@ type Summary struct {
 
 // IndexUse is how many segments answered one condition with one index family.
 type IndexUse struct {
-	Kind        string `json:"kind"`
-	IndexID     int64  `json:"-"`
-	IndexName   string `json:"index_name"`
-	Family      string `json:"family"`
-	Path        string `json:"path,omitempty"`
-	Segments    int    `json:"segments"`
-	RowsIn      *int64 `json:"rows_in,omitempty"`
-	RowsOut     *int64 `json:"rows_out,omitempty"`
-	IdxScan     int64  `json:"idx_scan"`
-	RawScan     int64  `json:"raw_scan"`
-	ElementHits int64  `json:"element_hits,omitempty"`
+	Kind           string     `json:"kind"`
+	IndexID        int64      `json:"-"`
+	IndexName      string     `json:"index_name"`
+	Family         string     `json:"family"`
+	Path           string     `json:"path,omitempty"`
+	Segments       int        `json:"segments"`
+	RowsIn         *int64     `json:"rows_in,omitempty"`
+	RowsOut        *int64     `json:"rows_out,omitempty"`
+	IdxScan        int64      `json:"idx_scan"`
+	RawScan        int64      `json:"raw_scan"`
+	ElementHits    int64      `json:"element_hits,omitempty"`
+	EvalTimeNs     *TimeStats `json:"eval_time_ns,omitempty"`
+	PrefetchTimeNs *TimeStats `json:"prefetch_time_ns,omitempty"`
 }
 
 // ReasonCount is what the non-index segments of a condition did for one
 // fallback or short-circuit reason.
 type ReasonCount struct {
-	Reason   string `json:"reason"`
-	Segments int    `json:"segments"`
-	RowsIn   *int64 `json:"rows_in,omitempty"`
-	RowsOut  *int64 `json:"rows_out,omitempty"`
-	IdxScan  int64  `json:"idx_scan"`
-	RawScan  int64  `json:"raw_scan"`
+	Reason         string     `json:"reason"`
+	Segments       int        `json:"segments"`
+	RowsIn         *int64     `json:"rows_in,omitempty"`
+	RowsOut        *int64     `json:"rows_out,omitempty"`
+	IdxScan        int64      `json:"idx_scan"`
+	RawScan        int64      `json:"raw_scan"`
+	EvalTimeNs     *TimeStats `json:"eval_time_ns,omitempty"`
+	PrefetchTimeNs *TimeStats `json:"prefetch_time_ns,omitempty"`
 }
 
 func resolveIndexName(indexID int64, family string, indexNames map[int64]string) string {
@@ -478,6 +495,28 @@ func subPathRows(rowsSegs, rowsIn, rowsOut int64, expectedSegs int) (*int64, *in
 	return &inVal, &outVal
 }
 
+func subPathTimeStats(acc *explainpb.ExplainTimeAccum, expectedSegs int) *TimeStats {
+	if acc == nil || expectedSegs <= 0 || acc.GetCount() != int64(expectedSegs) {
+		return nil
+	}
+	cnt := acc.GetCount()
+	sumNs := max(int64(0), acc.GetSumNs())
+	return &TimeStats{
+		SumNs: sumNs,
+		MinNs: max(int64(0), acc.GetMinNs()),
+		AvgNs: sumNs / cnt,
+		MaxNs: max(int64(0), acc.GetMaxNs()),
+	}
+}
+
+func optionalTimeStats(acc *explainpb.ExplainTimeAccum, expectedSegs int) *TimeStats {
+	ts := subPathTimeStats(acc, expectedSegs)
+	if ts == nil || ts.SumNs <= 0 {
+		return nil
+	}
+	return ts
+}
+
 func buildLeafCondition(
 	c *explainpb.ExplainConditionStats,
 	leaves map[int64]LeafInfo,
@@ -488,23 +527,30 @@ func buildLeafCondition(
 	segs := int(c.GetSegments())
 	skippedSegs := int(c.GetSkippedSegments())
 	skipped := segs > 0 && skippedSegs == segs
+	var condEvalTime *TimeStats
+	if !skipped {
+		condEvalTime = subPathTimeStats(c.GetEvalTime(), segs-skippedSegs)
+	}
+	condPrefetchTime := optionalTimeStats(c.GetPrefetchTime(), segs)
 
 	used := make([]IndexUse, 0, len(c.GetUsed()))
 	for _, u := range c.GetUsed() {
 		uSegs := int(u.GetSegments())
 		rowsIn, rowsOut := subPathRows(u.GetRowsSegments(), u.GetRowsIn(), u.GetRowsOut(), uSegs)
 		used = append(used, IndexUse{
-			Kind:        scalarIndexKind,
-			IndexID:     u.GetIndexId(),
-			IndexName:   resolveIndexName(u.GetIndexId(), u.GetFamily(), indexNames),
-			Family:      u.GetFamily(),
-			Path:        u.GetPath(),
-			Segments:    uSegs,
-			RowsIn:      rowsIn,
-			RowsOut:     rowsOut,
-			IdxScan:     u.GetIdxScan(),
-			RawScan:     u.GetRawScan(),
-			ElementHits: u.GetElementHits(),
+			Kind:           scalarIndexKind,
+			IndexID:        u.GetIndexId(),
+			IndexName:      resolveIndexName(u.GetIndexId(), u.GetFamily(), indexNames),
+			Family:         u.GetFamily(),
+			Path:           u.GetPath(),
+			Segments:       uSegs,
+			RowsIn:         rowsIn,
+			RowsOut:        rowsOut,
+			IdxScan:        u.GetIdxScan(),
+			RawScan:        u.GetRawScan(),
+			ElementHits:    u.GetElementHits(),
+			EvalTimeNs:     subPathTimeStats(u.GetEvalTime(), uSegs),
+			PrefetchTimeNs: optionalTimeStats(u.GetPrefetchTime(), uSegs),
 		})
 	}
 	sort.SliceStable(used, func(a, b int) bool {
@@ -525,12 +571,14 @@ func buildLeafCondition(
 		rSegs := int(r.GetSegments())
 		rowsIn, rowsOut := subPathRows(r.GetRowsSegments(), r.GetRowsIn(), r.GetRowsOut(), rSegs)
 		reasons = append(reasons, ReasonCount{
-			Reason:   r.GetReason(),
-			Segments: rSegs,
-			RowsIn:   rowsIn,
-			RowsOut:  rowsOut,
-			IdxScan:  0,
-			RawScan:  r.GetRawScan(),
+			Reason:         r.GetReason(),
+			Segments:       rSegs,
+			RowsIn:         rowsIn,
+			RowsOut:        rowsOut,
+			IdxScan:        0,
+			RawScan:        r.GetRawScan(),
+			EvalTimeNs:     subPathTimeStats(r.GetEvalTime(), rSegs),
+			PrefetchTimeNs: optionalTimeStats(r.GetPrefetchTime(), rSegs),
 		})
 	}
 	sort.Slice(reasons, func(i, j int) bool {
@@ -551,6 +599,8 @@ func buildLeafCondition(
 		RowsIn:          c.GetRowsIn(),
 		RowsOut:         c.GetRowsOut(),
 		ElementHits:     c.GetElementHits(),
+		EvalTimeNs:      condEvalTime,
+		PrefetchTimeNs:  condPrefetchTime,
 		Used:            used,
 		RawScanSegments: int(c.GetRawScanSegments()),
 		Reasons:         reasons,
@@ -782,16 +832,19 @@ func buildOps(
 				}
 				conds = append(conds, buildLeafCondition(cPb, scopedLeaves, indexNames, fieldNames))
 			}
+			opSegs := int(opPb.GetSegments())
 			built = append(built, opRaw{
 				summary: OpSummary{
-					Operator:       OpName(kind),
-					Domain:         opPb.GetDomain(),
-					Segments:       int(opPb.GetSegments()),
-					RowsIn:         opPb.GetRowsIn(),
-					RowsOut:        opPb.GetRowsOut(),
-					CachedSegments: int(opPb.GetCachedSegments()),
-					kind:           kind,
-					ordinal:        opPb.GetOrdinal(),
+					Operator:           OpName(kind),
+					Domain:             opPb.GetDomain(),
+					Segments:           opSegs,
+					RowsIn:             opPb.GetRowsIn(),
+					RowsOut:            opPb.GetRowsOut(),
+					TimeNs:             subPathTimeStats(opPb.GetTime(), opSegs),
+					PrefetchWaitTimeNs: optionalTimeStats(opPb.GetPrefetchWaitTime(), opSegs),
+					CachedSegments:     int(opPb.GetCachedSegments()),
+					kind:               kind,
+					ordinal:            opPb.GetOrdinal(),
 				},
 				conds: conds,
 			})
@@ -917,6 +970,60 @@ func (w *explainWriter) kvRange(k string, in, out int64) {
 	w.buf = strconv.AppendInt(w.buf, out, 10)
 }
 
+func appendScaledCenti(buf []byte, centi int64, unit string) []byte {
+	whole := centi / 100
+	frac := centi % 100
+	buf = strconv.AppendInt(buf, whole, 10)
+	if frac > 0 {
+		buf = append(buf, '.')
+		buf = append(buf, byte('0'+frac/10))
+		if d2 := frac % 10; d2 > 0 {
+			buf = append(buf, byte('0'+d2))
+		}
+	}
+	return append(buf, unit...)
+}
+
+func appendDurationNs(buf []byte, ns int64) []byte {
+	if ns <= 0 {
+		return append(buf, "0ns"...)
+	}
+	if ns < 1_000 {
+		buf = strconv.AppendInt(buf, ns, 10)
+		return append(buf, "ns"...)
+	}
+	if ns < 999_995 {
+		return appendScaledCenti(buf, (ns+5)/10, "us")
+	}
+	if ns < 999_995_000 {
+		return appendScaledCenti(buf, (ns+5_000)/10_000, "ms")
+	}
+	centiS := ns/10_000_000 + (ns%10_000_000+5_000_000)/10_000_000
+	return appendScaledCenti(buf, centiS, "s")
+}
+
+func (w *explainWriter) durationNs(ns int64) *explainWriter {
+	w.buf = appendDurationNs(w.buf, ns)
+	return w
+}
+
+// Template (1 sample):  `, <label>=<sum>`
+// Template (>1 sample): `, <label>: avg=<avg>, max=<max>, min=<min>, sum=<sum>`
+func (w *explainWriter) kvTime(label string, ts *TimeStats, samples int) {
+	if ts == nil {
+		return
+	}
+	w.comma()
+	if samples <= 1 {
+		w.str(label).str("=").durationNs(ts.SumNs)
+		return
+	}
+	w.str(label).str(": avg=").durationNs(ts.AvgNs)
+	w.str(", max=").durationNs(ts.MaxNs)
+	w.str(", min=").durationNs(ts.MinNs)
+	w.str(", sum=").durationNs(ts.SumNs)
+}
+
 // Template: ` (segments=<segs> [sealed=<sealed>, growing=<growing>], rows_total=<rowsTotal>)\n`
 func (w *explainWriter) writeGroupStats(segs, sealed, growing int, rowsTotal int64) {
 	w.str(" (segments=").int(segs)
@@ -926,7 +1033,7 @@ func (w *explainWriter) writeGroupStats(segs, sealed, growing int, rowsTotal int
 
 // Template:
 //
-//	`<indent>[op <step>] <operator> (segments=<n>[, cached_segments=<n>][, domain=<d>], rows: <in> -> <out>)\n`
+//	`<indent>[op <step>] <operator> (segments=<n>[, cached_segments=<n>][, domain=<d>], rows: <in> -> <out>[, time...][, prefetch_wait...])\n`
 func (w *explainWriter) writeOp(depth int, op OpSummary) {
 	w.indent(depth)
 	w.str("[op ").int(op.Step).str("] ").str(op.Operator).str(" (")
@@ -939,6 +1046,8 @@ func (w *explainWriter) writeOp(depth int, op OpSummary) {
 		w.kvStr("domain", op.Domain)
 	}
 	w.kvRange("rows", op.RowsIn, op.RowsOut)
+	w.kvTime("time", op.TimeNs, op.Segments)
+	w.kvTime("prefetch_wait", op.PrefetchWaitTimeNs, op.Segments)
 	w.str(")\n")
 
 	for _, condition := range op.Conditions {
@@ -964,8 +1073,8 @@ func (w *explainWriter) writeCondition(depth int, node ConditionNode) {
 			w.writeCondition(depth+1, child)
 		}
 	case *LeafCondition:
-		// Template (evaluated): `<indent>expr: <cond> (segments=<n>[, skipped_segments=<n>], rows: <in> -> <out>, idx_scan=<n>, raw_scan=<n>[, element_hits=<n>])\n`
-		// Template (skipped):   `<indent>expr: <cond> (segments=<n>[, skipped_segments=<n>], skipped=true)\n`
+		// Template (evaluated): `<indent>expr: <cond> (segments=<n>[, skipped_segments=<n>], rows: <in> -> <out>, idx_scan=<n>, raw_scan=<n>[, element_hits=<n>][, eval...][, prefetch...])\n`
+		// Template (skipped):   `<indent>expr: <cond> (segments=<n>[, skipped_segments=<n>], skipped=true[, prefetch...])\n`
 		w.indent(depth)
 		w.str("expr: ").str(condition.Condition).str(" (")
 		w.beginList()
@@ -983,9 +1092,11 @@ func (w *explainWriter) writeCondition(depth int, node ConditionNode) {
 				w.kvInt("element_hits", condition.ElementHits)
 			}
 		}
+		w.kvTime("eval", condition.EvalTimeNs, condition.Segments-condition.SkippedSegments)
+		w.kvTime("prefetch", condition.PrefetchTimeNs, condition.Segments)
 		w.str(")\n")
 
-		// Template: `<indent+1>index <name>[ (<family>)]: segments=<n>[, rows: <in> -> <out>], idx_scan=<n>, raw_scan=<n>[, element_hits=<n>]\n`
+		// Template: `<indent+1>index <name>[ (<family>)]: segments=<n>[, rows: <in> -> <out>], idx_scan=<n>, raw_scan=<n>[, element_hits=<n>][, eval...][, prefetch...]\n`
 		for _, used := range condition.Used {
 			name := used.IndexName
 			if name == "" {
@@ -1007,10 +1118,12 @@ func (w *explainWriter) writeCondition(depth int, node ConditionNode) {
 			if used.ElementHits > 0 {
 				w.kvInt("element_hits", used.ElementHits)
 			}
+			w.kvTime("eval", used.EvalTimeNs, used.Segments)
+			w.kvTime("prefetch", used.PrefetchTimeNs, used.Segments)
 			w.str("\n")
 		}
 
-		// Template: `<indent+1>(cached|not_nullable|constant_folded|raw (<reason>)): segments=<n>[, rows: <in> -> <out>], idx_scan=0, raw_scan=<n>\n`
+		// Template: `<indent+1>(cached|not_nullable|constant_folded|raw (<reason>)): segments=<n>[, rows: <in> -> <out>], idx_scan=0, raw_scan=<n>[, eval...][, prefetch...]\n`
 		for _, reason := range condition.Reasons {
 			w.indent(depth + 1)
 			if reason.Reason == cachedReason || reason.Reason == notNullableReason || reason.Reason == constantFoldedReason {
@@ -1025,6 +1138,8 @@ func (w *explainWriter) writeCondition(depth int, node ConditionNode) {
 			}
 			w.kvInt("idx_scan", reason.IdxScan)
 			w.kvInt("raw_scan", reason.RawScan)
+			w.kvTime("eval", reason.EvalTimeNs, reason.Segments)
+			w.kvTime("prefetch", reason.PrefetchTimeNs, reason.Segments)
 			w.str("\n")
 		}
 	}

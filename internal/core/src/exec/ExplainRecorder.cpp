@@ -111,6 +111,15 @@ struct UsedAccum {
     int64_t element_hits{0};
 };
 
+void
+SetTimeAccum(proto::explain::ExplainTimeAccum* dst, int64_t ns) {
+    const int64_t clamped = std::max<int64_t>(0, ns);
+    dst->set_count(1);
+    dst->set_sum_ns(clamped);
+    dst->set_min_ns(clamped);
+    dst->set_max_ns(clamped);
+}
+
 }  // namespace
 
 bool
@@ -151,6 +160,8 @@ ExplainRecorder::PopulateOps(
         }
         op_pb->set_rows_in(op.rows_in);
         op_pb->set_rows_out(op.rows_out);
+        SetTimeAccum(op_pb->mutable_time(), op.time_ns);
+        SetTimeAccum(op_pb->mutable_prefetch_wait_time(), op.prefetch_wait_ns);
         op_nodes[i] = op_pb;
     }
     return op_nodes;
@@ -249,16 +260,22 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
     c_pb->set_element_hits(cond_element_hits);
     standalone_out = std::max(standalone_out, rows_out);
 
+    const int64_t eval_ns = leaf.slot.eval_ns.load(std::memory_order_relaxed);
+    const int64_t pf_ns = leaf.slot.prefetch_ns.load(std::memory_order_relaxed);
     const bool single_access_path =
         (used_map.size() + reason_raw_map.size()) == 1;
     const bool rows_recorded =
         leaf.slot.rows_recorded.load(std::memory_order_relaxed);
-    const bool unmeasured_whole_filter_cache =
-        !rows_recorded && rows_total_ > 0 &&
-        leaf.domain_state != DomainState::Empty && used_map.empty() &&
-        reason_raw_map.count("cached") == 1;
     const bool populate_sub_rows =
-        single_access_path && !unmeasured_whole_filter_cache;
+        single_access_path && (!leaf.whole_filter_cached || rows_recorded);
+    const bool emit_eval_time = expr_id != 0 && !leaf.whole_filter_cached;
+
+    if (expr_id != 0) {
+        SetTimeAccum(c_pb->mutable_prefetch_time(), pf_ns);
+        if (emit_eval_time) {
+            SetTimeAccum(c_pb->mutable_eval_time(), eval_ns);
+        }
+    }
 
     for (const auto& [uk, u] : used_map) {
         auto* u_pb = c_pb->add_used();
@@ -278,6 +295,12 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
             u_pb->set_rows_in(rows_in);
             u_pb->set_rows_out(rows_out);
         }
+        if (single_access_path && expr_id != 0) {
+            if (emit_eval_time) {
+                SetTimeAccum(u_pb->mutable_eval_time(), eval_ns);
+            }
+            SetTimeAccum(u_pb->mutable_prefetch_time(), pf_ns);
+        }
     }
 
     bool has_raw_fallback = false;
@@ -294,6 +317,12 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
             r_pb->set_rows_segments(1);
             r_pb->set_rows_in(rows_in);
             r_pb->set_rows_out(rows_out);
+        }
+        if (single_access_path && expr_id != 0) {
+            if (emit_eval_time) {
+                SetTimeAccum(r_pb->mutable_eval_time(), eval_ns);
+            }
+            SetTimeAccum(r_pb->mutable_prefetch_time(), pf_ns);
         }
     }
     if (has_raw_fallback) {
@@ -426,6 +455,11 @@ ExplainRecorder::Finish() const {
             c_pb->set_field_id(leaf.field_id);
             c_pb->set_segments(1);
             c_pb->set_skipped_segments(1);
+            if (key.expr_id != 0) {
+                SetTimeAccum(
+                    c_pb->mutable_prefetch_time(),
+                    leaf.slot.prefetch_ns.load(std::memory_order_relaxed));
+            }
             continue;
         }
         PopulateCondition(key.expr_id, leaf, c_pb, standalone_out);

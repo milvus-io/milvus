@@ -626,8 +626,13 @@ class Expr : public std::enable_shared_from_this<Expr> {
     static void
     WaitForPrefetches(const std::vector<std::shared_ptr<Expr>>& exprs);
 
-    virtual double
-    PrefetchWaitMicros() const;
+    virtual int64_t
+    PrefetchWaitNs() const;
+
+    double
+    PrefetchWaitMicros() const {
+        return static_cast<double>(PrefetchWaitNs()) / 1000.0;
+    }
 
     // Bind the request-scoped sealed read snapshot to this expression.
     // Called right after construction by the expression compiler; the pointer
@@ -678,13 +683,20 @@ class Expr : public std::enable_shared_from_this<Expr> {
     JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending);
 
     void
+    RecordForegroundPrefetchWaitNs(int64_t wait_ns) const noexcept {
+        if (wait_ns > 0) {
+            prefetch_wait_ns_ += wait_ns;
+        }
+    }
+
+    void
     RefreshExplainSlot() {
         explain_slot_ = (expr_id_ != 0 && explain_ != nullptr)
                             ? explain_->EnsureLeafSlot(expr_id_)
                             : nullptr;
     }
 
-    mutable double prefetch_wait_us_{0};
+    mutable int64_t prefetch_wait_ns_{0};
     DataType type_;
     std::vector<std::shared_ptr<Expr>> inputs_;
     std::string name_;
@@ -710,13 +722,27 @@ EvalChildWithExplain(const ExprPtr& child,
                      EvalCtx& context,
                      VectorPtr& result,
                      ExplainRecorder* explain) {
-    child->Eval(context, result);
-    if (explain == nullptr || child == nullptr || child->expr_id() == 0 ||
-        result == nullptr) {
+    const bool explain_leaf =
+        explain != nullptr && child != nullptr && child->expr_id() != 0;
+    if (!explain_leaf) {
+        child->Eval(context, result);
         return;
     }
+    child->WaitPrefetch();
+    const auto start = std::chrono::steady_clock::now();
+    explain->SetInLeafEval(true);
+    child->Eval(context, result);
+    explain->SetInLeafEval(false);
+    if (result == nullptr || result->size() == 0) {
+        return;
+    }
+    const auto elapsed_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    ExplainRecorder::AddSlotEvalNs(child->explain_slot(), elapsed_ns);
     if (auto col = std::dynamic_pointer_cast<ColumnVector>(result);
-        col != nullptr && col->IsBitmap() && col->size() > 0) {
+        col != nullptr && col->IsBitmap()) {
         const auto& mask = context.get_bitmap_input();
         const int64_t rows_in = mask.empty()
                                     ? static_cast<int64_t>(col->size())
@@ -3505,6 +3531,15 @@ class SegmentExpr : public Expr {
             std::call_once(determine_exec_path_once_, [&]() {
                 selected_here = true;
                 exec_path_selected_by_prefetch_ = on_prefetch_thread;
+                const bool measure_prefetch =
+                    on_prefetch_thread && explain_ != nullptr;
+                const bool measure_sync_prepare = !on_prefetch_thread &&
+                                                  explain_ != nullptr &&
+                                                  !explain_->in_leaf_eval();
+                const auto prep_start =
+                    (measure_prefetch || measure_sync_prepare)
+                        ? Clock::now()
+                        : Clock::time_point{};
                 // Publish a terminal failure as well as a successful path. Letting
                 // an exception escape can leave pthread_once active on this runtime,
                 // so cleanup's second call would wait forever after prefetch fails.
@@ -3516,6 +3551,20 @@ class SegmentExpr : public Expr {
                 } catch (...) {
                     determine_exec_path_error_ = std::current_exception();
                 }
+                if (measure_prefetch || measure_sync_prepare) {
+                    const auto prep_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            Clock::now() - prep_start)
+                            .count();
+                    if (prep_ns > 0) {
+                        if (measure_prefetch) {
+                            const_cast<SegmentExpr*>(this)->AttributePrefetchNs(
+                                prep_ns);
+                        } else {
+                            sync_prepare_ns_ += prep_ns;
+                        }
+                    }
+                }
                 exec_path_ready_.store(true, std::memory_order_release);
             });
             // Only the foreground time spent waiting for path selection by
@@ -3523,13 +3572,28 @@ class SegmentExpr : public Expr {
             // only the remaining wait.
             if (!on_prefetch_thread && !selected_here &&
                 exec_path_selected_by_prefetch_) {
-                prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
-                                         Clock::now() - start)
-                                         .count();
+                const auto wait_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now() - start)
+                        .count();
+                RecordForegroundPrefetchWaitNs(wait_ns);
             }
         }
         if (determine_exec_path_error_) {
             std::rethrow_exception(determine_exec_path_error_);
+        }
+    }
+
+    int64_t
+    TakeSyncPrepareNs() noexcept {
+        return std::exchange(sync_prepare_ns_, 0);
+    }
+
+    void
+    FlushSyncPrepareNs() noexcept {
+        const int64_t ns = TakeSyncPrepareNs();
+        if (ns > 0) {
+            ExplainRecorder::AddSlotEvalNs(explain_slot_, ns);
         }
     }
 
@@ -3561,10 +3625,27 @@ class SegmentExpr : public Expr {
     // completed.
     struct LeafEvalGuard {
         SegmentExpr* self{nullptr};
+        bool record_decision{false};
+
+        LeafEvalGuard() noexcept = default;
+
+        LeafEvalGuard(SegmentExpr* s, bool rec) noexcept
+            : self(s), record_decision(rec) {
+        }
+
+        LeafEvalGuard(LeafEvalGuard&& other) noexcept
+            : self(std::exchange(other.self, nullptr)),
+              record_decision(std::exchange(other.record_decision, false)) {
+        }
+
+        LeafEvalGuard(const LeafEvalGuard&) = delete;
+        LeafEvalGuard&
+        operator=(const LeafEvalGuard&) = delete;
+
         ~LeafEvalGuard() noexcept {
             if (self != nullptr) {
                 self->current_bitmap_input_ = TargetBitmapView{};
-                if (!self->explain_decision_recorded_ &&
+                if (record_decision && !self->explain_decision_recorded_ &&
                     std::uncaught_exceptions() == 0) {
                     const int64_t pos = self->UseIndexCursor()
                                             ? self->current_index_chunk_pos_
@@ -3595,10 +3676,23 @@ class SegmentExpr : public Expr {
         WaitPrefetch();
         SetHasOffsetInput(input != nullptr);
         EnsureExecPathDetermined();
-        if (explain_ != nullptr) {
-            current_bitmap_input_ = context.get_bitmap_input();
+
+        if (explain_ == nullptr) {
+            return LeafEvalGuard{};
         }
-        return LeafEvalGuard{explain_ != nullptr ? this : nullptr};
+
+        const bool has_batch_rows =
+            input != nullptr ? !input->empty() : (GetNextBatchSize() > 0);
+        if (!has_batch_rows) {
+            if (active_count_ == 0 && input == nullptr) {
+                EnsureExplainDecisionRecorded();
+            }
+            return LeafEvalGuard{};
+        }
+
+        FlushSyncPrepareNs();
+        current_bitmap_input_ = context.get_bitmap_input();
+        return LeafEvalGuard(this, !explain_decision_recorded_);
     }
 
     void
@@ -4024,7 +4118,7 @@ class SegmentExpr : public Expr {
                       prefetch_pool) override {
         auto self = std::static_pointer_cast<SegmentExpr>(shared_from_this());
         prefetch_future_.emplace(folly::via(prefetch_pool.get(), [self]() {
-            self->PrefetchOnCurrentThread();
+            self->PrefetchOnCurrentThread(/*on_prefetch_thread=*/true);
         }));
     }
 
@@ -4032,33 +4126,46 @@ class SegmentExpr : public Expr {
     // composition wrappers that already run on the prefetch pool from adding
     // a second queueing hop.
     void
-    PrefetchOnCurrentThread() {
+    PrefetchOnCurrentThread(bool on_prefetch_thread = false) {
         if (op_ctx_ != nullptr &&
             op_ctx_->cancellation_token.isCancellationRequested()) {
             return;
         }
-        EnsureExecPathDetermined(/*on_prefetch_thread=*/true);
-        if (exec_path_ == ExprExecPath::JsonStats) {
-            PrefetchJsonStats();
+        EnsureExecPathDetermined(on_prefetch_thread);
+        if (is_constant_folded_) {
             return;
         }
-        if (exec_path_ != ExprExecPath::RawData &&
-            selected_reader_ != nullptr) {
+        const bool measure_io = on_prefetch_thread && explain_ != nullptr;
+        const auto io_start = measure_io
+                                  ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+        bool did_io = false;
+        if (exec_path_ == ExprExecPath::JsonStats) {
+            PrefetchJsonStats();
+            did_io = true;
+        } else if (exec_path_ != ExprExecPath::RawData &&
+                   selected_reader_ != nullptr) {
             selected_reader_->Prefetch();
-        }
-        if (exec_path_ == ExprExecPath::RawData) {
+            did_io = true;
+        } else if (exec_path_ == ExprExecPath::RawData) {
             auto column = CaptureDataScanResources().first;
-            if (!UsesRawPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
-                return;
+            if (UsesRawPrefetch(column.get())) {
+                if (ShouldPrefetchRawDataEagerly()) {
+                    PrefetchRawData();
+                    prefetched_ = true;
+                    did_io = true;
+                } else {
+                    raw_data_prefetch_deferred_ = true;
+                }
             }
-            if (ShouldPrefetchRawDataEagerly()) {
-                PrefetchRawData();
-                prefetched_ = true;
-            } else {
-                raw_data_prefetch_deferred_ = true;
+        }
+        if (measure_io && did_io) {
+            const auto io_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - io_start)
+                    .count();
+            if (io_ns > 0) {
+                AttributePrefetchNs(io_ns);
             }
         }
     }
@@ -4138,12 +4245,15 @@ class SegmentExpr : public Expr {
     WaitPrefetch() override {
         if (prefetch_future_.has_value()) {
             JoinPrefetch(prefetch_future_);
-            return;
         }
-        EnsureExecPathDetermined();
     }
 
  protected:
+    virtual void
+    AttributePrefetchNs(int64_t ns) {
+        ExplainRecorder::AddSlotPrefetchNs(explain_slot_, ns);
+    }
+
     // Non-reentrant nested-index check for callers already inside
     // DetermineExecPath(). Do not call CanUseNestedIndex() from there because
     // it re-enters EnsureExecPathDetermined()'s std::call_once.
@@ -4205,6 +4315,7 @@ class SegmentExpr : public Expr {
     mutable std::atomic<bool> exec_path_ready_{false};
     // Written by the once callback and read after std::call_once returns.
     mutable bool exec_path_selected_by_prefetch_{false};
+    mutable int64_t sync_prepare_ns_{0};
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
     bool execute_all_at_once_{false};
@@ -4550,6 +4661,15 @@ class ExprSet {
     void
     WaitPrefetch() {
         Expr::WaitForPrefetches(exprs_);
+    }
+
+    int64_t
+    PrefetchWaitNs() const {
+        int64_t total = 0;
+        for (const auto& expr : exprs_) {
+            total += expr->PrefetchWaitNs();
+        }
+        return total;
     }
 
  private:

@@ -18,10 +18,12 @@
 // indexes on a single field.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,14 +33,18 @@
 #include "common/FieldData.h"
 #include "common/Geometry.h"
 #include "common/Types.h"
+#include "exec/Driver.h"
+#include "exec/Task.h"
 #include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/LikeConjunctExpr.h"
 #include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/function/FunctionFactory.h"
+#include "exec/operator/ElementFilterBitsNode.h"
 #include "folly/ScopeGuard.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
+#include "folly/synchronization/Baton.h"
 #include "gtest/gtest.h"
 #include "index/Meta.h"
 #include "index/contracts/query/IIndexReaderBase.h"
@@ -8027,5 +8033,1339 @@ TEST(MultiScalarIndexExprTest, ExplainPerHintDiagnostics) {
         auto second = run_cached();
         ASSERT_EQ(second.group().hints_size(), 1);
         expect_hint_unused(second.group().hints(0), kValSortId, "cached");
+    }
+}
+
+TEST(MultiScalarIndexExprTest, ExplainLeafTimingAndSkippedPrefetchAttribution) {
+    // 1. Recorder-level exact nanosecond serialization, multi-operand eval_time
+    // suppression on individual operand sub-items, prefetch_wait_time clamping,
+    // and skipped-leaf prefetch_time.
+    {
+        milvus::exec::ExplainRecorder explain(1000);
+        explain.RegisterOp(0, proto::explain::EXPLAIN_OP_FILTER);
+        explain.SetDefaultFilterStep(0);
+        explain.RegisterLeaf(10, FieldId(101), 0);
+        explain.RegisterLeaf(20, FieldId(102), 0);
+        explain.MarkEvalEntered(10);
+        explain.MarkEvalEntered(20);
+
+        explain.RecordDecision(FieldId(101),
+                               10,
+                               /*used_index=*/true,
+                               5001,
+                               "sort",
+                               false,
+                               "",
+                               milvus::exec::DeclineReason::None);
+        explain.RecordDecision(FieldId(102),
+                               10,
+                               /*used_index=*/false,
+                               0,
+                               "",
+                               false,
+                               "",
+                               milvus::exec::DeclineReason::NoIndexOnField);
+        explain.AddRows(10, 1000, 0);
+        explain.AddLeafEvalNs(10, 1500);
+        explain.AddLeafPrefetchNs(10, 499);  // sub-microsecond ns preserved
+
+        // Short-circuited leaf 20: never evaluated, no RecordDecision, but
+        // background PrefetchAsync spent 8400 ns.
+        explain.AddLeafPrefetchNs(20, 8400);
+        explain.AddOpTimeNs(0, 12600);
+        explain.AddOpPrefetchWaitNs(0, 7600);
+
+        proto::explain::ExecutionExplain seg_node;
+        ASSERT_TRUE(seg_node.ParseFromString(explain.Finish()));
+        ASSERT_EQ(seg_node.group().operators_size(), 1);
+        const auto& op_node = seg_node.group().operators(0);
+        EXPECT_EQ(op_node.time().sum_ns(), 12600);
+        EXPECT_EQ(op_node.prefetch_wait_time().sum_ns(), 7600);
+        ASSERT_EQ(op_node.conditions_size(), 2);
+
+        const auto& cond0 = op_node.conditions(0);
+        EXPECT_EQ(cond0.expr_id(), 10);
+        EXPECT_EQ(cond0.eval_time().sum_ns(), 1500);
+        EXPECT_EQ(cond0.prefetch_time().sum_ns(), 499);
+        ASSERT_EQ(cond0.used_size(), 1);
+        ASSERT_EQ(cond0.reasons_size(), 1);
+        EXPECT_FALSE(cond0.used(0).has_eval_time());
+        EXPECT_FALSE(cond0.reasons(0).has_eval_time());
+
+        const auto& cond1 = op_node.conditions(1);
+        EXPECT_EQ(cond1.expr_id(), 20);
+        EXPECT_EQ(cond1.skipped_segments(), 1);
+        EXPECT_FALSE(cond1.has_eval_time());
+        EXPECT_EQ(cond1.prefetch_time().sum_ns(), 8400);
+    }
+
+    // 1b. Delegated operator time transfers directly on signed time_ns;
+    // whole-filter cache hits preserve operator lookup time while omitting
+    // leaf eval_time for both multi-leaf and bare single-leaf filters (the
+    // bare single leaf still preserves sub-path rows).
+    {
+        milvus::exec::ExplainRecorder delegated(500);
+        delegated.RegisterOp(0, proto::explain::EXPLAIN_OP_VECTOR_SEARCH);
+        delegated.RegisterOp(1, proto::explain::EXPLAIN_OP_ITERATIVE_FILTER);
+        delegated.SetOpRows(0, 500, 10);
+        delegated.SetOpRows(1, 10, 5);
+        delegated.AddOpTimeNs(0, 2000);
+        delegated.RecordDelegatedTimeNs(0, 1, 6000);
+        delegated.AddOpTimeNs(1, 9000);
+        delegated.AddOpPrefetchWaitNs(1, 2000);
+
+        proto::explain::ExecutionExplain d_out;
+        ASSERT_TRUE(d_out.ParseFromString(delegated.Finish()));
+        ASSERT_EQ(d_out.group().operators_size(), 2);
+        const auto& vs = d_out.group().operators(0);
+        const auto& it = d_out.group().operators(1);
+        EXPECT_EQ(vs.kind(), proto::explain::EXPLAIN_OP_VECTOR_SEARCH);
+        EXPECT_EQ(vs.time().sum_ns(), 8000);
+        EXPECT_EQ(it.kind(), proto::explain::EXPLAIN_OP_ITERATIVE_FILTER);
+        EXPECT_EQ(it.time().sum_ns(), 3000);
+        EXPECT_EQ(it.prefetch_wait_time().sum_ns(), 2000);
+
+        milvus::exec::ExplainRecorder cached_op(500);
+        cached_op.RegisterOp(0, proto::explain::EXPLAIN_OP_FILTER);
+        cached_op.SetDefaultFilterStep(0);
+        cached_op.SetOpRows(0, 500, 42);
+        cached_op.MarkOpCached(0);
+        cached_op.AddOpTimeNs(0, 9000);
+        // Simulate multi-leaf whole-filter cache hit: RecordDecision(Cached) +
+        // MarkLeafWholeFilterCached without AddRows.
+        cached_op.RegisterLeaf(31, FieldId(101), 0);
+        cached_op.RegisterLeaf(32, FieldId(102), 0);
+        for (auto [eid, fid] : {std::pair{int64_t{31}, FieldId(101)},
+                                std::pair{int64_t{32}, FieldId(102)}}) {
+            cached_op.RecordDecision(fid,
+                                     eid,
+                                     false,
+                                     0,
+                                     "",
+                                     false,
+                                     "",
+                                     milvus::exec::DeclineReason::Cached);
+            cached_op.MarkLeafWholeFilterCached(eid);
+        }
+
+        proto::explain::ExecutionExplain c_out;
+        ASSERT_TRUE(c_out.ParseFromString(cached_op.Finish()));
+        ASSERT_EQ(c_out.group().operators_size(), 1);
+        const auto& cop = c_out.group().operators(0);
+        EXPECT_TRUE(cop.has_time());
+        EXPECT_EQ(cop.time().sum_ns(), 9000);
+        EXPECT_EQ(cop.prefetch_wait_time().sum_ns(), 0);
+        ASSERT_EQ(cop.conditions_size(), 2);
+        for (int i = 0; i < cop.conditions_size(); ++i) {
+            const auto& cond = cop.conditions(i);
+            EXPECT_FALSE(cond.has_eval_time());
+            ASSERT_EQ(cond.reasons_size(), 1);
+            EXPECT_EQ(cond.reasons(0).reason(), "cached");
+            EXPECT_EQ(cond.reasons(0).rows_segments(), 0);
+            EXPECT_FALSE(cond.reasons(0).has_eval_time());
+        }
+
+        // Bare single-leaf whole-filter cache hit: keeps rows on both condition
+        // and cached reason while omitting unmeasured leaf eval_time.
+        milvus::exec::ExplainRecorder bare_cached_op(500);
+        bare_cached_op.RegisterOp(0, proto::explain::EXPLAIN_OP_FILTER);
+        bare_cached_op.SetDefaultFilterStep(0);
+        bare_cached_op.SetOpRows(0, 500, 42);
+        bare_cached_op.MarkOpCached(0);
+        bare_cached_op.AddOpTimeNs(0, 4500);
+        bare_cached_op.RegisterLeaf(41, FieldId(101), 0);
+        bare_cached_op.RecordDecision(FieldId(101),
+                                      41,
+                                      false,
+                                      0,
+                                      "",
+                                      false,
+                                      "",
+                                      milvus::exec::DeclineReason::Cached);
+        bare_cached_op.AddRows(41, 500, 42);
+        bare_cached_op.MarkLeafWholeFilterCached(41);
+
+        proto::explain::ExecutionExplain bc_out;
+        ASSERT_TRUE(bc_out.ParseFromString(bare_cached_op.Finish()));
+        ASSERT_EQ(bc_out.group().operators_size(), 1);
+        const auto& bcop = bc_out.group().operators(0);
+        EXPECT_EQ(bcop.time().sum_ns(), 4500);
+        ASSERT_EQ(bcop.conditions_size(), 1);
+        const auto& bcond = bcop.conditions(0);
+        EXPECT_EQ(bcond.skipped_segments(), 0);
+        EXPECT_EQ(bcond.rows_in(), 500);
+        EXPECT_EQ(bcond.rows_out(), 42);
+        EXPECT_FALSE(bcond.has_eval_time());
+        ASSERT_EQ(bcond.reasons_size(), 1);
+        EXPECT_EQ(bcond.reasons(0).reason(), "cached");
+        EXPECT_EQ(bcond.reasons(0).rows_segments(), 1);
+        EXPECT_EQ(bcond.reasons(0).rows_in(), 500);
+        EXPECT_EQ(bcond.reasons(0).rows_out(), 42);
+        EXPECT_FALSE(bcond.reasons(0).has_eval_time());
+    }
+
+    // 2. End-to-end Driver Retrieve with async prefetch records operator time,
+    // prefetch_wait_time, and leaf eval_time/prefetch_time without data races.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto val_fid = schema->AddDebugField("val", DataType::INT64);
+
+        const int64_t row_count = 256;
+        std::vector<int64_t> ids(row_count);
+        std::vector<int64_t> vals(row_count);
+        for (int64_t i = 0; i < row_count; ++i) {
+            ids[i] = i;
+            vals[i] = i * 10;
+        }
+        std::vector<int64_t> ts(row_count, 1);
+        auto ts_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        ts_field->FillFieldData(ts.data(), row_count);
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(ids.data(), row_count);
+        auto val_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        val_field->FillFieldData(vals.data(), row_count);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(TimestampFieldID, {ts_field}));
+        segment->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+        segment->LoadFieldData(files.Prepare(val_fid, {val_field}));
+
+        auto pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(val_fid, DataType::INT64),
+            proto::plan::OpType::LessThan,
+            Int64Literal(100),
+            std::vector<proto::plan::GenericValue>());
+        pred->SetExprId(93001);
+
+        auto filter_node =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, pred);
+        auto mvcc_node = std::make_shared<plan::MvccNode>(
+            "2", std::vector<plan::PlanNodePtr>{filter_node});
+        auto retrieve_plan = std::make_unique<query::RetrievePlan>(schema);
+        retrieve_plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+        retrieve_plan->plan_node_->plannodes_ = mvcc_node;
+        retrieve_plan->plan_node_->limit_ = Unlimited;
+        retrieve_plan->plan_node_->plan_options_.explain_level =
+            proto::plan::ExplainLevelSummary;
+        retrieve_plan->mode_ = query::RetrieveMode::Candidates;
+
+        auto ret = segment->Retrieve(nullptr,
+                                     retrieve_plan.get(),
+                                     MAX_TIMESTAMP,
+                                     /*limit_size=*/4096,
+                                     /*ignore_non_pk=*/true,
+                                     folly::CancellationToken(),
+                                     /*consistency_level=*/0,
+                                     /*collection_ttl=*/0,
+                                     /*entity_ttl_physical_time_us=*/0);
+        ASSERT_NE(ret, nullptr);
+        EXPECT_EQ(ret->offset_size(), 10);
+
+        proto::explain::ExecutionExplain seg_node;
+        ASSERT_TRUE(seg_node.ParseFromString(ret->explain()));
+        ASSERT_EQ(seg_node.group().operators_size(), 2);
+        const auto& f_op = seg_node.group().operators(0);
+        EXPECT_EQ(f_op.kind(), proto::explain::EXPLAIN_OP_FILTER);
+        ASSERT_TRUE(f_op.has_time());
+        ASSERT_TRUE(f_op.has_prefetch_wait_time());
+        EXPECT_EQ(f_op.prefetch_wait_time().count(), 1);
+        EXPECT_LE(f_op.prefetch_wait_time().sum_ns(), f_op.time().sum_ns());
+        ASSERT_EQ(f_op.conditions_size(), 1);
+        const auto& f_cond = f_op.conditions(0);
+        EXPECT_EQ(f_cond.rows_in(), row_count);
+        EXPECT_EQ(f_cond.rows_out(), 10);
+        ASSERT_TRUE(f_cond.has_eval_time());
+        EXPECT_EQ(f_cond.eval_time().count(), 1);
+        EXPECT_GT(f_cond.eval_time().sum_ns(), 0);
+    }
+
+    // 3. Direct Eval() without prior WaitPrefetch/PrefetchAsync and with
+    // explain disabled (nullptr) still runs DetermineExecPath() and selects the
+    // scalar index on index-backed sealed segments.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto val_fid = schema->AddDebugField("val", DataType::INT64);
+
+        const int64_t row_count = 128;
+        std::vector<int64_t> ids(row_count);
+        std::vector<int64_t> vals(row_count);
+        for (int64_t i = 0; i < row_count; ++i) {
+            ids[i] = i;
+            vals[i] = i;
+        }
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(ids.data(), row_count);
+        auto val_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        val_field->FillFieldData(vals.data(), row_count);
+
+        RawFieldFiles files;
+        auto segment = CreateSealedSegment(schema);
+        segment->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+        InstallIndexWithId(*segment,
+                           val_fid,
+                           DataType::INT64,
+                           94001,
+                           BuildIndex(val_fid,
+                                      DataType::INT64,
+                                      milvus::index::ASCENDING_SORT,
+                                      {val_field}));
+
+        auto qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, segment.get(), row_count, MAX_TIMESTAMP);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(segment->CaptureReadSnapshot());
+        milvus::exec::ExecContext ec(qc.get());
+
+        auto range_pred = std::make_shared<expr::BinaryRangeFilterExpr>(
+            expr::ColumnInfo(val_fid, DataType::INT64),
+            Int64Literal(10),
+            Int64Literal(20),
+            true,
+            false);
+        auto in_pred = std::make_shared<expr::TermFilterExpr>(
+            expr::ColumnInfo(val_fid, DataType::INT64),
+            std::vector<proto::plan::GenericValue>{Int64Literal(12),
+                                                   Int64Literal(15)});
+        for (const auto& p :
+             std::vector<expr::TypedExprPtr>{range_pred, in_pred}) {
+            std::vector<expr::TypedExprPtr> single{p};
+            milvus::exec::ExprSet exprs_no_prefetch(single, &ec);
+            milvus::exec::EvalCtx eval_ctx(&ec);
+            std::vector<VectorPtr> out;
+            exprs_no_prefetch.Eval(0, 1, true, eval_ctx, out);
+            ASSERT_EQ(out.size(), 1);
+            ASSERT_NE(out[0], nullptr);
+        }
+    }
+
+    // 4. Synchronous NGRAM fusion through RawExprCacheAdapter transfers
+    // WaitPrefetch() lookup/prepare duration to the unwrapped leaf rather than
+    // dropping it when adapter->Eval() is bypassed, and empty offset_input keeps
+    // short-circuited leaves skipped without eval_time.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto v_fid = schema->AddDebugField("v", DataType::VARCHAR);
+
+        const int64_t n = static_cast<int64_t>(kVarCharValues.size());
+        std::vector<int64_t> pks(n);
+        for (int64_t i = 0; i < n; ++i) {
+            pks[i] = i;
+        }
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(pks.data(), n);
+        auto v_field = milvus::test::expr_index::StringField(kVarCharValues);
+
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+        seg->LoadFieldData(files.Prepare(v_fid, {v_field}));
+        InstallIndexWithId(*seg,
+                           v_fid,
+                           DataType::VARCHAR,
+                           95001,
+                           BuildIndex(v_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::NGRAM_INDEX_TYPE,
+                                      {v_field},
+                                      {{milvus::index::MIN_GRAM, 3},
+                                       {milvus::index::MAX_GRAM, 4}}));
+
+        using milvus::exec::ExprResCacheManager;
+        auto& mgr = ExprResCacheManager::Instance();
+        const bool prev_enabled = ExprResCacheManager::IsEnabled();
+        ExprResCacheManager::SetEnabled(true);
+        mgr.Clear();
+        mgr.SetCapacityBytes(1ULL << 20);
+        auto cleanup = folly::makeGuard([&]() {
+            mgr.Clear();
+            ExprResCacheManager::SetEnabled(prev_enabled);
+        });
+
+        proto::plan::GenericValue pat1;
+        pat1.set_string_val("alpha");
+        auto like1 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat1,
+            std::vector<proto::plan::GenericValue>());
+        like1->SetExprId(95101);
+
+        proto::plan::GenericValue pat2;
+        pat2.set_string_val("beta");
+        auto like2 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat2,
+            std::vector<proto::plan::GenericValue>());
+        like2->SetExprId(95102);
+
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, like1, like2);
+
+        auto explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(seg->CaptureReadSnapshot());
+        qc->set_enable_sub_expr_cache_write(true);
+        qc->set_explain(explain);
+        milvus::exec::ExecContext ec(qc.get());
+        ec.set_explain(explain);
+        std::vector<expr::TypedExprPtr> filters{conj};
+        milvus::exec::ExprSet exprs_sync(filters, &ec, /*null_rejecting=*/true);
+        exprs_sync.WaitPrefetch();
+        milvus::exec::EvalCtx eval_ctx(&ec);
+        auto res = milvus::exec::EvalExprSetOverAllBatches(
+            exprs_sync, eval_ctx, n, "SyncFusedNgramPrepareTiming");
+        (void)res;
+
+        proto::explain::ExecutionExplain seg_node;
+        ASSERT_TRUE(seg_node.ParseFromString(explain->Finish()));
+        ASSERT_GE(ConditionCount(seg_node), 1);
+        for (int i = 0; i < ConditionCount(seg_node); ++i) {
+            const auto& c = ConditionAt(seg_node, i);
+            if (c.skipped_segments() == 0) {
+                EXPECT_TRUE(c.has_eval_time());
+                EXPECT_GT(c.eval_time().sum_ns(), 0);
+                EXPECT_GT(c.idx_scan(), 0);
+            }
+        }
+
+        auto raw_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(pk_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            Int64Literal(0),
+            std::vector<proto::plan::GenericValue>());
+        raw_pred->SetExprId(95201);
+
+        {
+            auto prime_qc = std::make_shared<milvus::exec::QueryContext>(
+                DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+            prime_qc->set_read_schema(schema);
+            prime_qc->set_read_snapshot(seg->CaptureReadSnapshot());
+            prime_qc->set_enable_sub_expr_cache_write(true);
+            milvus::exec::ExecContext prime_ec(prime_qc.get());
+            std::vector<expr::TypedExprPtr> single{raw_pred};
+            milvus::exec::ExprSet prime_exprs(single, &prime_ec);
+            milvus::exec::EvalCtx prime_ctx(&prime_ec);
+            (void)milvus::exec::EvalExprSetOverAllBatches(
+                prime_exprs, prime_ctx, n, "PrimeRawExprCache");
+        }
+
+        auto zero_explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto zero_qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        zero_qc->set_read_schema(schema);
+        zero_qc->set_read_snapshot(seg->CaptureReadSnapshot());
+        zero_qc->set_enable_sub_expr_cache_write(true);
+        zero_qc->set_explain(zero_explain);
+        milvus::exec::ExecContext zero_ec(zero_qc.get());
+        zero_ec.set_explain(zero_explain);
+        std::vector<expr::TypedExprPtr> zero_filters{raw_pred};
+        milvus::exec::ExprSet zero_exprs(zero_filters, &zero_ec);
+        zero_exprs.WaitPrefetch();
+        milvus::exec::OffsetVector empty_offsets;
+        milvus::exec::EvalCtx zero_ctx(&zero_ec, &empty_offsets);
+        std::vector<VectorPtr> zero_out;
+        zero_exprs.Eval(0, 1, true, zero_ctx, zero_out);
+
+        proto::explain::ExecutionExplain zero_node;
+        ASSERT_TRUE(zero_node.ParseFromString(zero_explain->Finish()));
+        ASSERT_EQ(ConditionCount(zero_node), 1);
+        const auto& z_cond = ConditionAt(zero_node, 0);
+        EXPECT_EQ(z_cond.skipped_segments(), 1);
+        EXPECT_FALSE(z_cond.has_eval_time());
+
+        // Async PrefetchAsync attributes background lookup/DetermineExecPath
+        // solely to prefetch_ns (leaving eval_ns == 0 prior to Eval), while
+        // iterative offset_input Eval without PrefetchAsync captures
+        // DetermineExecPath inside eval_ns.
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+        auto pf_explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto pf_qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        pf_qc->set_read_schema(schema);
+        pf_qc->set_read_snapshot(seg->CaptureReadSnapshot());
+        pf_qc->set_explain(pf_explain);
+        milvus::exec::ExecContext pf_ec(pf_qc.get());
+        pf_ec.set_explain(pf_explain);
+        auto uncached_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            [] {
+                proto::plan::GenericValue gv;
+                gv.set_string_val("alpha");
+                return gv;
+            }(),
+            std::vector<proto::plan::GenericValue>());
+        uncached_pred->SetExprId(95301);
+        std::vector<expr::TypedExprPtr> pf_filters{uncached_pred};
+        milvus::exec::ExprSet pf_exprs(pf_filters, &pf_ec);
+        pf_exprs.PrefetchAsync(pool);
+        pf_exprs.WaitPrefetch();
+        auto* pf_slot = pf_explain->EnsureLeafSlot(95301);
+        EXPECT_GT(pf_slot->prefetch_ns.load(), 0);
+        EXPECT_EQ(pf_slot->eval_ns.load(), 0);
+
+        auto iter_explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto iter_qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        iter_qc->set_read_schema(schema);
+        iter_qc->set_read_snapshot(seg->CaptureReadSnapshot());
+        iter_qc->set_explain(iter_explain);
+        milvus::exec::ExecContext iter_ec(iter_qc.get());
+        iter_ec.set_explain(iter_explain);
+        milvus::exec::ExprSet iter_exprs(pf_filters, &iter_ec);
+        milvus::exec::OffsetVector iter_offsets{0, 1};
+        milvus::exec::EvalCtx iter_ctx(&iter_ec, &iter_offsets);
+        std::vector<VectorPtr> iter_out;
+        iter_exprs.Eval(0, 1, true, iter_ctx, iter_out);
+        EXPECT_GT(iter_explain->EnsureLeafSlot(95301)->eval_ns.load(), 0);
+    }
+}
+
+TEST(MultiScalarIndexExprTest, ZeroRowBatchesAndFusedShortCircuitTiming) {
+    // 1. Zero-row batches (empty offset_input or all-false bitmap_input) on a
+    // non-empty segment must not start leaf timers, flush sync-prepare time, or
+    // turn skipped leaves into evaluated ones across SegmentExpr, CompareExpr,
+    // AlwaysTrueExpr, and LogicalUnaryExpr (NOT).
+    {
+        auto schema = std::make_shared<Schema>();
+        auto a_fid = schema->AddDebugField("a", DataType::INT64);
+        auto b_fid = schema->AddDebugField("b", DataType::INT64);
+        schema->set_primary_field_id(a_fid);
+
+        const int64_t n = static_cast<int64_t>(kInt64Values.size());
+        auto a_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        a_field->FillFieldData(kInt64Values.data(), n);
+        auto b_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        b_field->FillFieldData(kInt64Values.data(), n);
+
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(a_fid, {a_field}));
+        seg->LoadFieldData(files.Prepare(b_fid, {b_field}));
+
+        auto unary_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(a_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            Int64Literal(50),
+            std::vector<proto::plan::GenericValue>());
+        unary_pred->SetExprId(96001);
+
+        auto cmp_pred = std::make_shared<expr::CompareExpr>(
+            a_fid, b_fid, DataType::INT64, DataType::INT64, OpType::Equal);
+        cmp_pred->SetExprId(96002);
+
+        auto always_true_pred = std::make_shared<expr::AlwaysTrueExpr>();
+        always_true_pred->SetExprId(96003);
+
+        auto not_inner = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(b_fid, DataType::INT64),
+            proto::plan::OpType::Equal,
+            Int64Literal(20),
+            std::vector<proto::plan::GenericValue>());
+        not_inner->SetExprId(96004);
+        auto not_pred = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, not_inner);
+
+        struct Case {
+            expr::TypedExprPtr expr;
+            int64_t leaf_id;
+            FieldId fid;
+        };
+        std::vector<Case> cases = {
+            {unary_pred, 96001, a_fid},
+            {cmp_pred, 96002, a_fid},
+            {always_true_pred, 96003, a_fid},
+            {not_pred, 96004, b_fid},
+        };
+
+        for (const auto& tc : cases) {
+            for (bool use_empty_offsets : {true, false}) {
+                auto explain =
+                    std::make_shared<milvus::exec::ExplainRecorder>(n);
+                auto qc = std::make_shared<milvus::exec::QueryContext>(
+                    DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+                qc->set_read_schema(schema);
+                qc->set_read_snapshot(seg->CaptureReadSnapshot());
+                qc->set_explain(explain);
+                milvus::exec::ExecContext ec(qc.get());
+                ec.set_explain(explain);
+                std::vector<expr::TypedExprPtr> single{tc.expr};
+                milvus::exec::ExprSet expr_set(single, &ec);
+                expr_set.WaitPrefetch();
+
+                milvus::exec::OffsetVector empty_offsets;
+                TargetBitmap empty_mask(n, false);
+                milvus::exec::EvalCtx ctx =
+                    use_empty_offsets
+                        ? milvus::exec::EvalCtx(&ec, &empty_offsets)
+                        : milvus::exec::EvalCtx(&ec);
+                if (!use_empty_offsets) {
+                    ctx.set_bitmap_input(empty_mask.view());
+                }
+                std::vector<VectorPtr> out;
+                expr_set.Eval(0, 1, true, ctx, out);
+
+                if (use_empty_offsets) {
+                    EXPECT_EQ(
+                        explain->EnsureLeafSlot(tc.leaf_id)->eval_ns.load(), 0)
+                        << "leaf_id=" << tc.leaf_id;
+                }
+
+                proto::explain::ExecutionExplain pb;
+                ASSERT_TRUE(pb.ParseFromString(explain->Finish()));
+                ASSERT_EQ(ConditionCount(pb), 1);
+                const auto& cond = ConditionAt(pb, 0);
+                EXPECT_EQ(cond.skipped_segments(), 1)
+                    << "leaf_id=" << tc.leaf_id
+                    << " empty_offsets=" << use_empty_offsets;
+                EXPECT_FALSE(cond.has_eval_time())
+                    << "leaf_id=" << tc.leaf_id
+                    << " empty_offsets=" << use_empty_offsets;
+            }
+        }
+    }
+
+    // 2. Fused NGRAM LIKE conjunction attributes each predicate's own Phase 1
+    // evaluation time and candidate narrowing directly to its own leaf slot,
+    // while any trailing predicate after Phase 1 empties candidates remains
+    // skipped without eval_time.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto v_fid = schema->AddDebugField("v", DataType::VARCHAR);
+
+        const int64_t n = static_cast<int64_t>(kVarCharValues.size());
+        std::vector<int64_t> pks(n);
+        for (int64_t i = 0; i < n; ++i) {
+            pks[i] = i;
+        }
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(pks.data(), n);
+        auto v_field = milvus::test::expr_index::StringField(kVarCharValues);
+
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+        seg->LoadFieldData(files.Prepare(v_fid, {v_field}));
+        InstallIndexWithId(*seg,
+                           v_fid,
+                           DataType::VARCHAR,
+                           96100,
+                           BuildIndex(v_fid,
+                                      DataType::VARCHAR,
+                                      milvus::index::NGRAM_INDEX_TYPE,
+                                      {v_field},
+                                      {{milvus::index::MIN_GRAM, 3},
+                                       {milvus::index::MAX_GRAM, 4}}));
+
+        proto::plan::GenericValue pat1;
+        pat1.set_string_val("alpha");
+        auto like1 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat1,
+            std::vector<proto::plan::GenericValue>());
+        like1->SetExprId(96101);
+
+        proto::plan::GenericValue pat2;
+        pat2.set_string_val("beta");
+        auto like2 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat2,
+            std::vector<proto::plan::GenericValue>());
+        like2->SetExprId(96102);
+
+        proto::plan::GenericValue pat3;
+        pat3.set_string_val("gamma");
+        auto like3 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat3,
+            std::vector<proto::plan::GenericValue>());
+        like3->SetExprId(96103);
+
+        auto conj12 = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, like1, like2);
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, conj12, like3);
+
+        auto explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto res = EvaluateFilter(conj, seg.get(), n, explain);
+        ExpectHitRows(res, {}, "disjoint fused NGRAM LIKE");
+
+        EXPECT_GT(explain->EnsureLeafSlot(96101)->eval_ns.load(), 0);
+        EXPECT_GT(explain->EnsureLeafSlot(96102)->eval_ns.load(), 0);
+        EXPECT_EQ(explain->EnsureLeafSlot(96103)->eval_ns.load(), 0);
+
+        proto::explain::ExecutionExplain pb;
+        ASSERT_TRUE(pb.ParseFromString(explain->Finish()));
+        ASSERT_EQ(ConditionCount(pb), 3);
+        std::map<int64_t, const proto::explain::ExplainConditionStats*> by_id;
+        for (int i = 0; i < ConditionCount(pb); ++i) {
+            const auto& c = ConditionAt(pb, i);
+            by_id[c.expr_id()] = &c;
+        }
+        ASSERT_EQ(by_id.count(96101), 1u);
+        ASSERT_EQ(by_id.count(96102), 1u);
+        ASSERT_EQ(by_id.count(96103), 1u);
+        EXPECT_EQ(by_id[96101]->skipped_segments(), 0);
+        EXPECT_TRUE(by_id[96101]->has_eval_time());
+        EXPECT_EQ(by_id[96101]->idx_scan(), n);
+        EXPECT_EQ(by_id[96101]->rows_in(), 0);
+        EXPECT_EQ(by_id[96101]->rows_out(), 0);
+        EXPECT_EQ(by_id[96101]->raw_scan(), 0);
+
+        EXPECT_EQ(by_id[96102]->skipped_segments(), 0);
+        EXPECT_TRUE(by_id[96102]->has_eval_time());
+        EXPECT_GT(by_id[96102]->idx_scan(), 0);
+        EXPECT_LT(by_id[96102]->idx_scan(), n);
+        EXPECT_EQ(by_id[96102]->rows_in(), 0);
+        EXPECT_EQ(by_id[96102]->rows_out(), 0);
+        EXPECT_EQ(by_id[96102]->raw_scan(), 0);
+
+        EXPECT_EQ(by_id[96103]->skipped_segments(), 1);
+        EXPECT_FALSE(by_id[96103]->has_eval_time());
+    }
+
+    // 3. GIS split-fusion attributes each predicate's own R-Tree coarse
+    // nanoseconds and Phase 1 idx_scan directly to its own leaf slot when an
+    // R-Tree runs, while unindexed Refine short-circuit keeps unexecuted
+    // trailing predicates skipped without eval_time.
+    {
+        const bool saved_gis =
+            SegcoreConfig::default_config().get_enable_gis_split_fusion();
+        SegcoreConfig::default_config().set_enable_gis_split_fusion(true);
+        auto restore_gis = folly::makeGuard([&]() {
+            SegcoreConfig::default_config().set_enable_gis_split_fusion(
+                saved_gis);
+        });
+
+        auto schema = std::make_shared<Schema>();
+        auto geo_fid = schema->AddDebugField("geo", DataType::GEOMETRY);
+        auto make_wkb = [](const char* wkt) {
+            return Geometry(GetThreadLocalGEOSContext(), wkt).to_wkb_string();
+        };
+        const std::vector<std::string> wkbs = {
+            make_wkb("POINT(5 5)"),
+            make_wkb("POINT(205 205)"),
+        };
+        auto geo_field =
+            storage::CreateFieldData(DataType::GEOMETRY, DataType::NONE, false);
+        geo_field->FillFieldData(wkbs.data(), wkbs.size());
+
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(geo_fid, {geo_field}));
+        InstallIndexWithId(*seg,
+                           geo_fid,
+                           DataType::GEOMETRY,
+                           96200,
+                           BuildIndex(geo_fid,
+                                      DataType::GEOMETRY,
+                                      milvus::index::RTREE_INDEX_TYPE,
+                                      {geo_field}));
+
+        auto gis1 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(geo_fid, DataType::GEOMETRY),
+            proto::plan::GISFunctionFilterExpr_GISOp_Intersects,
+            "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))");
+        gis1->SetExprId(96201);
+
+        auto gis2 = std::make_shared<expr::GISFunctionFilterExpr>(
+            expr::ColumnInfo(geo_fid, DataType::GEOMETRY),
+            proto::plan::GISFunctionFilterExpr_GISOp_Intersects,
+            "POLYGON((100 100, 110 100, 110 110, 100 110, 100 100))");
+        gis2->SetExprId(96202);
+
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, gis1, gis2);
+
+        const int64_t n = static_cast<int64_t>(wkbs.size());
+        auto explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        auto res = EvaluateFilter(conj, seg.get(), n, explain);
+        ExpectHitRows(res, {}, "disjoint R-Tree coarse GIS split-fusion");
+
+        EXPECT_GT(explain->EnsureLeafSlot(96201)->eval_ns.load(), 0);
+        EXPECT_GT(explain->EnsureLeafSlot(96202)->eval_ns.load(), 0);
+
+        proto::explain::ExecutionExplain pb;
+        ASSERT_TRUE(pb.ParseFromString(explain->Finish()));
+        ASSERT_EQ(ConditionCount(pb), 2);
+        std::map<int64_t, const proto::explain::ExplainConditionStats*> by_id;
+        for (int i = 0; i < ConditionCount(pb); ++i) {
+            const auto& c = ConditionAt(pb, i);
+            by_id[c.expr_id()] = &c;
+        }
+        ASSERT_EQ(by_id.count(96201), 1u);
+        ASSERT_EQ(by_id.count(96202), 1u);
+        EXPECT_EQ(by_id[96201]->skipped_segments(), 0);
+        EXPECT_TRUE(by_id[96201]->has_eval_time());
+        EXPECT_EQ(by_id[96201]->rows_in(), 0);
+        EXPECT_EQ(by_id[96201]->rows_out(), 0);
+        EXPECT_EQ(by_id[96201]->idx_scan(), n);
+        EXPECT_EQ(by_id[96201]->raw_scan(), 0);
+
+        EXPECT_EQ(by_id[96202]->skipped_segments(), 0);
+        EXPECT_TRUE(by_id[96202]->has_eval_time());
+        EXPECT_EQ(by_id[96202]->rows_in(), 0);
+        EXPECT_EQ(by_id[96202]->rows_out(), 0);
+        EXPECT_EQ(by_id[96202]->idx_scan(), n);
+        EXPECT_EQ(by_id[96202]->raw_scan(), 0);
+
+        // Unindexed segment where Refine short-circuits on gis1 (0 hits): gis2
+        // ran neither R-Tree nor Refine, so it remains skipped without eval_time.
+        const std::vector<std::string> raw_wkbs = {
+            make_wkb("POINT(205 205)"),
+        };
+        auto raw_geo_field =
+            storage::CreateFieldData(DataType::GEOMETRY, DataType::NONE, false);
+        raw_geo_field->FillFieldData(raw_wkbs.data(), raw_wkbs.size());
+        RawFieldFiles raw_files;
+        auto raw_seg = CreateSealedSegment(schema);
+        raw_seg->LoadFieldData(raw_files.Prepare(geo_fid, {raw_geo_field}));
+
+        auto raw_explain = std::make_shared<milvus::exec::ExplainRecorder>(1);
+        auto raw_res = EvaluateFilter(conj, raw_seg.get(), 1, raw_explain);
+        ExpectHitRows(raw_res, {}, "unindexed GIS Refine short-circuit");
+        EXPECT_GT(raw_explain->EnsureLeafSlot(96201)->eval_ns.load(), 0);
+        EXPECT_EQ(raw_explain->EnsureLeafSlot(96202)->eval_ns.load(), 0);
+
+        proto::explain::ExecutionExplain raw_pb;
+        ASSERT_TRUE(raw_pb.ParseFromString(raw_explain->Finish()));
+        ASSERT_EQ(ConditionCount(raw_pb), 2);
+        std::map<int64_t, const proto::explain::ExplainConditionStats*>
+            raw_by_id;
+        for (int i = 0; i < ConditionCount(raw_pb); ++i) {
+            const auto& c = ConditionAt(raw_pb, i);
+            raw_by_id[c.expr_id()] = &c;
+        }
+        EXPECT_EQ(raw_by_id[96201]->skipped_segments(), 0);
+        EXPECT_TRUE(raw_by_id[96201]->has_eval_time());
+        EXPECT_EQ(raw_by_id[96202]->skipped_segments(), 1);
+        EXPECT_FALSE(raw_by_id[96202]->has_eval_time());
+    }
+}
+
+TEST(MultiScalarIndexExprTest, ExplainTimingReviewRegressions) {
+    // 1. ConjunctExpr must not eagerly WaitPrefetch() on LIKE leaves ahead of a
+    // selective leading predicate (both with explain off and explain on).
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto val_fid = schema->AddDebugField("val", DataType::INT64);
+        auto v_fid = schema->AddDebugField("v", DataType::VARCHAR);
+
+        const int64_t n = static_cast<int64_t>(kVarCharValues.size());
+        std::vector<int64_t> ids(n), vals(n);
+        for (int64_t i = 0; i < n; ++i) {
+            ids[i] = i;
+            vals[i] = i + 10;
+        }
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(ids.data(), n);
+        auto val_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        val_field->FillFieldData(vals.data(), n);
+        auto v_field = milvus::test::expr_index::StringField(kVarCharValues);
+
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+        seg->LoadFieldData(files.Prepare(val_fid, {val_field}));
+        seg->LoadFieldData(files.Prepare(v_fid, {v_field}));
+        InstallIndexWithId(*seg,
+                           val_fid,
+                           DataType::INT64,
+                           97100,
+                           BuildIndex(val_fid,
+                                      DataType::INT64,
+                                      milvus::index::ASCENDING_SORT,
+                                      {val_field}));
+
+        auto lead = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(val_fid, DataType::INT64),
+            proto::plan::OpType::LessThan,
+            Int64Literal(0),
+            std::vector<proto::plan::GenericValue>());
+        lead->SetExprId(97101);
+        proto::plan::GenericValue pat1, pat2;
+        pat1.set_string_val("alpha");
+        pat2.set_string_val("beta");
+        auto like1 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat1,
+            std::vector<proto::plan::GenericValue>());
+        like1->SetExprId(97102);
+        auto like2 = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(v_fid, DataType::VARCHAR),
+            proto::plan::OpType::InnerMatch,
+            pat2,
+            std::vector<proto::plan::GenericValue>());
+        like2->SetExprId(97103);
+
+        auto conj = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And,
+            std::make_shared<expr::LogicalBinaryExpr>(
+                expr::LogicalBinaryExpr::OpType::And, lead, like1),
+            like2);
+
+        for (bool with_explain : {false, true}) {
+            auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+            folly::Baton<> blocker_entered;
+            folly::Baton<> release_pool;
+            pool->add([&]() {
+                blocker_entered.post();
+                release_pool.wait();
+            });
+            blocker_entered.wait();
+
+            auto explain =
+                with_explain
+                    ? std::make_shared<milvus::exec::ExplainRecorder>(n)
+                    : nullptr;
+            auto qc = std::make_shared<milvus::exec::QueryContext>(
+                DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+            qc->set_read_schema(schema);
+            qc->set_read_snapshot(seg->CaptureReadSnapshot());
+            if (explain != nullptr) {
+                qc->set_explain(explain);
+            }
+            milvus::exec::ExecContext ec(qc.get());
+            if (explain != nullptr) {
+                ec.set_explain(explain);
+            }
+            std::vector<expr::TypedExprPtr> filters{conj};
+            milvus::exec::ExprSet exprs(filters, &ec, /*null_rejecting=*/true);
+            auto& children = exprs.expr(0)->GetInputsRef();
+            ASSERT_EQ(children.size(), 3u);
+            // Queue ONLY the trailing LIKE prefetches behind the blocked worker.
+            children[1]->PrefetchAsync(pool);
+            children[2]->PrefetchAsync(pool);
+
+            milvus::exec::EvalCtx eval_ctx(&ec);
+            std::vector<VectorPtr> out;
+            // Must short-circuit after lead (0 hits) without blocking on LIKE.
+            exprs.Eval(0, 1, true, eval_ctx, out);
+            ASSERT_EQ(out.size(), 1u);
+            ASSERT_NE(out[0], nullptr);
+            ExpectHitRows(milvus::test::GetColumnVectorForTest(out[0]),
+                          {},
+                          "leading predicate short-circuits blocked LIKEs");
+
+            release_pool.post();
+            exprs.WaitPrefetch();
+            pool->join();
+        }
+    }
+
+    // 2. ElementFilterBitsNode full mode: (a) batch 0 empty + batch 1 active
+    // preserves exact element_hits and whole-segment index eval_time; (b)
+    // non-empty parents whose rows hold 0 struct elements early-out cleanly.
+    {
+        milvus::test::ExprBatchSizeGuard batch_guard(100);
+        constexpr int rows = 200;
+        auto schema = std::make_shared<Schema>();
+        const auto pk = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk);
+        const auto field = schema->AddDebugArrayField(
+            "structA[price]", DataType::INT32, false);
+
+        // (a) Every row has 1 element with price == 42; only rows 100..199 pass
+        // upstream doc filter (50% -> full mode, batch 0 empty, batch 1 active).
+        {
+            auto generated = DataGen(schema, rows, 42, 0, 1, 1);
+            std::vector<Array> array_vals;
+            array_vals.reserve(rows);
+            for (auto& data : *generated.raw_->mutable_fields_data()) {
+                if (data.field_id() != field.get()) {
+                    continue;
+                }
+                auto arrays = data.mutable_scalars()->mutable_array_data();
+                arrays->clear_data();
+                for (int row = 0; row < rows; ++row) {
+                    auto* elem = arrays->add_data();
+                    elem->mutable_int_data()->add_data(42);
+                    array_vals.emplace_back(*elem);
+                }
+            }
+            auto arr_field =
+                std::make_shared<FieldData<Array>>(DataType::ARRAY, false);
+            arr_field->FillFieldData(array_vals.data(), array_vals.size());
+
+            auto seg = CreateSealedWithFieldDataLoaded(schema, generated);
+            InstallIndexWithId(*seg,
+                               field,
+                               DataType::ARRAY,
+                               97200,
+                               BuildIndex(field,
+                                          DataType::ARRAY,
+                                          milvus::index::INVERTED_INDEX_TYPE,
+                                          {arr_field},
+                                          Config::object(),
+                                          DataType::INT32,
+                                          /*nested=*/true),
+                               {},
+                               DataType::INT32);
+
+            expr::ColumnInfo col(field, DataType::ARRAY);
+            col.element_type_ = DataType::INT32;
+            col.element_level_ = true;
+            proto::plan::GenericValue target;
+            target.set_int64_val(42);
+            auto elem_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+                col, proto::plan::Equal, target);
+            elem_pred->SetExprId(97201);
+
+            auto explain =
+                std::make_shared<milvus::exec::ExplainRecorder>(rows);
+            auto qc = std::make_shared<milvus::exec::QueryContext>(
+                "elem_full_b0_empty", seg.get(), rows, MAX_TIMESTAMP);
+            qc->set_read_schema(schema);
+            qc->set_read_snapshot(seg->CaptureReadSnapshot());
+            qc->set_explain(explain);
+
+            auto logical = std::make_shared<plan::ElementFilterBitsNode>(
+                "elem_full_b0_empty", elem_pred, "structA");
+            auto task = milvus::exec::Task::Create(
+                "elem_full_b0_empty", plan::PlanFragment(logical), 0, qc);
+            milvus::exec::DriverContext dctx(task, 0, 0, 0, 0);
+            milvus::exec::PhyElementFilterBitsNode node(0, &dctx, logical);
+            explain->RegisterOp(
+                0, proto::explain::EXPLAIN_OP_ELEMENT_FILTER, "element");
+
+            // FilterBitsNode convention: true = filtered out, false = selected.
+            TargetBitmap doc_bits(rows, false);
+            for (int r = 0; r < 100; ++r) {
+                doc_bits[r] = true;
+            }
+            TargetBitmap doc_valid(rows, true);
+            std::vector<VectorPtr> cols{std::make_shared<ColumnVector>(
+                std::move(doc_bits), std::move(doc_valid))};
+            auto input = std::make_shared<RowVector>(std::move(cols));
+            node.AddInput(input);
+            auto out = node.GetOutput();
+            ASSERT_NE(out, nullptr);
+            node.Close();
+
+            proto::explain::ExecutionExplain pb;
+            ASSERT_TRUE(pb.ParseFromString(explain->Finish()));
+            ASSERT_EQ(pb.group().operators_size(), 1);
+            const auto& op = pb.group().operators(0);
+            EXPECT_EQ(op.rows_in(), 100);
+            EXPECT_EQ(op.rows_out(), 100);
+            ASSERT_EQ(op.conditions_size(), 1);
+            const auto& cond = op.conditions(0);
+            EXPECT_EQ(cond.expr_id(), 97201);
+            EXPECT_EQ(cond.skipped_segments(), 0);
+            EXPECT_EQ(cond.rows_in(), 100);
+            EXPECT_EQ(cond.rows_out(), 100);
+            EXPECT_EQ(cond.element_hits(), 100);
+            ASSERT_TRUE(cond.has_eval_time());
+            EXPECT_GT(cond.eval_time().sum_ns(), 0);
+        }
+
+        // (b) Rows 0..99 have 0 struct elements; rows 100..199 have 1 element.
+        // Selecting only rows 0..99 gives doc_bitset.count()=100 (full mode)
+        // with elem_bitset.none() == true -> early-out skips expression.
+        {
+            auto generated = DataGen(schema, rows, 42, 0, 1, 1);
+            for (auto& data : *generated.raw_->mutable_fields_data()) {
+                if (data.field_id() != field.get()) {
+                    continue;
+                }
+                auto arrays = data.mutable_scalars()->mutable_array_data();
+                arrays->clear_data();
+                for (int row = 0; row < rows; ++row) {
+                    auto* arr = arrays->add_data();
+                    if (row >= 100) {
+                        arr->mutable_int_data()->add_data(42);
+                    }
+                }
+            }
+            auto seg = CreateSealedWithFieldDataLoaded(schema, generated);
+
+            expr::ColumnInfo col(field, DataType::ARRAY);
+            col.element_type_ = DataType::INT32;
+            col.element_level_ = true;
+            proto::plan::GenericValue target;
+            target.set_int64_val(42);
+            auto elem_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+                col, proto::plan::Equal, target);
+            elem_pred->SetExprId(97202);
+
+            auto explain =
+                std::make_shared<milvus::exec::ExplainRecorder>(rows);
+            auto qc = std::make_shared<milvus::exec::QueryContext>(
+                "elem_full_zero_elems", seg.get(), rows, MAX_TIMESTAMP);
+            qc->set_read_schema(schema);
+            qc->set_read_snapshot(seg->CaptureReadSnapshot());
+            qc->set_explain(explain);
+
+            auto logical = std::make_shared<plan::ElementFilterBitsNode>(
+                "elem_full_zero_elems", elem_pred, "structA");
+            auto task = milvus::exec::Task::Create(
+                "elem_full_zero_elems", plan::PlanFragment(logical), 0, qc);
+            milvus::exec::DriverContext dctx(task, 0, 0, 0, 0);
+            milvus::exec::PhyElementFilterBitsNode node(0, &dctx, logical);
+            explain->RegisterOp(
+                0, proto::explain::EXPLAIN_OP_ELEMENT_FILTER, "element");
+
+            // Select rows 0..99 (false = selected, true = filtered out).
+            TargetBitmap doc_bits(rows, true);
+            for (int r = 0; r < 100; ++r) {
+                doc_bits[r] = false;
+            }
+            TargetBitmap doc_valid(rows, true);
+            std::vector<VectorPtr> cols{std::make_shared<ColumnVector>(
+                std::move(doc_bits), std::move(doc_valid))};
+            auto input = std::make_shared<RowVector>(std::move(cols));
+            node.AddInput(input);
+            auto out = node.GetOutput();
+            ASSERT_NE(out, nullptr);
+            node.Close();
+
+            EXPECT_EQ(explain->EnsureLeafSlot(97202)->eval_ns.load(), 0);
+            proto::explain::ExecutionExplain pb;
+            ASSERT_TRUE(pb.ParseFromString(explain->Finish()));
+            ASSERT_EQ(pb.group().operators_size(), 1);
+            const auto& op = pb.group().operators(0);
+            EXPECT_EQ(op.rows_in(), 0);
+            EXPECT_EQ(op.rows_out(), 0);
+            ASSERT_EQ(op.conditions_size(), 1);
+            const auto& cond = op.conditions(0);
+            EXPECT_EQ(cond.expr_id(), 97202);
+            EXPECT_EQ(cond.skipped_segments(), 1);
+            EXPECT_FALSE(cond.has_eval_time());
+        }
+    }
+
+    // 3. Foreground winning EnsureExecPathDetermined() while prefetch_pool
+    // contends on the same call_once must not double-count into prefetch_ns.
+    {
+        class SlowPrepareSegmentExpr final : public milvus::exec::SegmentExpr {
+         public:
+            SlowPrepareSegmentExpr(const SegmentInternalInterface* segment,
+                                   FieldId field_id,
+                                   int64_t active_count,
+                                   folly::Baton<>& entered,
+                                   folly::Baton<>& release)
+                : SegmentExpr({},
+                              "SlowPrepareSegmentExpr",
+                              nullptr,
+                              segment,
+                              field_id,
+                              {},
+                              DataType::INT64,
+                              active_count,
+                              active_count,
+                              0),
+                  entered_(entered),
+                  release_(release) {
+            }
+
+            void
+            DetermineExecPath() override {
+                entered_.post();
+                release_.wait();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                exec_path_ = milvus::exec::ExprExecPath::ScalarIndex;
+            }
+
+            void
+            PrefetchRawData() override {
+            }
+
+            void
+            Eval(milvus::exec::EvalCtx& context, VectorPtr& result) override {
+                auto guard = PrepareLeafEval(context);
+                result = std::make_shared<ColumnVector>(
+                    TargetBitmap(active_count_, true),
+                    TargetBitmap(active_count_, true));
+            }
+
+            std::string
+            ToString() const override {
+                return "SlowPrepareSegmentExpr";
+            }
+
+         private:
+            folly::Baton<>& entered_;
+            folly::Baton<>& release_;
+        };
+
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        const int64_t n = 4;
+        std::vector<int64_t> ids = {0, 1, 2, 3};
+        auto pk_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        pk_field->FillFieldData(ids.data(), n);
+        RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        seg->LoadFieldData(files.Prepare(pk_fid, {pk_field}));
+
+        folly::Baton<> fg_entered;
+        folly::Baton<> fg_release;
+        auto expr = std::make_shared<SlowPrepareSegmentExpr>(
+            seg.get(), pk_fid, n, fg_entered, fg_release);
+        auto explain = std::make_shared<milvus::exec::ExplainRecorder>(n);
+        expr->SetExprId(97301);
+        expr->SetExplainRecorder(explain.get());
+        explain->RegisterLeaf(97301, pk_fid, 0);
+
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+        std::thread fg_prepare([&]() { (void)expr->CanExecuteAllAtOnce(); });
+        fg_entered.wait();
+        // Prefetch thread now contends on the same determine_exec_path_once_.
+        expr->PrefetchAsync(pool);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        fg_release.post();
+        fg_prepare.join();
+        expr->WaitPrefetch();
+        pool->join();
+
+        auto* slot = explain->EnsureLeafSlot(97301);
+        EXPECT_EQ(slot->prefetch_ns.load(), 0);
+
+        auto qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        qc->set_read_schema(schema);
+        qc->set_explain(explain);
+        milvus::exec::ExecContext ec(qc.get());
+        milvus::exec::EvalCtx ctx(&ec);
+        VectorPtr out;
+        milvus::exec::EvalChildWithExplain(expr, ctx, out, explain.get());
+        EXPECT_GE(slot->eval_ns.load(), 4'000'000);
+        EXPECT_EQ(slot->prefetch_ns.load(), 0);
+    }
+
+    // 4. Operator-level prefetch_wait_time pulls ExprSet::PrefetchWaitNs() at
+    // Close(), capturing waits from internal (expr_id == 0, explain_ == nullptr)
+    // Entity TTL leaves without needing Expr::explain_op_step_.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        auto val_fid = schema->AddDebugField("val", DataType::INT64);
+        auto ttl_fid =
+            schema->AddDebugField("ttl", DataType::INT64, /*nullable=*/true);
+        schema->set_ttl_field_id(ttl_fid);
+
+        const int64_t n = 4;
+        const std::vector<int64_t> ids = {1, 2, 3, 4};
+        const std::vector<int64_t> vals = {10, 20, 30, 40};
+        const std::vector<int64_t> ttl_vals = {
+            9999999999999LL, 9999999999999LL, 9999999999999LL, 500LL};
+        bool ttl_valid[4] = {true, true, true, true};
+        auto insert_data = std::make_unique<InsertRecordProto>();
+        insert_data->mutable_fields_data()->AddAllocated(
+            CreateDataArrayFrom(ids.data(), nullptr, n, (*schema)[pk_fid])
+                .release());
+        insert_data->mutable_fields_data()->AddAllocated(
+            CreateDataArrayFrom(vals.data(), nullptr, n, (*schema)[val_fid])
+                .release());
+        insert_data->mutable_fields_data()->AddAllocated(
+            CreateDataArrayFrom(
+                ttl_vals.data(), ttl_valid, n, (*schema)[ttl_fid])
+                .release());
+        insert_data->set_num_rows(n);
+        GeneratedData generated;
+        generated.schema_ = schema;
+        generated.raw_ = insert_data.release();
+        generated.row_ids_ = {0, 1, 2, 3};
+        generated.timestamps_ = {1, 2, 3, 4};
+        auto seg = CreateSealedWithFieldDataLoaded(schema, generated);
+
+        auto user_leaf = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(val_fid, DataType::INT64),
+            proto::plan::OpType::GreaterEqual,
+            Int64Literal(20),
+            std::vector<proto::plan::GenericValue>());
+        user_leaf->SetExprId(97401);
+
+        auto filter_node = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, user_leaf);
+        auto mvcc_node = std::make_shared<plan::MvccNode>(
+            "2", std::vector<plan::PlanNodePtr>{filter_node});
+        auto retrieve_plan = std::make_unique<query::RetrievePlan>(schema);
+        retrieve_plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+        retrieve_plan->plan_node_->plannodes_ = mvcc_node;
+        retrieve_plan->plan_node_->limit_ = Unlimited;
+        retrieve_plan->plan_node_->plan_options_.explain_level =
+            proto::plan::ExplainLevelSummary;
+        retrieve_plan->mode_ = query::RetrieveMode::Candidates;
+
+        auto ret = seg->Retrieve(nullptr,
+                                 retrieve_plan.get(),
+                                 MAX_TIMESTAMP,
+                                 /*limit_size=*/4096,
+                                 /*ignore_non_pk=*/true,
+                                 folly::CancellationToken(),
+                                 /*consistency_level=*/0,
+                                 /*collection_ttl=*/0,
+                                 /*entity_ttl_physical_time_us=*/1000);
+        ASSERT_NE(ret, nullptr);
+        EXPECT_EQ(ret->offset_size(), 2);
+
+        proto::explain::ExecutionExplain pb;
+        ASSERT_TRUE(pb.ParseFromString(ret->explain()));
+        ASSERT_EQ(pb.group().operators_size(), 2);
+        const auto& f_op = pb.group().operators(0);
+        EXPECT_EQ(f_op.kind(), proto::explain::EXPLAIN_OP_FILTER);
+        ASSERT_TRUE(f_op.has_prefetch_wait_time());
+        EXPECT_EQ(f_op.prefetch_wait_time().count(), 1);
+        ASSERT_EQ(f_op.conditions_size(), 1);
+        EXPECT_EQ(f_op.conditions(0).expr_id(), 97401);
+
+        // Also directly exercise an internal (explain_ == nullptr) leaf
+        // waiting on a delayed prefetch inside ExprSet::PrefetchWaitNs().
+        auto ttl_pred = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(ttl_fid, DataType::INT64),
+            proto::plan::OpType::GreaterEqual,
+            Int64Literal(1000),
+            std::vector<proto::plan::GenericValue>());
+        // expr_id == 0 -> internal leaf, explain_ stays nullptr.
+        auto qc = std::make_shared<milvus::exec::QueryContext>(
+            DEAFULT_QUERY_ID, seg.get(), n, MAX_TIMESTAMP);
+        qc->set_read_schema(schema);
+        qc->set_read_snapshot(seg->CaptureReadSnapshot());
+        milvus::exec::ExecContext ec(qc.get());
+        std::vector<expr::TypedExprPtr> ttl_only{ttl_pred};
+        milvus::exec::ExprSet ttl_exprs(ttl_only, &ec);
+        ASSERT_EQ(ttl_exprs.expr(0)->explain_recorder(), nullptr);
+
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+        pool->add([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        ttl_exprs.PrefetchAsync(pool);
+        ttl_exprs.WaitPrefetch();
+        pool->join();
+        EXPECT_GE(ttl_exprs.PrefetchWaitNs(), 4'000'000);
     }
 }

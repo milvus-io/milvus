@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
@@ -586,4 +587,232 @@ func TestMergeHintsAndTwoStageDeduplication(t *testing.T) {
 	assert.Equal(t, int64(1), h200.GetUnused()[0].GetSegments())
 	assert.Equal(t, "not_loaded", h200.GetUnused()[1].GetReason())
 	assert.Equal(t, int64(1), h200.GetUnused()[1].GetSegments())
+}
+
+func TestTwoStageExplainTimingAndPrefetchWait(t *testing.T) {
+	stage1 := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Operators: []*explainpb.ExplainOpStats{{
+				Kind:             explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+				Segments:         2,
+				RowsIn:           1000,
+				RowsOut:          80,
+				Time:             &explainpb.ExplainTimeAccum{Count: 2, SumNs: 3_000_000, MinNs: 1_000_000, MaxNs: 2_000_000},
+				PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 1_200_000, MinNs: 400_000, MaxNs: 800_000},
+				Conditions: []*explainpb.ExplainConditionStats{{
+					ExprId:       1,
+					FieldId:      101,
+					Segments:     2,
+					RowsIn:       1000,
+					IdxScan:      1000,
+					RowsOut:      80,
+					EvalTime:     &explainpb.ExplainTimeAccum{Count: 2, SumNs: 1_600_000, MinNs: 600_000, MaxNs: 1_000_000},
+					PrefetchTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 5_000_000, MinNs: 2_000_000, MaxNs: 3_000_000},
+					Used: []*explainpb.ExplainIndexUseStats{{
+						IndexId:      5001,
+						Family:       "sort",
+						Segments:     2,
+						IdxScan:      1000,
+						EvalTime:     &explainpb.ExplainTimeAccum{Count: 2, SumNs: 1_600_000, MinNs: 600_000, MaxNs: 1_000_000},
+						PrefetchTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 5_000_000, MinNs: 2_000_000, MaxNs: 3_000_000},
+					}},
+				}},
+			}},
+		},
+	}
+
+	// Stage 2 ran pre-filter on 2 sealed segments (reused Stage 1 whole-filter cache)
+	// plus 1 cold growing segment merged associatively alongside stage1_filter.
+	stage2SealedPre := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       2,
+			SealedSegments: 2,
+			RowsTotal:      1000,
+			Operators: []*explainpb.ExplainOpStats{
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+					Segments:         2,
+					CachedSegments:   2,
+					RowsIn:           1000,
+					RowsOut:          80,
+					Time:             &explainpb.ExplainTimeAccum{Count: 2, SumNs: 22_000, MinNs: 10_000, MaxNs: 12_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 0, MinNs: 0, MaxNs: 0},
+				},
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments:         2,
+					RowsIn:           80,
+					RowsOut:          10,
+					Time:             &explainpb.ExplainTimeAccum{Count: 2, SumNs: 3_000_000, MinNs: 1_200_000, MaxNs: 1_800_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 2, SumNs: 300_000, MinNs: 0, MaxNs: 300_000},
+				},
+			},
+		},
+	}
+	stage2Growing := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:        1,
+			GrowingSegments: 1,
+			RowsTotal:       500,
+			Operators: []*explainpb.ExplainOpStats{
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+					Segments:         1,
+					RowsIn:           500,
+					RowsOut:          40,
+					Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 600_000, MinNs: 600_000, MaxNs: 600_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+					Conditions: []*explainpb.ExplainConditionStats{{
+						ExprId:          1,
+						FieldId:         101,
+						Segments:        1,
+						RawScanSegments: 1,
+						RowsIn:          500,
+						RawScan:         500,
+						RowsOut:         40,
+						EvalTime:        &explainpb.ExplainTimeAccum{Count: 1, SumNs: 500_000, MinNs: 500_000, MaxNs: 500_000},
+						PrefetchTime:    &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+						Reasons: []*explainpb.ExplainDeclineStats{{
+							Reason:       "growing",
+							Segments:     1,
+							RawScan:      500,
+							EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 500_000, MinNs: 500_000, MaxNs: 500_000},
+							PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+						}},
+					}},
+				},
+				{
+					Kind:             explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments:         1,
+					RowsIn:           40,
+					RowsOut:          10,
+					Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+					PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 0, MinNs: 0, MaxNs: 0},
+				},
+			},
+		},
+	}
+
+	merged := Merge(Merge(stage2SealedPre, stage1), stage2Growing)
+
+	summary := Summarize([]*explainpb.ExecutionExplain{merged}, map[int64]LeafInfo{
+		1: {Condition: "price > 10", Type: "range", FieldID: 101, Field: "price"},
+	}, nil, nil, nil, nil)
+	require.Len(t, summary.Operators, 3)
+	s1Op := summary.Operators[0]
+	assert.Equal(t, "stage1_filter", s1Op.Operator)
+	assert.Equal(t, &TimeStats{SumNs: 3_000_000, MinNs: 1_000_000, AvgNs: 1_500_000, MaxNs: 2_000_000}, s1Op.TimeNs)
+	assert.Equal(t, &TimeStats{SumNs: 1_200_000, MinNs: 400_000, AvgNs: 600_000, MaxNs: 800_000}, s1Op.PrefetchWaitTimeNs)
+	require.Len(t, s1Op.Conditions, 1)
+	s1Leaf := s1Op.Conditions[0].(*LeafCondition)
+	assert.Equal(t, &TimeStats{SumNs: 1_600_000, MinNs: 600_000, AvgNs: 800_000, MaxNs: 1_000_000}, s1Leaf.EvalTimeNs)
+	assert.Equal(t, &TimeStats{SumNs: 5_000_000, MinNs: 2_000_000, AvgNs: 2_500_000, MaxNs: 3_000_000}, s1Leaf.PrefetchTimeNs)
+
+	fOp := summary.Operators[1]
+	assert.Equal(t, "filter", fOp.Operator)
+	assert.Equal(t, 2, fOp.CachedSegments)
+	assert.Equal(t, &TimeStats{SumNs: 622_000, MinNs: 10_000, AvgNs: 207_333, MaxNs: 600_000}, fOp.TimeNs)
+	assert.Nil(t, fOp.PrefetchWaitTimeNs)
+	require.Len(t, fOp.Conditions, 1)
+	assert.Equal(t, &TimeStats{SumNs: 500_000, MinNs: 500_000, AvgNs: 500_000, MaxNs: 500_000}, fOp.Conditions[0].(*LeafCondition).EvalTimeNs)
+
+	// Sub-path accumulator with mismatched count (multi-operand / partial unmeasured cache)
+	// is suppressed rather than emitted with a mismatched denominator.
+	assert.Nil(t, subPathTimeStats(&explainpb.ExplainTimeAccum{Count: 1, SumNs: 300, MinNs: 10, MaxNs: 250}, 2))
+
+	// Zero-row sealed segments keep Stage 1 and Stage 2 as distinct operators via Merge.
+	s1WithZeroRow := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Operators: []*explainpb.ExplainOpStats{
+				{
+					Kind:     explainpb.ExplainOp_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 2,
+					RowsIn:   100,
+					RowsOut:  20,
+					Time:     &explainpb.ExplainTimeAccum{Count: 2, SumNs: 502_000, MinNs: 2_000, MaxNs: 500_000},
+					Conditions: []*explainpb.ExplainConditionStats{
+						{
+							ExprId:   1,
+							FieldId:  101,
+							Segments: 1,
+							RowsIn:   100,
+							RowsOut:  20,
+							IdxScan:  100,
+							EvalTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 480_000, MinNs: 480_000, MaxNs: 480_000},
+						},
+					},
+				},
+			},
+		},
+	}
+	s2WithZeroRow := &explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       2,
+			SealedSegments: 2,
+			RowsTotal:      100,
+			Operators: []*explainpb.ExplainOpStats{
+				{
+					Kind:           explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+					Segments:       2,
+					CachedSegments: 1,
+					RowsIn:         100,
+					RowsOut:        20,
+					Time:           &explainpb.ExplainTimeAccum{Count: 2, SumNs: 6_000, MinNs: 1_000, MaxNs: 5_000},
+				},
+			},
+		},
+	}
+	mergedZeroRow := Merge(s2WithZeroRow, s1WithZeroRow)
+	zeroRowSummary := Summarize([]*explainpb.ExecutionExplain{mergedZeroRow}, map[int64]LeafInfo{
+		1: {Condition: "price > 10", Type: "range", FieldID: 101, Field: "price"},
+	}, nil, nil, nil, nil)
+	require.Len(t, zeroRowSummary.Operators, 2)
+	assert.Equal(t, "stage1_filter", zeroRowSummary.Operators[0].Operator)
+	assert.Equal(t, &TimeStats{SumNs: 502_000, MinNs: 2_000, AvgNs: 251_000, MaxNs: 500_000}, zeroRowSummary.Operators[0].TimeNs)
+	assert.Equal(t, "filter", zeroRowSummary.Operators[1].Operator)
+	assert.Empty(t, zeroRowSummary.Operators[1].Conditions)
+	assert.Equal(t, &TimeStats{SumNs: 6_000, MinNs: 1_000, AvgNs: 3_000, MaxNs: 5_000}, zeroRowSummary.Operators[1].TimeNs)
+}
+
+func TestMergeTimeAccumCommutativeAndStripsUnknownFields(t *testing.T) {
+	// Commutativity of mergeTimeAccum even on edge/negative inputs.
+	a := &explainpb.ExplainTimeAccum{Count: 1, SumNs: -10, MinNs: -10, MaxNs: -10}
+	b := &explainpb.ExplainTimeAccum{Count: 1, SumNs: 50, MinNs: 50, MaxNs: 50}
+	var ab, ba *explainpb.ExplainTimeAccum
+	mergeTimeAccum(&ab, a)
+	mergeTimeAccum(&ab, b)
+	mergeTimeAccum(&ba, b)
+	mergeTimeAccum(&ba, a)
+	assert.True(t, proto.Equal(ab, ba))
+
+	// Merge must strip unknown protobuf fields copied from newly-introduced nodes
+	// instead of preserving the first worker's unmerged unknown bytes.
+	unk := protowire.AppendVarint(protowire.AppendTag(nil, 999, protowire.VarintType), 42)
+	cond := &explainpb.ExplainConditionStats{ExprId: 1, FieldId: 101, Segments: 1}
+	cond.ProtoReflect().SetUnknown(unk)
+	op := &explainpb.ExplainOpStats{
+		Kind:       explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+		Segments:   1,
+		Conditions: []*explainpb.ExplainConditionStats{cond},
+	}
+	op.ProtoReflect().SetUnknown(unk)
+	seg := &explainpb.ExplainSegmentStats{SegmentId: 7, RowsTotal: 10}
+	seg.ProtoReflect().SetUnknown(unk)
+
+	merged := Merge(&explainpb.ExecutionExplain{
+		Group: &explainpb.ExplainSegmentGroup{
+			Segments:       1,
+			SealedSegments: 1,
+			RowsTotal:      10,
+			SegmentStats:   []*explainpb.ExplainSegmentStats{seg},
+			Operators:      []*explainpb.ExplainOpStats{op},
+		},
+	})
+	require.NotNil(t, merged)
+	require.Len(t, merged.GetGroup().GetOperators(), 1)
+	assert.Empty(t, merged.GetGroup().GetOperators()[0].ProtoReflect().GetUnknown())
+	require.Len(t, merged.GetGroup().GetOperators()[0].GetConditions(), 1)
+	assert.Empty(t, merged.GetGroup().GetOperators()[0].GetConditions()[0].ProtoReflect().GetUnknown())
+	require.Len(t, merged.GetGroup().GetSegmentStats(), 1)
+	assert.Empty(t, merged.GetGroup().GetSegmentStats()[0].ProtoReflect().GetUnknown())
 }

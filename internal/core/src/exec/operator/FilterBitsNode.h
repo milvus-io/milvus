@@ -66,6 +66,13 @@ class PhyFilterBitsNode : public Operator {
         Operator::Close();
         prefetched_cached_output_.reset();
         if (exprs_ != nullptr) {
+            if (!whole_filter_cache_hit_) {
+                if (auto* explain = query_context_->get_explain().get();
+                    explain != nullptr) {
+                    explain->AddOpPrefetchWaitNs(get_operator_id(),
+                                                 exprs_->PrefetchWaitNs());
+                }
+            }
             exprs_->Clear();
         }
     }
