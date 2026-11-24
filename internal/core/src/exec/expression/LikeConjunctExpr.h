@@ -35,7 +35,8 @@ class PhyLikeConjunctExpr : public Expr {
         std::vector<std::shared_ptr<PhyUnaryRangeFilterExpr>> ngram_exprs,
         milvus::OpContext* op_ctx,
         int64_t active_count,
-        int64_t batch_size);
+        int64_t batch_size,
+        std::vector<ExprPtr> prefetch_sources = {});
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
@@ -61,6 +62,8 @@ class PhyLikeConjunctExpr : public Expr {
     GetNextBatchSize();
 
     std::vector<std::shared_ptr<PhyUnaryRangeFilterExpr>> ngram_exprs_;
+    // Original child nodes (possibly RawExprCacheAdapter) waited on before Phase 1.
+    std::vector<ExprPtr> prefetch_sources_;
     // Cached Phase1 result (segment-level ngram index query result)
     std::shared_ptr<TargetBitmap> cached_phase1_res_{nullptr};
 

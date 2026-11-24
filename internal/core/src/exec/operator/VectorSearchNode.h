@@ -18,6 +18,7 @@
 
 #include <folly/futures/Future.h>
 #include <stdint.h>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -108,9 +109,11 @@ class PhyVectorSearchNode : public Operator {
         if (prefetch_future_.has_value()) {
             auto future = std::move(*prefetch_future_);
             prefetch_future_.reset();
-            milvus::monitor::QueryStageTimer wait_timer(
-                milvus::monitor::QueryStage::VectorPrefetchWait);
-            std::move(future).get();
+            RecordPrefetchWait(query_context_, [&]() {
+                milvus::monitor::QueryStageTimer wait_timer(
+                    milvus::monitor::QueryStage::VectorPrefetchWait);
+                std::move(future).get();
+            });
         }
     }
 

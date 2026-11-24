@@ -62,6 +62,11 @@ class PhyElementFilterBitsNode : public Operator {
     Close() override {
         Operator::Close();
         if (element_exprs_) {
+            if (auto* explain = query_context_->get_explain().get();
+                explain != nullptr) {
+                explain->AddOpPrefetchWaitNs(get_operator_id(),
+                                             element_exprs_->PrefetchWaitNs());
+            }
             element_exprs_->Clear();
         }
     }

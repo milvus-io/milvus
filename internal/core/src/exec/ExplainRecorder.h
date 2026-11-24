@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/IndexDecision.h"
@@ -62,12 +64,24 @@ class ExplainRecorder {
         std::atomic<int64_t> raw_scan{0};
         std::atomic<int64_t> rows_out{0};
         std::atomic<int64_t> phase1_idx_scan{0};
+        std::atomic<int64_t> eval_ns{0};
+        std::atomic<int64_t> prefetch_ns{0};
         std::atomic<bool> rows_recorded{false};
         std::atomic<bool> evaluated{false};
     };
 
     explicit ExplainRecorder(int64_t rows_total, bool is_growing = false)
         : rows_total_(rows_total), is_growing_(is_growing) {
+    }
+
+    void
+    SetInLeafEval(bool active) noexcept {
+        in_leaf_eval_ = active;
+    }
+
+    bool
+    in_leaf_eval() const noexcept {
+        return in_leaf_eval_;
     }
 
     void
@@ -151,6 +165,20 @@ class ExplainRecorder {
         }
     }
 
+    static void
+    AddSlotEvalNs(LeafSlot* slot, int64_t ns) noexcept {
+        if (slot != nullptr && ns > 0) {
+            slot->eval_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+    }
+
+    static void
+    AddSlotPrefetchNs(LeafSlot* slot, int64_t ns) noexcept {
+        if (slot != nullptr && ns > 0) {
+            slot->prefetch_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+    }
+
     void
     MarkEvalEntered(int64_t expr_id) {
         if (expr_id == 0) {
@@ -167,6 +195,17 @@ class ExplainRecorder {
         }
         EnsureLeafSlot(expr_id)->evaluated.store(true,
                                                  std::memory_order_relaxed);
+    }
+
+    void
+    MarkLeafWholeFilterCached(int64_t expr_id) {
+        if (expr_id == 0) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        auto& leaf = EnsureLeafLocked(expr_id, 0);
+        leaf.whole_filter_cached = true;
+        leaf.slot.evaluated.store(true, std::memory_order_relaxed);
     }
 
     void
@@ -265,6 +304,50 @@ class ExplainRecorder {
     }
 
     void
+    AddOpTimeNs(int32_t step, int64_t ns) {
+        if (step < 0 || ns <= 0) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        if (static_cast<size_t>(step) < ops_.size()) {
+            ops_[step].time_ns += ns;
+        }
+    }
+
+    // Credits lazy work performed inside consumer_step's execution window back
+    // to producer_step (e.g., CountingVectorIterator pulls or StrictGroup Phase 2
+    // vector searches). Signed time_ns allows subtracting before consumer_step
+    // records its outer wall duration.
+    void
+    RecordDelegatedTimeNs(int32_t producer_step,
+                          int32_t consumer_step,
+                          int64_t ns) {
+        if (ns <= 0 || producer_step == consumer_step) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        if (producer_step >= 0 &&
+            static_cast<size_t>(producer_step) < ops_.size()) {
+            ops_[producer_step].time_ns += ns;
+        }
+        if (consumer_step >= 0 &&
+            static_cast<size_t>(consumer_step) < ops_.size()) {
+            ops_[consumer_step].time_ns -= ns;
+        }
+    }
+
+    void
+    AddOpPrefetchWaitNs(int32_t step, int64_t ns) {
+        if (step < 0 || ns <= 0) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        if (static_cast<size_t>(step) < ops_.size()) {
+            ops_[step].prefetch_wait_ns += ns;
+        }
+    }
+
+    void
     MarkOpCached(int32_t step) {
         if (step < 0) {
             return;
@@ -354,6 +437,22 @@ class ExplainRecorder {
             return;
         }
         AddSlotPhase1IdxScan(EnsureLeafSlot(expr_id), rows);
+    }
+
+    void
+    AddLeafEvalNs(int64_t expr_id, int64_t ns) {
+        if (expr_id == 0 || ns <= 0) {
+            return;
+        }
+        AddSlotEvalNs(EnsureLeafSlot(expr_id), ns);
+    }
+
+    void
+    AddLeafPrefetchNs(int64_t expr_id, int64_t ns) {
+        if (expr_id == 0 || ns <= 0) {
+            return;
+        }
+        AddSlotPrefetchNs(EnsureLeafSlot(expr_id), ns);
     }
 
     void
@@ -506,6 +605,8 @@ class ExplainRecorder {
         std::string domain;
         int64_t rows_in{0};
         int64_t rows_out{0};
+        int64_t time_ns{0};
+        int64_t prefetch_wait_ns{0};
         bool cached{false};
     };
 
@@ -553,6 +654,7 @@ class ExplainRecorder {
         int32_t op_step{-1};
         bool registered{false};
         bool eval_entered{false};
+        bool whole_filter_cached{false};
         DomainState domain_state{DomainState::Unknown};
         std::vector<HintTarget> targets;
         std::vector<AccessPath> paths;
@@ -675,6 +777,7 @@ class ExplainRecorder {
     int32_t default_filter_step_{-1};
     std::vector<HintRecord> hints_;
     std::unordered_map<int64_t, size_t> hint_by_id_;
+    bool in_leaf_eval_{false};
 };
 
 }  // namespace milvus::exec

@@ -85,16 +85,17 @@ Expr::JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending) {
     pending.reset();
     const auto start = std::chrono::steady_clock::now();
     std::move(future).get();
-    prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+    const auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
+    RecordForegroundPrefetchWaitNs(wait_ns);
 }
 
-double
-Expr::PrefetchWaitMicros() const {
-    double total = prefetch_wait_us_;
+int64_t
+Expr::PrefetchWaitNs() const {
+    int64_t total = prefetch_wait_ns_;
     for (const auto& input : inputs_) {
-        total += input->PrefetchWaitMicros();
+        total += input->PrefetchWaitNs();
     }
     return total;
 }
@@ -332,7 +333,14 @@ ExprSet::Eval(int32_t begin,
         exec_ctx != nullptr ? exec_ctx->get_query_context() : nullptr;
     auto* explain =
         exec_ctx != nullptr ? exec_ctx->get_explain().get() : nullptr;
-    if (explain != nullptr && !explain_eval_marked_) {
+    if (explain == nullptr) {
+        for (size_t i = begin; i < end; ++i) {
+            milvus::exec::checkCancellation(query_ctx);
+            exprs_[i]->Eval(context, results[i]);
+        }
+        return;
+    }
+    if (!explain_eval_marked_) {
         explain_eval_marked_ = true;
         for (size_t i = begin; i < end; ++i) {
             MarkExplainEvalEntered({exprs_[i]}, explain);
@@ -1598,7 +1606,7 @@ RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                                         /*nested=*/false,
                                         /*path=*/"",
                                         DeclineReason::Cached);
-                explain->MarkLeafEvaluated(expr_id);
+                explain->MarkLeafWholeFilterCached(expr_id);
                 if (bare_single_leaf) {
                     explain->AddRows(expr_id, rows_in, rows_out);
                 }

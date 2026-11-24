@@ -24,6 +24,7 @@ import (
 	"sort"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 )
@@ -145,6 +146,65 @@ type usedMergeKey struct {
 	path    string
 }
 
+func stripUnknownFields(m protoreflect.Message) {
+	if !m.IsValid() {
+		return
+	}
+	if len(m.GetUnknown()) > 0 {
+		m.SetUnknown(nil)
+	}
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			if fd.Message() != nil {
+				list := v.List()
+				for i := 0; i < list.Len(); i++ {
+					stripUnknownFields(list.Get(i).Message())
+				}
+			}
+		case fd.IsMap():
+			if fd.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+					stripUnknownFields(mv.Message())
+					return true
+				})
+			}
+		case fd.Message() != nil:
+			stripUnknownFields(v.Message())
+		}
+		return true
+	})
+}
+
+func cloneClean[T proto.Message](src T) T {
+	cloned := proto.Clone(src).(T)
+	stripUnknownFields(cloned.ProtoReflect())
+	return cloned
+}
+
+func mergeTimeAccum(dst **explainpb.ExplainTimeAccum, src *explainpb.ExplainTimeAccum) {
+	if src == nil || src.GetCount() <= 0 {
+		return
+	}
+	if *dst == nil || (*dst).GetCount() <= 0 {
+		*dst = &explainpb.ExplainTimeAccum{
+			Count: src.GetCount(),
+			SumNs: src.GetSumNs(),
+			MinNs: src.GetMinNs(),
+			MaxNs: src.GetMaxNs(),
+		}
+		return
+	}
+	(*dst).Count += src.GetCount()
+	(*dst).SumNs += src.GetSumNs()
+	if src.GetMinNs() < (*dst).MinNs {
+		(*dst).MinNs = src.GetMinNs()
+	}
+	if src.GetMaxNs() > (*dst).MaxNs {
+		(*dst).MaxNs = src.GetMaxNs()
+	}
+}
+
 type condAcc struct {
 	dst      *explainpb.ExplainConditionStats
 	byUsed   map[usedMergeKey]*explainpb.ExplainIndexUseStats
@@ -164,6 +224,8 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 	dst.IdxScan += src.GetIdxScan()
 	dst.RawScan += src.GetRawScan()
 	dst.ElementHits += src.GetElementHits()
+	mergeTimeAccum(&dst.EvalTime, src.GetEvalTime())
+	mergeTimeAccum(&dst.PrefetchTime, src.GetPrefetchTime())
 
 	if len(src.GetUsed()) > 0 {
 		if ca.byUsed == nil {
@@ -182,8 +244,10 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 				existing.RowsSegments += u.GetRowsSegments()
 				existing.RowsIn += u.GetRowsIn()
 				existing.RowsOut += u.GetRowsOut()
+				mergeTimeAccum(&existing.EvalTime, u.GetEvalTime())
+				mergeTimeAccum(&existing.PrefetchTime, u.GetPrefetchTime())
 			} else {
-				cloned := proto.Clone(u).(*explainpb.ExplainIndexUseStats)
+				cloned := cloneClean(u)
 				dst.Used = append(dst.Used, cloned)
 				ca.byUsed[k] = cloned
 			}
@@ -204,8 +268,10 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 				existing.RowsSegments += r.GetRowsSegments()
 				existing.RowsIn += r.GetRowsIn()
 				existing.RowsOut += r.GetRowsOut()
+				mergeTimeAccum(&existing.EvalTime, r.GetEvalTime())
+				mergeTimeAccum(&existing.PrefetchTime, r.GetPrefetchTime())
 			} else {
-				cloned := proto.Clone(r).(*explainpb.ExplainDeclineStats)
+				cloned := cloneClean(r)
 				dst.Reasons = append(dst.Reasons, cloned)
 				ca.byReason[r.GetReason()] = cloned
 			}
@@ -248,6 +314,8 @@ func (oa *opAcc) add(src *explainpb.ExplainOpStats) {
 	dst.CachedSegments += src.GetCachedSegments()
 	dst.RowsIn += src.GetRowsIn()
 	dst.RowsOut += src.GetRowsOut()
+	mergeTimeAccum(&dst.Time, src.GetTime())
+	mergeTimeAccum(&dst.PrefetchWaitTime, src.GetPrefetchWaitTime())
 
 	if len(src.GetConditions()) == 0 {
 		return
@@ -268,7 +336,7 @@ func (oa *opAcc) add(src *explainpb.ExplainOpStats) {
 		if existing := oa.byCond[k]; existing != nil {
 			existing.add(c)
 		} else {
-			cloned := proto.Clone(c).(*explainpb.ExplainConditionStats)
+			cloned := cloneClean(c)
 			dst.Conditions = append(dst.Conditions, cloned)
 			oa.byCond[k] = &condAcc{dst: cloned}
 		}
@@ -320,7 +388,7 @@ func (la *opListAcc) add(ops []*explainpb.ExplainOpStats) {
 		if existing := la.byOp[k]; existing != nil {
 			existing.add(op)
 		} else {
-			cloned := proto.Clone(op).(*explainpb.ExplainOpStats)
+			cloned := cloneClean(op)
 			*la.dst = append(*la.dst, cloned)
 			la.byOp[k] = &opAcc{dst: cloned}
 		}
@@ -472,7 +540,7 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 				mergeSegmentStats(existing, seg)
 				continue
 			}
-			cloned := proto.Clone(seg).(*explainpb.ExplainSegmentStats)
+			cloned := cloneClean(seg)
 			dst.SegmentStats = append(dst.SegmentStats, cloned)
 			ga.bySeg[seg.GetSegmentId()] = cloned
 		}
@@ -600,7 +668,7 @@ func unionSubSearchGroups(subs []*explainpb.ExplainSubSearchGroup) *explainpb.Ex
 				mergeSegmentStats(existing, seg)
 				continue
 			}
-			byID[seg.GetSegmentId()] = proto.Clone(seg).(*explainpb.ExplainSegmentStats)
+			byID[seg.GetSegmentId()] = cloneClean(seg)
 		}
 	}
 

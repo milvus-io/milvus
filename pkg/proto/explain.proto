@@ -25,6 +25,13 @@ enum ExplainOp {
   EXPLAIN_OP_STAGE1_ELEMENT_FILTER = 14;
 }
 
+message ExplainTimeAccum {
+  int64 count = 1;
+  int64 sum_ns = 2;
+  int64 min_ns = 3;
+  int64 max_ns = 4;
+}
+
 message ExplainIndexUseStats {
   int64 index_id = 1;
   string family = 2;
@@ -36,6 +43,8 @@ message ExplainIndexUseStats {
   int64 rows_segments = 8;
   int64 rows_in = 9;
   int64 rows_out = 10;
+  ExplainTimeAccum eval_time = 11;
+  ExplainTimeAccum prefetch_time = 12;
 }
 
 message ExplainDeclineStats {
@@ -45,6 +54,8 @@ message ExplainDeclineStats {
   int64 rows_segments = 4;
   int64 rows_in = 5;
   int64 rows_out = 6;
+  ExplainTimeAccum eval_time = 7;
+  ExplainTimeAccum prefetch_time = 8;
 }
 
 message ExplainConditionStats {
@@ -60,6 +71,8 @@ message ExplainConditionStats {
   int64 element_hits = 10;
   repeated ExplainIndexUseStats used = 11;
   repeated ExplainDeclineStats reasons = 12;
+  ExplainTimeAccum eval_time = 13;
+  ExplainTimeAccum prefetch_time = 14;
 }
 
 message ExplainOpStats {
@@ -71,6 +84,8 @@ message ExplainOpStats {
   int64 rows_in = 6;
   int64 rows_out = 7;
   repeated ExplainConditionStats conditions = 8;
+  ExplainTimeAccum time = 9;
+  ExplainTimeAccum prefetch_wait_time = 10;
 }
 
 // Per-segment statistics carried on search explain groups so HybridSearch can

@@ -80,6 +80,10 @@ struct GISGroupState {
     std::string explain_path;
     bool explain_nested{false};
     DeclineReason explain_decline_reason{DeclineReason::None};
+    // Query-thread-only carry from unindexed/degraded Coarse::Eval to the first
+    // Refine::Eval batch so trailing predicates skipped by Refine short-circuit
+    // receive zero eval_ns. Never touched from prefetch_pool.
+    int64_t pending_degraded_coarse_ns{0};
 
     void
     RecordPredDecision(ExplainRecorder* explain, Pred& p) {
@@ -96,6 +100,31 @@ struct GISGroupState {
                                 explain_nested,
                                 explain_path,
                                 explain_decline_reason);
+    }
+
+    void
+    DistributePrefetchNs(int64_t ns) const noexcept {
+        if (ns <= 0) {
+            return;
+        }
+        int64_t active = 0;
+        for (const auto& p : preds) {
+            if (p.explain_slot != nullptr) {
+                ++active;
+            }
+        }
+        if (active == 0) {
+            return;
+        }
+        const int64_t share = ns / active;
+        if (share <= 0) {
+            return;
+        }
+        for (const auto& p : preds) {
+            if (p.explain_slot != nullptr) {
+                ExplainRecorder::AddSlotPrefetchNs(p.explain_slot, share);
+            }
+        }
     }
 
     // A state may be destroyed without being evaluated to completion: the
@@ -270,6 +299,14 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
         }
     }
 
+ protected:
+    void
+    AttributePrefetchNs(int64_t ns) override {
+        if (st_ != nullptr) {
+            st_->DistributePrefetchNs(ns);
+        }
+    }
+
  private:
     int64_t
     NextBatchSize() const {
@@ -393,6 +430,14 @@ class PhyGISRefineConjunctExpr : public SegmentExpr {
                                      ? explain->EnsureLeafSlot(p.expr_id)
                                      : nullptr;
             }
+        }
+    }
+
+ protected:
+    void
+    AttributePrefetchNs(int64_t ns) override {
+        if (st_ != nullptr) {
+            st_->DistributePrefetchNs(ns);
         }
     }
 

@@ -232,7 +232,12 @@ PhyVectorSearchNode::GetOutput() {
                  vec_step,
                  downstream_step](
                     const BitsetView& filter, int64_t topk, SearchResult& out) {
+                    const auto phase2_start = std::chrono::steady_clock::now();
                     orig_fn(filter, topk, out);
+                    const auto phase2_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - phase2_start)
+                            .count();
                     const int64_t candidates =
                         CountValidSearchOffsets(out.seg_offsets_);
                     if (candidates > 0) {
@@ -240,6 +245,15 @@ PhyVectorSearchNode::GetOutput() {
                         if (downstream_step >= 0 &&
                             downstream_step != vec_step) {
                             explain->AddOpRowsIn(downstream_step, candidates);
+                        }
+                    }
+                    if (phase2_ns > 0) {
+                        if (downstream_step >= 0 &&
+                            downstream_step != vec_step) {
+                            explain->RecordDelegatedTimeNs(
+                                vec_step, downstream_step, phase2_ns);
+                        } else {
+                            explain->AddOpTimeNs(vec_step, phase2_ns);
                         }
                     }
                 };

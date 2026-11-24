@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -250,28 +251,43 @@ sort_search_result(milvus::SearchResult& result, bool large_is_better) {
     }
 }
 
+enum class IterTimingMode : uint8_t {
+    kNone = 0,
+    kNext = 1,
+    kHasNext = 2,
+};
+
 class CountingVectorIterator final : public VectorIterator {
  public:
     CountingVectorIterator(std::shared_ptr<VectorIterator> inner,
                            std::weak_ptr<ExplainRecorder> explain,
                            int32_t out_step,
-                           int32_t in_step = -1)
+                           int32_t in_step = -1,
+                           IterTimingMode timing_mode = IterTimingMode::kNext)
         : inner_(std::move(inner)),
           explain_(std::move(explain)),
           out_step_(out_step),
-          in_step_(in_step) {
+          in_step_(in_step),
+          timing_mode_((!explain_.expired() && out_step >= 0 && in_step >= 0)
+                           ? timing_mode
+                           : IterTimingMode::kNone) {
         AssertInfo(inner_ != nullptr,
                    "CountingVectorIterator inner iterator cannot be null");
     }
 
     ~CountingVectorIterator() override {
-        if (yielded_ > 0) {
+        if (yielded_ > 0 || iter_ns_ > 0) {
             if (auto rec = explain_.lock(); rec != nullptr) {
-                if (out_step_ >= 0) {
-                    rec->AddOpRowsOut(out_step_, yielded_);
+                if (yielded_ > 0) {
+                    if (out_step_ >= 0) {
+                        rec->AddOpRowsOut(out_step_, yielded_);
+                    }
+                    if (in_step_ >= 0) {
+                        rec->AddOpRowsIn(in_step_, yielded_);
+                    }
                 }
-                if (in_step_ >= 0) {
-                    rec->AddOpRowsIn(in_step_, yielded_);
+                if (iter_ns_ > 0 && out_step_ >= 0 && in_step_ >= 0) {
+                    rec->RecordDelegatedTimeNs(out_step_, in_step_, iter_ns_);
                 }
             }
         }
@@ -279,12 +295,37 @@ class CountingVectorIterator final : public VectorIterator {
 
     bool
     HasNext() override {
-        return inner_->HasNext();
+        if (timing_mode_ != IterTimingMode::kHasNext) {
+            return inner_->HasNext();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const bool has_next = inner_->HasNext();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+        if (ns > 0) {
+            iter_ns_ += ns;
+        }
+        return has_next;
     }
 
     std::optional<std::pair<int64_t, float>>
     Next() override {
+        if (timing_mode_ != IterTimingMode::kNext) {
+            auto val = inner_->Next();
+            if (val.has_value()) {
+                ++yielded_;
+            }
+            return val;
+        }
+        const auto start = std::chrono::steady_clock::now();
         auto val = inner_->Next();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+        if (ns > 0) {
+            iter_ns_ += ns;
+        }
         if (val.has_value()) {
             ++yielded_;
         }
@@ -296,7 +337,9 @@ class CountingVectorIterator final : public VectorIterator {
     std::weak_ptr<ExplainRecorder> explain_;
     int32_t out_step_{-1};
     int32_t in_step_{-1};
+    IterTimingMode timing_mode_{IterTimingMode::kNone};
     int64_t yielded_{0};
+    int64_t iter_ns_{0};
 };
 
 inline int64_t
