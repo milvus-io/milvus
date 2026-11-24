@@ -61,6 +61,9 @@ type segmentSource struct {
 type mergeResult struct {
 	DF      *chain.DataFrame  // merged result with $id + $score [+ $group_by] [+ $element_indices]
 	Sources [][]segmentSource // per-chunk (NQ) sources for Late Materialization
+	// Distances holds the $distance of every row, parallel to Sources. Nil
+	// unless the request returns $distance as a column.
+	Distances [][]float32
 }
 
 // heapMergeReduce merges per-segment DataFrames via k-way heap merge. Row-level

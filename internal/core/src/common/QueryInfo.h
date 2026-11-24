@@ -54,6 +54,9 @@ struct BruteForceIndexParams {
 };
 
 struct SearchInfo {
+    // The request outputs $distance: an operator that rewrites the result
+    // scores records the vector-search distance first.
+    bool keep_raw_distance_{false};
     int64_t topk_{0};
     // Number of entities a strict_group_size search fills each group to.
     int64_t group_size_{1};

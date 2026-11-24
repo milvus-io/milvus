@@ -257,6 +257,14 @@ func (t *SearchTask) executeGoReduce(
 		mlog.Warn(t.ctx, "failed to heapMergeReduce", mlog.Err(err))
 		return nil, err
 	}
+	// The segment frames are released after the last reduction, so $distance
+	// is read here.
+	if err := t.placement.gatherDistances(result, segDFs, nqOffset); err != nil {
+		if result.DF != nil {
+			result.DF.Release()
+		}
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -407,6 +415,9 @@ func (t *SearchTask) materializeAndAssignResult(
 		return err
 	}
 	if err := lateMaterializeOutputFields(t.ctx, results, plan, reduced.Sources, searchResultData); err != nil {
+		return err
+	}
+	if err := t.placement.appendColumns(reduced, searchResultData); err != nil {
 		return err
 	}
 	return t.encodeAndAssignReducedResult(i, searchResultData, metricType, tr, relatedDataSize)
@@ -577,26 +588,25 @@ func extractSlice(result *mergeResult, nqOffset, nqCount int, maxRowsPerNQ int64
 	}
 	builder.CopyAllMetadata(result.DF)
 
-	var sliceSources [][]segmentSource
-	if needTruncate {
-		sliceSources = make([][]segmentSource, nqCount)
-		for j := 0; j < nqCount; j++ {
-			src := result.Sources[nqOffset+j]
-			want := int(sliceChunkSizes[j])
-			if len(src) > want {
-				sliceSources[j] = src[:want]
-			} else {
-				sliceSources[j] = src
-			}
-		}
-	} else {
-		sliceSources = result.Sources[nqOffset : nqOffset+nqCount]
-	}
-
-	return &mergeResult{
+	sliced := &mergeResult{
 		DF:      builder.Build(),
-		Sources: sliceSources,
-	}, nil
+		Sources: sliceRows(result.Sources, nqOffset, sliceChunkSizes),
+	}
+	if result.Distances != nil {
+		sliced.Distances = sliceRows(result.Distances, nqOffset, sliceChunkSizes)
+	}
+	return sliced, nil
+}
+
+// sliceRows returns len(sizes) chunks of rows from chunk offset on, each cut to
+// its size.
+func sliceRows[T any](rows [][]T, offset int, sizes []int64) [][]T {
+	out := make([][]T, len(sizes))
+	for i, size := range sizes {
+		chunk := rows[offset+i]
+		out[i] = chunk[:min(len(chunk), int(size))]
+	}
+	return out
 }
 
 // emptyDF creates an empty DataFrame for empty slices.
