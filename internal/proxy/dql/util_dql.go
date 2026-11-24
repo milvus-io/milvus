@@ -19,6 +19,7 @@ package dql
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -433,6 +434,13 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 		results.OutputFields,
 		schema,
 	)
+	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
+	// may already include them, and aggregates can also have a zero field ID.
+	for _, field := range fieldsData {
+		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
+			outputFields = append(outputFields, field.GetFieldName())
+		}
+	}
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
 }

@@ -115,7 +115,7 @@ func TestQueryPipelinePercentileGroupOrderOffsetAndProjection(t *testing.T) {
 	plans := agg.AggregatesToPB(functions)
 	mapping, err := agg.NewAggregationFieldMap([]string{name}, []string{"pk"}, functions)
 	require.NoError(t, err)
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 1, reduce.IReduceNoOrder, []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}, []int64{100}, plans, mapping, nil, nil)
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 1, reduce.IReduceNoOrder, []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}, []int64{100}, plans, mapping, nil, nil, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{
 		percentileShard([]int64{3, 1}, []int64{30, 90}, []int64{1, 100}),
