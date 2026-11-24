@@ -84,8 +84,8 @@ class RawExprCacheAdapter final : public Expr {
     void
     WaitPrefetch() override;
 
-    double
-    PrefetchWaitMicros() const override;
+    int64_t
+    PrefetchWaitNs() const override;
 
     bool
     UsesHintedIndex() const override;

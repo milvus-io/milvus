@@ -22,9 +22,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -314,6 +316,44 @@ Driver::Run(std::shared_ptr<Driver> self) {
     }
 }
 
+namespace {
+
+ExplainRecorder*
+DriverExplain(const DriverContext* ctx) noexcept {
+    if (ctx == nullptr || ctx->task_ == nullptr ||
+        ctx->task_->query_context() == nullptr) {
+        return nullptr;
+    }
+    return ctx->task_->query_context()->get_explain().get();
+}
+
+template <typename Fn>
+auto
+TimeOperator(ExplainRecorder* explain, Operator* op, Fn&& fn) {
+    if (explain == nullptr) {
+        return fn();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if constexpr (std::is_void_v<std::invoke_result_t<Fn>>) {
+        fn();
+        explain->AddOpTimeNs(
+            op->get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    } else {
+        auto res = fn();
+        explain->AddOpTimeNs(
+            op->get_operator_id(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+        return res;
+    }
+}
+
+}  // namespace
+
 void
 Driver::initializeOperators() {
     // Atomically check and set: only the first thread to call this will
@@ -323,8 +363,9 @@ Driver::initializeOperators() {
     // before the flag is seen by other threads.
     if (!operatorsInitialized_.exchange(true, std::memory_order_acq_rel)) {
         // This thread won the initialization race. Perform initialization.
+        auto* explain = DriverExplain(ctx_.get());
         for (auto& op : operators_) {
-            op->initialize();
+            TimeOperator(explain, op.get(), [&]() { op->initialize(); });
         }
         // Use release semantics to ensure all initialization writes are
         // visible to other threads before they see the flag as true.
@@ -369,22 +410,25 @@ Driver::Close() {
 
     auto remove_driver_guard = folly::makeGuard(
         [task = ctx_->task_, this]() { Task::RemoveDriver(task, this); });
+    auto* explain = DriverExplain(ctx_.get());
     std::exception_ptr close_error;
     for (auto& op : operators_) {
-        try {
-            op->WaitPrefetch();
-        } catch (...) {
-            if (close_error == nullptr) {
-                close_error = std::current_exception();
+        TimeOperator(explain, op.get(), [&]() {
+            try {
+                op->WaitPrefetch();
+            } catch (...) {
+                if (close_error == nullptr) {
+                    close_error = std::current_exception();
+                }
             }
-        }
-        try {
-            op->Close();
-        } catch (...) {
-            if (close_error == nullptr) {
-                close_error = std::current_exception();
+            try {
+                op->Close();
+            } catch (...) {
+                if (close_error == nullptr) {
+                    close_error = std::current_exception();
+                }
             }
-        }
+        });
     }
 
     if (close_error != nullptr) {
@@ -463,6 +507,7 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
             std::call_once(self->once_, [self]() { self->PrefetchAsync(); });
         }
         int num_operators = operators_.size();
+        auto* explain = DriverExplain(ctx_.get());
         ContinueFuture future;
 
         for (;;) {
@@ -498,7 +543,12 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                         RowVectorPtr result;
                         {
                             CALL_OPERATOR(
-                                result = op->GetOutput(), op, "GetOutput");
+                                result = TimeOperator(
+                                    explain,
+                                    op,
+                                    [&]() { return op->GetOutput(); }),
+                                op,
+                                "GetOutput");
                             if (result) {
                                 AssertInfo(
                                     result->size() > 0,
@@ -510,7 +560,12 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                         }
                         if (result) {
                             CALL_OPERATOR(
-                                next_op->AddInput(result), next_op, "AddInput");
+                                TimeOperator(
+                                    explain,
+                                    next_op,
+                                    [&]() { next_op->AddInput(result); }),
+                                next_op,
+                                "AddInput");
                             i += 2;
                             continue;
                         } else {
@@ -529,9 +584,13 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                                 return StopReason::kBlock;
                             }
                             if (op->IsFinished()) {
-                                CALL_OPERATOR(next_op->NoMoreInput(),
-                                              next_op,
-                                              "NoMoreInput");
+                                CALL_OPERATOR(
+                                    TimeOperator(
+                                        explain,
+                                        next_op,
+                                        [&]() { next_op->NoMoreInput(); }),
+                                    next_op,
+                                    "NoMoreInput");
                                 break;
                             }
                         }
@@ -539,7 +598,10 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
                 } else {
                     {
                         CALL_OPERATOR(
-                            result = op->GetOutput(), op, "GetOutput");
+                            result = TimeOperator(
+                                explain, op, [&]() { return op->GetOutput(); }),
+                            op,
+                            "GetOutput");
                         if (result) {
                             AssertInfo(
                                 result->size() > 0,
@@ -567,8 +629,10 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
 void
 Driver::PrefetchAsync() {
     auto prefetch_pool = GetPrefetchThreadPool();
+    auto* explain = DriverExplain(ctx_.get());
     for (auto& op : operators_) {
-        op->PrefetchAsync(prefetch_pool);
+        TimeOperator(
+            explain, op.get(), [&]() { op->PrefetchAsync(prefetch_pool); });
     }
 }
 
