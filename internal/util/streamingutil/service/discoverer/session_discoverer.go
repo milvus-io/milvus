@@ -161,8 +161,7 @@ func (sw *sessionDiscoverer) handleETCDEvent(resp clientv3.WatchResponse) (bool,
 			logger = logger.With(mlog.String("sessionValue", string(ev.Kv.Value)))
 			session, err := sw.parseSession(ev.Kv.Value)
 			if err != nil {
-				delete(sw.peerSessions, key)
-				changed = true
+				delete(sw.peerSessions, string(ev.Kv.Key))
 				logger.Warn(context.TODO(), "failed to parse session", mlog.Err(err))
 				continue
 			}

@@ -50,18 +50,6 @@ func (w *watcher) GetLatestStreamingVersion(ctx context.Context) (*streamingpb.S
 	return last, nil
 }
 
-func (w *watcher) GetLatestDiscover(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error) {
-	w.cond.L.Lock()
-	for w.routes == nil {
-		if err := w.cond.Wait(ctx); err != nil {
-			return nil, err
-		}
-	}
-	last := w.routes
-	w.cond.L.Unlock()
-	return last, nil
-}
-
 // GetLatestReplicateConfiguration returns the replicate configuration of the
 // latest assignment. It waits until an assignment has been received, and only
 // for that: a nil ConfigHelper is a valid answer meaning "this cluster has no
@@ -78,22 +66,6 @@ func (w *watcher) GetLatestReplicateConfiguration(ctx context.Context) (*replica
 	last := w.lastVersionedAssignment
 	w.cond.L.Unlock()
 	return last.ReplicateConfigHelper, nil
-}
-
-// AssignmentDiscover watches the assignment discovery.
-func (w *watcher) AssignmentDiscover(ctx context.Context, cb func(*types.VersionedStreamingNodeAssignments) error) error {
-	w.cond.L.Lock()
-	for {
-		if w.routes != nil {
-			if err := cb(w.routes); err != nil {
-				w.cond.L.Unlock()
-				return err
-			}
-		}
-		if err := w.cond.Wait(ctx); err != nil {
-			return err
-		}
-	}
 }
 
 // Update updates the assignment.

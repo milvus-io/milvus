@@ -1,55 +1,60 @@
 package assignment
 
 import (
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// refreshRoutes runs under the watcher lock. Only live legacy registrations use
-// the coordinator's channel list. A capable node's empty list is authoritative.
-func (w *watcher) refreshRoutes() {
-	if w.sessions == nil {
-		return // Wait for the initial etcd list before admitting legacy assignments.
+// sessionAssignments projects one complete etcd revision. A channel with conflicting
+// writer advertisements has no writable route until the sessions converge.
+func sessionAssignments(state resolver.VersionedState) *types.VersionedStreamingNodeAssignments {
+	result := &types.VersionedStreamingNodeAssignments{
+		Version:     typeutil.VersionInt64Pair{Global: int64(state.Version.(typeutil.VersionInt64))},
+		Assignments: make(map[int64]types.StreamingNodeAssignment),
 	}
-	result := w.lastVersionedAssignment
-	result.Version = typeutil.VersionInt64Pair{}
-	if w.routes != nil {
-		result.Version.Local = w.routes.Version.Local + 1
-	}
-	result.Assignments = make(map[int64]types.StreamingNodeAssignment, len(w.sessions))
 	writers := make(map[string]int64)
-	observe := func(name string, term, id int64) {
-		if name == "" || term <= 0 || term < w.highestTerm[name] {
-			return
-		}
-		if term == w.highestTerm[name] && writers[name] != 0 {
-			writers[name] = -1 // Conflicting owners at the highest term.
-			return
-		}
-		w.highestTerm[name], writers[name] = term, id
-	}
-	for id, session := range w.sessions {
-		if session.Stopping || id <= 0 || session.Address == "" {
+	var controls []string
+	for id, s := range state.Sessions() {
+		if s.Stopping {
 			continue
 		}
-		result.Assignments[id] = types.StreamingNodeAssignment{
-			NodeInfo: types.StreamingNodeInfo{ServerID: id, Address: session.Address},
-			Channels: make(map[string]types.PChannelInfo),
+		node := types.StreamingNodeAssignment{
+			NodeInfo:         types.StreamingNodeInfo{ServerID: id, Address: s.Address},
+			Channels:         make(map[string]types.PChannelInfo),
+			ReadOnlyChannels: make(map[string]types.PChannelInfo),
 		}
-		if session.WAL == nil {
-			for name, channel := range w.lastVersionedAssignment.Assignments[id].Channels {
-				observe(name, channel.Term, id)
+		result.Assignments[id] = node
+		for _, ad := range s.WALReplicas {
+			if ad.GetPchannel() == "" || ad.GetWalReplicaId() <= 0 {
+				continue
 			}
-			continue
-		}
-		for name, term := range session.WAL.WriterTerms {
-			observe(name, term, id)
+			ch := types.PChannelInfo{Name: ad.Pchannel, WALReplicaID: ad.WalReplicaId, AccessMode: types.AccessModeRO}
+			if ad.WriterTerm == nil {
+				node.ReadOnlyChannels[ch.Name] = ch
+				continue
+			}
+			if ad.GetWriterTerm() <= 0 {
+				continue
+			}
+			if ad.IsCchannel {
+				controls = append(controls, ch.Name)
+			}
+			if previous, exists := writers[ch.Name]; exists {
+				if previous != 0 {
+					delete(result.Assignments[previous].Channels, ch.Name)
+				}
+				writers[ch.Name] = 0
+				continue
+			}
+			ch.AccessMode, ch.Term = types.AccessModeRW, ad.GetWriterTerm()
+			node.Channels[ch.Name] = ch
+			writers[ch.Name] = id
 		}
 	}
-	for name, id := range writers {
-		if id > 0 {
-			result.Assignments[id].Channels[name] = types.PChannelInfo{Name: name, Term: w.highestTerm[name], AccessMode: types.AccessModeRW}
-		}
+	if len(controls) == 1 && writers[controls[0]] != 0 {
+		result.CChannel = &streamingpb.CChannelAssignment{Meta: &streamingpb.CChannelMeta{Pchannel: controls[0]}}
 	}
-	w.routes = &result
+	return result
 }
