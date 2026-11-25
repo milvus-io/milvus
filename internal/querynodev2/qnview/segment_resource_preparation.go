@@ -4,12 +4,14 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -261,6 +263,13 @@ func (a *segmentPreparation) completeOnce(err error) {
 	var catchup *segmentBase
 	var invalidIndexes *invalidManifestIndexesError
 	terminal := err != nil && (merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes))
+	type capacityReplan struct {
+		view     *viewResources
+		failures []*viewpb.SegmentPerparingFailure
+	}
+	var replans []capacityReplan
+	now := time.Now()
+	competing := reservationHasCompeting(err)
 	m.mu.Lock()
 	replay, a.replay = a.replay, nil
 	keep := r.preparing == a && !r.closing && a.permit.Context().Err() == nil
@@ -306,6 +315,15 @@ func (a *segmentPreparation) completeOnce(err error) {
 			if terminal {
 				continue
 			}
+			if b.reservationNeedsReplanLocked(now, competing, err) && b.view.ctx.Err() == nil && b.view.markFailedLocked() {
+				replans = append(replans, capacityReplan{
+					view: b.view,
+					failures: []*viewpb.SegmentPerparingFailure{{
+						SegmentId: r.id, Reason: reservationFailureReason(err),
+					}},
+				})
+				continue
+			}
 			b.refreshSnapshot = b.manifest != 0 && !typeutil.IsExternalCollection(b.view.collection.Schema())
 		}
 		if !terminal {
@@ -327,7 +345,12 @@ func (a *segmentPreparation) completeOnce(err error) {
 		for _, b := range consumers {
 			m.failView(b.view, err)
 		}
-	} else if err != nil && keep {
+	} else if len(replans) > 0 {
+		for _, replan := range replans {
+			replan.view.notifyFailure(err, replan.failures...)
+		}
+	}
+	if err != nil && keep && !terminal && len(replans) < len(consumers) {
 		mlog.RatedWarn(r.ctx, 0.2, "asynchronous segment preparation will retry", mlog.FieldSegmentID(r.id), mlog.Err(err))
 	}
 }
