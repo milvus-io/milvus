@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "cachinglayer/Utils.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
@@ -207,7 +208,7 @@ BytesOutsideMetadata(const TextReadSnapshot& reads,
     return bytes;
 }
 
-class TextColumnCacheReadTest : public ::testing::TestWithParam<bool> {
+class TextColumnCacheReadTest : public ::testing::TestWithParam<int> {
  protected:
     std::vector<std::string>
     Read(TextColumnCache& cache,
@@ -217,6 +218,25 @@ class TextColumnCacheReadTest : public ::testing::TestWithParam<bool> {
         if (!GetParam()) {
             return cache.ReadBatch(
                 config.lob_base_path, fs, config.properties, refs);
+        }
+        if (GetParam() == 2) {
+            // Destroy the input reference storage before executing deferred work.
+            auto pending = [&] {
+                std::vector<std::string> owned;
+                owned.reserve(refs.size());
+                std::vector<milvus_storage::lob_column::EncodedRef> temporary;
+                for (const auto& ref : refs) {
+                    owned.emplace_back(reinterpret_cast<const char*>(ref.data),
+                                       ref.size);
+                    temporary.push_back(
+                        {reinterpret_cast<const uint8_t*>(owned.back().data()),
+                         owned.back().size()});
+                }
+                return cache.ReadBatchViewsAsync(
+                    config.lob_base_path, fs, config.properties, temporary);
+            }();
+            auto batch = cachinglayer::SemiInlineGet(std::move(pending));
+            return {batch.values.begin(), batch.values.end()};
         }
         google::protobuf::RepeatedPtrField<std::string> dst;
         for (size_t i = 0; i < refs.size(); ++i) {
@@ -243,9 +263,11 @@ class TextColumnCacheReadTest : public ::testing::TestWithParam<bool> {
 
 INSTANTIATE_TEST_SUITE_P(ReadAPIs,
                          TextColumnCacheReadTest,
-                         ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                             return info.param ? "ReadBatchInto" : "ReadBatch";
+                         ::testing::Values(0, 1, 2),
+                         [](const ::testing::TestParamInfo<int>& info) {
+                             return info.param == 0   ? "ReadBatch"
+                                    : info.param == 1 ? "ReadBatchInto"
+                                                      : "ReadBatchViewsAsync";
                          });
 
 TEST_P(TextColumnCacheReadTest, RepeatedLobReadsReuseReadersButReadDataAgain) {

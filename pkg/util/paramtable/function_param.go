@@ -143,7 +143,7 @@ func (p *functionConfig) init(base *BaseTable) {
 		Version:      "3.1.0",
 		DefaultValue: "0",
 		Export:       true,
-		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between batches, so scans may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
+		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between matching groups, which may be smaller than a read batch when the remaining match quota is small. A group may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
 		Formatter: func(value string) string {
 			parsed, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || parsed < 0 {

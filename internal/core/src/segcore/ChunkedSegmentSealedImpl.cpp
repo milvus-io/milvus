@@ -154,6 +154,7 @@
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
+#include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
 #include "storage/StatusToErrorCode.h"
@@ -5871,9 +5872,161 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
     }
 
     auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
-    for (size_t i = 0; i < valid_indices.size() && i < texts.size(); i++) {
+    AssertInfo(texts.size() == valid_indices.size(),
+               "TEXT batch returned an unexpected row count");
+    for (size_t i = 0; i < valid_indices.size(); ++i) {
         *dst->Mutable(valid_indices[i]) = std::move(texts[i]);
     }
+}
+
+folly::SemiFuture<TextReadBatch>
+ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
+    const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TextReadWindow* window) const {
+    AssertInfo(snapshot->fields->has_field(field_id),
+               "async TEXT field must exist in the pinned snapshot");
+    const auto& meta = snapshot->fields->operator[](field_id);
+    AssertInfo(meta.get_data_type() == DataType::TEXT,
+               "async TEXT read requires a TEXT field");
+    AssertInfo(!window || window->max_lob_rows > 0,
+               "TEXT read window requires positive max_lob_rows");
+    TextReadBatch result;
+    if (count == 0 || meta.is_external_field() ||
+        !HasFieldDataFromState(*snapshot, field_id) ||
+        IndexHasRawDataFromState(*snapshot, field_id)) {
+        if (window) {
+            count = std::min(count, window->max_lob_rows);
+            window->rows_read = count;
+            window->lob_rows_read = 0;
+        }
+        std::shared_ptr<DataArray> owner = bulk_subscript_from_state(
+            snapshot, op_ctx, field_id, seg_offsets, count);
+        const auto& validity = GetFieldDataRowValidData(*owner);
+        result.validity.assign(validity.begin(), validity.end());
+        if (window) {
+            window->valid_rows_read =
+                validity.empty()
+                    ? count
+                    : std::count_if(validity.begin(),
+                                    validity.end(),
+                                    [](bool valid) { return valid; });
+        }
+        for (const auto& text : owner->scalars().string_data().data())
+            result.payload.values.emplace_back(text);
+        result.payload.owners.push_back(std::move(owner));
+        return folly::makeSemiFuture(std::move(result));
+    }
+    auto column = get_column(snapshot->runtime, field_id);
+    AssertInfo(column != nullptr,
+               "field {} must exist when reading TEXT views",
+               field_id.get());
+    auto take = TakeColumnData(op_ctx,
+                               column.get(),
+                               TakeTargetType(meta),
+                               seg_offsets,
+                               count,
+                               TakePinPolicy::Batch);
+    // Bound speculative ownership separately for inline bytes and external
+    // values. LOB references do not encode the uncompressed payload size.
+    constexpr size_t kMaxInlineBytes = 8 << 20;
+    size_t inline_bytes = 0;
+    int64_t lob_rows = 0;
+    std::vector<milvus_storage::lob_column::EncodedRef> refs;
+    std::vector<int64_t> positions;
+    refs.reserve(count);
+    positions.reserve(count);
+    const bool nullable = column->IsNullable();
+    if (nullable)
+        result.validity.reserve(count);
+    const auto items = take->Access<std::string_view>();
+    int64_t consumed = 0;
+    for (; consumed < count; ++consumed) {
+        const auto item = items[consumed];
+        if (item.is_valid) {
+            const auto value = *item.value;
+            auto ref = MakeTextLobEncodedRef(value.data(), value.size());
+            if (ref.size > 0) {
+                if (milvus_storage::lob_column::IsInlineData(ref.data)) {
+                    if (window && consumed > 0 &&
+                        inline_bytes + ref.size > kMaxInlineBytes)
+                        break;
+                    inline_bytes += ref.size;
+                } else {
+                    if (window && lob_rows == window->max_lob_rows)
+                        break;
+                    ++lob_rows;
+                }
+            }
+            refs.push_back(ref);
+            positions.push_back(consumed);
+        }
+        if (nullable)
+            result.validity.push_back(item.is_valid);
+    }
+    if (window) {
+        window->rows_read = consumed;
+        window->lob_rows_read = lob_rows;
+        window->valid_rows_read = static_cast<int64_t>(refs.size());
+    }
+    auto it = snapshot->runtime->text_lob_paths.find(field_id);
+    AssertInfo(it != snapshot->runtime->text_lob_paths.end(),
+               "TEXT field {} has no LOB path",
+               field_id.get());
+    if (refs.empty()) {
+        result.payload.values.resize(consumed);
+        return folly::makeSemiFuture(std::move(result));
+    }
+    if (lob_rows == 0) {
+        result.payload.values.resize(consumed);
+        bool has_borrowed_view = false;
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (refs[i].data != nullptr && refs[i].size > 0) {
+                const uint8_t* payload = nullptr;
+                size_t payload_size = 0;
+                milvus_storage::lob_column::DecodeInlineData(
+                    refs[i].data, refs[i].size, &payload, &payload_size);
+                if (payload_size > 0) {
+                    result.payload.values[positions[i]] = std::string_view(
+                        reinterpret_cast<const char*>(payload), payload_size);
+                    has_borrowed_view = true;
+                }
+            }
+        }
+        if (has_borrowed_view) {
+            if (take->IsOwned()) {
+                result.payload.owners.push_back(take->GetOwn().owner);
+            } else {
+                result.payload.owners.push_back(
+                    std::shared_ptr<ColumnInterface::TakeResult>(
+                        std::move(take)));
+            }
+        }
+        return folly::makeSemiFuture(std::move(result));
+    }
+    result.payload.values.resize(consumed);
+    // The cache consumes refs before returning. Neither take, offsets nor
+    // op_ctx escapes; the future owns inline strings and LOB Arrow buffers.
+    auto pending = GetGlobalTextColumnCache().ReadBatchViewsAsync(
+        it->second,
+        GetDefaultArrowFileSystem(),
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetProperties(),
+        refs);
+    return std::move(pending).deferValue(
+        [result = std::move(result),
+         positions = std::move(positions),
+         snapshot](milvus_storage::lob_column::LobBatchViews&& texts) mutable {
+            AssertInfo(texts.values.size() == positions.size(),
+                       "TEXT batch returned an unexpected row count");
+            for (size_t i = 0; i < positions.size(); ++i)
+                result.payload.values[positions[i]] = texts.values[i];
+            result.payload.owners = std::move(texts.owners);
+            return std::move(result);
+        });
 }
 
 void

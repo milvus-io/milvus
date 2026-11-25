@@ -270,7 +270,7 @@ This example illustrates FunctionChain fields, not SDK invocation syntax:
 
 Grep accepts only `arguments`. `QueryScanBuildContext.QueryLimit` supplies the worker Query limit, including the offset allowance prepared by Proxy, as the per-segment native match cap. The example uses a worker cap of 25; Proxy applies offset=5 and limit=20. Unlimited (-1) maps to MaxInt64. In document mode the cap counts matching documents, not lines or spans; element mode counts selected elements and retains complete document results until final trimming (Section 13). Cross-segment deduplication and final paging can still return fewer results than requested.
 
-Candidate retrieval retains all filter/MVCC candidates subject to its byte budget, without truncating at the Query limit. `function.grep.maxScanRows` is a soft threshold for text rows scanned per segment, checked between read batches; the last batch may exceed it. Zero disables the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans count toward the same threshold. The threshold is an internal scan-loop guard; it does not add result metadata or change HasMoreResult. Stopping with unread candidates can produce incomplete results. No extra probe is performed to determine whether unread candidates actually match.
+Candidate retrieval retains all filter/MVCC candidates subject to its byte budget, without truncating at the Query limit. `function.grep.maxScanRows` is a soft threshold for text rows scanned per segment, checked between matching groups; the last group may exceed it. Matching groups are bounded by the read batch, `function.grep.batchSize`, and the remaining match quota. The threshold can therefore stop matching within an already-read batch. Zero disables the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans count toward the same threshold. The threshold is an internal scan-loop guard; it does not add result metadata or change HasMoreResult. Stopping with unread candidates can produce incomplete results. No extra probe is performed to determine whether unread candidates actually match.
 
 Public computed output uses `QueryResults.fields_data`, identified by field name and aligned with ordinary result rows. Internal retrieve results keep computed columns in `computed_results`. Span endpoints use Int64.
 
@@ -454,6 +454,30 @@ and keeps segments pinned through reads and conversion. Each sealed native Grep 
 captures a snapshot for that call; candidate, identity and output reads do not
 share a request-owned snapshot. GrepOp retains no matcher/session across calls.
 Text batches use pinned views or owned data and skip NULL values.
+
+Internal TEXT uses the standard batch reader; there is no inline-only
+Grep probe. `GrepBatchReader` provides up to five batches of lookahead for
+loaded sealed internal TEXT across Scan and NGRAM Index modes (including
+limited, element-level, and `maxScanRows > 0` queries). The existing
+`function.grep.batchSize` controls per-batch LOB row limits and regex
+matching groups; there is no separate prefetch configuration.
+`TextReadWindow` adaptively widens logical read windows up to
+`min(batchSize * 8, 8192)` rows (bounded per batch by `batchSize` LOB rows
+and 8 MiB of inline bytes), and NGRAM scans pack candidates across input
+offsets up to the window target.
+`bulk_subscript_text_views_async_from_state` short-circuits all-NULL and
+all-inline batches locally by borrowing zero-copy views from the pinned or
+owned column take (`TakeResult` / `GetOwn().owner`), and marks them so
+`GrepBatchReader` does not launch multi-batch lookahead for synchronous
+all-inline reads. Batches containing LOB references use
+`TextColumnCache::ReadBatchViewsAsync`, which consumes reference buffers
+before returning, retains readers through completion, and returns owned
+Arrow-backed `LobBatchViews`. Small-limit queries (`remaining_quota <= batchSize`)
+start with one lookahead batch, expand to five on zero-hit batches, and stop
+submitting new reads once `last_batch_matched >= remaining_quota` or
+`maxScanRows` is covered. Early termination drains speculative reads before
+releasing the native call. This bounds resident batches to six per segment scan;
+aggregate byte budgeting awaits LOB metadata payload-size support.
 
 [Resource limits](#71-resource-limits) define candidate, matching and output
 budgets. [Arrow ownership](#arrow-boundary-ownership) defines row-buffer lifetime;
@@ -1075,11 +1099,11 @@ failure propagates as `std::bad_alloc` to the existing cgo OOM handler.
 | function.grep.maxRegexBytes | Native regex compilation budget | 10485760 |
 | function.grep.maxDFACacheBytes | Native DFA cache budget | 8388608 |
 | function.grep.batchSize | Candidate rows per text read batch | 128 |
-| function.grep.maxScanRows | Soft text rows scanned per segment, checked between batches; 0 is uncapped | 0 |
+| function.grep.maxScanRows | Soft text rows scanned per segment, checked between matching groups; 0 is uncapped | 0 |
 | QuotaConfig.MaxOutputSize | Native matching-result byte budget; separately used for combined ordinary and computed output checks | Shared configuration |
 | Request context | Execution deadline and cancellation | Request-defined |
 
-The function settings are refreshable and fall back to defaults for invalid or out-of-range values. Operators snapshot Grep settings at preparation. Ordinary scan/index read batches are independent of remaining match quota; Probe may use smaller reads bounded by that quota. Native matching stops at input exhaustion, its record cap, or the soft scan threshold between batches. See [function_param.go](../../../pkg/util/paramtable/function_param.go), [operator_grep.go](../../../internal/util/function/chain/operator_grep.go) and [SegmentGrep.cpp](../../../internal/core/src/grep/SegmentGrep.cpp).
+The function settings are refreshable and fall back to defaults for invalid or out-of-range values. Operators snapshot Grep settings at preparation. Ordinary scan/index read batches are independent of remaining match quota; Probe may use smaller reads bounded by that quota. Native matching stops at input exhaustion, its record cap, or the soft scan threshold between matching groups. See [function_param.go](../../../pkg/util/paramtable/function_param.go), [operator_grep.go](../../../internal/util/function/chain/operator_grep.go) and [SegmentGrep.cpp](../../../internal/core/src/grep/SegmentGrep.cpp).
 
 The NGRAM-specific eligibility rules, bounded VARCHAR prefix scanning with row
 and byte budgets, and candidate ownership are maintained in the

@@ -19,10 +19,10 @@
 #include <nlohmann/json.hpp>
 #include "common/CGoCatch.h"
 #include "grep/Grep.h"
+#include "grep/GrepBatchReader.h"
 #include "grep/IndexCondition.h"
 #include "log/Log.h"
 #include "index/contracts/query/INgramReader.h"
-#include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/arrow_field_utils.h"
@@ -161,16 +161,20 @@ class GrepResultBuilder {
     arrow::Int64Builder positions_;
 };
 
-// Keeps borrowed data pinned or bulk-read strings owned until
+// Retains taken column views, owned strings or LOB Arrow buffers until
 // matching and result copying for this read batch have finished.
 struct GrepInputBatch {
     int64_t count = 0;
+    int64_t valid_rows = 0;
+    int64_t input_begin = 0;
+    int64_t input_end = 0;
     TakeResultPtr taken;
     const std::string_view* values = nullptr;
     ValidityView validity;
     std::unique_ptr<DataArray> owned;
+    std::optional<TextReadBatch> text_views;
     std::vector<int64_t> owned_positions;
-    std::vector<std::optional<std::string_view>> inline_text;
+    std::vector<int64_t> original_positions;
 
     void
     NextTakeBatch(int64_t first_offset, int64_t remaining, int64_t rows) {
@@ -187,9 +191,6 @@ struct GrepInputBatch {
 
     std::optional<std::string_view>
     Text(int64_t index) const {
-        if (!inline_text.empty()) {
-            return inline_text[index];
-        }
         if (values) {
             return validity && !validity[index]
                        ? std::nullopt
@@ -197,6 +198,11 @@ struct GrepInputBatch {
         }
         if (!owned_positions.empty()) {
             index = owned_positions[index];
+        }
+        if (text_views) {
+            if (!text_views->validity.empty() && !text_views->validity[index])
+                return std::nullopt;
+            return text_views->payload.values[index];
         }
         const auto& validity = GetFieldDataRowValidData(*owned);
         if (!validity.empty() && !validity[index]) {
@@ -206,29 +212,17 @@ struct GrepInputBatch {
     }
 };
 
-// LOB take can coalesce repeated row references. Fetch each input row once,
-// then expose repeated views in input order without copying large documents.
-void
-ReadOwnedGrepBatch(const SegmentInternalInterface* segment,
-                   const std::shared_ptr<const SegmentReadSnapshot>& snapshot,
-                   milvus::OpContext* op_ctx,
-                   const FieldMeta& meta,
-                   const int64_t* offsets,
-                   GrepInputBatch& batch) {
+// Keep one owned value per distinct TEXT offset and preserve input positions.
+std::vector<int64_t>
+UniqueTextOffsets(const FieldMeta& meta,
+                  const int64_t* offsets,
+                  GrepInputBatch& batch) {
     const auto end = offsets + batch.count;
     const bool unique_sorted =
         std::adjacent_find(
             offsets, end, [](int64_t a, int64_t b) { return a >= b; }) == end;
-    if (meta.get_data_type() != DataType::TEXT || unique_sorted) {
-        batch.owned = BulkSubscriptWithSnapshot(segment,
-                                                snapshot,
-                                                op_ctx,
-                                                meta.get_id(),
-                                                meta,
-                                                offsets,
-                                                batch.count);
-        return;
-    }
+    if (meta.get_data_type() != DataType::TEXT || unique_sorted)
+        return {};
     std::unordered_map<int64_t, int64_t> positions;
     std::vector<int64_t> unique_offsets;
     positions.reserve(batch.count);
@@ -241,16 +235,96 @@ ReadOwnedGrepBatch(const SegmentInternalInterface* segment,
             unique_offsets.push_back(offsets[i]);
         batch.owned_positions.push_back(entry->second);
     }
-    batch.owned = BulkSubscriptWithSnapshot(segment,
-                                            snapshot,
-                                            op_ctx,
-                                            meta.get_id(),
-                                            meta,
-                                            unique_offsets.data(),
-                                            unique_offsets.size());
     if (unique_offsets.size() == static_cast<size_t>(batch.count)) {
         batch.owned_positions.clear();
+        return {};
     }
+    return unique_offsets;
+}
+
+void
+ReadOwnedGrepBatch(const SegmentInternalInterface* segment,
+                   const std::shared_ptr<const SegmentReadSnapshot>& snapshot,
+                   milvus::OpContext* op_ctx,
+                   const FieldMeta& meta,
+                   const int64_t* offsets,
+                   GrepInputBatch& batch) {
+    auto unique = UniqueTextOffsets(meta, offsets, batch);
+    batch.owned =
+        BulkSubscriptWithSnapshot(segment,
+                                  snapshot,
+                                  op_ctx,
+                                  meta.get_id(),
+                                  meta,
+                                  unique.empty() ? offsets : unique.data(),
+                                  unique.empty() ? batch.count : unique.size());
+}
+
+folly::SemiFuture<GrepInputBatch>
+ReadOwnedGrepBatchAsync(
+    const ChunkedSegmentSealedImpl* segment,
+    const std::shared_ptr<
+        const ChunkedSegmentSealedImpl::PublishedSegmentState>& snapshot,
+    milvus::OpContext* op_ctx,
+    const FieldMeta& meta,
+    const int64_t* offsets,
+    int64_t count,
+    int64_t input_begin,
+    int64_t input_end,
+    std::vector<int64_t> original_positions = {},
+    ChunkedSegmentSealedImpl::TextReadWindow* window = nullptr,
+    int64_t* next_input = nullptr,
+    bool* has_async_io = nullptr) {
+    GrepInputBatch batch;
+    batch.count = count;
+    batch.input_begin = input_begin;
+    auto unique = UniqueTextOffsets(meta, offsets, batch);
+    if (window && !unique.empty()) {
+        // A prefix in deduplicated space need not be a prefix of logical rows.
+        // Keep the original read size and position mapping for this window.
+        batch.count = std::min(count, window->max_lob_rows);
+        batch.owned_positions.clear();
+        unique = UniqueTextOffsets(meta, offsets, batch);
+        window->rows_read = batch.count;
+        window->lob_rows_read = 0;
+        window->valid_rows_read = 0;
+        window = nullptr;
+        if (has_async_io)
+            *has_async_io = true;
+    }
+    auto future = segment->bulk_subscript_text_views_async_from_state(
+        snapshot,
+        op_ctx,
+        meta.get_id(),
+        unique.empty() ? offsets : unique.data(),
+        unique.empty() ? batch.count : unique.size(),
+        window);
+    if (window) {
+        batch.count = window->rows_read;
+        batch.valid_rows = window->valid_rows_read;
+        if (has_async_io)
+            *has_async_io = window->lob_rows_read > 0;
+    } else if (has_async_io && unique.empty()) {
+        *has_async_io = true;
+    }
+    if (!original_positions.empty()) {
+        if (batch.count < static_cast<int64_t>(original_positions.size())) {
+            batch.input_end = original_positions[batch.count];
+            original_positions.resize(batch.count);
+        } else {
+            batch.input_end = input_end;
+        }
+        batch.original_positions = std::move(original_positions);
+    } else {
+        batch.input_end = input_begin + batch.count;
+    }
+    if (next_input)
+        *next_input = batch.input_end;
+    return std::move(future).deferValue(
+        [batch = std::move(batch)](TextReadBatch&& data) mutable {
+            batch.text_views = std::move(data);
+            return std::move(batch);
+        });
 }
 
 // Retain a request reader while deciding whether to query it. Preparation does not
@@ -368,18 +442,26 @@ BuildGrepCandidates(const GrepIndex& index,
     return candidates;
 }
 
-int64_t
+struct GrepMatchProgress {
+    int64_t scanned = 0;
+    int64_t consumed = 0;
+};
+
+GrepMatchProgress
 MatchGrepBatch(const GrepInputBatch& batch,
                int64_t begin,
                const int64_t* original_positions,
                Session& session,
                const CGrepScanOptions& opt,
+               int64_t scanned_rows,
                GrepResultBuilder& output) {
     std::vector<std::string_view> texts;
     std::vector<int64_t> input_positions;
     int64_t consumed = 0;
     int64_t scanned = 0;
-    while (consumed < batch.count && output.MatchedUnits() < opt.limit) {
+    while (consumed < batch.count && output.MatchedUnits() < opt.limit &&
+           (opt.max_scan_rows == 0 ||
+            scanned_rows + scanned < opt.max_scan_rows)) {
         texts.clear();
         input_positions.clear();
         const auto quota = opt.limit - output.MatchedUnits();
@@ -389,7 +471,10 @@ MatchGrepBatch(const GrepInputBatch& batch,
         // Only selected documents are charged by Append; misses consume no quota.
         // Matching groups are bounded by the read batch and remaining quota.
         // Prefetched rows stay owned/pinned until this read batch ends.
-        while (consumed < batch.count && potential_units < quota) {
+        const auto group_size =
+            std::min<int64_t>(opt.batch_size, batch.count - consumed);
+        const auto group_end = consumed + group_size;
+        while (consumed < group_end && potential_units < quota) {
             auto text = batch.Text(consumed++);
             if (!text) {
                 continue;
@@ -419,7 +504,7 @@ MatchGrepBatch(const GrepInputBatch& batch,
         output.Append(result, input_positions, opt.max_result_bytes);
         CheckResultBudget(output.TotalBytes(), opt.max_result_bytes);
     }
-    return scanned;
+    return {scanned, consumed};
 }
 
 std::shared_ptr<arrow::RecordBatch>
@@ -485,16 +570,12 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     milvus::OpContext op_ctx(cancel_token);
     const auto snapshot = segment->CaptureReadSnapshot();
     const auto rows = segment->get_row_count();
-    const bool borrow_inline_text =
-        snapshot && meta.get_data_type() == DataType::TEXT &&
-        !meta.is_external_field() && segment->HasFieldData(field);
     const bool varchar = meta.get_data_type() == DataType::VARCHAR &&
                          segment->HasFieldData(field);
     const auto growing_column =
         varchar && !snapshot ? segment->GetColumn(field) : nullptr;
-    const auto* view_column = snapshot && (varchar || borrow_inline_text)
-                                  ? snapshot->GetColumn(field)
-                                  : growing_column.get();
+    const auto* view_column =
+        snapshot && varchar ? snapshot->GetColumn(field) : growing_column.get();
     const bool use_views = varchar && view_column;
 
     auto index = PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
@@ -518,8 +599,7 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
         candidates = BuildGrepCandidates(*index, offsets, size, rows);
         index.reset();
     }
-    const auto* read_column =
-        (use_views || borrow_inline_text) ? view_column : nullptr;
+    const auto* read_column = use_views ? view_column : nullptr;
     std::vector<int64_t> selected_offsets, original_positions;
     GrepResultBuilder output(elements);
     int64_t begin = 0;
@@ -528,6 +608,97 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     const auto scan_limit_reached = [&] {
         return opt.max_scan_rows > 0 && scanned_rows >= opt.max_scan_rows;
     };
+    auto* chunked = dynamic_cast<const ChunkedSegmentSealedImpl*>(segment);
+    auto published = chunked
+                         ? ChunkedSegmentSealedImpl::ToPublishedState(snapshot)
+                         : nullptr;
+    std::unique_ptr<GrepBatchReader<GrepInputBatch>> prefetched;
+    int64_t pending_valid_rows = 0;
+    bool saw_batch = false;
+    int64_t last_batch_matched = 0;
+    constexpr int64_t kTextWindowFactor = 8;
+    constexpr int64_t kMaxTextWindowRowsCap = 8192;
+    if (meta.get_data_type() == DataType::TEXT && !meta.is_external_field() &&
+        published && published->fields->has_field(field) &&
+        snapshot->GetColumn(field) != nullptr) {
+        const int64_t max_window_rows =
+            opt.batch_size >= kMaxTextWindowRowsCap / kTextWindowFactor
+                ? kMaxTextWindowRowsCap
+                : opt.batch_size * kTextWindowFactor;
+        const bool widen_text_reads =
+            max_window_rows > opt.batch_size && size > opt.batch_size;
+        prefetched = std::make_unique<GrepBatchReader<GrepInputBatch>>(
+            [&,
+             next = int64_t{0},
+             window_rows = opt.batch_size,
+             max_window_rows,
+             widen_text_reads]() mutable
+            -> std::optional<GrepBatchReader<GrepInputBatch>::SubmittedBatch> {
+                // Validate offsets before pruning. Empty candidate windows do
+                // not occupy lookahead slots or trigger TEXT/LOB reads.
+                while (next < size) {
+                    check();
+                    const auto start = next;
+                    const auto target = std::min<int64_t>(
+                        widen_text_reads ? window_rows : opt.batch_size,
+                        size - start);
+                    auto end = start;
+                    std::vector<int64_t> selected;
+                    std::vector<int64_t> positions;
+                    if (candidates) {
+                        selected.reserve(target);
+                        positions.reserve(target);
+                        while (end < size &&
+                               static_cast<int64_t>(selected.size()) < target) {
+                            const auto offset = offsets[end];
+                            AssertInfo(offset >= 0 && offset < rows,
+                                       "grep offset out of range");
+                            if ((*candidates)[offset]) {
+                                selected.push_back(offset);
+                                positions.push_back(end);
+                            }
+                            ++end;
+                        }
+                        if (selected.empty()) {
+                            next = end;
+                            break;
+                        }
+                    } else {
+                        end = start + target;
+                        for (int64_t i = start; i < end; ++i) {
+                            AssertInfo(offsets[i] >= 0 && offsets[i] < rows,
+                                       "grep offset out of range");
+                        }
+                    }
+                    ChunkedSegmentSealedImpl::TextReadWindow window{
+                        opt.batch_size};
+                    bool has_async_io = false;
+                    auto batch = ReadOwnedGrepBatchAsync(
+                        chunked,
+                        published,
+                        &op_ctx,
+                        meta,
+                        candidates ? selected.data() : offsets + start,
+                        candidates ? static_cast<int64_t>(selected.size())
+                                   : end - start,
+                        start,
+                        end,
+                        std::move(positions),
+                        &window,
+                        &next,
+                        &has_async_io);
+                    if (widen_text_reads)
+                        window_rows = window.NextReadSize(max_window_rows);
+                    pending_valid_rows += window.valid_rows_read;
+                    const bool scan_budget_covered =
+                        opt.max_scan_rows > 0 &&
+                        scanned_rows + pending_valid_rows >= opt.max_scan_rows;
+                    return GrepBatchReader<GrepInputBatch>::SubmittedBatch{
+                        std::move(batch), has_async_io && !scan_budget_covered};
+                }
+                return std::nullopt;
+            });
+    }
     while (begin < size && output.MatchedUnits() < opt.limit) {
         check();
         // Preserve complete input positions. NGRAM-rejected rows and NULLs
@@ -543,6 +714,50 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                 begin,
                 size);
             break;
+        }
+        if (prefetched) {
+            const int64_t remaining_quota = opt.limit - output.MatchedUnits();
+            size_t max_prefetch =
+                GrepBatchReader<GrepInputBatch>::kPrefetchBatches;
+            if (opt.max_scan_rows > 0 &&
+                scanned_rows + pending_valid_rows >= opt.max_scan_rows) {
+                max_prefetch = 0;
+            } else if (saw_batch && last_batch_matched >= remaining_quota) {
+                max_prefetch = 0;
+            } else if (remaining_quota <= opt.batch_size &&
+                       (!saw_batch || last_batch_matched > 0)) {
+                max_prefetch = 1;
+            }
+            auto next_batch = prefetched->Next(max_prefetch);
+            if (!next_batch) {
+                begin = size;
+                break;
+            }
+            auto batch = std::move(*next_batch);
+            pending_valid_rows -= batch.valid_rows;
+            AssertInfo(pending_valid_rows >= 0,
+                       "pending grep valid row count underflowed");
+            check();
+            const auto* batch_positions = batch.original_positions.empty()
+                                              ? nullptr
+                                              : batch.original_positions.data();
+            const auto matched_before = output.MatchedUnits();
+            const auto progress = MatchGrepBatch(batch,
+                                                 batch.input_begin,
+                                                 batch_positions,
+                                                 session,
+                                                 opt,
+                                                 scanned_rows,
+                                                 output);
+            last_batch_matched = output.MatchedUnits() - matched_before;
+            saw_batch = true;
+            scanned_rows += progress.scanned;
+            begin =
+                progress.consumed < batch.count
+                    ? (batch_positions ? batch_positions[progress.consumed]
+                                       : batch.input_begin + progress.consumed)
+                    : batch.input_end;
+            continue;
         }
         if (begin == window_end) {
             window_end =
@@ -586,16 +801,12 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
             GrepInputBatch batch;
             batch.count = read_count;
             if (read_column != nullptr) {
-                const bool is_text = meta.get_data_type() == DataType::TEXT;
-                // TEXT already retains the whole read batch until the inline/LOB
-                // decision. VARCHAR consumes each borrowed batch before advancing.
                 batch.taken = read_column->Take(
                     &op_ctx,
                     {OffsetView::From(read_offsets, read_count),
                      TargetType::StringView,
                      nullptr,
-                     is_text ? TakePinPolicy::Batch
-                             : TakePinPolicy::CurrentCell});
+                     TakePinPolicy::CurrentCell});
                 AssertInfo(batch.taken != nullptr,
                            "grep column does not support Take");
                 batch.NextTakeBatch(read_offsets[0], read_count, rows);
@@ -614,64 +825,26 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                     read_count = input_count = batch.count;
                     window_end = begin + input_count;
                 }
-                if (is_text) {
-                    AssertInfo(batch.count == read_count,
-                               "incomplete grep TEXT take batch");
-                    batch.inline_text.resize(read_count);
-                    for (int64_t i = 0; i < read_count; ++i) {
-                        if (batch.validity && !batch.validity[i])
-                            continue;
-                        const auto encoded = batch.values[i];
-                        if (encoded.empty()) {
-                            batch.inline_text[i] = std::string_view{};
-                            continue;
-                        }
-                        const auto* data =
-                            reinterpret_cast<const uint8_t*>(encoded.data());
-                        if (!milvus_storage::lob_column::IsInlineData(data)) {
-                            // Keep whole-batch LOB reads and their failures before
-                            // matching, even when the first inline value meets limit.
-                            batch.inline_text.clear();
-                            batch.values = nullptr;
-                            batch.validity = {};
-                            batch.taken.reset();
-                            ReadOwnedGrepBatch(segment,
-                                               snapshot,
-                                               &op_ctx,
-                                               meta,
-                                               read_offsets,
-                                               batch);
-                            break;
-                        }
-                        const uint8_t* payload = nullptr;
-                        size_t length = 0;
-                        milvus_storage::lob_column::DecodeInlineData(
-                            data, encoded.size(), &payload, &length);
-                        batch.inline_text[i] =
-                            length == 0
-                                ? std::string_view{}
-                                : std::string_view(
-                                      reinterpret_cast<const char*>(payload),
-                                      length);
-                    }
-                }
             } else {
                 ReadOwnedGrepBatch(
                     segment, snapshot, &op_ctx, meta, read_offsets, batch);
             }
+            check();
             int64_t consumed = 0;
             while (true) {
                 if (mode == GrepMode::Probe) {
                     probe.TrimAndCharge(batch);
                 }
-                scanned_rows += MatchGrepBatch(
+                const auto progress = MatchGrepBatch(
                     batch,
                     begin + consumed,
                     candidates ? original_positions.data() + consumed : nullptr,
                     session,
                     opt,
+                    scanned_rows,
                     output);
-                consumed += batch.count;
+                scanned_rows += progress.scanned;
+                consumed += progress.consumed;
                 if (consumed == read_count ||
                     output.MatchedUnits() >= opt.limit ||
                     (mode == GrepMode::Probe && probe.exhausted) ||
@@ -695,6 +868,9 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
             mode = GrepMode::Index;
         }
     }
+    if (prefetched)
+        prefetched->Close();
+    check();
     auto result = output.Finish();
     if (debug_enabled) {
         const auto elapsed = std::chrono::duration<double>(

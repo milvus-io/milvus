@@ -472,6 +472,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 pin_cell_ids.push_back(cell_id);
             }
         }
+        // All offsets have been resolved into cell_indices / cell_offsets.
+        offsets_.data = nullptr;
         return pin_cell_ids;
     }
 

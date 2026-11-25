@@ -13,10 +13,12 @@
 
 #include <folly/ExceptionWrapper.h>
 #include <stdint.h>
+#include <algorithm>
 #include <any>
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -593,6 +595,50 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Public for cross-class access via dynamic_cast from SegmentInterface
     // (same pattern as TryTakeForRetrieve); the virtual bulk_subscript keeps
     // its frozen signature and delegates to these with a fresh capture.
+    // Reference gathering is synchronous; payload reads are deferred. The
+    // returned future owns its output and no longer borrows op_ctx or offsets.
+    // Optional for sealed TEXT GREP: synchronously reports the leading rows
+    // accepted for one payload read; the next submission starts at rows_read.
+    struct TextReadWindow {
+        int64_t max_lob_rows;
+        int64_t rows_read = 0;
+        int64_t lob_rows_read = 0;
+        int64_t valid_rows_read = 0;
+
+        int64_t
+        NextReadSize(int64_t max_window_rows) const {
+            // Without external reads a wider window only holds more inline
+            // strings. Otherwise target one batch worth of LOB references at
+            // the density observed in the prefix we actually consumed.
+            if (lob_rows_read <= 0 || rows_read <= 0)
+                return max_lob_rows;
+            if (rows_read >= max_window_rows)
+                return max_window_rows;
+            if (max_lob_rows <= lob_rows_read)
+                return std::min(max_window_rows, rows_read);
+            if (rows_read >
+                std::numeric_limits<int64_t>::max() / max_lob_rows) {
+                const double scaled = static_cast<double>(rows_read) *
+                                      (static_cast<double>(max_lob_rows) /
+                                       static_cast<double>(lob_rows_read));
+                return scaled >= static_cast<double>(max_window_rows)
+                           ? max_window_rows
+                           : static_cast<int64_t>(scaled);
+            }
+            return std::min(max_window_rows,
+                            rows_read * max_lob_rows / lob_rows_read);
+        }
+    };
+
+    folly::SemiFuture<TextReadBatch>
+    bulk_subscript_text_views_async_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* seg_offsets,
+        int64_t count,
+        TextReadWindow* window = nullptr) const;
+
     std::unique_ptr<DataArray>
     bulk_subscript_from_state(
         const std::shared_ptr<const PublishedSegmentState>& snapshot,
