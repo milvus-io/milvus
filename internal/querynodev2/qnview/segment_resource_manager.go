@@ -75,11 +75,12 @@ type segmentBinding struct {
 	// Zero-manifest requirements validate fresh metadata before reusing a read.
 	snapshot *SegmentLoadInfoSnapshot
 	// An ordinary minimum-version binding refreshes metadata after a failed preparation.
-	refreshSnapshot bool
-	prepared        *preparedSegmentRead
-	reported        bool
-	retryAfter      time.Time
-	retryBackoff    *backoff.ExponentialBackOff
+	refreshSnapshot       bool
+	prepared              *preparedSegmentRead
+	reported              bool
+	retryAfter            time.Time
+	retryBackoff          *backoff.ExponentialBackOff
+	capacityRejectedSince time.Time
 }
 
 type preparedSegmentRead struct {
@@ -252,7 +253,7 @@ func waitResourceRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (m *SegmentResourceManager) failView(v *viewResources, err error) {
+func (m *SegmentResourceManager) failView(v *viewResources, err error, failures ...*viewpb.SegmentPerparingFailure) {
 	m.mu.Lock()
 	notify := !v.failed && !v.released
 	v.failed = true
@@ -265,7 +266,7 @@ func (m *SegmentResourceManager) failView(v *viewResources, err error) {
 	if notify {
 		mlog.Warn(v.ctx, "query view resource preparation failed", mlog.FieldCollectionID(v.req.Meta.GetCollectionId()), mlog.Err(err))
 		if v.req.OnUnrecoverable != nil {
-			v.req.OnUnrecoverable()
+			v.req.OnUnrecoverable(failures...)
 		}
 	}
 }
@@ -633,6 +634,14 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	defer func() {
 		timing.reserveResource = timing.physicalDetail.ReserveResource
 		timing.releaseResource = timing.physicalDetail.ReleaseResource
+		m.mu.Lock()
+		replan := b.reservationNeedsReplanLocked(time.Now(), reservationHasCompeting(err), err)
+		m.mu.Unlock()
+		if replan && ctx.Err() == nil && b.view.ctx.Err() == nil {
+			m.failView(b.view, err, &viewpb.SegmentPerparingFailure{
+				SegmentId: r.id, Reason: reservationFailureReason(err),
+			})
+		}
 	}()
 	var base *segmentBase
 	var reuse segments.ReadState

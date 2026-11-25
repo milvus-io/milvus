@@ -4,9 +4,59 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 const resourceRetryMaxDelay = 5 * time.Second
+
+// A quiet admission window tolerates brief pressure outside the loader as well
+// as concurrent loads. It is not a deadline on metadata, I/O or physical loading.
+const resourceCapacityRetryWindow = 5 * time.Second
+
+func (b *segmentBinding) reservationNeedsReplanLocked(now time.Time, competing bool, err error) bool {
+	capacity := reservationFailureReason(err) != viewpb.SegmentPerparingFailure_Unknown
+	if !capacity || competing {
+		b.capacityRejectedSince = time.Time{}
+		return false
+	}
+	if b.capacityRejectedSince.IsZero() {
+		b.capacityRejectedSince = now
+		return false
+	}
+	return now.Sub(b.capacityRejectedSince) >= resourceCapacityRetryWindow
+}
+
+func reservationFailureReason(err error) viewpb.SegmentPerparingFailure_Reason {
+	var admission interface {
+		ResourceFailureReason() viewpb.SegmentPerparingFailure_Reason
+	}
+	if errors.As(err, &admission) && admission.ResourceFailureReason() != viewpb.SegmentPerparingFailure_Unknown {
+		return admission.ResourceFailureReason()
+	}
+	switch {
+	case errors.Is(err, merr.ErrServiceMemoryLimitExceeded):
+		return viewpb.SegmentPerparingFailure_MemoryLimitExceeded
+	case errors.Is(err, merr.ErrServiceDiskLimitExceeded):
+		return viewpb.SegmentPerparingFailure_DiskLimitExceeded
+	case errors.Is(err, merr.ErrSegmentRequestResourceFailed):
+		return viewpb.SegmentPerparingFailure_ResourceReservationFailed
+	default:
+		return viewpb.SegmentPerparingFailure_Unknown
+	}
+}
+
+func reservationHasCompeting(err error) bool {
+	var admission interface {
+		CompetingReservation() bool
+	}
+	if errors.As(err, &admission) {
+		return admission.CompetingReservation()
+	}
+	return false
+}
 
 func newResourceRetryBackoff(initial time.Duration) *backoff.ExponentialBackOff {
 	b := backoff.NewExponentialBackOff()
@@ -35,4 +85,5 @@ func (b *segmentBinding) backoffLocked() {
 func (b *segmentBinding) resetRetryLocked() {
 	b.retryBackoff = nil
 	b.retryAfter = time.Time{}
+	b.capacityRejectedSince = time.Time{}
 }
