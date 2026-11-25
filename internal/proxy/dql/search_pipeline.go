@@ -1339,6 +1339,9 @@ type requeryOperator struct {
 
 	traceCtx         context.Context
 	outputFieldNames []string
+	// projection turns the virtual columns of the requery result into the
+	// request's own columns.
+	projection *outputProjection
 
 	timestamp          uint64
 	dbName             string
@@ -1379,6 +1382,8 @@ func (t *SearchTask) requeryOutputFields() ([]string, error) {
 		}
 		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
 	}
+	// $seg_id and $seg_offset of the result rows, see configureSearch.
+	outputFieldNames.Insert(t.outputProjection.requeryOutputFields()...)
 	return outputFieldNames.Collect(), nil
 }
 
@@ -1407,6 +1412,7 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
 		outputFieldNames:   outputFieldNames,
+		projection:         t.outputProjection,
 		timestamp:          t.BeginTs(),
 		dbName:             dbName,
 		collectionName:     collectionName,
@@ -1428,7 +1434,10 @@ func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...a
 		return nil, merr.Wrap(merr.ErrQueryViewNotReady, "Search is missing physical hit locations")
 	}
 	if op.hits != nil && typeutil.GetSizeOfIDs(allIDs) > 0 {
-		names, _, dynamic, _, _, err := translateOutputFields(op.outputFieldNames, op.readSchema, false)
+		// $seg_id and $seg_offset are not read from the segments: the hit
+		// locations hold them.
+		storedNames := lo.Without(op.outputFieldNames, op.projection.requeryOutputFields()...)
+		names, _, dynamic, _, _, err := translateOutputFields(storedNames, op.readSchema, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1442,7 +1451,7 @@ func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...a
 		} else {
 			dynamic = typeutil.NewSet(append(dynamic, op.userDynamicFields...)...).Collect()
 		}
-		return []any{&searchHitProjection{materialization: op.hits, fields: fields, dynamic: dynamic}, storageCostFromLastOp}, nil
+		return []any{&searchHitProjection{materialization: op.hits, fields: fields, dynamic: dynamic, projection: op.projection}, storageCostFromLastOp}, nil
 	}
 	if typeutil.GetSizeOfIDs(allIDs) == 0 {
 		return []any{[]*schemapb.FieldData{}, storageCostFromLastOp}, nil
@@ -1454,7 +1463,7 @@ func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...a
 	}
 	storageCost.ScannedRemoteBytes += storageCostFromLastOp.ScannedRemoteBytes
 	storageCost.ScannedTotalBytes += storageCostFromLastOp.ScannedTotalBytes
-	return []any{queryResult.GetFieldsData(), storageCost}, nil
+	return []any{op.projection.adoptRequeryColumns(queryResult.GetFieldsData()), storageCost}, nil
 }
 
 func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
