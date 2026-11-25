@@ -15,11 +15,10 @@
 // limitations under the License.
 #include "grep/GrepResult.h"
 
+#include <charconv>
 #include <limits>
 #include <string>
 #include <type_traits>
-#include <utility>
-#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -27,34 +26,55 @@
 
 namespace milvus::grep {
 
+namespace {
+
+void
+AppendNumber(std::string& out, uint64_t value) {
+    char digits[std::numeric_limits<uint64_t>::digits10 + 1];
+    const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+    out.append(digits, end);
+}
+
+}  // namespace
+
 std::string
 GrepDetailsView::Serialize(const CheckGrepJsonSize& check_size) const {
     std::string document = "{\"items\":[";
+    std::string item;
     constexpr uint64_t suffix_size = 2;  // ]}
     check_size(document.size() + suffix_size);
     for (size_t j = 0; j < result.LineCount(text_index); ++j) {
-        std::vector<int64_t> starts, ends;
+        item.clear();
         const auto count = result.SpanCount(text_index, j);
-        starts.reserve(count);
-        ends.reserve(count);
-        for (size_t k = 0; k < count; ++k) {
-            auto hit = result.GetSpan(text_index, j, k);
-            AssertInfo(hit.start <= static_cast<uint64_t>(
-                                        std::numeric_limits<int64_t>::max()) &&
-                           hit.end <= static_cast<uint64_t>(
-                                          std::numeric_limits<int64_t>::max()),
-                       "grep span boundary exceeds Int64");
-            starts.push_back(static_cast<int64_t>(hit.start));
-            ends.push_back(static_cast<int64_t>(hit.end));
-        }
-        const auto item = nlohmann::json{
-            {"type", result.IsMatch(text_index, j) ? "match" : "context"},
-            {"text", std::string(result.Content(text_index, j))},
-            {"line_number", result.LineNumber(text_index, j)},
-            {"absolute_offset", result.LineStartOffset(text_index, j)},
-            {"starts", std::move(starts)},
-            {"ends",
-             std::move(ends)}}.dump();
+        const auto append_offsets = [&](uint64_t Span::*endpoint) {
+            item += '[';
+            for (size_t k = 0; k < count; ++k) {
+                const auto offset = result.GetSpan(text_index, j, k).*endpoint;
+                AssertInfo(offset <= static_cast<uint64_t>(
+                                         std::numeric_limits<int64_t>::max()),
+                           "grep span boundary exceeds Int64");
+                if (k != 0) {
+                    item += ',';
+                }
+                AppendNumber(item, offset);
+            }
+            item += ']';
+        };
+
+        // Keep the field order and string escaping of nlohmann::json::dump().
+        item += R"({"absolute_offset":)";
+        AppendNumber(item, result.LineStartOffset(text_index, j));
+        item += R"(,"ends":)";
+        append_offsets(&Span::end);
+        item += R"(,"line_number":)";
+        AppendNumber(item, result.LineNumber(text_index, j));
+        item += R"(,"starts":)";
+        append_offsets(&Span::start);
+        item += R"(,"text":)";
+        item +=
+            nlohmann::json(std::string(result.Content(text_index, j))).dump();
+        item += result.IsMatch(text_index, j) ? R"(,"type":"match"})"
+                                              : R"(,"type":"context"})";
         check_size(document.size() + (j != 0) + item.size() + suffix_size);
         if (j != 0) {
             document += ",";

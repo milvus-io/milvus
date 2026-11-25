@@ -364,7 +364,7 @@ TEST(Grep, LimitsAndInvalidTextDoNotPoisonTheSession) {
     std::string invalid(1, static_cast<char>(0xff));
     ExpectError(
         [&] {
-            session.ExecuteBatch({"a", invalid}, Budget());
+            session.ExecuteBatch({"a", "a" + invalid}, Budget());
         },
         Status::InvalidUtf8,
         Operation::Execute);
