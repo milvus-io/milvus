@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -36,7 +37,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/pkg/v2/common"
+	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -7177,4 +7180,42 @@ func TestJSONFieldDocumentRoundTrips(t *testing.T) {
 			assert.Equal(t, document, string(stored))
 		})
 	}
+}
+
+// A request naming a partition that does not exist is not a rate limit
+// rejection: the limiter is not consulted and the request goes on to the Proxy
+// method, which reports the real error, as it does behind the gRPC rate limit
+// interceptor.
+func TestCheckLimiter_MetaLookupFailureIsNotARateLimitRejection(t *testing.T) {
+	quotaConfig := &paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled
+	originalValue := quotaConfig.GetValue()
+	require.NoError(t, paramtable.Get().Save(quotaConfig.Key, "true"))
+	t.Cleanup(func() { _ = paramtable.Get().Save(quotaConfig.Key, originalValue) })
+
+	pxy := &proxy.Proxy{}
+	getLimiter := mockey.Mock((*proxy.Proxy).GetRateLimiter).Return(&proxy.SimpleLimiter{}, nil).Build()
+	defer getLimiter.UnPatch()
+	check := mockey.Mock((*proxy.SimpleLimiter).Check).Return(nil).Build()
+	defer check.UnPatch()
+	getPartition := mockey.Mock(proxy.GetRequestInfo).Return(int64(0), nil, internalpb.RateType_DMLInsert, 0, merr.WrapErrPartitionNotFound("nopart")).Build()
+	defer getPartition.UnPatch()
+
+	testCases := []struct {
+		name    string
+		request proto.Message
+	}{
+		{"insert", &milvuspb.InsertRequest{DbName: "target", CollectionName: "collection", PartitionName: "nopart"}},
+		{"delete", &milvuspb.DeleteRequest{DbName: "target", CollectionName: "collection", PartitionName: "nopart", Expr: "id == 1"}},
+		{"search", &milvuspb.SearchRequest{DbName: "target", CollectionName: "collection", PartitionNames: []string{"nopart"}, Nq: 1}},
+		{"query", &milvuspb.QueryRequest{DbName: "target", CollectionName: "collection", PartitionNames: []string{"nopart"}}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := CheckLimiter(context.Background(), tc.request, pxy)
+			assert.NoError(t, err)
+			assert.Nil(t, resp)
+		})
+	}
+	assert.Zero(t, check.Times(), "the limiter must not be consulted when the request info cannot be resolved")
+	assert.EqualValues(t, len(testCases), getPartition.Times(), "the lookup failure must be the reason the limiter was skipped")
 }
