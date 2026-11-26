@@ -5,14 +5,16 @@ import (
 	"sync"
 
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // DefaultBalancePolicy computes placements against the cache and its pinned planning state.
 type DefaultBalancePolicy struct {
-	feedback ViewFeedbackReader
-	mu       sync.Mutex
+	feedback           ViewFeedbackReader
+	mu                 sync.Mutex
+	resourceWatermarks resourcewatermark.Reader
 }
 
 // NewDefaultBalancePolicy creates the standard balance policy.
@@ -45,6 +47,7 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 	snap.feedback = p.feedback
 	dirty = prepareLayouts(snap, dirty)
 	plan.RescanCollections = snap.changedLayouts
+	snap.resourceWatermarks = p.resourceWatermarks
 
 	var candidates []balanceCandidate
 	seen := make(map[qviews.ShardID]struct{}, len(dirty))
