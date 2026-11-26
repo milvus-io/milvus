@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -27,11 +28,12 @@ import (
 //
 // All methods are safe for concurrent use.
 type ShardViewRegistry struct {
-	mu             sync.RWMutex
-	ctx            context.Context
-	flushScheduler *DirtyViewFlushScheduler
-	dataViewRefs   DataViewRefProvider
-	loadInfoRefs   LoadInfoRefProvider
+	mu                 sync.RWMutex
+	ctx                context.Context
+	flushScheduler     *DirtyViewFlushScheduler
+	dataViewRefs       DataViewRefProvider
+	loadInfoRefs       LoadInfoRefProvider
+	resourceWatermarks resourcewatermark.Reader
 
 	version  uint64
 	shards   map[qviews.ShardID]*ShardViewManager
@@ -187,6 +189,7 @@ func (r *ShardViewRegistry) EnsureIf(shardID qviews.ShardID, current func() bool
 		mgr.publishedSchema = &version
 		stats.PublishedSchema = mgr.publishedSchema
 	}
+	mgr.resourceWatermarks = r.resourceWatermarks
 	r.shards[shardID] = mgr
 	r.stats[shardID] = stats
 	r.addCollectionShardLocked(shardID)
@@ -619,4 +622,21 @@ func (r *ShardViewRegistry) PublishCollectionSchemaIf(collectionID int64, versio
 	}
 	close(done)
 	r.mu.Unlock()
+}
+
+// SetResourceWatermarksReader binds the node-wide source during runtime setup.
+// It installs no subscription; reports cannot publish shard changes.
+func (r *ShardViewRegistry) SetResourceWatermarksReader(reader resourcewatermark.Reader) {
+	r.mu.Lock()
+	r.resourceWatermarks = reader
+	managers := make([]*ShardViewManager, 0, len(r.shards))
+	for _, manager := range r.shards {
+		managers = append(managers, manager)
+	}
+	r.mu.Unlock()
+	for _, manager := range managers {
+		manager.mu.Lock()
+		manager.resourceWatermarks = reader
+		manager.mu.Unlock()
+	}
 }

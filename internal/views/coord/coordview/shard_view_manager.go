@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -46,9 +47,10 @@ type ShardViewManager struct {
 	onReleasedEmpty     func(qviews.ShardID, *ShardViewManager)
 	maybeUped           bool // Sticky after observing Up or recovering evidence of a past Up.
 	prepareBackoff      preparationBackoff
+	resourceWatermarks  resourcewatermark.Reader
+	preparationFailures map[int64]map[FailedResourceKey]ResourceFailure
 	releaseRequested    bool
 	closed              bool // Failed recovery: ignore late sync callbacks.
-	preparationFailures map[int64]map[ResourceKey]qviews.QueryViewVersion
 
 	// All active views keyed by version for O(1) lookup.
 	views map[qviews.QueryViewVersion]*CoordQueryViewStateMachine
@@ -302,7 +304,7 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		}
 
 		fillSegments(stats.Segments, sm.View().GetQueryNode(), baseState, sm.QNReadySegments())
-		stats.FailedResources = fillFailedResources(stats.FailedResources, sm)
+		stats.FailedResources = fillFailedResources(stats.FailedResources, sm, m.resourceWatermarks)
 		// A failed view still protects successfully loaded segments until
 		// replacement acquires them. Never infer readiness for unfinished loads.
 		if sm.State() != qviews.QueryViewStateDown && sm.View().GetMeta().GetLoadInfoVersion() != 0 {
@@ -707,9 +709,7 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		}
 		sm.completePreparation(nil)
 		m.prepareBackoff.onUp(sm.Version())
-		if !m.prepareBackoff.failed {
-			m.preparationFailures = nil
-		}
+		clearSuccessfulFailures(m.preparationFailures, sm)
 		m.downOlderUpView(sm)
 		m.refreshNewestUpLocked()
 		m.advanceUnrecoverableToDropping()
@@ -902,7 +902,7 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 			m.prepareBackoff.onFailure(version, time.Now())
 		}
 		if sm.State() == qviews.QueryViewStateUnrecoverable {
-			m.preparationFailures = fillFailedResources(m.preparationFailures, sm)
+			m.preparationFailures = fillFailedResources(m.preparationFailures, sm, m.resourceWatermarks)
 		}
 		qvobserve.Observe(m.ctx, qvobserve.CoordViewReportAppliedEvent{
 			ViewStateTransition: qvobserve.ViewStateTransition{

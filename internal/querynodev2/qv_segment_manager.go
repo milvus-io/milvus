@@ -7,6 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -38,4 +39,14 @@ func (node *QueryNode) ScheduleQueryViewRead(task scheduler.Task) error {
 		return err
 	}
 	return task.Wait()
+}
+
+// QueryViewResourceWatermarks only reads an initialized loader and participates
+// in the node lifetime so shutdown cannot destroy it while sampling.
+func (node *QueryNode) QueryViewResourceWatermarks() *viewpb.NodeResourceWatermarks {
+	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+		return nil
+	}
+	defer node.lifetime.Done()
+	return node.loader.GetResourceWatermarks()
 }

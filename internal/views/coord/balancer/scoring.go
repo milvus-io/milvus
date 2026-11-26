@@ -65,6 +65,7 @@ func preferredFanout(previous, nodes, segments int, rows int64, cfg *BalanceConf
 }
 
 type allocationContext struct {
+	capacity                                     *capacityPlacement
 	opened                                       int
 	config                                       *BalanceConfig
 	nodes                                        []int64
@@ -253,7 +254,12 @@ func (ctx *allocationContext) optimize(entries []*SegmentDataView) {
 
 func (ctx *allocationContext) tryMoves(segments []*SegmentDataView) {
 	for _, destination := range ctx.nodes {
+		risk, allowed := ctx.capacityCost(segments, destination)
+		if !allowed {
+			continue
+		}
 		gain, global := ctx.evaluate(segments, destination)
+		gain -= risk
 		if global >= -scoreEpsilon && gain > ctx.config.MinScoreGain {
 			ctx.assign(segments, destination)
 		}
