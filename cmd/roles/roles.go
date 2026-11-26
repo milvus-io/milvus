@@ -150,7 +150,7 @@ func cleanLocalDir(path string) {
 	}
 }
 
-func runComponent[T component](ctx context.Context,
+func runComponent[T component](ctx context.Context, shutdown <-chan struct{},
 	localMsg bool,
 	creator func(context.Context, dependency.Factory) (T, error),
 	metricRegister func(*prometheus.Registry),
@@ -186,7 +186,12 @@ func runComponent[T component](ctx context.Context,
 		return role, nil
 	})
 
-	<-sign
+	// A creator may still be waiting for etcd. Let the readiness wait cancel
+	// incomplete startup even if the synchronous preparation has not returned.
+	select {
+	case <-sign:
+	case <-shutdown:
+	}
 	return future
 }
 
@@ -229,11 +234,11 @@ func (mr *MilvusRoles) printLDPreLoad() {
 }
 
 func (mr *MilvusRoles) runProxy(ctx context.Context, localMsg bool) *conc.Future[component] {
-	return runComponent(ctx, localMsg, components.NewProxy, metrics.RegisterProxy)
+	return runComponent(ctx, mr.closed, localMsg, components.NewProxy, metrics.RegisterProxy)
 }
 
 func (mr *MilvusRoles) runMixCoord(ctx context.Context, localMsg bool) *conc.Future[component] {
-	return runComponent(ctx, localMsg, components.NewMixCoord, metrics.RegisterMixCoord)
+	return runComponent(ctx, mr.closed, localMsg, components.NewMixCoord, metrics.RegisterMixCoord)
 }
 
 func (mr *MilvusRoles) runQueryNode(ctx context.Context, localMsg bool) *conc.Future[component] {
@@ -244,19 +249,19 @@ func (mr *MilvusRoles) runQueryNode(ctx context.Context, localMsg bool) *conc.Fu
 		// under posix mode, this clean task will be done by mixcoord
 		cleanLocalDir(queryDataLocalPath)
 	}
-	return runComponent(ctx, localMsg, components.NewQueryNode, metrics.RegisterQueryNode)
+	return runComponent(ctx, mr.closed, localMsg, components.NewQueryNode, metrics.RegisterQueryNode)
 }
 
 func (mr *MilvusRoles) runStreamingNode(ctx context.Context, localMsg bool) *conc.Future[component] {
-	return runComponent(ctx, localMsg, components.NewStreamingNode, metrics.RegisterStreamingNode)
+	return runComponent(ctx, mr.closed, localMsg, components.NewStreamingNode, metrics.RegisterStreamingNode)
 }
 
 func (mr *MilvusRoles) runDataNode(ctx context.Context, localMsg bool) *conc.Future[component] {
-	return runComponent(ctx, localMsg, components.NewDataNode, metrics.RegisterDataNode)
+	return runComponent(ctx, mr.closed, localMsg, components.NewDataNode, metrics.RegisterDataNode)
 }
 
 func (mr *MilvusRoles) runCDC(ctx context.Context, localMsg bool) *conc.Future[component] {
-	return runComponent(ctx, localMsg, components.NewCDC, metrics.RegisterCDC)
+	return runComponent(ctx, mr.closed, localMsg, components.NewCDC, metrics.RegisterCDC)
 }
 
 func (mr *MilvusRoles) resolveFileResourceMode() fileresource.Mode {
@@ -297,36 +302,34 @@ func (mr *MilvusRoles) waitForAllComponentsReady(cancel context.CancelFunc, comp
 	}
 	componentMap := make(map[string]component, len(componentFutureMap))
 	mr.startupCanceledBySignal.Store(false)
-	readyCount := 0
 	for {
 		index, _, _ := reflect.Select(selectCases)
 		if index == 0 {
+			if len(futures) > 0 && lo.EveryBy(futures, (*conc.Future[component]).Done) {
+				// All roles finished before we observed shutdown. Collect their
+				// results with the component context intact for ordered Stop.
+				selectCases[0].Chan = reflect.Value{}
+				continue
+			}
 			mr.startupCanceledBySignal.Store(true)
 			mlog.Warn(context.TODO(), "components are not ready before closing, wait for the start of components to be canceled...")
 			cancel()
 			return nil, context.Canceled
-		} else {
-			role := roles[index-1]
-			component, err := futures[index-1].Await()
-			readyCount++
-			if err != nil {
-				mlog.Warn(context.TODO(), "component is not ready before closing", mlog.String("role", role), mlog.Err(err))
-				cancel()
-				return nil, err
-			} else {
-				componentMap[role] = &stopOnceComponent{component: component}
-				mlog.Info(context.TODO(), "component is ready", mlog.String("role", role))
-			}
 		}
-		selectCases[index] = reflect.SelectCase{
-			Dir:  reflect.SelectRecv,
-			Chan: reflect.ValueOf(nil),
+		role := roles[index-1]
+		component, err := futures[index-1].Await()
+		if err != nil {
+			mlog.Warn(context.TODO(), "component is not ready before closing", mlog.String("role", role), mlog.Err(err))
+			cancel()
+			return nil, err
 		}
-		if readyCount == len(componentFutureMap) {
-			break
+		componentMap[role] = &stopOnceComponent{component: component}
+		mlog.Info(context.TODO(), "component is ready", mlog.String("role", role))
+		if len(componentMap) == len(futures) {
+			return componentMap, nil
 		}
+		selectCases[index].Chan = reflect.Value{}
 	}
-	return componentMap, nil
 }
 
 func (mr *MilvusRoles) setupLogger() {
@@ -478,7 +481,8 @@ func (mr *MilvusRoles) Run() error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		mlog.Fatal(ctx, "failed to initialize etcd configuration", mlog.String("error", config.RedactedValue))
+		mlog.Error(ctx, "failed to initialize etcd configuration", mlog.String("errorCategory", etcd.StartupErrorCategory(err)))
+		return err
 	}
 	if mr.Local {
 		params := paramtable.Get()
@@ -506,7 +510,8 @@ func (mr *MilvusRoles) Run() error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		mlog.Fatal(ctx, "failed to initialize shared etcd client", mlog.String("error", config.RedactedValue))
+		mlog.Error(ctx, "failed to initialize shared etcd client", mlog.String("errorCategory", etcd.StartupErrorCategory(err)))
+		return err
 	}
 	defer kvfactory.CloseEtcdClient()
 	// Persist immutable configurations at startup, such as mqType paramItem
@@ -579,6 +584,11 @@ func (mr *MilvusRoles) Run() error {
 	fileresource.SetLocalMode(effectiveFileResourceMode)
 	mlog.Info(ctx, "resolved process file resource mode", mlog.String("mode", effectiveFileResourceMode.String()))
 
+	// From here the readiness wait owns cancellation. A signal after the last
+	// role becomes ready must leave its context usable for graceful Stop.
+	if !stopStartupCancellation() || shutdownCtx.Err() != nil {
+		return nil
+	}
 	local := mr.Local
 	componentFutureMap := make(map[string]*conc.Future[component])
 
@@ -633,7 +643,6 @@ func (mr *MilvusRoles) Run() error {
 		mlog.Warn(context.TODO(), "Failed to wait for all components ready", mlog.Err(err))
 		return err
 	}
-	stopStartupCancellation()
 	mlog.Info(context.TODO(), "All components are ready", mlog.Strings("roles", lo.Keys(componentMap)))
 
 	http.RegisterStopComponent(func(role string) error {
