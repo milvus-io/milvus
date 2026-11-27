@@ -6035,7 +6035,8 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Key:          "queryNode.scheduler.maxQueueWait",
 		Version:      "3.0.0",
 		DefaultValue: "1s",
-		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)

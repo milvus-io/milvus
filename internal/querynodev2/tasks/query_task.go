@@ -63,17 +63,18 @@ func NewMaterializeTask(ctx context.Context,
 }
 
 type QueryTask struct {
-	ctx            context.Context
-	collection     *segments.Collection
-	segmentManager *segments.Manager
-	selected       []segments.Segment // pinned by the QueryView caller until Wait returns
-	req            *querypb.QueryRequest
-	plan           *planpb.PlanNode // used by RunQNQueryPipeline for reduce
-	queryChain     *chain.QueryChainPlan
-	result         *internalpb.RetrieveResults
-	notifier       chan error
-	tr             *timerecord.TimeRecorder
-	scheduleSpan   trace.Span
+	segmentDispatch segments.SegmentDispatch
+	ctx             context.Context
+	collection      *segments.Collection
+	segmentManager  *segments.Manager
+	selected        []segments.Segment // pinned by the QueryView caller until Wait returns
+	req             *querypb.QueryRequest
+	plan            *planpb.PlanNode // used by RunQNQueryPipeline for reduce
+	queryChain      *chain.QueryChainPlan
+	result          *internalpb.RetrieveResults
+	notifier        chan error
+	tr              *timerecord.TimeRecorder
+	scheduleSpan    trace.Span
 
 	// materialize (NewMaterializeTask) sets materializeResult instead of
 	// result.
@@ -164,6 +165,13 @@ func (t *QueryTask) ExecuteOnSegments(selected []segments.Segment) error {
 	return t.execute(selected)
 }
 
+// ExecuteScheduledSegments preserves request-wide plan preparation and reduce.
+// dispatch governs the scan calls against the already pinned segment set.
+func (t *QueryTask) ExecuteScheduledSegments(selected []segments.Segment, dispatch segments.SegmentDispatch) error {
+	t.segmentDispatch = dispatch
+	return t.ExecuteOnSegments(selected)
+}
+
 func (t *QueryTask) execute(selected []segments.Segment) error {
 	if t.scheduleSpan != nil {
 		t.scheduleSpan.End()
@@ -192,6 +200,7 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 		opts = append(opts, segments.WithArrowTransport())
 	}
 	if selected != nil {
+		opts = append(opts, segments.WithSegmentDispatch(t.segmentDispatch))
 		results, err = segments.RetrieveSelectedSegments(t.ctx, retrievePlan, t.req, selected, opts...)
 	} else {
 		results, pinnedSegments, err = segments.Retrieve(t.ctx, t.segmentManager, retrievePlan, t.req, opts...)

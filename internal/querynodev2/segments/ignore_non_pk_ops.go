@@ -18,6 +18,8 @@ package segments
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"go.opentelemetry.io/otel/trace"
@@ -283,29 +285,28 @@ func fetchFieldsProto(
 	}
 
 	segmentResults := make([]*segcorepb.RetrieveResults, len(validSegments))
-	futures := make([]*conc.Future[any], 0, len(groups))
-	for segIdx, offsets := range groups {
-		idx := segIdx
-		future := GetSQPool().Submit(func() (any, error) {
-			var r *segcorepb.RetrieveResults
-			var err error
-			if err := doOnSegment(ctx, manager, validSegments[idx], func(ctx context.Context, segment Segment) error {
-				r, err = segment.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{
-					RetrievePlan: retrievePlan,
-					Offsets:      offsets,
-				})
-				return err
-			}); err != nil {
-				return nil, err
-			}
+	fetch := func(ctx context.Context, idx int) error {
+		return doOnSegment(ctx, manager, validSegments[idx], func(ctx context.Context, segment Segment) error {
+			r, err := segment.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{
+				RetrievePlan: retrievePlan, Offsets: groups[idx],
+			})
 			segmentResults[idx] = r
-			return nil, nil
+			return err
 		})
-		futures = append(futures, future)
 	}
-
-	if err := conc.BlockOnAll(futures...); err != nil {
-		return nil, err
+	if dispatch := SegmentContinuation(ctx); dispatch != nil {
+		indices := slices.Sorted(maps.Keys(groups))
+		if err := dispatch(ctx, len(indices), func(ctx context.Context, i int) error { return fetch(ctx, indices[i]) }); err != nil {
+			return nil, err
+		}
+	} else {
+		futures := make([]*conc.Future[any], 0, len(groups))
+		for idx := range groups {
+			futures = append(futures, GetSQPool().Submit(func() (any, error) { return nil, fetch(ctx, idx) }))
+		}
+		if err := conc.BlockOnAll(futures...); err != nil {
+			return nil, err
+		}
 	}
 
 	for _, r := range segmentResults {

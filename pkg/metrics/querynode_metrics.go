@@ -222,6 +222,39 @@ var (
 			queryTypeLabelName,
 		})
 
+	QueryNodeViewPendingSegments = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_pending_segments", Help: "Logical segment tasks waiting for dispatch.",
+	}, []string{nodeIDLabelName})
+
+	QueryNodeViewActiveSegments = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_active_segments", Help: "Occupied physical segment execution slots.",
+	}, []string{nodeIDLabelName})
+
+	QueryNodeViewResidentRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_resident_requests", Help: "Admitted requests waiting for completion.",
+	}, []string{nodeIDLabelName})
+
+	QueryNodeViewSegmentQueueWait = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_segment_queue_wait_ms", Help: "Time from admission to queue exit for each logical segment, in milliseconds.",
+		Buckets: subMsBuckets,
+	}, []string{nodeIDLabelName, queryTypeLabelName, "outcome"})
+
+	QueryNodeViewRequestQueueWait = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_request_queue_wait_ms", Help: "Maximum segment wait per admitted request, in milliseconds.",
+		Buckets: subMsBuckets,
+	}, []string{nodeIDLabelName, queryTypeLabelName})
+
+	QueryNodeViewSegmentExecution = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.QueryNodeRole,
+		Name: "view_segment_execution_ms", Help: "Physical segment execution duration in milliseconds.",
+		Buckets: subMsBuckets,
+	}, []string{nodeIDLabelName, queryTypeLabelName})
+
 	QueryNodeSQLatencyInQueue = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -1015,6 +1048,12 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeSQCount)
 	registry.MustRegister(QueryNodeSQReqLatency)
 	registry.MustRegister(QueryNodeSQLatencyWaitTSafe)
+	registry.MustRegister(QueryNodeViewPendingSegments)
+	registry.MustRegister(QueryNodeViewActiveSegments)
+	registry.MustRegister(QueryNodeViewResidentRequests)
+	registry.MustRegister(QueryNodeViewSegmentQueueWait)
+	registry.MustRegister(QueryNodeViewRequestQueueWait)
+	registry.MustRegister(QueryNodeViewSegmentExecution)
 	registry.MustRegister(QueryNodeSQLatencyInQueue)
 	registry.MustRegister(QueryNodeSQPerUserLatencyInQueue)
 	registry.MustRegister(QueryNodeSQSegmentLatency)

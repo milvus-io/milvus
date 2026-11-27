@@ -19,7 +19,8 @@ func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentMana
 
 func (s *Server) registerQueryViewServers() {
 	node, _ := s.querynode.(*qn.QueryNode)
-	executor := qnviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID(), node.ScheduleQueryViewRead)
+	executor := qnviewquery.NewSegmentSQScheduler(paramtable.GetNodeID())
+	s.closeSegmentScheduler = executor.Close
 	queryViewHandler := registerQueryViewServers(s.grpcServer, &lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {

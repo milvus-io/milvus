@@ -65,6 +65,7 @@ func ReleaseRecords(results []RetrieveSegmentResult) {
 type RetrieveOption func(*retrieveOptions)
 
 type retrieveOptions struct {
+	dispatch   SegmentDispatch
 	forceArrow bool
 }
 
@@ -73,6 +74,12 @@ type retrieveOptions struct {
 // Arrow (shouldUseArrowTransport).
 func WithArrowTransport() RetrieveOption {
 	return func(o *retrieveOptions) { o.forceArrow = true }
+}
+
+// WithSegmentDispatch delegates the scan to the QueryView node scheduler.
+// Retrieve options still see the entire selection when preparing the plan.
+func WithSegmentDispatch(dispatch SegmentDispatch) RetrieveOption {
+	return func(o *retrieveOptions) { o.dispatch = dispatch }
 }
 
 // retrieveOnSegments performs retrieve on listed segments
@@ -144,7 +151,14 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 		return nil
 	}
 
-	err := doOnSegments(ctx, mgr, segments, retriever)
+	var err error
+	if o.dispatch != nil {
+		err = o.dispatch(ctx, len(segments), func(ctx context.Context, i int) error {
+			return doOnSegment(ctx, mgr, segments[i], retriever)
+		})
+	} else {
+		err = doOnSegments(ctx, mgr, segments, retriever)
+	}
 	close(resultCh)
 
 	results := make([]RetrieveSegmentResult, 0, len(segments))
