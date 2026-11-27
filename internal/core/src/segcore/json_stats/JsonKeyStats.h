@@ -216,7 +216,8 @@ class JsonKeyStats {
         cachinglayer::PinWrapper<BsonInvertedIndex*>& bson_index_cache,
         const std::string& path,
         std::function<void(BsonView bson, uint32_t row_id, uint32_t offset)>
-            func) {
+            func,
+        const std::function<bool(uint32_t)>& selected = {}) {
         if (bson_index_cache.get() == nullptr) {
             bson_index_cache = GetBsonIndex(op_ctx);
         }
@@ -225,21 +226,34 @@ class JsonKeyStats {
         }
         bson_index_cache.get()->TermQuery(
             path,
-            [this, &func, op_ctx](const uint32_t* row_id_array,
+            [this, &func, &selected, op_ctx](const uint32_t* row_id_array,
                                   const uint32_t* offset_array,
                                   const int64_t array_len) {
-                if (array_len == 0) {
+                std::vector<uint32_t> rows, offsets;
+                int64_t count = array_len;
+                if (selected) {
+                    for (int64_t i = 0; i < array_len; ++i) {
+                        if (selected(row_id_array[i])) {
+                            rows.push_back(row_id_array[i]);
+                            offsets.push_back(offset_array[i]);
+                        }
+                    }
+                    row_id_array = rows.data();
+                    offset_array = offsets.data();
+                    count = rows.size();
+                }
+                if (count == 0) {
                     return;
                 }
                 TakeOptions options;
-                options.offsets = OffsetView::From(row_id_array, array_len);
+                options.offsets = OffsetView::From(row_id_array, count);
                 options.target_type = TargetType::StringView;
                 options.pin_policy = TakePinPolicy::Batch;
                 auto result = shared_column_->Take(op_ctx, options);
                 AssertInfo(result != nullptr,
                            "BSON shared column does not support string take");
                 const auto values = result->Access<std::string_view>();
-                for (int64_t i = 0; i < array_len; ++i) {
+                for (int64_t i = 0; i < count; ++i) {
                     const auto bytes =
                         values[i].value.value_or(std::string_view{});
                     func(
@@ -431,6 +445,13 @@ class JsonKeyStats {
     }
 
  public:
+    // Retain this immutable stats generation while performing finite Take.
+    std::shared_ptr<const ChunkedColumnInterface>
+    GetShreddingColumn(const std::string& field) const {
+        auto it = shredding_columns_.find(field);
+        return it == shredding_columns_.end() ? nullptr : it->second;
+    }
+
     std::set<std::string>
     GetShreddingFields(const std::string& pointer) {
         std::set<std::string> fields;
