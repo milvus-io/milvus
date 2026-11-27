@@ -38,10 +38,11 @@ func (s *balanceIDs) Allocate(context.Context) (uint64, error) { return s.next.A
 
 type balanceNodes struct {
 	manager.ManagerClient
-	mu     sync.Mutex
-	groups map[int64]string
-	ads    map[int64][]*streamingpb.WALAdvertisement
-	notify chan struct{}
+	mu          sync.Mutex
+	unreachable atomic.Int64
+	groups      map[int64]string
+	ads         map[int64][]*streamingpb.WALAdvertisement
+	notify      chan struct{}
 }
 
 func (n *balanceNodes) WatchNodeChanged(context.Context) (<-chan struct{}, error) {
@@ -60,6 +61,7 @@ func (n *balanceNodes) GetAllStreamingNodes(context.Context) (map[int64]*types.S
 
 func (n *balanceNodes) CollectAllStatus(ctx context.Context, rg string) (map[int64]*types.StreamingNodeStatus, error) {
 	nodes, _ := n.GetAllStreamingNodes(ctx)
+	delete(nodes, n.unreachable.Load())
 	selected := map[int64]*types.StreamingNodeStatus{}
 	for id, node := range nodes {
 		if node.ResourceGroup == rg {
@@ -190,6 +192,14 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		require.Len(t, first.Members, 2)
 		provider.ch <- []string{"q"}
 		wait("q", 1)
+		// The health probe can fall back while the preferred group's writer
+		// still has a live Session. Keep both WAL replica identities.
+		nodes.unreachable.Store(1)
+		fallback := wait("p", 2)
+		require.Greater(t, fallback.WriterTerm, first.WriterTerm)
+		require.Equal(t, first.Members, fallback.Members)
+		nodes.unreachable.Store(0)
+		require.Greater(t, wait("p", 1).WriterTerm, fallback.WriterTerm)
 		cfg.PrimaryResourceGroup.SwapTempValue("reader")
 		second := wait("p", 2)
 		require.Greater(t, second.WriterTerm, first.WriterTerm)
