@@ -24,6 +24,7 @@ This document will help to set up your Milvus development environment and to run
     - [Unit Tests](#unit-tests)
     - [Code coverage](#code-coverage)
     - [E2E Tests](#e2e-tests)
+      - [Run with shared test configuration](#run-with-shared-test-configuration)
     - [Test on local branch](#test-on-local-branch)
       - [With Linux and MacOS](#with-linux-and-macos)
       - [With docker](#with-docker)
@@ -385,6 +386,65 @@ To run E2E tests, use these commands:
 cd tests/python_client
 pip install -r requirements.txt
 pytest --tags=L0 -n auto
+```
+
+#### Run with shared test configuration
+
+To exercise a feature before it becomes the default, add its configuration override to
+[`configs/_test.yaml`](configs/_test.yaml) in the same PR as the test that exercises it.
+Add a value check for each new override in `checkRepositoryOverrides` in
+[`test_config_test.go`](pkg/util/paramtable/test_config_test.go). CI fails if a setting has no check.
+Remove the override once the feature is enabled by default on that branch.
+
+Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
+file shipped in the image. Leave it unset to test release defaults with the same image.
+Milvus loads `milvus.yaml`, the enabled `_test.yaml`, `default.yaml` and `user.yaml`
+in that order. To override a shared setting, use the same parameter name in a later file.
+All four files use the same YAML loader. CI checks the repository's shared file for
+a single mapping, unique parameter names and valid feature values. Quote nested
+keys such as `"01"` when the leading zero is part of the name.
+
+If the enabled test file exists and the local configuration fails to load, startup
+fails. If the file is absent, startup continues with the other files. Deployments
+that previously loaded a local `_test.yaml` automatically must set the variable
+when upgrading. When rolling back to a binary that predates the switch, restore
+its configuration directory as well. Older binaries load any `_test.yaml` they find.
+
+For Helm, include the following in the CI values passed with `-f`. Set `extraEnv` on
+each enabled Milvus component. This example covers standalone and a cluster with
+MixCoord. If a component already uses `extraEnv`, append the variable to its list.
+Set the chart's log level in the CI values as well because Helm writes it to
+`default.yaml`, which takes precedence over `_test.yaml`. Omit these CI values
+when testing release defaults.
+
+```yaml
+log:
+  level: debug
+
+standalone:
+  extraEnv: &testEnv
+    - name: MILVUS_ENABLE_TEST_CONFIG
+      value: "true"
+proxy:
+  extraEnv: *testEnv
+mixCoordinator:
+  extraEnv: *testEnv
+queryNode:
+  extraEnv: *testEnv
+dataNode:
+  extraEnv: *testEnv
+streamingNode:
+  extraEnv: *testEnv
+```
+
+For Milvus Operator, set the shared environment on the Milvus custom resource.
+
+```yaml
+spec:
+  components:
+    env:
+      - name: MILVUS_ENABLE_TEST_CONFIG
+        value: "true"
 ```
 
 ### Test on local branch

@@ -18,6 +18,7 @@ package paramtable
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -39,6 +40,86 @@ func TestMain(m *testing.M) {
 		etcdkv.StopEtcdServer()
 	}
 	os.Exit(code)
+}
+
+func TestBaseTable_TestConfigOverlay(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	for name, contents := range map[string]string{
+		"milvus.yaml":  "feature: base\nchart: base\nuser: base\n",
+		"_test.yaml":   "feature: test\nchart: test\nuser: test\n",
+		"default.yaml": "chart: old\nchart: chart-default\nuser: chart-default\n", // Deployment files retain last-key-wins behavior.
+		"user.yaml":    "user: user-override\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600))
+	}
+
+	const toggle = "MILVUS_ENABLE_TEST_CONFIG"
+	t.Setenv(toggle, "")
+	require.NoError(t, os.Unsetenv(toggle))
+	for _, tc := range []struct {
+		name, env, want string
+	}{
+		{"unset", "", "base"},
+		{"disabled", "false", "base"},
+		{"enabled", "true", "test"},
+		{"unrecognized", "tru", "base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv(toggle, tc.env)
+			}
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+			t.Cleanup(base.mgr.Close)
+			assert.Equal(t, tc.want, base.Get("feature"))
+			assert.Equal(t, "chart-default", base.Get("chart"))
+			assert.Equal(t, "user-override", base.Get("user"))
+		})
+	}
+
+	t.Setenv(toggle, "true")
+	testFile := filepath.Join(dir, "_test.yaml")
+	t.Run("legacy YAML keys and duplicate values", func(t *testing.T) {
+		const data = "proxy: {accessLog: {formatters: {01: {format: first, format: last}, '01': {format: quoted}}}}\n"
+		require.NoError(t, os.WriteFile(testFile, []byte(data), 0o600))
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "last", base.Get("proxy.accessLog.formatters.1.format"))
+		assert.Equal(t, "quoted", base.Get("proxy.accessLog.formatters.01.format"))
+	})
+	invalid := []byte("feature: [\n")
+	require.NoError(t, os.WriteFile(testFile, invalid, 0o600))
+	assertStartupFails := func(t *testing.T) {
+		t.Helper()
+		require.PanicsWithValue(t, "failed to load local configuration including _test.yaml", func() {
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+			base.mgr.Close()
+		})
+	}
+	t.Run("malformed test file", assertStartupFails)
+
+	t.Run("disabled with malformed test file", func(t *testing.T) {
+		t.Setenv(toggle, "false")
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "base", base.Get("feature"))
+		assert.Equal(t, "user-override", base.Get("user"))
+	})
+
+	explicit := NewBaseTableFromYamlOnly("milvus.yaml")
+	t.Cleanup(explicit.mgr.Close)
+	assert.Equal(t, "base", explicit.Get("feature"))
+
+	require.NoError(t, os.Remove(testFile))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	t.Cleanup(base.mgr.Close)
+	assert.Equal(t, "base", base.Get("feature"))
+
+	t.Run("malformed user file prevents applying test file", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(testFile, []byte("feature: test\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "user.yaml"), invalid, 0o600))
+		assertStartupFails(t)
+	})
 }
 
 func TestBaseTable_DuplicateValues(t *testing.T) {
