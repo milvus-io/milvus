@@ -60,11 +60,12 @@ type UniqueID = typeutil.UniqueID
 
 // Server is the grpc server of QueryNode.
 type Server struct {
-	querynode   types.QueryNodeComponent
-	grpcWG      sync.WaitGroup
-	ctx         context.Context
-	cancel      context.CancelFunc
-	grpcErrChan chan error
+	querynode             types.QueryNodeComponent
+	closeSegmentScheduler func()
+	grpcWG                sync.WaitGroup
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	grpcErrChan           chan error
 
 	serverID atomic.Int64
 
@@ -298,6 +299,9 @@ func (s *Server) Stop() (err error) {
 	}()
 
 	logger.Info(s.ctx, "internal server[querynode] start to stop")
+	if s.closeSegmentScheduler != nil {
+		s.closeSegmentScheduler()
+	}
 	err = s.querynode.Stop()
 	if err != nil {
 		logger.Error(s.ctx, "failed to close querynode", mlog.Err(err))

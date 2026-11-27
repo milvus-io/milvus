@@ -806,12 +806,12 @@ queryNode:
     maxDiskUsagePercentageForMmapAlloc: 50 # disk percentage used in mmap chunk manager
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
-    unsolvedQueueSize: 1024
+    unsolvedQueueSize: 1024 # QueryView checks pending segments before atomic batch admission; nonpositive disables the limit.
     # The share of the time a read task has left when it is queued that it may wait in the queue.
     # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0
-    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
+    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
     # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
     # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
     # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
@@ -828,7 +828,7 @@ queryNode:
       # 	The policy is based on the username for authentication.
       # 	And an empty username is considered the same user.
       # 	When there are no multi-users, the policy decay into FIFO.
-      name: fifo
+      name: fifo # Legacy policy. QueryView schedules pinned segments in FIFO order.
       taskQueueExpire: 60 # Control how long (many seconds) that queue retains since queue is empty
       taskDeadlineAdvance: 50ms # Advance duration for cleaning queued query node read tasks before their context deadline. It supports duration strings such as 50ms and 1s. A bare number is interpreted as milliseconds for compatibility.
       enableCrossUserGrouping: false # Enable Cross user grouping when using user-task-polling policy. (Disable it if user's task can not merge each other)

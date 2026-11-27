@@ -64,26 +64,25 @@ func executeL0RerankChains(ctx context.Context, segDFs []*chain.DataFrame, build
 		return nil
 	}
 
-	if len(segDFs) == 1 {
-		if err := executeOneSegment(ctx, 0); err != nil {
-			return err
-		}
+	var err error
+	if dispatch := segments.SegmentContinuation(ctx); dispatch != nil {
+		err = dispatch(ctx, len(segDFs), executeOneSegment)
+	} else if len(segDFs) == 1 {
+		err = executeOneSegment(ctx, 0)
 	} else {
 		errGroup, groupCtx := errgroup.WithContext(ctx)
 		for i := range segDFs {
-			idx := i
-			errGroup.Go(func() error {
-				return executeOneSegment(groupCtx, idx)
-			})
+			errGroup.Go(func() error { return executeOneSegment(groupCtx, i) })
 		}
-		if err := errGroup.Wait(); err != nil {
-			for _, reranked := range rerankedDFs {
-				if reranked != nil {
-					reranked.Release()
-				}
+		err = errGroup.Wait()
+	}
+	if err != nil {
+		for _, reranked := range rerankedDFs {
+			if reranked != nil {
+				reranked.Release()
 			}
-			return err
 		}
+		return err
 	}
 
 	for i, reranked := range rerankedDFs {
