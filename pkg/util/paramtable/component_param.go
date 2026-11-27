@@ -7079,7 +7079,8 @@ type dataCoordConfig struct {
 	TaskResourceMinTaskMemory            ParamItem `refreshable:"true"`
 	TaskResourceExternalRefreshMemory    ParamItem `refreshable:"true"`
 
-	EnableSortCompaction       ParamItem `refreshable:"true"`
+	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
+	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
@@ -9171,7 +9172,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	p.EnableSortCompaction = ParamItem{
 		Key:          "dataCoord.sortCompaction.enable",
 		Version:      "2.5.0",
-		Doc:          "enable sort compaction",
+		Doc:          "enable sort compaction (deprecated: PK-lookup readiness is governed by dataCoord.segmentPKReadyPolicy; this switch now only feeds the auto fallback and sort-compaction scheduling)",
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
@@ -9179,6 +9180,23 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Forbidden:    true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
+
+	p.SegmentPKReadyPolicy = ParamItem{
+		Key:     "dataCoord.segmentPKReadyPolicy",
+		Version: "3.1.0",
+		Doc: `Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
+Valid values: [auto, sorted, pk_indexed, either, none].
+auto (default): fall back to the legacy behavior — dataCoord.sortCompaction.enable=true -> sorted, false -> none.
+sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
+pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
+either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
+none: no PK-lookup readiness gate — every segment is ready.
+Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.`,
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.SegmentPKReadyPolicy.Init(base.mgr)
 
 	p.TaskCheckInterval = ParamItem{
 		Key:          "dataCoord.taskCheckInterval",

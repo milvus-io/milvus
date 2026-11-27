@@ -715,6 +715,36 @@ is_text_registration(const IndexRegistration& entry) {
     return entry.kind == IndexKind::Text;
 }
 
+static bool
+is_scalar_registration(const IndexRegistration& entry) {
+    return entry.kind == IndexKind::Scalar;
+}
+
+// Local mirror of milvus::exec::ToIndexCompareOp (exec/expression/Expr.h).
+// ChunkedSegmentSealedImpl.cpp only includes ExprCache.h, so the mapping is
+// duplicated here; the plan OpType and index CompareOp value orders differ and
+// must not be compared directly.
+static index::CompareOp
+ToIndexCompareOp(proto::plan::OpType op) {
+    switch (op) {
+        case proto::plan::OpType::Equal:
+            return index::CompareOp::Equal;
+        case proto::plan::OpType::NotEqual:
+            return index::CompareOp::NotEqual;
+        case proto::plan::OpType::GreaterThan:
+            return index::CompareOp::GreaterThan;
+        case proto::plan::OpType::GreaterEqual:
+            return index::CompareOp::GreaterEqual;
+        case proto::plan::OpType::LessThan:
+            return index::CompareOp::LessThan;
+        case proto::plan::OpType::LessEqual:
+            return index::CompareOp::LessEqual;
+        default:
+            ThrowInfo(
+                OpTypeInvalid, "operator {} is not an index comparison", op);
+    }
+}
+
 template <typename Predicate>
 std::vector<std::shared_ptr<IndexInventory::Entry>>
 erase_index_entries(IndexInventory& inventory,
@@ -917,6 +947,34 @@ ChunkedSegmentSealedImpl::PinPkIndex(
         ca, cell);
 }
 
+bool
+ChunkedSegmentSealedImpl::HasPkIndex(
+    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    if (runtime == nullptr) {
+        return false;
+    }
+    // A registered PK index entry is the pk_indexed fact (design 20261119);
+    // readiness was already gated by DataCoord before this segment published.
+    return !runtime->indexes.Entries(primary_key_field_id_).empty();
+}
+
+index::IIndexReaderBasePtr
+ChunkedSegmentSealedImpl::CreatePkIndexReader(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    if (runtime == nullptr) {
+        return nullptr;
+    }
+    for (const auto& registration :
+         runtime->indexes.Entries(primary_key_field_id_)) {
+        if (!is_scalar_registration(registration)) {
+            continue;
+        }
+        return runtime->indexes.CreateIndexReader(op_ctx, registration.key);
+    }
+    return nullptr;
+}
+
 FieldIndexCapability
 ChunkedSegmentSealedImpl::ResolveIndexCapability(milvus::OpContext* op_ctx,
                                                  FieldId field_id) const {
@@ -953,11 +1011,8 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->contain(pk);
     }
-    auto pk_index = PinPkIndex(runtime, nullptr);
-    if (pk_index.get() != nullptr && pk_index.get()->has_pk2offset()) {
-        return pk_index.get()->contain(pk);
-    }
-    // Sorted-by-pk segment: binary search on pk column directly.
+    // DataSorted takes priority over PKIndexed: column binary search is cheaper
+    // and costs no index memory (design 20261119).
     if (is_sorted_by_pk_) {
         auto pk_field_id = primary_key_field_id_;
         AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
@@ -996,6 +1051,43 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
                     break;
             }
         }
+        return false;
+    }
+    // PKIndexed (STL_SORT): in-repo scalar-index point lookup.
+    if (HasPkIndex(runtime)) {
+        auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+        if (pk_reader != nullptr) {
+            switch (primary_key_type_) {
+                case DataType::INT64: {
+                    auto* reader = dynamic_cast<
+                        const index::IScalarPredicateReader<int64_t>*>(
+                        pk_reader.get());
+                    if (reader != nullptr) {
+                        return ContainPkViaIndex<int64_t>(
+                            reader, std::get<int64_t>(pk));
+                    }
+                    break;
+                }
+                case DataType::VARCHAR: {
+                    auto* reader = dynamic_cast<
+                        const index::IScalarPredicateReader<std::string_view>*>(
+                        pk_reader.get());
+                    if (reader != nullptr) {
+                        std::string_view value(std::get<std::string>(pk));
+                        return ContainPkViaIndex<std::string_view>(reader,
+                                                                   value);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    // Lazy pk2offset (unsorted segments without a PK lookup index).
+    auto pk_index = PinPkIndex(runtime, nullptr);
+    if (pk_index.get() != nullptr && pk_index.get()->has_pk2offset()) {
+        return pk_index.get()->contain(pk);
     }
     return false;
 }
@@ -4917,6 +5009,51 @@ ChunkedSegmentSealedImpl::search_pks(BitsetType& bitset,
     }
 
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): in-repo scalar-index membership, one OR into
+        // the request bitset (design 20261119).
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IScalarPredicateReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            std::vector<int64_t> values;
+                            values.reserve(pks.size());
+                            for (const auto& pk : pks) {
+                                values.push_back(std::get<int64_t>(pk));
+                            }
+                            used = SearchPksViaIndex<int64_t>(
+                                reader, values, bitset_view);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader =
+                            dynamic_cast<const index::IScalarPredicateReader<
+                                std::string_view>*>(pk_reader.get());
+                        if (reader != nullptr) {
+                            std::vector<std::string_view> values;
+                            values.reserve(pks.size());
+                            for (const auto& pk : pks) {
+                                values.emplace_back(std::get<std::string>(pk));
+                            }
+                            used = SearchPksViaIndex<std::string_view>(
+                                reader, values, bitset_view);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5039,6 +5176,74 @@ ChunkedSegmentSealedImpl::search_batch_pks(
 
     // handle unsorted case
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): per-key In() resolves matched rows, then the
+        // same insert-ts filter as the lazy path below; offsets are visited
+        // ascending, keeping each row's matches in ascending timestamp order
+        // (design 20261119).
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                auto timestamp_hit =
+                    include_same_ts ? [](Timestamp lhs,
+                                         Timestamp rhs) { return lhs <= rhs; }
+                                    : [](Timestamp lhs, Timestamp rhs) {
+                                          return lhs < rhs;
+                                      };
+                auto emit = [&](auto visit) {
+                    for (size_t i = 0; i < pks.size(); i++) {
+                        auto timestamp = get_timestamp(i);
+                        auto bitmap = visit(i);
+                        if (bitmap.size() !=
+                            static_cast<size_t>(runtime->row_count)) {
+                            return false;
+                        }
+                        auto hit = bitmap.find_first();
+                        while (hit.has_value()) {
+                            auto offset = static_cast<int64_t>(*hit);
+                            auto insert_ts = read_ts(offset);
+                            if (timestamp_hit(insert_ts, timestamp)) {
+                                callback(SegOffset(offset), timestamp);
+                            }
+                            hit = bitmap.find_next(*hit);
+                        }
+                    }
+                    return true;
+                };
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IScalarPredicateReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            used = emit([&](size_t i) {
+                                auto value = std::get<int64_t>(pks[i]);
+                                return reader->In(1, &value);
+                            });
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader =
+                            dynamic_cast<const index::IScalarPredicateReader<
+                                std::string_view>*>(pk_reader.get());
+                        if (reader != nullptr) {
+                            used = emit([&](size_t i) {
+                                std::string_view value(
+                                    std::get<std::string>(pks[i]));
+                                return reader->In(1, &value);
+                            });
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
         if (pk_cell == nullptr || !pk_cell->has_pk2offset()) {
@@ -5204,6 +5409,45 @@ ChunkedSegmentSealedImpl::pk_range(milvus::OpContext* op_ctx,
         return;
     }
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): in-repo scalar-index range operator (design
+        // 20261119). Size mismatch falls back to the lazy path below.
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IScalarPredicateReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            used = SearchPkRangeViaIndex<int64_t>(
+                                reader,
+                                std::get<int64_t>(pk),
+                                ToIndexCompareOp(op),
+                                bitset);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader =
+                            dynamic_cast<const index::IScalarPredicateReader<
+                                std::string_view>*>(pk_reader.get());
+                        if (reader != nullptr) {
+                            std::string_view value(std::get<std::string>(pk));
+                            used = SearchPkRangeViaIndex<std::string_view>(
+                                reader, value, ToIndexCompareOp(op), bitset);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5268,6 +5512,56 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
         return;
     }
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): single two-sided Range() for the whole span
+        // (design 20261119). Size mismatch falls back to the lazy path below.
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IScalarPredicateReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            used = SearchPkBinaryRangeViaIndex<int64_t>(
+                                reader,
+                                std::get<int64_t>(lower_pk),
+                                lower_inclusive,
+                                std::get<int64_t>(upper_pk),
+                                upper_inclusive,
+                                bitset);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader =
+                            dynamic_cast<const index::IScalarPredicateReader<
+                                std::string_view>*>(pk_reader.get());
+                        if (reader != nullptr) {
+                            std::string_view lo(
+                                std::get<std::string>(lower_pk));
+                            std::string_view hi(
+                                std::get<std::string>(upper_pk));
+                            used =
+                                SearchPkBinaryRangeViaIndex<std::string_view>(
+                                    reader,
+                                    lo,
+                                    lower_inclusive,
+                                    hi,
+                                    upper_inclusive,
+                                    bitset);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5326,6 +5620,10 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->find_first_n(limit, bitset);
     }
+    // PKIndexed segments (physically unsorted, PK lookup index registered)
+    // share the lazy pk2offset path here: the STL_SORT reader surface has no
+    // order-by operator, and the lazily built pk2offset already yields
+    // PK-ordered offsets, so results are equivalent (design 20261119).
     if (!is_sorted_by_pk_) {
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
@@ -5373,6 +5671,11 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         return runtime->virtual_pk2offset->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
+    // PKIndexed segments (physically unsorted, PK lookup index registered)
+    // share the lazy pk2offset path here: the STL_SORT reader surface has no
+    // order-by operator, and the lazily built pk2offset already yields
+    // PK-ordered (doc, element) iterations, so results are equivalent (design
+    // 20261119).
     if (!is_sorted_by_pk_) {
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
@@ -5488,6 +5791,11 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
                   auto delete_is_after_insert = [&](size_t i) {
                       return timestamps[i] > snapshot->commit_ts;
                   };
+                  // PKIndexed segments (physically unsorted, PK lookup index
+                  // registered) share the lazy pk2offset path here: delete
+                  // replay needs per-key offsets + timestamps, which the
+                  // STL_SORT reader surface does not expose; the lazily built
+                  // pk2offset is functionally equivalent (design 20261119).
                   if (!is_sorted_by_pk_) {
                       if (runtime != nullptr &&
                           runtime->virtual_pk2offset != nullptr) {
