@@ -479,6 +479,8 @@ message FieldIndexInfo {
     int64 index_store_version = 12 [deprecated = true];
     int32 current_scalar_index_version = 13;
     index.IndexStorePathVersion index_store_path_version = 14;
+    // Field 15 is reserved for has_artifact on master.
+    index.IndexEncryptionState encryption_state = 16;
 }
 
 message JsonStatsInfo {
