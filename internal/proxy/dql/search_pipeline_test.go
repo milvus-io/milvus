@@ -7986,6 +7986,59 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
 		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
 }
 
+func (s *SearchPipelineSuite) TestOrderByOperatorPaginatesNullGroupSeparately() {
+	tests := []struct {
+		dataType schemapb.DataType
+		zero     any
+	}{
+		{schemapb.DataType_Bool, false},
+		{schemapb.DataType_Int8, int32(0)},
+		{schemapb.DataType_Int16, int32(0)},
+		{schemapb.DataType_Int32, int32(0)},
+		{schemapb.DataType_Int64, int64(0)},
+		{schemapb.DataType_Timestamptz, int64(0)},
+		{schemapb.DataType_VarChar, ""},
+	}
+	for _, tt := range tests {
+		s.Run(tt.dataType.String(), func() {
+			groups, err := typeutil.NewFieldDataBuilder(tt.dataType, true, 3)
+			s.Require().NoError(err)
+			// The reducer emits two NULL rows followed by a valid zero-valued group.
+			groupValues := groups.Add(nil).Add(nil).Add(tt.zero).Build()
+			ids := []int64{1, 2, 3}
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: ids},
+				}},
+				Scores: []float32{0.9, 0.8, 0.7},
+				Topks:  []int64{3},
+				FieldsData: []*schemapb.FieldData{{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
+					}},
+				}},
+				GroupByFieldValues: []*schemapb.FieldData{groupValues},
+			}}
+
+			op := &orderByOperator{
+				orderByFields:  []OrderByField{{FieldName: "id", Ascending: true}},
+				groupByFieldId: 100,
+				groupSize:      2,
+				offset:         1,
+				limit:          1,
+			}
+			outputs, err := op.run(context.Background(), s.span, result)
+			s.Require().NoError(err)
+			page := outputs[0].(*milvuspb.SearchResults).GetResults()
+			s.Equal([]int64{3}, page.GetIds().GetIntId().GetData())
+			s.Equal([]int64{1}, page.GetTopks())
+			s.Equal([]bool{true}, typeutil.GetFieldDataValidData(page.GetGroupByFieldValues()[0]))
+		})
+	}
+}
+
 // Test reorderFieldData returns error for unhandled data type
 func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
 	// Create a field with an unhandled type (None type is not handled)

@@ -2446,6 +2446,11 @@ func (op *orderByOperator) sortGroupsByOrderByFields(result *milvuspb.SearchResu
 // Note: Float/Double types are not supported for group_by due to floating-point
 // precision issues that make equality comparison unreliable.
 func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
+	// Group discovery must distinguish NULLs from their zero-value placeholders.
+	if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), i, j, false); handled {
+		return cmp == 0
+	}
+
 	switch field.GetType() {
 	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
 		data := field.GetScalars().GetIntData().GetData()
