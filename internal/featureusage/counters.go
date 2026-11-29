@@ -279,6 +279,9 @@ const (
 	// search chain it is a scan-stage transform, not a reranker, so it does
 	// not count under reranker=*.
 	FeatureQueryFunctionChains
+	// FeatureCalcDistance: a Query carrying the calc_distance query param,
+	// which adds a per-row distance/similarity output column.
+	FeatureCalcDistance
 	numFeatures // must be last
 )
 
@@ -498,6 +501,7 @@ var featureNames = [numFeatures]string{
 	FeatureSchemaChangeAlterFunction: "schema_change=alter_function",
 
 	FeatureQueryFunctionChains: "query_function_chains",
+	FeatureCalcDistance:        "calc_distance",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage
