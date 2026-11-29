@@ -60,6 +60,8 @@ func (t FieldType) Name() string {
 		return "JSON"
 	case FieldTypeGeometry:
 		return "Geometry"
+	case FieldTypeDecimal:
+		return "Decimal"
 	case FieldTypeBinaryVector:
 		return "BinaryVector"
 	case FieldTypeFloatVector:
@@ -106,6 +108,8 @@ func (t FieldType) String() string {
 		return "JSON"
 	case FieldTypeGeometry:
 		return "Geometry"
+	case FieldTypeDecimal:
+		return "Decimal"
 	case FieldTypeBinaryVector:
 		return "[]byte"
 	case FieldTypeFloatVector:
@@ -150,6 +154,8 @@ func (t FieldType) PbFieldType() (string, string) {
 		return "JSON", "JSON"
 	case FieldTypeGeometry:
 		return "Geometry", "Geometry"
+	case FieldTypeDecimal:
+		return "Decimal", "[]byte"
 	case FieldTypeBinaryVector:
 		return "[]byte", ""
 	case FieldTypeFloatVector:
@@ -197,6 +203,9 @@ const (
 	FieldTypeText FieldType = 25 // variable-length strings without a required max_length
 	// FieldTypeTimestamptz field type timestamptz
 	FieldTypeTimestamptz FieldType = 26
+	// FieldTypeDecimal field type decimal (experimental). Precision and scale are
+	// set with Field.WithDecimal; values travel as fixed-width unscaled integers.
+	FieldTypeDecimal FieldType = 30
 	// FieldTypeBinaryVector field type binary vector
 	FieldTypeBinaryVector FieldType = 100
 	// FieldTypeFloatVector field type float vector

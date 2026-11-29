@@ -387,6 +387,82 @@ func (s *ColumnBasedDataOptionSuite) TestTimestamptzColumnInsertAndUpsertRequest
 	}
 }
 
+func (s *ColumnBasedDataOptionSuite) TestDecimalColumnInsertAndUpsertRequests() {
+	const collectionName = "decimal_write_option"
+	newColl := func(precision, scale int) *entity.Collection {
+		return &entity.Collection{
+			Schema: entity.NewSchema().WithName(collectionName).
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+				WithField(entity.NewField().WithName("price").WithDataType(entity.FieldTypeDecimal).WithDecimal(precision, scale)),
+		}
+	}
+
+	s.Run("decimal64", func() {
+		price, err := column.NewNullableColumnDecimal("price", entity.DecimalSpec{Precision: 10, Scale: 2},
+			[]string{"19.99", "-0.01"}, []bool{true, false, true})
+		s.Require().NoError(err)
+		opt := NewColumnBasedInsertOption(collectionName).
+			WithColumns(price).
+			WithInt64Column("id", []int64{1, 2, 3})
+
+		insertReq, err := opt.InsertRequest(newColl(10, 2))
+		s.Require().NoError(err)
+		upsertReq, err := opt.UpsertRequest(newColl(10, 2))
+		s.Require().NoError(err)
+		for _, fieldsData := range [][]*schemapb.FieldData{insertReq.GetFieldsData(), upsertReq.GetFieldsData()} {
+			var priceData *schemapb.FieldData
+			for _, fd := range fieldsData {
+				if fd.GetFieldName() == "price" {
+					priceData = fd
+				}
+			}
+			s.Require().NotNil(priceData)
+			s.Equal(schemapb.DataType_Decimal, priceData.GetType())
+			data := priceData.GetScalars().GetBytesData().GetData()
+			s.Require().Len(data, 3)
+			s.Equal([]byte{0xcf, 0x07, 0, 0, 0, 0, 0, 0}, data[0])
+			s.Empty(data[1])
+			s.Equal([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, data[2])
+			s.Equal([]bool{true, false, true}, priceData.GetValidData())
+		}
+	})
+
+	s.Run("decimal128_with_opt_in", func() {
+		price, err := column.NewColumnDecimal("price", entity.DecimalSpec{Precision: 38, Scale: 0},
+			[]string{"99999999999999999999999999999999999999"}, column.WithExperimentalDecimal128())
+		s.Require().NoError(err)
+		req, err := NewColumnBasedInsertOption(collectionName).WithColumns(price).WithInt64Column("id", []int64{1}).
+			InsertRequest(newColl(38, 0))
+		s.Require().NoError(err)
+		for _, fd := range req.GetFieldsData() {
+			if fd.GetFieldName() == "price" {
+				s.Len(fd.GetScalars().GetBytesData().GetData()[0], 16)
+			}
+		}
+	})
+
+	s.Run("spec_mismatch_fails_before_insertion", func() {
+		price, err := column.NewColumnDecimal("price", entity.DecimalSpec{Precision: 10, Scale: 3}, []string{"1.5"})
+		s.Require().NoError(err)
+		_, err = NewColumnBasedInsertOption(collectionName).WithColumns(price).WithInt64Column("id", []int64{1}).
+			InsertRequest(newColl(10, 2))
+		s.ErrorContains(err, "Decimal(10, 3) but collection field definition is Decimal(10, 2)")
+	})
+
+	s.Run("schema_without_precision_fails", func() {
+		price, err := column.NewColumnDecimal("price", entity.DecimalSpec{Precision: 10, Scale: 2}, []string{"1.5"})
+		s.Require().NoError(err)
+		coll := &entity.Collection{
+			Schema: entity.NewSchema().WithName(collectionName).
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+				WithField(entity.NewField().WithName("price").WithDataType(entity.FieldTypeDecimal)),
+		}
+		_, err = NewColumnBasedInsertOption(collectionName).WithColumns(price).WithInt64Column("id", []int64{1}).
+			InsertRequest(coll)
+		s.ErrorContains(err, "no precision type param")
+	})
+}
+
 func (s *ColumnBasedDataOptionSuite) TestRowBasedWithNamespaceKeepsRows() {
 	collName := "namespace_row_write_option"
 	namespace := "tenant_a"
