@@ -13,6 +13,7 @@ import (
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -187,6 +188,50 @@ func TestBalanceConfigConcurrentUpdates(t *testing.T) {
 	require.Equal(t, 4.0, got.FanoutWeight)
 	require.Equal(t, int64(5000), got.ResourceGroupAbsoluteTolerance)
 	require.Equal(t, int64(6000), got.TargetLogicalSizePerNode)
+}
+
+func TestBalanceConfigStopSkipsPendingRefresh(t *testing.T) {
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files([]string{}))
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	p := &paramtable.ComponentParam{}
+	p.Init(base)
+	c := balancercache.New(nil)
+	b := NewDefaultBalancer(c, nil, nil, nil)
+	key := p.QueryViewCfg.BalancerShardBatchSize.Key
+
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	// Block after Dispatch takes its snapshot, before the balance watcher runs.
+	p.Watch(key, config.NewHandler("block-balance-refresh", func(*config.Event) {
+		close(entered)
+		<-resume
+	}))
+	stop := b.watchBalanceConfig(t.Context(), p)
+	previous := c.GetBalanceConfig()
+
+	saved := make(chan error, 1)
+	go func() { saved <- p.Save(key, "8") }()
+	select {
+	case <-entered:
+	case err := <-saved:
+		t.Fatalf("config change did not reach the blocking handler: %v", err)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not return while the earlier handler was blocked")
+	}
+	release()
+	require.NoError(t, <-saved)
+	require.Same(t, previous, c.GetBalanceConfig(), "a pending refresh must not publish after stop")
 }
 
 func TestBalanceConfigRejectsZeroAndOverflowWeightSum(t *testing.T) {

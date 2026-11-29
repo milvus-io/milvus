@@ -61,6 +61,7 @@ type collectionUsageManager struct {
 	s  *Server
 	mu sync.Mutex
 
+	closed              bool
 	enabled             bool
 	lastActiveUnixNanos map[int64]int64
 	configWatcher       config.EventHandler
@@ -95,6 +96,10 @@ func newCollectionUsageManager(s *Server) *collectionUsageManager {
 func (m *collectionUsageManager) refreshConfig() {
 	params := paramtable.Get()
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	autoReleaseEnabled := params.QueryCoordCfg.AutoReleaseEnabled.GetAsBool()
 	autoLoadEnabled := params.ProxyCfg.EnableAutoLoad.GetAsBool()
 	misconfigured := autoReleaseEnabled && !autoLoadEnabled
@@ -179,6 +184,7 @@ func (m *collectionUsageManager) close() {
 	params.Unwatch(params.QueryCoordCfg.AutoReleaseEnabled.Key, m.configWatcher)
 	params.Unwatch(params.ProxyCfg.EnableAutoLoad.Key, m.configWatcher)
 	m.mu.Lock()
+	m.closed = true
 	m.enabled = false
 	clear(m.lastActiveUnixNanos)
 	clear(m.memoryPressure)

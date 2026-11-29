@@ -300,6 +300,13 @@ func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
 	require.Len(t, dispatcher.Get(enabledKey), enabledWatchers)
 	require.Len(t, dispatcher.Get(autoLoadKey), autoLoadWatchers)
 	require.Len(t, dispatcher.Get(intervalKey), intervalWatchers)
+
+	// A dispatch may have copied the watcher before close unregistered it.
+	manager.configWatcher.OnEvent(nil)
+	manager.mu.Lock()
+	enabled := manager.enabled
+	manager.mu.Unlock()
+	require.False(t, enabled, "a delayed callback must not re-enable a closed manager")
 }
 
 func TestCollectionUsageFeatureGatesClearActivityAndRestartTTI(t *testing.T) {
