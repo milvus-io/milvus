@@ -160,6 +160,19 @@ func (s *Suite) TestOperationCounters() {
 			},
 			want: map[string]int64{"query_function_chains": 1},
 		},
+		{
+			name: "query with calc_distance",
+			run: func() error {
+				s.queryWith(ctx, func(r *milvuspb.QueryRequest) {
+					r.QueryParams = append(r.QueryParams, &commonpb.KeyValuePair{
+						Key:   "calc_distance",
+						Value: `{"metric_type": "L2", "field": "vec", "vector": [0, 0, 0, 0, 0, 0, 0, 0], "output_name": "distance"}`,
+					})
+				})
+				return nil
+			},
+			want: map[string]int64{"calc_distance": 1},
+		},
 	}
 	for _, tc := range cases {
 		s.Run(tc.name, func() {
