@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -156,8 +157,16 @@ class CountingRawExpr final : public SegmentExpr {
         SegmentExpr::MoveCursor();
     }
 
+    bool
+    MayBenefitFromPrefetch() const override {
+        return simulate_cold_input;
+    }
+
     void
     DetermineExecPath() override {
+        if (++path_attempts <= fail_path_attempts) {
+            throw std::runtime_error("injected path selection failure");
+        }
         exec_path_ = ExprExecPath::RawData;
     }
 
@@ -177,7 +186,7 @@ class CountingRawExpr final : public SegmentExpr {
     }
 
     void
-    PrefetchRawData() override {
+    PrefetchRawData(OpContext* ctx) override {
         ++prefetch_count;
         if (prefetch_delay.count() > 0) {
             std::this_thread::sleep_for(prefetch_delay);
@@ -202,6 +211,9 @@ class CountingRawExpr final : public SegmentExpr {
     int eval_count{0};
     int move_count{0};
     int prefetch_count{0};
+    bool simulate_cold_input{true};
+    int path_attempts{0};
+    int fail_path_attempts{0};
     int throw_on_eval_count{0};
     std::chrono::milliseconds prefetch_delay{0};
 
@@ -790,11 +802,12 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     EvalSequential(miss_adapter, eval_context);
     ASSERT_EQ(miss_input->eval_count, 3);
 
-    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
     auto [hit_input, hit_adapter] = MakeAdapter("raw:prefetch-hit");
     hit_adapter->PrefetchAsync(pool);
     hit_adapter->WaitPrefetch();
     EXPECT_EQ(hit_input->prefetch_count, 0);
+    EXPECT_EQ(pool->submitted_tasks(), 0);
 
     VectorPtr result;
     hit_adapter->Eval(eval_context, result);
@@ -805,6 +818,7 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     new_miss_adapter->PrefetchAsync(pool);
     new_miss_adapter->WaitPrefetch();
     EXPECT_EQ(new_miss_input->prefetch_count, 1);
+    EXPECT_EQ(pool->submitted_tasks(), 1);
 }
 
 TEST_F(RawExprCacheAdapterTest, CacheMissPrefetchUsesSinglePoolTask) {
@@ -818,107 +832,207 @@ TEST_F(RawExprCacheAdapterTest, CacheMissPrefetchUsesSinglePoolTask) {
     EXPECT_EQ(pool->submitted_tasks(), 1);
 }
 
-TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
-    ExprResCacheManager::SetEnabled(false);
-    const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
-    auto dlist = std::make_shared<cachinglayer::internal::DList>(
-        false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    int load_count = 0;
-    using Storage = index::SortedIndexStorage<std::string_view>;
-    auto load = [&](OpContext*) -> folly::coro::Task<std::unique_ptr<Storage>> {
-        ++load_count;
-        auto offsets = std::make_shared<const std::vector<int32_t>>(
-            std::initializer_list<int32_t>{0, 1, 0});
-        Storage::OpenArgs args;
-        args.state.valid_bitset = std::make_shared<TargetBitmap>(3, true);
-        args.state.idx_to_offsets = offsets->data();
-        args.state.idx_to_offsets_size = offsets->size();
-        args.state.idx_to_offsets_owner = std::move(offsets);
-        args.state.total_num_rows = 3;
-        args.storage.layout = index::SortedStringLayout::FromHeap(
-            {"apple", "banana"}, {{0, 2}, {1}}, 3);
-        co_return std::make_unique<Storage>(std::move(args));
-    };
-    index::IndexCacheConfig cache{
-        "scalar-expression-prefetch",
-        cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
-                           cachinglayer::CellIdMappingMode::IDENTICAL,
-                           cachinglayer::CellDataType::OTHER,
-                           CacheWarmupPolicy::CacheWarmupPolicy_Disable,
-                           true},
-        {1024 * 1024, 0},
-        {},
-        128};
-    auto slot = std::make_shared<cachinglayer::CacheSlot<Storage>>(
-        std::make_unique<index::SingleCellIndexStorageTranslator<Storage>>(
-            cache, false, load),
-        dlist.get(),
-        true,
-        true,
-        true,
-        std::chrono::seconds(5),
-        std::chrono::seconds(5));
-    const index::ReaderCaps caps{.predicate = true,
-                                 .pattern_match = true,
-                                 .value_lookup = true,
-                                 .cheap_value_lookup = true};
-    auto owner = std::make_shared<index::SortedIndex<std::string_view>>(
-        slot,
-        index::IndexMetadata{caps, index::Domain::Row, DataType::VARCHAR, 3});
-    auto schema = std::make_shared<Schema>();
-    const auto field_id = schema->AddDebugField("text", DataType::VARCHAR);
-    auto field =
-        milvus::test::expr_index::StringField({"apple", "banana", "apple"});
-    milvus::test::expr_index::RawFieldFiles raw_files;
-    auto segment = segcore::CreateSealedSegment(schema);
-    segment->LoadFieldData(raw_files.Prepare(field_id, {field}));
-    milvus::test::expr_index::InstallIndex(*segment,
-                                           field_id,
-                                           DataType::VARCHAR,
-                                           {owner,
-                                            owner->CreateReader(nullptr),
-                                            std::string(index::families::kSort),
-                                            Config::object(),
-                                            caps});
-
-    proto::plan::GenericValue value;
-    value.set_string_val("apple");
-    auto logical = std::make_shared<expr::UnaryRangeFilterExpr>(
-        expr::ColumnInfo(field_id, DataType::VARCHAR),
-        proto::plan::OpType::Equal,
-        value);
-    OpContext op_ctx;
-    QueryContext query_context(
-        "scalar_index_prefetch", segment.get(), 3, MAX_TIMESTAMP);
-    query_context.set_op_context(&op_ctx);
-    ExecContext exec_context(&query_context);
-    auto compiled = CompileExpressions({logical}, &exec_context, {}, false);
-    ASSERT_EQ(compiled.size(), 1);
-    auto expression = std::dynamic_pointer_cast<SegmentExpr>(compiled[0]);
-    ASSERT_NE(expression, nullptr);
-    ASSERT_EQ(load_count, 0);
+TEST_F(RawExprCacheAdapterTest,
+       ShortCircuitedLeafCancelsWarmReadAndResumesNextBatch) {
     auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
-    compiled[0]->PrefetchAsync(pool);
-    compiled[0]->WaitPrefetch();
-    ASSERT_EQ(expression->GetExecPath(), ExprExecPath::ScalarIndex);
-    ASSERT_EQ(load_count, 1);
-    const auto scanned_bytes = op_ctx.storage_usage.scanned_total_bytes.load();
-    ASSERT_GT(scanned_bytes, 0);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    pool->add([gate] { gate.wait(); });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    auto [first, first_adapter] = MakeAdapter("first");
+    auto [second, second_adapter] = MakeAdapter("second");
+    first->simulate_cold_input = false;
+    PhyConjunctFilterExpr conjunct(
+        {first_adapter, second_adapter}, true, nullptr);
+    conjunct.PrefetchAsync(pool);
+    EXPECT_EQ(pool->submitted_tasks(), 2);
 
-    EvalCtx eval_context(&exec_context);
+    QueryContext query(
+        "short-circuit", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    ExecContext exec(&query);
+    EvalCtx context(&exec);
+    context.set_bitmap_input(TargetBitmap(kBatchSize, false));
     VectorPtr result;
-    compiled[0]->Eval(eval_context, result);
+    conjunct.Eval(context, result);
+    EXPECT_EQ(second->eval_count, 0);
+    release.set_value();
+    unblock.dismiss();
+    pool->join();
+    EXPECT_EQ(second->prefetch_count, 0);
+
+    context.set_bitmap_input(TargetBitmap(kBatchSize, true));
+    conjunct.Eval(context, result);
+    EXPECT_EQ(second->eval_count, 1);
+    EXPECT_EQ(second->cursor_pos(), 2 * kBatchSize);
     auto column = std::dynamic_pointer_cast<ColumnVector>(result);
     ASSERT_NE(column, nullptr);
-    ASSERT_EQ(column->size(), 3);
-    TargetBitmapView matches(column->GetRawData(), column->size());
-    TargetBitmapView valid(column->GetValidRawData(), column->size());
-    EXPECT_TRUE(valid.all());
-    EXPECT_EQ(matches.count(), 2);
-    EXPECT_TRUE(matches[0]);
-    EXPECT_TRUE(matches[2]);
-    EXPECT_EQ(load_count, 1);
-    EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(), scanned_bytes);
+    TargetBitmapView bits(column->GetRawData(), column->size());
+    for (int i = 0; i < kBatchSize; ++i) {
+        EXPECT_EQ(bits[i],
+                  CountingRawExpr::IsValid(kBatchSize + i) &&
+                      CountingRawExpr::Matches(kBatchSize + i));
+    }
+}
+
+TEST_F(RawExprCacheAdapterTest, WarmInputSkipsQueueOnBitmapMiss) {
+    auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
+    auto [input, adapter] = MakeAdapter("warm-input");
+    input->simulate_cold_input = false;
+    adapter->PrefetchAsync(pool);
+    EXPECT_EQ(pool->submitted_tasks(), 0);
+    EXPECT_EQ(input->path_attempts, 0);
+}
+
+TEST_F(RawExprCacheAdapterTest, DemandRetriesSpeculativePathFailure) {
+    auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
+    QueryContext query(
+        "path-retry", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    ExecContext exec(&query);
+    EvalCtx context(&exec);
+    for (const int failures : {1, 2}) {
+        auto [input, adapter] =
+            MakeAdapter("retry-" + std::to_string(failures));
+        input->fail_path_attempts = failures;
+        adapter->PrefetchAsync(pool);
+        if (failures == 1) {
+            auto batches = EvalSequential(adapter, context);
+            EXPECT_EQ(batches.size(), 3);
+            EXPECT_EQ(input->eval_count, 3);
+        } else {
+            VectorPtr result;
+            EXPECT_THROW(adapter->Eval(context, result), std::runtime_error);
+            EXPECT_EQ(input->eval_count, 0);
+        }
+        EXPECT_EQ(input->path_attempts, 2);
+    }
+}
+
+TEST_F(RawExprCacheAdapterTest,
+       ScalarPrefetchRetainsPinAndDemandRetriesColdReadFailure) {
+    ExprResCacheManager::SetEnabled(false);
+    for (const int failed_loads : {0, 1, 2}) {
+        SCOPED_TRACE(failed_loads);
+        const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+        auto dlist = std::make_shared<cachinglayer::internal::DList>(
+            false, limit, limit, limit, cachinglayer::EvictionConfig{});
+        int load_count = 0;
+        using Storage = index::SortedIndexStorage<std::string_view>;
+        auto load = [&](OpContext* load_ctx)
+            -> folly::coro::Task<std::unique_ptr<Storage>> {
+            if (load_count == 0) {
+                EXPECT_NE(load_ctx, nullptr);
+                if (load_ctx) {
+                    EXPECT_TRUE(load_ctx->cancellation_token.canBeCancelled());
+                }
+            }
+            if (++load_count <= failed_loads) {
+                throw std::runtime_error("injected cold scalar read failure");
+            }
+            auto offsets = std::make_shared<const std::vector<int32_t>>(
+                std::initializer_list<int32_t>{0, 1, 0});
+            Storage::OpenArgs args;
+            args.state.valid_bitset = std::make_shared<TargetBitmap>(3, true);
+            args.state.idx_to_offsets = offsets->data();
+            args.state.idx_to_offsets_size = offsets->size();
+            args.state.idx_to_offsets_owner = std::move(offsets);
+            args.state.total_num_rows = 3;
+            args.storage.layout = index::SortedStringLayout::FromHeap(
+                {"apple", "banana"}, {{0, 2}, {1}}, 3);
+            co_return std::make_unique<Storage>(std::move(args));
+        };
+        index::IndexCacheConfig cache{
+            "scalar-expression-prefetch",
+            cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                               cachinglayer::CellIdMappingMode::IDENTICAL,
+                               cachinglayer::CellDataType::OTHER,
+                               CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                               true},
+            {1024 * 1024, 0},
+            {},
+            128};
+        auto slot = std::make_shared<cachinglayer::CacheSlot<Storage>>(
+            std::make_unique<index::SingleCellIndexStorageTranslator<Storage>>(
+                cache, false, load),
+            dlist.get(),
+            true,
+            true,
+            true,
+            std::chrono::seconds(5),
+            std::chrono::seconds(5));
+        const index::ReaderCaps caps{.predicate = true,
+                                     .pattern_match = true,
+                                     .value_lookup = true,
+                                     .cheap_value_lookup = true};
+        auto owner = std::make_shared<index::SortedIndex<std::string_view>>(
+            slot,
+            index::IndexMetadata{
+                caps, index::Domain::Row, DataType::VARCHAR, 3});
+        auto schema = std::make_shared<Schema>();
+        const auto field_id = schema->AddDebugField("text", DataType::VARCHAR);
+        auto field =
+            milvus::test::expr_index::StringField({"apple", "banana", "apple"});
+        milvus::test::expr_index::RawFieldFiles raw_files;
+        auto segment = segcore::CreateSealedSegment(schema);
+        segment->LoadFieldData(raw_files.Prepare(field_id, {field}));
+        milvus::test::expr_index::InstallIndex(
+            *segment,
+            field_id,
+            DataType::VARCHAR,
+            {owner,
+             owner->CreateReader(nullptr),
+             std::string(index::families::kSort),
+             Config::object(),
+             caps});
+
+        proto::plan::GenericValue value;
+        value.set_string_val("apple");
+        auto logical = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(field_id, DataType::VARCHAR),
+            proto::plan::OpType::Equal,
+            value);
+        OpContext op_ctx;
+        QueryContext query_context(
+            "scalar_index_prefetch", segment.get(), 3, MAX_TIMESTAMP);
+        query_context.set_op_context(&op_ctx);
+        ExecContext exec_context(&query_context);
+        auto compiled = CompileExpressions({logical}, &exec_context, {}, false);
+        ASSERT_EQ(compiled.size(), 1);
+        auto expression = std::dynamic_pointer_cast<SegmentExpr>(compiled[0]);
+        ASSERT_NE(expression, nullptr);
+        ASSERT_EQ(load_count, 0);
+        auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
+        compiled[0]->PrefetchAsync(pool);
+        compiled[0]->WaitPrefetch();
+        ASSERT_EQ(expression->GetExecPath(), ExprExecPath::ScalarIndex);
+        ASSERT_EQ(load_count, 1);
+        const auto scanned_bytes =
+            op_ctx.storage_usage.scanned_total_bytes.load();
+        EXPECT_EQ(scanned_bytes > 0, failed_loads == 0);
+
+        EvalCtx eval_context(&exec_context);
+        VectorPtr result;
+        if (failed_loads == 2) {
+            EXPECT_ANY_THROW(compiled[0]->Eval(eval_context, result));
+            EXPECT_EQ(load_count, 2);
+            continue;
+        }
+        compiled[0]->Eval(eval_context, result);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), 3);
+        TargetBitmapView matches(column->GetRawData(), column->size());
+        TargetBitmapView valid(column->GetValidRawData(), column->size());
+        EXPECT_TRUE(valid.all());
+        EXPECT_EQ(matches.count(), 2);
+        EXPECT_TRUE(matches[0]);
+        EXPECT_TRUE(matches[2]);
+        EXPECT_EQ(load_count, failed_loads == 0 ? 1 : 2);
+        EXPECT_GT(op_ctx.storage_usage.scanned_total_bytes.load(), 0);
+        if (failed_loads == 0) {
+            EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(),
+                      scanned_bytes);
+        }
+    }
 }
 
 TEST_F(RawExprCacheAdapterTest, RawPrefetchContributesToLatencyAdmission) {

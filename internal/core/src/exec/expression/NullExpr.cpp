@@ -181,17 +181,17 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
 }
 
 void
-PhyNullExpr::PrefetchRawData() {
+PhyNullExpr::PrefetchRawData(OpContext* ctx) {
     if (expr_->column_.element_level_) {
         if (is_element_nullable_) {
-            SegmentExpr::PrefetchRawData();
+            SegmentExpr::PrefetchRawData(ctx);
         }
         return;
     }
     if (IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
         return;
     }
-    SegmentExpr::PrefetchRawData();
+    SegmentExpr::PrefetchRawData(ctx);
 }
 
 // `$[x] IS NULL` / `IS NOT NULL` on one struct element: true or false from

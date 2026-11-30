@@ -132,6 +132,9 @@ class JsonFlatIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class JsonFlatIndexReader;
     std::shared_ptr<const JsonFlatIndexStorage>
@@ -157,8 +160,8 @@ class JsonFlatIndexReader final : public IIndexReaderBase,
     ~JsonFlatIndexReader() override;
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        (void)GetStorage(ctx);
     }
 
     ReaderCaps
@@ -211,7 +214,7 @@ class JsonFlatIndexReader final : public IIndexReaderBase,
     mutable std::shared_ptr<const JsonFlatIndexStorage> storage_;
 
     const std::shared_ptr<const JsonFlatIndexStorage>&
-    GetStorage() const;
+    GetStorage(milvus::OpContext* ctx = nullptr) const;
 };
 
 }  // namespace milvus::index

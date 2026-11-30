@@ -174,7 +174,7 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
     // only warm data this node never touches, so make it a no-op. The Refine
     // node, which does read that column, prefetches it itself.
     void
-    PrefetchRawData() override {
+    PrefetchRawData(OpContext* ctx) override {
     }
 
     // DELIBERATELY NOT overridden to return true. It is tempting to: this node
@@ -283,7 +283,7 @@ class PhyGISRefineConjunctExpr : public SegmentExpr {
     // lazily). Defined out-of-line so the GeometryCache header stays out of this
     // one.
     void
-    PrefetchRawData() override;
+    PrefetchRawData(OpContext* ctx) override;
 
     // DELIBERATELY NOT overridden. This node forces RawData, so the inherited
     // base CanExecuteAllAtOnce() returns false and the refine stage is ALWAYS

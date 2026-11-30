@@ -38,6 +38,7 @@
 #include "common/ColumnarArrayChunk.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
+#include "mmap/ChunkPrefetch.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
@@ -2321,16 +2322,39 @@ VortexColumn::BulkIsValid(milvus::OpContext* op_ctx,
 void
 VortexColumn::PrefetchChunks(milvus::OpContext* op_ctx,
                              const std::vector<int64_t>& chunk_ids) const {
+    if (chunk_ids.empty()) {
+        return;
+    }
+    ScopedPrefetchOpContext prefetch_ctx(op_ctx);
     for (auto chunk_id : chunk_ids) {
+        if (op_ctx && op_ctx->cancellation_token.isCancellationRequested()) {
+            return;
+        }
         CheckChunkId(chunk_id);
         std::vector<uint64_t> cell_ids;
         const auto num_cells = Planner().FileDelegate(chunk_id).num_cells();
         cell_ids.reserve(num_cells);
+        const auto& slot = column_group_->files()[chunk_id].slot;
         for (size_t cell_id = 0; cell_id < num_cells; ++cell_id) {
-            cell_ids.emplace_back(cell_id);
+            if (!slot->IsCached(static_cast<cachinglayer::cid_t>(cell_id))) {
+                cell_ids.emplace_back(cell_id);
+            }
         }
-        column_group_->PinCells(op_ctx, chunk_id, cell_ids);
+        if (cell_ids.empty()) {
+            continue;
+        }
+        column_group_->PinCells(prefetch_ctx.get(), chunk_id, cell_ids);
     }
+}
+
+bool
+VortexColumn::AllCellsCached() const {
+    for (const auto& file : column_group_->files()) {
+        if (!file.slot || !AllCacheCellsResident(*file.slot)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool

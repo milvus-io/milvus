@@ -459,6 +459,12 @@ class SegmentInternalInterface : public SegmentInterface {
     prefetch_chunks(milvus::OpContext* op_ctx, FieldId field_id) const {
     }
 
+    // Query scheduling hint. Implementations must not initialize lazy resources.
+    virtual bool
+    MayBenefitFromPrefetch(FieldId, bool /*vector_search*/) const {
+        return type() != SegmentType::Growing;
+    }
+
     virtual void
     prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const {
     }

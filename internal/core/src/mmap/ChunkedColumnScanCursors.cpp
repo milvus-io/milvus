@@ -20,6 +20,7 @@
 #include <optional>
 #include <utility>
 
+#include "common/PrefetchContext.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumn.h"
 
@@ -135,7 +136,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                     ColumnFilter::MetricsSource::PreloadedStatistics) {
                 prefetched_skip_decisions_.assign(planner_->NumCells(), -1);
             }
-            PrefetchRemainingCells();
+            TryPrefetch([&] { PrefetchRemainingCells(); });
         }
     }
 

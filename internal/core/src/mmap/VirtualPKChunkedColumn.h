@@ -112,6 +112,11 @@ class VirtualPKChunkedColumn : public ChunkedColumnInterface {
     }
 
     bool
+    AllCellsCached() const override {
+        return true;
+    }
+
+    bool
     CellsLoaded(const int64_t* offsets, int64_t count) const override {
         if (count == 0) {
             return true;

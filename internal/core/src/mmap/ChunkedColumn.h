@@ -40,6 +40,7 @@
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/FieldMeta.h"
+#include "mmap/ChunkPrefetch.h"
 #include "common/Span.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "cachinglayer/Translator.h"
@@ -301,7 +302,12 @@ class ChunkedColumnBase : public RawColumnBase {
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
                    const std::vector<int64_t>& chunk_ids) const override {
-        SemiInlineGet(slot_->PinCells(op_ctx, chunk_ids));
+        PrefetchColdChunks(*slot_, op_ctx, chunk_ids);
+    }
+
+    bool
+    AllCellsCached() const override {
+        return AllCacheCellsResident(*slot_);
     }
 
     bool

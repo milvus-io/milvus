@@ -158,6 +158,9 @@ class FmIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class FmIndexReader;
     std::shared_ptr<const FmIndexStorage>
@@ -185,8 +188,8 @@ class FmIndexReader final : public IIndexReaderBase,
     // ---- IIndexReaderBase ----------------------------------------
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        (void)GetStorage(ctx);
     }
 
     ReaderCaps
@@ -276,7 +279,7 @@ class FmIndexReader final : public IIndexReaderBase,
     mutable std::shared_ptr<const FmIndexStorage> storage_;
 
     const std::shared_ptr<const FmIndexStorage>&
-    GetStorage() const;
+    GetStorage(milvus::OpContext* ctx = nullptr) const;
 };
 
 }  // namespace milvus::index

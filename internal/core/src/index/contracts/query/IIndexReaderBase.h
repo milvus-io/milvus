@@ -31,6 +31,10 @@
 // Construction, serialization, and loading belong to IArtifactBuilder,
 // Artifact, and Loader.
 
+namespace milvus {
+struct OpContext;
+}
+
 namespace milvus::index {
 
 // Coordinate domain of result offsets. Nested indexes return element offsets;
@@ -44,11 +48,11 @@ class IIndexReaderBase {
  public:
     virtual ~IIndexReaderBase() = default;
 
-    // Explicitly prepare query storage using the bound context. Synchronous;
-    // callers schedule overlap. Single-cell readers retain the loaded cell for
+    // Prepare storage with the supplied context or the bound request context.
+    // Callers schedule overlap. Single-cell readers retain the loaded cell for
     // subsequent operations. Already-resident views need no preparation.
     virtual void
-    Prefetch() const {
+    Prefetch(milvus::OpContext* ctx = nullptr) const {
     }
 
     // Reader self-description for consistency checks. Execution-path selection

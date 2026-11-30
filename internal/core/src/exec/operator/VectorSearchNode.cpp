@@ -85,6 +85,49 @@ PhyVectorSearchNode::AddInput(RowVectorPtr& input) {
     input_ = std::move(input);
 }
 
+void
+PhyVectorSearchNode::PrefetchAsync(
+    const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
+    const folly::CancellationToken& token) {
+    if (active_count_ == 0 ||
+        !segment_->MayBenefitFromPrefetch(search_info_.field_id_, true)) {
+        return;
+    }
+    auto self =
+        std::static_pointer_cast<PhyVectorSearchNode>(shared_from_this());
+    auto submitted = milvus::monitor::QueryStageClock::now();
+    prefetch_task_.Start(
+        pool, token, [self, submitted](const auto& cancellation) {
+            milvus::monitor::ObserveQueryStage(
+                milvus::monitor::QueryStage::VectorPrefetchQueue,
+                milvus::monitor::QueryStageClock::now() - submitted);
+            milvus::monitor::QueryStageTimer run(
+                milvus::monitor::QueryStage::VectorPrefetchRun);
+            ScopedPrefetchOpContext ctx(self->query_context_->get_op_context(),
+                                        cancellation);
+            self->segment_->prefetch_vector(ctx.get(),
+                                            self->search_info_.field_id_);
+        });
+}
+
+void
+PhyVectorSearchNode::WaitPrefetch() {
+    if (prefetch_task_.IsActive()) {
+        milvus::monitor::QueryStageTimer wait(
+            milvus::monitor::QueryStage::VectorPrefetchWait);
+        prefetch_task_.Wait();
+    }
+}
+
+void
+PhyVectorSearchNode::DrainPrefetch() {
+    if (prefetch_task_.IsActive()) {
+        milvus::monitor::QueryStageTimer wait(
+            milvus::monitor::QueryStage::VectorPrefetchWait);
+        prefetch_task_.CancelAndJoin();
+    }
+}
+
 RowVectorPtr
 PhyVectorSearchNode::GetOutput() {
     milvus::exec::checkCancellation(query_context_);
@@ -96,18 +139,18 @@ PhyVectorSearchNode::GetOutput() {
     tracer::AutoSpan span(
         "PhyVectorSearchNode::Execute", tracer::GetRootSpan(), true);
 
-    DeferLambda([&]() { is_finished_ = true; });
+    DeferLambda([&]() {
+        prefetch_task_.Cancel();
+        is_finished_ = true;
+    });
     if (input_ == nullptr) {
         return nullptr;
     }
 
-    WaitPrefetch();
     span.SetAttribute("search_type", search_info_.metric_type_);
     span.SetAttribute("topk", search_info_.topk_);
 
-    std::chrono::high_resolution_clock::time_point vector_start =
-        std::chrono::high_resolution_clock::now();
-
+    auto vector_start = std::chrono::high_resolution_clock::now();
     auto& ph = placeholder_group_->at(0);
     auto src_data = ph.get_blob();
     auto src_offsets = ph.get_offsets();
@@ -194,6 +237,11 @@ PhyVectorSearchNode::GetOutput() {
     if (query::CanUseStrictGroupSearch(search_info_, num_queries) &&
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
+    }
+    if (prefetch_task_.IsActive()) {
+        const auto wait_start = std::chrono::high_resolution_clock::now();
+        WaitPrefetch();
+        vector_start += std::chrono::high_resolution_clock::now() - wait_start;
     }
     auto op_context = query_context_->get_op_context();
     segment_->vector_search(search_info_,

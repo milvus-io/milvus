@@ -170,7 +170,18 @@ class Operator : public std::enable_shared_from_this<Operator> {
 
     virtual void
     PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
+        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
+        const folly::CancellationToken& token = {}) {
+    }
+
+    virtual bool
+    HasParallelPrefetch() const {
+        return false;
+    }
+
+    // Release outstanding speculative work without initializing an unused input.
+    virtual void
+    DrainPrefetch() {
     }
 
     virtual void

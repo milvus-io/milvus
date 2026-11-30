@@ -4186,20 +4186,21 @@ SkipMeasurePayloadAt(int64_t row) {
 int64_t
 WriteSkipMeasureV2Parquet(
     const std::shared_ptr<Schema>& schema,
-    FieldId pk_fid,
+    FieldId single_field_id,
     const std::string& root,
     int64_t writer_mem,
     std::shared_ptr<::parquet::WriterProperties> writer_properties =
         ::parquet::default_writer_properties(),
-    bool all_null_val = false) {
+    bool all_null_val = false,
+    std::vector<std::vector<int>> column_groups = {{0, 2, 3}, {1}}) {
     auto fs = milvus::segcore::GetDefaultArrowFileSystem();
     (void)fs->DeleteDir(root);
     EXPECT_TRUE(fs->CreateDir(root + "/0").ok());
-    EXPECT_TRUE(fs->CreateDir(root + "/" + std::to_string(pk_fid.get())).ok());
+    EXPECT_TRUE(
+        fs->CreateDir(root + "/" + std::to_string(single_field_id.get())).ok());
     std::vector<std::string> paths = {
         root + "/0/10000.parquet",
-        root + "/" + std::to_string(pk_fid.get()) + "/10001.parquet"};
-    std::vector<std::vector<int>> column_groups = {{0, 2, 3}, {1}};
+        root + "/" + std::to_string(single_field_id.get()) + "/10001.parquet"};
     auto storage_config = milvus_storage::StorageConfig();
     auto result = milvus_storage::PackedRecordBatchWriter::Make(
         fs,
@@ -4350,7 +4351,7 @@ MakeSkipMeasureSchema(FieldId& val_fid,
 
 SegmentSealedUPtr
 LoadSkipMeasureV2Segment(const std::shared_ptr<Schema>& schema,
-                         FieldId pk_fid,
+                         FieldId single_field_id,
                          int64_t N,
                          const std::string& root) {
     LoadFieldDataInfo load_info;
@@ -4365,16 +4366,17 @@ LoadSkipMeasureV2Segment(const std::shared_ptr<Schema>& schema,
                         "",
                         std::vector<std::string>({root + "/0/10000.parquet"})});
     load_info.field_infos.emplace(
-        pk_fid.get(),
-        FieldBinlogInfo{pk_fid.get(),
-                        N,
-                        std::vector<int64_t>(N),
-                        std::vector<int64_t>(N * 4),
-                        false,
-                        "",
-                        std::vector<std::string>({root + "/" +
-                                                  std::to_string(pk_fid.get()) +
-                                                  "/10001.parquet"})});
+        single_field_id.get(),
+        FieldBinlogInfo{
+            single_field_id.get(),
+            N,
+            std::vector<int64_t>(N),
+            std::vector<int64_t>(N * 4),
+            false,
+            "",
+            std::vector<std::string>({root + "/" +
+                                      std::to_string(single_field_id.get()) +
+                                      "/10001.parquet"})});
     auto segment = segcore::CreateSealedSegment(
         schema, nullptr, -1, segcore::SegcoreConfig::default_config(), true);
     segment->AddFieldDataInfoForSealed(load_info);
@@ -4817,6 +4819,50 @@ TEST(SkipIndexPr51441, StorageV2OneSidedVarcharFooterStatsFailOpen) {
     EXPECT_EQ(result.count(), 1);
 
     (void)fs->DeleteDir(root);
+}
+
+TEST(StorageV2Prefetch, WarmAndDemandChargeOneLogicalScan) {
+    StorageUsageTrackingGuard tracking;
+    DriverPrefetchGuard driver(false);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard disable_prewarm(policies);
+    FieldId value, pk;
+    auto schema = MakeSkipMeasureSchema(value, pk);
+    const auto root = TestLocalPath + "prefetch_accounting_v2";
+    // Load-time timestamp preparation pins its group. Give the value column
+    // its own physical group so the test starts with genuinely cold cells.
+    const auto rows =
+        WriteSkipMeasureV2Parquet(schema,
+                                  value,
+                                  root,
+                                  4 * 1024 * 1024,
+                                  ::parquet::default_writer_properties(),
+                                  false,
+                                  {{1, 2, 3}, {0}});
+    auto cleanup = folly::makeGuard(
+        [&] { (void)segcore::GetDefaultArrowFileSystem()->DeleteDir(root); });
+    const auto plan = UnaryRangePlan(value, proto::plan::GreaterEqual, 0);
+    auto cold_segment = LoadSkipMeasureV2Segment(schema, value, rows, root);
+    auto baseline = RunWithStorageUsage(plan, cold_segment.get(), rows);
+    ASSERT_EQ(baseline.count, rows);
+    ASSERT_GT(baseline.total_bytes, 0);
+
+    auto segment = LoadSkipMeasureV2Segment(schema, value, rows, root);
+    EXPECT_TRUE(segment->MayBenefitFromPrefetch(value, false));
+    OpContext warm;
+    segment->prefetch_chunks(&warm, value);
+    const auto cold = warm.storage_usage.scanned_cold_bytes.load();
+    EXPECT_GT(cold, 0);
+    EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
+    EXPECT_FALSE(segment->MayBenefitFromPrefetch(value, false));
+    segment->prefetch_chunks(&warm, value);
+    EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), cold);
+    EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
+    auto result = RunWithStorageUsage(plan, segment.get(), rows);
+    EXPECT_EQ(result.count, baseline.count);
+    EXPECT_EQ(result.total_bytes, baseline.total_bytes);
 }
 
 TEST(SkipIndexPr51441, PrunedCellsAreNotPrefetchedOrPinned) {

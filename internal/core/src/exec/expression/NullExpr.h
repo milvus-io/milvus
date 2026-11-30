@@ -65,7 +65,7 @@ class PhyNullExpr : public SegmentExpr {
     DetermineExecPath() override;
 
     void
-    PrefetchRawData() override;
+    PrefetchRawData(OpContext* ctx) override;
 
     // A nested (JSON path) index cannot answer IS NULL on the column, and the
     // expression drops it on purpose; that is not a declined index.

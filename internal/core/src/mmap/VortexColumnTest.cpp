@@ -1317,6 +1317,16 @@ TEST(VortexColumnTest, ScanAndTake) {
     std::vector<int64_t> offsets{7, 1, 7, 15};
 
     column_group->ManualEvictCache();
+    EXPECT_FALSE(int_column.AllCellsCached());
+    OpContext warm;
+    int_column.PrefetchChunks(&warm, {0});
+    EXPECT_TRUE(int_column.AllCellsCached());
+    EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
+    const auto cold_bytes = warm.storage_usage.scanned_cold_bytes.load();
+    int_column.PrefetchChunks(&warm, {0});
+    EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), cold_bytes);
+
+    column_group->ManualEvictCache();
     EXPECT_FALSE(int_column.CellsLoaded(offsets.data(), offsets.size()));
     auto take_result =
         int_column.Take(nullptr,

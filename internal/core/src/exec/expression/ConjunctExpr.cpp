@@ -83,9 +83,13 @@ PhyConjunctFilterExpr::BuildActiveBitmap(const ColumnVectorPtr& vec) {
 }
 
 void
-PhyConjunctFilterExpr::SkipFollowingExprs(int start) {
+PhyConjunctFilterExpr::SkipFollowingExprs(int start, bool move_cursor) {
     for (int i = start; i < input_order_.size(); ++i) {
-        inputs_[input_order_[i]]->MoveCursor();
+        auto& input = inputs_[input_order_[i]];
+        input->CancelPrefetch();
+        if (move_cursor) {
+            input->MoveCursor();
+        }
     }
 }
 
@@ -226,9 +230,7 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             active_rows.inplace_and(inherited_view, active_rows.size());
         }
         if (active_rows.none()) {
-            if (!has_input_offset) {
-                SkipFollowingExprs(i + 1);
-            }
+            SkipFollowingExprs(i + 1, !has_input_offset);
             return;
         }
         context.set_bitmap_input(std::move(active_rows));

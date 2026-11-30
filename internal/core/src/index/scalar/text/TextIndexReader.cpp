@@ -228,6 +228,14 @@ TextIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+TextIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IndexMetadata
 TextIndex::Metadata() const {
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))
@@ -289,9 +297,10 @@ TextIndexStorage::CellByteSize() const {
 }
 
 const std::shared_ptr<const TextIndexStorage>&
-TextIndexReader::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
+TextIndexReader::GetStorage(milvus::OpContext* ctx) const {
+    std::call_once(storage_once_, [this, ctx] {
+        storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+    });
     return storage_;
 }
 

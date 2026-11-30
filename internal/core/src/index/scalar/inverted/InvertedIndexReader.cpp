@@ -213,6 +213,15 @@ InvertedIndex<T>::CancelWarmup() const {
 }
 
 template <typename T>
+bool
+InvertedIndex<T>::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
+template <typename T>
 IndexMetadata
 InvertedIndex<T>::Metadata() const {
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))
@@ -291,9 +300,10 @@ InvertedIndexStorage<T>::CellByteSize() const {
 
 template <typename T>
 const std::shared_ptr<const InvertedIndexStorage<T>>&
-InvertedIndexReader<T>::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
+InvertedIndexReader<T>::GetStorage(milvus::OpContext* ctx) const {
+    std::call_once(storage_once_, [this, ctx] {
+        storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+    });
     return storage_;
 }
 

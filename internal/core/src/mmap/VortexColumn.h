@@ -116,6 +116,9 @@ class VortexColumn final : public ChunkedColumnInterface {
     bool
     CellsLoaded(const int64_t* offsets, int64_t count) const override;
 
+    bool
+    AllCellsCached() const override;
+
     PinWrapper<SpanBase>
     Span(milvus::OpContext* op_ctx, int64_t chunk_id) const override;
 

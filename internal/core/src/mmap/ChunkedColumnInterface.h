@@ -166,6 +166,13 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
     virtual bool
     CellsLoaded(const int64_t* offsets, int64_t count) const = 0;
 
+    // Non-blocking, zero-IO check for whether every cell of this column is
+    // already loaded in local cache. Conservative default returns false.
+    virtual bool
+    AllCellsCached() const {
+        return false;
+    }
+
     virtual PinWrapper<std::pair<std::vector<std::string_view>, ValidityView>>
     StringViews(milvus::OpContext* op_ctx,
                 int64_t chunk_id,

@@ -54,6 +54,7 @@
 #include "log/Log.h"
 #include "plan/PlanNode.h"
 #include "storage/PrefetchThreadPool.h"
+#include "common/PrefetchContext.h"
 
 namespace milvus {
 namespace exec {
@@ -255,10 +256,11 @@ Driver::Close() {
 
     auto remove_driver_guard = folly::makeGuard(
         [task = ctx_->task_, this]() { Task::RemoveDriver(task, this); });
+    prefetch_cancellation_.requestCancellation();
     std::exception_ptr close_error;
     for (auto& op : operators_) {
         try {
-            op->WaitPrefetch();
+            op->DrainPrefetch();
         } catch (...) {
             if (close_error == nullptr) {
                 close_error = std::current_exception();
@@ -346,7 +348,9 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
     try {
         initializeOperators();
         if (ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed)) {
-            std::call_once(self->once_, [self]() { self->PrefetchAsync(); });
+            std::call_once(self->once_, [&self]() {
+                TryPrefetch([&] { self->PrefetchAsync(); });
+            });
         }
         int num_operators = operators_.size();
         ContinueFuture future;
@@ -452,9 +456,21 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
 
 void
 Driver::PrefetchAsync() {
+    auto* query = ctx_->task_->query_context().get();
+    if (operators_.empty() || query->get_active_count() == 0 ||
+        query->get_segment()->type() == SegmentType::Growing ||
+        (operators_.size() == 1 &&
+         !operators_.front()->HasParallelPrefetch())) {
+        return;
+    }
     auto prefetch_pool = GetPrefetchThreadPool();
+    prefetch_cancellation_ = folly::CancellationSource{};
+    auto token = prefetch_cancellation_.getToken();
+    if (auto* ctx = query->get_op_context()) {
+        token = folly::cancellation_token_merge(token, ctx->cancellation_token);
+    }
     for (auto& op : operators_) {
-        op->PrefetchAsync(prefetch_pool);
+        op->PrefetchAsync(prefetch_pool, token);
     }
 }
 

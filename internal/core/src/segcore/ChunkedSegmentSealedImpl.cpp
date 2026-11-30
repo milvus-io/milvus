@@ -59,6 +59,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Translator.h"
+#include "common/PrefetchContext.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
 #include "common/ColumnarArrayChunkBuilder.h"
@@ -3824,6 +3825,9 @@ ChunkedSegmentSealedImpl::prefetch_chunks(
     milvus::OpContext* op_ctx,
     FieldId field_id,
     const std::vector<int64_t>& chunk_ids) const {
+    if (chunk_ids.empty()) {
+        return;
+    }
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
@@ -3833,13 +3837,14 @@ ChunkedSegmentSealedImpl::prefetch_chunks(
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+ChunkedSegmentSealedImpl::PrefetchColumn(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<ChunkedColumnInterface>& column) {
+    if (column) {
         // num_chunks may synchronously open a cold manifest reader.
         milvus::monitor::QueryStageTimer prepare_timer(
             milvus::monitor::QueryStage::FieldPrefetchPrepare);
+        column->Prepare(op_ctx);
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
         std::iota(ids.begin(), ids.end(), 0);
@@ -3854,8 +3859,8 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
 void
 ChunkedSegmentSealedImpl::prefetch_chunks(milvus::OpContext* op_ctx,
                                           FieldId field_id) const {
-    std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, field_id);
+    PrefetchColumn(op_ctx,
+                   get_column(CapturePublishedState()->runtime, field_id));
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -11652,19 +11657,43 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     return true;
 }
 
+bool
+ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(FieldId field_id,
+                                                 bool vector_search) const {
+    auto runtime = CapturePublishedState()->runtime;
+    if (!runtime) {
+        return false;
+    }
+    if (vector_search) {
+        for (const auto& entry : runtime->indexes.Entries(field_id)) {
+            if (is_vector_registration(entry)) {
+                auto index = runtime->indexes.PeekIndex(entry.key);
+                return !index || !index->IsCached();
+            }
+        }
+    } else if (runtime->indexes.HasColdIndex(field_id)) {
+        return true;
+    }
+    auto column = BorrowColumn(runtime, field_id);
+    return column &&
+           (vector_search || column->GetLocalFormat() ==
+                                 ChunkedColumnInterface::LocalFormat::Raw) &&
+           !column->AllCellsCached();
+}
+
 void
 ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
                                           FieldId field_id) const {
-    std::shared_lock vector_state_lck(mutex_);
-    auto runtime = CaptureRuntimeResourceState();
-    auto index_reader = CreateIndexReader(op_ctx, runtime, field_id);
+    auto runtime = CapturePublishedState()->runtime;
+    ScopedPrefetchOpContext prefetch(op_ctx);
+    auto index_reader = CreateIndexReader(prefetch.get(), runtime, field_id);
     if (index_reader) {
         const auto* vector =
             dynamic_cast<const index::IVectorReader*>(index_reader.get());
         AssertInfo(vector != nullptr, "invalid vector reader");
         index_reader->Prefetch();
     } else {
-        this->prefetch_chunks_locked(op_ctx, field_id);
+        PrefetchColumn(op_ctx, get_column(runtime, field_id));
     }
 }
 }  // namespace milvus::segcore

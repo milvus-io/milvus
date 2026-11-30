@@ -118,6 +118,8 @@ class NgramIndex final : public IIndex,
     CreateReader(milvus::OpContext* op_ctx) const override;
     void
     CancelWarmup() const override;
+    bool
+    IsCached() const override;
 
  private:
     friend class NgramIndexReader;
@@ -156,8 +158,8 @@ class NgramIndexReader final : public IIndexReaderBase,
     // ---- IIndexReaderBase ----------------------------------------
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        (void)GetStorage(ctx);
     }
 
     ReaderCaps
@@ -234,7 +236,7 @@ class NgramIndexReader final : public IIndexReaderBase,
     mutable std::shared_ptr<const NgramIndexStorage> storage_;
 
     const std::shared_ptr<const NgramIndexStorage>&
-    GetStorage() const;
+    GetStorage(milvus::OpContext* ctx = nullptr) const;
 };
 
 }  // namespace milvus::index

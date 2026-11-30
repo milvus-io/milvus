@@ -215,7 +215,7 @@ class PhyConjunctFilterExpr : public Expr {
     ResolveType(const std::vector<DataType>& inputs);
 
     void
-    SkipFollowingExprs(int start);
+    SkipFollowingExprs(int start, bool move_cursor);
     // true if conjunction (and), false if disjunction (or).
     bool is_and_;
     // true if the consumer of this expression's output treats UNKNOWN like

@@ -115,7 +115,7 @@ class CountingScalarReader final
     }
 
     void
-    Prefetch() const override {
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
         reader_->Prefetch();
     }
 

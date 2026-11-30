@@ -260,6 +260,14 @@ VectorIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+VectorIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedEngine>(&engine_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 VectorIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(
@@ -267,8 +275,8 @@ VectorIndex::CreateReader(milvus::OpContext* op_ctx) const {
 }
 
 void
-VectorIndexReader::Prefetch() const {
-    (void)GetEngine();
+VectorIndexReader::Prefetch(milvus::OpContext* ctx) const {
+    (void)GetEngine(ctx);
 }
 
 VectorIndexReader::VectorIndexReader(KnowhereEngine engine)

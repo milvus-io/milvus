@@ -1148,6 +1148,14 @@ JsonFlatIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+JsonFlatIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 JsonFlatIndexReader::JsonFlatIndexReader(
     std::shared_ptr<const JsonFlatIndexStorage> state)
     : JsonFlatIndexReader(std::make_shared<JsonFlatIndex>(std::move(state)),
@@ -1160,9 +1168,10 @@ JsonFlatIndexReader::JsonFlatIndexReader(
 }
 
 const std::shared_ptr<const JsonFlatIndexStorage>&
-JsonFlatIndexReader::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
+JsonFlatIndexReader::GetStorage(milvus::OpContext* ctx) const {
+    std::call_once(storage_once_, [this, ctx] {
+        storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+    });
     return storage_;
 }
 
