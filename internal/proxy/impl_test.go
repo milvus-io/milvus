@@ -2793,6 +2793,37 @@ func searchByPKRequest(ids []int64) *milvuspb.SearchRequest {
 	}
 }
 
+// A collection without vector fields must be rejected with the collection-level
+// error whether or not anns_field is given, not with field-not-found.
+func TestHandleIfSearchByPK_RejectsVectorlessCollection(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	paramtable.Init()
+
+	schema := &schemapb.CollectionSchema{
+		Name: "test_collection",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "score", DataType: schemapb.DataType_Int32},
+		},
+	}
+
+	for _, annsField := range []string{"emb", ""} {
+		t.Run("anns_field="+annsField, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().
+				GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+				Return(&collectionInfo{Schema: mustNewSchemaInfo(schema)}, nil)
+			node := &Proxy{metaCache: cache}
+
+			req := searchByPKRequest([]int64{7})
+			req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: annsField}}
+			_, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "collection test_collection has no vector field, search is not supported")
+		})
+	}
+}
+
 // The query pipeline returns rows sorted by primary key ascending, but search
 // treats the Nq dimension positionally: result block N belongs to ids[N]. The
 // rewritten placeholder group must therefore follow the request's ID order.

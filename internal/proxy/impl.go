@@ -3305,13 +3305,16 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 		return nil, merr.WrapErrParameterInvalidMsg("duplicate IDs found in search request")
 	}
 
+	// Reject vectorless collections regardless of whether anns_field is given,
+	// matching the collection-level error of the ordinary search path.
+	vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
+	if len(vecFields) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", request.GetCollectionName())
+	}
+
 	// Get anns_field from search params, or infer from schema if only one vector field exists
 	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
 	if err != nil || annsFieldName == "" {
-		vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
-		if len(vecFields) == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", request.GetCollectionName())
-		}
 		if enableMultipleVectorFields && len(vecFields) > 1 {
 			return nil, merr.WrapErrParameterInvalid("valid anns_field in search_params", "missing",
 				"multiple vector fields exist, please specify anns_field in search_params")
