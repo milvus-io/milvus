@@ -97,7 +97,7 @@ func (r *Runner) init() {
 	// address not important here.
 	address := time.Now().String()
 	r.address = address
-	r.session.Init(Role, address, true, true)
+	console.AbnormalExitIf(r.session.Init(Role, address, true, true), r.backupFinished.Load())
 	r.WatchSessions()
 }
 
@@ -164,8 +164,7 @@ func (r *Runner) CheckSessions() error {
 }
 
 func (r *Runner) RegisterSession() error {
-	r.session.Register()
-	return nil
+	return r.session.Register()
 }
 
 func (r *Runner) Backup() error {

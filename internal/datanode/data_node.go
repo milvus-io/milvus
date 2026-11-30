@@ -148,7 +148,9 @@ func (node *DataNode) SetMixCoordClient(mixc types.MixCoordClient) error {
 func (node *DataNode) Register() error {
 	log := log.Ctx(node.ctx)
 	log.Debug("node begin to register to etcd", zap.String("serverName", node.session.ServerName), zap.Int64("ServerID", node.session.ServerID))
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 
 	metrics.NumNodes.WithLabelValues(fmt.Sprint(node.GetNodeID()), typeutil.DataNodeRole).Inc()
 	log.Info("DataNode Register Finished")
@@ -160,7 +162,9 @@ func (node *DataNode) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceInternalMsg("failed to initialize session")
 	}
-	node.session.Init(typeutil.DataNodeRole, node.address, false, true)
+	if err := node.session.Init(typeutil.DataNodeRole, node.address, false, true); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.DataNodeRole, node.session.ServerID)
 	return nil
 }

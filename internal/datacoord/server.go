@@ -523,14 +523,18 @@ func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
 		s.icSessionOwned = true
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
 		s.sessionOwned = true
 
-		s.session.Init(typeutil.DataCoordRole, s.address, true, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil

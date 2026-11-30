@@ -16,8 +16,38 @@
 
 package milvus
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
+
+	"github.com/milvus-io/milvus/cmd/roles"
+)
 
 func TestMilvus(t *testing.T) {
 	RunMilvus([]string{"", "dry-run", "embedded"})
+}
+
+func TestRunMilvusWithErrorPropagatesStartupErrorAndEmbeddedIgnoresIt(t *testing.T) {
+	runtimeDir := t.TempDir()
+	dirMock := mockey.Mock(createRuntimeDir).Return(runtimeDir).Build()
+	defer dirMock.UnPatch()
+
+	var runErr error
+	rolesMock := mockey.Mock((*roles.MilvusRoles).Run).To(func(_ *roles.MilvusRoles) error {
+		return runErr
+	}).Build()
+	defer rolesMock.UnPatch()
+
+	runErr = errors.New("synthetic startup failure")
+	assert.ErrorIs(t, RunMilvusWithError([]string{"milvus", "run", "standalone"}), runErr)
+	// Embedded entry point must not exit on startup failure.
+	assert.NotPanics(t, func() {
+		RunMilvus([]string{"milvus", "run", "embedded"})
+	})
+
+	runErr = nil
+	assert.NoError(t, RunMilvusWithError([]string{"milvus", "run", "standalone"}))
 }

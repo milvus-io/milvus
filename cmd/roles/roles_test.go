@@ -17,14 +17,20 @@
 package roles
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v2/log"
+	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 func TestRoles(t *testing.T) {
@@ -106,4 +112,46 @@ func TestComponentNum(t *testing.T) {
 			assert.Equal(t, test.count, test.roles.componentNum())
 		})
 	}
+}
+
+func TestWaitForAllComponentsReadyLogsBeforeCancel(t *testing.T) {
+	t.Run("component failure", func(t *testing.T) {
+		sink := log.CaptureGlobalLogs(t, &log.Config{Level: "info", Format: "text", Stdout: false})
+		mr := &MilvusRoles{closed: make(chan struct{})}
+		sentinelErr := errors.New("boom-init-error")
+
+		var loggedBeforeCancel string
+		cancel := func() {
+			loggedBeforeCancel = sink.String()
+		}
+
+		futures := map[string]*conc.Future[component]{
+			typeutil.DataNodeRole: conc.Go(func() (component, error) {
+				return nil, sentinelErr
+			}),
+		}
+
+		_, err := mr.waitForAllComponentsReady(cancel, futures)
+		require.ErrorIs(t, err, sentinelErr)
+		assert.False(t, mr.startupCanceledBySignal.Load())
+		assert.Contains(t, loggedBeforeCancel, "component is not ready before closing")
+		assert.Contains(t, loggedBeforeCancel, typeutil.DataNodeRole)
+		assert.Contains(t, loggedBeforeCancel, "boom-init-error")
+	})
+
+	t.Run("signal close", func(t *testing.T) {
+		sink := log.CaptureGlobalLogs(t, &log.Config{Level: "info", Format: "text", Stdout: false})
+		mr := &MilvusRoles{closed: make(chan struct{})}
+		close(mr.closed)
+
+		var loggedBeforeCancel string
+		cancel := func() {
+			loggedBeforeCancel = sink.String()
+		}
+
+		_, err := mr.waitForAllComponentsReady(cancel, map[string]*conc.Future[component]{})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, mr.startupCanceledBySignal.Load())
+		assert.Contains(t, loggedBeforeCancel, "components are not ready before closing")
+	})
 }

@@ -99,6 +99,8 @@ func main() {
 			}
 		}
 	} else {
-		milvus.RunMilvus(os.Args)
+		if err := milvus.RunMilvusWithError(os.Args); err != nil {
+			os.Exit(1)
+		}
 	}
 }
