@@ -142,7 +142,7 @@ func (m *ReplicaManager) RecoverFrom(ctx context.Context, collections []int64, r
 					mlog.Int64s("rwNodes", replica.GetNodes()),
 					mlog.Int64s("roNodes", replica.GetRoNodes()),
 					mlog.Int64s("rwSQNodes", replica.GetRwSqNodes()),
-					mlog.Int64s("roSQNodes", replica.GetRoNodes()),
+					mlog.Int64s("roSQNodes", replica.GetRoSqNodes()),
 				)
 			}
 		} else {

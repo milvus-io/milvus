@@ -630,11 +630,11 @@ func loadRecoveredCollection(ctx context.Context, state *collectionState, views 
 	}
 }
 
-// runRecoveryTasks runs task(0) .. task(n-1) on up to workers goroutines,
-// starting indexes in ascending order. After a failure no further index
-// starts and running tasks finish, so every index below the lowest failed one
-// has completed: that failure, which is returned, is the one a serial pass
-// would stop at.
+// runRecoveryTasks assigns task indices in ascending order to up to workers
+// goroutines. A worker that has passed the failure check may still start a task
+// after another worker reports a failure. The function waits for all workers
+// and returns the error at the lowest failing index, after all lower indices
+// have completed.
 func runRecoveryTasks(workers, n int, task func(i int) error) error {
 	var (
 		next     atomic.Int64
