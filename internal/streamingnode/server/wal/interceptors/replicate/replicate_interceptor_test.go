@@ -21,7 +21,6 @@ import (
 func TestReplicateInterceptor(t *testing.T) {
 	manager := mock_replicates.NewMockReplicatesManager(t)
 	acker := mock_replicates.NewMockReplicateAcker(t)
-	manager.EXPECT().SwitchReplicateMode(mock.Anything, mock.Anything).Return(nil)
 	manager.EXPECT().BeginReplicateMessage(mock.Anything, mock.Anything).Return(acker, nil)
 	acker.EXPECT().Ack(mock.Anything).Return()
 
@@ -78,7 +77,9 @@ func TestReplicateInterceptorForcePromote(t *testing.T) {
 
 	t.Run("ForcePromoteTriggersRollback", func(t *testing.T) {
 		manager := mock_replicates.NewMockReplicatesManager(t)
-		manager.EXPECT().SwitchReplicateMode(mock.Anything, mock.Anything).Return(nil)
+		acker := mock_replicates.NewMockReplicateAcker(t)
+		manager.EXPECT().BeginReplicateMessage(mock.Anything, mock.Anything).Return(acker, nil)
+		acker.EXPECT().Ack(mock.Anything).Return()
 
 		// Create a real TxnManager with some active transactions
 		txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "test"}, nil)
@@ -133,7 +134,9 @@ func TestReplicateInterceptorForcePromote(t *testing.T) {
 
 	t.Run("NoForcePromoteNoRollback", func(t *testing.T) {
 		manager := mock_replicates.NewMockReplicatesManager(t)
-		manager.EXPECT().SwitchReplicateMode(mock.Anything, mock.Anything).Return(nil)
+		acker := mock_replicates.NewMockReplicateAcker(t)
+		manager.EXPECT().BeginReplicateMessage(mock.Anything, mock.Anything).Return(acker, nil)
+		acker.EXPECT().Ack(mock.Anything).Return()
 
 		// Create a real TxnManager with some active transactions
 		txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "test"}, nil)
@@ -182,7 +185,9 @@ func TestReplicateInterceptorForcePromote(t *testing.T) {
 
 	t.Run("ForcePromoteWithNilTxnManager", func(t *testing.T) {
 		manager := mock_replicates.NewMockReplicatesManager(t)
-		manager.EXPECT().SwitchReplicateMode(mock.Anything, mock.Anything).Return(nil)
+		acker := mock_replicates.NewMockReplicateAcker(t)
+		manager.EXPECT().BeginReplicateMessage(mock.Anything, mock.Anything).Return(acker, nil)
+		acker.EXPECT().Ack(mock.Anything).Return()
 
 		// Create interceptor without TxnManager (nil)
 		interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
@@ -211,7 +216,9 @@ func TestReplicateInterceptorForcePromote(t *testing.T) {
 
 	t.Run("ForcePromoteAppendFailure", func(t *testing.T) {
 		manager := mock_replicates.NewMockReplicatesManager(t)
-		manager.EXPECT().SwitchReplicateMode(mock.Anything, mock.Anything).Return(nil)
+		acker := mock_replicates.NewMockReplicateAcker(t)
+		manager.EXPECT().BeginReplicateMessage(mock.Anything, mock.Anything).Return(acker, nil)
+		acker.EXPECT().Ack(mock.Anything).Return()
 
 		// Create a real TxnManager with some active transactions
 		txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "test"}, nil)
