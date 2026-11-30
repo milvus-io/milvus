@@ -1117,19 +1117,27 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 		require.NoError(t, err)
 
 		// An identical retry of a pre-upgrade collection keeps its relative TLS path.
+		const analyzers = `{"default":{"tokenizer":{"type":"grpc","endpoint":"https://localhost:443","tls":{"ca_cert":"legacy-ca.pem"}}}}`
+		multi := &commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: `{"analyzers":` + analyzers + `,"by_field":"` + field1 + `"}`}
 		field := &schemapb.FieldSchema{Name: field1, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
 			{Key: "max_length", Value: "100"},
 			{Key: "enable_analyzer", Value: "true"},
-			{Key: "analyzer_params", Value: `{"tokenizer":{"type":"grpc","endpoint":"https://localhost:443","tls":{"ca_cert":"legacy-ca.pem"}}}`},
+			multi,
 		}}
 		task.body.CollectionSchema.Fields[0].DataType = field.DataType
-		task.body.CollectionSchema.Fields[0].TypeParams = field.TypeParams
+		task.body.CollectionSchema.Fields[0].TypeParams = common.CloneKeyValuePairs(field.TypeParams)
 		stored := newCollectionModel(task.header, task.body, 0)
 		lookup.Return(stored, nil)
+		multi.Value = `{ "by_field": "` + field1 + `", "analyzers": ` + analyzers + ` }`
 		task.body = &message.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{
 			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
 		}}
 		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
+		// Collection.Equal omits functions; a newly selected input changes admission.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "signature", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field1},
+		}}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
 	})
 }
 

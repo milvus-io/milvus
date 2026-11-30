@@ -51,6 +51,20 @@ func sameAnalyzerParams(a, b string) bool {
 	return bytes.Equal(x, y)
 }
 
+// Duplicate creates must preserve the functions that select analyzer inputs.
+func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[[2]string]schemapb.FunctionType {
+	inputs := make(map[[2]string]schemapb.FunctionType)
+	for _, fn := range schema.GetFunctions() {
+		if fn.GetType() != schemapb.FunctionType_BM25 {
+			continue
+		}
+		for _, name := range fn.GetInputFieldNames() {
+			inputs[[2]string{fn.GetName(), name}] = fn.GetType()
+		}
+	}
+	return inputs
+}
+
 func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) error {
 	oldFields := make(map[string]*schemapb.FieldSchema)
 	for _, field := range previous.GetFields() {
@@ -80,6 +94,7 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 				continue
 			}
 			if sameAnalyzerParams(kv.Value, oldParams[kv.Key]) {
+				kv.Value = oldParams[kv.Key]
 				continue
 			}
 			if kv.Key == "analyzer_params" {
