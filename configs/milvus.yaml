@@ -490,6 +490,13 @@ proxy:
     maxConcurrency: 16 # Maximum number of active Search items per ExecuteDQL batch. Values below 1 use 1.
     maxBatchSize: 256 # Maximum number of Search items per ExecuteDQL batch. Non-positive or invalid values use 256.
     maxResultBytes: 67108864 # Maximum uncompressed protobuf response size in bytes per ExecuteDQL batch on both gRPC and REST. Non-positive or invalid values use 64 MiB.
+  replicaSelectionPolicy: look_aside # Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.
+  latencyWeighted:
+    decay: 10s # Time constant of the exponential decay for replica latency samples and failure penalties.
+    minShare: 0.001 # Minimum selection share of each eligible replica so slow or recovering replicas keep being probed.
+  hedging:
+    enabled: false # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.
+    minDelay: 200ms # Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).
   mustUsePartitionKey: false # switch for whether proxy must use partition key for the collection
   resolveAliasForPrivilege: true # switch for whether proxy shall resolve alias to actual collection name during RBAC privilege checks
   maxArrayCapacity: 4096 # maximum number of elements in an array field for a single row
@@ -499,6 +506,11 @@ proxy:
   # If the number of result entries exceeds this limit, the search will be rejected.
   # Disabled if the value is less or equal to 0.
   maxResultEntries: -1
+  # In a hybrid search with group_by, each sub-search keeps up to group_size * hybridSearchGroupSizeFactor entities per group.
+  # The final result still returns group_size entities per group, and strict_group_size still fills each group to group_size.
+  # Keeping more entities per group lets the reranker see the score of an entity on every route, instead of losing it
+  # because the route kept a different entity of the same group. Values less than 1 are treated as 1.
+  hybridSearchGroupSizeFactor: 3
   # maximum number of SearchAggregation result entries, calculated as Nq * DerivedTopK * DerivedGroupSize.
   # DerivedTopK is the product of all aggregation level sizes. DerivedGroupSize is the max top_hits size across all levels, or 1 when top_hits is absent.
   # If the number of derived result entries exceeds this limit, the search aggregation request will be rejected.
@@ -590,6 +602,8 @@ proxy:
     hstsIncludeSubDomains: false # Include subdomains in Strict-Transport-Security
     enableHSTS: false # Whether to enable setting the Strict-Transport-Security header
     enableWebUI: true # Whether to enable setting the WebUI middleware on the metrics port
+    queryDefaultLimit: -1 # Default limit for REST v2 Query requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
+    searchDefaultLimit: -1 # Default limit for REST v2 Search and HybridSearch requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
   ip:  # TCP/IP address of proxy. If not specified, use the first unicastable address
   port: 19530 # TCP port of proxy
   internalPort: 19529
@@ -642,10 +656,10 @@ queryCoord:
     enabled: false # whether QueryCoord releases collections after the configured time to idle (TTI) or under Worker QN memory pressure; effective only when proxy.enableAutoLoad is true
     ttiSeconds: 3600
     checkIntervalSeconds: 10
-    releaseConcurrency: 16 # maximum concurrent automatic collection releases per scan; runtime updates take effect on the next scan
+    releaseConcurrency: 16 # maximum concurrent automatic collection releases
     lruHighWatermarkPercentage: 85 # Worker QueryNode pool anonymous resident memory percentage that starts collection LRU release; takes effect on the next scan
     lruLowWatermarkPercentage: 80 # Worker QueryNode pool anonymous resident memory percentage that stops selecting collection LRU releases; must be below the high watermark
-    lruMaxEvictionsPerScan: 64 # maximum collection LRU releases selected per scan, independent of releaseConcurrency
+    lruMaxEvictionsPerScan: 64 # maximum queued and running collection LRU releases across scans
   distRequestTimeout: 5000 # the request timeout for querycoord fetching data distribution from querynodes, in milliseconds
   heatbeatWarningLag: 5000 # the lag value for querycoord report warning when last heatbeat is too old, in milliseconds
   enableDataDistributionDelta: true # whether querycoord requests delta data distribution reports from querynodes
@@ -790,6 +804,11 @@ queryNode:
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
     unsolvedQueueSize: 1024
+    # The share of the time a read task has left when it is queued that it may wait in the queue.
+    # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+    # 0 disables the limit: a task waits until it is executed or its deadline passes.
+    maxQueueWaitRatio: 0
+    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
     # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
     # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
     # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
@@ -1775,10 +1794,10 @@ queryView:
     segmentBaseCost: 16 # Non-negative fixed cost in logical units added to physical rows or normalized segment bytes when building each new DataView LogicalSize. Changes apply on the next DataView update, never to existing snapshots. Invalid values retain the last valid sampled cost; zero disables the fixed cost.
   balancer:
     reconcileInterval: 1m # Positive duration with a unit between periodic reconciles. Decrease for faster convergence and more coordinator work; increase to reduce scan frequency. Events reconcile independently.
+    shardBatchSize: 100 # Maximum number of queued shards selected for one serial placement and apply pass.
     optimization:
       enabled: true # Enables optional placement optimization. Disable to stop optional movement; mandatory recovery, version updates and releases continue independently of queryCoord.autoBalance.
       minScoreGain: 1 # Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.
-      maxCandidateEvaluationsPerShard: 100000 # Positive maximum optional candidate evaluations per shard pass. Increase to search more candidates at higher CPU cost; decrease to yield earlier and continue on a later reconcile. Mandatory placement is not capped.
     scoring:
       targetLogicalSizePerNode: 100000 # Positive concentration scale in logical size units for preferred shard fanout and the collection concentration floor. Increase to favor fewer participants; decrease to favor spreading. Not a capacity limit.
       resourceGroup:

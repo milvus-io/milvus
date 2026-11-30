@@ -249,7 +249,7 @@ func renderExecuteDQLItemFailure(status *commonpb.Status) gin.H {
 }
 
 func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fallbackDB string) (*milvuspb.SearchRequest, *schemapb.CollectionSchema, error) {
-	httpReq := SearchReqV2{Limit: 100}
+	var httpReq SearchReqV2
 	if err := stdjson.Unmarshal(body, &httpReq); err != nil {
 		return nil, nil, restSearchError{
 			responseError: merr.ErrIncorrectParameterFormat,

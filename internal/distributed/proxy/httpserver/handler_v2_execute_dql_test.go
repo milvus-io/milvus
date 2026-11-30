@@ -258,9 +258,8 @@ func TestExecuteDQLRendersOrderedSearchResults(t *testing.T) {
 			require.Equal(t, "root", proxy.GetCurUserFromContextOrDefault(ctx))
 			require.Equal(t, "papers", req.GetCollectionName())
 			require.Equal(t, "id > 0", req.GetDsl())
-			topK, err := funcutil.GetAttrByKeyFromRepeatedKV("topk", req.GetSearchParams())
-			require.NoError(t, err)
-			require.Equal(t, "100", topK)
+			_, hasTopK := funcutil.TryGetAttrByKeyFromRepeatedKV("topk", req.GetSearchParams())
+			require.False(t, hasTopK)
 			return &milvuspb.SearchResults{
 				Status: merr.Success(),
 				Results: &schemapb.SearchResultData{

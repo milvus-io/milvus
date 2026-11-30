@@ -305,7 +305,7 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 	// Query
 	router.POST(EntityCategory+QueryAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &QueryReqV2{
-			Limit:        100,
+			Limit:        max(0, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32()),
 			OutputFields: []string{DefaultOutputFields},
 		}
 	}, wrapperTraceLog(h.query))), true)))
@@ -329,22 +329,16 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 	}, wrapperTraceLog(h.upsert))), false))
 	// Search
 	router.POST(EntityCategory+SearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &SearchReqV2{
-			Limit: 100,
-		}
+		return &SearchReqV2{}
 	}, wrapperTraceLog(h.search))), true)))
 	router.POST(EntityCategory+ExecuteDQLAction, h.executeDQLRoute())
 	// advanced_search, backward compatible uri
 	router.POST(EntityCategory+AdvancedSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &HybridSearchReq{
-			Limit: 100,
-		}
+		return &HybridSearchReq{}
 	}, wrapperTraceLog(h.advancedSearch))), true)))
 	// HybridSearch
 	router.POST(EntityCategory+HybridSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &HybridSearchReq{
-			Limit: 100,
-		}
+		return &HybridSearchReq{}
 	}, wrapperTraceLog(h.advancedSearch))), true)))
 
 	router.POST(PartitionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.listPartitions))))
@@ -804,26 +798,33 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		}
 		ctx = ginCtx.Request.Context()
 	}
-	if checkLimit {
-		_, err := CheckLimiter(ctx, req, pxy)
-		if err != nil {
-			mlog.Warn(context.TODO(), "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
-			// A rate limit rejection is not an authorization decision and is
-			// not reported as one; the gRPC limiter does not report it either.
-			// The request still reaches the audit log through the report made
-			// when the RESTful request returns.
-			HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{
-				HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
-				HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + err.Error(),
-			})
-			return nil, RestRequestInterceptorErr
-		}
-	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
+	var limitErr error
 	forwardHandler := func(reqCtx context.Context, req any) (any, error) {
+		if checkLimit {
+			rejection, err := CheckLimiter(reqCtx, req, pxy)
+			if err != nil {
+				limitErr = err
+				mlog.Warn(reqCtx, "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
+				// After needs a native failure status so it can clean up
+				// resources prepared by Before. Render the REST error outside
+				// the hook chain.
+				if rejection == nil {
+					rejection = merr.Status(err)
+				}
+				return rejection, nil
+			}
+		}
 		return forwardRESTProxy(reqCtx, req, ginCtx.GetString(ContextToken), fullMethod, handler)
 	}
 	response, err := proxy.HookInterceptor(ContextWithGin(ctx, ginCtx), req, ginCtx.GetString(ContextUsername), fullMethod, forwardHandler)
+	if limitErr != nil && err == nil {
+		HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
+			HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + limitErr.Error(),
+		})
+		return nil, RestRequestInterceptorErr
+	}
 	if response != nil {
 		ginCtx.Set(ContextResponse, response)
 	}
@@ -2175,6 +2176,20 @@ func appendGroupParams(params []*commonpb.KeyValuePair, groupByField string, gro
 	return params, nil
 }
 
+func appendSearchLimit(params []*commonpb.KeyValuePair, key string, limit *int32, fallback int32) []*commonpb.KeyValuePair {
+	// A flat topk in the search parameters has historically taken precedence.
+	if _, exists := funcutil.TryGetAttrByKeyFromRepeatedKV(key, params); exists {
+		return params
+	}
+	if limit == nil {
+		if fallback <= 0 {
+			return params
+		}
+		limit = &fallback
+	}
+	return append(params, &commonpb.KeyValuePair{Key: key, Value: strconv.FormatInt(int64(*limit), 10)})
+}
+
 type restSearchError struct {
 	responseError error
 	message       string
@@ -2335,7 +2350,7 @@ func prepareRESTSearch(ctx context.Context, req *milvuspb.SearchRequest, httpReq
 		mlog.Warn(ctx, "high level restful api, generate SearchParams failed", mlog.Err(err))
 		return err
 	}
-	searchParams = append(searchParams, &commonpb.KeyValuePair{Key: common.TopKKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)})
+	searchParams = appendSearchLimit(searchParams, common.TopKKey, httpReq.Limit, paramtable.Get().HTTPCfg.SearchDefaultLimit.GetAsInt32())
 	searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	searchParams, err = appendGroupParams(searchParams, httpReq.GroupByField, httpReq.GroupSize, httpReq.StrictGroupSize)
 	if err != nil {
@@ -2557,7 +2572,8 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 			})
 			return nil, err
 		}
-		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: common.TopKKey, Value: strconv.FormatInt(int64(subReq.Limit), 10)})
+		// The proxy derives an omitted sub-search topK from the rank limit and offset.
+		searchParams = appendSearchLimit(searchParams, common.TopKKey, subReq.Limit, 0)
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(subReq.Offset), 10)})
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.AnnsFieldKey, Value: subReq.AnnsField})
 		placeholderGroup, err := generatePlaceholderGroup(ctx, searchArray[i].Raw, collSchema, subReq.AnnsField)
@@ -2608,10 +2624,10 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 	req.RankParams = []*commonpb.KeyValuePair{
 		{Key: proxy.RankTypeKey, Value: httpReq.Rerank.Strategy},
 		{Key: proxy.ParamsKey, Value: string(bs)},
-		{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)},
 		{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)},
 		{Key: ParamRoundDecimal, Value: "-1"},
 	}
+	req.RankParams = appendSearchLimit(req.RankParams, proxy.LimitKey, httpReq.Limit, paramtable.Get().HTTPCfg.SearchDefaultLimit.GetAsInt32())
 	if len(httpReq.FunctionChains) > 0 {
 		if req.FunctionChains, err = genFunctionChains(httpReq.FunctionChains); err != nil {
 			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(merr.ErrParameterInvalid), HTTPReturnMessage: err.Error()})
@@ -3317,7 +3333,7 @@ func (h *HandlersV2) alterDatabase(ctx context.Context, c *gin.Context, anyReq a
 	req.Properties = properties
 
 	c.Set(ContextRequest, req)
-	resp, err := h.wrapperProxy(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/AlterDatabase", func(reqCtx context.Context, req any) (interface{}, error) {
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/AlterDatabase", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.AlterDatabase(reqCtx, req.(*milvuspb.AlterDatabaseRequest))
 	})
 	if err == nil {
@@ -4157,7 +4173,7 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 		}
 		ctx = c.Request.Context()
 	}
-	resp, err := h.wrapperProxy(ctx, c, req, false, false, "/milvus.proto.milvus.MilvusService/Import", func(reqCtx context.Context, req any) (interface{}, error) {
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, false, false, "/milvus.proto.milvus.MilvusService/Import", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.ImportV2(reqCtx, req.(*internalpb.ImportRequest))
 	})
 	if err == nil {
