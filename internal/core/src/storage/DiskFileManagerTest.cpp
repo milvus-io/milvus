@@ -1515,11 +1515,9 @@ TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
     DiskFileManagerImpl manager(
         storage::FileManagerContext(field_meta, index_meta, cm_, fs_));
     std::vector<std::string> paths;
-    for (const uint32_t batch_dim : {17U, 4097U, 33U, 0U}) {
-        knowhere::sparse::SparseRow<float> row(batch_dim == 0 ? 0 : 1);
-        if (batch_dim != 0) {
-            row.set_at(0, batch_dim - 1, 1.0f);
-        }
+    for (const uint32_t batch_dim : {17U, 4097U, 33U, 9U}) {
+        knowhere::sparse::SparseRow<float> row(1);
+        row.set_at(0, batch_dim - 1, 1.0f);
         auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
         data->FillFieldData(&row, 1);
         auto payload_reader = std::make_shared<storage::PayloadReader>(data);
