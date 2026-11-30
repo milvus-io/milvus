@@ -139,6 +139,9 @@ func (c *Client) RestoreSnapshot(ctx context.Context, opt RestoreSnapshotOption,
 	return jobID, err
 }
 
+// RestoreExternalSnapshot starts an asynchronous job to restore a snapshot
+// from an external metadata URI into a target collection and returns the job ID.
+// Track progress with [Client.GetRestoreSnapshotState].
 func (c *Client) RestoreExternalSnapshot(ctx context.Context, opt RestoreExternalSnapshotOption, callOptions ...grpc.CallOption) (int64, error) {
 	if opt == nil {
 		return 0, merr.WrapErrParameterInvalid("RestoreExternalSnapshotOption", "nil", "option cannot be nil")
@@ -165,6 +168,9 @@ func (c *Client) RestoreExternalSnapshot(ctx context.Context, opt RestoreExterna
 	return jobID, err
 }
 
+// ExportSnapshot starts an asynchronous job to export a snapshot to external
+// object storage and returns the export job ID.
+// Track progress with [Client.GetExportSnapshotState].
 func (c *Client) ExportSnapshot(ctx context.Context, opt ExportSnapshotOption, callOptions ...grpc.CallOption) (int64, error) {
 	if opt == nil {
 		return 0, merr.WrapErrParameterInvalid("ExportSnapshotOption", "nil", "option cannot be nil")

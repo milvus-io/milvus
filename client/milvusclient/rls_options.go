@@ -37,6 +37,9 @@ type createRowPolicyOption struct {
 	description    string
 }
 
+// NewCreateRowPolicyOption creates an option for [Client.CreateRowPolicy].
+// Chain WithUsingExpr, WithCheckExpr, WithDbName, or WithDescription to
+// configure the policy expressions and metadata.
 func NewCreateRowPolicyOption(collectionName, policyName string, policyType milvuspb.RowPolicyType, actions ...milvuspb.RowPolicyAction) *createRowPolicyOption {
 	return &createRowPolicyOption{
 		collectionName: collectionName,
@@ -96,6 +99,9 @@ type updateRowPolicyOption struct {
 	description    string
 }
 
+// NewUpdateRowPolicyOption creates an option for [Client.UpdateRowPolicy].
+// Chain WithUsingExpr, WithCheckExpr, WithDbName, or WithDescription to
+// replace the policy definition.
 func NewUpdateRowPolicyOption(collectionName, policyName string, policyType milvuspb.RowPolicyType, actions ...milvuspb.RowPolicyAction) *updateRowPolicyOption {
 	return &updateRowPolicyOption{
 		collectionName: collectionName,
@@ -150,6 +156,7 @@ type dropRowPolicyOption struct {
 	policyName     string
 }
 
+// NewDropRowPolicyOption creates an option for [Client.DropRowPolicy].
 func NewDropRowPolicyOption(collectionName, policyName string) *dropRowPolicyOption {
 	return &dropRowPolicyOption{collectionName: collectionName, policyName: policyName}
 }
@@ -178,6 +185,7 @@ type listRowPoliciesOption struct {
 	collectionName string
 }
 
+// NewListRowPoliciesOption creates an option for [Client.ListRowPolicies].
 func NewListRowPoliciesOption(collectionName string) *listRowPoliciesOption {
 	return &listRowPoliciesOption{collectionName: collectionName}
 }
@@ -207,6 +215,8 @@ type setRLSPrincipalTagsOption struct {
 	tags           string
 }
 
+// NewSetRLSPrincipalTagsOption creates an option for [Client.SetRLSPrincipalTags]
+// where tags is a JSON object string of key-value attributes for principalName.
 func NewSetRLSPrincipalTagsOption(collectionName, principalName, tags string) *setRLSPrincipalTagsOption {
 	return &setRLSPrincipalTagsOption{
 		collectionName: collectionName,
@@ -241,6 +251,7 @@ type getRLSPrincipalTagsOption struct {
 	principalName  string
 }
 
+// NewGetRLSPrincipalTagsOption creates an option for [Client.GetRLSPrincipalTags].
 func NewGetRLSPrincipalTagsOption(collectionName, principalName string) *getRLSPrincipalTagsOption {
 	return &getRLSPrincipalTagsOption{collectionName: collectionName, principalName: principalName}
 }
@@ -270,6 +281,8 @@ type listRLSPrincipalsOption struct {
 	countOnly      bool
 }
 
+// NewListRLSPrincipalsOption creates an option for [Client.ListRLSPrincipals].
+// Chain WithCountOnly(true) to retrieve only the principal count.
 func NewListRLSPrincipalsOption(collectionName string) *listRLSPrincipalsOption {
 	return &listRLSPrincipalsOption{collectionName: collectionName}
 }
@@ -306,6 +319,8 @@ type deleteRLSPrincipalTagsOption struct {
 	tagKeys        []string
 }
 
+// NewDeleteRLSPrincipalTagsOption creates an option for [Client.DeleteRLSPrincipalTags].
+// If tagKeys is empty, all tags stored for principalName are deleted.
 func NewDeleteRLSPrincipalTagsOption(collectionName, principalName string, tagKeys ...string) *deleteRLSPrincipalTagsOption {
 	return &deleteRLSPrincipalTagsOption{
 		collectionName: collectionName,

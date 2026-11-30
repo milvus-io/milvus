@@ -31,7 +31,12 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
-// CreateCollection is the API for create a collection in Milvus.
+// CreateCollection creates a collection in Milvus using the supplied option.
+//
+// Use [NewCreateCollectionOption] for a custom [entity.Schema] (optionally
+// attaching indexes via WithIndexOptions), or [SimpleCreateCollectionOptions]
+// for a quick-setup collection that automatically creates a default index and
+// loads the collection.
 func (c *Client) CreateCollection(ctx context.Context, option CreateCollectionOption, callOptions ...grpc.CallOption) error {
 	// Client-side schema validation: options that expose Validate() get a pre-flight sanity check.
 	if v, ok := option.(interface{ Validate() error }); ok {
@@ -72,6 +77,7 @@ func (c *Client) CreateCollection(ctx context.Context, option CreateCollectionOp
 	return nil
 }
 
+// ListCollections returns the names of all collections in the current database.
 func (c *Client) ListCollections(ctx context.Context, option ListCollectionOption, callOptions ...grpc.CallOption) (collectionNames []string, err error) {
 	req := option.Request()
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -88,6 +94,7 @@ func (c *Client) ListCollections(ctx context.Context, option ListCollectionOptio
 	return collectionNames, err
 }
 
+// DescribeCollection retrieves detailed metadata and schema information for a collection.
 func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollectionOption, callOptions ...grpc.CallOption) (collection *entity.Collection, err error) {
 	req := option.Request()
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -114,6 +121,7 @@ func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollecti
 	return collection, err
 }
 
+// HasCollection reports whether the specified collection exists in the current database.
 func (c *Client) HasCollection(ctx context.Context, option HasCollectionOption, callOptions ...grpc.CallOption) (has bool, err error) {
 	req := option.Request()
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -132,6 +140,7 @@ func (c *Client) HasCollection(ctx context.Context, option HasCollectionOption, 
 	return has, err
 }
 
+// DropCollection permanently removes a collection and evicts its cached metadata.
 func (c *Client) DropCollection(ctx context.Context, option DropCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -152,6 +161,8 @@ func (c *Client) DropCollection(ctx context.Context, option DropCollectionOption
 	return nil
 }
 
+// TruncateCollection deletes all entities from a collection while preserving
+// its schema and indexes.
 func (c *Client) TruncateCollection(ctx context.Context, option TruncateCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -172,6 +183,7 @@ func (c *Client) TruncateCollection(ctx context.Context, option TruncateCollecti
 	return nil
 }
 
+// RenameCollection renames an existing collection in the current database.
 func (c *Client) RenameCollection(ctx context.Context, option RenameCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -197,6 +209,7 @@ func (c *Client) RenameCollection(ctx context.Context, option RenameCollectionOp
 	return nil
 }
 
+// AlterCollectionProperties updates properties (such as TTL or mmap settings) on a collection.
 func (c *Client) AlterCollectionProperties(ctx context.Context, option AlterCollectionPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -214,6 +227,7 @@ func (c *Client) AlterCollectionProperties(ctx context.Context, option AlterColl
 	return nil
 }
 
+// DropCollectionProperties removes the specified property keys from a collection.
 func (c *Client) DropCollectionProperties(ctx context.Context, option DropCollectionPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -231,6 +245,7 @@ func (c *Client) DropCollectionProperties(ctx context.Context, option DropCollec
 	return nil
 }
 
+// AlterCollectionFieldProperty updates properties on a specific field of a collection.
 func (c *Client) AlterCollectionFieldProperty(ctx context.Context, option AlterCollectionFieldPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 	// capture the database before the RPC so a concurrent UseDatabase cannot
@@ -248,6 +263,7 @@ func (c *Client) AlterCollectionFieldProperty(ctx context.Context, option AlterC
 	return nil
 }
 
+// GetCollectionStats returns key-value statistics (such as row_count) for a collection.
 func (c *Client) GetCollectionStats(ctx context.Context, opt GetCollectionOption) (map[string]string, error) {
 	var stats map[string]string
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {

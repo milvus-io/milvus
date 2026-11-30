@@ -633,6 +633,11 @@ func (opt *columnBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvu
 	}, nil
 }
 
+// NewColumnBasedInsertOption creates an option for column-oriented [Client.Insert]
+// and [Client.Upsert] calls on collName. Additional columns and settings can be
+// chained with typed helpers such as WithInt64Column, WithVarcharColumn,
+// WithFloatVectorColumn, WithColumns, WithPartition, WithPartialUpdate, and
+// WithIdempotencyKey.
 func NewColumnBasedInsertOption(collName string, columns ...column.Column) *columnBasedDataOption {
 	return &columnBasedDataOption{
 		columns:  columns,
@@ -649,6 +654,11 @@ type rowBasedDataOption struct {
 	keepAutoIDPk bool
 }
 
+// NewRowBasedInsertOption creates an option for row-oriented [Client.Insert]
+// and [Client.Upsert] calls on collName, where each element in rows is a struct
+// (annotated with `milvus:"name:..."` tags) or map representing one entity.
+// Chain WithPartition, WithPartialUpdate, or WithIdempotencyKey to customize
+// the request.
 func NewRowBasedInsertOption(collName string, rows ...any) *rowBasedDataOption {
 	return &rowBasedDataOption{
 		columnBasedDataOption: &columnBasedDataOption{
@@ -1000,6 +1010,9 @@ func (opt *deleteOption) WithSkipRLS(skip bool) *deleteOption {
 	return opt
 }
 
+// NewDeleteOption creates an option for [Client.Delete] on collectionName.
+// Specify targets by chaining WithInt64IDs, WithStringIDs, or WithExpr
+// (optionally with WithTemplateParam, WithPartition, or WithRLSPrincipal).
 func NewDeleteOption(collectionName string) *deleteOption {
 	return &deleteOption{
 		collectionName: collectionName,

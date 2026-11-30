@@ -28,6 +28,9 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
+// LoadTask tracks an asynchronous [Client.LoadCollection], [Client.LoadPartitions],
+// or [Client.RefreshLoad] operation. Call [LoadTask.Await] to block until the
+// collection or partitions finish loading.
 type LoadTask struct {
 	client         *Client
 	collectionName string
@@ -36,6 +39,7 @@ type LoadTask struct {
 	refresh        bool
 }
 
+// Await polls loading progress until the load reaches 100% or ctx is canceled.
 func (t *LoadTask) Await(ctx context.Context) error {
 	timer := time.NewTimer(t.interval)
 	defer timer.Stop()
@@ -75,6 +79,9 @@ func (t *LoadTask) Await(ctx context.Context) error {
 	}
 }
 
+// LoadCollection loads a collection's data and indexes into query node memory
+// so it can serve search and query requests. Call Await on the returned
+// [LoadTask] to wait until loading finishes.
 func (c *Client) LoadCollection(ctx context.Context, option LoadCollectionOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
 
@@ -98,6 +105,8 @@ func (c *Client) LoadCollection(ctx context.Context, option LoadCollectionOption
 	return task, err
 }
 
+// LoadPartitions loads specific partitions of a collection into memory.
+// Call Await on the returned [LoadTask] to wait until loading finishes.
 func (c *Client) LoadPartitions(ctx context.Context, option LoadPartitionsOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
 
@@ -122,6 +131,8 @@ func (c *Client) LoadPartitions(ctx context.Context, option LoadPartitionsOption
 	return task, err
 }
 
+// GetLoadState returns the current load state (and loading progress percentage
+// while loading) for a collection or its partitions.
 func (c *Client) GetLoadState(ctx context.Context, option GetLoadStateOption, callOptions ...grpc.CallOption) (entity.LoadState, error) {
 	req := option.Request()
 
@@ -151,6 +162,7 @@ func (c *Client) GetLoadState(ctx context.Context, option GetLoadStateOption, ca
 	return state, err
 }
 
+// ReleaseCollection unloads a collection from query node memory to free resources.
 func (c *Client) ReleaseCollection(ctx context.Context, option ReleaseCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 
@@ -161,6 +173,7 @@ func (c *Client) ReleaseCollection(ctx context.Context, option ReleaseCollection
 	})
 }
 
+// ReleasePartitions unloads specific partitions of a collection from query node memory.
 func (c *Client) ReleasePartitions(ctx context.Context, option ReleasePartitionsOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
 
@@ -170,6 +183,9 @@ func (c *Client) ReleasePartitions(ctx context.Context, option ReleasePartitions
 	})
 }
 
+// RefreshLoad triggers a load refresh for a loaded collection (for example, to
+// pick up newly imported segments). Call Await on the returned [LoadTask] to
+// wait until the refresh completes.
 func (c *Client) RefreshLoad(ctx context.Context, option RefreshLoadOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
 	var task LoadTask
@@ -190,6 +206,8 @@ func (c *Client) RefreshLoad(ctx context.Context, option RefreshLoadOption, call
 	return task, err
 }
 
+// FlushTask tracks an asynchronous [Client.Flush] operation.
+// Call [FlushTask.Await] to block until all sealed segments are persisted.
 type FlushTask struct {
 	client             *Client
 	collectionName     string
@@ -200,6 +218,7 @@ type FlushTask struct {
 	interval           time.Duration
 }
 
+// Await polls the server until the flushed segments are persisted or ctx is canceled.
 func (t *FlushTask) Await(ctx context.Context) error {
 	timer := time.NewTimer(t.interval)
 	defer timer.Stop()
@@ -240,6 +259,8 @@ func (t *FlushTask) Await(ctx context.Context) error {
 	}
 }
 
+// GetFlushStats returns the segment IDs, already-flushed segment IDs, flush
+// timestamp, and channel checkpoints reported by the Flush RPC.
 func (t *FlushTask) GetFlushStats() (segIDs []int64, flushSegIDs []int64, flushTs uint64, channelCheckpoints map[string]*msgpb.MsgPosition) {
 	return t.segmentIDs, t.flusheSegIDs, t.flushTs, t.channelCheckpoints
 }
@@ -256,6 +277,8 @@ func flushRetryBackoff(attempt uint) time.Duration {
 	return defaultRetryMaxBackoff
 }
 
+// Flush seals growing segments of a collection and persists inserted data to
+// object storage. Call Await on the returned [FlushTask] to wait for completion.
 func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...grpc.CallOption) (*FlushTask, error) {
 	req := option.Request()
 	collectionName := option.CollectionName()
@@ -289,6 +312,7 @@ func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...g
 	return task, err
 }
 
+// Compact triggers manual compaction on a collection and returns the compaction job ID.
 func (c *Client) Compact(ctx context.Context, option CompactOption, callOptions ...grpc.CallOption) (int64, error) {
 	req := option.Request()
 
@@ -302,6 +326,7 @@ func (c *Client) Compact(ctx context.Context, option CompactOption, callOptions 
 	return jobID, err
 }
 
+// GetCompactionState returns the current execution state of a compaction job.
 func (c *Client) GetCompactionState(ctx context.Context, option GetCompactionStateOption, callOptions ...grpc.CallOption) (entity.CompactionState, error) {
 	req := option.Request()
 

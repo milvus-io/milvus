@@ -50,11 +50,16 @@ func withIdempotencyKey(ctx context.Context, key string) context.Context {
 	return metadata.NewOutgoingContext(ctx, md)
 }
 
+// InsertResult contains the row count and primary keys returned by [Client.Insert].
 type InsertResult struct {
 	InsertCount int64
 	IDs         column.Column
 }
 
+// Insert inserts entities into a collection using a column-based option
+// ([NewColumnBasedInsertOption]) or row-based option ([NewRowBasedInsertOption]).
+// If the local cached collection schema is stale, Insert refreshes the schema
+// and retries automatically.
 func (c *Client) Insert(ctx context.Context, option InsertOption, callOptions ...grpc.CallOption) (InsertResult, error) {
 	startTime := time.Now()
 	collectionName := option.CollectionName()
@@ -107,10 +112,13 @@ func (c *Client) Insert(ctx context.Context, option InsertOption, callOptions ..
 	return result, err
 }
 
+// DeleteResult contains the number of entities deleted by [Client.Delete].
 type DeleteResult struct {
 	DeleteCount int64
 }
 
+// Delete removes entities from a collection matching the primary keys or filter
+// expression configured via [NewDeleteOption].
 func (c *Client) Delete(ctx context.Context, option DeleteOption, callOptions ...grpc.CallOption) (DeleteResult, error) {
 	startTime := time.Now()
 	req, err := option.Request()
@@ -137,6 +145,8 @@ func (c *Client) Delete(ctx context.Context, option DeleteOption, callOptions ..
 	return result, err
 }
 
+// UpsertResult contains the row count, primary keys, and optional conditional
+// match indices returned by [Client.Upsert].
 type UpsertResult struct {
 	UpsertCount int64
 	IDs         column.Column
@@ -145,6 +155,9 @@ type UpsertResult struct {
 	SuccIndex []uint32
 }
 
+// Upsert inserts new entities or updates existing entities with matching primary
+// keys in a collection. Options are constructed with [NewColumnBasedInsertOption]
+// or [NewRowBasedInsertOption] (which both implement [UpsertOption]).
 func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ...grpc.CallOption) (UpsertResult, error) {
 	startTime := time.Now()
 	collectionName := option.CollectionName()

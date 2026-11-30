@@ -32,6 +32,9 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/typeutil"
 )
 
+// Search performs an approximate nearest-neighbor (ANN) vector search on a
+// loaded collection and returns one [ResultSet] per query vector.
+// Configure the request with [NewSearchOption] or [NewSearchByIDsOption].
 func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
 	startTime := time.Now()
 	req, err := option.Request()
@@ -366,6 +369,8 @@ func newEmptyStructArrayColumn(field *entity.Field, selectedSubFields map[string
 	return col, nil
 }
 
+// Query retrieves entities matching a scalar filter expression or primary key
+// set configured via [NewQueryOption].
 func (c *Client) Query(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
 	startTime := time.Now()
 	var resultSet ResultSet
@@ -430,10 +435,16 @@ func (c *Client) parseQueryResult(sch *entity.Schema, outputFields []string, res
 	return resultSet, nil
 }
 
+// Get fetches entities by primary keys. It is a convenience alias for [Client.Query]
+// typically used with NewQueryOption(collection).WithIDs(...).
 func (c *Client) Get(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
 	return c.Query(ctx, option, callOptions...)
 }
 
+// HybridSearch executes multiple ANN sub-searches across vector fields and
+// merges their results using a [Reranker] (such as [NewRRFReranker] or
+// [NewWeightedReranker]) or function chains. Configure the request with
+// [NewHybridSearchOption] and [NewAnnRequest].
 func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
 	startTime := time.Now()
 	req, err := option.HybridRequest()
@@ -470,6 +481,8 @@ func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, ca
 	return resultSets, err
 }
 
+// RunAnalyzer tokenizes input text on the server using the analyzer parameters
+// or collection field analyzer specified by [NewRunAnalyzerOption].
 func (c *Client) RunAnalyzer(ctx context.Context, option RunAnalyzerOption, callOptions ...grpc.CallOption) ([]*entity.AnalyzerResult, error) {
 	startTime := time.Now()
 	req, err := option.Request()
