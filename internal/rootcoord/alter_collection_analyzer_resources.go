@@ -84,6 +84,7 @@ func sameAnalyzerParams(a, b string) bool {
 // Duplicate creates must preserve the functions that select analyzer inputs.
 type analyzerFunctionInput struct {
 	function, declaredField, boundField string
+	position                            int
 }
 
 func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[analyzerFunctionInput]schemapb.FunctionType {
@@ -94,7 +95,7 @@ func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[analyzerFunct
 		}
 		names, ids := fn.GetInputFieldNames(), fn.GetInputFieldIds()
 		for i := range max(len(names), len(ids)) {
-			input := analyzerFunctionInput{function: fn.GetName()}
+			input := analyzerFunctionInput{function: fn.GetName(), position: i}
 			if i < len(names) {
 				input.declaredField = names[i]
 				input.boundField = names[i]
