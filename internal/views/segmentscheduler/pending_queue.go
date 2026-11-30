@@ -11,11 +11,12 @@ import (
 // Distinct callers can therefore cancel their entries independently. A zero
 // read identity denotes work that cannot participate in search batching.
 type SegmentSQTask struct {
-	request *sqRequest
-	index   int
-	SearchPin
-	fifo   *list.Element
-	bucket *list.Element
+	request  *sqRequest
+	index    int
+	timing   stageTiming
+	identity any
+	fifo     *list.Element
+	bucket   *list.Element
 }
 
 // pendingQueue defines the policy boundary. Implementations choose the next

@@ -111,6 +111,26 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* all_search_count,
                               void* cancellation_source);
 
+// Split prepare across a global selection and one finish call per segment.
+typedef enum CSearchPreparePhase {
+    SearchPrepareAll,
+    SearchSelectRefineCandidates,
+    SearchFinishRefineSegment,
+} CSearchPreparePhase;
+
+CStatus
+PrepareSearchResultsPhase(CTraceContext c_trace,
+                          CSearchPlan c_plan,
+                          CPlaceholderGroup c_placeholder_group,
+                          CSearchResult* c_search_results,
+                          int64_t num_segments,
+                          int64_t* slice_nqs,
+                          int64_t num_slices,
+                          int64_t* slice_topKs,
+                          int64_t* all_search_count,
+                          void* cancellation_source,
+                          CSearchPreparePhase phase);
+
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the

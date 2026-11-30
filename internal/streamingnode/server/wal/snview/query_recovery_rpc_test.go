@@ -46,7 +46,7 @@ func TestSNHandler_Phase2RecoveryRPC(t *testing.T) {
 				require.True(t, ok)
 				// Empty growing results exercise the real RPC server and task
 				// provider without needing native segment execution.
-				server := viewquery.NewServer(h, nil)
+				server := viewquery.NewFramework(h, nil, nil)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				result := make(chan error, 1)

@@ -83,6 +83,7 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 	chainName := "scan"
 	outputName := "matches"
 	exportColumns := []string{outputName}
+	staged := false
 	run := func(arguments string, withChain bool) (*internalpb.RetrieveResults, error) {
 		query := &planpb.QueryPlanNode{Limit: queryLimit}
 		p := &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: query}, OutputFieldIds: []int64{100, textFieldID, 1}}
@@ -95,6 +96,33 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data, MvccTimestamp: typeutil.MaxTimestamp, Limit: queryLimit, OutputFieldsId: []int64{100, textFieldID, 1}}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}
 		task := NewQueryTask(ctx, collection, manager, req)
+		if staged {
+			selected := make([]segments.Segment, len(segmentIDs))
+			for i, id := range segmentIDs {
+				selected[i] = manager.Segment.Get(id)
+			}
+			q, err := task.PrepareViewQuery(selected)
+			if err != nil {
+				return nil, err
+			}
+			defer q.Release()
+			for i := range selected {
+				if err = q.Scan(ctx, i); err != nil {
+					return nil, err
+				}
+			}
+			if err = q.Reduce(ctx); err != nil {
+				return nil, err
+			}
+			if q.Output != nil && q.Output.Fields != nil {
+				for i := range q.Output.Fields.Count() {
+					if err = q.Output.Fields.Fetch(ctx, i); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return q.Finish(ctx)
+		}
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err
@@ -125,6 +153,21 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		}
 		t.Fatal("text output field is missing")
 	}
+	t.Run("staged execution matches full task", func(t *testing.T) {
+		queryLimit = 3
+		defer func() { queryLimit = 1; staged = false }()
+		for _, arguments := range []string{"-e timeout", "-e no_matches"} {
+			staged = false
+			want, err := run(arguments, enableScan)
+			require.NoError(t, err)
+			staged = true
+			got, err := run(arguments, enableScan)
+			require.NoError(t, err)
+			// Service time varies across executions.
+			got.CostAggregation.ServiceTime = want.CostAggregation.ServiceTime
+			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+		}
+	})
 	if !enableScan {
 		for _, arrowPath := range []string{"false", "true"} {
 			t.Run("transport_arrow="+arrowPath, func(t *testing.T) {

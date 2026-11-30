@@ -14,12 +14,12 @@ func TestFIFOSegmentQueue(t *testing.T) {
 	old := cfg.SwapTempValue("2")
 	defer cfg.SwapTempValue(old)
 
-	key := SearchPin{identity: 1}
-	other := SearchPin{identity: 2}
-	a := &SegmentSQTask{SearchPin: key}
-	b := &SegmentSQTask{SearchPin: other}
-	c := &SegmentSQTask{SearchPin: key}
-	d := &SegmentSQTask{SearchPin: key}
+	key := 1
+	other := 2
+	a := &SegmentSQTask{identity: key}
+	b := &SegmentSQTask{identity: other}
+	c := &SegmentSQTask{identity: key}
+	d := &SegmentSQTask{identity: key}
 	query := &SegmentSQTask{}
 	q := new(fifoPendingQueue)
 

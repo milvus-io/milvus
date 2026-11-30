@@ -38,6 +38,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// CheckRetrieveFieldBudget checks the original per-RPC estimate against a
+// single limit before independent workers start reading their winning offsets.
+func CheckRetrieveFieldBudget(plan *RetrievePlan, segments []CSegment, counts []int64, limit int64) error {
+	if len(segments) == 0 || len(counts) != len(segments) || plan == nil {
+		return merr.WrapErrServiceInternalMsg("unaligned retrieve budget inputs")
+	}
+	native := make([]C.CSegmentInterface, len(segments))
+	for i, segment := range segments {
+		native[i] = C.CSegmentInterface(segment.RawPointer())
+	}
+	status := C.CheckRetrieveFieldBudget(&native[0], (*C.int64_t)(unsafe.Pointer(&counts[0])), C.int64_t(len(native)), plan.cRetrievePlan, C.int64_t(limit))
+	runtime.KeepAlive(segments)
+	runtime.KeepAlive(plan)
+	return ConsumeCStatusIntoError(&status)
+}
+
 // FillRetrieveFieldsOrdered reads output fields from multiple segments
 // and returns one Arrow RecordBatch in the specified row order.
 // Field averages are checked against maxOutputSize before reading any fields.

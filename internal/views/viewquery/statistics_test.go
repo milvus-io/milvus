@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -22,14 +23,18 @@ func TestStatisticsRPCDelegatesAndPreservesErrors(t *testing.T) {
 			PartitionIds: []int64{10},
 		}
 		var providerErr error
-		provider := mockey.Mock((*snview.SNQueryViewHandler).Statistics).To(func(_ *snview.SNQueryViewHandler, _ context.Context, got *viewpb.StatisticsOnViewRequest) (int64, error) {
-			require.Same(t, req, got)
-			return 7, providerErr
+		provider := mockey.Mock((*snview.SNQueryViewHandler).Acquire).To(func(_ *snview.SNQueryViewHandler, _ context.Context, got viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+			require.Same(t, req.Mvcc, got.MVCC)
+			require.Equal(t, req.PartitionIds, got.PartitionIDs)
+			if providerErr != nil {
+				return nil, providerErr
+			}
+			return segmentscheduler.NewPinnedSegments(nil, 0, 100, got.ShardID.VChannel, nil, nil), nil
 		}).Build()
-		server := viewquery.NewServer(&snview.SNQueryViewHandler{}, nil)
+		server := viewquery.NewFramework(&snview.SNQueryViewHandler{}, nil, nil)
 		result, err := server.StatisticsOnView(t.Context(), req)
 		require.NoError(t, err)
-		require.EqualValues(t, 7, result.GetRowCount())
+		require.EqualValues(t, 0, result.GetRowCount())
 		providerErr = viewerror.NewViewInvalidated("retired")
 		_, err = server.StatisticsOnView(t.Context(), req)
 		require.Same(t, providerErr, err)

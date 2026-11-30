@@ -11,20 +11,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (s *SegmentSQScheduler) observeDepth() {
+func (s *SQScheduler) observeDepth() {
 	s.metrics.PendingSegments.WithLabelValues(s.nodeLabel()).Set(float64(s.queue.len()))
-	s.metrics.ResidentRequests.WithLabelValues(s.nodeLabel()).Set(float64(len(s.requests)))
 }
 
-func (s *SegmentSQScheduler) observeActive() {
+func (s *SQScheduler) observeHandles() {
+	s.metrics.ResidentRequests.WithLabelValues(s.nodeLabel()).Set(float64(len(s.handles)))
+}
+
+func (s *SQScheduler) observeActive() {
 	s.metrics.ActiveSegments.WithLabelValues(s.nodeLabel()).Set(float64(s.pool.active))
 }
 
-func (s *SegmentSQScheduler) observeExit(r *sqRequest, count int, outcome string) {
+func (s *SQScheduler) observeExit(r *sqRequest, count int, outcome string) {
 	if count == 0 {
 		return
 	}
 	wait := time.Since(r.enqueued)
+	r.observation.QueueDuration += time.Duration(count) * wait
 	if r.maxWait == 0 {
 		trace.SpanFromContext(r.ctx).AddEvent("QueryView first segment queue exit", trace.WithAttributes(attribute.Float64("wait_ms", float64(wait)/float64(time.Millisecond)), attribute.String("outcome", outcome)))
 	}
@@ -35,12 +39,11 @@ func (s *SegmentSQScheduler) observeExit(r *sqRequest, count int, outcome string
 	}
 }
 
-func (s *SegmentSQScheduler) observeCompletion(r *sqRequest) {
-	s.metrics.ResidentRequests.WithLabelValues(s.nodeLabel()).Set(float64(len(s.requests)))
+func (s *SQScheduler) observeCompletion(r *sqRequest) {
 	s.metrics.RequestQueueWait.WithLabelValues(s.nodeLabel(), r.op).Observe(float64(r.maxWait) / float64(time.Millisecond))
 }
 
-func (s *SegmentSQScheduler) observeExecution(op string, start time.Time) {
+func (s *SQScheduler) observeExecution(op string, start time.Time) {
 	s.metrics.SegmentExecution.WithLabelValues(s.nodeLabel(), op).Observe(float64(time.Since(start)) / float64(time.Millisecond))
 }
 

@@ -69,6 +69,12 @@ func validateL1FunctionChain(repr *chain.ChainRepr) error {
 }
 
 func (t *SearchTask) applyL1Rerank(reduced *mergeResult, results []*segments.SearchResult, plan *segcore.SearchPlan, prepared *preparedL1FunctionChain) (result *mergeResult, retErr error) {
+	return t.runL1Rerank(reduced, prepared, func() (*chain.DataFrame, error) {
+		return buildL1InputDataFrame(t.ctx, defaultAllocator, reduced, results, plan, prepared.inputPlan)
+	})
+}
+
+func (t *SearchTask) runL1Rerank(reduced *mergeResult, prepared *preparedL1FunctionChain, buildInput func() (*chain.DataFrame, error)) (result *mergeResult, retErr error) {
 	if prepared == nil || prepared.chain == nil {
 		return nil, merr.WrapErrServiceInternalMsg("l1_rerank: prepared L1 function chain is nil")
 	}
@@ -90,14 +96,7 @@ func (t *SearchTask) applyL1Rerank(reduced *mergeResult, results []*segments.Sea
 		return nil, err
 	}
 
-	input, err := buildL1InputDataFrame(
-		t.ctx,
-		defaultAllocator,
-		reduced,
-		results,
-		plan,
-		prepared.inputPlan,
-	)
+	input, err := buildInput()
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +172,24 @@ func buildL1InputDataFrame(
 	plan *segcore.SearchPlan,
 	inputPlan *chain.DataFrameInputPlan,
 ) (*chain.DataFrame, error) {
+	return assembleL1Input(pool, reduced, inputPlan, func() (arrow.Record, error) {
+		inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
+		if err != nil {
+			return nil, merr.Wrap(err, "l1_rerank: encode input plan")
+		}
+		segIndices, segOffsets := flattenL1Sources(reduced.Sources)
+		return fillL1FieldsOrdered(
+			ctx,
+			results,
+			plan,
+			inputPlanBlob,
+			segIndices,
+			segOffsets,
+		)
+	})
+}
+
+func assembleL1Input(pool memory.Allocator, reduced *mergeResult, inputPlan *chain.DataFrameInputPlan, fetch func() (arrow.Record, error)) (*chain.DataFrame, error) {
 	builder := chain.NewDataFrameBuilder()
 	defer builder.Release()
 	builder.SetChunkSizes(reduced.DF.ChunkSizes())
@@ -185,19 +202,7 @@ func buildL1InputDataFrame(
 	}
 
 	if inputPlan != nil && len(inputPlan.Inputs) > 0 {
-		inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
-		if err != nil {
-			return nil, merr.Wrap(err, "l1_rerank: encode input plan")
-		}
-		segIndices, segOffsets := flattenL1Sources(reduced.Sources)
-		record, err := fillL1FieldsOrdered(
-			ctx,
-			results,
-			plan,
-			inputPlanBlob,
-			segIndices,
-			segOffsets,
-		)
+		record, err := fetch()
 		if err != nil {
 			return nil, merr.Wrap(err, "l1_rerank: materialize input fields")
 		}

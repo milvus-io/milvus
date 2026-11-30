@@ -309,6 +309,10 @@ func fetchFieldsProto(
 		}
 	}
 
+	return assembleFetchedFields(segmentResults, merged, ret)
+}
+
+func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults) ([]any, error) {
 	for _, r := range segmentResults {
 		if r != nil && len(r.GetFieldsData()) != 0 {
 			ret.FieldsData = typeutil.PrepareResultFieldData(r.GetFieldsData(), int64(len(merged.Selections)))

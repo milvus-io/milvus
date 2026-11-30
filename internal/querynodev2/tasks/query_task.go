@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/materialize"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -178,20 +179,11 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 	}
 	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "QueryTask")
 
-	retrievePlan, err := t.collection.NewRetrievePlan(t.req)
+	retrievePlan, err := t.prepareRetrieve()
 	if err != nil {
 		return err
 	}
 	defer retrievePlan.Delete()
-	if t.queryChain != nil {
-		if err = retrievePlan.EnableCandidateMode(); err != nil {
-			return err
-		}
-	}
-	resultCount := retrieveTakeForOutputResultCount(t.req.GetReq(), t.plan)
-	takeAllowed := requestAllowsTakeForOutput(resultCount)
-	retrievePlan.SetTakeForOutputAllowed(takeAllowed)
-
 	var results []segments.RetrieveSegmentResult
 	var pinnedSegments []segments.Segment
 	// A materialize task's segments take the Arrow path, its reply's format.
@@ -217,6 +209,30 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 		return err
 	}
 
+	return t.reduceRetrieved(results, retrievePlan, tr)
+}
+
+func (t *QueryTask) prepareRetrieve() (*segcore.RetrievePlan, error) {
+	retrievePlan, err := t.collection.NewRetrievePlan(t.req)
+	if err != nil {
+		return nil, err
+	}
+
+	if t.queryChain != nil {
+		if err = retrievePlan.EnableCandidateMode(); err != nil {
+			retrievePlan.Delete()
+			return nil, err
+		}
+	}
+	resultCount := retrieveTakeForOutputResultCount(t.req.GetReq(), t.plan)
+	takeAllowed := requestAllowsTakeForOutput(resultCount)
+	retrievePlan.SetTakeForOutputAllowed(takeAllowed)
+
+	return retrievePlan, nil
+}
+
+func (t *QueryTask) reduceRetrieved(results []segments.RetrieveSegmentResult, retrievePlan *segcore.RetrievePlan, tr *timerecord.TimeRecorder) error {
+	var err error
 	beforeReduce := time.Now()
 
 	reduceResults := make([]*segcorepb.RetrieveResults, 0, len(results))
@@ -259,6 +275,10 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 		return err
 	}
 
+	return t.finishRetrieve(reducedResult, arrowSelection, querySegments, retrievePlan, tr)
+}
+
+func (t *QueryTask) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSelection *queryutil.ArrowSelection, querySegments []segments.Segment, retrievePlan *segcore.RetrievePlan, tr *timerecord.TimeRecorder) error {
 	relatedDataSize := lo.Reduce(querySegments, func(acc int64, seg segments.Segment, _ int) int64 {
 		return acc + segments.GetSegmentRelatedDataSize(seg)
 	}, 0)
