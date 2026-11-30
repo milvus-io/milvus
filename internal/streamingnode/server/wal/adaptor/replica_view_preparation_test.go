@@ -553,6 +553,60 @@ func TestRecoveredPreparingWaitsBeforeFirstSnapshot(t *testing.T) {
 	t.Fatal("certified recovered Preparing missing from first snapshot")
 }
 
+func TestRecoveredPreparingFailureUnblocksReplicaSnapshot(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	failed := proto.CloneOf(f.template)
+	failed.Meta.RequiredStreamingVersion = 10
+	serving := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, ctx context.Context, _ string, _ int64) error {
+		close(entered)
+		<-ctx.Done()
+		close(canceled)
+		return nil // The catalog save can succeed concurrently with cancellation.
+	}).Build().UnPatch()
+	f.control.seed("p", []*viewpb.QueryViewOfShard{failed, serving})
+	select {
+	case <-entered:
+	case <-f.ctx.Done():
+		t.Fatal("assignment publication did not start")
+	}
+	_, _, err := f.control.publisher.Subscribe(2)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	f.local.OnUnrecoverable()
+	select {
+	case <-canceled:
+	case <-f.ctx.Done():
+		t.Fatal("failed preparation left assignment publication pending")
+	}
+	f.control.wg.Wait() // Include the late successful return from WaitForAssignments.
+
+	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	states := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
+	for _, v := range snapshot.QueryViews {
+		states[viewKey(v)] = v.Meta.State
+	}
+	require.Equal(t, map[qviews.QueryViewKey]viewpb.QueryViewState{
+		f.key: viewpb.QueryViewState_QueryViewStateDown,
+		f.v1:  viewpb.QueryViewState_QueryViewStateUp,
+	}, states)
+	f.checkDurableViews(f.v1)
+
+	// The other view can still collect both votes on this channel.
+	f.key, f.template = f.v1, serving
+	f.template.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	f.reports = f.push(qviews.QueryViewStateDown)
+	sub.Report(&streamingpb.WALQueryViewReport{
+		View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
+		LocalState: viewpb.QueryViewState_QueryViewStateDown,
+	})
+	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateDown)
+	f.expectReport(qviews.QueryViewStateDown)
+}
+
 func TestRecoveredUpRequiresChannelLocalCommit(t *testing.T) {
 	f := newReplicaPreparationTest(t)
 	committed := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
