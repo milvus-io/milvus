@@ -181,7 +181,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 	// Mock newSnapshotMeta
 	smMeta := &snapshot.SnapshotMeta{}
 
-	// Mock newIndexMeta
+	// Supply task records for explicit file resolution.
 	idxMeta := &index.IndexMeta{SegmentBuildInfo: index.NewSegmentIndexBuildInfo()}
 
 	// Create meta
@@ -224,6 +224,9 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 		NodeID:       502,
 		IndexState:   commonpb.IndexState_Finished,
 	}
+	idxMeta.SegmentBuildInfo.Add(segIdx1)
+	idxMeta.SegmentBuildInfo.Add(segIdx2)
+
 	idxMeta.SegmentBuildInfo.Add(segIdx1)
 	idxMeta.SegmentBuildInfo.Add(segIdx2)
 
