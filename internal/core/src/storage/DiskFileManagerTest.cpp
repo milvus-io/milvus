@@ -1522,8 +1522,8 @@ TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
         }
         auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
         data->FillFieldData(&row, 1);
-        storage::InsertData insert(
-            std::make_shared<storage::PayloadReader>(data));
+        auto payload_reader = std::make_shared<storage::PayloadReader>(data);
+        storage::InsertData insert(payload_reader);
         insert.SetFieldDataMeta(field_meta);
         insert.SetTimestamps(0, 100);
         auto bytes = insert.Serialize(storage::StorageType::Remote);
