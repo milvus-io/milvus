@@ -357,6 +357,8 @@ func TestValidateAnalyzerNativeTransport(t *testing.T) {
 }
 
 func TestAnalyzerPreparationErrorClassification(t *testing.T) {
+	const params = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"dictionary","file_name":"dictionary.txt"}}]}`
+	req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{{Params: params}}}
 	cases := []struct {
 		name string
 		err  error
@@ -377,7 +379,7 @@ func TestAnalyzerPreparationErrorClassification(t *testing.T) {
 				return nil, nil
 			}).Build()
 			handler := NewHandlerService(nil)
-			resp, validateErr := handler.ValidateAnalyzer(t.Context(), &streamingpb.StreamingNodeValidateAnalyzerRequest{})
+			resp, validateErr := handler.ValidateAnalyzer(t.Context(), req)
 			require.NoError(t, validateErr)
 			want := merr.Status(tc.err)
 			require.True(t, proto.Equal(want, resp.GetStatus()))
