@@ -2109,9 +2109,14 @@ func buildJSONValueCache(fieldMap map[string]*schemapb.FieldData, orderByFields 
 		}
 		cacheKey := orderBy.FieldName + "\x00" + orderBy.JSONPath
 		jsonData := field.GetScalars().GetJsonData().GetData()
+		validData := typeutil.GetFieldDataValidData(field)
 		// Use a map for sparse storage - only cache values for indices we need
 		values := make(map[int]gjson.Result, len(indices))
 		for _, idx := range indices {
+			// A NULL document has a NULL sort key for every path.
+			if idx < len(validData) && !validData[idx] {
+				continue
+			}
 			if idx < len(jsonData) {
 				values[idx] = extractJSONValue(jsonData[idx], orderBy.JSONPath)
 			}
@@ -2279,9 +2284,6 @@ func compareNulls(validData []bool, i, j int, nullsFirst bool) (int, bool) {
 // It returns the final order comparison after applying ASC/DESC to non-null values.
 func compareOrderByField(field *schemapb.FieldData, orderBy OrderByField, idxI, idxJ int, cache jsonValueCache) (int, error) {
 	if orderBy.JSONPath != "" && field.GetType() == schemapb.DataType_JSON {
-		if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), idxI, idxJ, orderBy.NullsFirst); handled {
-			return cmp, nil
-		}
 		valI := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxI)
 		valJ := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxJ)
 		cmp := compareJSONValues(valI, valJ, orderBy.NullsFirst)
