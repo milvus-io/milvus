@@ -7324,7 +7324,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
+		mp.EXPECT().GetImportProgress(mock.Anything, mock.MatchedBy(func(req *internalpb.GetImportProgressRequest) bool { return req.GetRequireLiveCollection() })).Return(&internalpb.GetImportProgressResponse{
 			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
 		}, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
@@ -7497,7 +7497,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
+		mp.EXPECT().GetImportProgress(mock.Anything, mock.MatchedBy(func(req *internalpb.GetImportProgressRequest) bool { return req.GetRequireLiveCollection() })).Return(&internalpb.GetImportProgressResponse{
 			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
 		}, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)

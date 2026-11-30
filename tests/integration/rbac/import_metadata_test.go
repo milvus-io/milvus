@@ -129,6 +129,24 @@ func (s *importMetadataSuite) TestResourceAuthorization() {
 	grant("import_b", milvuspb.OperatePrivilegeType_Grant)
 	checkProgress(jobs["import_b"], false)
 	checkList("import_b", 0)
+
+	// A retained job is readable with instance-wide Import. Revoke the
+	// actual V2 group grant to ensure that access follows the current policy.
+	retained, err := client.GetImportState(root, &milvuspb.GetImportStateRequest{Task: jobs["import_b"]})
+	s.Require().NoError(err)
+	s.Require().NoError(merr.Error(retained.GetStatus()))
+	s.Equal(commonpb.ImportState_ImportFailed, retained.GetState())
+	globalRW := &milvuspb.OperatePrivilegeV2Request{
+		Role:    &milvuspb.RoleEntity{Name: "import_role"},
+		Grantor: &milvuspb.GrantorEntity{User: &milvuspb.UserEntity{Name: "root"}, Privilege: &milvuspb.PrivilegeEntity{Name: "CollectionReadWrite"}},
+		DbName:  "*", CollectionName: "*", Type: milvuspb.OperatePrivilegeType_Grant,
+	}
+	mustStatus(client.OperatePrivilegeV2(root, globalRW))
+	checkProgress(jobs["import_b"], true)
+	checkProgress(123456789, false)
+	globalRW.Type = milvuspb.OperatePrivilegeType_Revoke
+	mustStatus(client.OperatePrivilegeV2(root, globalRW))
+	checkProgress(jobs["import_b"], false)
 }
 
 func TestImportMetadataAuthorization(t *testing.T) {

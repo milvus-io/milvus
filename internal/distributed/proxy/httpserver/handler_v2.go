@@ -4218,7 +4218,7 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 
 func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
-	response, err := h.getImportProgress(ctx, c, dbName, jobIDGetter.GetJobID())
+	response, err := h.getImportProgress(ctx, c, &internalpb.GetImportProgressRequest{DbName: dbName, JobID: jobIDGetter.GetJobID()})
 	if err != nil {
 		return response, err
 	}
@@ -4260,11 +4260,7 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 	return response, nil
 }
 
-func (h *HandlersV2) getImportProgress(ctx context.Context, c *gin.Context, dbName string, jobID string) (*internalpb.GetImportProgressResponse, error) {
-	req := &internalpb.GetImportProgressRequest{
-		DbName: dbName,
-		JobID:  jobID,
-	}
+func (h *HandlersV2) getImportProgress(ctx context.Context, c *gin.Context, req *internalpb.GetImportProgressRequest) (*internalpb.GetImportProgressResponse, error) {
 	c.Set(ContextRequest, req)
 
 	resp, err := h.wrapperProxy(ctx, c, req, false, true, "/milvus.proto.milvus.MilvusService/GetImportProgress", func(reqCtx context.Context, req any) (interface{}, error) {
@@ -4286,8 +4282,9 @@ func (h *HandlersV2) checkImportJobAuth(ctx context.Context, c *gin.Context, dbN
 		return nil
 	}
 
-	// Proxy checks Import on the job's actual resource before returning progress.
-	_, err := h.getImportProgress(ctx, c, dbName, jobID)
+	_, err := h.getImportProgress(ctx, c, &internalpb.GetImportProgressRequest{
+		DbName: dbName, JobID: jobID, RequireLiveCollection: true,
+	})
 	return err
 }
 
