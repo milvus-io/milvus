@@ -400,6 +400,20 @@ func TestImportFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 			cipher:         &writerContextCipher{key: []byte("ordinary")},
 			wantReasonPart: "ResolveImportEZ",
 		},
+		{
+			name:           "missing cipher plugin for encrypted backup with encrypted target",
+			options:        backupContextOptions(),
+			props:          []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+			cipher:         nil,
+			wantReasonPart: "cipher plugin is unavailable for encrypted backup",
+		},
+		{
+			name:           "missing cipher plugin for encrypted backup with plaintext target",
+			options:        backupContextOptions(),
+			props:          nil,
+			cipher:         nil,
+			wantReasonPart: "cipher plugin is unavailable for encrypted backup",
+		},
 	}
 
 	for _, stage := range backupDispatchStages {
@@ -409,7 +423,7 @@ func TestImportFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 					job := preImportWriterContextJob(stage.version)
 					job.Options = tc.options
 					job.Schema.Properties = tc.props
-					patch := mockey.Mock(hookutil.GetCipher).Return(tc.cipher).Build()
+					patch := mockey.Mock(hookutil.GetCipher).To(func() hook.Cipher { return tc.cipher }).Build()
 					t.Cleanup(func() { patch.UnPatch() })
 					task, im := stage.newTask(t, job)
 					cluster := session.NewMockCluster(t)
@@ -448,7 +462,7 @@ func TestImportFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 					State: datapb.ImportTaskStateV2_Pending, RunId: 1, FileIds: []int64{41},
 				}, im, mt, nil)
 				require.NoError(t, im.AddTask(context.Background(), task))
-				patch := mockey.Mock(hookutil.GetCipher).Return(tc.cipher).Build()
+				patch := mockey.Mock(hookutil.GetCipher).To(func() hook.Cipher { return tc.cipher }).Build()
 				t.Cleanup(func() { patch.UnPatch() })
 				cluster := session.NewMockCluster(t)
 

@@ -96,7 +96,7 @@ func TestBackupSourcePluginContext(t *testing.T) {
 		{"invalid base64 artifact", "!", importResolverCipher{}, merr.ErrParameterInvalid},
 		{"invalid json artifact", base64.StdEncoding.EncodeToString([]byte("not-json")), importResolverCipher{}, merr.ErrParameterInvalid},
 		{"non-positive ez_id artifact", base64.StdEncoding.EncodeToString([]byte(`{"ez_id":0}`)), importResolverCipher{}, merr.ErrParameterInvalid},
-		{"missing cipher", validArtifact, nil, merr.ErrServiceUnavailable},
+		{"missing cipher", validArtifact, nil, merr.ErrOperationNotSupported},
 		{"cipher without resolver", validArtifact, testCipher{}, merr.ErrServiceUnimplemented},
 		{"empty resolved keyset", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
 			return 17, nil, nil
@@ -126,6 +126,8 @@ func TestBackupSourcePluginContext(t *testing.T) {
 			require.ErrorIs(t, err, tc.err)
 			if tc.cipher == nil {
 				require.ErrorIs(t, err, errCipherPluginMissing)
+				require.False(t, merr.IsRetryableErr(err))
+				require.False(t, merr.IsCanceledOrTimeout(err))
 			}
 			if tc.name == "deadline exceeded maps to service unavailable" {
 				require.ErrorIs(t, err, context.DeadlineExceeded)

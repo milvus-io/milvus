@@ -471,7 +471,7 @@ using ::testing::AtLeast;
 using ::testing::Return;
 using ::testing::StrictMock;
 
-class OrdinaryCipher : public plugin::ICipherPlugin {
+class ImportCipher : public plugin::ICipherPlugin {
  public:
     std::string
     getPluginName() const override {
@@ -489,10 +489,6 @@ class OrdinaryCipher : public plugin::ICipherPlugin {
                 GetDecryptor,
                 (int64_t, int64_t, const std::string&),
                 (const, override));
-};
-
-class ImportCipher : public OrdinaryCipher {
- public:
     MOCK_METHOD(EncryptorResult,
                 GetEncryptorForKeyset,
                 (int64_t, int64_t, const std::string&),
@@ -647,20 +643,6 @@ TEST_F(CPackedImportTest, DecryptsStatelessWithBoundKeysetAndFallsBack) {
     EXPECT_EQ(retriever->GetKey(
                   milvus::storage::EncodeKeyMetadata(18, 23, "wrapped")),
               "fallback-file-key");
-
-    // Default ICipherPlugin::GetDecryptorForKeyset falls back to GetDecryptor.
-    auto ordinary = std::make_shared<StrictMock<OrdinaryCipher>>();
-    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(
-        ordinary);
-    auto ordinary_key = std::make_shared<StrictMock<ParquetFileKey>>();
-    EXPECT_CALL(*ordinary, GetDecryptor(17, 23, "wrapped"))
-        .WillOnce(Return(ordinary_key));
-    EXPECT_CALL(*ordinary_key, GetKey()).WillOnce(Return("ordinary-file-key"));
-    auto ordinary_props = milvus::storage::GetReaderProperties(&source);
-    EXPECT_EQ(
-        ordinary_props.file_decryption_properties()->key_retriever()->GetKey(
-            milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
-        "ordinary-file-key");
 }
 
 TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
@@ -704,7 +686,7 @@ TEST_F(CPackedImportTest, PluginContextUpdateExceptionsReturnStatus) {
         EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
         EXPECT_FALSE(CheckStatus(status));
     }
-    auto cipher = std::make_shared<StrictMock<OrdinaryCipher>>();
+    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
     CPluginContext context{17, 23, "dGFyZ2V0"};
 
@@ -744,19 +726,15 @@ TEST_F(CPackedImportTest, FileImportUsesEncryptedLegacyTarget) {
     };
     expect_rejected(open(&target), milvus::ErrorCode::Unsupported);
 
-    auto cipher = std::make_shared<StrictMock<OrdinaryCipher>>();
+    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
     CPluginContext missing_key{17, 45, ""};
     expect_rejected(open(&missing_key), milvus::ErrorCode::InvalidParameter);
 
     auto key = std::make_shared<StrictMock<ParquetFileKey>>();
     EXPECT_CALL(*key, GetKey()).WillRepeatedly(Return(std::string(32, 'k')));
-    {
-        ::testing::InSequence ordered;
-        EXPECT_CALL(*cipher, Update(17, 45, "dGFyZ2V0"));
-        EXPECT_CALL(*cipher, GetEncryptor(17, 45))
-            .WillOnce(Return(EncryptorResult{key, "wrapped-target"}));
-    }
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 45, "dGFyZ2V0"))
+        .WillOnce(Return(EncryptorResult{key, "wrapped-target"}));
     ASSERT_TRUE(CheckStatus(open(&target)));
     ASSERT_TRUE(CheckStatus(CloseWriter(writer)));
     writer = nullptr;

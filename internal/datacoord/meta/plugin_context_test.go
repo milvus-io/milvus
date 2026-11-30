@@ -85,4 +85,20 @@ func TestWrapPluginContextImportV2AndV3(t *testing.T) {
 	err := WrapPluginContext(23, props, &datapb.CompactionPlan{})
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	require.True(t, merr.IsRetryableErr(err))
+
+	// Missing cipher plugin for an encrypted backup (non-empty ezk) must fail fast
+	// with non-retryable ErrOperationNotSupported across all source-reading requests.
+	restoreNil := hookutil.SetTestCipher(nil)
+	defer restoreNil()
+	for _, req := range []struct {
+		name string
+		err  error
+	}{
+		{"PreImportRequest", WrapPluginContext(23, props, &datapb.PreImportRequest{Options: options})},
+		{"ImportRequest", WrapPluginContext(23, props, &datapb.ImportRequest{Options: options})},
+		{"ReshardTaskRequest", WrapPluginContext(23, props, &datapb.ReshardTaskRequest{Plan: &importv3pb.ReshardTaskPlan{Options: options}})},
+	} {
+		require.ErrorIs(t, req.err, merr.ErrOperationNotSupported, req.name)
+		require.False(t, merr.IsRetryableErr(req.err), req.name)
+	}
 }

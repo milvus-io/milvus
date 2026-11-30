@@ -72,10 +72,33 @@ class RecordingCipherPlugin : public plugin::ICipherPlugin {
         return nullptr;
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t collection_id,
+                          const std::string& key) override {
+        keyset_encryptor_count++;
+        keyset_ez_id = ez_id;
+        keyset_collection_id = collection_id;
+        keyset_key = key;
+        return {encryptor, "fixture-edek"};
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t,
+                          int64_t,
+                          const std::string&,
+                          const std::string&) const override {
+        return nullptr;
+    }
+
     int update_count = 0;
     int64_t updated_ez_id = 0;
     int64_t updated_collection_id = 0;
     std::string updated_key;
+    int keyset_encryptor_count = 0;
+    int64_t keyset_ez_id = 0;
+    int64_t keyset_collection_id = 0;
+    std::string keyset_key;
     std::shared_ptr<plugin::IEncryptor> encryptor;
 };
 
@@ -217,7 +240,7 @@ TEST(CipherPluginContextTest, WriterPreservesBinaryKeysAcrossStringBoundary) {
         EXPECT_CALL(*encryptor, GetKey()).WillOnce(testing::Return(key));
 
         CPluginContext context{17, 23, "ez-key"};
-        auto previous_updates = cipher->update_count;
+        auto previous_keyset_calls = cipher->keyset_encryptor_count;
         char* encoded_key = nullptr;
         char* metadata = nullptr;
         auto status = GetEncParams(&context, &encoded_key, &metadata);
@@ -233,7 +256,11 @@ TEST(CipherPluginContextTest, WriterPreservesBinaryKeysAcrossStringBoundary) {
         ASSERT_NE(metadata, nullptr);
         EXPECT_EQ(arrow::util::base64_decode(encoded_key), key);
         EXPECT_STREQ(metadata, "17_23_fixture-edek");
-        EXPECT_EQ(cipher->update_count, previous_updates + 1);
+        EXPECT_EQ(cipher->keyset_encryptor_count, previous_keyset_calls + 1);
+        EXPECT_EQ(cipher->keyset_ez_id, 17);
+        EXPECT_EQ(cipher->keyset_collection_id, 23);
+        EXPECT_EQ(cipher->keyset_key, "ez-key");
+        EXPECT_EQ(cipher->update_count, 0);
     }
 }
 
