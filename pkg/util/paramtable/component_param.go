@@ -6850,6 +6850,7 @@ type dataCoordConfig struct {
 	IndexStorePathVersion               ParamItem `refreshable:"true"`
 	WriteSegmentIndexToManifest         ParamItem `refreshable:"false"`
 	SegmentIndexManifestLoadConcurrency ParamItem `refreshable:"false"`
+	ManifestIndexBackfillEnabled        ParamItem `refreshable:"false"`
 	ManifestIndexBackfillInterval       ParamItem `refreshable:"true"`
 	ManifestIndexBackfillBatchSize      ParamItem `refreshable:"true"`
 	ManifestIndexBackfillConcurrency    ParamItem `refreshable:"true"`
@@ -7677,8 +7678,8 @@ Layout 1 is additionally gated on no QueryNode still reporting an older release 
 		Key:          "dataCoord.index.writeSegmentIndexToManifest",
 		Version:      "3.0.0",
 		DefaultValue: "true",
-		Doc: `Publish completed StorageV3 indexes as SegmentInfo summaries and keep their file lists in segment manifests. This setting also enables background migration of eligible finished StorageV3 catalog rows. Requires Loon FFI.
-New StorageV3 tasks select path version 2 under the segment's _index directory. Tasks keep the layout selected at creation across restarts. Disabling publication stops forward migration and directs new tasks to etcd. Existing summaries remain readable.
+		Doc: `Publish new StorageV3 index builds as SegmentInfo summaries and keep their file lists in segment manifests. Requires Loon FFI.
+New StorageV3 tasks select path version 2 under the segment's _index directory. Tasks keep the layout selected at creation across restarts. Disabling publication directs new tasks to etcd. Existing summaries remain readable.
 Keep the switch disabled during a mixed-binary rollout. Enable it after upgrading all coordinators, DataNodes and QueryNodes. StorageV1/V2 and historical local files that require relocation remain catalog-backed.`,
 		Export: true,
 	}
@@ -7695,6 +7696,16 @@ Keep the switch disabled during a mixed-binary rollout. Enable it after upgradin
 		Export: true,
 	}
 	p.SegmentIndexManifestLoadConcurrency.Init(base.mgr)
+
+	p.ManifestIndexBackfillEnabled = ParamItem{
+		Key:          "dataCoord.index.manifestIndexBackfill.enabled",
+		Version:      "3.0.1",
+		DefaultValue: "false",
+		Doc: `Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Takes effect on DataCoord restart and requires effective dataCoord.index.writeSegmentIndexToManifest.
+Migrated indexes remain readable when backfill is disabled. Historical local artifacts that require file relocation remain catalog-backed.`,
+		Export: true,
+	}
+	p.ManifestIndexBackfillEnabled.Init(base.mgr)
 
 	p.ManifestIndexBackfillInterval = ParamItem{
 		Key:          "dataCoord.index.manifestIndexBackfill.interval",

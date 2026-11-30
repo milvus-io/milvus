@@ -86,7 +86,7 @@ func NewManifestIndexBackfillInspector(ctx context.Context, mt *meta.Meta, im *I
 	}
 }
 
-// Start runs forward migration under the manifest publication switch.
+// Start runs forward migration when backfill and manifest publication are enabled.
 func (i *ManifestIndexBackfillInspector) Start() {
 	if !manifestIndexBackfillActive() {
 		return
@@ -108,8 +108,8 @@ func (i *ManifestIndexBackfillInspector) backfillLoop(ctx context.Context) {
 	runManifestIndexMigrationLoop(ctx, i.indexMeta.manifestIndexBackfillNotify, manifestIndexBackfillInterval, i.runOnce)
 }
 
-// Both migration directions scan on startup, retry while work remains, and
-// wait for record notifications once their completion checks pass.
+// The inspector scans on startup, retries while work remains, and waits for
+// record notifications once the backlog is empty.
 func runManifestIndexMigrationLoop(ctx context.Context, updates <-chan struct{}, interval func() time.Duration, runOnce func(context.Context) bool) {
 	timer := time.NewTimer(interval())
 	timer.Stop()
@@ -448,7 +448,7 @@ func (i *ManifestIndexBackfillInspector) reportPending(ctx context.Context, pend
 }
 
 func manifestIndexBackfillActive() bool {
-	return WriteSegmentIndexToManifest()
+	return WriteSegmentIndexToManifest() && Params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool()
 }
 
 func manifestIndexBackfillInterval() time.Duration {

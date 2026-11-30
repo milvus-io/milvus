@@ -9,17 +9,31 @@ represented by an existing SegmentIndex row or a SegmentInfo summary. The file
 list for a summary with artifacts lives in the associated manifest revision.
 A segment may have both representations for different builds during migration.
 
-`dataCoord.index.writeSegmentIndexToManifest` selects the publication layout
-for new StorageV3 tasks and enables forward migration. It requires Loon FFI and
-takes effect on startup. An in-flight task keeps its persisted layout.
-Turning the switch off stops forward migration and sends new builds to etcd.
-Existing summaries stay readable. StorageV1/V2 and L0 retain their catalog
-paths.
+`dataCoord.index.writeSegmentIndexToManifest` defaults to true and selects
+manifest publication and path version 2 for new StorageV3 tasks when Loon FFI
+is enabled. An in-flight task keeps its persisted layout. StorageV1/V2 and L0
+retain their catalog paths.
 
-During a mixed-binary rollout, set the switch to false and upgrade every
-coordinator, DataNode and QueryNode before enabling migration. Disabling the
-switch does not recreate catalog rows for completed summaries. Released
-upgrade sources store their completed indexes in catalog rows.
+`dataCoord.index.manifestIndexBackfill.enabled` defaults to false and controls
+forward migration of historical finished StorageV3 catalog rows. DataCoord
+runs the inspector only when this setting and effective manifest publication
+are both enabled. Both settings take effect on DataCoord restart.
+
+| Manifest writes | Backfill | New StorageV3 tasks | Historical catalog rows |
+| --- | --- | --- | --- |
+| false | false | Catalog layout | Remain catalog-backed |
+| false | true | Catalog layout | Remain catalog-backed |
+| true | false | Manifest layout | Remain catalog-backed |
+| true | true | Manifest layout | Eligible rows migrate |
+
+The table assumes Loon FFI is enabled. Readers continue to use existing
+summaries in every configuration.
+
+During a mixed-binary rollout, disable manifest writes and upgrade every
+coordinator, DataNode and QueryNode before enabling manifest writes or backfill.
+Already migrated rows remain represented by summaries. Reverse migration and
+the `manifestIndexRollback.*` settings are removed. Released upgrade sources
+store their completed indexes in catalog rows.
 
 ## Forward migration
 
@@ -144,7 +158,8 @@ and artifacts. No new replicated side effect or WAL message is introduced.
 
 ## Validation
 
-Exercise restart with manifest index reads disabled, mixed catalog and summary
+Exercise the four write and backfill switch combinations, restart with both
+switches disabled, mixed catalog and summary
 reads and snapshots, a switch change with in-flight builds and copy tasks,
 atomic catalog failure and retry, source artifact retention during and after
 migration, and data replacement and index deletion races. Use the matching

@@ -127,21 +127,18 @@ func TestCopyResultKeepsImportProtectionThroughIndexInstall(t *testing.T) {
 	ctx := context.Background()
 	m, _, copies, task, result, _ := copyPublicationFixture(t)
 	gc := &GarbageCollector{Meta: m, Option: GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)}}
-	var original func(context.Context, *datapb.CopySegmentResult, copysegment.CopySegmentTask, *meta.Meta, *index.IndexMeta, copysegment.CopySegmentMeta, map[int64]int64, *[]*datapb.SegmentIndexSummary) error
-	patch := mockey.Mock(copysegment.SyncVectorScalarIndexesForTest).Origin(&original).To(func(ctx context.Context, result *datapb.CopySegmentResult,
-		task copysegment.CopySegmentTask, m *meta.Meta, im *index.IndexMeta, copies copysegment.CopySegmentMeta, published map[int64]int64, summaries *[]*datapb.SegmentIndexSummary,
-	) error {
+	require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+	// Inspect the target after the real vector/scalar installer returns,
+	// before finalization publishes the summaries and clears import protection.
+	patch := mockey.Mock(copysegment.SyncJSONKeyIndexesForTest).When(func(ctx context.Context, _ *datapb.CopySegmentResult,
+		_ copysegment.CopySegmentTask, m *meta.Meta, _ copysegment.CopySegmentMeta,
+	) bool {
 		segment := m.GetSegment(ctx, meta.RestartSegID)
 		require.True(t, segment.GetIsImporting())
 		require.Equal(t, commonpb.SegmentState_Importing, segment.GetState())
-		// Import protection applies both before any build exists and after a
-		// partial installation, whose manifest base has not yet been published.
-		check := gc.newIndexFileReclaimChecker(ctx)
-		require.False(t, check("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
-		require.NoError(t, original(ctx, result, task, m, im, copies, published, summaries))
 		require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 		require.False(t, m.GetSegmentManifestLocks().TryLock(meta.RestartSegID), "migration must wait until target finalization")
-		return nil
+		return false
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, m, m.IndexCatalog.(*index.IndexMeta)))
@@ -181,11 +178,9 @@ func TestCopyResultEtcdFinalizationWakesBackfill(t *testing.T) {
 	task.(*copysegment.Task).Task.Load().IndexWriteToManifest = proto.Bool(false)
 	result.SegmentResults[0].ManifestIndexBuildIds = nil
 	result.SegmentResults[0].IndexInfos[meta.RestartBuildID].IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-	var original func(context.Context, *datapb.CopySegmentResult, copysegment.CopySegmentTask, *meta.Meta, *index.IndexMeta, copysegment.CopySegmentMeta, map[int64]int64, *[]*datapb.SegmentIndexSummary) error
-	patch := mockey.Mock(copysegment.SyncVectorScalarIndexesForTest).Origin(&original).To(func(ctx context.Context, result *datapb.CopySegmentResult,
-		task copysegment.CopySegmentTask, m *meta.Meta, im *index.IndexMeta, copies copysegment.CopySegmentMeta, published map[int64]int64, summaries *[]*datapb.SegmentIndexSummary,
-	) error {
-		require.NoError(t, original(ctx, result, task, m, im, copies, published, summaries))
+	patch := mockey.Mock(copysegment.SyncJSONKeyIndexesForTest).When(func(ctx context.Context, _ *datapb.CopySegmentResult,
+		_ copysegment.CopySegmentTask, m *meta.Meta, _ copysegment.CopySegmentMeta,
+	) bool {
 		select {
 		case <-m.IndexCatalog.(*index.IndexMeta).ManifestIndexBackfillNotifyForTest():
 		default:
@@ -194,10 +189,11 @@ func TestCopyResultEtcdFinalizationWakesBackfill(t *testing.T) {
 		work, pending := index.NewMigrationBackfillInspector(ctx, m).ScanForTest(ctx)
 		require.Empty(t, work)
 		require.Zero(t, pending, "an importing target must not be migrated")
-		return nil
+		return false
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, m, m.IndexCatalog.(*index.IndexMeta)))
+	require.Equal(t, 1, patch.Times())
 	select {
 	case <-m.IndexCatalog.(*index.IndexMeta).ManifestIndexBackfillNotifyForTest():
 	default:

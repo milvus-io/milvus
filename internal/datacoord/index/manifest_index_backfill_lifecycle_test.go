@@ -187,6 +187,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
 			meta.WithSegmentIndexManifestWrites(t, true)
+			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 			var original func(*meta.Meta, context.Context, *packed.ManifestIOContext, string, meta.SegmentManifestCommit) (packed.ManifestUpdateResult, error)
 			inject := true
 			patch := mockey.Mock(meta.CommitManifestMutationForTest).Origin(&original).To(
@@ -255,6 +256,7 @@ func TestManifestIndexBackfillConcurrencyAndShutdown(t *testing.T) {
 	Params.Save(key, "2")
 	t.Cleanup(func() { Params.Save(key, previous) })
 	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	var once sync.Once
@@ -334,6 +336,7 @@ func TestManifestIndexBackfillIdleAndWake(t *testing.T) {
 				IndexState: commonpb.IndexState_InProgress,
 			}))
 			meta.WithSegmentIndexManifestWrites(t, true)
+			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 			inspector := NewMigrationBackfillInspector(ctx, m)
 			interval := mockey.Mock(manifestIndexBackfillInterval).Return(10 * time.Millisecond).Build()
 			t.Cleanup(func() { interval.UnPatch() })
@@ -378,6 +381,7 @@ func TestManifestIndexBackfillDoesNotLoseWakeAtIdleBoundary(t *testing.T) {
 	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	interval := mockey.Mock(manifestIndexBackfillInterval).Return(20 * time.Millisecond).Build()
 	t.Cleanup(func() { interval.UnPatch() })
 	inspector := NewMigrationBackfillInspector(ctx, m)

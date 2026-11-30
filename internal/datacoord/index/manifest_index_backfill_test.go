@@ -40,13 +40,14 @@ import (
 func TestManifestIndexBackfillPersistsSummariesAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	store := meta.NewFakeManifestStore(t)
 	kv := &FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
 	catalog := metastorekv.NewCatalog(kv, "", "")
 	mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	im := mt.IndexCatalog.(*IndexMeta)
 	SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)
-	emptySegment, emptyBuild := int64(meta.RestartSegID+1), int64(meta.RestartBuildID+1)
+	emptySegment, emptyBuild := meta.RestartSegID+1, meta.RestartBuildID+1
 	SeedLegacyBackfillRecord(t, mt, emptySegment, emptyBuild)
 	require.NoError(t, im.FinishTask(&workerpb.IndexTaskInfo{BuildID: emptyBuild, State: commonpb.IndexState_Finished}))
 	beforeBackfill := mt.GetSegment(ctx, meta.RestartSegID).SegmentInfo
@@ -98,6 +99,7 @@ func TestManifestIndexBackfillPersistsSummariesAcrossRestart(t *testing.T) {
 	}))
 
 	meta.WithSegmentIndexManifestWrites(t, false)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "false")
 	before := store.ReadCount
 	restarted := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	require.Equal(t, before, store.ReadCount)
@@ -194,9 +196,8 @@ func TestManifestIndexBackfillMovesCatalogRowAtomically(t *testing.T) {
 	require.True(t, ok)
 	assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
 
-	// Backfill follows the new exclusive placement and therefore runs only in
-	// manifest-publication mode.
 	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	m = BootMigrationMeta(t, catalog, meta.RestartCollID)
 	inspector := NewMigrationBackfillInspector(ctx, m)
 	inspector.runOnce(ctx)
@@ -238,17 +239,51 @@ func TestManifestIndexBackfillMovesCatalogRowAtomically(t *testing.T) {
 	assert.Zero(t, pending)
 }
 
-func TestManifestIndexBackfillRequiresPublication(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, false)
-	store := meta.NewFakeManifestStore(t)
-	ctx := t.Context()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
-	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
-	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
+func TestManifestIndexBackfillRequiresBothSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		manifestWrites bool
+		backfill       string
+		loonFFI        string
+		migrates       bool
+	}{
+		{name: "both disabled", backfill: "false", loonFFI: "true"},
+		{name: "only backfill", backfill: "true", loonFFI: "true"},
+		{name: "only manifest writes", manifestWrites: true, backfill: "false", loonFFI: "true"},
+		{name: "both enabled", manifestWrites: true, backfill: "true", loonFFI: "true", migrates: true},
+		{name: "without Loon FFI", manifestWrites: true, backfill: "true", loonFFI: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta.WithSegmentIndexManifestWrites(t, tc.manifestWrites)
+			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, tc.backfill)
+			SetMigrationTestParam(t, &Params.CommonCfg.UseLoonFFI, tc.loonFFI)
+			store := meta.NewFakeManifestStore(t)
+			ctx := t.Context()
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
+			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
 
-	NewMigrationBackfillInspector(ctx, m).runOnce(ctx)
-	assert.Equal(t, base, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-	assert.Empty(t, store.BackfillEntriesAt(base))
+			inspector := NewMigrationBackfillInspector(ctx, m)
+			t.Cleanup(inspector.Stop)
+			require.Equal(t, tc.migrates, inspector.runOnce(ctx))
+			segment := m.GetSegment(ctx, meta.RestartSegID)
+			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			require.NoError(t, err)
+			if tc.migrates {
+				require.NotEqual(t, base, segment.GetManifestPath())
+				require.Len(t, store.BackfillEntriesAt(segment.GetManifestPath()), 1)
+				require.Len(t, segment.GetIndexSummaries(), 1)
+				require.Empty(t, rows)
+				return
+			}
+			require.Equal(t, base, segment.GetManifestPath())
+			require.Empty(t, segment.GetIndexSummaries())
+			require.Zero(t, store.CommitCount)
+			require.Len(t, rows, 1)
+			require.EqualValues(t, meta.RestartBuildID, rows[0].BuildID)
+		})
+	}
 }
 
 func TestManifestIndexBackfillBatchRotatesPastFailures(t *testing.T) {
@@ -374,6 +409,7 @@ func TestManifestIndexBackfillCatalogFailureKeepsRowAndPointer(t *testing.T) {
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
 
 	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	kv.FailAtomicUpdate = true
 	inspector := NewMigrationBackfillInspector(ctx, m)
 	assert.True(t, inspector.runOnce(ctx), "catalog failure must keep periodic retries active")

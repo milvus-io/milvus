@@ -46,6 +46,7 @@ func TestManifestIndexMigrationAsyncProgress(t *testing.T) {
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID+offset, meta.RestartBuildID+offset)
 		}
 		meta.WithSegmentIndexManifestWrites(t, true)
+		SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 		SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillConcurrency, "2")
 		syncRead := mockey.Mock(packed.GetManifestIndexInfos).Return(nil, merr.ErrServiceInternal).Build()
 		t.Cleanup(func() { syncRead.UnPatch() })

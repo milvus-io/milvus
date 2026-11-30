@@ -2344,7 +2344,16 @@ func TestWriteSegmentIndexToManifest(t *testing.T) {
 
 func TestManifestIndexBackfillParams(t *testing.T) {
 	params := ComponentParam{}
-	params.Init(NewBaseTable(SkipRemote(true)))
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
+
+	enabled := &params.DataCoordCfg.ManifestIndexBackfillEnabled
+	assert.Equal(t, "false", enabled.DefaultValue)
+	assert.False(t, enabled.GetAsBool())
+	params.Save(enabled.Key, "true")
+	assert.True(t, enabled.GetAsBool())
+	field, ok := reflect.TypeFor[dataCoordConfig]().FieldByName("ManifestIndexBackfillEnabled")
+	require.True(t, ok)
+	assert.Equal(t, "false", field.Tag.Get("refreshable"))
 
 	assert.Equal(t, 60*time.Second, params.DataCoordCfg.ManifestIndexBackfillInterval.GetAsDuration(time.Second))
 	assert.Equal(t, 1000, params.DataCoordCfg.ManifestIndexBackfillBatchSize.GetAsInt())

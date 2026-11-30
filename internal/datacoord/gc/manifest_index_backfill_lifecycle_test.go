@@ -129,6 +129,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 				}
 			}
 			meta.WithSegmentIndexManifestWrites(t, true)
+			index.SetMigrationTestParam(t, &paramtable.Get().DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 			inspector := index.NewMigrationBackfillInspector(ctx, m)
 			inspector.RunOnceForTest(ctx)
 			published := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()

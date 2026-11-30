@@ -102,8 +102,9 @@ DataCoord recovers completed vector and scalar index inventory from catalog
 rows and SegmentInfo summaries. Manifest-backed completions publish the pointer
 and summary and retire the task in one catalog transaction. An artifact-free
 completion records a summary without creating a manifest entry. The write
-switch chooses placement for newly created tasks and controls forward migration.
-Consumers combine existing records and summaries independently of the switch.
+switch chooses placement for newly created tasks. Forward migration also
+requires `dataCoord.index.manifestIndexBackfill.enabled`, which defaults to false.
+Consumers combine existing records and summaries independently of both settings.
 
 GC checks the current manifest after a task lookup misses. A new snapshot
 blocks index reclamation from revision selection through pin publication.
@@ -249,8 +250,9 @@ test. Report which versions, layouts, and failure cases were actually exercised.
 Backfill copies the explicit index files from path version 0/1 into the existing
 segment manifest base's `_index/<build>/<version>` and atomically publishes path
 version 2 and its summary with catalog-row retirement. Build IDs and file keys
-are unchanged. Disabling publication stops forward migration and leaves the
-existing layouts readable.
+are unchanged. Forward migration requires both manifest publication and
+explicit backfill enablement at DataCoord startup. Existing layouts remain
+readable with either setting disabled.
 
 Copies use object-storage server-side Copy operations, concurrently with a shared
 bounded budget; no download/upload or local migration fallback is permitted.
