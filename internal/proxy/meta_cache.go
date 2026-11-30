@@ -203,7 +203,7 @@ func (s *schemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
 	helper := typeutil.CreateFieldSchemaHelper(field)
 
 	params, ok := helper.GetMultiAnalyzerParams()
-	if !ok {
+	if !ok || !typeutil.IsBm25FunctionInputField(s.CollectionSchema, field) {
 		s.multiAnalyzerFieldMap.Insert(id, 0)
 		return 0, nil
 	}
