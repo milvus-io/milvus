@@ -200,13 +200,11 @@ func TestTaskScheduler_ExecuteDQLWakesAllWorkers(t *testing.T) {
 		task := &queryLoopTestTask{
 			mockDqlTask: newMockDqlTask(ctx),
 			notified:    make(chan error, 1),
-			execute: func(ctx context.Context) error {
+			preExecute: func() {
 				started <- struct{}{}
 				select {
 				case <-release:
-					return nil
 				case <-ctx.Done():
-					return ctx.Err()
 				}
 			},
 		}
@@ -292,13 +290,11 @@ func TestTaskScheduler_ExecuteDQLDispatchWithSaturatedDQL(t *testing.T) {
 	started := make(chan struct{})
 	search := &queryLoopTestTask{
 		mockDqlTask: newMockDqlTask(ctx), notified: make(chan error, 1),
-		execute: func(ctx context.Context) error {
+		preExecute: func() {
 			close(started)
 			select {
 			case <-release:
-				return nil
 			case <-ctx.Done():
-				return ctx.Err()
 			}
 		},
 	}
