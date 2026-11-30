@@ -7,7 +7,7 @@
 # GLOBAL CONFIGURATIONS AND ALIASES
 # Define reusable conditions and patterns for better maintainability
 # ==============================================================================
-misc:
+shared:
   # Mixed E2E test suites run E2E + Go SDK, but no build/UT pipeline.
   - mixed_e2e_test_files: &MIXED_E2E_TEST_FILES
       - files~=^tests/go_client/(?!.*\.md$).+
