@@ -13,7 +13,7 @@ Batch fan-in retains complete child results before reduction. Replace that
 collection step with request-scoped `ReduceStream` composition to reduce retained
 input and avoid receiving unused result tails. Reuse the QueryView execution
 introduced by [PR #52977](https://github.com/milvus-io/milvus/pull/52977).
-Keep Batch as the disabled/unsupported fallback; streaming segment execution and
+Keep Batch as the disabled/unsupported fallback, as well as when `proxy.replicaSelectionPolicy` is `latency_weighted` or `proxy.hedging.enabled` is `true` (now the defaults, in which case `proxy.queryView.enableReduceStream` is ignored); streaming segment execution and
 cross-request iterator sessions are outside this change.
 
 ### Data Flow
@@ -96,10 +96,10 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 ### Controls and Compatibility
 
-| Server YAML key | Default |
-| --- | --- |
-| `proxy.queryView.enableReduceStream` | `true` |
-| `proxy.queryView.reduceStreamChunkBytes` | `262144` |
+| Server YAML key | Default | Notes |
+| --- | --- | --- |
+| `proxy.queryView.enableReduceStream` | `true` | Ignored when `proxy.replicaSelectionPolicy` is `latency_weighted` or `proxy.hedging.enabled` is `true` (defaults). |
+| `proxy.queryView.reduceStreamChunkBytes` | `262144` | |
 
 Both [settings](../../../configs/milvus.yaml#L528) are refreshable: Proxy captures
 them once before retries and propagates Chunk bytes to workers. New requests use

@@ -209,6 +209,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		}
 	}
 	tried := make(map[qviews.Replica]bool)
+	var overloadedReplicas map[int64]struct{}
 	deadNodes := make(map[int64]struct{})
 	var sessionChanged <-chan struct{}
 	var lastErr error
@@ -229,7 +230,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		var err error
 		if retryOverload {
 			var found bool
-			primary, found = route.alternative(0, tried, choose)
+			primary, found = route.alternativeExcluding(0, tried, overloadedReplicas, choose)
 			if !found {
 				return nil, overloadErr
 			}
@@ -246,13 +247,14 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		if err != nil {
 			return nil, err
 		}
+		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
 		launch := func(candidate qviews.Replica) *replicaObservation {
 			tried[candidate] = false
 			attempts++
 			var observation *replicaObservation
-			if cfg.LatencyWeighted {
+			if cfg.LatencyWeighted && multiReplica {
 				observation = s.selection.begin(key, candidate.ReplicaID, cfg)
 			}
 			attempt := newAttempt(observation)
@@ -274,7 +276,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		hedgeSent := false
 		var hedgeTimer *time.Timer
 		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed {
+		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried, overloadedReplicas) {
 			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
 			hedgeReady = hedgeTimer.C
 		}
@@ -283,11 +285,16 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				hedgeTimer.Stop()
 			}
 		}
+		recordCompleted := func(latency time.Duration, success, hedgeWon bool) {
+			if cfg.HedgeEnabled && (multiReplica || hedgeSent) {
+				s.selection.completed(key, latency, success, hedgeSent, hedgeWon)
+			}
+		}
 		for pending > 0 {
 			select {
 			case <-ctx.Done():
 				stopTimer()
-				s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+				recordCompleted(time.Since(started), false, false)
 				return nil, ctx.Err()
 			case <-hedgeReady:
 				hedgeReady = nil
@@ -295,7 +302,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_low_win_rate").Inc()
 					continue
 				}
-				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
+				if candidate, ok := route.alternativeExcluding(primary.ReplicaID, tried, overloadedReplicas, choose); ok {
 					launch(candidate)
 					pending++
 					hedgeSent = true
@@ -313,7 +320,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				if result.err == nil {
 					stopTimer()
 					if err := result.attempt.commit(result.plan.ShardID); err != nil {
-						s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+						recordCompleted(time.Since(started), false, false)
 						return nil, err
 					}
 					hedgeWon := result.candidate.ReplicaID != primary.ReplicaID
@@ -321,12 +328,16 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "won").Inc()
 						primaryObservation.overtaken(ctx)
 					}
-					s.selection.completed(key, result.latency, true, hedgeSent, hedgeWon)
+					recordCompleted(result.latency, true, hedgeWon)
 					return result.plan, nil
 				}
 				lastErr = result.err
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
+					if overloadedReplicas == nil {
+						overloadedReplicas = make(map[int64]struct{})
+					}
+					overloadedReplicas[result.candidate.ReplicaID] = struct{}{}
 					overloadErr = result.err
 					roundRefused = true
 					continue
@@ -360,7 +371,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}
 		}
 		stopTimer()
-		s.selection.completed(key, time.Since(started), false, hedgeSent, false)
+		recordCompleted(time.Since(started), false, false)
 		if terminalErr != nil {
 			return nil, terminalErr
 		}

@@ -29,7 +29,9 @@ import (
 )
 
 const (
-	replicaMinLatency = 100 * time.Microsecond
+	replicaMinLatency       = 100 * time.Microsecond
+	replicaPolicyShards     = 64
+	replicaStatsIdleTimeout = 3 * time.Minute
 )
 
 // ReplicaSelectionConfig is sampled once per shard request. Changing the live
@@ -63,30 +65,64 @@ type replicaPolicyKey struct {
 type replicaPolicyStats struct {
 	replicas map[int64]*replicaStats
 	requests latencySamples
-	hedges   hedgeOutcomes
+	hedges   *hedgeOutcomes
 	lastUsed time.Time
 }
 
-type replicaPolicy struct {
+type replicaPolicyShard struct {
 	mu      sync.Mutex
 	keys    map[replicaPolicyKey]*replicaPolicyStats
 	rng     *rand.Rand
 	cleaned time.Time
+	scratch []time.Duration
+}
+
+type replicaPolicy struct {
+	shards [replicaPolicyShards]replicaPolicyShard
 }
 
 func newReplicaPolicy() *replicaPolicy {
-	return &replicaPolicy{keys: make(map[replicaPolicyKey]*replicaPolicyStats), rng: rand.New(rand.NewSource(time.Now().UnixNano()))}
+	p := &replicaPolicy{}
+	baseSeed := time.Now().UnixNano()
+	for i := range p.shards {
+		p.shards[i].keys = make(map[replicaPolicyKey]*replicaPolicyStats)
+		p.shards[i].rng = rand.New(rand.NewSource(baseSeed + int64(i)))
+	}
+	return p
 }
 
-func (p *replicaPolicy) statsLocked(key replicaPolicyKey, now time.Time) *replicaPolicyStats {
-	if now.Sub(p.cleaned) > time.Minute {
-		for key, stats := range p.keys {
+func hashPolicyKey(key replicaPolicyKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(key.channel); i++ {
+		h ^= uint64(key.channel[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(key.class); i++ {
+		h ^= uint64(key.class[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (p *replicaPolicy) shardFor(key replicaPolicyKey) *replicaPolicyShard {
+	return &p.shards[hashPolicyKey(key)%replicaPolicyShards]
+}
+
+func (s *replicaPolicyShard) statsLocked(key replicaPolicyKey, now time.Time) *replicaPolicyStats {
+	if now.Sub(s.cleaned) > time.Minute {
+		for k, stats := range s.keys {
 			for id, replica := range stats.replicas {
-				if replica.inflight == 0 && now.Sub(replica.lastUsed) > 10*time.Minute {
+				if replica.inflight == 0 && now.Sub(replica.lastUsed) > replicaStatsIdleTimeout {
 					delete(stats.replicas, id)
 				}
 			}
-			if now.Sub(stats.lastUsed) <= 10*time.Minute {
+			if now.Sub(stats.lastUsed) <= replicaStatsIdleTimeout {
 				continue
 			}
 			idle := true
@@ -94,15 +130,15 @@ func (p *replicaPolicy) statsLocked(key replicaPolicyKey, now time.Time) *replic
 				idle = idle && replica.inflight == 0
 			}
 			if idle {
-				delete(p.keys, key)
+				delete(s.keys, k)
 			}
 		}
-		p.cleaned = now
+		s.cleaned = now
 	}
-	stats := p.keys[key]
+	stats := s.keys[key]
 	if stats == nil {
 		stats = &replicaPolicyStats{replicas: make(map[int64]*replicaStats)}
-		p.keys[key] = stats
+		s.keys[key] = stats
 	}
 	stats.lastUsed = now
 	return stats
@@ -111,10 +147,14 @@ func (p *replicaPolicy) statsLocked(key replicaPolicyKey, now time.Time) *replic
 // selectReplica is called only with eligible candidates from the live directory.
 // It reserves no work: begin pairs the selected replica with exactly one attempt.
 func (p *replicaPolicy) selectReplica(key replicaPolicyKey, candidates []qviews.Replica, cfg ReplicaSelectionConfig) qviews.Replica {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if len(candidates) <= 1 {
+		return candidates[0]
+	}
+	shard := p.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	now := time.Now()
-	stats := p.statsLocked(key, now)
+	stats := shard.statsLocked(key, now)
 	latencies := make([]time.Duration, len(candidates))
 	var sum time.Duration
 	known := 0
@@ -147,7 +187,7 @@ func (p *replicaPolicy) selectReplica(key replicaPolicyKey, candidates []qviews.
 		total += weights[i]
 	}
 	floor := min(cfg.MinShare, 1/float64(len(candidates)))
-	draw := p.rng.Float64()
+	draw := shard.rng.Float64()
 	for i, weight := range weights {
 		draw -= floor + (1-floor*float64(len(candidates)))*weight/total
 		if draw < 0 {
@@ -161,7 +201,7 @@ func (p *replicaPolicy) selectReplica(key replicaPolicyKey, candidates []qviews.
 // contribute at most one negative observation, regardless of their ordering.
 type replicaObservation struct {
 	mu       sync.Mutex
-	policy   *replicaPolicy
+	shard    *replicaPolicyShard
 	key      replicaPolicyKey
 	replica  int64
 	config   ReplicaSelectionConfig
@@ -173,15 +213,16 @@ type replicaObservation struct {
 
 func (p *replicaPolicy) begin(key replicaPolicyKey, replicaID int64, cfg ReplicaSelectionConfig) *replicaObservation {
 	now := time.Now()
-	p.mu.Lock()
-	stats := p.statsLocked(key, now)
+	shard := p.shardFor(key)
+	shard.mu.Lock()
+	stats := shard.statsLocked(key, now)
 	if stats.replicas[replicaID] == nil {
 		stats.replicas[replicaID] = &replicaStats{}
 	}
 	stats.replicas[replicaID].begin()
 	stats.replicas[replicaID].lastUsed = now
-	p.mu.Unlock()
-	return &replicaObservation{policy: p, key: key, replica: replicaID, config: cfg, start: now}
+	shard.mu.Unlock()
+	return &replicaObservation{shard: shard, key: key, replica: replicaID, config: cfg, start: now}
 }
 
 func (o *replicaObservation) workerStarted(node qviews.WorkNode) func() {
@@ -210,10 +251,10 @@ func (o *replicaObservation) overtaken(ctx context.Context) {
 		return
 	}
 	o.failed = true
-	o.policy.mu.Lock()
-	defer o.policy.mu.Unlock()
+	o.shard.mu.Lock()
+	defer o.shard.mu.Unlock()
 	now := time.Now()
-	stats := o.policy.statsLocked(o.key, now).replicas[o.replica]
+	stats := o.shard.statsLocked(o.key, now).replicas[o.replica]
 	stats.lastUsed = now
 	stats.fail(now, replicaAttemptPenalty(ctx, o.start, now), o.config.Decay)
 }
@@ -226,9 +267,9 @@ func (o *replicaObservation) finish(ctx context.Context, err error, workerFailur
 	defer o.mu.Unlock()
 	o.finished = true
 	now := time.Now()
-	o.policy.mu.Lock()
-	defer o.policy.mu.Unlock()
-	stats := o.policy.statsLocked(o.key, now).replicas[o.replica]
+	o.shard.mu.Lock()
+	defer o.shard.mu.Unlock()
+	stats := o.shard.statsLocked(o.key, now).replicas[o.replica]
 	stats.lastUsed = now
 	stats.end()
 	if success {
@@ -257,41 +298,47 @@ func replicaAttemptPenalty(ctx context.Context, start, now time.Time) time.Durat
 }
 
 func (p *replicaPolicy) hedgeDelay(key replicaPolicyKey, cfg ReplicaSelectionConfig) time.Duration {
-	p.mu.Lock()
-	stats := p.keys[key]
-	var samples latencySamples
-	if stats != nil {
-		samples = stats.requests
-		samples.ring = append([]latencySample(nil), samples.ring...)
-	}
-	p.mu.Unlock()
 	delay := cfg.HedgeMinDelay
-	if quantile, ok := samples.quantile(time.Now(), 0.99); ok {
-		delay = max(delay, quantile)
+	shard := p.shardFor(key)
+	now := time.Now()
+	shard.mu.Lock()
+	if stats := shard.keys[key]; stats != nil {
+		if quantile, ok := stats.requests.p99(now, &shard.scratch); ok {
+			delay = max(delay, quantile)
+		}
 	}
+	shard.mu.Unlock()
 	return delay
 }
 
 func (p *replicaPolicy) allowHedge(key replicaPolicyKey) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	stats := p.keys[key]
-	if stats == nil {
+	shard := p.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	stats := shard.keys[key]
+	if stats == nil || stats.hedges == nil {
 		return true
 	}
 	rate, enough := stats.hedges.winRate(time.Now())
-	return !enough || rate >= defaultHedgeMinWinRate || p.rng.Float64() < hedgeProbeRate
+	return !enough || rate >= defaultHedgeMinWinRate || shard.rng.Float64() < hedgeProbeRate
 }
 
 func (p *replicaPolicy) completed(key replicaPolicyKey, latency time.Duration, success, hedgeSent, hedgeWon bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if !success && !hedgeSent {
+		return
+	}
+	shard := p.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	now := time.Now()
-	stats := p.statsLocked(key, now)
+	stats := shard.statsLocked(key, now)
 	if success {
 		stats.requests.add(now, latency)
 	}
 	if hedgeSent {
+		if stats.hedges == nil {
+			stats.hedges = &hedgeOutcomes{}
+		}
 		stats.hedges.add(now, hedgeWon)
 	}
 }

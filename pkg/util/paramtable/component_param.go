@@ -3771,7 +3771,7 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce (ignored when proxy.replicaSelectionPolicy is latency_weighted or proxy.hedging.enabled is true, which are the defaults).",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
