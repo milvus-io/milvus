@@ -118,6 +118,7 @@ func newReplayShardStats(r *rand.Rand, segments []int64, rows map[int64]int64, n
 		UpVersion: &upVersion,
 	}
 	upSizes := make(map[int64]int64)
+	upNodes := make(map[int64]struct{})
 	up := &coordview.ViewPlacement{Assignments: make(map[int64]int64), PartitionSizes: map[int64]map[int64]int64{1: upSizes}}
 	resident := make(map[int64]struct{})
 	for _, segment := range segments {
@@ -141,6 +142,8 @@ func newReplayShardStats(r *rand.Rand, segments []int64, rows map[int64]int64, n
 		stats.Segments[segment] = segmentStats
 		node := pick(nodes)
 		up.Assignments[segment] = node
+		upNodes[node] = struct{}{}
+		resident[node] = struct{}{}
 		if known {
 			upSizes[node] += rows[segment]
 		} else {
@@ -148,7 +151,7 @@ func newReplayShardStats(r *rand.Rand, segments []int64, rows map[int64]int64, n
 		}
 	}
 	stats.UpPlacement = up
-	for node := range upSizes {
+	for node := range upNodes {
 		stats.UpNodes = append(stats.UpNodes, node)
 	}
 	slices.Sort(stats.UpNodes)
@@ -164,6 +167,7 @@ func newReplayShardStats(r *rand.Rand, segments []int64, rows map[int64]int64, n
 			preparing.Assignments[segment] = node
 			preparingSizes[node] += rows[segment]
 			used[node] = struct{}{}
+			resident[node] = struct{}{}
 		}
 		for node := range used {
 			stats.PreparingNodes = append(stats.PreparingNodes, node)
