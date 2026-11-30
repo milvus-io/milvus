@@ -67,10 +67,13 @@ func TestLazyQNSegmentManagerNilCallbacksUseNodeScheduler(t *testing.T) {
 }
 
 func TestRegisterQueryViewServers(t *testing.T) {
-	server := grpc.NewServer()
-	registerQueryViewServers(server, noopQNSegmentManager{}, nil)
+	server := &Server{grpcServer: grpc.NewServer()}
+	server.registerQueryViewServers()
+	require.NotNil(t, server.closeSegmentScheduler)
+	t.Cleanup(server.closeSegmentScheduler)
+	t.Cleanup(server.grpcServer.Stop)
 
-	services := server.GetServiceInfo()
+	services := server.grpcServer.GetServiceInfo()
 	_, ok := services["milvus.proto.view.ViewSyncService"]
 	assert.True(t, ok)
 	_, ok = services["milvus.proto.view.ViewQueryService"]

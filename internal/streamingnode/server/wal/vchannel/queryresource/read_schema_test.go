@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -154,8 +155,12 @@ func TestReadSchemaFailedPreparationDoesNotRetainOwnership(t *testing.T) {
 	})
 }
 
-// Only Release is exercised; Mockey supplies its behavior at the call boundary.
-type schemaTestHandle struct{ snview.GrowingSegmentHandle }
+type schemaTestHandle struct {
+	snview.GrowingSegmentHandle
+	segment segcore.CSegment
+}
+
+func (h *schemaTestHandle) Segment() segcore.CSegment { return h.segment }
 
 func (*schemaTestHandle) Release() { panic("Release must be patched by Mockey") }
 
@@ -177,19 +182,32 @@ func TestNativeHandleRetainsReadSchemaAfterLastView(t *testing.T) {
 	require.NotNil(t, read.GlobalOptimizer())
 	releases := 0
 	mockey.PatchConvey("native handle pins schema, including conversion after withdrawal", t, func() {
+		require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+		require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+		native, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: read.schema.collection, SegmentID: 3, SegmentType: segcore.SegmentTypeGrowing})
+		require.NoError(t, err)
+		defer native.Release()
 		mockey.Mock((*schemaTestHandle).Release).To(func(*schemaTestHandle) { releases++ }).Build()
 		mockey.Mock((*QueryRuntime).AcquireGrowingSegmentHandles).To(func(*QueryRuntime, context.Context, qviews.DataVersion, []int64) ([]snview.GrowingSegmentHandle, error) {
-			return []snview.GrowingSegmentHandle{&schemaTestHandle{}}, nil
+			return []snview.GrowingSegmentHandle{&schemaTestHandle{segment: native}}, nil
 		}).Build()
-		handles, err := read.AcquireGrowingSegmentHandles(t.Context(), qviews.DataVersion{}, nil)
+		version := qviews.DataVersion{StreamingVersion: 9, CompactVersion: 3}
+		handles, err := read.AcquireGrowingSegmentHandles(t.Context(), version, nil)
 		require.NoError(t, err)
 		ref.retire()
 		require.ErrorIs(t, ref.release(), nodescheduler.ErrDelay, "View cleanup waits for execution handles")
 		require.NotEmpty(t, pool.resources)
 		require.Equal(t, 2, read.schema.refs)
 		require.Same(t, read.schema.collection, handles[0].Collection())
+		pinned := handles[0].(snview.BorrowableGrowingSegmentHandle)
+		require.Equal(t, snview.GrowingSearchIdentity{Collection: read.schema.collection, Segment: native.RawPointer(), Version: version}, pinned.SearchIdentity())
+		unpin := pinned.Borrow()
 		handles[0].Release()
 		handles[0].Release()
+		require.Zero(t, releases)
+		require.ErrorIs(t, ref.release(), nodescheduler.ErrDelay)
+		require.Same(t, read.schema.collection, handles[0].Collection())
+		unpin()
 		require.Equal(t, 1, releases)
 		require.NoError(t, ref.release())
 		require.Empty(t, pool.resources)

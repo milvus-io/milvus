@@ -1,4 +1,4 @@
-package viewquery
+package segmentscheduler
 
 import (
 	"context"
@@ -66,7 +66,7 @@ func TestSegmentSQSharedPoolAndFIFO(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	temporaryConfig(t, &cfg.MaxReadConcurrency, "2")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "10")
-	s := NewSegmentSQScheduler(701)
+	s := NewSegmentSQScheduler(701, metrics.QueryNodeSegmentScheduler)
 	defer s.Close()
 	release := make(chan struct{})
 	wideStarted, smallStarted := make(chan int, 6), make(chan int, 1)
@@ -95,7 +95,7 @@ func TestSegmentSQQueueExitsWhilePoolIsFull(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "1")
-	s := NewSegmentSQScheduler(702)
+	s := NewSegmentSQScheduler(702, metrics.QueryNodeSegmentScheduler)
 	defer s.Close()
 	release := make(chan struct{})
 	started := make(chan int, 4)
@@ -127,7 +127,7 @@ func TestSegmentSQPartialExpiryAndFirstCause(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
 	temporaryConfig(t, &cfg.MaxQueueWait, "50ms")
-	s := NewSegmentSQScheduler(703)
+	s := NewSegmentSQScheduler(703, metrics.QueryNodeSegmentScheduler)
 	defer s.Close()
 	started := make(chan int, 2)
 	r := launchRead(s, blockingRead(t.Context(), "search", 2, started, make(chan struct{})))
@@ -169,7 +169,7 @@ func TestSegmentSQContinuationUsesSharedFIFO(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "1")
-	s := NewSegmentSQScheduler(704)
+	s := NewSegmentSQScheduler(704, metrics.QueryNodeSegmentScheduler)
 	defer s.Close()
 	scanned := make(chan struct{})
 	nextStage := make(chan struct{})
@@ -220,7 +220,7 @@ func TestSegmentSQReplaceQueuePolicy(t *testing.T) {
 		{"newest first", &newestFirstQueue{}, []string{"B0", "A2", "A1", "A0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s := newSegmentSQScheduler(0, test.policy)
+			s := newSegmentSQScheduler(0, test.policy, metrics.QueryNodeSegmentScheduler)
 			defer s.Close()
 			started := make(chan int, 1)
 			release := make(chan struct{})
@@ -252,10 +252,10 @@ func TestSegmentSQReplaceQueuePolicy(t *testing.T) {
 func TestSegmentSQReportsQueueAndExecutionSeparately(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	metrics.RegisterQueryNode(registry)
-	s := NewSegmentSQScheduler(706)
+	s := NewSegmentSQScheduler(706, metrics.QueryNodeSegmentScheduler)
 	defer s.Close()
-	wait := metrics.QueryNodeViewSegmentQueueWait.WithLabelValues("706", "search", "dispatched").(prometheus.Metric)
-	execution := metrics.QueryNodeViewSegmentExecution.WithLabelValues("706", "search").(prometheus.Metric)
+	wait := metrics.QueryNodeSegmentScheduler.SegmentQueueWait.WithLabelValues("706", "search", "dispatched").(prometheus.Metric)
+	execution := metrics.QueryNodeSegmentScheduler.SegmentExecution.WithLabelValues("706", "search").(prometheus.Metric)
 	count := func(m prometheus.Metric) uint64 {
 		var point dto.Metric
 		require.NoError(t, m.Write(&point))
@@ -267,7 +267,7 @@ func TestSegmentSQReportsQueueAndExecutionSeparately(t *testing.T) {
 	require.NoError(t, s.enqueue(blockingRead(t.Context(), "search", 3, make(chan int, 3), release)))
 	require.Equal(t, beforeWait+3, count(wait))
 	require.Equal(t, beforeExecution+3, count(execution))
-	for _, gauge := range []*prometheus.GaugeVec{metrics.QueryNodeViewPendingSegments, metrics.QueryNodeViewActiveSegments, metrics.QueryNodeViewResidentRequests} {
+	for _, gauge := range []*prometheus.GaugeVec{metrics.QueryNodeSegmentScheduler.PendingSegments, metrics.QueryNodeSegmentScheduler.ActiveSegments, metrics.QueryNodeSegmentScheduler.ResidentRequests} {
 		var point dto.Metric
 		require.NoError(t, gauge.WithLabelValues("706").Write(&point))
 		require.Zero(t, point.GetGauge().GetValue())

@@ -1,12 +1,10 @@
-package viewquery
+package segmentscheduler
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -16,12 +14,12 @@ func TestFIFOSegmentQueue(t *testing.T) {
 	old := cfg.SwapTempValue("2")
 	defer cfg.SwapTempValue(old)
 
-	key := qnview.SegmentReadIdentity{Collection: &segments.Collection{}}
-	other := qnview.SegmentReadIdentity{Collection: &segments.Collection{}}
-	a := &SegmentSQTask{readID: key}
-	b := &SegmentSQTask{readID: other}
-	c := &SegmentSQTask{readID: key}
-	d := &SegmentSQTask{readID: key}
+	key := SearchPin{identity: 1}
+	other := SearchPin{identity: 2}
+	a := &SegmentSQTask{SearchPin: key}
+	b := &SegmentSQTask{SearchPin: other}
+	c := &SegmentSQTask{SearchPin: key}
+	d := &SegmentSQTask{SearchPin: key}
 	query := &SegmentSQTask{}
 	q := new(fifoPendingQueue)
 

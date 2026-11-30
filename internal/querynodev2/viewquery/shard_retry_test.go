@@ -21,6 +21,7 @@ import (
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -86,7 +87,7 @@ func (r retrySearchRPC) SearchOnView(ctx context.Context, _ qviews.WorkNode, req
 	return r.rpc.SearchOnView(ctx, req)
 }
 
-func testScheduledShardRetry(t *testing.T, scheduler *SegmentSQScheduler, handles []qnview.SealedSegmentHandle) {
+func testScheduledShardRetry(t *testing.T, scheduler SegmentTaskExecutor, handles []qnview.SealedSegmentHandle) {
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(serviceinterceptor.NewServiceUnaryServerInterceptor()))
 	viewpb.RegisterViewQueryServiceServer(server, sharedviewquery.NewServer(retryTaskProvider{handles: handles}, NewScheduler(scheduler)))
@@ -120,7 +121,7 @@ func testScheduledShardRetry(t *testing.T, scheduler *SegmentSQScheduler, handle
 	defer scan.UnPatch()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req := &queryclient.LegacySearchRequest{Req: floatANN(t, 1)}
+	req := &queryclient.LegacySearchRequest{Req: schedulertest.FloatANN(t, 1)}
 	result, err := client.Legacy().Search(ctx, req)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, plans.calls.Load())

@@ -1,0 +1,66 @@
+//go:build test && dynamic
+
+package segmentscheduler
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func TestSegmentSQCompatibility(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg
+	schema := schedulertest.VectorSchema()
+	makeReq := func() *sqRequest {
+		r := newSQRequest(t.Context(), "search", 1)
+		req := &querypb.SearchRequest{Req: schedulertest.FloatANN(t, 1), DmlChannels: []string{"v1"}}
+		r.search = &scheduledSearch{req: req, compat: batchSignature(req, schema), mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 10}}
+		return r
+	}
+	owner, other := makeReq(), makeReq()
+	key := 123
+	owner.entries[0].identity = key
+	batch := func() bool { return canBatch([]*sqRequest{owner}, other, 1, 1) }
+	require.False(t, batch())
+	other.entries[0].identity = key
+	require.True(t, batch())
+	other.search.mvcc.GrowingTimetick++
+	require.False(t, batch())
+	other.search.mvcc.GrowingTimetick--
+	other.search.compat.Req.EntityTtlPhysicalTime++
+	require.False(t, batch())
+	other.search.compat.Req.EntityTtlPhysicalTime--
+	deadlineCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	other.ctx = deadlineCtx
+	require.False(t, batch())
+	temporaryConfig(t, &cfg.MaxDeadlineMergeGap, "-1ms")
+	require.True(t, batch())
+	temporaryConfig(t, &cfg.MaxGroupNQ, "1")
+	require.False(t, batch())
+	temporaryConfig(t, &cfg.MaxGroupNQ, "10")
+	temporaryConfig(t, &cfg.NQMergeRatio, "1")
+	require.False(t, batch())
+	temporaryConfig(t, &cfg.NQMergeRatio, "0")
+	require.True(t, batch())
+	for _, mutate := range []func(*querypb.SearchRequest){
+		func(r *querypb.SearchRequest) { r.DmlChannels = nil },
+		func(r *querypb.SearchRequest) { r.FilterOnly = true },
+		func(r *querypb.SearchRequest) { r.Req.SerializedExprPlan = []byte{255} },
+		func(r *querypb.SearchRequest) { r.Req.Nq = 2 },
+		func(r *querypb.SearchRequest) { r.Req.PlaceholderGroup = []byte{255} },
+		func(r *querypb.SearchRequest) { r.Req.IsIterator = true },
+	} {
+		req := proto.CloneOf(owner.search.req)
+		mutate(req)
+		require.Nil(t, batchSignature(req, schema))
+	}
+}
