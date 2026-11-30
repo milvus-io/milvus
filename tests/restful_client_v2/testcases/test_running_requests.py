@@ -11,7 +11,7 @@ from utils.running_request_helpers import rest as rest
 from utils.running_request_helpers import rest_search_workload as rest_search_workload
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L1)
 def test_list_empty_result_and_cancel_unknown_id(rest):
     missing = f"unknown_{uuid4().hex}"
     listed = successful(rest, "requests/running/list", {"collectionName": missing})
@@ -23,7 +23,7 @@ def test_list_empty_result_and_cancel_unknown_id(rest):
     assert canceled["canceled"] == canceled["undetermined"] == [], canceled
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.parametrize(
     ("method", "payload", "code"),
     [

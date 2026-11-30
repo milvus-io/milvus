@@ -108,7 +108,7 @@ def test_list_and_cancel_search_on_single_proxy(single_proxy_client):
         assert len(control) == 1 and len(control[0]) == TOPK
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L1)
 def test_list_empty_result_and_cancel_unknown_id(single_proxy_client):
     app, node_id = single_proxy_client
     missing = f"unknown_{uuid4().hex}"
@@ -123,7 +123,7 @@ def test_list_empty_result_and_cancel_unknown_id(single_proxy_client):
     assert not canceled.canceled and not canceled.undetermined, canceled
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L1)
 def test_cancel_empty_ids_without_rpc(single_proxy_client, monkeypatch):
     app, _ = single_proxy_client
     rpc = Mock(side_effect=AssertionError("Invalid IDs reached CancelRequests RPC"))
