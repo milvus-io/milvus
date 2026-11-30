@@ -303,11 +303,46 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
         auto view = boundary->GetView(0);
         auto sparse = CopyAndWrapSparseRow(view.data(), view.size());
         EXPECT_EQ(sparse.dim(), 4294967295LL);
-        FieldData<SparseFloatVector> all_valid(DataType::VECTOR_SPARSE_U32_F32,
-                                               true);
-        all_valid.FillFieldData(boundary);
-        EXPECT_EQ(all_valid.get_valid_rows(), 1);
-        EXPECT_EQ(all_valid.Dim(), 4294967295LL);
+        for (bool nullable : {false, true}) {
+            FieldData<SparseFloatVector> all_valid(
+                DataType::VECTOR_SPARSE_U32_F32, nullable);
+            all_valid.FillFieldData(boundary);
+            EXPECT_EQ(all_valid.get_valid_rows(), 1);
+            EXPECT_EQ(all_valid.Dim(), 4294967295LL);
+        }
+    }
+}
+
+TEST(storage, SparseVectorDimensionAcrossAppends) {
+    using Row = knowhere::sparse::SparseRow<SparseValueType>;
+    Row rows[] = {Row(1), Row(1)};
+    rows[0].set_at(0, 4096, 1.0f);
+    rows[1].set_at(0, 2, 1.0f);
+
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        FieldData<SparseFloatVector> field(DataType::VECTOR_SPARSE_U32_F32,
+                                           nullable);
+        EXPECT_EQ(field.Dim(), 0);
+        field.FillFieldData(&rows[1], 1);
+        EXPECT_EQ(field.Dim(), 3);
+
+        if (nullable) {
+            // Bits [6, 10) describe NULL, rows[0], NULL, rows[1].
+            const uint8_t validity[] = {0x80, 0x02};
+            field.FillFieldData(rows, validity, 4, 6);
+        } else {
+            field.FillFieldData(rows, 2);
+        }
+        EXPECT_EQ(field.Dim(), 4097);
+
+        field.FillFieldData(&rows[1], 1);
+        if (nullable) {
+            const uint8_t validity = 0;
+            field.FillFieldData(nullptr, &validity, 3, 0);
+        }
+        EXPECT_EQ(field.get_valid_rows(), 4);
+        EXPECT_EQ(field.Dim(), 4097);
     }
 }
 
