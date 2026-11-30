@@ -2748,7 +2748,8 @@ ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
                     field_id.get() != DEFAULT_SHORT_COLUMN_GROUP_ID &&
                     old != target_runtime.fields.end() &&
                     !IsLazyColumn(old->second)) {
-                    stats_.mem_size -= old->second->DataByteSize();
+                    committer.StageMemorySizeDeltaLocked(
+                        -static_cast<int64_t>(old->second->DataByteSize()));
                 }
                 target_runtime.fields.insert_or_assign(field_id, column);
             } else {
@@ -3552,7 +3553,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                     auto timestamp_data = std::make_shared<TimestampData>();
                     timestamp_data->InitFromOwnedData(std::move(ts));
                     committer.Commit(
-                        [this,
+                        [&committer,
                          timestamp_data = std::move(timestamp_data),
                          timestamp_index = std::move(timestamp_index),
                          num_rows](RuntimeResourceState& runtime,
@@ -3561,7 +3562,8 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                             runtime.timestamp_index =
                                 std::move(timestamp_index);
                             runtime.timestamp_index_slot.reset();
-                            stats_.mem_size += sizeof(Timestamp) * num_rows;
+                            committer.StageMemorySizeDeltaLocked(
+                                sizeof(Timestamp) * num_rows);
                         });
                 } else {
                     std::unique_ptr<cachinglayer::Translator<
@@ -3600,7 +3602,11 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
         }
 
         if (column_group_id.get() == DEFAULT_SHORT_COLUMN_GROUP_ID) {
-            stats_.mem_size += chunked_column_group->memory_size();
+            const auto bytes = chunked_column_group->memory_size();
+            committer.Commit(
+                [&](RuntimeResourceState&, PublishedSegmentState&) {
+                    committer.StageMemorySizeDeltaLocked(bytes);
+                });
         }
     }
 }
@@ -3688,6 +3694,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                 auto timestamp_data = std::make_shared<TimestampData>();
                 timestamp_data->InitFromOwnedData(std::move(timestamps));
                 committer.Commit([this,
+                                  &committer,
                                   timestamp_data = std::move(timestamp_data),
                                   timestamp_index = std::move(timestamp_index),
                                   num_rows](RuntimeResourceState& runtime,
@@ -3697,7 +3704,8 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                     runtime.timestamp_index_slot.reset();
                     std::unique_lock lck(mutex_);
                     update_row_count(runtime, num_rows);
-                    stats_.mem_size += sizeof(Timestamp) * num_rows;
+                    committer.StageMemorySizeDeltaLocked(sizeof(Timestamp) *
+                                                         num_rows);
                 });
             } else {
                 AssertInfo(system_field_type == SystemFieldType::RowId,
@@ -7775,7 +7783,14 @@ ChunkedSegmentSealedImpl::BuildInterimIndexesAsync(
             AssertInfo(it != committer.runtime()->fields.end(),
                        "planned interim index field {} is not loaded",
                        field.get());
-            columns.emplace_back(field, it->second);
+            // A lazy manifest proxy is intentionally not materialized during
+            // Load/Reopen. An interim build can pin the whole column.
+            if (!IsLazyColumn(it->second)) {
+                columns.emplace_back(field, it->second);
+            }
+        }
+        if (columns.empty()) {
+            continue;
         }
         auto build =
             [this, layout, columns = std::move(columns), op_ctx, &committer]() {
@@ -7841,7 +7856,8 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         }
         return true;
     };
-    if (!enable_binlog_index()) {
+    if (!enable_binlog_index() ||
+        num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
         return false;
     }
     try {
@@ -10211,7 +10227,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                     BuildTimestampIndex(ts.data(), num_rows));
                 auto timestamp_data = std::make_shared<TimestampData>();
                 timestamp_data->InitFromOwnedData(std::move(ts));
-                committer.Commit([this,
+                committer.Commit([&committer,
                                   timestamp_data = std::move(timestamp_data),
                                   timestamp_index = std::move(timestamp_index),
                                   num_rows](RuntimeResourceState& runtime,
@@ -10219,7 +10235,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                     runtime.timestamps = std::move(timestamp_data);
                     runtime.timestamp_index = std::move(timestamp_index);
                     runtime.timestamp_index_slot.reset();
-                    stats_.mem_size += sizeof(Timestamp) * num_rows;
+                    committer.StageMemorySizeDeltaLocked(sizeof(Timestamp) *
+                                                         num_rows);
                 });
             } else {
                 std::unique_ptr<cachinglayer::Translator<

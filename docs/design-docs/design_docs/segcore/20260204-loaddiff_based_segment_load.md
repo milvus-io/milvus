@@ -363,14 +363,17 @@ from raw values.
 `interim_indexes_to_build` groups supported vector fields being prepared without
 a persisted index in the complete target metadata or an interim index retained
 from the input snapshot. Persisted-index identity survives metadata compaction.
-Unchanged external columns do not cause new interim attempts. Execution still
-checks configuration, supported index types, row thresholds, and nullable data;
-it no longer uses another task's current ready state to decide whether to build.
+Unchanged external columns do not cause new interim attempts. A column staged
+for lazy materialization is excluded before any interim build work, so load
+does not open its reader. Execution also checks configuration, supported index
+types, row thresholds, and nullable data, without depending on another task's
+current index-ready state.
 Legacy direct `LoadFieldData()` constructs its fixed plan from its entry snapshot.
 Each group builds serially, retaining the original data loader's grouping;
 distinct groups may run in parallel. In particular, moving interim construction
 out of an eager multi-vector column group does not fan its fields out into
-additional concurrent builds. Lazy fields keep their separate groups.
+additional concurrent builds. Fields with separate non-lazy readers keep their
+separate groups.
 
 ### Execution boundary
 

@@ -409,7 +409,7 @@ AddWarmupProperty(milvus::proto::schema::CollectionSchema& schema_proto,
 }
 
 SchemaPtr
-CreateWarmupPolicySchema(bool include_vector) {
+CreateWarmupPolicySchema(bool include_vector, bool nullable_vector = false) {
     milvus::proto::schema::CollectionSchema schema_proto;
     auto* pk_field = schema_proto.add_fields();
     pk_field->set_fieldid(kWarmupPkFieldId);
@@ -421,6 +421,7 @@ CreateWarmupPolicySchema(bool include_vector) {
         auto* vector_field = schema_proto.add_fields();
         vector_field->set_fieldid(kWarmupVectorFieldId);
         vector_field->set_name("vec");
+        vector_field->set_nullable(nullable_vector);
         vector_field->set_data_type(
             milvus::proto::schema::DataType::FloatVector);
         auto* dim = vector_field->add_type_params();
@@ -5566,6 +5567,7 @@ TEST(SealedSegmentReopen, FailedFieldFanoutDoesNotPublishAndCanRetry) {
     const auto raw = PrepareInsertBinlog(
         kCollectionID, kPartitionID, kSegmentID, dataset, cm);
     auto initial = raw;
+    ASSERT_EQ(initial.field_infos.erase(TimestampFieldID.get()), 1);
     initial.field_infos.erase(first.get());
     initial.field_infos.erase(second.get());
     auto segment = CreateSealedSegment(schema);
@@ -5596,12 +5598,16 @@ TEST(SealedSegmentReopen, FailedFieldFanoutDoesNotPublishAndCanRetry) {
                   second, *sealed->TestGetLoadInfoSnapshot(), schema),
               "sync");
     const auto before = sealed->TestGetPublishedStateSnapshot();
+    const auto memory_before = sealed->GetMemoryUsageInBytes();
     auto good_target = previous;
+    add_binlog(good_target,
+               TimestampFieldID.get(),
+               raw.field_infos.at(TimestampFieldID.get()));
     add_binlog(good_target, first.get(), raw.field_infos.at(first.get()));
     add_binlog(good_target, second.get(), raw.field_infos.at(second.get()));
     auto bad_target = good_target;
-    // Both fields are independent jobs. The first can stage successfully while
-    // the second fails; neither staged result may become externally visible.
+    // Timestamp accounting and successful field work must stay staged even
+    // when another field job fails.
     auto* invalid =
         bad_target.mutable_binlog_paths(bad_target.binlog_paths_size() - 1);
     invalid->mutable_binlogs(0)->set_log_path(
@@ -5609,12 +5615,16 @@ TEST(SealedSegmentReopen, FailedFieldFanoutDoesNotPublishAndCanRetry) {
     OpContext context;
     EXPECT_THROW(sealed->Reopen(&context, bad_target), std::exception);
     EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
+    EXPECT_EQ(sealed->GetMemoryUsageInBytes(), memory_before);
     EXPECT_EQ(before->runtime->fields.count(first), 0);
     EXPECT_EQ(before->runtime->fields.count(second), 0);
 
     ASSERT_NO_THROW(sealed->Reopen(&context, good_target));
     const auto after = sealed->TestGetPublishedStateSnapshot();
     EXPECT_NE(after, before);
+    ASSERT_NE(after->runtime->timestamps, nullptr);
+    EXPECT_GE(sealed->GetMemoryUsageInBytes(),
+              memory_before + sizeof(Timestamp) * rows);
     EXPECT_EQ(after->runtime->fields.at(first)->NumRows(), rows);
     EXPECT_EQ(after->runtime->fields.at(second)->NumRows(), rows);
     EXPECT_EQ(before->runtime->fields.count(first), 0);
@@ -6444,6 +6454,60 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
         EXPECT_EQ(lazy->DataByteSize(), 1);
         EXPECT_EQ(open_calls->load(), 2);
         EXPECT_EQ(estimate_calls->load(), 1);
+    }
+}
+
+TEST(SealedSegmentCowState, InterimBuildDoesNotOpenLazyNullableVector) {
+    auto schema = CreateWarmupPolicySchema(/*include_vector=*/true,
+                                           /*nullable_vector=*/true);
+    const FieldId vec(kWarmupVectorFieldId);
+    FieldIndexMeta vector_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, vector_meta}});
+    auto config = SegcoreConfig::default_config();
+    config.set_lazy_column_group_enabled(true);
+    config.set_enable_interim_segment_index(true);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(1);
+    constexpr int64_t rows = 64;  // Above the interim build threshold (39).
+    for (bool async_enabled : {false, true}) {
+        SCOPED_TRACE(async_enabled);
+        auto async_guard = SetLoadAsyncReadForTest(async_enabled);
+        auto segment = CreateSealedSegment(schema, index_meta, 1011, config);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        const auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+        proto::segcore::SegmentLoadInfo load_proto;
+        load_proto.set_segmentid(1011);
+        load_proto.set_num_of_rows(rows);
+        load_proto.set_storageversion(STORAGE_V3);
+        load_proto.set_manifest_path("test-manifest");
+        SegmentLoadInfo load_info(load_proto, layout);
+        auto groups = MakeWarmupTestColumnGroups();
+        auto open_calls = std::make_shared<std::atomic<int>>(0);
+        auto reader = std::make_shared<WarmupTestReader>(
+            groups, true, arrow::Status::OK(), nullptr, nullptr, open_calls);
+
+        const auto columns = sealed->TestStageLoadColumnGroupsWithReader(
+            groups,
+            std::make_shared<milvus_storage::api::Properties>(),
+            /*eager_cg_field_ids=*/{},
+            {{0, {vec}}},
+            load_info,
+            layout,
+            std::move(reader));
+        ASSERT_EQ(columns.size(), 1);
+        const auto proxy =
+            std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
+        ASSERT_NE(proxy, nullptr);
+        EXPECT_TRUE(proxy->IsLazy());
+        EXPECT_FALSE(proxy->IsMaterialized());
+        EXPECT_EQ(open_calls->load(), 0);
     }
 }
 
