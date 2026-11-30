@@ -2155,12 +2155,16 @@ class NullableSparseDiskBuildTest
       public testing::WithParamInterface<SparseDiskBuildCase> {};
 
 TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
-    constexpr auto index_type = "SPARSE_INVERTED_INDEX_TIERED";
-    if (!knowhere::IndexFactory::GetIndexFeatures().count(index_type)) {
-        GTEST_SKIP() << "Tiered sparse index unavailable";
-    }
     const auto build_case = GetParam();
     const bool all_null = build_case != SparseDiskBuildCase::MixedBinlog;
+    const char* index_type = "SPARSE_INVERTED_INDEX_TIERED";
+    if (!knowhere::IndexFactory::GetIndexFeatures().count(index_type)) {
+        if (!all_null) {
+            GTEST_SKIP() << "Tiered sparse index unavailable";
+        }
+        // The disk wrapper handles all-null segments using only the ID map.
+        index_type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    }
     constexpr int64_t logical_rows = 9;
     constexpr int64_t dim = 30109;
     constexpr auto type = DataType::VECTOR_SPARSE_U32_F32;
