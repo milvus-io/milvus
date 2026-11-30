@@ -1439,125 +1439,113 @@ TEST_P(TestLazyManifest, AsyncPrewarmKeepsForegroundLoadAvailable) {
         return code;
     };
     LazyColumnGroupGuard lazy_group_guard(true);
-    const auto previous_async =
-        storagev2translator::StorageV2AsyncLoadEnabled();
-    auto restore_async = folly::makeGuard([&] {
-        storagev2translator::SetStorageV2AsyncLoadEnabled(previous_async);
-    });
     auto policies =
         cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
     CacheWarmupPolicyGuard warmup_guard(policies);
-    for (bool async_enabled : {false, true}) {
-        SCOPED_TRACE(async_enabled);
-        storagev2translator::SetStorageV2AsyncLoadEnabled(async_enabled);
-        auto path = UniqueManifestTestPath("prewarm_cancel_cold_metadata");
-        auto fs = GetDefaultArrowFileSystem();
-        StorageV2TempDirGuard dir_guard(fs, path);
-        milvus::test::V3SegmentTestData data(
-            schema_,
-            1,
-            64,
-            128,
-            TestLocalPath,
-            path,
-            PerFieldManifestTestGroupPattern(schema_));
-        auto segment = CreateV3ManifestSegment(data, 3195);
-        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-        ASSERT_NE(sealed, nullptr);
-        auto current = sealed->TestGetPublishedStateSnapshot();
-        auto reader =
-            std::make_shared<BlockingMetadataReader>(current->runtime->reader);
-        auto groups = reader->get_column_groups();
-        const auto field = fields.at("int64");
-        const auto name = schema_->get_storage_column_name(field);
-        size_t index = 0;
-        for (; index < groups->size(); ++index) {
-            const auto& columns = groups->at(index)->columns;
-            if (std::find(columns.begin(), columns.end(), name) !=
-                columns.end()) {
-                break;
-            }
+    auto path = UniqueManifestTestPath("prewarm_cancel_cold_metadata");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    milvus::test::V3SegmentTestData data(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        path,
+        PerFieldManifestTestGroupPattern(schema_));
+    auto segment = CreateV3ManifestSegment(data, 3195);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto current = sealed->TestGetPublishedStateSnapshot();
+    auto reader =
+        std::make_shared<BlockingMetadataReader>(current->runtime->reader);
+    auto groups = reader->get_column_groups();
+    const auto field = fields.at("int64");
+    const auto name = schema_->get_storage_column_name(field);
+    size_t index = 0;
+    for (; index < groups->size(); ++index) {
+        const auto& columns = groups->at(index)->columns;
+        if (std::find(columns.begin(), columns.end(), name) != columns.end()) {
+            break;
         }
-        ASSERT_LT(index, groups->size());
-        auto staging_segment = CreateSealedSegment(schema_);
-        auto* staging =
-            dynamic_cast<ChunkedSegmentSealedImpl*>(staging_segment.get());
-        ASSERT_NE(staging, nullptr);
-        auto column =
-            staging
-                ->TestStageLoadColumnGroupsWithReader(
-                    groups,
-                    storage::LoonFFIPropertiesSingleton::GetInstance()
-                        .GetProperties(),
-                    /*eager_cg_field_ids=*/{},
-                    /*lazy_cg_field_ids=*/{{static_cast<int>(index), {field}}},
-                    *current->load_info,
-                    schema_,
-                    reader)
-                .front();
-        auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
-        ASSERT_NE(proxy, nullptr);
-        ASSERT_TRUE(proxy->IsLazy());
-        ASSERT_FALSE(proxy->IsMaterialized());
-        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-        runtime->fields.insert_or_assign(field, column);
-        sealed->TestPublishRuntimeResourceState(std::move(runtime));
-
-        auto foreground = CreateSealedSegment(schema_, nullptr, 3196);
-        auto* load_segment =
-            dynamic_cast<ChunkedSegmentSealedImpl*>(foreground.get());
-        ASSERT_NE(load_segment, nullptr);
-        load_segment->SetLoadInfo(MakeV3ManifestLoadInfo(data, 3196));
-
-        auto load_executing =
-            milvus::monitor::internal_cgo_executing_task_total_load.Value();
-        auto prewarm_executing =
-            milvus::monitor::internal_cgo_executing_task_total_prewarm.Value();
-        reader->Arm();
-        auto started = reader->Started();
-        const int64_t field_id = field.get();
-        using FuturePtr = std::unique_ptr<CFuture, decltype(&future_destroy)>;
-        FuturePtr warm(
-            AsyncSegmentPrewarm(
-                static_cast<SegmentInterface*>(sealed), &field_id, 1),
-            future_destroy);
-        auto warming = std::async(std::launch::async, await_future, warm.get());
-        FuturePtr load(nullptr, future_destroy);
-        std::future<int> loading;
-        auto release = folly::makeGuard([&] { reader->Release(); });
-        ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
-                  std::future_status::ready);
-        EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 1);
-        EXPECT_EQ(
-            milvus::monitor::internal_cgo_executing_task_total_prewarm.Value(),
-            prewarm_executing + 1);
-        EXPECT_EQ(
-            milvus::monitor::internal_cgo_executing_task_total_load.Value(),
-            load_executing);
-
-        load.reset(AsyncSegmentLoad(
-            CTraceContext{}, static_cast<SegmentInterface*>(load_segment)));
-        loading = std::async(std::launch::async, await_future, load.get());
-        EXPECT_EQ(loading.wait_for(std::chrono::seconds(5)),
-                  std::future_status::ready)
-            << "foreground load waited for the blocked prewarm";
-        EXPECT_FALSE(future_is_ready(warm.get()));
-
-        future_cancel(warm.get());
-        reader->Release();
-        EXPECT_EQ(warming.get(), ErrorCode::FollyCancel);
-        EXPECT_EQ(loading.get(), ErrorCode::Success);
-        EXPECT_FALSE(proxy->IsMaterialized());
-        EXPECT_EQ(reader->async_calls, async_enabled ? 1 : 0);
-        EXPECT_EQ(reader->sync_calls, async_enabled ? 0 : 1);
-
-        OpContext fresh_ctx;
-        sealed->Prewarm(&fresh_ctx, {field});
-        EXPECT_TRUE(proxy->IsMaterialized());
-        EXPECT_EQ(reader->async_calls, async_enabled ? 2 : 0);
-        EXPECT_EQ(reader->sync_calls, async_enabled ? 0 : 2);
     }
+    ASSERT_LT(index, groups->size());
+    auto staging_segment = CreateSealedSegment(schema_);
+    auto* staging =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(staging_segment.get());
+    ASSERT_NE(staging, nullptr);
+    auto column =
+        staging
+            ->TestStageLoadColumnGroupsWithReader(
+                groups,
+                storage::LoonFFIPropertiesSingleton::GetInstance()
+                    .GetProperties(),
+                /*eager_cg_field_ids=*/{},
+                /*lazy_cg_field_ids=*/{{static_cast<int>(index), {field}}},
+                *current->load_info,
+                schema_,
+                reader)
+            .front();
+    auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
+    ASSERT_NE(proxy, nullptr);
+    ASSERT_TRUE(proxy->IsLazy());
+    ASSERT_FALSE(proxy->IsMaterialized());
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->fields.insert_or_assign(field, column);
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    auto foreground = CreateSealedSegment(schema_, nullptr, 3196);
+    auto* load_segment =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(foreground.get());
+    ASSERT_NE(load_segment, nullptr);
+    load_segment->SetLoadInfo(MakeV3ManifestLoadInfo(data, 3196));
+
+    auto load_executing =
+        milvus::monitor::internal_cgo_executing_task_total_load.Value();
+    auto prewarm_executing =
+        milvus::monitor::internal_cgo_executing_task_total_prewarm.Value();
+    reader->Arm();
+    auto started = reader->Started();
+    const int64_t field_id = field.get();
+    using FuturePtr = std::unique_ptr<CFuture, decltype(&future_destroy)>;
+    FuturePtr warm(AsyncSegmentPrewarm(
+                       static_cast<SegmentInterface*>(sealed), &field_id, 1),
+                   future_destroy);
+    auto warming = std::async(std::launch::async, await_future, warm.get());
+    FuturePtr load(nullptr, future_destroy);
+    std::future<int> loading;
+    auto release = folly::makeGuard([&] { reader->Release(); });
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 1);
+    EXPECT_EQ(
+        milvus::monitor::internal_cgo_executing_task_total_prewarm.Value(),
+        prewarm_executing + 1);
+    EXPECT_EQ(milvus::monitor::internal_cgo_executing_task_total_load.Value(),
+              load_executing);
+
+    load.reset(AsyncSegmentLoad(CTraceContext{},
+                                static_cast<SegmentInterface*>(load_segment)));
+    loading = std::async(std::launch::async, await_future, load.get());
+    EXPECT_EQ(loading.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready)
+        << "foreground load waited for the blocked prewarm";
+    EXPECT_FALSE(future_is_ready(warm.get()));
+
+    future_cancel(warm.get());
+    reader->Release();
+    EXPECT_EQ(warming.get(), ErrorCode::FollyCancel);
+    EXPECT_EQ(loading.get(), ErrorCode::Success);
+    EXPECT_FALSE(proxy->IsMaterialized());
+    EXPECT_EQ(reader->async_calls, 1);
+    EXPECT_EQ(reader->sync_calls, 0);
+
+    OpContext fresh_ctx;
+    sealed->Prewarm(&fresh_ctx, {field});
+    EXPECT_TRUE(proxy->IsMaterialized());
+    EXPECT_EQ(reader->async_calls, 2);
+    EXPECT_EQ(reader->sync_calls, 0);
 }
 
 TEST_P(TestLazyManifest, LazyManifestDefersTextMatchAfterIndexCreation) {
