@@ -88,61 +88,67 @@ func TestBackupSourcePluginContext(t *testing.T) {
 	validArtifact := base64.StdEncoding.EncodeToString([]byte(`{"ez_id":17}`))
 	denied := errors.New("source KMS denied Decrypt")
 	for _, tc := range []struct {
-		name     string
-		artifact string
-		cipher   hook.Cipher
-		err      error
+		name                  string
+		artifact              string
+		cipher                hook.Cipher
+		err                   error
+		extraErr              error
+		notErr                error
+		wantRetryable         bool
+		wantCanceledOrTimeout bool
 	}{
-		{"invalid base64 artifact", "!", importResolverCipher{}, merr.ErrParameterInvalid},
-		{"invalid json artifact", base64.StdEncoding.EncodeToString([]byte("not-json")), importResolverCipher{}, merr.ErrParameterInvalid},
-		{"non-positive ez_id artifact", base64.StdEncoding.EncodeToString([]byte(`{"ez_id":0}`)), importResolverCipher{}, merr.ErrParameterInvalid},
-		{"missing cipher", validArtifact, nil, merr.ErrOperationNotSupported},
-		{"cipher without resolver", validArtifact, testCipher{}, merr.ErrServiceUnimplemented},
-		{"empty resolved keyset", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 17, nil, nil
-		}}, merr.ErrServiceInternal},
-		{"mismatched ezID", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 18, []byte("key"), nil
-		}}, merr.ErrServiceInternal},
-		{"provider error survives", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 0, nil, denied
-		}}, denied},
-		{"temporary error maps to service unavailable", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 0, nil, fmt.Errorf("kms throttled: %w", temporaryTestError{msg: "try again"})
-		}}, merr.ErrServiceUnavailable},
-		{"joined temporary error maps to service unavailable", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 0, nil, errors.Join(errors.New("outer"), causeOnlyError{cause: temporaryTestError{msg: "retry"}})
-		}}, merr.ErrServiceUnavailable},
-		{"deadline exceeded maps to service unavailable", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 0, nil, context.DeadlineExceeded
-		}}, merr.ErrServiceUnavailable},
-		{"context canceled passes through", validArtifact, importResolverCipher{resolve: func(string) (int64, []byte, error) {
-			return 0, nil, context.Canceled
-		}}, context.Canceled},
+		{name: "invalid base64 artifact", artifact: "!", cipher: importResolverCipher{}, err: merr.ErrParameterInvalid},
+		{name: "invalid json artifact", artifact: base64.StdEncoding.EncodeToString([]byte("not-json")), cipher: importResolverCipher{}, err: merr.ErrParameterInvalid},
+		{name: "non-positive ez_id artifact", artifact: base64.StdEncoding.EncodeToString([]byte(`{"ez_id":0}`)), cipher: importResolverCipher{}, err: merr.ErrParameterInvalid},
+		{name: "missing cipher", artifact: validArtifact, err: merr.ErrOperationNotSupported, extraErr: errCipherPluginMissing},
+		{name: "cipher without resolver", artifact: validArtifact, cipher: testCipher{}, err: merr.ErrServiceUnimplemented},
+		{
+			name: "empty resolved keyset", artifact: validArtifact, err: merr.ErrServiceInternal,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) { return 17, nil, nil }},
+		},
+		{
+			name: "mismatched ezID", artifact: validArtifact, err: merr.ErrServiceInternal,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) { return 18, []byte("key"), nil }},
+		},
+		{
+			name: "provider error survives", artifact: validArtifact, err: denied,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) { return 0, nil, denied }},
+		},
+		{
+			name: "temporary error maps to service unavailable", artifact: validArtifact, err: merr.ErrServiceUnavailable, wantRetryable: true,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) {
+				return 0, nil, fmt.Errorf("kms throttled: %w", temporaryTestError{msg: "try again"})
+			}},
+		},
+		{
+			name: "joined temporary error maps to service unavailable", artifact: validArtifact, err: merr.ErrServiceUnavailable, wantRetryable: true,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) {
+				return 0, nil, errors.Join(errors.New("outer"), causeOnlyError{cause: temporaryTestError{msg: "retry"}})
+			}},
+		},
+		{
+			name: "deadline exceeded maps to service unavailable", artifact: validArtifact, err: merr.ErrServiceUnavailable,
+			extraErr: context.DeadlineExceeded, wantRetryable: true, wantCanceledOrTimeout: true,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) { return 0, nil, context.DeadlineExceeded }},
+		},
+		{
+			name: "context canceled passes through", artifact: validArtifact, err: context.Canceled,
+			notErr: merr.ErrServiceUnavailable, wantCanceledOrTimeout: true,
+			cipher: importResolverCipher{resolve: func(string) (int64, []byte, error) { return 0, nil, context.Canceled }},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			storeCipher(tc.cipher)
 			ctx, err := ResolveImportEZ(tc.artifact)
 			require.ErrorIs(t, err, tc.err)
-			if tc.cipher == nil {
-				require.ErrorIs(t, err, errCipherPluginMissing)
-				require.False(t, merr.IsRetryableErr(err))
-				require.False(t, merr.IsCanceledOrTimeout(err))
+			if tc.extraErr != nil {
+				require.ErrorIs(t, err, tc.extraErr)
 			}
-			if tc.name == "deadline exceeded maps to service unavailable" {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.True(t, merr.IsRetryableErr(err))
-				require.True(t, merr.IsCanceledOrTimeout(err))
+			if tc.notErr != nil {
+				require.NotErrorIs(t, err, tc.notErr)
 			}
-			if tc.name == "context canceled passes through" {
-				require.NotErrorIs(t, err, merr.ErrServiceUnavailable)
-				require.False(t, merr.IsRetryableErr(err))
-				require.True(t, merr.IsCanceledOrTimeout(err))
-			}
-			if tc.name == "provider error survives" || tc.name == "cipher without resolver" {
-				require.False(t, merr.IsRetryableErr(err))
-				require.False(t, merr.IsCanceledOrTimeout(err))
-			}
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			require.Equal(t, tc.wantCanceledOrTimeout, merr.IsCanceledOrTimeout(err))
 			require.Nil(t, ctx)
 		})
 	}

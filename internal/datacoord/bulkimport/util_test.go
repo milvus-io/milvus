@@ -1768,6 +1768,50 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 	}
 }
 
+func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dataTs        uint64
+		fileRange     *commonpb.IDRange
+		tsErr         error
+		allocNErr     error
+		wantRetryable bool
+		wantErrIs     []error
+	}{
+		{name: "transient AllocTimestamp", tsErr: errors.New("tso rpc failed"), wantRetryable: true},
+		{name: "AllocTimestamp deadline", tsErr: context.DeadlineExceeded, wantRetryable: true, wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "transient AllocN", dataTs: 1000, allocNErr: errors.New("alloc id rpc failed"), wantRetryable: true},
+		{name: "ErrParameterInvalid from AllocN", dataTs: 1000, allocNErr: merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrIDRangeTooSmall", dataTs: 1000, fileRange: &commonpb.IDRange{Begin: 100, End: 105}, wantErrIs: []error{importid.ErrIDRangeTooSmall, merr.ErrImportSysFailed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := &internalpb.ImportFile{Id: 41, Paths: []string{"input.parquet"}, IdRange: tc.fileRange}
+			job := &Job{ImportJob: &datapb.ImportJob{
+				JobID: 11, CollectionID: 23, Version: internalpb.ImportVersion_ImportVersionV2,
+				State: internalpb.ImportJobState_Importing, DataTs: tc.dataTs, Files: []*internalpb.ImportFile{file},
+			}}
+			task := &Task{}
+			task.Task.Store(&datapb.ImportTaskV2{
+				JobID: 11, TaskID: 32, CollectionID: 23,
+				FileStats: []*datapb.ImportFileStats{{ImportFile: file, TotalRows: 10}},
+			})
+			alloc := allocator.NewMockAllocator(t)
+			if tc.tsErr != nil {
+				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.tsErr).Once()
+			}
+			if tc.allocNErr != nil {
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocNErr).Once()
+			}
+			req, err := AssembleImportRequest(task, job, nil, alloc)
+			require.Nil(t, req)
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			for _, target := range tc.wantErrIs {
+				require.True(t, errors.Is(err, target), "expected %v in %v", target, err)
+			}
+		})
+	}
+}
+
 func TestValidateImportFilePaths(t *testing.T) {
 	backupOptions := []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}}
 	l0Options := []*commonpb.KeyValuePair{{Key: "l0_import", Value: "true"}}
