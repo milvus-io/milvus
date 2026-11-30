@@ -655,7 +655,7 @@ InvertedIndexLoader::DeriveCaps(const Config& index_meta) {
         families::kInverted,
         index_meta,
         ReaderCaps{
-            .point_and_range = true,
+            .predicate = true,
             .pattern_match = IsStringDataType(params.value_type),
             .nested = params.nested,
             .exact = !params.nested,

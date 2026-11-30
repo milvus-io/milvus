@@ -27,7 +27,7 @@ namespace milvus::index {
 struct ReaderCaps {
     // IScalarPredicateReader<T>: In / NotIn / Range, not arbitrary expressions.
     // INullReader is separate and has no capability bit here.
-    bool point_and_range = false;
+    bool predicate = false;
 
     // Exposes IPatternMatchReader, not support for every PatternOp. Call
     // ShouldUseForOp(op, pattern) before use; a reader may support only prefix

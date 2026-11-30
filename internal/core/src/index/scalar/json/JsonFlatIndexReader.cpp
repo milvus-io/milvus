@@ -361,7 +361,7 @@ class JsonBoolPathReader final : public JsonPathReaderBase,
 
     ReaderCaps
     Caps() const override {
-        return ReaderCaps{.point_and_range = true, .exact = true};
+        return ReaderCaps{.predicate = true, .exact = true};
     }
 
     DataType
@@ -667,7 +667,7 @@ class JsonNumericPathReader final : public JsonPathReaderBase,
 
     ReaderCaps
     Caps() const override {
-        return ReaderCaps{.point_and_range = true, .exact = true};
+        return ReaderCaps{.predicate = true, .exact = true};
     }
 
     DataType
@@ -917,7 +917,7 @@ class JsonStringPathReader final
     ReaderCaps
     Caps() const override {
         return ReaderCaps{
-            .point_and_range = true,
+            .predicate = true,
             .pattern_match = true,
             .exact = true,
         };

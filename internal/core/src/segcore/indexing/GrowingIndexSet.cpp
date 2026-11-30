@@ -306,7 +306,7 @@ GrowingIndexSet::StageAppender(const Schema& schema,
         // VARCHAR exposes IPatternMatchReader for literal PrefixMatch only.
         // Expr checks ShouldUseForOp before executing a pattern operation.
         Appender appender(field_meta.get_id(),
-                          index::ReaderCaps{.point_and_range = true,
+                          index::ReaderCaps{.predicate = true,
                                             .pattern_match = scalar_type ==
                                                              DataType::VARCHAR},
                           std::move(owner));

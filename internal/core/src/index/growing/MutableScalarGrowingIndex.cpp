@@ -145,7 +145,7 @@ ReaderCaps
 MutableScalarCaps() {
     // VARCHAR exposes the pattern interface for literal PrefixMatch only;
     // ShouldUseForOpImpl rejects LIKE, postfix, substring and regex operations.
-    return {.point_and_range = true,
+    return {.predicate = true,
             .pattern_match = std::is_same_v<T, std::string_view>};
 }
 

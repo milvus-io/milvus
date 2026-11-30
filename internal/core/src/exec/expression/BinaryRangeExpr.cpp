@@ -1232,7 +1232,7 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
         return;
     }
 
-    auto req = MakeIndexRequirement(RequiredReader::PointAndRange);
+    auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
     SelectAndCreateIndexReader(req);
     if (exec_path_ != ExprExecPath::ScalarIndex) {

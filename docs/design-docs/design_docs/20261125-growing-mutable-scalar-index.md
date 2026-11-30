@@ -124,7 +124,7 @@ The reader may cover more than `N` rows; Expr consumes only `[0, N)`, followed b
 delete/TTL visibility masks. The explicit-offset path accepts a larger bitmap while checking
 each requested offset against `N`. No timestamp is duplicated in B-tree postings.
 
-`ReaderCaps::point_and_range` advertises equality/inequality, IN/NOT IN, and ordered ranges through
+`ReaderCaps::predicate` advertises equality/inequality, IN/NOT IN, and ordered ranges through
 `IScalarPredicateReader<T>`; it does not advertise arbitrary expressions. NULL queries use
 `INullReader`. For VARCHAR, `pattern_match` exposes the pattern interface, but
 `ShouldUseForOp` accepts only literal `PrefixMatch`. Postfix, substring, general LIKE, regex,
