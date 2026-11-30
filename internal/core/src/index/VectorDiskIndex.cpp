@@ -372,6 +372,9 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
                       KnowhereStatusString(stat));
         span_load_engine->End();
         SetDim(index_.Dim());
+    } else if constexpr (std::is_same_v<T, knowhere::sparse_u32_f32>) {
+        SetDim(ResolveDatasetOrConfigDim<T>(
+            nullptr, load_config, "load all-null sparse disk index"));
     } else {
         auto dim = GetValueFromConfig<int64_t>(load_config, DIM_KEY);
         if (dim.has_value()) {
@@ -545,7 +548,7 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
 
     if (id_map_dataset != nullptr) {
         if (!is_embedding_list && raw_data_rows == 0) {
-            SetDim(ResolveDatasetOrConfigDim(
+            SetDim(ResolveDatasetOrConfigDim<T>(
                 id_map_dataset, build_config, "build all-null disk index"));
             prepare_metadata_id_map(id_map_dataset);
             file_manager_->RemoveRawDataFiles();
@@ -562,7 +565,7 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
         if (offsets.size() <= 1) {
             if (id_map_dataset != nullptr && raw_data_rows == 0 &&
                 all_null_nullable) {
-                SetDim(ResolveDatasetOrConfigDim(
+                SetDim(ResolveDatasetOrConfigDim<T>(
                     id_map_dataset,
                     build_config,
                     "build all-null emb-list disk index"));
@@ -719,7 +722,7 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     const auto id_map_only_build =
         GetIdMapOnlyBuildPlan(dataset, is_embedding_list);
     if (id_map_only_build.enabled) {
-        SetDim(ResolveDatasetOrConfigDim(
+        SetDim(ResolveDatasetOrConfigDim<T>(
             dataset, build_config, "build metadata-only disk index"));
         if (id_map_only_build.empty_embedding_list) {
             empty_emb_list_offsets_ = {0};

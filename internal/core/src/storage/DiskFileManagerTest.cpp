@@ -56,6 +56,7 @@
 #include "common/protobuf_utils.h"
 #include "filemanager/InputStream.h"
 #include "filemanager/OutputStream.h"
+#include "folly/ScopeGuard.h"
 #include "gtest/gtest.h"
 #include "index/IndexStats.h"
 #include "index/Meta.h"
@@ -2146,6 +2147,122 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskValidDataFile) {
     local_chunk_manager->Remove(valid_data_path);
     cm_->Remove(insert_file_path);
 }
+
+enum class SparseDiskBuildCase { AllNullBinlog, MixedBinlog, AllNullDataset };
+
+class NullableSparseDiskBuildTest
+    : public DiskAnnFileManagerTest,
+      public testing::WithParamInterface<SparseDiskBuildCase> {};
+
+TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
+    constexpr auto index_type = "SPARSE_INVERTED_INDEX_TIERED";
+    if (!knowhere::IndexFactory::GetIndexFeatures().count(index_type)) {
+        GTEST_SKIP() << "Tiered sparse index unavailable";
+    }
+    const auto build_case = GetParam();
+    const bool all_null = build_case != SparseDiskBuildCase::MixedBinlog;
+    constexpr int64_t logical_rows = 9;
+    constexpr int64_t dim = 30109;
+    constexpr auto type = DataType::VECTOR_SPARSE_U32_F32;
+    const int64_t segment_id = 3100 + static_cast<int>(build_case);
+    FieldDataMeta field_meta = {1, 2, segment_id, 100};
+    field_meta.field_schema.set_data_type(ToProtoDataType(type));
+    field_meta.field_schema.set_nullable(true);
+    IndexMeta index_meta = {
+        segment_id, 100, 1000, 1, "test", "sparse", type, -1};
+    storage::FileManagerContext context(field_meta, index_meta, cm_, fs_);
+    const auto version = knowhere::Version::GetMaximumVersion().VersionNumber();
+    using SparseDiskIndex =
+        milvus::index::VectorDiskAnnIndex<knowhere::sparse_u32_f32>;
+
+    const uint8_t valid[] = {static_cast<uint8_t>(all_null ? 0 : 0b10010), 0};
+    const auto path = TestLocalPath + "diskann/nullable_sparse/" +
+                      std::to_string(segment_id) + "/1";
+    std::vector<std::string> files;
+    auto cleanup = folly::makeGuard([&] {
+        if (build_case != SparseDiskBuildCase::AllNullDataset) {
+            cm_->Remove(path);
+        }
+        for (const auto& file : files) {
+            cm_->Remove(file);
+        }
+    });
+    {
+        SparseDiskIndex built(
+            DataType::NONE, index_type, knowhere::metric::IP, version, context);
+        milvus::Config config;
+        config[milvus::index::METRIC_TYPE] = knowhere::metric::IP;
+        if (build_case == SparseDiskBuildCase::AllNullDataset) {
+            auto dataset = knowhere::GenDataSet(0, 0, nullptr);
+            dataset->SetIsSparse(true);
+            dataset->SetIdMapData(
+                knowhere::IdMapData::FromValidBitmap(valid, logical_rows));
+            built.BuildWithDataset(dataset, config);
+        } else {
+            knowhere::sparse::SparseRow<float> rows[] = {
+                knowhere::sparse::SparseRow<float>(1),
+                knowhere::sparse::SparseRow<float>(1)};
+            rows[0].set_at(0, dim - 1, 1.0F);
+            rows[1].set_at(0, 2, 1.0F);
+            auto data = storage::CreateFieldData(type, DataType::NONE, true, 1);
+            data->FillFieldData(
+                all_null ? nullptr : rows, valid, logical_rows, 0);
+            auto reader = std::make_shared<storage::PayloadReader>(data);
+            storage::InsertData insert(reader);
+            insert.SetFieldDataMeta(field_meta);
+            insert.SetTimestamps(0, 100);
+            auto bytes = insert.Serialize(storage::StorageType::Remote);
+            cm_->Write(path, bytes.data(), bytes.size());
+            config[DIM_KEY] = -1;
+            config[INSERT_FILES_KEY] = std::vector<std::string>{path};
+            built.Prepare(config);
+            ASSERT_TRUE(built.TryReserveBuild(config));
+            built.Build(config);
+        }
+        files = built.Upload(config)->GetIndexFiles();
+    }
+    if (all_null) {
+        ASSERT_EQ(files.size(), 1);
+        EXPECT_TRUE(milvus::index::IsValidDataDiskFileSlice(files.front()));
+    }
+    knowhere::sparse::SparseRow<float> row(1);
+    row.set_at(0, dim - 1, 1.0F);
+    auto query = knowhere::GenDataSet(1, dim, &row);
+    query->SetIsSparse(true);
+    for (bool omit_dim : {false, true}) {
+        SCOPED_TRACE(omit_dim);
+        milvus::Config config;
+        config["index_files"] = files;
+        config[milvus::index::METRIC_TYPE] = knowhere::metric::IP;
+        if (!omit_dim) {
+            config[DIM_KEY] = -1;
+        }
+        SparseDiskIndex loaded(
+            DataType::NONE, index_type, knowhere::metric::IP, version, context);
+        loaded.Load(milvus::tracer::TraceContext{}, config);
+        EXPECT_EQ(loaded.GetDim(), all_null ? 0 : dim);
+        ASSERT_TRUE(loaded.HasValidData());
+        EXPECT_EQ(loaded.GetLogicalCount(), logical_rows);
+        EXPECT_EQ(loaded.GetValidCount(), all_null ? 0 : 2);
+        for (int64_t i = 0; i < logical_rows; ++i) {
+            EXPECT_EQ(loaded.IsRowValid(i), !all_null && (i == 1 || i == 4));
+        }
+        SearchInfo info;
+        info.metric_type_ = knowhere::metric::IP;
+        info.topk_ = 1;
+        SearchResult result;
+        loaded.Query(query, info, milvus::BitsetView{}, nullptr, result);
+        ASSERT_EQ(result.seg_offsets_.size(), 1);
+        EXPECT_EQ(result.seg_offsets_.front(),
+                  all_null ? INVALID_SEG_OFFSET : 1);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(NullableSegments,
+                         NullableSparseDiskBuildTest,
+                         testing::Values(SparseDiskBuildCase::AllNullBinlog,
+                                         SparseDiskBuildCase::MixedBinlog,
+                                         SparseDiskBuildCase::AllNullDataset));
 
 TEST_F(DiskAnnFileManagerTest, BuildAllNullNullableDiskVectorIndexFromDataset) {
     const int64_t collection_id = 1;
