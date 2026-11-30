@@ -21,7 +21,8 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
         data = reply["Result"]
         rows_key = "Requests" if action == "list" else "Canceled"
         rows = [dict(id=row["ID"], trace=row["TraceID"], proxy=row["ProxyID"],
-                     tasks=row["TaskIDs"] or [], kind=row["Type"], user=row["User"])
+                     tasks=row["TaskIDs"] or [], kind=row["Type"], user=row["User"],
+                     expr=row["Expr"], address=row["ClientAddr"])
                 for row in data[rows_key] or []]
         nodes = data["NodeResults"]
         assert nodes and all(node["Err"] is None and not node["Unimplemented"] for node in nodes)
@@ -44,7 +45,8 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
     data = reply["data"]
     key = "requests" if action == "list" else "canceled"
     rows = [dict(id=row["requestId"], trace=row.get("traceId"), proxy=row["proxyId"],
-                 tasks=[int(task) for task in row.get("taskIds") or []], kind=row["type"], user=row.get("user"))
+                 tasks=[int(task) for task in row.get("taskIds") or []], kind=row["type"], user=row.get("user"),
+                 expr=row.get("expr"), address=row.get("clientAddr"))
             for row in data[key] or []]
     nodes = data["nodeResults"]
     assert nodes and all(node["code"] == 0 and not node["unimplemented"] for node in nodes)

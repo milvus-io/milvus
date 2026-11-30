@@ -37,3 +37,12 @@ management transports.
 Set `MILVUS_RUNNING_REQUEST_SEGMENT_WAIT_PLAN` to a JSON file with
 `namespace`, the two direct `proxy_uris`, and `worker` with `pod`
 and optional `container`. Use the dedicated T14 segment-wait image.
+
+## Transport observability
+
+Set `MILVUS_RUNNING_REQUEST_OBSERVABILITY_PLAN` to a JSON file with
+`disposable_cluster: true`, `namespace`, `proxy_uris`, and `proxy_pods`.
+List the two Proxies in the same order. Use direct endpoints and an
+isolated deployment, because the socket and counter assertions depend
+on observing only the test's connections and cancellations. An admin
+token is required for the restricted-user counter case.
