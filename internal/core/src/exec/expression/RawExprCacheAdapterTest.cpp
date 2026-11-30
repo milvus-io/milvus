@@ -833,7 +833,7 @@ TEST_F(RawExprCacheAdapterTest, CacheMissPrefetchUsesSinglePoolTask) {
 }
 
 TEST_F(RawExprCacheAdapterTest,
-       ShortCircuitedLeafCancelsWarmReadAndResumesNextBatch) {
+       ShortCircuitedBatchPreservesPrefetchForNextBatch) {
     auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
     std::promise<void> release;
     auto gate = release.get_future().share();
@@ -855,14 +855,16 @@ TEST_F(RawExprCacheAdapterTest,
     VectorPtr result;
     conjunct.Eval(context, result);
     EXPECT_EQ(second->eval_count, 0);
+    EXPECT_EQ(second->cursor_pos(), kBatchSize);
     release.set_value();
     unblock.dismiss();
     pool->join();
-    EXPECT_EQ(second->prefetch_count, 0);
+    EXPECT_EQ(second->prefetch_count, 1);
 
     context.set_bitmap_input(TargetBitmap(kBatchSize, true));
     conjunct.Eval(context, result);
     EXPECT_EQ(second->eval_count, 1);
+    EXPECT_EQ(second->prefetch_count, 1);
     EXPECT_EQ(second->cursor_pos(), 2 * kBatchSize);
     auto column = std::dynamic_pointer_cast<ColumnVector>(result);
     ASSERT_NE(column, nullptr);
