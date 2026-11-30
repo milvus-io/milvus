@@ -89,20 +89,14 @@ func NewHandlersV2(proxyClient types.ProxyComponent) *HandlersV2 {
 	return h
 }
 
-// dqlAdmission rejects a DQL request with 429 while the proxy's DQL queue is
-// full, before the body is decoded. The scheduler's Enqueue stays the
-// authority; this only pre-fires the TooManyRequests verdict Enqueue would
-// return after the decoding cost had already been paid, so admitting a request
-// that later hits a full queue (or vice versa) is benign.
-func (h *HandlersV2) dqlAdmission(handler gin.HandlerFunc) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if paramtable.Get().HTTPCfg.DQLAdmissionEnabled.GetAsBool() && h.dqlQueueFull() {
-			err := merr.WrapErrTooManyRequests(int32(proxy.Params.ProxyCfg.MaxTaskNum.GetAsInt()))
-			rejectQueueFullBeforeDecode(c, err)
-			return
-		}
-		handler(c)
+// dqlAdmission rejects a DQL request with 429 before reading or decompressing
+// its body when the queue is full. The scheduler still checks capacity on enqueue.
+func (h *HandlersV2) dqlAdmission(c *gin.Context) {
+	if !paramtable.Get().HTTPCfg.DQLAdmissionEnabled.GetAsBool() || !h.dqlQueueFull() {
+		return
 	}
+	err := merr.WrapErrTooManyRequests(int32(proxy.Params.ProxyCfg.MaxTaskNum.GetAsInt()))
+	rejectQueueFullBeforeDecode(c, err)
 }
 
 // Admission aborts before wrapperPost, the only ProxyFunctionCall site for v2
@@ -263,7 +257,15 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/common/run_analyzer": "RunAnalyzer",
 }
 
-func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
+func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin.HandlerFunc) {
+	// All groups inherit authentication. DQL and ExecuteDQL each check their own
+	// queue admission before middleware that reads or decompresses the request body.
+	dql := group.Group("", h.dqlAdmission)
+	dql.Use(bodyMiddleware...)
+	executeDQL := group.Group("", h.executeDQLAdmission)
+	executeDQL.Use(bodyMiddleware...)
+	router := group.Group("", bodyMiddleware...)
+
 	router.POST(CollectionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listCollections))))
 	router.POST(CollectionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.hasCollection))))
 	// todo review the return data
@@ -303,18 +305,18 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 	router.POST(DataBaseCategory+AlterAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	router.POST(DataBaseCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	// Query
-	router.POST(EntityCategory+QueryAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+QueryAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &QueryReqV2{
 			Limit:        max(0, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32()),
 			OutputFields: []string{DefaultOutputFields},
 		}
-	}, wrapperTraceLog(h.query))), true)))
+	}, wrapperTraceLog(h.query))), true))
 	// Get
-	router.POST(EntityCategory+GetAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+GetAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &CollectionIDReq{
 			OutputFields: []string{DefaultOutputFields},
 		}
-	}, wrapperTraceLog(h.get))), true)))
+	}, wrapperTraceLog(h.get))), true))
 	// Delete
 	router.POST(EntityCategory+DeleteAction, restfulSizeMiddleware(timeoutMiddleware(wrapperPost(func() any {
 		return &CollectionFilterReq{}
@@ -328,18 +330,18 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 		return &CollectionDataReq{}
 	}, wrapperTraceLog(h.upsert))), false))
 	// Search
-	router.POST(EntityCategory+SearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+SearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &SearchReqV2{}
-	}, wrapperTraceLog(h.search))), true)))
-	router.POST(EntityCategory+ExecuteDQLAction, h.executeDQLRoute())
+	}, wrapperTraceLog(h.search))), true))
+	executeDQL.POST(EntityCategory+ExecuteDQLAction, h.executeDQLRoute())
 	// advanced_search, backward compatible uri
-	router.POST(EntityCategory+AdvancedSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+AdvancedSearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &HybridSearchReq{}
-	}, wrapperTraceLog(h.advancedSearch))), true)))
+	}, wrapperTraceLog(h.advancedSearch))), true))
 	// HybridSearch
-	router.POST(EntityCategory+HybridSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+HybridSearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &HybridSearchReq{}
-	}, wrapperTraceLog(h.advancedSearch))), true)))
+	}, wrapperTraceLog(h.advancedSearch))), true))
 
 	router.POST(PartitionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.listPartitions))))
 	router.POST(PartitionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.hasPartitions))))
@@ -547,13 +549,22 @@ func handleBoundRESTPost(gCtx *gin.Context, req any, v2 handlerFuncV2) {
 // data array as []map[string]interface{}. Insert and upsert parse that array
 // with the collection schema after fetching it from the proxy.
 func bindCollectionDataMetadata(c *gin.Context, req *CollectionDataReq) error {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return err
+	// A middleware that already read the body leaves it under BodyBytesKey, as
+	// ShouldBindBodyWith expects: httpcompress.RequestBodyMiddleware does for a
+	// decompressed one. Reading the request again would copy the whole body.
+	var body []byte
+	if cached, ok := c.Get(gin.BodyBytesKey); ok {
+		body, _ = cached.([]byte)
+	}
+	if body == nil {
+		var err error
+		if body, err = io.ReadAll(c.Request.Body); err != nil {
+			return err
+		}
+		c.Set(gin.BodyBytesKey, body)
 	}
 	// Row conversion borrows this buffer through unsafe.String. Do not mutate
 	// or pool it after caching: converted field strings may still alias it.
-	c.Set(gin.BodyBytesKey, body)
 	if len(bytes.TrimSpace(body)) == 0 {
 		return io.EOF
 	}

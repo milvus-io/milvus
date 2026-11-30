@@ -65,10 +65,19 @@ type executeDQLProxy interface {
 
 var _ executeDQLProxy = (*proxy.Proxy)(nil)
 
-func bindExecuteDQLRequest(reader io.Reader, req *ExecuteDQLReqV2) error {
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		return err
+func bindExecuteDQLRequest(c *gin.Context, req *ExecuteDQLReqV2) error {
+	// Reuse bytes already decoded by middleware (such as httpcompress) so the
+	// request body is not read and copied a second time.
+	var body []byte
+	if cached, ok := c.Get(gin.BodyBytesKey); ok {
+		body, _ = cached.([]byte)
+	}
+	if body == nil {
+		var err error
+		if body, err = io.ReadAll(c.Request.Body); err != nil {
+			return err
+		}
+		c.Set(gin.BodyBytesKey, body)
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return io.EOF
@@ -76,10 +85,21 @@ func bindExecuteDQLRequest(reader io.Reader, req *ExecuteDQLReqV2) error {
 	return stdjson.Unmarshal(body, req)
 }
 
+// executeDQLAdmission rejects an ExecuteDQL request with 429 before reading or
+// decompressing its body when the ExecuteDQL queue is full. RunExecuteDQL still
+// makes the authoritative admission decision on enqueue.
+func (h *HandlersV2) executeDQLAdmission(c *gin.Context) {
+	if p, ok := h.proxy.(executeDQLProxy); ok {
+		if err := p.CheckExecuteDQLAdmission(); err != nil {
+			rejectQueueFullBeforeDecode(c, err)
+		}
+	}
+}
+
 func (h *HandlersV2) executeDQLRoute() gin.HandlerFunc {
 	respond := newDQLResponseMiddleware(dqlExplicitTransportTimeout)
 	handle := wrapperTraceLog(h.executeDQL)
-	handleWithMetrics := restfulSizeMiddleware(func(c *gin.Context) {
+	return restfulSizeMiddleware(func(c *gin.Context) {
 		metrics.GetStats(c.Request.Context()).SetNodeID(paramtable.GetNodeID()).SetInboundLabel("ExecuteDQL")
 		timeout, err := executeDQLHeaderTimeout(c.Request.Header)
 		if err != nil {
@@ -91,7 +111,7 @@ func (h *HandlersV2) executeDQLRoute() gin.HandlerFunc {
 		// Only an explicit body budget makes the header a transport deadline.
 		// Read the body once before choosing the role of the header.
 		req := &ExecuteDQLReqV2{headerTimeout: timeout}
-		bindErr := bindExecuteDQLRequest(c.Request.Body, req)
+		bindErr := bindExecuteDQLRequest(c, req)
 		var transportDeadline time.Time
 		if timeout != nil && req.TimeoutMs != nil {
 			state := c.Request.Context().Value(dqlStreamKey{}).(*dqlStreamState)
@@ -105,16 +125,6 @@ func (h *HandlersV2) executeDQLRoute() gin.HandlerFunc {
 			handleBoundRESTPost(c, req, handle)
 		}, transportDeadline)
 	}, true)
-	return func(c *gin.Context) {
-		if p, ok := h.proxy.(executeDQLProxy); ok {
-			if err := p.CheckExecuteDQLAdmission(); err != nil {
-				// Admission still takes precedence over an invalid header.
-				respond(c, func(c *gin.Context) { rejectQueueFullBeforeDecode(c, err) }, time.Time{})
-				return
-			}
-		}
-		handleWithMetrics(c)
-	}
 }
 
 func executeDQLHeaderTimeout(header http.Header) (*time.Duration, error) {

@@ -17,20 +17,26 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/gzip"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -39,6 +45,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/distributed/proxy/httpserver/httpcompress"
+	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
@@ -564,4 +572,253 @@ func TestExecuteDQLRejectsMissingSearchResult(t *testing.T) {
 	require.JSONEq(t, strconv.Itoa(int(merr.Code(merr.ErrServiceInternal))), string(body.Data[0]["code"]))
 	require.Contains(t, string(body.Data[0]["message"]), "without a Search result")
 	require.NotContains(t, body.Data[0], "search")
+}
+
+type blockedFlushRecorder struct {
+	*httptest.ResponseRecorder
+	interrupted chan struct{}
+}
+
+func (w *blockedFlushRecorder) SetWriteDeadline(time.Time) error {
+	close(w.interrupted)
+	return nil
+}
+
+func (w *blockedFlushRecorder) FlushError() error {
+	<-w.interrupted
+	return context.DeadlineExceeded
+}
+
+func TestExecuteDQLCompressionAdmissionBeforeDecompress(t *testing.T) {
+	paramtable.Init()
+	engine := gin.New()
+	engine.Use(IdempotencyKeyHandlerFunc, genAuthMiddleWare(true))
+	NewHandlersV2(&executeDQLAdmissionProxy{precheckErr: merr.ErrServiceTooManyRequests}).RegisterRoutesToV2(
+		engine.Group("/v2/vectordb"),
+		httpcompress.RequestBodyMiddleware(AbortHTTPResponse),
+	)
+	server := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
+
+	nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
+	total := metrics.ProxyFunctionCall.WithLabelValues(nodeID, "ExecuteDQL", metrics.TotalLabel, metrics.CauseNA, "", "", "")
+	rejected := metrics.ProxyFunctionCall.WithLabelValues(nodeID, "ExecuteDQL", metrics.RejectedLabel, metrics.CauseSystem, "", "", "")
+	receiveBytes := metrics.ProxyReceiveBytes.WithLabelValues("0", "", "", "")
+
+	payload := []byte(`{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}]}`)
+	for _, tc := range []struct {
+		name   string
+		coding string
+		body   []byte
+	}{
+		{name: "gzip", coding: httpcompress.ContentEncodingGzip, body: gzipEncode(t, payload)},
+		{name: "zstd", coding: httpcompress.ContentEncodingZstd, body: zstdEncode(t, payload)},
+		{name: "corrupt-gzip", coding: httpcompress.ContentEncodingGzip, body: []byte("not-gzip")},
+		{name: "unsupported-br", coding: "br", body: payload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			totalBefore := testutil.ToFloat64(total)
+			rejectedBefore := testutil.ToFloat64(rejected)
+			receiveBefore := testutil.ToFloat64(receiveBytes)
+
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction), bytes.NewReader(tc.body))
+			req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", tc.coding)
+			// Invalid Request-Timeout header must not take precedence over admission.
+			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "-1")
+			var reads atomic.Int64
+			req.Body = &countingBody{ReadCloser: req.Body, reads: &reads}
+			w := httptest.NewRecorder()
+
+			server.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			require.Equal(t, "Retry-After", w.Header().Get("Access-Control-Expose-Headers"))
+			require.Equal(t, httpcompress.SupportedRequestEncodings, w.Header().Get("Accept-Encoding"))
+			var body ReturnErrMsg
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			require.Equal(t, merr.Code(merr.ErrServiceTooManyRequests), body.Code)
+			require.Zero(t, reads.Load(), "a full ExecuteDQL queue must reject before reading or decompressing the body")
+			require.Equal(t, totalBefore+1, testutil.ToFloat64(total))
+			require.Equal(t, rejectedBefore+1, testutil.ToFloat64(rejected))
+			require.Equal(t, receiveBefore, testutil.ToFloat64(receiveBytes))
+		})
+	}
+}
+
+func TestExecuteDQLCompressionEndToEnd(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	require.NoError(t, params.Save(params.HTTPCfg.CompressionEnabled.Key, "true"))
+	t.Cleanup(func() {
+		require.NoError(t, params.Reset(params.QuotaConfig.QuotaAndLimitsEnabled.Key))
+		require.NoError(t, params.Reset(params.HTTPCfg.CompressionEnabled.Key))
+	})
+
+	schema, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "papers",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "embedding", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// executeDQLRESTProxy reports IsDQLQueueFull() == true while ExecuteDQLQueue
+	// is open, also exercising admission isolation between dql and executeDQL groups.
+	var blockSearch atomic.Bool
+	mockProxy := &executeDQLRESTProxy{
+		cache: &executeDQLRESTCache{schema: schema},
+		search: func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			if blockSearch.Load() {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Results: &schemapb.SearchResultData{
+					TopK: 1, NumQueries: 1, Topks: []int64{1}, Scores: []float32{0.25},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{Data: []int64{42}},
+					}},
+				},
+			}, nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(IdempotencyKeyHandlerFunc, genAuthMiddleWare(false))
+	var decodedBodyReads atomic.Int64
+	countDecodedReads := func(c *gin.Context) {
+		if _, decoded := c.Get(gin.BodyBytesKey); decoded {
+			c.Request.Body = &countingBody{ReadCloser: c.Request.Body, reads: &decodedBodyReads}
+		}
+	}
+	NewHandlersV2(mockProxy).RegisterRoutesToV2(
+		engine.Group("/v2/vectordb"),
+		httpcompress.RequestBodyMiddleware(AbortHTTPResponse),
+		countDecodedReads,
+	)
+	handler := h2c.NewHandler(httpcompress.Handler(DQLStreamingHTTPHandler(engine)), &http2.Server{})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	plainClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	url := srv.URL + versionalV2(EntityCategory, ExecuteDQLAction)
+	reqBody := []byte(`{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}]}`)
+
+	for _, tc := range []struct {
+		name   string
+		coding string
+		accept string
+		body   []byte
+	}{
+		{name: "gzip request plain response", coding: httpcompress.ContentEncodingGzip, body: gzipEncode(t, reqBody)},
+		{name: "zstd request plain response", coding: httpcompress.ContentEncodingZstd, body: zstdEncode(t, reqBody)},
+		{name: "gzip request gzip response", coding: httpcompress.ContentEncodingGzip, accept: httpcompress.ContentEncodingGzip, body: gzipEncode(t, reqBody)},
+		{name: "zstd request zstd response", coding: httpcompress.ContentEncodingZstd, accept: httpcompress.ContentEncodingZstd, body: zstdEncode(t, reqBody)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			header.Set("Content-Encoding", tc.coding)
+			if tc.accept != "" {
+				header.Set("Accept-Encoding", tc.accept)
+			}
+			res := doREST(t, plainClient, url, header, tc.body)
+			require.Equal(t, http.StatusOK, res.status)
+			require.Equal(t, httpcompress.SupportedRequestEncodings, res.acceptEncoding)
+			require.Equal(t, tc.accept, res.contentEncoding)
+			require.EqualValues(t, 0, res.body[HTTPReturnCode], res.body[HTTPReturnMessage])
+			items, ok := res.body[HTTPReturnData].([]any)
+			require.True(t, ok)
+			require.Len(t, items, 1)
+			item := items[0].(map[string]any)
+			require.EqualValues(t, 0, item[HTTPReturnCode])
+			search := item["search"].(map[string]any)
+			require.EqualValues(t, 0, search[HTTPReturnCode])
+			rows := search[HTTPReturnData].([]any)
+			require.Len(t, rows, 1)
+			require.Equal(t, "42", rows[0].(map[string]any)["id"])
+		})
+	}
+	require.Zero(t, decodedBodyReads.Load(),
+		"execute_dql must bind the cached gin.BodyBytesKey without re-reading the decoded request body")
+
+	t.Run("ordinary search stays rejected when only DQL queue is full", func(t *testing.T) {
+		header := http.Header{}
+		header.Set("Content-Encoding", httpcompress.ContentEncodingGzip)
+		res := doREST(t, plainClient, srv.URL+versionalV2(EntityCategory, SearchAction), header, gzipEncode(t, []byte(`{"collectionName":"papers","data":[[1,0]]}`)))
+		require.Equal(t, http.StatusTooManyRequests, res.status)
+	})
+
+	t.Run("request decompression errors", func(t *testing.T) {
+		maxRecvKey := params.ProxyGrpcServerCfg.ServerMaxRecvSize.Key
+		require.NoError(t, params.Save(maxRecvKey, "256"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(maxRecvKey)) })
+
+		hUnsupported := http.Header{"Content-Encoding": {"br"}}
+		res := doREST(t, plainClient, url, hUnsupported, reqBody)
+		require.Equal(t, http.StatusUnsupportedMediaType, res.status)
+
+		hCorrupt := http.Header{"Content-Encoding": {httpcompress.ContentEncodingGzip}}
+		res = doREST(t, plainClient, url, hCorrupt, []byte("not-gzip"))
+		require.Equal(t, http.StatusBadRequest, res.status)
+		require.EqualValues(t, merr.Code(merr.ErrParameterInvalid), res.body[HTTPReturnCode])
+
+		oversized := []byte(`{"requests":[{"search":{"collectionName":"papers","filter":"` + strings.Repeat("a", 512) + `","data":[[1,0]]}}]}`)
+		hBomb := http.Header{"Content-Encoding": {httpcompress.ContentEncodingZstd}}
+		res = doREST(t, plainClient, url, hBomb, zstdEncode(t, oversized))
+		require.Equal(t, http.StatusRequestEntityTooLarge, res.status)
+		require.EqualValues(t, merr.Code(merr.ErrParameterTooLarge), res.body[HTTPReturnCode])
+	})
+
+	t.Run("compressed response transport deadline aborts flush", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction),
+				bytes.NewReader(zstdEncode(t, []byte(`{"requests":[{"search":{}}],"timeoutMs":0}`))))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", httpcompress.ContentEncodingZstd)
+			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingZstd)
+			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
+
+			rec := &blockedFlushRecorder{ResponseRecorder: httptest.NewRecorder(), interrupted: make(chan struct{})}
+			require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				stack.ServeHTTP(rec, req)
+			})
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, httpcompress.ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
+		})
+	})
+
+	t.Run("compressed pre-commit transport timeout returns 408", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			blockSearch.Store(true)
+			defer blockSearch.Store(false)
+			stack := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction),
+				bytes.NewReader(gzipEncode(t, []byte(`{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}],"timeoutMs":5000}`))))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", httpcompress.ContentEncodingGzip)
+			req.Header.Set("Accept-Encoding", httpcompress.ContentEncodingGzip+", identity;q=0")
+			req.Header.Set(mhttp.HTTPHeaderRequestTimeout, "1")
+
+			rec := httptest.NewRecorder()
+			stack.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusRequestTimeout, rec.Code)
+			require.Equal(t, httpcompress.ContentEncodingGzip, rec.Header().Get("Content-Encoding"))
+			gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+			require.NoError(t, err)
+			plain, err := io.ReadAll(gr)
+			require.NoError(t, err)
+			var body ReturnErrMsg
+			require.NoError(t, json.Unmarshal(plain, &body))
+			require.Equal(t, merr.TimeoutCode, body.Code)
+		})
+	})
 }

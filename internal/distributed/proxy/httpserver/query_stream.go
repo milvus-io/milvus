@@ -39,8 +39,7 @@ type dqlStreamState struct {
 }
 
 // DQLStreamingHTTPHandler must wrap Gin, outside its Recovery middleware.
-// After response commitment, a failed DQL response must end as a transport failure,
-// not as a successful HTTP response containing truncated JSON.
+// It ends an aborted response at the transport after Gin has finished logging the request.
 func DQLStreamingHTTPHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		state := &dqlStreamState{receivedAt: time.Now()}
@@ -49,6 +48,13 @@ func DQLStreamingHTTPHandler(next http.Handler) http.Handler {
 			panic(http.ErrAbortHandler)
 		}
 	})
+}
+
+// AbortHTTPResponse skips the remaining Gin handlers and asks DQLStreamingHTTPHandler
+// to abort the transport after the outer Gin middleware records the request outcome.
+func AbortHTTPResponse(c *gin.Context) {
+	c.Abort()
+	c.Request.Context().Value(dqlStreamKey{}).(*dqlStreamState).aborted = true
 }
 
 // The worker owns this writer and has no reference to the real response writer.
@@ -109,8 +115,6 @@ const (
 func newDQLResponseMiddleware(scope dqlTimeoutScope) func(*gin.Context, gin.HandlerFunc, time.Time) {
 	bufPool := &BufferPool{}
 	return func(c *gin.Context, handler gin.HandlerFunc, deadline time.Time) {
-		// DQLStreamingHTTPHandler is required to abort partial responses past Gin Recovery.
-		state := c.Request.Context().Value(dqlStreamKey{}).(*dqlStreamState)
 		parentCtx := c.Request.Context()
 		ctx := parentCtx
 		cancel := func() {}
@@ -127,7 +131,6 @@ func newDQLResponseMiddleware(scope dqlTimeoutScope) func(*gin.Context, gin.Hand
 			writer.Close() // Detach under the recorder lock before reuse by another request.
 			bufPool.Put(buffer)
 		}()
-		abort := func() { c.Abort(); state.aborted = true }
 		fail := func(status int) {
 			c.Abort()
 			c.Set(HTTPReturnCode, status)
@@ -136,7 +139,7 @@ func newDQLResponseMiddleware(scope dqlTimeoutScope) func(*gin.Context, gin.Hand
 				c.Set(HTTPReturnMessage, "request timeout")
 			}
 			if c.Writer.Written() {
-				abort()
+				AbortHTTPResponse(c)
 				return
 			}
 			body := gin.H{HTTPReturnCode: status}
@@ -155,7 +158,7 @@ func newDQLResponseMiddleware(scope dqlTimeoutScope) func(*gin.Context, gin.Hand
 			if err == context.Canceled {
 				c.Set(HTTPReturnCode, merr.CanceledCode)
 				c.Set(HTTPReturnMessage, err.Error())
-				abort() // Cancellation is not a timeout; do not send a 408 envelope.
+				AbortHTTPResponse(c) // Cancellation is not a timeout; do not send a 408 envelope.
 				return
 			}
 			fail(http.StatusRequestTimeout)
@@ -202,7 +205,7 @@ func newDQLResponseMiddleware(scope dqlTimeoutScope) func(*gin.Context, gin.Hand
 		}
 		if scope == dqlPreparationTimeout && writer.result == nil {
 			if err := writer.CommitTo(c.Writer); err != nil {
-				abort()
+				AbortHTTPResponse(c)
 			}
 			return
 		}
