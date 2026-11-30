@@ -825,10 +825,11 @@ func (s *LBPolicySuite) TestUpdateCostMetrics() {
 func (s *LBPolicySuite) TestNewLBPolicy() {
 	mgr := NewMockShardClientManager(s.T())
 	policy := NewLBPolicyImpl(mgr)
-	s.Equal(reflect.TypeOf(policy.getBalancer()).String(), "*shardclient.LookAsideBalancer")
+	s.Equal(reflect.TypeOf(policy.getBalancer()).String(), "*shardclient.LatencyWeightedBalancer")
 	policy.Close()
 
 	params := paramtable.Get()
+	s.T().Cleanup(func() { params.Reset(params.ProxyCfg.ReplicaSelectionPolicy.Key) })
 
 	params.Save(params.ProxyCfg.ReplicaSelectionPolicy.Key, "round_robin")
 	policy = NewLBPolicyImpl(mgr)

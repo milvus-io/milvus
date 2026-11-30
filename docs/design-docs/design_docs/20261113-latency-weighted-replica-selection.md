@@ -1,13 +1,13 @@
 # Latency weighted replica selection with hedged reads
 
-This implements an opt-in policy for the 2.6 delegator read path, based on
+This implements the default policy for the 2.6 delegator read path, based on
 [xiaofan-luan's prototype PR #55588](https://github.com/milvus-io/milvus/pull/55588).
 Related issue: [#55587](https://github.com/milvus-io/milvus/issues/55587).
 
 `proxy.replicaSelectionPolicy` (`round_robin`, `look_aside`, or `latency_weighted`;
-default `look_aside`) is refreshable (`refreshable: true`): live changes apply to
+default `latency_weighted`) is refreshable (`refreshable: true`): live changes apply to
 new channel requests, while in-flight requests retain the policy and accounting
-captured at entry. `proxy.hedging` (`enabled: false`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
+captured at entry. `proxy.hedging` (`enabled: true`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
 applies to Search/Query regardless of which selection policy is active, sending
 at most one hedge per channel request across all retry rounds (orthogonal to
 `proxy.retryTimesOnReplica`). No wire protocol, storage format, persistent
@@ -117,11 +117,13 @@ These parameters are refreshable and apply to new channel requests.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `proxy.replicaSelectionPolicy` | `look_aside` | Selection policy |
+| `proxy.replicaSelectionPolicy` | `latency_weighted` | Selection policy |
 | `proxy.latencyWeighted.decay` | `10s` | Latency and penalty decay time constant |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum candidate share |
-| `proxy.hedging.enabled` | `false` | Enable hedged Search and Query attempts |
+| `proxy.hedging.enabled` | `true` | Enable hedged Search and Query attempts |
 | `proxy.hedging.minDelay` | `200ms` | Minimum hedge delay |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
+| `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
 
 The hedge win-rate threshold is the internal constant
 `defaultHedgeMinWinRate` (`0.3`).
@@ -193,7 +195,7 @@ excess traffic into long queue latency. The following behavior bounds the wait o
 answered requests and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `0`, off; refreshable) limits how long a read task may wait in the
+(default `0.15`; refreshable) limits how long a read task may wait in the
 queue:
 
 ```
@@ -201,7 +203,7 @@ limit = min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)
 ```
 
 `queryNode.scheduler.maxQueueWait` defaults to `1s` (refreshable) and is also
-the limit for a task without a deadline; the intended ratio is `0.1`. A new
+the limit for a task without a deadline. A new
 task is refused immediately with `ErrServiceTooManyRequests` when the task that
 leaves the queue next (`head`) has already waited for more than half of the new
 task's limit. A task whose deadline has passed fails as expired rather than
@@ -276,6 +278,11 @@ fallback. Hedge-delay samples continue to be collected while hedging is disabled
 so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
+
+Latency-weighted selection, hedged reads, and the queue wait limit are enabled
+by default with `maxQueueWaitRatio=0.15`. Explicit configuration overrides
+continue to apply. Near capacity, the queue limit can return overload refusals
+for requests that could otherwise succeed after a longer wait.
 
 With `maxQueueWaitRatio=0` and `proxy.hedging.enabled=false`, the new queue wait
 limit and concurrent hedging are off. Overload fail-fast and one serial alternate
