@@ -10,10 +10,13 @@ Set `MILVUS_RUNNING_REQUEST_GO_MANAGEMENT` to the resulting executable.
 Set `MILVUS_RUNNING_REQUEST_AUTH_PLAN` to a JSON file with
 `disposable_cluster: true`, `namespace`, `configmap`, `config_key`,
 `proxy_deployments`, and `proxy_uris`. The two URIs must target distinct
-Proxy replicas and remain available across rollouts. The configuration
-must be mounted on the listed deployments and must not be reconciled
-while the test changes it. The test restores the original ConfigMap
-value and verifies authentication on both Proxies after restart.
+Proxy replicas and remain available across rollouts. For a shared
+Operator-managed deployment, set `milvus_resource` to the Milvus resource
+name and list the shared Proxy Deployment once. The test changes the
+Milvus resource, waits for the rendered ConfigMap, and restores the
+original resource value, including an unset field. For other deployments,
+omit `milvus_resource` to use a ConfigMap that is not reconciled during the
+test. Both paths verify authentication on both Proxies after restart.
 Supply an administrator token through the existing pytest token option.
 The Python scenario issues REST management calls, matching the Jenkins
 Python driver. The Go variant issues native SDK management calls.

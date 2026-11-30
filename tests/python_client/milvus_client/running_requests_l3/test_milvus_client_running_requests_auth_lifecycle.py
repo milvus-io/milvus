@@ -49,10 +49,38 @@ def test_running_requests_authorization_lifecycle(token):
         for deployment in deployments:
             kubectl("rollout", "status", f"deployment/{deployment}", "--timeout=300s", timeout=310)
 
+    operator_resource = plan.get("milvus_resource")
+
+    def operator_state():
+        resource = json.loads(kubectl("get", "milvus", operator_resource, "-o", "json"))
+        security = resource["spec"].get("config", {}).get("common", {}).get("security", {})
+        return resource["metadata"]["resourceVersion"], security.get("authorizationEnabled")
+
+    def set_operator_state(expected, value, rendered):
+        version, current = operator_state()
+        assert current is expected, "Operator authorization setting changed outside this test"
+        patch = {
+            "metadata": {"resourceVersion": version},
+            "spec": {"config": {"common": {"security": {"authorizationEnabled": value}}}},
+        }
+        kubectl("patch", "milvus", operator_resource, "--type=merge", "--patch-file=/dev/stdin",
+                stdin=json.dumps(patch))
+        deadline = monotonic() + 180
+        rendered_value = "true" if rendered else "false"
+        while monotonic() < deadline:
+            if re.search(rf"(?m)^\s*authorizationEnabled:\s*{rendered_value}[ \t]*(?:#.*)?$", configuration()):
+                return
+            sleep(1)
+        pytest.fail(f"Operator did not render authorizationEnabled={rendered_value}")
+
     original = configuration()
     disabled, count = re.subn(r"(?m)^([ \t]*authorizationEnabled:[ \t]*)true([ \t]*(?:#.*)?)$",
                               r"\g<1>false\2", original)
     assert count == 1, "Expected exactly one enabled authorization setting"
+    original_operator_value = None
+    if operator_resource:
+        _, original_operator_value = operator_state()
+        assert original_operator_value is None or original_operator_value is True
     suffix = uuid4().hex[:12]
     collection = f"running_requests_auth_{suffix}"
     owner, operator, role = (f"rr_{name}_{suffix}" for name in ("owner", "operator", "role"))
@@ -129,17 +157,25 @@ def test_running_requests_authorization_lifecycle(token):
             exercise(transport, True, nodes, vectors)
 
         try:
-            replace(original, disabled)
+            if operator_resource:
+                set_operator_state(original_operator_value, False, rendered=False)
+            else:
+                replace(original, disabled)
             restart()
             nodes = ready(False)
             for transport in ("rest", "go"):
                 exercise(transport, False, nodes, vectors)
         finally:
-            current = configuration()
-            if current == disabled:
-                replace(disabled, original)
+            if operator_resource:
+                _, current = operator_state()
+                assert current is False or current is original_operator_value
+                set_operator_state(current, original_operator_value, rendered=True)
             else:
-                assert current == original, "Authorization config changed outside this test"
+                current = configuration()
+                if current == disabled:
+                    replace(disabled, original)
+                else:
+                    assert current == original, "Authorization config changed outside this test"
             restart()
             ready(True)
             for transport in ("rest", "go"):
