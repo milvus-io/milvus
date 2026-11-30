@@ -215,26 +215,40 @@ RunMiddleLoadAsync(Work work) {
         folly::via(&executor, std::move(work)).semi());
 }
 
+// Builds the MIDDLE submission outside any coroutine frame. GCC 12 destroys a
+// capturing lambda temporary created inside a co_await expression twice, which
+// double-releases the shared_ptrs captured by `work` (use-after-free).
+template <typename Work>
+folly::SemiFuture<folly::Unit>
+SubmitMiddleLoad(Work work,
+                 milvus::monitor::QueryStage queue_stage,
+                 milvus::monitor::QueryStage run_stage,
+                 milvus::monitor::QueryStageClock::time_point submitted) {
+    auto& executor = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    return folly::via(&executor,
+                      [work = std::move(work),
+                       submitted,
+                       queue_stage,
+                       run_stage]() mutable {
+                          milvus::monitor::QueryStageTaskTimer timer(
+                              queue_stage, run_stage, submitted);
+                          work();
+                      })
+        .semi();
+}
+
 // Timestamp at actual submission, not while constructing a lazy batch Task.
 template <typename Work>
 folly::coro::Task<void>
 RunMiddleLoadAsync(Work work,
                    milvus::monitor::QueryStage queue_stage,
                    milvus::monitor::QueryStage run_stage) {
-    auto& executor = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
-    const auto submitted = milvus::monitor::QueryStageClock::now();
-    co_await folly::coro::co_withCancellation(
-        folly::CancellationToken{},
-        folly::via(&executor,
-                   [work = std::move(work),
-                    submitted,
-                    queue_stage,
-                    run_stage]() mutable {
-                       milvus::monitor::QueryStageTaskTimer timer(
-                           queue_stage, run_stage, submitted);
-                       work();
-                   })
-            .semi());
+    auto submission = SubmitMiddleLoad(std::move(work),
+                                       queue_stage,
+                                       run_stage,
+                                       milvus::monitor::QueryStageClock::now());
+    co_await folly::coro::co_withCancellation(folly::CancellationToken{},
+                                              std::move(submission));
 }
 
 // Start every independent task and retain all borrowed state until every task
