@@ -5320,7 +5320,8 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 		scalar := proto.Clone(schema).(*schemapb.CollectionSchema)
 		scalar.Functions = nil
 		scalar.Fields[0].TypeParams = []*commonpb.KeyValuePair{
-			{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: "enable_match", Value: "true"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: "enable_match", Value: "true"},
 			{Key: "multi_analyzer_params", Value: "{}"},
 		}
 		id, err := newSchemaInfo(scalar).GetMultiAnalyzerNameFieldID(100)
