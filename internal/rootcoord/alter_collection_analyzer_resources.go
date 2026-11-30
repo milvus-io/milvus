@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -128,7 +127,7 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 
 func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema) error {
 	enabled := typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()
-	if !enabled && !isMinHashAnalyzerInput(schema, field) {
+	if !enabled && !isAnalyzerFunctionInput(schema, field, schemapb.FunctionType_MinHash) {
 		return nil
 	}
 	cfg := paramtable.Get()
@@ -138,17 +137,21 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 		}
 		return analyzer.ResolveLocalPaths(value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
 	}
+	named := usesNamedAnalyzers(schema, field)
 	var oldParams map[string]string
-	if old != nil && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || isMinHashAnalyzerInput(previous, old)) {
+	if old != nil && named == usesNamedAnalyzers(previous, old) && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || isAnalyzerFunctionInput(previous, old, schemapb.FunctionType_MinHash)) {
 		oldParams = common.KeyValuePairs(old.GetTypeParams()).ToMap()
 	}
 	for _, kv := range field.GetTypeParams() {
-		if kv.Key != "analyzer_params" && (kv.Key != "multi_analyzer_params" || !enabled) {
+		if kv.Key != "analyzer_params" && kv.Key != "multi_analyzer_params" {
 			continue
 		}
 		before, had := oldParams[kv.Key]
 		if had && sameAnalyzerParams(kv.Value, before) {
 			kv.Value = before
+			continue
+		}
+		if (kv.Key == "multi_analyzer_params") != named {
 			continue
 		}
 		if kv.Key == "analyzer_params" {
@@ -184,24 +187,10 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 	return nil
 }
 
-// Older versions ignored malformed analyzer options on fields without a consumer.
-func dormantAnalyzerUnchanged(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, before *schemapb.FieldSchema) bool {
-	dormant := func(s *schemapb.CollectionSchema, f *schemapb.FieldSchema) bool {
-		return typeutil.CreateFieldSchemaHelper(f).EnableAnalyzer() && !typeutil.IsTextMatchEnabled(f) &&
-			!typeutil.IsBm25FunctionInputField(s, f) && !isMinHashAnalyzerInput(s, f)
-	}
-	if !dormant(previous, before) || !dormant(schema, field) {
-		return false
-	}
-	oldParams, params := common.KeyValuePairs(before.GetTypeParams()).ToMap(), common.KeyValuePairs(field.GetTypeParams()).ToMap()
-	for _, key := range []string{"analyzer_params", "multi_analyzer_params"} {
-		old, had := oldParams[key]
-		value, has := params[key]
-		if had != has || !sameAnalyzerParams(value, old) {
-			return false
-		}
-	}
-	return true
+// Named analyzers are selected only by a BM25 runner. Ordinary field analysis uses the scalar.
+func usesNamedAnalyzers(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
+	_, configured := typeutil.CreateFieldSchemaHelper(field).GetMultiAnalyzerParams()
+	return configured && isAnalyzerFunctionInput(schema, field, schemapb.FunctionType_BM25)
 }
 
 func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
@@ -212,16 +201,10 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 	for _, field := range schema.GetFields() {
 		before := oldFields[field.GetName()]
 		var oldInfos, infos []*querypb.AnalyzerInfo
-		if before != nil && validateAnalyzer(previous, before, &oldInfos) != nil {
-			// A routing field added by this DDL can make a formerly invalid definition usable.
-			if dormantAnalyzerUnchanged(schema, field, previous, before) && validateAnalyzer(schema, field, &infos) != nil {
-				// Ordinary field RunAnalyzer still consumes the scalar definition.
-				if scalar, ok := funcutil.TryGetAttrByKeyFromRepeatedKV("analyzer_params", before.GetTypeParams()); ok {
-					retained = append(retained, &querypb.AnalyzerInfo{Field: field.GetName(), Params: scalar})
-				}
-				continue
+		if before != nil && usesNamedAnalyzers(previous, before) == usesNamedAnalyzers(schema, field) {
+			if err := validateAnalyzer(previous, before, &oldInfos); err != nil {
+				before, oldInfos = nil, nil
 			}
-			before, oldInfos, infos = nil, nil, nil
 		}
 		if err := resolveFieldAnalyzerPaths(schema, field, previous, before); err != nil {
 			return nil, err
@@ -264,9 +247,9 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 }
 
 // Admission precedes ID assignment, so supplied IDs cannot hide a named input.
-func isMinHashAnalyzerInput(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
+func isAnalyzerFunctionInput(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, kind schemapb.FunctionType) bool {
 	for _, fn := range schema.GetFunctions() {
-		if fn.GetType() == schemapb.FunctionType_MinHash &&
+		if fn.GetType() == kind &&
 			(slices.Contains(fn.GetInputFieldNames(), field.GetName()) ||
 				(field.GetFieldID() != 0 && slices.Contains(fn.GetInputFieldIds(), field.GetFieldID()))) {
 			return true

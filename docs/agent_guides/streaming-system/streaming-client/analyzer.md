@@ -149,6 +149,9 @@ system error and cannot silently select a replacement with the same name.
 
 When schema DDL recalculates analyzer bindings, RootCoord forwards all effective
 analyzer definitions to StreamingNode.
+An enabled field can run its scalar analyzer directly. Named analyzers become active
+when a BM25 function selects the field. At that point their paths are resolved and
+checked against the current file policy.
 RootCoord marks unchanged definitions from the stored schema and supplies their
 existing resource bindings. StreamingNode pins these resources by ID. For new or
 changed definitions, it extracts and deduplicates remote names and fetches them

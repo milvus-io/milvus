@@ -992,15 +992,16 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.Ana
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
 	matchEnabled := typeutil.IsTextMatchEnabled(fieldSchema)
-	active := matchEnabled || typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	bm25 := isAnalyzerFunctionInput(collSchema, fieldSchema, schemapb.FunctionType_BM25)
+	active := matchEnabled || bm25
 	if active && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
-	if !h.EnableAnalyzer() && !isMinHashAnalyzerInput(collSchema, fieldSchema) {
+	if !h.EnableAnalyzer() && !isAnalyzerFunctionInput(collSchema, fieldSchema, schemapb.FunctionType_MinHash) {
 		return nil
 	}
 
-	if params, ok := h.GetMultiAnalyzerParams(); ok && h.EnableAnalyzer() {
+	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
 		if matchEnabled {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}
