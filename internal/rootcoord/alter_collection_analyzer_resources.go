@@ -238,29 +238,26 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 			}
 		}
 	}
-	// Old bindings select files for reconstruction. Only native validation determines usage.
-	var bindings []*internalpb.FileResourceInfo
+	// Resolve candidates for reconstruction. Only Rust determines which IDs are used.
 	names := fileresource.AnalyzerResourceNames(lo.Map(retained, func(info *querypb.AnalyzerInfo, _ int) string { return info.Params }))
-	if len(names) != 0 {
-		var resources []*internalpb.FileResourceInfo
-		// Old schemas without ID bindings retain their existing name lookup behavior.
-		if len(coll.FileResourceIds) == 0 {
-			for name := range names {
-				if resource := c.meta.FindFileResource(ctx, name); resource != nil {
-					resources = append(resources, resource)
-				}
-			}
-		} else {
-			var err error
-			resources, err = c.meta.GetFileResources(ctx, coll.FileResourceIds...)
-			if err != nil {
-				return nil, err
-			}
+	var bindings, unbound []*internalpb.FileResourceInfo
+	recorded := typeutil.NewSet(coll.FileResourceIds...)
+	for name := range names {
+		resource := c.meta.FindFileResource(ctx, name)
+		if resource == nil {
+			continue
 		}
-		for _, resource := range resources {
-			if _, mentioned := names[resource.GetName()]; mentioned {
-				bindings = append(bindings, &internalpb.FileResourceInfo{Name: resource.GetName(), Id: resource.GetId()})
-			}
+		binding := &internalpb.FileResourceInfo{Name: name, Id: resource.GetId()}
+		if len(recorded) == 0 || recorded.Contain(binding.Id) {
+			bindings = append(bindings, binding)
+		} else {
+			unbound = append(unbound, binding)
+		}
+	}
+	// Old schemas can omit an ID. A missing recorded ID could belong to a recreated name.
+	if len(unbound) != 0 {
+		if _, err := c.meta.GetFileResources(ctx, coll.FileResourceIds...); err == nil {
+			bindings = append(bindings, unbound...)
 		}
 	}
 	return c.validateAnalyzerInfos(ctx, changed, retained, bindings)

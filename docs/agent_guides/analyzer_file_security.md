@@ -32,10 +32,11 @@ including legacy relative paths that use the process working directory. Recovery
 uses the persisted definition, without the current admission directory or limit.
 Only internal schema consumers select this restoration path; client-supplied
 analyzer JSON cannot select it. Native validation enforces admission by default.
-Alter forwards all effective definitions to native validation. Unchanged definitions use their
-stored resource bindings and `check_file_access=false`. The schema records the IDs actually used.
-Parser errors remain redacted
-on both paths and must not append dictionary contents or analyzer parameters.
+When schema DDL recalculates analyzer bindings, it sends all effective definitions
+to native validation. Unchanged definitions use their stored bindings and
+`check_file_access=false`. The schema records the IDs actually used. During a rolling
+upgrade, validation follows the selected QueryNode's version until all QueryNodes
+have upgraded. Parser errors remain redacted on both paths.
 
 `common.fileResource.allowedPath` bounds new source registrations. Remote sources
 use complete bucket-relative keys, defaulting to `<storage-root>/file_resource`

@@ -2541,14 +2541,15 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 	meta := mockrootcoord.NewIMetaTable(t)
 	dictionary := &internalpb.FileResourceInfo{Id: 7, Name: "dictionary"}
 	unused := &internalpb.FileResourceInfo{Id: 8, Name: "unused"}
-	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(unused).Once()
-	meta.EXPECT().FindFileResource(mock.Anything, "dictionary").Return(dictionary).Once()
+	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(unused)
+	meta.EXPECT().FindFileResource(mock.Anything, "dictionary").Return(dictionary)
 	core := &Core{meta: meta}
+	wantBindings := []*internalpb.FileResourceInfo{dictionary, unused}
 	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, _ context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
 		require.Empty(t, changed)
 		require.Len(t, retained, 1)
 		require.Equal(t, field.TypeParams[1].Value, retained[0].Params)
-		require.ElementsMatch(t, []*internalpb.FileResourceInfo{dictionary, unused}, bindings)
+		require.ElementsMatch(t, wantBindings, bindings)
 		return []int64{7}, nil
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
@@ -2558,12 +2559,20 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 		{Key: "enable_analyzer", Value: "true"},
 		{Key: "analyzer_params", Value: `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"unused","file_name":"words.txt"}}]}`},
 	}})
-	ids, err := core.rebuildSchemaAnalyzers(context.Background(), coll, target)
-	require.NoError(t, err)
-	require.Equal(t, []int64{7}, ids)
-	coll.FileResourceIds = []int64{7, 8}
-	meta.EXPECT().GetFileResources(mock.Anything, int64(7), int64(8)).Return([]*internalpb.FileResourceInfo{dictionary, unused}, nil).Once()
-	ids, err = core.rebuildSchemaAnalyzers(context.Background(), coll, target)
-	require.NoError(t, err)
-	require.Equal(t, []int64{7}, ids)
+	check := func(recorded ...int64) {
+		t.Helper()
+		coll.FileResourceIds = recorded
+		ids, err := core.rebuildSchemaAnalyzers(context.Background(), coll, target)
+		require.NoError(t, err)
+		require.Equal(t, []int64{7}, ids)
+	}
+	check()
+	check(7, 8)
+	// A pre-upgrade collection can have recorded only the removed field's ID.
+	meta.EXPECT().GetFileResources(mock.Anything, int64(8)).Return([]*internalpb.FileResourceInfo{unused}, nil).Once()
+	check(8)
+	// A dangling old ID does not block dropping it or bind a replacement by name.
+	wantBindings = []*internalpb.FileResourceInfo{dictionary}
+	meta.EXPECT().GetFileResources(mock.Anything, int64(7), int64(99)).Return(nil, merr.ErrServiceInternal).Once()
+	check(7, 99)
 }
