@@ -2462,9 +2462,9 @@ class TestFunctionChain(TestMilvusClientV2Base):
 
         assert len(res[0]) == 2
 
-    def _create_hybrid_edge_collection(self, client, rows, string_pk=False, metrics=None, namespace=False):
+    def _create_hybrid_edge_collection(self, client, rows, string_pk=False, metrics=None):
         name = cf.gen_unique_str("hybrid_chain_edge")
-        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True, enable_namespace=namespace)[0]
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True)[0]
         if string_pk:
             schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
         else:
@@ -2475,8 +2475,6 @@ class TestFunctionChain(TestMilvusClientV2Base):
             schema.add_field(field, DataType.FLOAT_VECTOR, dim=2)
             indexes.add_index(field_name=field, index_type="FLAT", metric_type=metric)
         properties = {"collection.autocompaction.enabled": "false"}
-        if namespace:
-            properties["namespace.mode"] = "partition"
         self.create_collection(
             client,
             name,
@@ -2487,7 +2485,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         )
         if rows:
             # One sealed segment keeps worker-local L1 limits deterministic.
-            self.insert(client, name, rows, **({"namespace": "_default"} if namespace else {}))
+            self.insert(client, name, rows)
             self.flush(client, name)
             for field in metrics or {self.vector_field: "IP"}:
                 assert self.wait_for_index_ready(client, name, index_name=field)
@@ -3134,15 +3132,15 @@ class TestFunctionChain(TestMilvusClientV2Base):
             )
 
     @pytest.mark.tags(CaseLabel.L0)
-    def test_hybrid_search_dynamic_namespace_sealed(self):
+    def test_hybrid_search_dynamic_sealed(self):
+        """Exercise dynamic-field chains on sealed rows without unsupported namespace writes."""
         client = self._client()
         rows = self._hybrid_edge_rows()
-        name = self._create_hybrid_edge_collection(client, rows, namespace=True)
+        name = self._create_hybrid_edge_collection(client, rows)
         l0 = self._hybrid_typed_map(FunctionChainStage.L0_RERANK, 'metadata["rank"]')
         l1 = self._hybrid_typed_map(FunctionChainStage.L1_RERANK, '$meta["profile"]["rank"]')
         top = self._hybrid_typed_sort(FunctionChainStage.L2_RERANK, '$meta["profile"]["rank"]')
         request = self._hybrid_edge_request(name, [{"chains": [l0]}, {"chains": [l1]}], top, outputs=["title"])
-        request.namespace = "_default"
         result = client._get_connection()._execute_hybrid_search(request, timeout=60)
         assert [[hit["id"] for hit in hits] for hits in result] == [[2, 4, 1, 3], [2, 4, 1, 3]]
         for hits in result:
