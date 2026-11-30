@@ -212,7 +212,7 @@ func TestCommitSegmentManifestAllowsOmittedExpectedManifest(t *testing.T) {
 	require.True(t, updated.GetIsImporting())
 }
 
-func TestCommitSegmentManifestFencesLegacyAdoptionAfterEmptyIndexCompletion(t *testing.T) {
+func TestCommitSegmentManifestAdoptsRevisionWithArtifactFreeSummary(t *testing.T) {
 	ctx := t.Context()
 	mt, err := NewMemoryMeta(t)
 	require.NoError(t, err)
@@ -225,16 +225,12 @@ func TestCommitSegmentManifestFencesLegacyAdoptionAfterEmptyIndexCompletion(t *t
 		IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 1, FieldId: 2, BuildId: 3}},
 	})))
 
-	// An empty index completion updated the inventory without advancing the
-	// manifest, so the legacy payload's base CAS by itself would succeed.
+	// A completed summary without files has no corresponding manifest entry.
 	commit := SegmentManifestCommit{
-		SegmentID: 210, ExpectedManifest: current, RequireNoIndexInventory: true,
+		SegmentID: 210, ExpectedManifest: current, VerifyIndexInventory: true,
 		Mutation: ManifestMutation{Type: ManifestMutationNoop, ManifestPath: next},
 	}
-	require.ErrorIs(t, mt.CommitSegmentManifest(ctx, commit), merr.ErrServiceUnimplemented)
-	require.Equal(t, current, mt.GetSegment(ctx, 210).GetManifestPath())
 
-	commit.RequireNoIndexInventory = false
 	require.NoError(t, mt.CommitSegmentManifest(ctx, commit))
 	segment := mt.GetSegment(ctx, 210)
 	require.Equal(t, next, segment.GetManifestPath())

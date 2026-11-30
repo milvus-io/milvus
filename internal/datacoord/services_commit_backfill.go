@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -653,12 +654,6 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 		return classifySegmentResult{unit: &unit}
 	}
 
-	if segInfo.GetManifestHasIndex() || len(segInfo.GetIndexSummaries()) != 0 {
-		return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{
-			SegmentId: segID, Ok: false, Kind: "v3",
-			Reason: "direct manifest adoption cannot preserve the published index inventory; use structured backfill",
-		}}
-	}
 	// Legacy mode: adopt a pre-baked version. Enforce that the base the
 	// version was built from still equals the current manifest; a source
 	// that moved (stats/index committed) means the pre-baked revision does
@@ -698,14 +693,27 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 		expectedManifest = packed.MarshalManifestPath(basePath, entry.SourceVersion)
 	}
 	manifest := packed.MarshalManifestPath(basePath, entry.Version)
+	// A definitive conflict is a per-segment rejection. If the read fails,
+	// defer the check to the commit so storage errors retain their status.
+	if err := s.meta.CheckManifestAdoption(ctx, segInfo, entry.Version); err != nil {
+		if ctx.Err() != nil {
+			return classifySegmentResult{err: ctx.Err()}
+		}
+		var conflict *meta.ManifestAdoptionConflict
+		if errors.As(err, &conflict) {
+			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{
+				SegmentId: segID, Ok: false, Kind: "v3", Reason: err.Error(),
+			}}
+		}
+	}
 	return classifySegmentResult{unit: &backfillCommitUnit{
 		segmentID: segID,
 		kind:      "v3",
 		commit: meta.SegmentManifestCommit{
-			SegmentID:               segID,
-			StorageConfig:           meta.CreateStorageConfig(),
-			ExpectedManifest:        expectedManifest,
-			RequireNoIndexInventory: true,
+			SegmentID:            segID,
+			StorageConfig:        meta.CreateStorageConfig(),
+			ExpectedManifest:     expectedManifest,
+			VerifyIndexInventory: true,
 			Mutation: meta.ManifestMutation{
 				Type:         meta.ManifestMutationNoop,
 				ManifestPath: manifest,

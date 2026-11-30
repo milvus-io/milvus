@@ -2540,7 +2540,7 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
 		segment := s.meta.GetSegment(ctx, item.GetSegmentId())
-		if err := meta.CheckManifestAdoption(segment, item.GetManifestVersion()); err != nil {
+		if err := s.meta.CheckManifestAdoption(ctx, segment, item.GetManifestVersion()); err != nil {
 			return merr.Status(err), nil
 		}
 		items = append(items, &messagespb.BatchUpdateManifestItem{

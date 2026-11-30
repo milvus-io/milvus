@@ -31,6 +31,7 @@ func (c *Callbacks) batchUpdateManifestV2AckCallback(ctx context.Context, result
 	body := result.Message.MustBody()
 	var (
 		operators  []meta.UpdateOperator
+		versions   []meta.ManifestVersionUpdate
 		segmentIDs []UniqueID
 		v2Count    int
 		v3Count    int
@@ -50,27 +51,7 @@ func (c *Callbacks) batchUpdateManifestV2AckCallback(ctx context.Context, result
 			segmentIDs = append(segmentIDs, segID)
 			v2Count++
 		case hasV3:
-			// TODO(segment-manifest-commit): a batch broadcast carries up to 512
-			// items and this V3 payload is a pure manifest-version bump (no
-			// object-storage I/O). We deliberately keep it as an UpdateManifestVersion
-			// operator so the whole batch — V2 column groups and V3 version bumps —
-			// commits in a single atomic UpdateSegmentsInfo (one AlterSegments).
-			//
-			// Routing each item through meta.CommitSegmentManifest instead would take
-			// the per-segment manifest lock plus the writer lock per item and issue one
-			// catalog.Update per item, and a mid-loop failure would return before the
-			// accumulated V2 operators are applied — i.e. the batch would no longer be
-			// applied as a unit. The tension is that CommitSegmentManifest's per-segment
-			// serialization is what protects against concurrent writers
-			// (stats/index/GC/compaction) racing the manifest pointer; skipping it here
-			// trades that protection for batch atomicity. meta.CommitSegmentManifests now
-			// resolves that trade-off — it takes every segment's manifest lock as one
-			// atomic operation yet still commits in a single UpdateSegmentsInfo (L0
-			// compaction already uses it) — and because this V3 payload is an I/O-free
-			// pointer adoption it maps to a ManifestMutationNoop commit. Routing this
-			// callback (and the external collection refresh path) through it is the
-			// remaining follow-up.
-			operators = append(operators, meta.UpdateManifestVersion(segID, item.GetManifestVersion()))
+			versions = append(versions, meta.ManifestVersionUpdate{SegmentID: segID, Version: item.GetManifestVersion()})
 			segmentIDs = append(segmentIDs, segID)
 			v3Count++
 		default:
@@ -78,8 +59,8 @@ func (c *Callbacks) batchUpdateManifestV2AckCallback(ctx context.Context, result
 				mlog.FieldSegmentID(segID))
 		}
 	}
-	if len(operators) > 0 {
-		if err := c.Meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
+	if len(operators) > 0 || len(versions) > 0 {
+		if err := c.Meta.AdoptManifestVersions(ctx, versions, operators...); err != nil {
 			mlog.Warn(ctx, "batch update manifest failed", mlog.Err(err))
 			var conflict *meta.ManifestAdoptionConflict
 			if errors.As(err, &conflict) {

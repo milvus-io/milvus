@@ -79,9 +79,3 @@ func (m *IndexMeta) completedIndexSummaryForIndex(segmentID, indexID int64) (*mo
 	}
 	return nil, false
 }
-
-// SummaryRetirementVersion changes before a catalog build disappears from
-// the task map. The build-rooted orphan scan uses it to refresh its protection.
-func (m *IndexMeta) SummaryRetirementVersion() uint64 {
-	return m.summaryRetirementVersion.Load()
-}

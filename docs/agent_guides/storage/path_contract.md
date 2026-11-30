@@ -106,17 +106,26 @@ switch chooses placement for newly created tasks. Forward migration also
 requires `dataCoord.index.manifestIndexBackfill.enabled`, which defaults to false.
 Consumers combine existing records and summaries independently of both settings.
 
+`BatchUpdateManifest` and the prepared-version form of `CommitBackfillResult`
+can adopt the requested forward revision when it preserves the segment's
+published index artifacts. DataCoord checks index identity and resolved paths
+against the current inventory under the manifest publication locks.
+Summaries without files require no manifest entry. For a marker-only segment,
+the current revision supplies the inventory. The check covers index artifacts
+only. Callers remain responsible for preserving the indexed data.
+
 GC checks the current manifest after a task lookup misses. A new snapshot
 blocks index reclamation from revision selection through pin publication.
 Queued deletes check pins again before removing files. Dropped-segment GC
 clears index readiness before removing files and keeps the manifest and task
 rows for retry.
 
-V0 orphan GC keeps build directories reserved by active Copy tasks. A recovered
+V0 orphan GC freezes its listed directories before reading Copy ownership once.
+It then checks installed rows and scans published summaries once. A recovered
 v3.0.7 Copy task has only its destination partition and segment IDs. While
-that task can still publish, GC keeps build directories containing matching
-or unrecognized objects. GC rechecks installed index ownership before
-submitting listed keys from distinct directories for deletion.
+that task can still publish, GC keeps directories containing matching or
+unrecognized objects. Deletion after legacy classification uses the exact
+keys from the successful listing and rechecks snapshot protection.
 When a persisted dispatch plan exists, Copy checks every returned V0 index
 artifact against its exact planned directory before publishing any target.
 A result outside the plan fails the task and job so the restore can be retried.

@@ -22,7 +22,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packed.ManifestIOContext, signal <-chan gcCmd) {
@@ -50,11 +49,11 @@ func (gc *GarbageCollector) removeIndexRecordLocked(ctx context.Context, record 
 	return gc.Option.IndexMeta.RemoveSegmentIndex(ctx, record.BuildID)
 }
 
-// artifactSummaryBuildIDs protects build-rooted aliases of live artifacts.
-func (gc *GarbageCollector) artifactSummaryBuildIDs(ctx context.Context) typeutil.UniqueSet {
-	buildIDs := typeutil.NewUniqueSet()
-	if gc.Meta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
-		return buildIDs
+// Keep V0 aliases for every artifact-bearing summary, including dropped
+// segments and builds whose current physical layout is segment-rooted.
+func (gc *GarbageCollector) excludeV0SummaryOwners(ctx context.Context, builds map[int64]struct{}) {
+	if len(builds) == 0 || ctx.Err() != nil || gc.Meta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
+		return
 	}
 	gc.Meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
 		if ctx.Err() != nil {
@@ -62,12 +61,11 @@ func (gc *GarbageCollector) artifactSummaryBuildIDs(ctx context.Context) typeuti
 		}
 		for _, summary := range segment.GetIndexSummaries() {
 			if summary.GetHasArtifact() {
-				buildIDs.Insert(summary.GetBuildId())
+				delete(builds, summary.GetBuildId())
 			}
 		}
-		return true
+		return len(builds) != 0
 	})
-	return buildIDs
 }
 
 // Each orphan traversal keeps only the most recently read manifest revision.

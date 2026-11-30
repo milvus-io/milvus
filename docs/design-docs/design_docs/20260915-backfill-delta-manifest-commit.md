@@ -321,9 +321,12 @@ which cluster commits first.
 ## Compatibility
 
 - V2 column-group results: unchanged behavior, now applied directly.
-- V3 legacy results (`version` present, no `ops`): continue to work; results
-  carrying `sourceVersion` get the new stale-base rejection. Results without it
-  (`sourceVersion == 0`) keep today's best-effort semantics.
+- V3 legacy results (`version` present, no `ops`) adopt the requested forward
+  revision if it preserves current published index artifacts. A supplied
+  `sourceVersion` must still match the current revision. DataCoord rechecks
+  the inventory under the manifest publication locks even when the result omits
+  `sourceVersion`. This checks the artifact inventory only. The result producer
+  owns correctness of the indexed data.
 - V3 delta results (`ops` present): new commit path.
 - Wire/proto: **no changes.** The ops travel only inside the result JSON
   (Go-decoded) and never cross a message bus; `BatchUpdateManifestItem` and

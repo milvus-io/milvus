@@ -191,9 +191,9 @@ type SegmentManifestCommit struct {
 	Mutation         ManifestMutation
 	CatalogMutation  SegmentCatalogMutation
 
-	// RequireNoIndexInventory fences legacy prepared revisions that cannot
-	// preserve the index inventory, even when they carry an expected base.
-	RequireNoIndexInventory bool
+	// VerifyIndexInventory checks an externally prepared Noop revision against
+	// the published inventory, independently of the optional source CAS.
+	VerifyIndexInventory bool
 
 	// InspectedManifest is the manifest pointer a caller's pre-check (e.g. the
 	// backfill already-applied classification) read OUTSIDE the manifest lock.
@@ -207,9 +207,14 @@ type SegmentManifestCommit struct {
 	InspectedManifest string
 }
 
-func validatePreparedManifestIndexInventory(commit SegmentManifestCommit, segment *SegmentInfo) error {
-	if commit.Mutation.Type == ManifestMutationNoop && (commit.RequireNoIndexInventory || commit.ExpectedManifest == "") &&
-		(segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0) {
+func (m *Meta) checkPreparedManifestInventory(ctx context.Context, commit SegmentManifestCommit, segment *SegmentInfo) error {
+	if commit.VerifyIndexInventory {
+		if err := validatePreparedManifest(segment.GetManifestPath(), commit.Mutation.ManifestPath); err != nil {
+			return merr.Wrap(err, "validate prepared manifest")
+		}
+		return m.checkManifestAdoption(ctx, segment, commit.Mutation.ManifestPath, commit.StorageConfig)
+	}
+	if commit.Mutation.Type == ManifestMutationNoop && commit.ExpectedManifest == "" && hasPublishedIndexInventory(segment) {
 		return merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest adoption cannot preserve the published index inventory; use structured backfill")
 	}
 	return nil
@@ -336,9 +341,6 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 		// result and finishes the task) do not stall re-polling forever.
 		return nil, merr.WrapErrSegmentNotFound(commit.SegmentID, "segment dropped or unhealthy during manifest commit")
 	}
-	if err := validatePreparedManifestIndexInventory(commit, segment); err != nil {
-		return nil, err
-	}
 	if !matchesExpectedManifest(commit.ExpectedManifest, segment.GetManifestPath()) {
 		return nil, StaleSegmentManifestError(commit.SegmentID, commit.ExpectedManifest, segment.GetManifestPath())
 	}
@@ -350,6 +352,10 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 		// groups) and the caller must re-classify rather than publish a revision
 		// built from a decision that no longer holds.
 		return nil, StaleSegmentManifestError(commit.SegmentID, commit.InspectedManifest, segment.GetManifestPath())
+	}
+
+	if err := m.checkPreparedManifestInventory(ctx, commit, segment); err != nil {
+		return nil, err
 	}
 
 	var removedBuildIDs map[int64]struct{}
@@ -521,6 +527,14 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 				// silently drop that revision. Fail as stale so the caller discards or
 				// re-drives against the fresh base.
 				return StaleSegmentManifestError(commit.SegmentID, segment.GetManifestPath(), latest.GetManifestPath())
+			}
+			if commit.VerifyIndexInventory {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := recheckManifestAdoption(segment, latest); err != nil {
+					return err
+				}
 			}
 			if err := validatePreparedManifest(latest.GetManifestPath(), manifestPath); err != nil {
 				return merr.Wrap(err, "validate manifest before publication")
@@ -1117,6 +1131,9 @@ func matchesExpectedManifest(expected, current string) bool {
 // pointer read outside the lock could only spuriously abort a commit the lock
 // already serializes correctly; base stability covers the mid-I/O case.
 func validateExpectedManifestUsage(commit SegmentManifestCommit) error {
+	if commit.VerifyIndexInventory && (commit.Mutation.Type != ManifestMutationNoop || commit.CatalogMutation.NewSegment != nil) {
+		return merr.WrapErrServiceInternalMsg("inventory verification requires an existing segment and a prepared revision, segmentID=%d", commit.SegmentID)
+	}
 	if commit.Mutation.Type != ManifestMutationNoop && commit.ExpectedManifest != "" {
 		return merr.WrapErrServiceInternalMsg(
 			"segment manifest commit with a structured mutation must not set ExpectedManifest, segmentID=%d", commit.SegmentID)
@@ -1186,12 +1203,9 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 type preparedSegmentManifest struct {
 	commit       SegmentManifestCommit
 	manifestPath string
-	// baseManifest is the pointer the revision was generated from (the stage-2
-	// snapshot). Stage 3 re-checks it so a pointer advanced mid-I/O by an
-	// out-of-lock writer aborts the batch instead of being silently overwritten:
-	// the loon transaction does not merge concurrent revisions into the prepared
-	// one.
-	baseManifest string
+	// source is the metadata used to prepare the revision. Publication
+	// rechecks it under the writer locks.
+	source *SegmentInfo
 }
 
 const (
@@ -1343,7 +1357,7 @@ func (m *Meta) CommitSegmentManifests(ctx context.Context, commits []SegmentMani
 	// Stage 3: publish all prepared pointers and the extra operators in one shot.
 	operators := make([]UpdateOperator, 0, len(prepared)+len(extraOperators))
 	for i := range prepared {
-		operators = append(operators, m.publishSegmentManifestOperator(prepared[i]))
+		operators = append(operators, m.publishSegmentManifestOperator(ctx, prepared[i]))
 	}
 	operators = append(operators, extraOperators...)
 	manifestUpdates, err = m.UpdateSegmentsInfoWithoutNotify(ctx, operators...)
@@ -1496,9 +1510,6 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 	if snapshot.GetStorageVersion() != storage.StorageV3 {
 		return merr.WrapErrServiceInternalMsg("segment manifest commit requires StorageV3, segmentID=%d", commit.SegmentID)
 	}
-	if err := validatePreparedManifestIndexInventory(commit, snapshot); err != nil {
-		return err
-	}
 	if !matchesExpectedManifest(commit.ExpectedManifest, snapshot.GetManifestPath()) {
 		return StaleSegmentManifestError(commit.SegmentID, commit.ExpectedManifest, snapshot.GetManifestPath())
 	}
@@ -1508,12 +1519,16 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 		// moved; the decision is stale and the caller must re-classify.
 		return StaleSegmentManifestError(commit.SegmentID, commit.InspectedManifest, snapshot.GetManifestPath())
 	}
+	if err := m.checkPreparedManifestInventory(ctx, commit, snapshot); err != nil {
+		return err
+	}
+
 	return m.submitManifestMutation(ctx, io, snapshot.GetManifestPath(), commit, func(result packed.ManifestUpdateResult, err error) {
 		commit.CatalogMutation.manifestHasIndex = result.HasIndexes
 		complete(&preparedSegmentManifest{
 			commit:       commit,
 			manifestPath: result.ManifestPath,
-			baseManifest: snapshot.GetManifestPath(),
+			source:       snapshot,
 		}, err)
 	})
 }
@@ -1523,7 +1538,7 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 // latest record, re-checks the CAS and monotonic-version guards, applies the commit's
 // caller operators and typed fields, then advances the manifest pointer. A segment
 // dropped during manifest I/O is skipped without failing the batch.
-func (m *Meta) publishSegmentManifestOperator(prepared preparedSegmentManifest) UpdateOperator {
+func (m *Meta) publishSegmentManifestOperator(ctx context.Context, prepared preparedSegmentManifest) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		commit := prepared.commit
 		// Peek the latest record without seeding the pack, so a skip leaves nothing
@@ -1543,12 +1558,20 @@ func (m *Meta) publishSegmentManifestOperator(prepared preparedSegmentManifest) 
 			if !matchesExpectedManifest(commit.ExpectedManifest, latest.GetManifestPath()) {
 				return modPack.Fail(StaleSegmentManifestError(commit.SegmentID, commit.ExpectedManifest, latest.GetManifestPath()))
 			}
-		} else if !packed.SameManifestPath(latest.GetManifestPath(), prepared.baseManifest) {
+		} else if !packed.SameManifestPath(latest.GetManifestPath(), prepared.source.GetManifestPath()) {
 			// Same rule as CommitSegmentManifest: the pointer moved since the stage-2
 			// snapshot, so an out-of-lock writer advanced it during manifest I/O and
 			// the prepared revision does not contain that revision's contents. Abort
 			// the whole batch so the caller retries on the fresh base.
-			return modPack.Fail(StaleSegmentManifestError(commit.SegmentID, prepared.baseManifest, latest.GetManifestPath()))
+			return modPack.Fail(StaleSegmentManifestError(commit.SegmentID, prepared.source.GetManifestPath(), latest.GetManifestPath()))
+		}
+		if commit.VerifyIndexInventory {
+			if err := ctx.Err(); err != nil {
+				return modPack.Fail(err)
+			}
+			if err := recheckManifestAdoption(prepared.source, latest); err != nil {
+				return modPack.Fail(err)
+			}
 		}
 		if err := validatePreparedManifest(latest.GetManifestPath(), prepared.manifestPath); err != nil {
 			return modPack.Fail(merr.Wrap(err, "validate manifest before publication"))

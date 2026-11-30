@@ -1777,35 +1777,11 @@ func UpdateManifestHasIndex(segmentID int64) UpdateOperator {
 	}
 }
 
-// ManifestAdoptionConflict rejects a forward adoption that cannot preserve an
-// index inventory. The DDL callback can distinguish it from catalog failures.
-type ManifestAdoptionConflict struct{ error }
-
-func (e *ManifestAdoptionConflict) Unwrap() error { return e.error }
-
-func manifestAdoptionConflict(segmentID int64) error {
-	return &ManifestAdoptionConflict{merr.Wrapf(merr.ErrServiceUnimplemented,
-		"direct manifest adoption for segment %d cannot preserve the published index inventory; use structured backfill", segmentID)}
-}
-
-func hasPublishedIndexInventory(segment *SegmentInfo) bool {
-	return segment != nil && (segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0)
-}
-
-// CheckManifestAdoption is the RPC preflight. UpdateManifestVersion checks
-// again under the segment writer lock.
-func CheckManifestAdoption(segment *SegmentInfo, manifestVersion int64) error {
-	if !hasPublishedIndexInventory(segment) {
-		return nil
-	}
-	_, currentVersion, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
-	if err == nil && currentVersion >= manifestVersion {
-		return nil
-	}
-	return manifestAdoptionConflict(segment.GetID())
-}
-
 func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperator {
+	return updateManifestVersion(segmentID, manifestVersion, nil)
+}
+
+func updateManifestVersion(segmentID int64, manifestVersion int64, checked *SegmentInfo) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		// Inspect the pending value without registering a write for a stale/no-op
 		// manifest. Other operators in this batch may already have changed it.
@@ -1843,8 +1819,12 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 			}
 			return false
 		}
-		if hasPublishedIndexInventory(segment) {
-			return modPack.Fail(manifestAdoptionConflict(segmentID))
+		if checked != nil {
+			if err := recheckManifestAdoption(checked, segment); err != nil {
+				return modPack.Fail(err)
+			}
+		} else if hasPublishedIndexInventory(segment) {
+			return modPack.Fail(manifestAdoptionConflict(segmentID, "revision was not checked"))
 		}
 		segment = modPack.Get(segmentID)
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)

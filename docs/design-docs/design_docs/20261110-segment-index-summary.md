@@ -112,6 +112,21 @@ Other bindings can still use their accepted metadata. Manifest reuse also
 applies when the load response supplies explicit index files, as happens
 for catalog-backed artifacts.
 
+## Prepared manifest revisions
+
+Batch manifest updates and legacy Spark backfill results can publish their exact
+requested forward revision when its index entries preserve the current
+artifact-bearing summaries, including the build identity, layout and files. A
+marker-only segment uses the current manifest's entries as its inventory.
+Artifact-free completions require no entry. The publication lock fences the
+current inventory through validation and the catalog write. The Batch ACK
+rejects an inventory conflict before writing any item. Pre-baked backfill keeps
+the optional source-version check and reports segment statuses.
+
+The inventory check covers the published index references. It does not compare
+column data or invalidate indexes. The caller must preserve indexed data when
+it prepares an opaque revision.
+
 ## Cleanup and restore
 
 GC keeps active tasks, current manifest references, importing targets and
@@ -128,10 +143,13 @@ The V0 orphan scan starts with the BuildID. Its deletions wait until no
 collection has a pending snapshot, and every snapshot drains already admitted
 V0 orphan deletions before capture. The trailing slash confines each scan and
 deletion to its own build directory. In-flight Copy tasks reserve the build
-prefix before dispatch. For a recovered v3.0.7 task without reserved prefixes,
-GC checks the partition and segment IDs in the listed keys. A matching or
-unrecognized key defers the build. With a complete listing of distinct keys,
-GC submits those keys for removal after rechecking installed ownership.
+prefix before dispatch. After enumerating candidates, GC scans Copy claims once,
+checks the installed rows, then scans published summaries once. This order
+covers a Copy claim handed off to a row or summary, and a row retired into a
+summary. For a recovered v3.0.7 task without reserved prefixes, GC checks the
+partition and segment IDs in a complete listing of each directory. A matching
+or unrecognized key defers the build. For an unrelated directory, deletion
+uses only the listed keys and checks current snapshot protection.
 A failed Copy task cannot publish a late result after its files become
 eligible for collection.
 

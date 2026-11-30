@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -109,8 +108,6 @@ type IndexMeta struct {
 	segmentIndexMapLocksOnce sync.Once
 	segmentIndexMapLocks     *lock.KeyLock[UniqueID]
 
-	// A generation for the build-rooted orphan scan.
-	summaryRetirementVersion atomic.Uint64
 	// Coalesced placement notifications after records are installed in memory.
 	// They carry no backlog state; recovery and scans derive that from records.
 	manifestIndexBackfillNotify chan struct{}
@@ -1527,9 +1524,6 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 				m.taskCounts.adjustSummary(replacedSummary, -1)
 			}
 			destination.ManifestPublished = true
-			if len(destination.IndexFileKeys) != 0 {
-				m.summaryRetirementVersion.Add(1)
-			}
 			m.updateSegmentIndex(destination)
 			return m.taskCounts.publishStoredSizes
 		}
