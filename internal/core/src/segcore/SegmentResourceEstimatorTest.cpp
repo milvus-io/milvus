@@ -127,6 +127,45 @@ TEST_F(SegmentResourceEstimatorTest, DiffLoadsOnlyChangedBinlogProjection) {
     EXPECT_EQ(estimate.final_memory_bytes(), 10000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, DiffBudgetsUnresolvedLazyProjections) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* geometry = input->mutable_schema()->add_fields();
+    geometry->set_fieldid(101);
+    geometry->set_name("geometry");
+    geometry->set_data_type(proto::schema::Geometry);
+    auto* group = input->mutable_fields(0);
+    group->set_fieldid(0);
+    group->add_child_fields(101);
+    constexpr int64_t bytes = 4096;
+    group->mutable_binlogs(0)->set_memory_size(bytes);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo proto;
+    SegmentLoadInfo target(proto, layout);
+
+    for (const bool replace : {false, true}) {
+        SCOPED_TRACE(replace);
+        LoadDiff diff;
+        auto& groups = replace ? diff.column_groups_to_lazyreplace
+                               : diff.column_groups_to_lazyload;
+        groups.emplace_back(0, std::vector<FieldId>{FieldId(101)});
+        for (const bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            request.set_mmap_scalar_field(mmap);
+            const auto estimate =
+                EstimateLoadDiffResources(request, target, diff, layout);
+            EXPECT_GE(
+                mmap ? estimate.max_disk_bytes() : estimate.max_memory_bytes(),
+                bytes);
+        }
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, DefaultStringsUseValueBytesNotMaxLength) {
     for (const bool mmap : {false, true}) {
         for (const bool nullable : {false, true}) {

@@ -44,6 +44,16 @@ namespace milvus::segcore {
 
 struct PublishedSegmentState;
 
+// Planning inputs copied from one published generation. They do not retain
+// the runtime resources while a prepared plan waits for admission.
+struct LoadDiffInputState {
+    std::unordered_set<FieldId> raw_ready_fields;
+    std::unordered_set<FieldId> interim_index_fields;
+
+    static LoadDiffInputState
+    Capture(const PublishedSegmentState* snapshot);
+};
+
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -1100,6 +1110,15 @@ class SegmentLoadInfo {
                 const std::shared_ptr<const PublishedSegmentState>&
                     existing_snapshot = {});
 
+    [[nodiscard]] LoadDiff
+    ComputeDiffFromState(SegmentLoadInfo& new_info,
+                         const SealedFieldLayoutPtr& fields,
+                         const LoadDiffInputState& existing);
+
+    [[nodiscard]] LoadDiff
+    GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
+                         const LoadDiffInputState& existing);
+
     // ==================== Underlying Proto Access ====================
 
     /**
@@ -1349,15 +1368,13 @@ class SegmentLoadInfo {
     void
     ComputeInterimIndexes(LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          const std::shared_ptr<const PublishedSegmentState>&
-                              existing_snapshot) const;
+                          const LoadDiffInputState& existing) const;
 
     void
-    ComputeDiffDefaultFields(
-        LoadDiff& diff,
-        SegmentLoadInfo& new_info,
-        const SealedFieldLayoutPtr& fields,
-        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot);
+    ComputeDiffDefaultFields(LoadDiff& diff,
+                             SegmentLoadInfo& new_info,
+                             const SealedFieldLayoutPtr& fields,
+                             const LoadDiffInputState& existing);
 
     void
     ComputeDiffTextIndexes(LoadDiff& diff,

@@ -9108,14 +9108,14 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
     std::weak_ptr<const PublishedSegmentState> base;
     std::shared_ptr<const SegmentLoadInfo> current_info;
     SealedFieldLayoutPtr current_fields;
-    BitsetType ready;
+    LoadDiffInputState existing;
     {
         std::lock_guard<std::mutex> guard(reopen_mutex_);
         const auto current = CapturePublishedState();
         base = current;
         current_info = current->load_info;
         current_fields = current->fields;
-        ready = current->field_data_ready_bitset.clone();
+        existing = LoadDiffInputState::Capture(current.get());
     }
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     if (!read_state_fork_ && fields &&
@@ -9147,13 +9147,9 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         next.SetFieldsFilledWithDefault(
             current_info->GetFieldsFilledWithDefault());
     }
-    auto diff =
-        target ? previous.ComputeDiff(next, layout) : next.GetLoadDiff(layout);
+    auto diff = target ? previous.ComputeDiffFromState(next, layout, existing)
+                       : next.GetLoadDiffFromState(layout, existing);
     if (target) {
-        std::erase_if(diff.fields_to_fill_default, [&](FieldId field_id) {
-            return current_fields->has_field(field_id) &&
-                   get_bit_if_present(ready, field_id);
-        });
         next.SetFieldsFilledWithDefault(
             previous.GetDefaultFilledFieldsForNewInfo(next));
     }

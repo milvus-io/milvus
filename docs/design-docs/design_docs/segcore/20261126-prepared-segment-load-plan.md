@@ -50,7 +50,7 @@ struct PreparedLoadPlan {
 };
 ```
 
-Preparation holds the update lock briefly to capture state. It does not hold that lock, a query read lease, or a cache-cell pin while reading the manifest or waiting for Go admission.
+Preparation holds the update lock briefly to capture state, including raw-field readiness and retained interim index IDs from the same generation. It does not hold that lock, a query read lease, or a cache-cell pin while reading the manifest or waiting for Go admission.
 
 Execution checks state identity under the segment update lock. If the state has changed, the plan becomes invalid and returns a retriable error. It must not recompute a larger diff under the old reservation. The caller must release the old plan, prepare a new one, and repeat admission. Successfully published resources belong to the segment and are not destroyed by ReleasePlan.
 
@@ -61,6 +61,8 @@ Cancellation uses the existing CFuture/OpContext mechanism. The native operation
 Prepare may read a fixed-version manifest and the field membership directory of legacy V2 column groups. It does not read field values or index payloads, construct runtime readers or indexes, or perform warmup.
 
 `LoadPlanningMetadata()` explicitly indicates that metadata I/O may occur. `GetColumnGroups()` only accesses the prepared cache. Query threads do not trigger implicit reads of published metadata.
+
+A lazy projection in LoadDiff is not a guarantee of deferred payload reads. The estimate includes unresolved projections without opening their readers, since effective policy or a load-time consumer can still read them.
 
 Missing field sizes or encrypted-slice information retain conservative estimates. Unknown encryption status is not treated as unencrypted. This phase does not change persisted meta/loadinfo protobuf definitions.
 

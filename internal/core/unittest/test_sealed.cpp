@@ -7036,6 +7036,21 @@ TEST(SealedSegmentReopen, NewRawVectorBuildsPlannedInterim) {
         EXPECT_FLOAT_EQ(loaded.Get(i), vectors[i]);
         EXPECT_FLOAT_EQ(loaded.Get(4 + i), vectors[(rows - 1) * 4 + i]);
     }
+
+    // Prepared Reopen must keep the same retained interim as ordinary
+    // Reopen. Changing the binlog path plans a raw replacement without
+    // opening the file or creating another interim index.
+    auto replacement_info = target;
+    auto* replacement_binlog = replacement_info.mutable_binlog_paths(
+        replacement_info.binlog_paths_size() - 1);
+    replacement_binlog->mutable_binlogs(0)->set_log_path(
+        "/not/read/in/prepare");
+    const auto prepared =
+        sealed->PrepareLoadPlan(&ctx, &replacement_info, nullptr);
+    ASSERT_EQ(prepared->diff.binlogs_to_replace.size(), 1);
+    EXPECT_EQ(prepared->diff.binlogs_to_replace.front().first,
+              std::vector<FieldId>{vec});
+    EXPECT_TRUE(prepared->diff.interim_indexes_to_build.empty());
 }
 
 TEST(SealedSegmentReopen, ReplacedBinlogsRetiresAndRebuildsRetainedInterim) {

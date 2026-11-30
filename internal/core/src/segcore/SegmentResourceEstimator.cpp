@@ -751,8 +751,13 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     };
     add_groups(diff.column_groups_to_load);
     add_groups(diff.column_groups_to_replace);
-    // Lazy projections may still allocate metadata; existing ancillary
-    // accounting remains in Go. They do not eagerly materialize the column.
+    // These entries describe projection grouping, not a guarantee that
+    // payload reads are deferred. Execution may use a regular reader and
+    // consume the data (e.g. geometry cache construction), and lazy/warmup
+    // settings can change after admission. Charge uncertain projections
+    // without opening their readers or re-deriving the execution policy.
+    add_groups(diff.column_groups_to_lazyload);
+    add_groups(diff.column_groups_to_lazyreplace);
     if (diff.load_external_manifest) {
         *input->mutable_fields() = supplied;
     }
