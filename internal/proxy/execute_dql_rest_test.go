@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,6 +38,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -46,6 +49,7 @@ import (
 	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -57,6 +61,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 const executeDQLRESTPath = "/v2/vectordb/entities/execute_dql"
@@ -271,18 +277,37 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
-	p := newExecuteDQLHTTPProxy(t, nil, func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
-		if req.GetDbName() == "catalog" {
-			accesslog.SetActualConsistencyLevel(ctx, commonpb.ConsistencyLevel_Bounded)
-		} else {
-			accesslog.SetActualConsistencyLevel(ctx, commonpb.ConsistencyLevel_Eventually)
+	var p *executeDQLHTTPProxy
+	p = newExecuteDQLHTTPProxy(t, nil, func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		// Exercise the actual consistency selection and access-log update in
+		// SearchTask without starting QueryCoord or executing a shard search.
+		task := dql.NewSearchTask(ctx, p.Proxy, nil, req, false, false, timerecord.NewTimeRecorder("access-log-test"))
+		if err := task.OnEnqueue(); err != nil {
+			return nil, err
+		}
+		task.SetTs(tsoutil.ComposeTSByTime(time.Now()))
+		if err := task.PreExecute(ctx); err != nil {
+			return nil, err
 		}
 		return successfulSearchResult(), nil
 	})
+	cache := proxy.InitEmptyMetaCacheForTest()
+	for i, target := range []struct {
+		db, collection string
+		consistency    commonpb.ConsistencyLevel
+	}{
+		{"catalog", "papers", commonpb.ConsistencyLevel_Bounded},
+		{"archive", "reports", commonpb.ConsistencyLevel_Eventually},
+	} {
+		collection := cache.SeedCollectionForTest(target.db, target.collection, int64(i+1))
+		collection.Schema = p.cache.(*executeDQLHTTPCache).schema
+		collection.ConsistencyLevel = target.consistency
+	}
+	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, nil)
 	handler := newExecuteDQLRESTHandler(p, accesslog.AccessLogMiddleware, httpserver.LoggerHandlerFunc())
 	payload := `{"requests":[
-		{"search":{"dbName":"catalog","collectionName":"papers","data":[[1,0]]}},
-		{"search":{"dbName":"archive","collectionName":"reports","data":[[1,0],[0,1]]}},
+		{"search":{"dbName":"catalog","collectionName":"papers","limit":1,"data":[[1,0]]}},
+		{"search":{"dbName":"archive","collectionName":"reports","limit":1,"data":[[1,0],[0,1]]}},
 		{"search":{"dbName":"catalog","collectionName":"blocked","data":[[1,0],[0,1],[1,1]]}}
 	]}`
 	status, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
@@ -1447,4 +1472,128 @@ func TestExecuteDQLRESTQuotaRefusalRunsAfterWithRequestMetrics(t *testing.T) {
 		}
 		require.Equal(t, 5, testutil.CollectAndCount(metrics.ProxyFunctionCall), "no unscoped rejection series or extra attempts")
 	})
+}
+
+type executeDQLQuotaErrorCache struct {
+	proxy.Cache
+	err error
+}
+
+func (c executeDQLQuotaErrorCache) GetDatabaseInfo(context.Context, string) (*metacache.DatabaseInfo, error) {
+	return nil, c.err
+}
+
+func TestExecuteDQLRESTNormalizesQuotaLookupErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		want error
+	}{
+		{codes.DeadlineExceeded, context.DeadlineExceeded},
+		{codes.InvalidArgument, merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			p := newExecuteDQLHTTPProxy(t, nil, func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+				t.Error("quota lookup failure must not execute Search")
+				return nil, nil
+			})
+			params := paramtable.Get()
+			require.NoError(t, params.Save(params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true"))
+			limiter := &executeDQLQuotaLimiter{}
+			cache := executeDQLQuotaErrorCache{Cache: p.cache, err: status.Error(tc.code, "quota metadata lookup failed")}
+			seen := make(chan *commonpb.Status, 1)
+			hookutil.InitOnceHook()
+			hookutil.SetTestHook(executeDQLMetricsHook{
+				afterResponse: func(_ context.Context, resp any, err error) error {
+					assert.NoError(t, err)
+					result, ok := resp.(*milvuspb.SearchResults)
+					if assert.True(t, ok) {
+						seen <- result.GetStatus()
+					}
+					return nil
+				},
+			})
+			t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+			handler := newExecuteDQLRESTHandler(&executeDQLQuotaProxy{Proxy: p.Proxy, cache: cache, search: p.Search, limiter: limiter})
+			httpStatus, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[`+readySearch+`]}`), "")
+			require.Equal(t, http.StatusOK, httpStatus)
+			require.Zero(t, body.Code)
+			require.Len(t, body.Data, 1)
+			require.Equal(t, merr.Code(tc.want), body.Data[0].Code)
+			require.Nil(t, body.Data[0].Search)
+			require.Empty(t, limiter.snapshot())
+			require.Len(t, seen, 1, "quota failure must run After exactly once without retrying")
+			nativeStatus := <-seen
+			require.Equal(t, merr.Code(tc.want), nativeStatus.GetCode())
+			require.Equal(t, tc.code == codes.InvalidArgument, nativeStatus.GetExtraInfo()[merr.InputErrorFlagKey] == "true")
+		})
+	}
+}
+
+func TestExecuteDQLRESTSearchPanicRunsAfterAndRecordsFailure(t *testing.T) {
+	const filename = "execute-dql-panic-access.log"
+	logDir := t.TempDir()
+	params := paramtable.Get()
+	cfg := &params.ProxyCfg.AccessLog
+	for _, setting := range []struct{ key, value string }{
+		{cfg.LocalPath.Key, logDir},
+		{cfg.Filename.Key, filename},
+		{cfg.Enable.Key, "true"},
+		{"proxy.accessLog.formatters.search.format", "$method_name [status: $method_status] [collection: $collection_name] [error: $error_code]"},
+	} {
+		require.NoError(t, params.Save(setting.key, setting.value))
+		t.Cleanup(func() { require.NoError(t, params.Reset(setting.key)) })
+	}
+	accesslog.InitAccessLogger(params)
+	metrics.ProxyFunctionCall.Reset()
+	t.Cleanup(metrics.ProxyFunctionCall.Reset)
+
+	type panicResourceKey struct{}
+	var allocated, released atomic.Int32
+	hookutil.InitOnceHook()
+	hookutil.SetTestHook(executeDQLMetricsHook{
+		before: func(ctx context.Context, req any) (context.Context, error) {
+			if req.(*milvuspb.SearchRequest).GetCollectionName() == "panic" {
+				allocated.Add(1)
+				ctx = context.WithValue(ctx, panicResourceKey{}, true)
+			}
+			return ctx, nil
+		},
+		afterResponse: func(ctx context.Context, resp any, err error) error {
+			if ctx.Value(panicResourceKey{}) == true {
+				released.Add(1)
+				assert.NoError(t, err)
+				result, ok := resp.(*milvuspb.SearchResults)
+				if assert.True(t, ok) && assert.NotNil(t, result) {
+					assert.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceInternal)
+				}
+			}
+			return nil
+		},
+	})
+	t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+	p := newExecuteDQLHTTPProxy(t, nil, func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		if req.GetCollectionName() == "panic" {
+			panic("Search panicked")
+		}
+		return successfulSearchResult(), nil
+	})
+	handler := newExecuteDQLRESTHandler(p, accesslog.AccessLogMiddleware, httpserver.LoggerHandlerFunc())
+	httpStatus, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[{"search":{"collectionName":"panic","data":[[1,0]]}},`+readySearch+`]}`), "")
+	require.Equal(t, http.StatusOK, httpStatus)
+	require.Zero(t, body.Code)
+	require.Len(t, body.Data, 2)
+	require.Equal(t, merr.Code(merr.ErrServiceInternal), body.Data[0].Code)
+	require.Nil(t, body.Data[0].Search)
+	require.Zero(t, body.Data[1].Code)
+	require.NotNil(t, body.Data[1].Search)
+	require.EqualValues(t, 1, allocated.Load())
+	require.EqualValues(t, 1, released.Load())
+	for _, labels := range [][2]string{{metrics.TotalLabel, metrics.CauseNA}, {metrics.FailLabel, metrics.CauseSystem}} {
+		require.EqualValues(t, 1, testutil.ToFloat64(metrics.ProxyFunctionCall.WithLabelValues(
+			paramtable.GetStringNodeID(), "Search", labels[0], labels[1], "default", "panic", "")))
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, filename))
+	require.NoError(t, err)
+	require.Contains(t, string(data), "Search [status: Failed] [collection: panic] [error: 5]")
+	require.Contains(t, string(data), "Search [status: Successful] [collection: ready] [error: 0]")
 }

@@ -18,6 +18,7 @@ package grpcproxy
 
 import (
 	"context"
+	"runtime/debug"
 	"time"
 
 	"google.golang.org/grpc"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -107,7 +109,14 @@ func prepareExecuteDQLSearch(ctx context.Context, search *milvuspb.SearchRequest
 
 func newExecuteDQLExecutor(component types.ProxyComponent, entry grpc.UnaryServerInterceptor) proxy.ExecuteDQLExecute {
 	info := &grpc.UnaryServerInfo{Server: component, FullMethod: milvuspb.MilvusService_Search_FullMethodName}
-	search := func(ctx context.Context, req any) (any, error) {
+	search := func(ctx context.Context, req any) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				panicErr := merr.WrapErrServiceInternalMsg("ExecuteDQL Search panicked")
+				mlog.Error(ctx, "ExecuteDQL Search panicked", mlog.Err(panicErr), mlog.Any("panic", r), mlog.ByteString("stack", debug.Stack()))
+				resp, err = &milvuspb.SearchResults{Status: merr.Status(panicErr)}, nil
+			}
+		}()
 		return component.Search(ctx, req.(*milvuspb.SearchRequest))
 	}
 	return func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {

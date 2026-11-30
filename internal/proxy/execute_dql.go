@@ -381,7 +381,7 @@ func (b *ExecuteDQLTask) finish(ctx context.Context, unfinished error) ([]*milvu
 func (b *ExecuteDQLTask) runItem(ctx context.Context, index int, prepare ExecuteDQLPrepare, execute ExecuteDQLExecute) *milvuspb.DQLResult {
 	request, err := prepare(ctx)
 	if err != nil {
-		return &milvuspb.DQLResult{Status: executeDQLErrorStatus(err)}
+		return &milvuspb.DQLResult{Status: ExecuteDQLErrorStatus(err)}
 	}
 	if request == nil {
 		return &milvuspb.DQLResult{Status: merr.Status(merr.WrapErrServiceInternalMsg("ExecuteDQL prepared no Search request"))}
@@ -400,7 +400,7 @@ func (b *ExecuteDQLTask) runItem(ctx context.Context, index int, prepare Execute
 		search, err = execute(attemptCtx, copySearchRequestForAttempt(request))
 		switch {
 		case err != nil:
-			itemStatus = executeDQLErrorStatus(err)
+			itemStatus = ExecuteDQLErrorStatus(err)
 		case search.GetStatus() == nil:
 			itemStatus = merr.Status(merr.WrapErrServiceInternalMsg("Search returned no status"))
 			return false, nil
@@ -436,7 +436,13 @@ func (b *ExecuteDQLTask) runItem(ctx context.Context, index int, prepare Execute
 	}
 }
 
-func executeDQLErrorStatus(err error) *commonpb.Status {
+// NormalizeExecuteDQLError maps raw gRPC failures to the per-item error contract.
+// Preserve already-classified Milvus errors even when their cause is a gRPC error.
+func NormalizeExecuteDQLError(err error) error {
+	if err == nil || merr.IsMilvusError(err) {
+		return err
+	}
+	inputError := merr.GetErrorType(err) == merr.InputError
 	grpcStatus := status.Convert(err)
 	switch grpcStatus.Code() {
 	case codes.PermissionDenied:
@@ -450,5 +456,14 @@ func executeDQLErrorStatus(err error) *commonpb.Status {
 	case codes.DeadlineExceeded:
 		err = context.DeadlineExceeded
 	}
-	return merr.Status(err)
+	if inputError {
+		err = merr.WrapErrAsInputError(err)
+	}
+	return err
+}
+
+// ExecuteDQLErrorStatus preserves the same classification for both transports
+// and for errors returned directly by a Search attempt or its quota lookup.
+func ExecuteDQLErrorStatus(err error) *commonpb.Status {
+	return merr.Status(NormalizeExecuteDQLError(err))
 }

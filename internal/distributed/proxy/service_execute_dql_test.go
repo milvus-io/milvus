@@ -20,6 +20,8 @@ import (
 	"context"
 	"crypto/rand"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -107,6 +109,7 @@ type executeDQLTestHook struct {
 	authCalls   chan time.Time
 	searchCalls chan string
 	before      func(any)
+	after       func(context.Context, any, error) error
 }
 
 func (h *executeDQLTestHook) VerifyAPIKey(key string) (string, error) {
@@ -123,6 +126,13 @@ func (h *executeDQLTestHook) Before(ctx context.Context, req any, method string)
 		h.before(req)
 	}
 	return ctx, nil
+}
+
+func (h *executeDQLTestHook) After(ctx context.Context, resp any, err error, _ string) error {
+	if h.after != nil {
+		return h.after(ctx, resp, err)
+	}
+	return nil
 }
 
 func newExecuteDQLTestClient(t *testing.T, server *grpc.Server) milvuspb.MilvusServiceClient {
@@ -631,4 +641,147 @@ func TestExecuteDQLGRPCDeliversPartialResultsAfterExecutionDeadline(t *testing.T
 			require.Equal(t, pair[1], <-deadlines)
 		}
 	})
+}
+
+type executeDQLQuotaErrorCache struct {
+	proxy.Cache
+	err error
+}
+
+func (c executeDQLQuotaErrorCache) GetDatabaseInfo(context.Context, string) (*metacache.DatabaseInfo, error) {
+	return nil, c.err
+}
+
+func TestExecuteDQLGRPCNormalizesQuotaLookupErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		want error
+	}{
+		{codes.DeadlineExceeded, context.DeadlineExceeded},
+		{codes.InvalidArgument, merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			params := paramtable.Get()
+			for key, value := range map[string]string{
+				params.CommonCfg.AuthorizationEnabled.Key:    "false",
+				params.QuotaConfig.QuotaAndLimitsEnabled.Key: "true",
+			} {
+				previous := params.GetWithDefault(key, "")
+				require.NoError(t, params.Save(key, value))
+				t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+			}
+			runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+			component := &executeDQLTestProxy{
+				cache: executeDQLQuotaErrorCache{err: status.Error(tc.code, "quota metadata lookup failed")},
+				limiter: executeDQLTestLimiter{check: func(int64, map[int64][]int64, internalpb.RateType, int) error {
+					t.Error("quota lookup failure must not charge quota")
+					return nil
+				}},
+				run: runner.RunExecuteDQL,
+			}
+			client := startExecuteDQLTestProxy(t, component)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			response, err := client.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+				Requests: executeDQLSearchRequests(&milvuspb.SearchRequest{
+					CollectionName: "papers", SearchInput: &milvuspb.SearchRequest_Ids{
+						Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+					},
+				}),
+			})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(response.GetStatus()))
+			require.Len(t, response.GetResults(), 1)
+			result := response.GetResults()[0]
+			require.Equal(t, merr.Code(tc.want), result.GetStatus().GetCode())
+			require.Equal(t, tc.code == codes.InvalidArgument, result.GetStatus().GetExtraInfo()[merr.InputErrorFlagKey] == "true")
+			require.Nil(t, result.GetResult())
+			require.Zero(t, component.searchCalls.Load())
+		})
+	}
+}
+
+func TestExecuteDQLGRPCSearchPanicRunsAfterAndRecordsFailure(t *testing.T) {
+	const filename = "execute-dql-panic-access.log"
+	logDir := t.TempDir()
+	params := paramtable.Get()
+	cfg := &params.ProxyCfg.AccessLog
+	for key, value := range map[string]string{
+		params.CommonCfg.AuthorizationEnabled.Key:    "false",
+		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "false",
+		cfg.LocalPath.Key:                            logDir,
+		cfg.Filename.Key:                             filename,
+		cfg.Enable.Key:                               "true",
+		"proxy.accessLog.formatters.search.format":   "$method_name [status: $method_status] [collection: $collection_name] [error: $error_code]",
+	} {
+		previous := params.GetWithDefault(key, "")
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	}
+	metrics.ProxyFunctionCall.Reset()
+	t.Cleanup(metrics.ProxyFunctionCall.Reset)
+	var allocated, released atomic.Int32
+	previousHook := hookutil.GetHook()
+	hookutil.SetTestHook(&executeDQLTestHook{
+		searchCalls: make(chan string, 2),
+		before: func(req any) {
+			if req.(*milvuspb.SearchRequest).GetCollectionName() == "panic" {
+				allocated.Add(1)
+			}
+		},
+		after: func(_ context.Context, resp any, err error) error {
+			assert.NoError(t, err)
+			result, ok := resp.(*milvuspb.SearchResults)
+			if assert.True(t, ok) && assert.NotNil(t, result) && !merr.Ok(result.GetStatus()) {
+				released.Add(1)
+				assert.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceInternal)
+			}
+			return nil
+		},
+	})
+	t.Cleanup(func() { hookutil.SetTestHook(previousHook) })
+	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+	cache := proxy.InitEmptyMetaCacheForTest()
+	cache.SeedDBInfoForTest(util.DefaultDBName, &metacache.DatabaseInfo{DBID: 1})
+	cache.SeedCollectionForTest(util.DefaultDBName, "panic", 2)
+	cache.SeedCollectionForTest(util.DefaultDBName, "ready", 3)
+	component := &executeDQLTestProxy{
+		cache:   cache,
+		limiter: executeDQLTestLimiter{check: func(int64, map[int64][]int64, internalpb.RateType, int) error { return nil }},
+		run:     runner.RunExecuteDQL,
+		search: func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			if req.GetCollectionName() == "panic" {
+				panic("Search panicked")
+			}
+			return &milvuspb.SearchResults{Status: merr.Success()}, nil
+		},
+	}
+	client := startExecuteDQLTestProxy(t, component)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	input := &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}}
+	response, err := client.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+		Requests: executeDQLSearchRequests(
+			&milvuspb.SearchRequest{CollectionName: "panic", SearchInput: input},
+			&milvuspb.SearchRequest{CollectionName: "ready", SearchInput: input},
+		),
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(response.GetStatus()))
+	require.Len(t, response.GetResults(), 2)
+	require.ErrorIs(t, merr.Error(response.GetResults()[0].GetStatus()), merr.ErrServiceInternal)
+	require.Nil(t, response.GetResults()[0].GetResult())
+	require.NoError(t, merr.Error(response.GetResults()[1].GetStatus()))
+	require.NotNil(t, response.GetResults()[1].GetSearch())
+	require.EqualValues(t, 1, allocated.Load())
+	require.EqualValues(t, 1, released.Load())
+	require.EqualValues(t, 2, component.searchCalls.Load())
+	for _, labels := range [][2]string{{metrics.TotalLabel, metrics.CauseNA}, {metrics.FailLabel, metrics.CauseSystem}} {
+		require.EqualValues(t, 1, testutil.ToFloat64(metrics.ProxyFunctionCall.WithLabelValues(
+			paramtable.GetStringNodeID(), "Search", labels[0], labels[1], util.DefaultDBName, "panic", "")))
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, filename))
+	require.NoError(t, err)
+	require.Contains(t, string(data), "Search [status: Failed] [collection: panic] [error: 5]")
+	require.Contains(t, string(data), "Search [status: Successful] [collection: ready] [error: 0]")
 }

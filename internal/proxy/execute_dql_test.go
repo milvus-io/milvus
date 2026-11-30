@@ -41,9 +41,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -786,6 +788,23 @@ func TestExecuteDQLRetriesProxyDQLAdmissionOnly(t *testing.T) {
 	})
 }
 
+func TestExecuteDQLHighlightQueueFullDoesNotMarkAdmission(t *testing.T) {
+	p := NewExecuteDQLTestProxy(t, 1, 1)
+	p.sched.DqQueue.SetMaxTaskNum(0)
+	ctx, rejected := scheduler.WithDQLAdmissionTracking(t.Context())
+	// HighlightTask's request context is private; retain its real task type,
+	// IsSubTask and OnEnqueue implementations while supplying the Search context.
+	defer mockey.Mock((*dql.HighlightTask).TraceCtx).Return(ctx).Build().UnPatch()
+	task := &dql.HighlightTask{GetHighlightRequest: &querypb.GetHighlightRequest{}}
+	require.NoError(t, task.OnEnqueue())
+	require.Equal(t, commonpb.MsgType_Undefined, task.Type())
+	require.False(t, task.IsSubTask())
+	err := p.sched.DqQueue.Enqueue(task)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	require.True(t, scheduler.IsAdmissionQueueFull(err))
+	require.False(t, rejected.Load(), "post-search highlighting must not retry the completed Search")
+}
+
 func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewExecuteDQLTestProxy(t, 1, 1)
@@ -1321,6 +1340,30 @@ func TestRunExecuteDQLResultLimitPositiveFallback(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			require.EqualValues(t, paramtable.DefaultServerMaxSendSize, <-seen)
+		})
+	}
+}
+
+func TestExecuteDQLErrorStatusPreservesClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"success", nil, nil},
+		{"permission denied", status.Error(codes.PermissionDenied, "denied"), merr.ErrPrivilegeNotPermitted},
+		{"unauthenticated", status.Error(codes.Unauthenticated, "authenticate"), merr.ErrNeedAuthenticate},
+		{"invalid argument", status.Error(codes.InvalidArgument, "invalid"), merr.ErrParameterInvalid},
+		{"canceled", status.Error(codes.Canceled, "canceled"), context.Canceled},
+		{"deadline", status.Error(codes.DeadlineExceeded, "deadline"), context.DeadlineExceeded},
+		{"typed with grpc cause", merr.WrapErrServiceUnavailableErr(status.Error(codes.InvalidArgument, "internal request"), "metadata"), merr.ErrServiceUnavailable},
+		{"marked typed", merr.WrapErrAsInputError(merr.ErrServiceRateLimit), merr.WrapErrAsInputError(merr.ErrServiceRateLimit)},
+		{"marked grpc", merr.WrapErrAsInputError(status.Error(codes.DeadlineExceeded, "marked")), merr.WrapErrAsInputError(context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := ExecuteDQLErrorStatus(tc.err)
+			require.Equal(t, merr.Code(tc.want), result.GetCode())
+			require.Equal(t, merr.GetErrorType(tc.want) == merr.InputError, result.GetExtraInfo()[merr.InputErrorFlagKey] == "true")
 		})
 	}
 }

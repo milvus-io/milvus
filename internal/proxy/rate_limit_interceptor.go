@@ -66,7 +66,7 @@ func rateLimitInterceptor(
 		dbID, collectionIDToPartIDs, rt, n, err := getQuotaInfo(ctx, getMetaCache(), request)
 		if err != nil {
 			if requireQuotaScope && paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.GetAsBool() {
-				return GetFailedResponse(req, err), nil
+				return GetFailedResponse(req, NormalizeExecuteDQLError(err)), nil
 			}
 			mlog.Warn(context.TODO(), "failed to get request info", mlog.Err(err))
 			return handler(ctx, req)

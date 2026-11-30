@@ -27,6 +27,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -312,15 +313,18 @@ func TestTaskScheduler_ExecuteDQLDispatchWithSaturatedDQL(t *testing.T) {
 	queued := newMockDqlTask(ctx)
 	require.NoError(t, sched.DqQueue.Enqueue(queued))
 	require.True(t, sched.DqQueue.IsFull())
-	for _, subTask := range []bool{false, true} {
-		t.Run("subtask="+strconv.FormatBool(subTask), func(t *testing.T) {
-			attemptCtx, rejected := WithDQLAdmissionTracking(ctx)
-			task := &queryLoopTestTask{mockDqlTask: newMockDqlTask(attemptCtx), subTask: subTask, notified: make(chan error, 1)}
-			err := sched.DqQueue.Enqueue(task)
-			require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-			require.True(t, IsAdmissionQueueFull(err))
-			require.Equal(t, !subTask, rejected.Load())
-		})
+	for _, msgType := range []commonpb.MsgType{commonpb.MsgType_Search, commonpb.MsgType_Retrieve, commonpb.MsgType_Undefined} {
+		for _, subTask := range []bool{false, true} {
+			t.Run(msgType.String()+"/subtask="+strconv.FormatBool(subTask), func(t *testing.T) {
+				attemptCtx, rejected := WithDQLAdmissionTracking(ctx)
+				task := &queryLoopTestTask{mockDqlTask: newMockDqlTask(attemptCtx), subTask: subTask, notified: make(chan error, 1)}
+				task.tType = msgType
+				err := sched.DqQueue.Enqueue(task)
+				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+				require.True(t, IsAdmissionQueueFull(err))
+				require.Equal(t, !subTask && msgType != commonpb.MsgType_Undefined, rejected.Load())
+			})
+		}
 	}
 	batch := &queryLoopTestTask{mockDqlTask: newMockDqlTask(ctx), notified: make(chan error, 1)}
 	batch.name = "ExecuteDQLTask"

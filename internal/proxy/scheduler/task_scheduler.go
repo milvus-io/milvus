@@ -376,10 +376,15 @@ func WithDQLAdmissionTracking(ctx context.Context) (context.Context, *atomic.Boo
 	return context.WithValue(ctx, dqlAdmissionKey{}, rejected), rejected
 }
 
+func isDQLAdmissionTask(t taskmodel.Task) bool {
+	msgType := t.Type()
+	return !t.IsSubTask() && (msgType == commonpb.MsgType_Search || msgType == commonpb.MsgType_Retrieve)
+}
+
 func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 	element, err := queue.enqueue(t)
 	if err != nil {
-		if !t.IsSubTask() && IsAdmissionQueueFull(err) {
+		if isDQLAdmissionTask(t) && IsAdmissionQueueFull(err) {
 			if rejected, ok := t.TraceCtx().Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
 				rejected.Store(true)
 			}

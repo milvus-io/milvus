@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -322,11 +324,18 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 			return nil, err
 		}
 	}
-	response, err := proxy.HookInterceptor(ctx, req, username, searchMethod, func(reqCtx context.Context, req any) (any, error) {
+	response, err := proxy.HookInterceptor(ctx, req, username, searchMethod, func(reqCtx context.Context, req any) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				panicErr := merr.WrapErrServiceInternalMsg("ExecuteDQL Search panicked")
+				mlog.Error(reqCtx, "ExecuteDQL Search panicked", mlog.Err(panicErr), mlog.Any("panic", r), mlog.ByteString("stack", debug.Stack()))
+				resp, err = &milvuspb.SearchResults{Status: merr.Status(panicErr)}, nil
+			}
+		}()
 		if err := h.checkExecuteDQLQuota(reqCtx, req.(*milvuspb.SearchRequest)); err != nil {
 			// After must see the native failure status to release resources
 			// allocated by Before, including on attempts that will be retried.
-			return &milvuspb.SearchResults{Status: merr.Status(err)}, nil
+			return &milvuspb.SearchResults{Status: proxy.ExecuteDQLErrorStatus(err)}, nil
 		}
 		return forwardRESTProxy(reqCtx, req, token, searchMethod, func(ctx context.Context, req any) (any, error) {
 			return h.proxy.Search(ctx, req.(*milvuspb.SearchRequest))
