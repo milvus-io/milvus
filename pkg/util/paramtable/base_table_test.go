@@ -18,6 +18,7 @@ package paramtable
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -80,6 +81,55 @@ func TestBaseTable_RemoveThenSaveGroupMember(t *testing.T) {
 	assert.Equal(t, "restored-value", value)
 	assert.Equal(t, value, base.Get(key))
 	assert.Equal(t, value, group.GetValue()["member"])
+}
+
+func TestBaseTable_TestConfigOptIn(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	for name, contents := range map[string]string{
+		"milvus.yaml":  "optIn:\n  testWins: release\n  defaultWins: release\n  userWins: release\n",
+		"_test.yaml":   "optIn:\n  testWins: test\n  defaultWins: test\n  userWins: test\n",
+		"default.yaml": "optIn:\n  defaultWins: default\n  userWins: default\n",
+		"user.yaml":    "optIn:\n  userWins: user\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600))
+	}
+
+	const envKey = "MILVUS_ENABLE_TEST_CONFIG"
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{name: "unset", want: "release"},
+		{name: "false", value: "false", want: "release"},
+		{name: "true", value: "true", want: "test"},
+		{name: "invalid", value: "invalid", want: "release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envKey, tc.value)
+			if tc.name == "unset" {
+				require.NoError(t, os.Unsetenv(envKey))
+			}
+			base := NewBaseTable(SkipRemote(true), Interval(0))
+			t.Cleanup(base.Manager().Close)
+			assert.Equal(t, tc.want, base.Get("optIn.testWins"))
+			assert.Equal(t, "default", base.Get("optIn.defaultWins"))
+			assert.Equal(t, "user", base.Get("optIn.userWins"))
+		})
+	}
+
+	t.Run("explicit files with opt-in disabled", func(t *testing.T) {
+		t.Setenv(envKey, "false")
+		base := NewBaseTableFromYamlOnly("_test.yaml")
+		t.Cleanup(base.Manager().Close)
+		assert.Equal(t, "test", base.Get("optIn.userWins"))
+	})
+
+	t.Run("explicit files with opt-in enabled", func(t *testing.T) {
+		t.Setenv(envKey, "true")
+		base := NewBaseTableFromYamlOnly("milvus.yaml")
+		t.Cleanup(base.Manager().Close)
+		assert.Equal(t, "release", base.Get("optIn.userWins"))
+	})
 }
 
 func TestBaseTable_SaveAndLoad(t *testing.T) {
