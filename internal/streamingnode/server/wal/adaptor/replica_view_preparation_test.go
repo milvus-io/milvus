@@ -332,15 +332,15 @@ func TestWriterViewDirectDropRetiresDurableUp(t *testing.T) {
 	sub, snapshot, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
-	id := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
 	var state viewpb.QueryViewState
 	for _, signal := range snapshot.QueryViews {
-		if proto.Equal(signal.View, id) {
-			state = signal.State
+		if viewKey(signal) == f.key {
+			state = signal.Meta.State
 		}
 	}
 	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, state)
 	two := f.subscribe(3)
+	id := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
 	sub.Report(&streamingpb.WALQueryViewReport{View: id, LocalState: viewpb.QueryViewState_QueryViewStateDown})
 	f.expectPending()
 	durable, err := f.catalog.ListQueryViews(f.ctx, "p")
@@ -361,10 +361,10 @@ func TestWriterViewDownDuringUpPublication(t *testing.T) {
 	f.key = f.v1
 	f.template = newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
 	publishing, resume := make(chan struct{}), make(chan struct{})
-	var original func(*replica.Publisher, qviews.QueryViewKey, viewpb.QueryViewState)
+	var original func(*replica.Publisher, *viewpb.QueryViewOfShard, viewpb.QueryViewState)
 	var upCalls atomic.Int32
-	defer mockey.Mock((*replica.Publisher).PublishView).Origin(&original).To(func(p *replica.Publisher, key qviews.QueryViewKey, state viewpb.QueryViewState) {
-		if key == f.key && state == viewpb.QueryViewState_QueryViewStateUp && upCalls.Add(1) == 2 {
+	defer mockey.Mock((*replica.Publisher).PublishView).Origin(&original).To(func(p *replica.Publisher, view *viewpb.QueryViewOfShard, state viewpb.QueryViewState) {
+		if viewKey(view) == f.key && state == viewpb.QueryViewState_QueryViewStateUp && upCalls.Add(1) == 2 {
 			close(publishing)
 			select {
 			case <-resume:
@@ -372,7 +372,7 @@ func TestWriterViewDownDuringUpPublication(t *testing.T) {
 				return
 			}
 		}
-		original(p, key, state)
+		original(p, view, state)
 	}).Build().UnPatch()
 
 	oldReports := f.push(qviews.QueryViewStateUp)
@@ -403,11 +403,10 @@ func TestWriterViewDownDuringUpPublication(t *testing.T) {
 	sub, snapshot, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
-	id := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
 	var signal viewpb.QueryViewState
 	for _, s := range snapshot.QueryViews {
-		if proto.Equal(s.View, id) {
-			signal = s.State
+		if viewKey(s) == f.key {
+			signal = s.Meta.State
 		}
 	}
 	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, signal)
@@ -417,6 +416,7 @@ func TestWriterViewDownDuringUpPublication(t *testing.T) {
 	require.Len(t, views, 1)
 	require.Equal(t, f.key, viewKey(views[0]))
 
+	id := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
 	sub.Report(&streamingpb.WALQueryViewReport{View: id, LocalState: viewpb.QueryViewState_QueryViewStateDown})
 	f.expectPending()
 	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateDropped)
@@ -442,11 +442,10 @@ func TestWriterViewReplayedUpAfterLocalDown(t *testing.T) {
 	sub, snapshot, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
-	viewID := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
-	down := func(views []*streamingpb.WALQueryViewSignal) bool {
+	down := func(views []*viewpb.QueryViewOfShard) bool {
 		for _, v := range views {
-			if proto.Equal(v.View, viewID) {
-				return v.State == viewpb.QueryViewState_QueryViewStateDown
+			if viewKey(v) == f.key {
+				return v.Meta.State == viewpb.QueryViewState_QueryViewStateDown
 			}
 		}
 		return false
@@ -456,6 +455,7 @@ func TestWriterViewReplayedUpAfterLocalDown(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, down(change.QueryViews))
 	}
+	viewID := &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()}
 	sub.Report(&streamingpb.WALQueryViewReport{View: viewID, LocalState: viewpb.QueryViewState_QueryViewStateDown})
 	f.expectPending()
 	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateDown)
@@ -545,8 +545,8 @@ func TestRecoveredPreparingWaitsBeforeFirstSnapshot(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	defer sub.Close()
 	for _, s := range state.QueryViews {
-		if s.View.Version.QueryVersion == view.Meta.Version.QueryVersion {
-			require.Equal(t, viewpb.QueryViewState_QueryViewStatePreparing, s.State)
+		if s.Meta.Version.QueryVersion == view.Meta.Version.QueryVersion {
+			require.Equal(t, viewpb.QueryViewState_QueryViewStatePreparing, s.Meta.State)
 			return
 		}
 	}
@@ -566,11 +566,7 @@ func TestRecoveredUpRequiresChannelLocalCommit(t *testing.T) {
 	defer sub.Close()
 	got := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
 	for _, signal := range snapshot.QueryViews {
-		key := qviews.QueryViewKey{
-			ShardID:          qviews.FromProtoShardID(signal.View.Shard),
-			QueryViewVersion: qviews.FromProtoQueryViewVersion(signal.View.Version),
-		}
-		got[key] = signal.State
+		got[viewKey(signal)] = signal.Meta.State
 	}
 	require.Equal(t, map[qviews.QueryViewKey]viewpb.QueryViewState{
 		f.v1:  viewpb.QueryViewState_QueryViewStateUp,
@@ -607,8 +603,8 @@ func TestDownCancelsPendingAssignmentPublication(t *testing.T) {
 	require.NoError(t, err)
 	defer sub.Close()
 	for _, s := range snapshot.QueryViews {
-		if s.View.Version.QueryVersion == view.Meta.Version.QueryVersion {
-			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, s.State)
+		if s.Meta.Version.QueryVersion == view.Meta.Version.QueryVersion {
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, s.Meta.State)
 			return
 		}
 	}
@@ -650,10 +646,34 @@ func TestRetiredViewCancelsStalePreparingBeforeReaderVotes(t *testing.T) {
 	require.NoError(t, err)
 	defer latest.Close()
 	for _, v := range state.QueryViews {
-		if v.View.Version.QueryVersion == f.key.QueryViewVersion.QueryVersion {
-			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, v.State)
+		if v.Meta.Version.QueryVersion == f.key.QueryViewVersion.QueryVersion {
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, v.Meta.State)
 			return
 		}
 	}
 	t.Fatal("retired view missing from replica snapshot")
+}
+
+func TestWriterSeedDrainsRecoveredFailedViewUntilCoordDrops(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	failed := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUnrecoverable)
+	failed.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	f.control.seed("p", []*viewpb.QueryViewOfShard{failed, f.template})
+	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	for _, view := range snapshot.QueryViews {
+		if viewKey(view) == f.v1 {
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, view.Meta.State)
+			_, err = f.views.AcquireUpView(f.ctx, f.v1.ShardID, f.v1.QueryViewVersion)
+			require.Error(t, err)
+			persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
+			require.NoError(t, err)
+			require.Len(t, persisted, 1)
+			require.Equal(t, f.v1, viewKey(persisted[0]))
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, persisted[0].Meta.State)
+			return
+		}
+	}
+	t.Fatal("missing retirement for the recovered Up")
 }

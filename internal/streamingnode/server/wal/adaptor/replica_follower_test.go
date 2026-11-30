@@ -13,17 +13,21 @@ import (
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
-	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 )
 
 func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
@@ -41,11 +45,9 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	client, root := kvfactory.GetEtcdAndPath()
 	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	catalog := queryview.NewQueryViewCatalog(store, "coord")
 	snCatalog := streamingnode.NewCataLog(store)
-	resource.InitForTest(t, resource.OptQueryViewCatalog(catalog), resource.OptStreamingNodeCatalog(snCatalog))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(snCatalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-	require.NoError(t, catalog.SaveQueryViews(ctx, []*viewpb.QueryViewOfShard{view}))
 
 	var releases atomic.Int32
 	resources := newQueryShutdownTestResMgr(func(snview.ReleaseResource) { releases.Add(1) })
@@ -63,7 +65,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 		ConsumeCheckpoint: &streamingpb.WALCheckpoint{Term: topology.WriterTerm},
 	}))
 	writer.SetMembers(topology, true)
-	writer.PublishView(key, preparing)
+	writer.PublishView(view, preparing)
 	sub, snapshot, err := writer.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
@@ -80,14 +82,13 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	// The subscription coalesces Up and Down while the follower is still Ready.
 	durable := []*viewpb.QueryViewOfShard{newQueryShutdownTestView("p_1v0", 10, up)}
 	require.NoError(t, snCatalog.SaveQueryViews(ctx, "p", durable))
-	writer.PublishView(key, up)
+	writer.PublishView(view, up)
 	local := &roWALAdaptorImpl{readViews: snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, newQueryShutdownTestResMgr(nil), durable)}
 	defer local.readViews.CloseForHandoff()
 	local.follower = newFollower("p", local.readViews, durable)
 	control := newWriterViewControl(ctx, local, writer, durable)
 	defer control.Stop()
 	view.Meta.State = down
-	require.NoError(t, catalog.SaveQueryViews(ctx, []*viewpb.QueryViewOfShard{view}))
 	coordReport := make(chan qviews.QueryViewState, 1)
 	control.ApplyViews([]handler.ApplyView{{
 		View:     qviews.NewQueryViewAtWorkNodeFromProto(view),
@@ -120,7 +121,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	require.Empty(t, persisted)
 	require.Zero(t, releases.Load())
 
-	writer.PublishView(key, dropped)
+	writer.PublishView(view, dropped)
 	delta, err = sub.Next(ctx)
 	require.NoError(t, err)
 	require.NoError(t, follower.apply(ctx, delta, false))
@@ -138,13 +139,6 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 
 func TestReplicaFollowerRegistersOldestDataVersionAcrossShards(t *testing.T) {
 	ctx := t.Context()
-	client, root := kvfactory.GetEtcdAndPath()
-	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
-	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	catalog := queryview.NewQueryViewCatalog(store, "coord")
-	resource.InitForTest(t, resource.OptQueryViewCatalog(catalog))
-	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-
 	var registrations []int64
 	patch := mockey.Mock((*queryShutdownTestResMgr).Acquire).To(func(_ *queryShutdownTestResMgr, req snview.AcquireResource) {
 		registrations = append(registrations, req.Key.QueryViewVersion.DataVersion.StreamingVersion)
@@ -153,10 +147,10 @@ func TestReplicaFollowerRegistersOldestDataVersionAcrossShards(t *testing.T) {
 	views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, newQueryShutdownTestResMgr(nil), nil)
 	defer views.CloseForHandoff()
 	reader := newFollower("p", views, nil)
+	require.Error(t, reader.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{newQueryShutdownTestView("other_1v0", 1, viewpb.QueryViewState_QueryViewStatePreparing)}}, true))
 
 	// Interleave data versions across two logical replicas. Applying a full
 	// shard at a time cannot produce the required registration order.
-	var definitions []*viewpb.QueryViewOfShard
 	var state streamingpb.WALReplicaState
 	for version := int64(4); version > 0; version-- {
 		target := viewpb.QueryViewState_QueryViewStateUp
@@ -165,14 +159,53 @@ func TestReplicaFollowerRegistersOldestDataVersionAcrossShards(t *testing.T) {
 		}
 		view := newQueryShutdownTestView("p_1v0", 10+version%2, target)
 		view.Meta.Version.DataVersion.StreamingVersion = version
-		definitions = append(definitions, view)
-		key := viewKey(view)
-		state.QueryViews = append(state.QueryViews, &streamingpb.WALQueryViewSignal{
-			View:  &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()},
-			State: target,
-		})
+		state.QueryViews = append(state.QueryViews, view)
 	}
-	require.NoError(t, catalog.SaveQueryViews(ctx, definitions))
 	require.NoError(t, reader.apply(ctx, &state, true))
 	require.Equal(t, []int64{1, 2, 3, 4}, registrations)
+}
+
+func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, root := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	catalog := streamingnode.NewCataLog(store)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptReplicaClient(client))
+	t.Cleanup(resource.Resource().ReplicaClient().Close)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	channel := types.PChannelInfo{Name: t.Name(), AccessMode: types.AccessModeRO, WALReplicaID: 2}
+	view := newQueryShutdownTestView(channel.Name+"_1v0", 1, viewpb.QueryViewState_QueryViewStateUp)
+	require.NoError(t, catalog.SaveQueryViews(ctx, channel.Name, []*viewpb.QueryViewOfShard{view}))
+	acquired := newQueryShutdownTestResMgr(nil)
+	defer mockey.Mock((*vchannel.ReplicaQueries).Acquire).To(func(_ *vchannel.ReplicaQueries, req snview.AcquireResource) { acquired.Acquire(req) }).Build().UnPatch()
+
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	opener := adaptImplsToOpener(backend, nil)
+	defer opener.Close()
+	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	instance, err := opener.(*openerAdaptorImpl).openReadReplica(ctx, raw)
+	require.NoError(t, err)
+	defer instance.Close()
+	ro := instance.(*roWALAdaptorImpl)
+	ro.stopFollowing()
+	_, ok := acquired.getAcquired(viewKey(view))
+	require.True(t, ok)
+	// A new writer has already retired the recovered Up. Its first complete
+	// snapshot must retire that local reference without another catalog read.
+	require.NoError(t, ro.follower.apply(ctx, &streamingpb.WALReplicaState{}, true))
+	for {
+		report, err := ro.follower.next(ctx)
+		require.NoError(t, err)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateDropped {
+			break
+		}
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, report.LocalState)
+	}
+	remaining, err := catalog.ListQueryViews(ctx, channel.Name)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
 }

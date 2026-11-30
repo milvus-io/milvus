@@ -26,24 +26,44 @@ func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 // locally and restore pending prepares through the same fence as live commands.
 func (h *writerViewControl) seed(pchannel string, desired []*viewpb.QueryViewOfShard) {
 	var commands []handler.ApplyView
+	known := make(map[qviews.QueryViewKey]bool)
 	for _, v := range desired {
 		if funcutil.ToPhysicalChannel(v.Meta.Vchannel) != pchannel {
 			continue
 		}
 		key, state := viewKey(v), v.Meta.State
+		known[key] = true
+		if state == viewpb.QueryViewState_QueryViewStateUnrecoverable {
+			// Coord retains this failed target until it issues Dropped. Stop
+			// serving any recovered Up, but leave its durable marker to that command.
+			local := proto.CloneOf(v)
+			local.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+			h.publisher.PublishView(local, local.Meta.State)
+			h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(local)}})
+			continue
+		}
 		if state == viewpb.QueryViewState_QueryViewStateUp && !h.up[key] {
 			state = viewpb.QueryViewState_QueryViewStatePreparing
 		}
 		if state == viewpb.QueryViewState_QueryViewStatePreparing && v.Meta.RequiredStreamingVersion > 0 {
 			h.publisher.ExpectInitialView(key)
-		} else if state != viewpb.QueryViewState_QueryViewStateUp {
-			h.publisher.PublishView(key, state)
-			continue
 		}
 		local := proto.CloneOf(v)
 		local.Meta.State = state
 		commands = append(commands, handler.ApplyView{View: qviews.NewQueryViewAtWorkNodeFromProto(local)})
 	}
+	// The read side can have a durable Up or an old writer's pending
+	// Preparing that disappeared from Coord before this writer opened.
+	f := h.readSide.follower
+	f.mu.Lock()
+	for key, previous := range f.current {
+		if !known[key] {
+			local := proto.CloneOf(previous.definition)
+			local.Meta.State = viewpb.QueryViewState_QueryViewStateDropped
+			commands = append(commands, handler.ApplyView{View: qviews.NewQueryViewAtWorkNodeFromProto(local)})
+		}
+	}
+	f.mu.Unlock()
 	sort.SliceStable(commands, func(i, j int) bool { return commands[j].View.Version().GT(commands[i].View.Version()) })
 	h.ApplyViews(commands)
 }
@@ -141,7 +161,7 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 		}
 		gate := signal == viewpb.QueryViewState_QueryViewStatePreparing && def.Meta.RequiredStreamingVersion > 0
 		if !gate {
-			h.publisher.PublishView(key, signal)
+			h.publisher.PublishView(def, signal)
 		}
 		// A demoted reader retires keys omitted from its new writer's snapshot.
 		f := h.readSide.follower
@@ -167,7 +187,7 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 				h.mu.Lock()
 				defer h.mu.Unlock()
 				if publicationCtx.Err() == nil {
-					h.publisher.PublishView(key, signal)
+					h.publisher.PublishView(def, signal)
 					close(published)
 				}
 			})
@@ -218,7 +238,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			// command. The local callback only enqueues a result.
 			h.mu.Lock()
 			if op.ctx.Err() == nil {
-				h.publisher.PublishView(key, viewpb.QueryViewState_QueryViewStateUp)
+				h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateUp)
 				h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: op.command.View, OnReport: op.observe}})
 			}
 			h.mu.Unlock()
@@ -238,7 +258,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 						if op.cancelPublication != nil {
 							op.cancelPublication()
 						}
-						h.publisher.PublishView(key, viewpb.QueryViewState_QueryViewStateDown)
+						h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDown)
 					}
 					h.mu.Unlock()
 				}
@@ -251,7 +271,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		h.mu.Lock()
 		if op.ctx.Err() == nil {
 			if retireUp && state == qviews.QueryViewStateDropped {
-				h.publisher.PublishView(key, viewpb.QueryViewState_QueryViewStateDropped)
+				h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDropped)
 			}
 			if op.command.OnReport != nil {
 				op.command.OnReport(result)

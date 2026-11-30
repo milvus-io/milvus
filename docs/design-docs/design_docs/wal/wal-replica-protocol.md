@@ -41,11 +41,11 @@ WatchWALReplicaState 是按 PChannel 建立的双向流。RO 首条请求为 ope
 | WALReplicaState 字段 | 首包 | 增量及 RO 的动作 |
 | --- | --- | --- |
 | checkpoint | 当前已持久化的 WALCheckpoint，仅投影 time_tick 和 message_id；尚未发布时省略 | 持久提交成功才通知，首次值和同源后续值都可以合并到最新位置。仅用于本地 Buffer 的截断。省略表示本批无变化。 |
-| query_views | 当前 PChannel 的完整有效信号集，每个逻辑 View 一项，包括仍待排空的目标 | 发送发生变化的 View。WALQueryViewSignal 携带逻辑键 (ShardID, QueryViewVersion) 和目标状态。Preparing、已持久的 Up、Down、Dropped 均可表达。省略表示该 View 保持原状态。 |
+| query_views | 当前 PChannel 的完整有效信号集，每个逻辑 View 一项，包括仍待排空的目标 | RW 在首包和增量中均发送完整的 QueryViewOfShard，包括 meta、控制字段、SN 资源和 QN 分布。meta.state 表示本次同步的目标 Preparing、已持久的 Up、Down 或 Dropped。省略表示该 View 保持原状态。 |
 
 RW 从已恢复的权威 QueryView 目标及 SN 持久 Up 建立初始有效集合。Coord 的 QueryView catalog 支持恢复全量，现有 syncer 重连补发**仍待确认的命令**；仅收到一批补发命令不足以判定全集为空。RW 初始化期间先登记/缓存新命令，与权威基线按 View 对齐后才提供首包。Down/取消优先于残留的持久 Up；尚未持久发布的 Up 目标向未准备的成员发 Preparing。RW 在本地同一临界区固定信号集、最新 checkpoint 并注册订阅。其后的变化进入有界待发队列，同一个 View 可合并为最新动作；要撤销 Preparing 时显式发送 Down 或 Dropped。慢订阅断开后以新首包对齐。RO 只把**完整首包**中的缺项按现有退休、租约及引用排空规则处理。[Coord 恢复](../../../../internal/views/coord/coordview/shard_view_registry.go) · [Syncer 补发语义](../qviews/syncer.md)
 
-RO 从 SN catalog 恢复的 Up 走 UpRecovering；Preparing、Down 等在处理中的目标以 Coord 持久意图及 RW 同步为准。没有 RW 时仍可从 etcd 启动，依据可确认的目标、已恢复的资源及原有读租约服务；无法确认的 View 留在恢复状态。收到信号后按键取目标版本的持久定义和控制信息。发现更新目标已经覆盖本次任务时，放弃陈旧结果并对齐当前信号。Dropped 的持久目标可能已删除，仍可凭逻辑键在本地完成排空。Coord 原有发送顺序是先持久化再同步。[SN 的 Up 恢复记录](../../../../internal/metastore/kv/streamingnode/kv_catalog.go) · [Coord 发布顺序](../../../../internal/views/coord/coordview/dirty_view_flush_scheduler.go)
+RO 从 SN catalog 恢复的 Up 走 UpRecovering；Preparing、Down 等在处理中的目标以 Coord 持久意图及 RW 同步为准。没有 RW 时仍可从 etcd 启动，依据可确认的目标、已恢复的资源及原有读租约服务；无法确认的 View 留在恢复状态。RO 直接使用当前 writer 发送的完整定义。重连或换主时，首包缺少的本地 View 使用已保存的定义排空。重复的 Down 使用本次携带的控制字段，以便抢占已有租约。RW 恢复时负责读取 Coord 的持久意图，并对齐本地与订阅者。Coord 原有发送顺序是先持久化再同步。[SN 的 Up 恢复记录](../../../../internal/metastore/kv/streamingnode/kv_catalog.go) · [Coord 发布顺序](../../../../internal/views/coord/coordview/dirty_view_flush_scheduler.go)
 
 冷启动时可能读到“Coord 已要求 Down，但 RW 仍在等其他副本排空”的持久 Up。新进程没有可继承的本地服务租约；只读到 SN 的 Up 记录不能重新开放查询。还要对齐当前授权成员和有效目标，Down 或无法确认目标时保留未就绪状态。这条限制只影响对外准入，scanner 和资源加载均可继续。[现有恢复租约语义](../qviews/query_view_lease.md)
 

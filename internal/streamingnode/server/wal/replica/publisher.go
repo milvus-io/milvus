@@ -6,6 +6,8 @@ import (
 	"maps"
 	"sync"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -23,7 +25,7 @@ type Publisher struct {
 
 	mu            sync.Mutex
 	checkpoint    *streamingpb.WALCheckpoint
-	views         map[qviews.QueryViewKey]*streamingpb.WALQueryViewSignal
+	views         map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
 	initializing  map[qviews.QueryViewKey]struct{}
 	subscriptions map[int64]*Subscription
 	changed       chan struct{}
@@ -31,7 +33,7 @@ type Publisher struct {
 }
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
-	p := &Publisher{members: make(map[int64]bool), reportChanged: make(chan struct{}), views: make(map[qviews.QueryViewKey]*streamingpb.WALQueryViewSignal), subscriptions: make(map[int64]*Subscription), changed: make(chan struct{})}
+	p := &Publisher{members: make(map[int64]bool), reportChanged: make(chan struct{}), views: make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard), subscriptions: make(map[int64]*Subscription), changed: make(chan struct{})}
 	p.PublishCheckpoint(checkpoint)
 	return p
 }
@@ -58,7 +60,14 @@ func (p *Publisher) ExpectInitialView(key qviews.QueryViewKey) {
 	p.initializing[key] = struct{}{}
 }
 
-func (p *Publisher) PublishView(key qviews.QueryViewKey, state viewpb.QueryViewState) {
+func viewWithState(view *viewpb.QueryViewOfShard, state viewpb.QueryViewState) *viewpb.QueryViewOfShard {
+	next := proto.CloneOf(view)
+	next.Meta.State = state
+	return next
+}
+
+func (p *Publisher) PublishView(view *viewpb.QueryViewOfShard, state viewpb.QueryViewState) {
+	key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(view.Meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(view.Meta.Version)}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -72,8 +81,8 @@ func (p *Publisher) PublishView(key qviews.QueryViewKey, state viewpb.QueryViewS
 		}
 	} else {
 		// A repeated Down may strengthen preempt_serving_lease. Publish a new
-		// signal even when the enum has not changed so readers reload control.
-		p.views[key] = &streamingpb.WALQueryViewSignal{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, State: state}
+		// definition even when the target state has not changed.
+		p.views[key] = viewWithState(view, state)
 	}
 	p.notifyLocked()
 }
@@ -103,7 +112,7 @@ type Subscription struct {
 	publisher  *Publisher
 	id         int64
 	done       chan struct{}
-	previous   map[qviews.QueryViewKey]*streamingpb.WALQueryViewSignal
+	previous   map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
 	checkpoint *streamingpb.WALCheckpoint
 	reports    map[qviews.QueryViewKey]viewpb.QueryViewState
 }
@@ -122,7 +131,7 @@ func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 	}
 	for key, signal := range s.previous {
 		if p.views[key] == nil {
-			change.QueryViews = append(change.QueryViews, &streamingpb.WALQueryViewSignal{View: signal.View, State: viewpb.QueryViewState_QueryViewStateDropped})
+			change.QueryViews = append(change.QueryViews, viewWithState(signal, viewpb.QueryViewState_QueryViewStateDropped))
 		}
 	}
 	s.previous = maps.Clone(p.views)
