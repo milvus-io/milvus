@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -92,6 +93,9 @@ func resolveSegmentIndexEntries(root string, segment *datapb.SegmentInfo, record
 			return nil, merr.Wrapf(merr.ErrDataIntegrity, "invalid manifest index for segment %d index %d", segment.GetID(), entry.IndexID)
 		}
 		loaded := segmentIndexFromManifest(&SegmentInfo{SegmentInfo: segment}, entry)
+		// The request-local result carries files from the selected manifest.
+		loaded.IndexFileKeys = common.CloneStringList(entry.IndexFileKeys)
+		loaded.IndexFileCount = 0
 		loaded.ArtifactPresent = true
 		records[entry.IndexID] = loaded
 		resolved[entry.IndexID] = true

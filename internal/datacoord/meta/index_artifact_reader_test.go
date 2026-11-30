@@ -54,6 +54,7 @@ func TestReadCompletedIndexesUsesSelectedManifest(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"index"}, records[4].IndexFileKeys)
 	records[4].IndexFileKeys[0] = "changed"
+	require.Equal(t, []string{"index"}, entry.IndexFileKeys)
 	require.True(t, segment.IndexSummaries[0].GetHasArtifact())
 	entry.BuildID = 6
 	_, err = mt.ResolveSegmentIndexes(t.Context(), segment, nil, nil)
