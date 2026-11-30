@@ -2,6 +2,7 @@ package metacache
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -53,91 +54,117 @@ func TestMetaCacheFillTimeoutReleasesBlockedInvalidation(t *testing.T) {
 	for _, kind := range []string{"collection", "partition-describe", "partition-show", "database"} {
 		t.Run(kind, func(t *testing.T) {
 			key := paramtable.Get().ProxyCfg.MetaCacheFillTimeout.Key
-			paramtable.Get().Save(key, "0.1")
+			paramtable.Get().Save(key, "60")
 			defer paramtable.Get().Reset(key)
-
-			rpcStarted := make(chan struct{})
-			rpcDone := make(chan struct{})
-			abort := make(chan struct{})
-			defer close(abort)
-			park := func(ctx context.Context) error {
-				close(rpcStarted)
-				defer close(rpcDone)
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-abort:
-					return context.Canceled
-				}
-			}
 			root := mocks.NewMockMixCoordClient(t)
 			cache, err := NewMetaCache(root)
 			require.NoError(t, err)
 			defer cache.Close()
-			ctx := context.Background()
-			fillDone := make(chan error, 1)
-			switch kind {
-			case "collection":
-				root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
-					func(ctx context.Context, _ *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
-						return nil, park(ctx)
-					})
-				go func() {
-					_, err := cache.GetCollectionID(ctx, "db", "c")
-					fillDone <- err
-				}()
-			case "partition-describe", "partition-show":
-				described := cachePartitionTestCollection(t, cache)
-				describe := root.EXPECT().DescribeCollection(mock.Anything, mock.Anything)
-				if kind == "partition-describe" {
-					describe.RunAndReturn(func(ctx context.Context, _ *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
-						return nil, park(ctx)
-					})
-				} else {
-					describe.Return(described, nil)
-					root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).RunAndReturn(
-						func(ctx context.Context, _ *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
-							return nil, park(ctx)
-						})
-				}
-				go func() {
-					_, err := cache.GetPartitionInfos(ctx, "db", "c")
-					fillDone <- err
-				}()
-			case "database":
-				root.EXPECT().DescribeDatabase(mock.Anything, mock.Anything).RunAndReturn(
-					func(ctx context.Context, _ *rootcoordpb.DescribeDatabaseRequest, _ ...grpc.CallOption) (*rootcoordpb.DescribeDatabaseResponse, error) {
-						return nil, park(ctx)
-					})
-				go func() {
-					_, err := cache.GetDatabaseInfo(ctx, "db")
-					fillDone <- err
-				}()
-			}
 
-			select {
-			case <-rpcStarted:
-			case err := <-fillDone:
-				t.Fatalf("fill returned before reaching %s RPC: %v", kind, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("fill did not reach RPC")
-			}
-			invalidated := make(chan struct{})
+			// An RWMutex waiter inside a synctest bubble prevents its clock
+			// from advancing. Run the invalidation on the real scheduler.
+			startInvalidation, invalidated := make(chan struct{}), make(chan struct{})
 			go func() {
-				cache.RemoveDatabaseInfo(ctx, "db")
 				select {
-				case <-rpcDone:
-				default:
-					t.Error("invalidation bypassed the active fill")
+				case <-startInvalidation:
+					cache.RemoveDatabaseInfo(context.Background(), "db")
+				case <-t.Context().Done():
 				}
 				close(invalidated)
 			}()
+			writerWatchdog := time.NewTimer(5 * time.Second)
+			defer writerWatchdog.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				started, abort := make(chan struct{}), make(chan struct{})
+				defer close(abort)
+				park := func(ctx context.Context) error {
+					close(started)
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-abort:
+						return context.Canceled
+					}
+				}
+				fillDone := make(chan error, 1)
+				switch kind {
+				case "collection":
+					root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+						func(ctx context.Context, _ *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+							return nil, park(ctx)
+						})
+					go func() {
+						_, err := cache.GetCollectionID(ctx, "db", "c")
+						fillDone <- err
+					}()
+				case "partition-describe", "partition-show":
+					described := cachePartitionTestCollection(t, cache)
+					describe := root.EXPECT().DescribeCollection(mock.Anything, mock.Anything)
+					if kind == "partition-describe" {
+						describe.RunAndReturn(func(ctx context.Context, _ *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+							return nil, park(ctx)
+						})
+					} else {
+						describe.Return(described, nil)
+						root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).RunAndReturn(
+							func(ctx context.Context, _ *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
+								return nil, park(ctx)
+							})
+					}
+					go func() {
+						_, err := cache.GetPartitionInfos(ctx, "db", "c")
+						fillDone <- err
+					}()
+				case "database":
+					root.EXPECT().DescribeDatabase(mock.Anything, mock.Anything).RunAndReturn(
+						func(ctx context.Context, _ *rootcoordpb.DescribeDatabaseRequest, _ ...grpc.CallOption) (*rootcoordpb.DescribeDatabaseResponse, error) {
+							return nil, park(ctx)
+						})
+					go func() {
+						_, err := cache.GetDatabaseInfo(ctx, "db")
+						fillDone <- err
+					}()
+				}
+
+				select {
+				case <-started:
+				case err := <-fillDone:
+					t.Fatalf("fill returned before reaching %s RPC: %v", kind, err)
+				case <-time.After(time.Minute):
+					t.Fatal("fill did not reach RPC")
+				}
+				if cache.fillMu.TryLock() {
+					cache.fillMu.Unlock()
+					t.Fatal("fill released its read lock while the RPC was parked")
+				}
+				close(startInvalidation)
+				// The parked fill holds a read lock. A second reader can only
+				// be turned away once the invalidation writer is queued.
+				for cache.fillMu.TryRLock() {
+					cache.fillMu.RUnlock()
+					select {
+					case <-invalidated:
+						t.Fatal("invalidation bypassed the parked fill")
+					case <-writerWatchdog.C:
+						t.Fatal("invalidation did not queue for the write lock")
+					default:
+						runtime.Gosched()
+					}
+				}
+				time.Sleep(time.Minute)
+				select {
+				case err := <-fillDone:
+					require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+				case <-time.After(time.Second):
+					t.Fatal("fill did not return at its deadline")
+				}
+			})
 			select {
 			case <-invalidated:
 			case <-time.After(5 * time.Second):
-				t.Fatal("invalidation stayed blocked behind the fill")
+				t.Fatal("invalidation stayed blocked after the fill returned")
 			}
-			require.ErrorIs(t, <-fillDone, merr.ErrServiceUnavailable)
 		})
 	}
 }
