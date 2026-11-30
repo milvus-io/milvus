@@ -300,7 +300,11 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		{"archive", "reports", commonpb.ConsistencyLevel_Eventually},
 	} {
 		collection := cache.SeedCollectionForTest(target.db, target.collection, int64(i+1))
-		collection.Schema = p.cache.(*executeDQLHTTPCache).schema
+		schema := proto.CloneOf(p.cache.(*executeDQLHTTPCache).schema.CollectionSchema)
+		schema.Name = target.collection
+		var err error
+		collection.Schema, err = metacache.NewSchemaInfo(schema)
+		require.NoError(t, err)
 		collection.ConsistencyLevel = target.consistency
 	}
 	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, nil)

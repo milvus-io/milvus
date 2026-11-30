@@ -79,6 +79,9 @@ func rateLimitInterceptor(
 		metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.TotalLabel).Inc()
 		if err != nil {
 			metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.FailLabel).Inc()
+			if requireQuotaScope {
+				err = NormalizeExecuteDQLError(err)
+			}
 			rsp := GetFailedResponse(req, err)
 			if rsp != nil {
 				return rsp, nil
