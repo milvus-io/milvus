@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -75,8 +76,16 @@ func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
 		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{}, Release: func() { released++ }}
 		acquire := mockey.Mock((*SNQueryViewHandler).acquireUpView).Return(lease, nil).Build()
 		handler := &SNQueryViewHandler{}
+		pin := func(scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+			opened, err := handler.OpenScope(t.Context(), scope)
+			if err != nil {
+				return nil, err
+			}
+			defer opened.Release()
+			return opened.Pin(t.Context(), nil)
+		}
 		scope := viewquery.ReadScope{SkipGrowing: true}
-		reads, err := handler.Acquire(t.Context(), scope)
+		reads, err := pin(scope)
 		require.NoError(t, err)
 		require.Empty(t, reads.Segments)
 		reads.Release()
@@ -84,26 +93,26 @@ func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
 
 		version := int32(1)
 		scope = viewquery.ReadScope{SchemaVersion: &version}
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 		require.Equal(t, 1, released)
 
 		scope.SchemaVersion = nil
 		runtime := &mockQueryRuntime{}
 		getRuntime := mockey.Mock((*SNQueryViewHandler).queryRuntime).Return(nil, context.Canceled).Build()
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, 2, released)
 		getRuntime.Return(runtime, nil)
 
 		resolve := mockey.Mock((*mockQueryRuntime).ResolvePartitions).Return(nil, context.DeadlineExceeded).Build()
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, 3, released)
 		resolve.Return([]int64{10}, nil)
 
 		runtime.handleErr = context.Canceled
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, 4, released)
 	})

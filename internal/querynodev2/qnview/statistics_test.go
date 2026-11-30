@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -73,28 +74,36 @@ func TestPinnedSealedSegmentsReleaseOnFailure(t *testing.T) {
 		manager := newMockSegmentManager()
 		handler := NewQNQueryViewHandler(manager)
 		version := int32(1)
+		pin := func(scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+			opened, err := handler.OpenScope(t.Context(), scope)
+			if err != nil {
+				return nil, err
+			}
+			defer opened.Release()
+			return opened.Pin(t.Context(), nil)
+		}
 		scope := viewquery.ReadScope{SchemaVersion: &version}
-		_, err := handler.Acquire(t.Context(), scope)
+		_, err := pin(scope)
 		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 		require.Equal(t, 1, released)
 		require.False(t, manager.waitCalled)
 
 		scope.SchemaVersion = nil
 		manager.waitErr = context.DeadlineExceeded
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorIs(t, err, manager.waitErr)
 		require.Equal(t, 2, released)
 
 		manager.waitErr = nil
 		manager.queryErr = context.Canceled
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorIs(t, err, manager.queryErr)
 		require.Equal(t, 3, released)
 
 		manager.queryErr = nil
 		first, second := &mockSealedSegmentHandle{id: 10}, &mockSealedSegmentHandle{id: 20}
 		manager.queryHandles = []SealedSegmentHandle{first, second}
-		_, err = handler.Acquire(t.Context(), scope)
+		_, err = pin(scope)
 		require.ErrorContains(t, err, "segment 10 is not readable")
 		require.Equal(t, 1, first.releaseCount)
 		require.Equal(t, 1, second.releaseCount)

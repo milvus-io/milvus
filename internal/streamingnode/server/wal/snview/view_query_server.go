@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -18,7 +17,7 @@ func NewPChannelSegmentProvider(manager pchannelWALProvider) *PChannelSegmentPro
 	return &PChannelSegmentProvider{manager}
 }
 
-func (p *PChannelSegmentProvider) Acquire(ctx context.Context, scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+func (p *PChannelSegmentProvider) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	raw, err := resolveViewWAL(ctx, p.manager, scope.ShardID.VChannel)
 	if err != nil {
 		return nil, err
@@ -27,7 +26,7 @@ func (p *PChannelSegmentProvider) Acquire(ctx context.Context, scope viewquery.R
 	if !ok {
 		return nil, viewerror.NewUnknownError("local WAL for %s does not implement segment provider", scope.ShardID.VChannel)
 	}
-	return provider.Acquire(ctx, scope)
+	return provider.OpenScope(ctx, scope)
 }
 
 func resolveViewWAL(ctx context.Context, manager pchannelWALProvider, vchannel string) (wal.WAL, error) {

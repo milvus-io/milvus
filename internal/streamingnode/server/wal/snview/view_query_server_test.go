@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -27,7 +28,7 @@ func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
 		if wrapped {
 			manager.wal = wrappedTestWAL{WAL: raw, raw: raw}
 		}
-		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), nil, nil)
+		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), nil)
 		channel := types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW}
 		req := &viewpb.SearchOnViewRequest{
 			LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
@@ -47,7 +48,7 @@ func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
 
 func TestPChannelViewQueryServerRejectsMismatchedPChannelMetadata(t *testing.T) {
 	manager := &fakeViewQueryWALManager{wal: &fakeViewQueryWAL{}}
-	server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), nil, nil)
+	server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), nil)
 
 	_, err := server.SearchOnView(newIncomingViewSyncContext(types.PChannelInfo{
 		Name:       "other",
@@ -88,16 +89,18 @@ type fakeViewQueryWAL struct {
 	releases int
 }
 
-func (w *fakeViewQueryWAL) Acquire(_ context.Context, scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+func (w *fakeViewQueryWAL) OpenScope(_ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	w.scope = scope
-	return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), scope.ShardID.VChannel, nil, func() { w.releases++ }), nil
+	return &viewquery.OpenedReadScope{Release: func() { w.releases++ }, Pin: func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
+		return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), scope.ShardID.VChannel, nil, nil), nil
+	}}, nil
 }
 
 func TestPChannelSegmentProviderUnavailable(t *testing.T) {
 	scope := viewquery.ReadScope{ShardID: qviews.ShardID{VChannel: "p0_100v0"}}
 	ctx := newIncomingViewSyncContext(types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW})
 	for _, manager := range []pchannelWALProvider{nil, &fakeViewQueryWALManager{err: context.Canceled}} {
-		_, err := NewPChannelSegmentProvider(manager).Acquire(ctx, scope)
+		_, err := NewPChannelSegmentProvider(manager).OpenScope(ctx, scope)
 		require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 	}
 	provider := NewPChannelSegmentProvider(&fakeViewQueryWALManager{wal: &struct{ wal.WAL }{}})
@@ -110,7 +113,7 @@ func TestPChannelSegmentProviderUnavailable(t *testing.T) {
 		{t.Context(), scope, "pchannel"},
 		{ctx, viewquery.ReadScope{}, "empty vchannel"},
 	} {
-		_, err := provider.Acquire(tc.ctx, tc.scope)
+		_, err := provider.OpenScope(tc.ctx, tc.scope)
 		require.ErrorContains(t, err, tc.cause)
 	}
 }

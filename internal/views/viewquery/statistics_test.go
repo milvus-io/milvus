@@ -23,13 +23,15 @@ func TestStatisticsRPCDelegatesAndPreservesErrors(t *testing.T) {
 			PartitionIds: []int64{10},
 		}
 		var providerErr error
-		provider := mockey.Mock((*snview.SNQueryViewHandler).Acquire).To(func(_ *snview.SNQueryViewHandler, _ context.Context, got viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+		provider := mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, _ context.Context, got viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 			require.Same(t, req.Mvcc, got.MVCC)
 			require.Equal(t, req.PartitionIds, got.PartitionIDs)
 			if providerErr != nil {
 				return nil, providerErr
 			}
-			return segmentscheduler.NewPinnedSegments(nil, 0, 100, got.ShardID.VChannel, nil, nil), nil
+			return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
+				return segmentscheduler.NewPinnedSegments(nil, 0, 100, got.ShardID.VChannel, nil, nil), nil
+			}}, nil
 		}).Build()
 		server := viewquery.NewFramework(&snview.SNQueryViewHandler{}, nil, nil)
 		result, err := server.StatisticsOnView(t.Context(), req)

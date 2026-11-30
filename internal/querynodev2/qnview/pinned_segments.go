@@ -4,15 +4,17 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (h *QNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadScope) (_ *segmentscheduler.PinnedSegments, err error) {
+func (h *QNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
 	timer := queryLease.Begin()
 	lease, err := h.AcquireReadyView(ctx, scope.ShardID, scope.Version)
 	timer.End(err)
@@ -36,7 +38,17 @@ func (h *QNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadSc
 		return nil, err
 	}
 	view := qviews.FilterSelectedSegments(filterQueryNodeViewByPartitions(lease.View, scope.PartitionIDs), scope.Selection)
-	timer = queryHandles.Begin()
+	return &viewquery.OpenedReadScope{
+		Local:   optimizer.LocalSegmentScope{Key: key, Partitions: view.GetPartitions()},
+		Release: lease.Release,
+		Pin: func(ctx context.Context, selection *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
+			return h.pinSealed(ctx, key, qviews.FilterSelectedSegments(view, selection), ts)
+		},
+	}, nil
+}
+
+func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, ts uint64) (*segmentscheduler.PinnedSegments, error) {
+	timer := queryHandles.Begin()
 	handles, err := h.segMgr.AcquireSealedSegmentHandles(ctx, key, view, ts)
 	timer.End(err)
 	if err != nil {
@@ -63,5 +75,5 @@ func (h *QNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadSc
 			selected[i].ReadIdentity = id
 		}
 	}
-	return segmentscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, ts, scope.ShardID.VChannel, selected, scope.BindRelease(lease.Release, release)), nil
+	return segmentscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, ts, key.ShardID.VChannel, selected, release), nil
 }
