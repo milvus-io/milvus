@@ -29,6 +29,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -151,16 +152,65 @@ MutableScalarCaps() {
 
 template <typename T>
 struct MutableScalarStorage {
-    using Offsets = absl::InlinedVector<uint32_t, 2, ScalarAllocator<uint32_t>>;
+    using Offsets = absl::InlinedVector<uint32_t, 2>;
     struct Posting {
-        explicit Posting(const ByteCounter& bytes)
-            : offsets(ScalarAllocator<uint32_t>(bytes)) {
-        }
-        mutable std::shared_mutex mutex;
         Offsets offsets;
-        // Cost hint only: readers must not use it to access offsets or decide
-        // visibility. A relaxed load may observe a different append prefix.
-        std::atomic<size_t> estimated_count{0};
+        // Readers bypass vector metadata, which ordinary append can modify.
+        // Only the serialized writer changes this pointer, with readers drained.
+        const uint32_t* read_data = offsets.data();
+        std::atomic<uint32_t> completed{0};
+        mutable std::atomic<uint16_t> state{0};
+
+        static constexpr uint16_t kResizing = uint16_t{1} << 15;
+        static constexpr uint16_t kReaders = kResizing - 1;
+
+        bool
+        TryEnterRead() const noexcept {
+            auto observed = state.load(std::memory_order_relaxed);
+            while (!(observed & kResizing) &&
+                   (observed & kReaders) != kReaders) {
+                if (state.compare_exchange_weak(observed,
+                                                uint16_t(observed + 1),
+                                                std::memory_order_acquire,
+                                                std::memory_order_relaxed)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        struct ReadGuard {
+            explicit ReadGuard(const Posting& posting) : posting(posting) {
+                while (!posting.TryEnterRead()) {
+                    std::this_thread::yield();
+                }
+            }
+            ~ReadGuard() {
+                posting.state.fetch_sub(1, std::memory_order_release);
+            }
+            ReadGuard(const ReadGuard&) = delete;
+            ReadGuard&
+            operator=(const ReadGuard&) = delete;
+            const Posting& posting;
+        };
+
+        // Only the field's serialized writer can close/reopen admission.
+        struct ResizeGuard {
+            explicit ResizeGuard(Posting& posting) : posting(posting) {
+                posting.state.fetch_or(kResizing, std::memory_order_acq_rel);
+                while (posting.state.load(std::memory_order_acquire) &
+                       kReaders) {
+                    std::this_thread::yield();
+                }
+            }
+            ~ResizeGuard() {
+                posting.state.store(0, std::memory_order_release);
+            }
+            ResizeGuard(const ResizeGuard&) = delete;
+            ResizeGuard&
+            operator=(const ResizeGuard&) = delete;
+            Posting& posting;
+        };
     };
     using PostingPtr = std::shared_ptr<Posting>;
     using Pair = std::pair<const ScalarKey<T>, PostingPtr>;
@@ -173,6 +223,55 @@ struct MutableScalarStorage {
           object_charge(this->bytes, sizeof(MutableScalarStorage)),
           type(type),
           tree(ScalarLess<T>{}, ScalarAllocator<Pair>(this->bytes)) {
+    }
+
+    ~MutableScalarStorage() {
+        // Readers retain storage, so no Posting can still be in use here.
+        // Free their buffers before refunding the field's aggregate charge.
+        tree.clear();
+        bytes->Refund(offsets_heap_bytes);
+    }
+
+    // Caller owns writer_mutex. Ordinary append only writes a new element;
+    // readers exclude buffer replacement and acquire the initialized prefix.
+    void
+    AppendOffset(Posting& posting, uint32_t offset) {
+        auto& offsets = posting.offsets;
+        AssertInfo(offsets.size() < std::numeric_limits<uint32_t>::max(),
+                   "mutable scalar posting exceeds uint32 completed capacity");
+        if (offsets.size() == offsets.capacity()) {
+            typename Posting::ResizeGuard resize_guard(posting);
+            try {
+                const auto old_bytes =
+                    offsets.capacity() > Offsets{}.capacity()
+                        ? offsets.capacity() * sizeof(uint32_t)
+                        : 0;
+                // Declare the charge before the buffer so rollback frees memory
+                // before refunding it. Keep the old offsets intact until both
+                // allocation and accounting succeed; charge the actual capacity.
+                ScalarMemoryCharge replacement_charge(bytes, 0);
+                Offsets replacement;
+                replacement.reserve(offsets.capacity() * 2);
+                const auto new_bytes =
+                    replacement.capacity() * sizeof(uint32_t);
+                bytes->Charge(new_bytes);
+                replacement_charge.bytes = new_bytes;
+                replacement.assign(offsets.begin(), offsets.end());
+                offsets.swap(replacement);
+                offsets_heap_bytes += new_bytes - old_bytes;
+                // replacement now owns the old buffer. Its destruction releases
+                // that buffer, then the guard refunds only its previous charge.
+                replacement_charge.bytes = old_bytes;
+                posting.read_data = offsets.data();
+            } catch (...) {
+                // Publish failure before admission reopens on unwinding.
+                RecordFailure();
+                throw;
+            }
+        }
+        offsets.push_back(offset);
+        posting.completed.store(static_cast<uint32_t>(offsets.size()),
+                                std::memory_order_release);
     }
 
     void
@@ -200,8 +299,8 @@ struct MutableScalarStorage {
         if (hint != tree.end() && !ScalarLess<T>{}(value, hint->first)) {
             return *hint->second;
         }
-        auto posting = std::allocate_shared<Posting>(
-            ScalarAllocator<Posting>(bytes), bytes);
+        auto posting =
+            std::allocate_shared<Posting>(ScalarAllocator<Posting>(bytes));
         auto key = OwnScalarKey<T>(value, bytes);
         std::unique_lock tree_lock(tree_mutex);
         try {
@@ -217,7 +316,8 @@ struct MutableScalarStorage {
     size_t
     EstimatedCount(const Posting& posting) const {
         CheckHealthy();
-        return posting.estimated_count.load(std::memory_order_relaxed);
+        // Advisory use only; this relaxed read never authorizes element access.
+        return posting.completed.load(std::memory_order_relaxed);
     }
 
     // Emit the pinned reader's prefix into a query-private result. Later
@@ -226,9 +326,13 @@ struct MutableScalarStorage {
     template <bool Matched>
     void
     Emit(const Posting& posting, TargetBitmap& result, int64_t count) const {
-        std::shared_lock posting_lock(posting.mutex);
+        typename Posting::ReadGuard read_guard(posting);
         CheckHealthy();
-        for (const auto offset : posting.offsets) {
+        const auto completed =
+            posting.completed.load(std::memory_order_acquire);
+        const auto* end = posting.read_data + completed;
+        for (auto* current = posting.read_data; current != end; ++current) {
+            const auto offset = *current;
             if (offset >= count) {
                 break;
             }
@@ -244,8 +348,11 @@ struct MutableScalarStorage {
     // Segment statistics may report it but must not charge it again.
     ByteCounter bytes;
     ScalarMemoryCharge object_charge;
+    // Offsets use a stateless allocator; only their heap capacity is charged
+    // here. Inline offsets are already included in each Posting allocation.
+    size_t offsets_heap_bytes = 0;
     const DataType type;
-    // Lock order: writer -> tree (release) -> Posting.
+    // Lock order: writer -> tree (release) -> Posting resize admission.
     // Readers never hold tree_mutex while emitting or waiting on a Posting.
     mutable std::mutex writer_mutex;
     mutable std::shared_mutex tree_mutex;
@@ -719,15 +826,7 @@ class MutableScalarGrowingIndex final : public IGrowingIndex,
                     continue;
                 }
                 auto& posting = storage_->GetOrCreatePosting(batch.values[i]);
-                std::unique_lock posting_lock(posting.mutex);
-                try {
-                    posting.offsets.push_back(static_cast<uint32_t>(offset));
-                    posting.estimated_count.store(posting.offsets.size(),
-                                                  std::memory_order_relaxed);
-                } catch (...) {
-                    storage_->RecordFailure();
-                    throw;
-                }
+                storage_->AppendOffset(posting, static_cast<uint32_t>(offset));
             }
             storage_->validity.FinishAppend(row_end);
             storage_->accepted_end = row_end;

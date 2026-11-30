@@ -44,7 +44,9 @@ lifetime follows the physical Growing resource and its outstanding readers.
   types keep their existing paths. This feature is append-only and does not implement PK-update histories.
 - The first backend uses `absl::btree_map<value, stable Posting handle>`. Postings hold increasing `uint32_t`
   row offsets in an inline-capacity vector; append rejects row ranges exceeding 2^32 rows before
-  modifying storage. Distinct string keys are owned; borrowed append batches are not
+  modifying storage. A Posting's completed count is also uint32; appending beyond UINT32_MAX
+  entries in one Posting is rejected rather than wrapping its published prefix.
+  Distinct string keys are owned; borrowed append batches are not
   retained. Raw columns remain the value source, without a second full values array.
 - Membership uses offsets lists only. There is no per-value cached bitmap, admission/retention
   threshold, query-hit counter, LRU, or bitmap-specific budget/configuration.
@@ -67,12 +69,24 @@ Do not add a second index manager or per-posting MVCC timestamps.
   protects structural insertion and query lookup/traversal. An existing-value writer lookup can
   proceed without a tree read lock because the writer mutex excludes every structural writer.
 - Append reuses `lower_bound` for both membership lookup and hinted new-key insertion. Only an
-  absent VARCHAR value creates an owned key. Tree insertion completes before locking a Posting.
-- Each Posting has its own reader/writer lock for offsets traversal and append/reallocation.
+  absent VARCHAR value creates an owned key. Tree insertion completes before accessing a Posting.
+- Each Posting retains InlinedVector and uses an atomic uint16 admission state: the high bit
+  closes admission for reallocation; the low 15 bits count active readers. Reader entry uses
+  an acquire CAS and reader exit uses a release decrement. Saturated readers wait rather than
+  overflowing the count. Only the serialized writer closes admission and waits for existing
+  readers to leave before replacing/freeing the offsets buffer; it reopens admission with release
+  ordering. Waiting uses `yield`, without a fairness or bounded-wait guarantee.
+- Ordinary append does not exclude readers: it initializes a new offset and release-publishes
+  an atomic uint32 completed count. Readers acquire that count and traverse only the initialized
+  prefix through a separate pointer; they never read concurrently modified vector metadata.
+  The pointer changes only with admission closed and readers drained. A completed count alone
+  would not protect a reader from reallocation. This adapts the usual reader-registration and
+  exclusive-reclamation principle; the compact append-only protocol is specific to this index,
+  not a general-purpose or formally lock-free replacement for `shared_mutex`.
+- The local 64-bit ABI lays out Posting as vector 24 B, read pointer 8 B, completed count 4 B,
+  admission state 2 B, and padding 2 B: 40 B total. Object size depends on the library and ABI.
   Heap-allocated Postings keep stable addresses through Abseil node movement; the storage owns
   them and each reader retains the storage. Posting allocations use the existing charged allocator.
-  Keep InlinedVector and this lock: append-only values do not prevent vector reallocation from
-  invalidating a concurrent reader. A separate completed length alone would not make it safe.
 - Point queries take a Posting address under the tree read lock, then release that lock before
   emission. Range/prefix queries collect at most 256 addresses per lock interval, copy a resume
   key, and emit after unlocking. They retain no tree iterators or key references across unlocks;
@@ -89,16 +103,16 @@ Do not add a second index manager or per-posting MVCC timestamps.
 - Do not rebuild the sealed index's static `range_prefix` table on append. Query-local cursors
   enumerate the inside and the two outside ranges, advancing the side with the smaller count
   accumulated so far. Once a complete side's estimate is no larger than the other's accumulated
-  estimate, counting stops. Each Posting exposes a separate atomic count, updated after a
-  successful offsets append and read with relaxed ordering without taking the Posting lock.
+  estimate, counting stops. Counting reuses the atomic completed count with a relaxed load,
+  without registering a Posting reader or accessing its offsets.
 - Counts are cost hints: they may lag an append or include rows newer than the pinned prefix.
   They never authorize access to offsets or determine result visibility. An inaccurate estimate
   may choose a more expensive direction; both directions remain correct. The chosen cursor(s)
-  rewind for emission using the same owned upper-key bound. Emit retains its Posting read lock
+  rewind for emission using the same owned upper-key bound. Emit registers an active Posting reader
   and checks the pinned row boundary, including when new keys appear between the two passes.
 - Set and clear emission are separate compile-time specializations using the existing bitmap
   `set`/`reset` operations. The selected direction is fixed outside the Posting loop; query
-  semantics, NULL handling, locks, and prefix checks are unchanged. Per-word grouping is deferred
+  semantics, NULL handling, admission, and prefix checks are identical for both. Per-word grouping is deferred
   until its benefit is measured for sparse as well as clustered offsets.
 - Memory stays bounded to three small cursor buffers; no per-key prefix statistics or bitmap
   cache is added. The query-local probing policy is an implementation choice to validate,
@@ -110,12 +124,12 @@ Do not add a second index manager or per-posting MVCC timestamps.
 
 The existing ordered feed accepts a contiguous range in every field owner before advancing the
 Segment ACK. Each owner publishes a reader with fixed `Count()` and `CoveredRowEnd()`, while its
-tree remains appendable with separate structural and Posting locks. Accepted-range retries do not append twice.
+tree remains appendable with a structural lock and per-Posting reader admission. Accepted-range retries do not append twice.
 A publication allocation failure leaves the previous publication intact and retries publication
 of accepted data. A failure during mutation poisons storage: subsequent reads and appends fail
 closed rather than using a potentially partial tree. Existing live apply failure handling remains.
 The serialized writer publishes the original exception with a release/acquire failure flag
-before releasing the structural/Posting lock after a mutation failure;
+before releasing the structural lock or reopening Posting admission after a failed reallocation;
 queries check it without holding the writer mutex. Old readers still emit only offsets below
 their captured count and use their immutable validity snapshot.
 
@@ -144,10 +158,16 @@ evidence for future work, not an enabled policy.
 | --- | --- | --- |
 | `enabled` | `false` | Enable eligible field owners. |
 
-Tree nodes, keys, stable Posting allocations, and postings capacity use one counter that
-charges/refunds the cache manager directly on
-allocation/release. Storage objects and shared validity buffers use the same accounting through
-lifetime guards; old readers retain their buffer charges until release. Segment resource
+Tree nodes, keys, and stable Posting allocations retain the charged allocator. Offsets vectors
+use the default stateless allocator, with no per-vector counter reference. Field storage tracks
+their aggregate heap capacity: growth prepares and charges a replacement buffer before swapping
+it into the Posting, then releases and refunds the old buffer. Allocation/accounting failure
+preserves the old offsets and rolls back the replacement. Inline offsets are already included
+in the Posting allocation. Final storage destruction frees all Postings before refunding the
+remaining offsets heap charge; readers retain storage until they finish. All these allocations
+use the same field counter and cache manager. Storage objects and shared validity buffers use
+the same accounting through lifetime guards; old readers retain their buffer charges until
+release. Segment resource
 estimation and its existing tracking calls remain unchanged and exclude these self-charged
 bytes. The scalar owner's `IGrowingIndex::MemoryUsage()` returns this counter without charging
 it again. Other owners inherit `nullopt` until they implement reporting; `GrowingIndexSet`
@@ -156,6 +176,16 @@ families. The factory returns only the owner, with no separate accounting callba
 allocation counts, not process RSS. Automatic whole-index eviction is outside this draft.
 
 ## Draft verification and follow-up
+
+The 2026-11-30 compact-Posting follow-up was compiled as an extracted-production-storage local
+probe on Apple M1 Pro/libc++, not as a full Milvus build. Posting size is 40 B versus the preceding
+200 B shared-mutex implementation. Optimized checks and ASan/UBSan/TSan passed concurrent
+append/read, growth, reader saturation, old-prefix emission, allocation/accounting rollback,
+failure publication, and lifetime checks. The probe uses a mock cache manager and bitmap adapter.
+In a randomized microbenchmark with a preallocated 10M-bit result, merging 65,536 singleton
+Postings took 0.547 ms versus 2.660 ms; a single 65,536-offset Posting was essentially unchanged.
+These kernel measurements include both synchronization and object-footprint effects. They do
+not establish Linux performance, concurrent-query throughput, E2E latency, or process RSS.
 
 The 2026-11-29 follow-up excludes primary keys at the shared initialization/reopen factory and
 specializes set/clear emission. Local source hash `4bf04e44e693` passed the full Release C++/Go
