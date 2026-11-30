@@ -84,7 +84,22 @@ func (s *restrictedSource) ResolvePath(name string) (string, error) {
 	return name, nil
 }
 
-func (s *restrictedSource) openLocal(relative string) (*storage.LocalReader, error) {
+type localSourceReader struct {
+	storage.FileReader
+	ctx context.Context
+}
+
+func (r *localSourceReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.FileReader.Read(p)
+}
+
+func (s *restrictedSource) openLocal(ctx context.Context, relative string) (*localSourceReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Open each component relative to a pinned directory; never follow a link
 	// or block on a FIFO supplied in place of a dictionary.
 	if !filepath.IsAbs(s.root) {
@@ -96,6 +111,10 @@ func (s *restrictedSource) openLocal(relative string) (*storage.LocalReader, err
 	}
 	parts := strings.Split(relative, "/")
 	for i, part := range parts {
+		if err := ctx.Err(); err != nil {
+			unix.Close(fd)
+			return nil, err
+		}
 		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 		if i < len(parts)-1 {
 			flags |= unix.O_DIRECTORY
@@ -123,7 +142,7 @@ func (s *restrictedSource) openLocal(relative string) (*storage.LocalReader, err
 		file.Close()
 		return nil, merr.WrapErrParameterInvalidMsg("file resource must be a regular file")
 	}
-	return &storage.LocalReader{File: file}, nil
+	return &localSourceReader{FileReader: &storage.LocalReader{File: file}, ctx: ctx}, nil
 }
 
 func (s *restrictedSource) Reader(ctx context.Context, name string) (storage.FileReader, error) {
@@ -132,7 +151,7 @@ func (s *restrictedSource) Reader(ctx context.Context, name string) (storage.Fil
 		return nil, err
 	}
 	if _, local := s.cm.(*storage.LocalChunkManager); local {
-		return s.openLocal(relative)
+		return s.openLocal(ctx, relative)
 	}
 	return s.cm.Reader(ctx, name)
 }
@@ -145,7 +164,7 @@ func (s *restrictedSource) Size(ctx context.Context, name string) (int64, error)
 	if _, local := s.cm.(*storage.LocalChunkManager); !local {
 		return s.cm.Size(ctx, name)
 	}
-	reader, err := s.openLocal(relative)
+	reader, err := s.openLocal(ctx, relative)
 	if err != nil {
 		return 0, err
 	}

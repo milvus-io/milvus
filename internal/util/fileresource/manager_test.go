@@ -628,6 +628,16 @@ func TestFileResourceLocalSourceIsConfined(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "ok", string(content))
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	reader, err := source.Reader(ctx, "dict")
+	require.NoError(t, err)
+	cancel()
+	_, err = io.ReadAll(reader)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, reader.Close())
+	_, err = source.Size(ctx, "dict")
+	require.ErrorIs(t, err, context.Canceled)
+
 	for _, key := range []string{outside + "/secret", outside + "/absent", root + "/../secret", root + "/link/secret", root + "/file_link", root + "/fifo", "../secret", "a/../../secret", "link/secret", "file_link", "fifo", "", ".", "a\\b", "a\x00b"} {
 		_, err := source.Reader(context.Background(), key)
 		require.Error(t, err, key)
