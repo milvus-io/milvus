@@ -18,6 +18,7 @@ package walsummary
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -64,7 +65,7 @@ func TestUpsertTxnSummaryRequiresEveryInsertedResult(t *testing.T) {
 func TestUpsertSummaryRejectsMalformedMetadataWithoutProgress(t *testing.T) {
 	base := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("bad-metadata").WithHeader(&message.UpsertMessageHeader{}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
 	raw := message.NewMutableMessageBeforeAppend([]byte{0xff}, base.Properties().ToRawMap()).WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(90)).IntoImmutableMessage(rmq.NewRmqID(100))
-	_, _, err := insertResultOf(context.Background(), raw)
+	_, _, _, err := insertResultOf(context.Background(), raw)
 	require.Error(t, err)
 	manager, _ := newTestManagerWithStore(t)
 	require.NoError(t, manager.Restore(context.Background()))
@@ -144,4 +145,38 @@ func TestInsertV2SummaryRestoresOriginalResult(t *testing.T) {
 	transforms, err := recovered.ReadTransform(ctx, "v1", 0, 100, ReadLimits{})
 	require.NoError(t, err)
 	require.Empty(t, transforms.Entries)
+}
+
+func TestReplicatedRowWriteSummaryRestoresOriginalResult(t *testing.T) {
+	for _, upsert := range []bool{false, true} {
+		t.Run(fmt.Sprint(upsert), func(t *testing.T) {
+			ctx := t.Context()
+			manager, store := newTestManagerWithStore(t)
+			require.NoError(t, manager.Restore(ctx))
+			manager.InitLastAcked(50)
+			rows := &message.InsertRows{
+				PrimaryKeys:       &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+				RowIdsEncoding:    &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{1}}},
+				RequestRowMapping: &messagespb.RequestRowMapping{RowOffsets: []uint32{2}},
+			}
+			var msg message.MutableMessage
+			if upsert {
+				msg = message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("source-key").WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).WithBody(&message.UpsertMessageBody{Rows: rows}).MustBuildMutable()
+			} else {
+				msg = message.NewInsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("source-key").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).WithBody(&message.InsertMessageBody{Rows: rows}).MustBuildMutable()
+			}
+			msg = msg.WithReplicateHeader(&message.ReplicateHeader{ClusterID: "source", VChannel: "v1", TimeTick: 10, MessageID: walimplstest.NewTestMessageID(10), LastConfirmedMessageID: walimplstest.NewTestMessageID(9)})
+			manager.ObserveMessage(ctx, msg.WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(90)).IntoImmutableMessage(walimplstest.NewTestMessageID(100)))
+			require.NoError(t, persistSummary(ctx, manager))
+			recovered := newTestManager(t, nextTermStore(store), 1<<30)
+			require.NoError(t, recovered.Restore(ctx))
+			retained, err := recovered.ReadIdempotencyEntries(ctx, "v1", 0, 100)
+			require.NoError(t, err)
+			require.Len(t, retained.Idempotency, 1)
+			require.Equal(t, "source-key", retained.Idempotency[0].GetKey())
+			require.Equal(t, []uint32{2}, retained.Idempotency[0].GetRowOffsets())
+			require.Len(t, retained.Inserts, 1)
+			require.Equal(t, []int64{7}, retained.Inserts[0].GetIds().GetIntId().GetData())
+		})
+	}
 }

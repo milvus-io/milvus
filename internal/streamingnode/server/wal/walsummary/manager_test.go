@@ -1025,7 +1025,8 @@ func TestSummaryValidatesLegacyReplicatedTxnBeforeRestoringKey(t *testing.T) {
 			IntoImmutableMessage(source.MessageID())
 		txn, err := builder.Build(message.MustAsImmutableCommitTxnMessageV2(commit))
 		require.NoError(t, err)
-		keys, fact := insertSummaryOf(txn)
+		keys, fact, err := insertSummaryOf(t.Context(), txn)
+		require.NoError(t, err)
 		require.NotNil(t, fact)
 		require.Equal(t, tc.key, keys.GetKey())
 		if tc.key == "" {
@@ -1040,7 +1041,8 @@ func TestIdempotencyKeyOfIsGatedByOriginAndType(t *testing.T) {
 	vchannel := "by-dev-rootcoord-dml_0_40451v0"
 
 	keyed := newTestIdempotentInsertMessage(t, vchannel, 100, "key-a", []int64{1}, []uint32{0})
-	keyRecord, _ := insertSummaryOf(keyed)
+	keyRecord, _, err := insertSummaryOf(t.Context(), keyed)
+	require.NoError(t, err)
 	assert.Equal(t, "key-a", keyRecord.GetKey())
 
 	// A replicated insert preserves the SOURCE cluster's key and insert result.
@@ -1073,21 +1075,24 @@ func TestIdempotencyKeyOfIsGatedByOriginAndType(t *testing.T) {
 	}
 	replicated := buildReplicated()
 
-	keys, insert := insertSummaryOf(replicated)
+	keys, insert, err := insertSummaryOf(t.Context(), replicated)
+	require.NoError(t, err)
 	require.NotNil(t, keys)
 	assert.Equal(t, "key-from-source", keys.GetKey())
 	require.NotNil(t, insert)
 	assert.Equal(t, replicated.TimeTick(), insert.GetSourceTimetick())
 	assert.Equal(t, []int64{7}, insert.GetIds().GetIntId().GetData())
 	header.IdempotentResult.RowOffsets = []uint32{0, 1}
-	keys, insert = insertSummaryOf(buildReplicated())
+	keys, insert, err = insertSummaryOf(t.Context(), buildReplicated())
+	require.NoError(t, err)
 	require.Empty(t, keys.GetKey())
 	require.Nil(t, insert.GetIds())
 
 	// The key property alone must not materialize a record for a type the
 	// append path never deduplicates.
 	deleteMsg := newTestDeleteMessage(t, vchannel, 103, 10, 1)
-	keyRecord, _ = insertSummaryOf(deleteMsg)
+	keyRecord, _, err = insertSummaryOf(t.Context(), deleteMsg)
+	require.NoError(t, err)
 	assert.Nil(t, keyRecord)
 }
 

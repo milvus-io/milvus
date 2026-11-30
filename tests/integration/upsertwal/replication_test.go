@@ -113,7 +113,7 @@ func (s *UpsertWALCDCSuite) TestReplicationAndSwitchover() {
 		if role != "streamingnode" {
 			return nil
 		}
-		return map[string]string{"GO_FAILPOINTS": walpoint.AfterBackendAppend + `=return("` + targetControl + `")`}
+		return map[string]string{"GO_FAILPOINTS": walpoint.AfterTxnBodyAppend + `=return("` + targetControl + `")`}
 	}), cluster.WithExtraEnv(map[string]string{
 		"PROXY_PORT": strconv.Itoa(port), "PROXY_INTERNALPORT": strconv.Itoa(funcutil.GetAvailablePort()),
 		"ROOTCOORD_PORT":                    strconv.Itoa(funcutil.GetAvailablePort()),

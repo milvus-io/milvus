@@ -48,7 +48,7 @@ func (bs *TxnInsertResultBuffers) Add(msg message.MutableMessage, result *messag
 	if !hasTxnKey {
 		return
 	}
-	bs.add(key, bufferTxnContext(msg.TxnContext(), msg.ReplicateHeader() != nil), result, timeTick)
+	bs.add(key, bufferTxnContext(msg.TxnContext(), msg.ReplicateHeader() != nil), msg, result, timeTick)
 }
 
 // Restore records the insert result of a txn body that is already in the WAL,
@@ -58,7 +58,7 @@ func (bs *TxnInsertResultBuffers) Restore(body message.ImmutableMessage, result 
 	if txnCtx == nil {
 		return
 	}
-	bs.add(txnKey{vchannel: body.VChannel(), txnID: txnCtx.TxnID}, bufferTxnContext(txnCtx, body.ReplicateHeader() != nil), result, body.TimeTick())
+	bs.add(txnKey{vchannel: body.VChannel(), txnID: txnCtx.TxnID}, bufferTxnContext(txnCtx, body.ReplicateHeader() != nil), body, result, body.TimeTick())
 }
 
 // bufferTxnContext returns the txn context whose keepalive bounds a body's
@@ -74,7 +74,7 @@ func bufferTxnContext(txnCtx *message.TxnContext, replicated bool) *message.TxnC
 	return &message.TxnContext{TxnID: txnCtx.TxnID, Keepalive: message.TxnKeepaliveInfinite}
 }
 
-func (bs *TxnInsertResultBuffers) add(key txnKey, txnCtx *message.TxnContext, result *messagespb.IdempotentInsertResult, timeTick uint64) {
+func (bs *TxnInsertResultBuffers) add(key txnKey, txnCtx *message.TxnContext, msg message.BasicMessage, result *messagespb.IdempotentInsertResult, timeTick uint64) {
 	expiredTimeTick := txnExpiredTimeTick(txnCtx, timeTick)
 	currentTimeTick, hasCurrentTimeTick := bs.vchannelTimeTick(key.vchannel)
 
@@ -92,22 +92,23 @@ func (bs *TxnInsertResultBuffers) add(key txnKey, txnCtx *message.TxnContext, re
 	}
 	builder.hasMissingResult = builder.hasMissingResult || result == nil
 	var rows uint64
-	switch msg.MessageType() {
-	case message.MessageTypeInsert:
-		var partitions []*message.PartitionSegmentAssignment
-		switch msg.Version() {
-		case message.VersionOld, message.VersionV1:
+	var partitions []*message.PartitionSegmentAssignment
+	if message.IsInsertOrUpsertMessage(msg) {
+		header, err := message.ReadInsertOrUpsertHeader(msg)
+		if err != nil {
+			builder.hasMissingResult = true
+		} else {
+			partitions = header.GetPartitions()
+		}
+	} else if msg.MessageType() == message.MessageTypeInsert {
+		if immutable, ok := msg.(message.ImmutableMessage); ok {
+			partitions = message.MustAsImmutableInsertMessageV1(immutable).Header().GetPartitions()
+		} else {
 			partitions = message.MustAsMutableInsertMessageV1(msg).Header().GetPartitions()
-		case message.VersionV2:
-			partitions = message.MustAsMutableInsertMessageV2(msg).Header().GetPartitions()
-		default:
-			panic("unexpected Insert message version")
 		}
-		for _, partition := range partitions {
-			rows += partition.GetRows()
-		}
-	case message.MessageTypeUpsert:
-		rows = message.UpsertRowCount(message.MustAsMutableUpsertMessageV2(msg).Header())
+	}
+	for _, partition := range partitions {
+		rows += partition.GetRows()
 	}
 	if rows > 0 && uint64(len(result.GetRowOffsets())) != rows {
 		builder.hasMissingResult = true

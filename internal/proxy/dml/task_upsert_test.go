@@ -1129,7 +1129,8 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 			require.Same(t, task.result.IDs, ids)
 			require.Same(t, task.partitionKeys, partitionKeys)
 			require.Equal(t, []int64{20, 10}, ids.GetIntId().Data)
-			_, err := assignChannelsByPK(ids, channels, insert)
+			hashes, err := typeutil.HashPK2Channels(ids, channels)
+			insert.HashValues = hashes
 			return nil, err
 		}).Build()
 	defer partitionPatch.UnPatch()
@@ -7818,10 +7819,9 @@ func TestPartialUpsertWALErrorProjection(t *testing.T) {
 				defer streaming.SetWALForTest(old)
 				preparePartialUpdateCASTestGroups(t, task)
 				inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, []int64{10}, nil, task.partialUpdateCASGroups)
-				pack := mockey.Mock((*UpsertTask).packInsertMessage).Return(inserts, nil).Build()
+				pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
 				defer pack.UnPatch()
-				deletePack := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-				defer deletePack.UnPatch()
+
 				invalidations := 0
 				if tc.name == "schema" {
 					invalidate := mockey.Mock((*metacache.MetaCache).RemoveCollectionsByID).To(func(_ *metacache.MetaCache, _ context.Context, collectionID int64) []string {
@@ -8126,10 +8126,11 @@ func TestPartialUpsertSubsetRetryPreservesNullablePayloads(t *testing.T) {
 								require.NotEqual(t, committedChannel, msg.VChannel(), "successful channel must never be replayed")
 							}
 							rejected := wal.appendCalls == 1 && msg.VChannel() != committedChannel
-							if msg.MessageType() == streamingmessage.MessageTypeInsert {
-								body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-								var ids, extraField *schemapb.FieldData
-								for _, f := range body.FieldsData {
+							if msg.MessageType() == streamingmessage.MessageTypeUpsert {
+								body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+								ids := partialUpdateCASPKFieldData(body.Rows.PrimaryKeys.GetIntId().GetData())
+								var extraField *schemapb.FieldData
+								for _, f := range body.Rows.Columns {
 									if f.FieldId == 100 {
 										ids = f
 									}
@@ -8139,6 +8140,11 @@ func TestPartialUpsertSubsetRetryPreservesNullablePayloads(t *testing.T) {
 								}
 								require.NotNil(t, ids)
 								require.NotNil(t, extraField)
+								for _, effect := range body.DeleteEffects {
+									for _, pk := range effect.GetPrimaryKeys().GetIntId().GetData() {
+										deleteAttempts[pk]++
+									}
+								}
 								bitmap := typeutil.GetFieldDataValidData(extraField)
 								physical := 0
 								for row, pk := range ids.GetScalars().GetLongData().GetData() {
@@ -8320,10 +8326,9 @@ func TestConditionalUpsertCanceledWaitPreventsLateAppend(t *testing.T) {
 			defer streaming.SetWALForTest(old)
 			preparePartialUpdateCASTestGroups(t, task)
 			inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, []int64{10}, nil, task.partialUpdateCASGroups)
-			pack := mockey.Mock((*UpsertTask).packInsertMessage).Return(inserts, nil).Build()
+			pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
 			defer pack.UnPatch()
-			deletePack := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-			defer deletePack.UnPatch()
+
 			executeCtx := ctx
 			if waitFirst {
 				executeCtx = context.Background()
@@ -8349,7 +8354,7 @@ func TestPartialUpsertPackingRejectsMisalignedRouting(t *testing.T) {
 			case "channel_index":
 				task.upsertMsg.InsertMsg.HashValues[0] = 1
 			}
-			repack := mockey.Mock(repackInsertDataForStreamingService).Return(nil, nil).Build()
+			repack := mockey.Mock(repackUpsertMessages).Return(nil, nil).Build()
 			defer repack.UnPatch()
 			wal := newPartialUpdateCASTestWAL(t, 9)
 			old := streaming.WAL()
@@ -8412,11 +8417,11 @@ func TestPartialUpsertAppendResultUsesPackedChannels(t *testing.T) {
 					require.True(t, task.partialState.appendAttempted)
 					ids := task.result.GetIDs().GetIntId().GetData()
 					for _, msg := range msgs {
-						if msg.MessageType() != streamingmessage.MessageTypeInsert {
+						if msg.MessageType() != streamingmessage.MessageTypeUpsert {
 							continue
 						}
-						body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-						for _, pk := range body.GetFieldsData()[0].GetScalars().GetLongData().GetData() {
+						body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+						for _, pk := range body.Rows.PrimaryKeys.GetIntId().GetData() {
 							offset := slices.Index(ids, pk)
 							require.NotEqual(t, -1, offset)
 							require.Equal(t, msg.VChannel(), task.partialState.writeChannels[offset])
@@ -8467,10 +8472,9 @@ func TestPartialUpsertExecutionErrorUsesAppendBoundary(t *testing.T) {
 					if !afterAppend {
 						packErr = cause
 					}
-					pack := mockey.Mock((*UpsertTask).packInsertMessage).Return(inserts, packErr).Build()
+					pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, packErr).Build()
 					defer pack.UnPatch()
-					deletePack := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-					defer deletePack.UnPatch()
+
 					read := mockey.Mock(retrieveByPKs).Return((*milvuspb.QueryResults)(nil), segcore.StorageCost{}, cause).Build()
 					defer read.UnPatch()
 					wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
@@ -8522,10 +8526,9 @@ func TestPartialUpsertCASRetryWaitInterrupted(t *testing.T) {
 				defer streaming.SetWALForTest(old)
 				preparePartialUpdateCASTestGroups(t, task)
 				inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, pks, nil, task.partialUpdateCASGroups)
-				pack := mockey.Mock((*UpsertTask).packInsertMessage).Return(inserts, nil).Build()
+				pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
 				defer pack.UnPatch()
-				deletePack := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-				defer deletePack.UnPatch()
+
 				read := mockey.Mock(retrieveByPKs).Return((*milvuspb.QueryResults)(nil), segcore.StorageCost{}, merr.ErrServiceUnavailable).Build()
 				defer read.UnPatch()
 				wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
@@ -8586,7 +8589,7 @@ func TestPartialUpsertCASRetryWaitInterrupted(t *testing.T) {
 				require.Equal(t, 1, backoff.Times())
 				require.Equal(t, 1, wal.appendCalls)
 				require.Equal(t, 1, pack.Times())
-				require.Equal(t, 1, deletePack.Times())
+
 				require.Zero(t, read.Times(), "cancellation must stop request rebuilding")
 				require.Equal(t, map[int]any{0: pks[0]}, task.partialState.written)
 				require.Equal(t, []int{1}, task.partialState.retryRows)
@@ -8769,14 +8772,10 @@ func TestConditionalUpsertMetricsMixedCommitAndRetry(t *testing.T) {
 					if wal.appendCalls > 1 {
 						require.NotEqual(t, committedChannel, msg.VChannel(), "successful channel must not be replayed")
 					}
-					if msg.MessageType() == streamingmessage.MessageTypeInsert {
-						for _, field := range streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody().FieldsData {
-							if field.FieldId == 100 {
-								for _, pk := range field.GetScalars().GetLongData().GetData() {
-									require.NotEqual(t, skippedPK, pk)
-									attempts[pk]++
-								}
-							}
+					if msg.MessageType() == streamingmessage.MessageTypeUpsert {
+						for _, pk := range streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody().Rows.PrimaryKeys.GetIntId().GetData() {
+							require.NotEqual(t, skippedPK, pk)
+							attempts[pk]++
 						}
 					}
 					if msg.VChannel() == committedChannel {

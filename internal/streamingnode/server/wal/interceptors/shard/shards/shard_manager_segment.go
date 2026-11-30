@@ -240,8 +240,6 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 			return nil, ErrPartitionNotFound
 		}
 		if info := m.collections[req.CollectionID]; info != nil {
-			req.SchemaVersion = info.SchemaVersion()
-			req.RequiresStorageV3 = info.RequiresStorageV3()
 			req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
 		}
 		segment, err := pm.prepareAssignment(req)

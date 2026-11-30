@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestAlterWALConfirmsAndAbortsWithoutNextTimeTick(t *testing.T) {
@@ -320,9 +319,6 @@ func TestAlterWALScannerDeduplicatesPhysicalCopies(t *testing.T) {
 
 func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	resource.InitForTest(t)
-	cfg := &paramtable.Get().StreamingCfg.SplitChunkSN
-	old := cfg.SwapTempValue("true")
-	defer cfg.SwapTempValue(old)
 	calls := 0
 	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, rwWALImpls: newFirstTimeTickWALImpls(func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
 		calls++

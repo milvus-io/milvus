@@ -95,7 +95,7 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
-		interceptor.restoreReplicatedTxnBuffers(param.InitialRecoverSnapshot.TxnBuffer)
+		interceptor.restoreReplicatedTxnBuffers(param.Context, param.InitialRecoverSnapshot.TxnBuffer)
 	}
 	return interceptor
 }
@@ -126,7 +126,7 @@ func newIdempotencyInterceptorWithRecovery(config WindowConfig, snapshot *idempo
 // and ignores the resent bodies it already holds, so those bodies never pass
 // through appendTxnBodyWithInsertResult again. Native transactions are skipped:
 // the producer rebuilds them under a new txnID instead of resending them.
-func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utility.TxnBuffer) {
+func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(ctx context.Context, txnBuffer *utility.TxnBuffer) {
 	if txnBuffer == nil {
 		return
 	}
@@ -136,6 +136,13 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 			continue
 		}
 		for _, body := range bodies {
+			if message.IsInsertOrUpsertMessage(body) {
+				result, err := message.BuildInsertOrUpsertResult(ctx, body)
+				if err == nil {
+					impl.txnInsertResultBuffers.Restore(body, result)
+				}
+				continue
+			}
 			if body.MessageType() != message.MessageTypeInsert {
 				continue
 			}
@@ -575,6 +582,9 @@ func (impl *idempotencyInterceptor) appendTxnBodyWithInsertResult(ctx context.Co
 		timeTick = extra.TimeTick
 	}
 	impl.txnInsertResultBuffers.Add(msg, insertResult, timeTick)
+	failpoint.Inject("afterTxnBodyAppend", func(value failpoint.Value) {
+		walpoint.Hit(ctx, value, msg, msgID, insertResult)
+	})
 	return msgID, nil
 }
 

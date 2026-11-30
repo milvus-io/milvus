@@ -81,7 +81,8 @@ func (s *upsertWALFixture) SetupSuite() {
 			return nil
 		}
 		return map[string]string{"GO_FAILPOINTS": strings.Join([]string{
-			walpoint.AfterBackendAppend + `=return("` + filepath.Join(s.controlDir, "backend.json") + `")`,
+			walpoint.AfterIdempotencyAppend + `=return("` + filepath.Join(s.controlDir, "backend.json") + `")`,
+			walpoint.AfterTxnBodyAppend + `=return("` + filepath.Join(s.controlDir, "backend.json") + `")`,
 			walpoint.BeforeIdempotencyAppend + `=return("` + filepath.Join(s.controlDir, "commit.json") + `")`,
 		}, ";")}
 	}))

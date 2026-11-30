@@ -108,7 +108,7 @@ func TestUpsertMissingMappingCannotCachePartialResult(t *testing.T) {
 		return nil, nil
 	})
 	require.Error(t, err)
-	require.Zero(t, interceptor.window("p_1v0").Len())
+	require.Zero(t, testWindow(t, interceptor, "p_1v0").Len())
 }
 
 func TestSequentialKeyedUpsertTransactionUsesBufferedOriginalResult(t *testing.T) {
@@ -185,7 +185,7 @@ func TestSequentialKeyedUpsertRejectsMissingBodyResult(t *testing.T) {
 		})
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsTxnExpired())
-		require.Zero(t, interceptor.window("p_1v0").Len())
+		require.Zero(t, testWindow(t, interceptor, "p_1v0").Len())
 		require.Nil(t, interceptor.txnInsertResultBuffers.Build(commit))
 		interceptor.Close()
 	}
