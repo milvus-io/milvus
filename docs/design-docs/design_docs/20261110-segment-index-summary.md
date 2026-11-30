@@ -16,8 +16,10 @@ retain their catalog paths.
 
 `dataCoord.index.manifestIndexBackfill.enabled` defaults to false and controls
 forward migration of historical finished StorageV3 catalog rows. DataCoord
-runs the inspector only when this setting and effective manifest publication
-are both enabled. Both settings take effect on DataCoord restart.
+starts the inspector only when this setting and effective manifest publication
+are both enabled. Restart DataCoord after changing either setting. An inspector
+disabled at startup needs a restart to start. A running inspector checks both
+settings before each scan.
 
 | Manifest writes | Backfill | New StorageV3 tasks | Historical catalog rows |
 | --- | --- | --- | --- |

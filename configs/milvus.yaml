@@ -1002,7 +1002,8 @@ dataCoord:
     writeSegmentIndexToManifest: true
     segmentIndexManifestLoadConcurrency: 64 # Concurrency of on-demand StorageV3 manifest index reads. Values are clamped to [1, 256] and capped by positive minio.maxConnections values. Load, restore and GC share this budget.
     manifestIndexBackfill:
-      # Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Takes effect on DataCoord restart and requires effective dataCoord.index.writeSegmentIndexToManifest.
+      # Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Requires effective dataCoord.index.writeSegmentIndexToManifest.
+      # Restart DataCoord to start an inspector that was disabled at startup. A running inspector checks both settings before each scan.
       # Migrated indexes remain readable when backfill is disabled. Historical local artifacts that require file relocation remain catalog-backed.
       enabled: false
       interval: 60 # Interval in seconds between manifest index backfill scans while work remains. Empty scans stop the timer; new catalog-backed finished index records wake the inspector.

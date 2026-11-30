@@ -7701,7 +7701,8 @@ Keep the switch disabled during a mixed-binary rollout. Enable it after upgradin
 		Key:          "dataCoord.index.manifestIndexBackfill.enabled",
 		Version:      "3.0.1",
 		DefaultValue: "false",
-		Doc: `Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Takes effect on DataCoord restart and requires effective dataCoord.index.writeSegmentIndexToManifest.
+		Doc: `Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Requires effective dataCoord.index.writeSegmentIndexToManifest.
+Restart DataCoord to start an inspector that was disabled at startup. A running inspector checks both settings before each scan.
 Migrated indexes remain readable when backfill is disabled. Historical local artifacts that require file relocation remain catalog-backed.`,
 		Export: true,
 	}

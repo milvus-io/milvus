@@ -17,8 +17,9 @@ New StorageV3 tasks use manifest publication and path version 2 when
 enabled. The DataCoord inspector migrates historical finished catalog rows
 only when manifest publication is active and
 `dataCoord.index.manifestIndexBackfill.enabled` (default false) is true.
-Both switches are restart-scoped. Interval, batch size and concurrency remain
-refreshable.
+Restart DataCoord after changing either switch. An inspector disabled at
+startup needs a restart to start. A running inspector checks both switches
+before each scan. Interval, batch size and concurrency remain refreshable.
 
 The forward copy protocol below is retained. A successful migration publishes
 the manifest pointer and the SegmentInfo summaries and retires the source
