@@ -8,11 +8,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
 type schedulerTestWALManager struct{ walmanager.Manager }
@@ -32,7 +31,7 @@ func TestSegmentSchedulerClosesBeforeWAL(t *testing.T) {
 	closeWAL := mockey.Mock((*schedulerTestWALManager).Close).To(func(*schedulerTestWALManager) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := s.segmentScheduler.Query(ctx, nil, []segments.Segment{nil}, &querypb.QueryRequest{})
+		_, err := s.segmentScheduler.BeginSQ(ctx, segmentscheduler.SQInput[segmentscheduler.SQMeta]{Payload: segmentscheduler.SQMeta{Operation: "query"}})
 		var cause *viewerror.ViewError
 		require.ErrorAs(t, err, &cause)
 		require.True(t, cause.IsOnShutdown())

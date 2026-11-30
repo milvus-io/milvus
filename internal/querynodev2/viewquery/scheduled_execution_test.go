@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -80,25 +82,31 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 	borrow := mockey.Mock(qnview.BorrowSearchHandle).To(func(qnview.SealedSegmentHandle) func() { borrows.Add(1); return func() { borrows.Add(-1) } }).Build()
 	defer borrow.UnPatch()
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 3, TransformingTimetick: 2}
-	scheduler := segmentscheduler.NewSegmentSQScheduler(705, metrics.QueryNodeSegmentScheduler)
+	scheduler := segmentscheduler.NewSQScheduler(705, metrics.QueryNodeSegmentScheduler)
 	defer scheduler.Close()
 	s := NewSegmentTaskExecutor(scheduler)
 	blockQuery := func(t *testing.T, started chan<- int, release <-chan struct{}) <-chan error {
-		patch := mockey.Mock((*tasks.QueryTask).ExecuteScheduledSegments).To(func(task *tasks.QueryTask, selected []segments.Segment, dispatch segments.SegmentDispatch) error {
-			return dispatch(task.Context(), len(selected), func(ctx context.Context, i int) error {
-				started <- i
-				select {
-				case <-release:
-					return nil
-				case <-ctx.Done():
-					return context.Cause(ctx)
-				}
-			})
+		helper, err := typeutil.CreateSchemaHelper(schema)
+		require.NoError(t, err)
+		plan, err := planparserv2.CreateRetrievePlan(helper, "id>0", nil)
+		require.NoError(t, err)
+		plan.OutputFieldIds = []int64{100, common.TimeStampField}
+		expr, err := proto.Marshal(plan)
+		require.NoError(t, err)
+		var scan func(*tasks.ViewQuery, context.Context, int) error
+		patch := mockey.Mock((*tasks.ViewQuery).Scan).Origin(&scan).To(func(q *tasks.ViewQuery, ctx context.Context, i int) error {
+			started <- i
+			select {
+			case <-release:
+				return scan(q, ctx, i)
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
 		}).Build()
 		t.Cleanup(func() { patch.UnPatch() })
 		done := make(chan error, 1)
 		go func() {
-			_, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: &internalpb.RetrieveRequest{}, MVCC: mvcc}})
+			_, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: &internalpb.RetrieveRequest{CollectionID: 1, SerializedExprPlan: expr, OutputFieldsId: plan.OutputFieldIds, Limit: 2}, MVCC: mvcc}})
 			done <- err
 		}()
 		return done
@@ -121,6 +129,87 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		baseline[i], err = search(t.Context(), float32(i+1), false)
 		require.NoError(t, err)
 	}
+	t.Run("filter only returns per segment counts", func(t *testing.T) {
+		req := schedulertest.FloatANN(t, 1)
+		options := &viewpb.SearchExecutionOptions{FilterOnly: true}
+		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc, Options: options}, {Handle: handles[1], Request: req, MVCC: mvcc, Options: options}})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2}, result.GetSealedSegmentIDsSearched())
+		require.Len(t, result.GetFilterValidCounts(), 2)
+		require.Empty(t, result.SlicedBlob)
+	})
+	t.Run("L1 fetches winning offsets from both segments", func(t *testing.T) {
+		req := schedulertest.FloatANN(t, 1)
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+		req.Topk = 2
+		plan.GetVectorAnns().QueryInfo.Topk = 2
+		plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{{
+			Name: "keep_largest_id", Stage: schemapb.FunctionChainStage_FunctionChainStageL1Rerank,
+			Ops: []*schemapb.FunctionChainOp{
+				{Op: "sort", Inputs: []string{"id"}, Params: map[string]*schemapb.FunctionParamValue{"desc": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}}}},
+				{Op: "limit", Params: map[string]*schemapb.FunctionParamValue{"limit": {Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 1}}}},
+			},
+		}}
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{
+			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
+		})
+		require.NoError(t, err)
+		data := &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(result.SlicedBlob, data))
+		require.Equal(t, []int64{2}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, []int64{2}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
+	refinedSearch := func(t *testing.T) (*internalpb.SearchResults, error) {
+		t.Helper()
+		req := schedulertest.FloatANN(t, 2)
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+		info := plan.GetVectorAnns().GetQueryInfo()
+		info.SearchTopkRatio, info.RefineTopkRatio = 3, 2
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		return s.Search(t.Context(), []qnview.QNSearchSegmentTask{
+			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
+		})
+	}
+	t.Run("refine stage errors preserve View identity", func(t *testing.T) {
+		for _, fail := range []segcore.SearchPreparePhase{segcore.SelectRefineCandidates, segcore.FinishRefineSegment} {
+			failure := viewerror.NewViewInvalidated("segment read interrupted during refine")
+			var phases []segcore.SearchPreparePhase
+			patch := mockey.Mock(segcore.PrepareSearchResultsPhase).To(func(_ context.Context, _ *segcore.SearchPlan, _ unsafe.Pointer, results []*segcore.SearchResult, _, _ []int64, phase segcore.SearchPreparePhase) (int64, error) {
+				phases = append(phases, phase)
+				if phase == segcore.SelectRefineCandidates {
+					require.Len(t, results, 2)
+				} else {
+					require.Len(t, results, 1)
+				}
+				if phase == fail {
+					return 0, failure
+				}
+				return 0, nil
+			}).Build()
+			result, err := refinedSearch(t)
+			patch.UnPatch()
+			require.Nil(t, result)
+			require.Same(t, failure, err)
+			if fail == segcore.SelectRefineCandidates {
+				require.Equal(t, []segcore.SearchPreparePhase{fail}, phases)
+			} else {
+				require.Equal(t, []segcore.SearchPreparePhase{segcore.SelectRefineCandidates, fail}, phases)
+			}
+		}
+	})
+	t.Run("split native refine across two segments", func(t *testing.T) {
+		result, err := refinedSearch(t)
+		require.NoError(t, err)
+		got, want := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(result.SlicedBlob, got))
+		require.NoError(t, proto.Unmarshal(baseline[1].SlicedBlob, want))
+		require.True(t, proto.Equal(want, got))
+	})
 	t.Run("one combined scan for each physical segment", func(t *testing.T) {
 		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		var scans atomic.Int64
@@ -213,12 +302,12 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		go func() { _, err := search(t.Context(), 2, true); b <- err }()
 		awaitDepth(t, 4)
 		close(release)
-		require.NoError(t, receive(t, block))
 		receive(t, started)
 		cancel()
 		require.ErrorIs(t, receive(t, a), context.Canceled)
 		require.EqualValues(t, 2, borrows.Load())
 		close(gate)
+		require.NoError(t, receive(t, block))
 		require.NoError(t, receive(t, b))
 		require.Zero(t, borrows.Load())
 	})

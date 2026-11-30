@@ -110,7 +110,7 @@ type QueryNode struct {
 
 	// internal components
 	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
-	queryViewHandler    atomic.Pointer[qnview.QNQueryViewHandler]
+	queryViewServices   atomic.Pointer[queryViewServices]
 	manager             *segments.Manager
 	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
 	clusterManager      cluster.Manager
@@ -552,22 +552,24 @@ func (node *QueryNode) Stop() error {
 		if !canMigrate {
 			cancelMigration()
 		}
-		handler := node.queryViewHandler.Load()
+		views := node.queryViewServices.Load()
 		viewMigrationCtx, finishViews := context.WithCancel(migrationCtx)
 		var queryViews sync.WaitGroup
-		if handler == nil {
+		if views == nil {
 			finishViews()
 		} else {
 			// Share the migration deadline with the legacy path. The handler owns
 			// preparation rejection, migration waiting, and physical resource drain.
 			queryViews.Go(func() {
 				defer finishViews()
-				if err := handler.Close(migrationCtx); err != nil {
+				if err := views.handler.Close(migrationCtx); err != nil {
 					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
 					// Cancellation ends migration, not native ownership. Join the
 					// same cleanup before allowing segcore to be destroyed.
-					_ = handler.Close(context.WithoutCancel(node.ctx))
+					_ = views.handler.Close(context.WithoutCancel(node.ctx))
 				}
+				// Ready views can still submit reads until migration and local drain finish.
+				views.scheduler.Close()
 			})
 		}
 		if err != nil {

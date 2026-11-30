@@ -1,3 +1,5 @@
+//go:build test && dynamic
+
 package viewquery
 
 import (
@@ -6,16 +8,17 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
 // NewSegmentTaskExecutor adapts the provider's pinned reads to the node's scheduler.
-func NewSegmentTaskExecutor(scheduler *segmentscheduler.SegmentSQScheduler) SegmentTaskExecutor {
+func NewSegmentTaskExecutor(scheduler *segmentscheduler.SQScheduler) SegmentTaskExecutor {
 	return &scheduledExecutor{scheduler: scheduler}
 }
 
 type scheduledExecutor struct {
-	scheduler *segmentscheduler.SegmentSQScheduler
+	scheduler *segmentscheduler.SQScheduler
 }
 
 func (e *scheduledExecutor) Search(ctx context.Context, selection []snview.SNSearchSegmentTask) (*internalpb.SearchResults, error) {
@@ -30,13 +33,21 @@ func (e *scheduledExecutor) Search(ctx context.Context, selection []snview.SNSea
 	if err != nil {
 		return nil, err
 	}
-	return e.scheduler.Search(ctx, coll, segs, req, first.MVCC, func(i int) segmentscheduler.SearchPin {
-		h := handles[i]
-		if pinned, ok := h.(snview.BorrowableGrowingSegmentHandle); ok {
-			return segmentscheduler.NewSearchPin(pinned.SearchIdentity(), pinned.Borrow)
+	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	var releases []func()
+	for i, h := range handles {
+		items[i].Segment = segs[i]
+		if pin, ok := h.(snview.BorrowableGrowingSegmentHandle); ok {
+			items[i].ReadIdentity = pin.SearchIdentity()
+			releases = append(releases, pin.Borrow())
 		}
-		return segmentscheduler.SearchPin{}
+	}
+	reads := segmentscheduler.NewPinnedSegments(coll, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, func() {
+		for _, release := range releases {
+			release()
+		}
 	})
+	return viewquerytest.Search(ctx, e.scheduler, reads, req, first.MVCC)
 }
 
 func (e *scheduledExecutor) Query(ctx context.Context, selection []snview.SNQuerySegmentTask) (*internalpb.RetrieveResults, error) {
@@ -47,5 +58,10 @@ func (e *scheduledExecutor) Query(ctx context.Context, selection []snview.SNQuer
 	if err != nil {
 		return nil, err
 	}
-	return e.scheduler.Query(ctx, coll, segs, req)
+	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	for i, seg := range segs {
+		items[i].Segment = seg
+	}
+	reads := segmentscheduler.NewPinnedSegments(coll, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, nil)
+	return viewquerytest.Query(ctx, e.scheduler, reads, req, first.MVCC)
 }

@@ -69,8 +69,6 @@ func TestLazyQNSegmentManagerNilCallbacksUseNodeScheduler(t *testing.T) {
 func TestRegisterQueryViewServers(t *testing.T) {
 	server := &Server{grpcServer: grpc.NewServer()}
 	server.registerQueryViewServers()
-	require.NotNil(t, server.closeSegmentScheduler)
-	t.Cleanup(server.closeSegmentScheduler)
 	t.Cleanup(server.grpcServer.Stop)
 
 	services := server.grpcServer.GetServiceInfo()

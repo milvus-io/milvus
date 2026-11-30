@@ -33,7 +33,7 @@ func TestStatisticsUsesPinnedReadStateAndPartitionScope(t *testing.T) {
 		h.ApplyViews([]handler.ApplyView{{View: view, OnReport: rc.onReport}})
 		acquired, _ := mgr.getAcquired(view.QueryViewKey())
 		acquired.OnReady(map[int64][]int64{10: {1000, 1001}, 20: {2000}})
-		server := viewquery.NewServer(h, nil)
+		server := viewquery.NewFramework(h, nil, nil)
 		response, err := server.StatisticsOnView(t.Context(), &viewpb.StatisticsOnViewRequest{
 			ShardId: view.ShardID().IntoProto(), Version: view.QueryViewKey().QueryViewVersion.IntoProto(),
 			Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 99}, PartitionIds: []int64{10},
@@ -62,5 +62,42 @@ func TestStatisticsUsesPinnedReadStateAndPartitionScope(t *testing.T) {
 		// The server interceptor projects the logic error before the client decodes it.
 		wireErr := viewerror.NewGRPCStatusFromError(err).Err()
 		require.True(t, viewerror.AsViewError(viewerror.ConvertViewError("StatisticsOnView", wireErr)).IsRetryable())
+	})
+}
+
+func TestPinnedSealedSegmentsReleaseOnFailure(t *testing.T) {
+	mockey.PatchConvey("release the view once on every failed acquisition", t, func() {
+		released := 0
+		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{}, View: &viewpb.QueryViewOfQueryNode{}, Release: func() { released++ }}
+		mockey.Mock((*QNQueryViewHandler).AcquireReadyView).Return(lease, nil).Build()
+		manager := newMockSegmentManager()
+		handler := NewQNQueryViewHandler(manager)
+		version := int32(1)
+		scope := viewquery.ReadScope{SchemaVersion: &version}
+		_, err := handler.Acquire(t.Context(), scope)
+		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+		require.Equal(t, 1, released)
+		require.False(t, manager.waitCalled)
+
+		scope.SchemaVersion = nil
+		manager.waitErr = context.DeadlineExceeded
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorIs(t, err, manager.waitErr)
+		require.Equal(t, 2, released)
+
+		manager.waitErr = nil
+		manager.queryErr = context.Canceled
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorIs(t, err, manager.queryErr)
+		require.Equal(t, 3, released)
+
+		manager.queryErr = nil
+		first, second := &mockSealedSegmentHandle{id: 10}, &mockSealedSegmentHandle{id: 20}
+		manager.queryHandles = []SealedSegmentHandle{first, second}
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorContains(t, err, "segment 10 is not readable")
+		require.Equal(t, 1, first.releaseCount)
+		require.Equal(t, 1, second.releaseCount)
+		require.Equal(t, 4, released)
 	})
 }

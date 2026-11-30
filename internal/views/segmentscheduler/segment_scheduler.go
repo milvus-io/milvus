@@ -6,21 +6,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// SegmentSQScheduler is shared by Search and Query on one QueryNode or StreamingNode. Queue
+// SQScheduler is shared by Search and Query on one QueryNode or StreamingNode. Queue
 // entries are logical segment reads; a slot runs one physical segment.
-type SegmentSQScheduler struct {
+type SQScheduler struct {
 	mu       sync.Mutex
 	changed  *sync.Cond
 	queue    pendingQueue
 	requests map[*sqRequest]struct{}
+	handles  map[*SQHandle]struct{}
 	pool     segmentExecutionPool
 	canceled chan *sqRequest
 	stop     chan struct{}
@@ -41,30 +40,42 @@ type sqRequest struct {
 	done              chan struct{}
 	err               error
 	search            *scheduledSearch
-	run               func(context.Context, segments.SegmentDispatch) error
-	result            *internalpb.SearchResults
-	gpu               bool
-	op                string
+	bind              func([]*sqRequest) physicalStage
+	observation       SQObservation
+	release           func()
+	subscribers       map[*subscription]struct{}
+	stopCancel        func() bool
+	timer             *time.Timer
+
+	gpu bool
+	op  string
+}
+
+// bind is called while freezing a batch. It only binds ready inputs and
+// resource references. All computation happens after dequeue in visit.
+type physicalStage struct {
+	visit   func(context.Context, int) error
+	release func()
 }
 
 type executionGroup struct {
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	members   []*sqRequest
-	started   []bool
-	remaining sync.WaitGroup
-	ready     chan struct{}
-	visit     func(context.Context, int) error
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	members []*sqRequest
+	physicalStage
+	starts []time.Time
+	active int
 }
 
-func NewSegmentSQScheduler(serverID int64, observers *metrics.SegmentSchedulerMetrics) *SegmentSQScheduler {
-	return newSegmentSQScheduler(serverID, &fifoPendingQueue{}, observers)
+func NewSQScheduler(serverID int64, observers *metrics.SegmentSchedulerMetrics) *SQScheduler {
+	return newSQScheduler(serverID, &fifoPendingQueue{}, observers)
 }
 
-func newSegmentSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SegmentSchedulerMetrics) *SegmentSQScheduler {
-	s := &SegmentSQScheduler{
+func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SegmentSchedulerMetrics) *SQScheduler {
+	s := &SQScheduler{
 		queue:    queue,
 		requests: make(map[*sqRequest]struct{}),
+		handles:  make(map[*SQHandle]struct{}),
 		canceled: make(chan *sqRequest),
 		stop:     make(chan struct{}),
 		serverID: serverID,
@@ -78,16 +89,16 @@ func newSegmentSQScheduler(serverID int64, queue pendingQueue, observers *metric
 }
 
 // The gRPC server can start before QN has registered its session.
-func (s *SegmentSQScheduler) nodeID() int64 {
+func (s *SQScheduler) nodeID() int64 {
 	if s.serverID != 0 {
 		return s.serverID
 	}
 	return paramtable.GetNodeID()
 }
 
-func (s *SegmentSQScheduler) nodeLabel() string { return strconv.FormatInt(s.nodeID(), 10) }
+func (s *SQScheduler) nodeLabel() string { return strconv.FormatInt(s.nodeID(), 10) }
 
-func (s *SegmentSQScheduler) cancelLoop() {
+func (s *SQScheduler) cancelLoop() {
 	defer s.wg.Done()
 	for {
 		select {
@@ -102,7 +113,7 @@ func (s *SegmentSQScheduler) cancelLoop() {
 }
 
 // All state transitions below except native execution happen with mu held.
-func (s *SegmentSQScheduler) checkExpired(r *sqRequest, now time.Time) {
+func (s *SQScheduler) checkExpired(r *sqRequest, now time.Time) {
 	if r.err != nil {
 		return
 	}
@@ -139,40 +150,31 @@ func queueDeadline(ctx context.Context, now time.Time) time.Time {
 	return now.Add(limit)
 }
 
-// enqueue waits through result conversion; the RPC retains its pinned owner
-// until this returns. Merged execution borrows its own representative handles.
-func (s *SegmentSQScheduler) enqueue(r *sqRequest) error {
+func (s *SQScheduler) submit(r *sqRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r.enqueued = time.Now()
 	if !r.continuation {
 		r.expires = queueDeadline(r.ctx, r.enqueued)
 	}
 	r.done = make(chan struct{})
-	s.mu.Lock()
 	if s.closed {
-		s.mu.Unlock()
 		s.observeExit(r, len(r.entries), "shutdown")
 		return viewerror.NewOnShutdownError("QueryView scheduler is closing")
 	}
 	if err := context.Cause(r.ctx); err != nil {
-		s.mu.Unlock()
-		s.observeExit(r, len(r.entries), queueOutcome(r.ctx.Err()))
+		s.observeExit(r, len(r.entries), queueOutcome(err))
 		return err
 	}
 	if r.continuation {
 		s.queue.push(r.entries)
-	} else if !r.expires.IsZero() && !time.Now().Before(r.expires) {
-		s.mu.Unlock()
-		s.observeExit(r, len(r.entries), "budget_exhausted")
-		return exhaustedBudget()
 	} else if err := s.queue.pushBatch(r.entries); err != nil {
-		s.mu.Unlock()
 		s.observeExit(r, len(r.entries), "rejected")
 		return err
 	}
 	r.pending = len(r.entries)
 	s.requests[r] = struct{}{}
 	s.observeDepth()
-	s.changed.Signal()
-	s.mu.Unlock()
 	notify := func() {
 		select {
 		case s.canceled <- r:
@@ -180,20 +182,22 @@ func (s *SegmentSQScheduler) enqueue(r *sqRequest) error {
 		case <-r.done:
 		}
 	}
-	stop := context.AfterFunc(r.ctx, notify)
-	defer stop()
+	r.stopCancel = context.AfterFunc(r.ctx, notify)
 	if !r.expires.IsZero() {
-		timer := time.AfterFunc(time.Until(r.expires), notify)
-		defer timer.Stop()
+		r.timer = time.AfterFunc(time.Until(r.expires), notify)
 	}
-	<-r.done
-	return r.err
+	if r.pending == 0 {
+		s.finish(r)
+	}
+	s.changed.Signal()
+	return nil
 }
 
-func (s *SegmentSQScheduler) removePending(r *sqRequest, outcome string) {
+func (s *SQScheduler) removePending(r *sqRequest, outcome string) {
 	count := 0
 	for _, task := range r.entries {
 		if s.queue.remove(task) {
+			task.timing.exit = time.Now()
 			count++
 		}
 	}
@@ -202,15 +206,25 @@ func (s *SegmentSQScheduler) removePending(r *sqRequest, outcome string) {
 	s.observeDepth()
 }
 
-func (s *SegmentSQScheduler) finish(r *sqRequest) {
+func (s *SQScheduler) finish(r *sqRequest) {
 	if _, ok := s.requests[r]; ok {
 		delete(s.requests, r)
+		r.stopCancel()
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		for sub := range r.subscribers {
+			s.publish(r, sub, r.err)
+		}
+		if r.release != nil {
+			r.release()
+		}
 		s.observeCompletion(r)
 		close(r.done)
 	}
 }
 
-func (s *SegmentSQScheduler) abort(r *sqRequest, err error) {
+func (s *SQScheduler) abort(r *sqRequest, err error) {
 	if _, ok := s.requests[r]; !ok || r.err != nil {
 		return
 	}
@@ -227,6 +241,13 @@ func (s *SegmentSQScheduler) abort(r *sqRequest, err error) {
 		return
 	}
 	if len(g.members) > 1 {
+		// A merged stage owns the representative's inputs independently.
+		now := time.Now()
+		for _, start := range g.starts {
+			if !start.IsZero() {
+				r.observation.ExecutionDuration += now.Sub(start)
+			}
+		}
 		s.finish(r)
 		for _, member := range g.members {
 			if member.err == nil {
@@ -235,19 +256,12 @@ func (s *SegmentSQScheduler) abort(r *sqRequest, err error) {
 		}
 	}
 	g.cancel(err)
-	g.skipUnstarted()
-}
-
-func (g *executionGroup) skipUnstarted() {
-	for i, started := range g.started {
-		if !started {
-			g.started[i] = true
-			g.remaining.Done()
-		}
+	if g.active == 0 {
+		s.completeGroup(g)
 	}
 }
 
-func (s *SegmentSQScheduler) dispatchLoop() {
+func (s *SQScheduler) dispatchLoop() {
 	defer s.wg.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,11 +280,10 @@ func (s *SegmentSQScheduler) dispatchLoop() {
 		g := r.group
 		if g == nil {
 			g = s.freeze(head, now)
-			now = time.Now()
 		}
 		for _, member := range g.members {
-			s.checkExpired(member, now)
 			if s.queue.remove(member.entries[head.index]) {
+				member.entries[head.index].timing.exit = time.Now()
 				member.pending--
 				s.observeExit(member, 1, "dispatched")
 			}
@@ -279,35 +292,18 @@ func (s *SegmentSQScheduler) dispatchLoop() {
 		if g.ctx.Err() != nil {
 			continue
 		}
-		g.started[head.index] = true
+		g.active++
 		s.pool.acquire(r.gpu)
 		s.observeActive()
+		s.wg.Add(1)
 		go s.executeSegment(g, head)
 	}
 }
 
-func (s *SegmentSQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup {
+func (s *SQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup {
 	r := head.request
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
-	if !r.continuation {
-		ctx = segments.WithSegmentContinuation(ctx, func(ctx context.Context, count int, visit func(context.Context, int) error) error {
-			if count == 0 {
-				return nil
-			}
-			stage := newSQRequest(ctx, r.op+"_reduce", count)
-			stage.continuation = true
-			stage.gpu = r.gpu
-			stage.run = func(ctx context.Context, dispatch segments.SegmentDispatch) error { return dispatch(ctx, count, visit) }
-			return s.enqueue(stage)
-		})
-	}
-	g := &executionGroup{
-		ctx:     ctx,
-		cancel:  cancel,
-		members: []*sqRequest{r},
-		ready:   make(chan struct{}),
-		started: make([]bool, len(r.entries)),
-	}
+	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*sqRequest{r}, starts: make([]time.Time, len(r.entries))}
 	if r.search != nil && r.search.compat != nil {
 		cfg := &paramtable.Get().QueryNodeCfg
 		nq := r.search.req.GetReq().GetNq()
@@ -326,33 +322,38 @@ func (s *SegmentSQScheduler) freeze(head *SegmentSQTask, now time.Time) *executi
 	for _, member := range g.members {
 		member.group = g
 	}
-	var unpin []func()
-	if len(g.members) > 1 {
-		for _, task := range r.entries {
-			unpin = append(unpin, task.borrow())
-		}
-	}
-	g.remaining.Add(len(g.started))
-	s.wg.Add(1)
-	go s.runGroup(g, unpin)
+	g.physicalStage = r.bind(g.members)
 	return g
 }
 
-func (s *SegmentSQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
-	select {
-	case <-g.ready:
-	case <-g.ctx.Done():
-	}
+func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
+	defer s.wg.Done()
+	s.mu.Lock()
 	start := time.Now()
+	g.starts[task.index] = start
+	for _, member := range g.members {
+		member.entries[task.index].timing.start = start
+	}
+	s.mu.Unlock()
 	err := context.Cause(g.ctx)
 	if err == nil {
 		err = g.visit(g.ctx, task.index)
 	}
+	elapsed := time.Since(start)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, member := range g.members {
+		member.entries[task.index].timing.end = start.Add(elapsed)
+	}
+	g.starts[task.index] = time.Time{}
+	g.active--
+	for _, r := range g.members {
+		if _, live := s.requests[r]; live {
+			r.observation.ExecutionDuration += elapsed
+		}
+	}
 	if err != nil && g.ctx.Err() == nil {
 		g.cancel(err)
-		g.skipUnstarted()
 		for _, member := range g.members {
 			s.removePending(member, "sibling_failed")
 		}
@@ -360,67 +361,57 @@ func (s *SegmentSQScheduler) executeSegment(g *executionGroup, task *SegmentSQTa
 	s.observeExecution(task.request.op, start)
 	s.pool.release(task.request.gpu)
 	s.observeActive()
-	g.remaining.Done()
-	s.changed.Signal()
-}
-
-func (g *executionGroup) scan(_ context.Context, _ int, visit func(context.Context, int) error) error {
-	g.visit = visit
-	close(g.ready)
-	g.remaining.Wait()
-	return context.Cause(g.ctx)
-}
-
-func (s *SegmentSQScheduler) runGroup(g *executionGroup, unpin []func()) {
-	defer s.wg.Done()
-	owner := g.members[0]
-	var err error
-	if owner.search != nil {
-		err = s.runSearch(g)
-	} else {
-		err = owner.run(g.ctx, g.scan)
-	}
-	s.mu.Lock()
-	if err != nil && g.ctx.Err() == nil {
-		g.cancel(err)
-		g.skipUnstarted()
+	if g.active == 0 {
+		pending := false
 		for _, r := range g.members {
-			s.removePending(r, "sibling_failed")
+			pending = pending || r.pending > 0
+		}
+		if !pending {
+			s.completeGroup(g)
 		}
 	}
-	s.mu.Unlock()
-	g.remaining.Wait()
-	for _, release := range unpin {
-		release()
+	s.changed.Broadcast()
+}
+
+func (s *SQScheduler) completeGroup(g *executionGroup) {
+	if g.release != nil {
+		g.release()
+		g.release = nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, r := range g.members {
+		if _, live := s.requests[r]; !live {
+			continue
+		}
 		if r.err == nil {
 			r.err = context.Cause(r.ctx)
-			if r.err == nil {
-				r.err = context.Cause(g.ctx)
-			}
-			if r.err == nil {
-				r.err = err
-			}
+		}
+		if r.err == nil {
+			r.err = context.Cause(g.ctx)
 		}
 		s.finish(r)
 	}
 	g.cancel(nil)
-	s.changed.Broadcast()
 }
 
-func (s *SegmentSQScheduler) Close() {
+func (s *SQScheduler) Close() {
 	s.mu.Lock()
+	var handles []*SQHandle
 	if !s.closed {
 		s.closed = true
 		close(s.stop)
+		cause := viewerror.NewOnShutdownError("QueryView scheduler is closing")
+		for h := range s.handles {
+			h.cancel(cause)
+			handles = append(handles, h)
+		}
 		for r := range s.requests {
-			s.abort(r, viewerror.NewOnShutdownError("QueryView scheduler is closing"))
+			s.abort(r, cause)
 		}
 		s.changed.Broadcast()
 	}
 	s.mu.Unlock()
+	for _, h := range handles {
+		h.Close()
+	}
 	s.wg.Wait()
 }

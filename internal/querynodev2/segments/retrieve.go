@@ -91,64 +91,13 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 		opt(&o)
 	}
 
-	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, len(segments), plan.ShouldIgnoreNonPk()))
-	// A local, not a field on the shared plan type: nothing outside this
-	// function reads it, and it is never passed to C.
-	useArrow := shouldUseArrowTransport(req, plan, o.forceArrow)
-
-	label := metrics.SealedSegmentLabel
-	if segType == commonpb.SegmentState_Growing {
-		label = metrics.GrowingSegmentLabel
-	}
-
-	retriever := func(ctx context.Context, s Segment) error {
-		tr := timerecord.NewTimeRecorder("retrieveOnSegments")
-		var (
-			result *segcorepb.RetrieveResults
-			record arrow.Record
-			err    error
-		)
-		if useArrow {
-			result, record, err = s.RetrieveArrow(ctx, plan)
-		} else {
-			result, err = s.Retrieve(ctx, plan)
+	read := NewSegmentRetriever(req, plan, len(segments), segType, o.forceArrow)
+	retriever := func(ctx context.Context, seg Segment) error {
+		result, err := read(ctx, seg)
+		if err == nil {
+			resultCh <- result
 		}
-		if err != nil {
-			return err
-		}
-
-		if mlog.LevelEnabled(mlog.DebugLevel) && req.GetReq().GetIsCount() {
-			// A segment may legitimately return an empty count result (no
-			// field data or a 0-row scalar array), e.g. a segment with no
-			// rows matching the filter during rollout. Skip the comparison
-			// log in that case.
-			if countRet, ok := getCountRet(result); ok {
-				allRetrieveCount := result.AllRetrieveCount
-				if allRetrieveCount != countRet {
-					mlog.Debug(ctx, "count segment done with delete",
-						mlog.Uint64("mvcc", req.GetReq().GetMvccTimestamp()),
-						mlog.String("channel", s.LoadInfo().GetInsertChannel()),
-						mlog.FieldSegmentID(s.ID()),
-						mlog.Int64("allRetrieveCount", allRetrieveCount),
-						mlog.Int64("countRet", countRet))
-				} else {
-					mlog.Debug(ctx, "count segment done",
-						mlog.Uint64("mvcc", req.GetReq().GetMvccTimestamp()),
-						mlog.String("channel", s.LoadInfo().GetInsertChannel()),
-						mlog.FieldSegmentID(s.ID()),
-						mlog.Int64("allRetrieveCount", allRetrieveCount),
-						mlog.Int64("countRet", countRet))
-				}
-			}
-		}
-		resultCh <- RetrieveSegmentResult{
-			Result:  result,
-			Segment: s,
-			Record:  record,
-		}
-		metrics.QueryNodeSQSegmentLatency.WithLabelValues(paramtable.GetStringNodeID(),
-			contextutil.GetQueryLabel(ctx), label).Observe(float64(tr.ElapseSpan().Microseconds()) / 1000.0)
-		return nil
+		return err
 	}
 
 	var err error
@@ -176,6 +125,75 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 		return nil, err
 	}
 	return results, nil
+}
+
+// NewSegmentRetriever prepares the shared plan against the entire selection.
+func NewSegmentRetriever(req *querypb.QueryRequest, plan *RetrievePlan, count int, segType SegmentType, forceArrow bool) func(context.Context, Segment) (RetrieveSegmentResult, error) {
+	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))
+	// A local, not a field on the shared plan type: nothing outside this
+	// function reads it, and it is never passed to C.
+	useArrow := shouldUseArrowTransport(req, plan, forceArrow)
+
+	label := metrics.SealedSegmentLabel
+	if segType == commonpb.SegmentState_Growing {
+		label = metrics.GrowingSegmentLabel
+	}
+
+	return func(ctx context.Context, s Segment) (RetrieveSegmentResult, error) {
+		tr := timerecord.NewTimeRecorder("retrieveOnSegments")
+		var (
+			result *segcorepb.RetrieveResults
+			record arrow.Record
+			err    error
+		)
+		if useArrow {
+			result, record, err = s.RetrieveArrow(ctx, plan)
+		} else {
+			result, err = s.Retrieve(ctx, plan)
+		}
+		if err != nil {
+			return RetrieveSegmentResult{}, err
+		}
+
+		if mlog.LevelEnabled(mlog.DebugLevel) && req.GetReq().GetIsCount() {
+			// A segment may legitimately return an empty count result (no
+			// field data or a 0-row scalar array), e.g. a segment with no
+			// rows matching the filter during rollout. Skip the comparison
+			// log in that case.
+			if countRet, ok := getCountRet(result); ok {
+				allRetrieveCount := result.AllRetrieveCount
+				if allRetrieveCount != countRet {
+					mlog.Debug(ctx, "count segment done with delete",
+						mlog.Uint64("mvcc", req.GetReq().GetMvccTimestamp()),
+						mlog.String("channel", s.LoadInfo().GetInsertChannel()),
+						mlog.FieldSegmentID(s.ID()),
+						mlog.Int64("allRetrieveCount", allRetrieveCount),
+						mlog.Int64("countRet", countRet))
+				} else {
+					mlog.Debug(ctx, "count segment done",
+						mlog.Uint64("mvcc", req.GetReq().GetMvccTimestamp()),
+						mlog.String("channel", s.LoadInfo().GetInsertChannel()),
+						mlog.FieldSegmentID(s.ID()),
+						mlog.Int64("allRetrieveCount", allRetrieveCount),
+						mlog.Int64("countRet", countRet))
+				}
+			}
+		}
+		res := RetrieveSegmentResult{
+			Result:  result,
+			Segment: s,
+			Record:  record,
+		}
+		metrics.QueryNodeSQSegmentLatency.WithLabelValues(paramtable.GetStringNodeID(),
+			contextutil.GetQueryLabel(ctx), label).Observe(float64(tr.ElapseSpan().Microseconds()) / 1000.0)
+		return res, nil
+	}
+}
+
+// RetrievePinned visits one exact read, preserving lazy load and retry semantics.
+func RetrievePinned(ctx context.Context, seg Segment, read func(context.Context, Segment) (RetrieveSegmentResult, error)) (res RetrieveSegmentResult, err error) {
+	err = doOnSegment(ctx, nil, seg, func(ctx context.Context, s Segment) error { var e error; res, e = read(ctx, s); return e })
+	return
 }
 
 // getCountRet extracts the count(*) value from a per-segment retrieve result.

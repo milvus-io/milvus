@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/service"
-	snviewquery "github.com/milvus-io/milvus/internal/streamingnode/server/viewquery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
@@ -18,7 +17,9 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -41,7 +42,7 @@ type Server struct {
 
 	// basic component instances.
 	walManager       walmanager.Manager
-	segmentScheduler *segmentscheduler.SegmentSQScheduler
+	segmentScheduler *segmentscheduler.SQScheduler
 }
 
 // Init initializes the streamingnode server.
@@ -108,10 +109,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
-	s.segmentScheduler = segmentscheduler.NewSegmentSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
-	viewpb.RegisterViewQueryServiceServer(grpcServer, snview.NewPChannelViewQueryServer(
-		s.walManager,
-		snviewquery.NewScheduler(snviewquery.NewSegmentTaskExecutor(s.segmentScheduler)),
-	))
+	s.segmentScheduler = segmentscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
+	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.segmentScheduler))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

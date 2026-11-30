@@ -1,0 +1,384 @@
+package tasks
+
+import (
+	"context"
+
+	"github.com/apache/arrow/go/v17/arrow"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// ViewSearchPart retains a segment's native result and the plan needed for
+// its later offset reads, including across a QueryView replacement.
+type ViewSearchPart struct {
+	task    *SearchTask
+	request *segcore.SearchRequest
+	chains  *preparedQueryNodeFunctionChains
+	result  *segments.SearchResult
+	frame   *chain.DataFrame
+	count   int64
+	segment segments.Segment
+}
+
+func (p *ViewSearchPart) Release() {
+	if p.frame != nil {
+		p.frame.Release()
+	}
+	if p.result != nil {
+		p.result.Release()
+	}
+	if p.request != nil {
+		p.request.Delete()
+	}
+}
+
+func (t *SearchTask) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQueryNodeFunctionChains, error) {
+	if err := t.combinePlaceHolderGroups(); err != nil {
+		return nil, nil, err
+	}
+	req, err := t.collection.NewSearchRequest(t.req, t.placeholderGroup)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Plan().SetTakeForOutputAllowed(requestAllowsTakeForOutput(searchTakeForOutputResultCount(t.nq, t.topk, req.Plan().GetGroupSize())))
+	var prepared *preparedQueryNodeFunctionChains
+	if !req.FilterOnly() {
+		prepared, err = prepareQueryNodeFunctionChains(t.req.GetReq().GetSerializedExprPlan(), t.collection.Schema())
+		if err != nil {
+			req.Delete()
+			return nil, nil, err
+		}
+	}
+	return req, prepared, nil
+}
+
+func (p *ViewSearchPart) Scan(ctx context.Context, collection *segments.Collection, selected []segments.Segment, requests []*querypb.SearchRequest, nodeID int64, deferExport bool) error {
+	p.segment = selected[0]
+	for i, req := range requests {
+		t := NewSearchTask(ctx, collection, nil, req, nodeID)
+		t.scheduleSpan.End()
+		if i == 0 {
+			p.task = t
+		} else {
+			p.task.absorb(t)
+		}
+	}
+	var err error
+	p.request, p.chains, err = p.task.prepareSegmentSearch()
+	if err != nil {
+		return err
+	}
+	results, err := segments.SearchSelectedSegments(ctx, p.request, selected)
+	if err != nil {
+		return err
+	}
+	p.result = results[0]
+	if p.request.FilterOnly() || deferExport {
+		return nil
+	}
+	p.count, err = prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.PrepareAll)
+	if err != nil {
+		return err
+	}
+	return p.export(ctx)
+}
+
+func prepareViewCandidates(ctx context.Context, parts []*ViewSearchPart, phase segcore.SearchPreparePhase) (int64, error) {
+	p := parts[0]
+	results := make([]*segments.SearchResult, len(parts))
+	for i, part := range parts {
+		results[i] = part.result
+	}
+	return segcore.PrepareSearchResultsPhase(ctx, p.request.Plan(), p.request.PlaceholderGroup(), results, p.task.originNqs, p.task.originTopks, phase)
+}
+
+func SelectViewRefineCandidates(ctx context.Context, parts []*ViewSearchPart) error {
+	count, err := prepareViewCandidates(ctx, parts, segcore.SelectRefineCandidates)
+	if err == nil {
+		parts[0].count = count
+	}
+	return err
+}
+
+func (p *ViewSearchPart) Refine(ctx context.Context) error {
+	if _, err := prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.FinishRefineSegment); err != nil {
+		return err
+	}
+	return p.export(ctx)
+}
+
+func (p *ViewSearchPart) export(ctx context.Context) error {
+	p.task.ctx = ctx
+	var inputs *chain.DataFrameInputPlan
+	if p.chains.l0 != nil {
+		inputs = p.chains.l0.inputPlan
+	}
+	results := []*segments.SearchResult{p.result}
+	frames, err := p.task.exportSearchResultsAsArrow(results, p.request.Plan(), inputs)
+	if err != nil {
+		return err
+	}
+	err = p.task.applyL0Rerank(frames, p.chains.l0, []segments.Segment{p.segment}, p.request)
+	p.frame = frames[0]
+	return err
+}
+
+// ViewSearchHits keeps the global output position of each selected offset.
+// Each physical segment is read by at most one worker in the fetch phase.
+type ViewSearchHits struct {
+	parts           []*ViewSearchPart
+	outputs         []*schemapb.SearchResultData
+	rows            [][]viewHit
+	fields          [][]*schemapb.FieldData
+	segments        []int
+	relatedDataSize int64
+	count           int64
+	l1              *viewL1Inputs
+}
+type viewHit struct {
+	member, row int
+	offset      int64
+}
+
+// ViewFilterResult assembles the segment counts while the scan stage still owns its reads.
+func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
+	out := &internalpb.SearchResults{
+		Status: merr.Success(), CostAggregation: &internalpb.CostAggregation{},
+		SealedSegmentIDsSearched: make([]int64, len(parts)), FilterValidCounts: make([]int64, len(parts)),
+	}
+	var remote int64
+	for i, p := range parts {
+		out.SealedSegmentIDsSearched[i] = p.segment.ID()
+		out.FilterValidCounts[i] = p.result.ValidCount()
+		out.FeatureBits |= p.request.FeatureBits()
+		remote += p.result.GetMetadata().StorageCost.ScannedRemoteBytes
+		out.CostAggregation.TotalRelatedDataSize += segments.GetSegmentRelatedDataSize(p.segment)
+	}
+	out.FeatureBits |= segments.ColdReadFeatureBit(remote)
+	out.CostAggregation.ServiceTime = parts[0].task.tr.ElapseSpan().Milliseconds()
+	return out
+}
+
+func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearchHits, error) {
+	p := parts[0]
+	t := p.task
+	t.ctx = ctx
+	hits := &ViewSearchHits{parts: parts, outputs: make([]*schemapb.SearchResultData, len(t.originNqs)), rows: make([][]viewHit, len(parts)), fields: make([][]*schemapb.FieldData, len(parts))}
+	frames := make([]*chain.DataFrame, len(parts))
+	results := make([]*segments.SearchResult, len(parts))
+	var count int64
+	for i, part := range parts {
+		frames[i], results[i] = part.frame, part.result
+		hits.relatedDataSize += segments.GetSegmentRelatedDataSize(part.segment)
+		count += part.count
+	}
+	groupBy := resolveGroupByOptions(frames, results)
+	hits.count = count
+	nqOffset := 0
+	for i, nq := range t.originNqs {
+		// Compatible requests share topK, and each NQ is independent.
+		reduced, err := t.executeGoReduce(frames, t.originTopks[i], groupBy, nqOffset, int(nq))
+		if err != nil {
+			return nil, err
+		}
+		nqOffset += int(nq)
+		if p.chains.l1 != nil {
+			// Search plans with function chains execute independently of NQ batching.
+			l1, err := newViewL1Inputs(reduced, p.chains.l1.inputPlan, len(parts))
+			if err != nil {
+				reduced.DF.Release()
+				return nil, err
+			}
+			hits.l1 = l1
+		} else if err := hits.storeOutput(i, reduced); err != nil {
+			return nil, err
+		}
+	}
+	return hits, nil
+}
+
+func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
+	p := hits.parts[0]
+	t := p.task
+	out, err := t.marshalReducedResult(i, reduced, hits.count)
+	if reduced.DF != nil {
+		reduced.DF.Release()
+	}
+	if err != nil {
+		return err
+	}
+	hits.outputs[i] = out
+	if p.request.Plan().HasTargetEntries() {
+		row := 0
+		for _, perNQ := range reduced.Sources {
+			for _, src := range perNQ {
+				if len(hits.rows[src.InputIdx]) == 0 {
+					hits.segments = append(hits.segments, src.InputIdx)
+				}
+				hits.rows[src.InputIdx] = append(hits.rows[src.InputIdx], viewHit{member: i, row: row, offset: src.SegOffset})
+				row++
+			}
+		}
+	}
+	return nil
+}
+
+type viewL1Inputs struct {
+	reduced *mergeResult
+	plan    []byte
+	offsets [][]int64
+	active  []int
+	order   queryutil.ArrowSelection
+}
+
+func newViewL1Inputs(reduced *mergeResult, plan *chain.DataFrameInputPlan, n int) (*viewL1Inputs, error) {
+	l := &viewL1Inputs{reduced: reduced, offsets: make([][]int64, n)}
+	if plan == nil || len(plan.Inputs) == 0 {
+		return l, nil
+	}
+	var err error
+	l.plan, err = segcore.MarshalFunctionChainInputPlan(plan)
+	if err != nil {
+		return nil, err
+	}
+	l.order.Records = make([]arrow.Record, n)
+	for _, chunk := range reduced.Sources {
+		for _, src := range chunk {
+			i := src.InputIdx
+			if len(l.offsets[i]) == 0 {
+				l.active = append(l.active, i)
+			}
+			l.order.AppendRow(i, int64(len(l.offsets[i])))
+			l.offsets[i] = append(l.offsets[i], src.SegOffset)
+		}
+	}
+	// Native export supplies a typed empty record to a chain on an empty result.
+	if len(l.active) == 0 {
+		l.active = append(l.active, 0)
+	}
+	return l, nil
+}
+func (h *ViewSearchHits) NeedsRerank() bool { return h.l1 != nil }
+func (h *ViewSearchHits) L1InputCount() int { return len(h.l1.active) }
+func (h *ViewSearchHits) FetchL1Input(ctx context.Context, index int) error {
+	l := h.l1
+	i := l.active[index]
+	p := h.parts[i]
+	offsets := l.offsets[i]
+	rec, err := fillL1FieldsOrdered(ctx, []*segments.SearchResult{p.result}, p.request.Plan(), l.plan, make([]int32, len(offsets)), offsets)
+	l.order.Records[i] = rec
+	return err
+}
+
+func (h *ViewSearchHits) Release() {
+	l := h.l1
+	if l == nil {
+		return
+	}
+	if l.reduced != nil {
+		l.reduced.DF.Release()
+	}
+	for _, rec := range l.order.Records {
+		if rec != nil {
+			rec.Release()
+		}
+	}
+}
+
+func (h *ViewSearchHits) Rerank(ctx context.Context) error {
+	p := h.parts[0]
+	l := h.l1
+	p.task.ctx = ctx
+	out, err := p.task.runL1Rerank(l.reduced, p.chains.l1, func() (*chain.DataFrame, error) {
+		return assembleL1Input(defaultAllocator, l.reduced, p.chains.l1.inputPlan, l.order.GatherFetchedRecords)
+	})
+	if err != nil {
+		return err
+	}
+	if out == l.reduced {
+		l.reduced = nil
+	}
+	return h.storeOutput(0, out)
+}
+
+func (h *ViewSearchHits) FetchCount() int { return len(h.segments) }
+func (h *ViewSearchHits) Fetch(ctx context.Context, idx int) error {
+	i := h.segments[idx]
+	p := h.parts[i]
+	rows := h.rows[i]
+	sources := make([]segmentSource, len(rows))
+	for j, r := range rows {
+		sources[j].SegOffset = r.offset
+	}
+	out := &schemapb.SearchResultData{}
+	err := lateMaterializeOutputFields(ctx, []*segments.SearchResult{p.result}, p.request.Plan(), [][]segmentSource{sources}, out)
+	h.fields[i] = out.FieldsData
+	return err
+}
+
+// AssembleFields restores the RPC and row order after independent offset reads.
+func (h *ViewSearchHits) AssembleFields(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	type source struct {
+		seg, idx  int64
+		fieldIdxs []int64
+	}
+	locations := make([][]source, len(h.outputs))
+	for i, out := range h.outputs {
+		locations[i] = make([]source, typeutil.GetSizeOfIDs(out.Ids))
+	}
+	for _, i := range h.segments {
+		fields := h.fields[i]
+		idxs := typeutil.NewFieldDataIdxComputer(fields)
+		for j, r := range h.rows[i] {
+			locations[r.member][r.row] = source{int64(i), int64(j), idxs.Compute(int64(j))}
+		}
+	}
+	for member, out := range h.outputs {
+		for _, src := range locations[member] {
+			fields := h.fields[src.seg]
+			if len(out.FieldsData) == 0 {
+				out.FieldsData = typeutil.PrepareResultFieldData(fields, int64(len(locations[member])))
+			}
+			typeutil.AppendFieldData(out.FieldsData, fields, src.idx, src.fieldIdxs...)
+		}
+	}
+	return nil
+}
+
+func (h *ViewSearchHits) Fields(member int) []*schemapb.FieldData {
+	return h.outputs[member].GetFieldsData()
+}
+
+func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResults, error) {
+	p := h.parts[0]
+	t := p.task
+	t.ctx = ctx
+	for member, out := range h.outputs {
+		if err := t.encodeAndAssignReducedResult(member, out, p.request.Plan().GetMetricType(), t.tr, h.relatedDataSize); err != nil {
+			return nil, err
+		}
+	}
+	results := make([]*segments.SearchResult, len(h.parts))
+	var bits uint64
+	for i, part := range h.parts {
+		results[i] = part.result
+		bits |= part.request.FeatureBits()
+	}
+	t.attributeStorageCost(results, bits)
+	outputs := make([]*internalpb.SearchResults, len(t.originNqs))
+	for i := range outputs {
+		outputs[i] = t.subTaskAt(i).SearchResult()
+	}
+	return outputs, nil
+}

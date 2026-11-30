@@ -42,7 +42,7 @@ func (h nativeGrowingHandle) Collection() *segcore.CCollection { return h.collec
 func (h nativeGrowingHandle) Segment() segcore.CSegment        { return h.segment }
 
 func testGrowingScheduler(t *testing.T) *Scheduler {
-	pool := segmentscheduler.NewSegmentSQScheduler(715, metrics.StreamingNodeSegmentScheduler)
+	pool := segmentscheduler.NewSQScheduler(715, metrics.StreamingNodeSegmentScheduler)
 	t.Cleanup(pool.Close)
 	return NewScheduler(NewSegmentTaskExecutor(pool))
 }
@@ -116,6 +116,11 @@ func TestQueryTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 // Both segments contribute rows so enabling zero-copy used to panic while
 // asserting an SN adapter to *segments.LocalSegment.
 func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
+	// Force both offset reads through the same slot. Mockey's Origin trampoline
+	// writes its function pointer on entry, so it also requires serialized calls.
+	slots := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
+	oldSlots := slots.SwapTempValue("1")
+	defer slots.SwapTempValue(oldSlots)
 	paramtable.Init()
 	initcore.InitExecExpressionFunctionFactory()
 	initcore.InitLocalChunkManager(t.TempDir())
@@ -178,6 +183,7 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 			require.NoError(t, paramtable.Get().Save(cfg.Key, strconv.FormatBool(zeroCopy)))
 			var original func(context.Context, []segcore.CSegment, *segcore.RetrievePlan, []int32, []int64, int64) (arrow.Record, error)
 			fill := mockey.Mock(segcore.FillRetrieveFieldsOrdered).Origin(&original).To(func(ctx context.Context, segments []segcore.CSegment, plan *segcore.RetrievePlan, indices []int32, offsets []int64, budget int64) (arrow.Record, error) {
+				require.Len(t, segments, 1)
 				return original(ctx, segments, plan, indices, offsets, budget)
 			}).Build()
 			defer fill.UnPatch()
@@ -190,10 +196,26 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 			require.Equal(t, []int64{0, 10, 20}, result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
 			require.Equal(t, []int64{10, 10, 10}, result.GetFieldsData()[2].GetScalars().GetLongData().GetData())
 			if zeroCopy {
-				require.EqualValues(t, 1, fill.Times(), "SN must use one Arrow batch, not the proto fallback")
+				require.EqualValues(t, 2, fill.Times(), "one Arrow read for each winning segment")
 			} else {
 				require.Zero(t, fill.Times())
 			}
 		})
 	}
+	t.Run("combined Arrow budget rejects before offset IO", func(t *testing.T) {
+		oldArrow := cfg.SwapTempValue("true")
+		defer cfg.SwapTempValue(oldArrow)
+		budget := &paramtable.Get().QuotaConfig.MaxOutputSize
+		// The three INT64 fields need 24 bytes per row. Two rows come
+		// from the first segment, one from the second.
+		oldBudget := budget.SwapTempValue("48")
+		defer budget.SwapTempValue(oldBudget)
+		fill := mockey.Mock(segcore.FillRetrieveFieldsOrdered).Return(nil, context.Canceled).Build()
+		defer fill.UnPatch()
+		pinned := snview.NewSNQuerySegmentTasks(selection)
+		defer pinned.Release()
+		_, err := scheduler.Query(ctx, pinned)
+		require.ErrorContains(t, err, "estimated query output size")
+		require.Zero(t, fill.Times())
+	})
 }

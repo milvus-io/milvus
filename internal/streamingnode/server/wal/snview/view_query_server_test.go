@@ -11,73 +11,43 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
-func TestPChannelViewQueryServerDelegatesToWALTaskProvider(t *testing.T) {
-	raw := &fakeViewQueryWAL{
-		searchTasks: &fakeViewQuerySearchTasks{tasks: []viewquery.SearchSegmentTask{struct{}{}}},
+func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		raw := &fakeViewQueryWAL{}
+		manager := &fakeViewQueryWALManager{wal: raw}
+		if wrapped {
+			manager.wal = wrappedTestWAL{WAL: raw, raw: raw}
+		}
+		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), nil, nil)
+		channel := types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW}
+		req := &viewpb.SearchOnViewRequest{
+			LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
+			ShardId:   &viewpb.ShardID{ReplicaId: 1, Vchannel: "p0_100v0"},
+			Version:   testViewQueryVersion().IntoProto(),
+			Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: 10, TransformingTimetick: 9},
+		}
+		result, err := server.SearchOnView(newIncomingViewSyncContext(channel), req)
+		require.NoError(t, err)
+		require.NotNil(t, result.GetLegacyResults())
+		assert.Equal(t, channel, manager.channel)
+		assert.Equal(t, qviews.ShardID{ReplicaID: 1, VChannel: "p0_100v0"}, raw.scope.ShardID)
+		assert.Equal(t, req.Mvcc, raw.scope.MVCC)
+		assert.Equal(t, 1, raw.releases)
 	}
-	manager := &fakeViewQueryWALManager{
-		wal: raw,
-	}
-	scheduler := &fakeViewQueryScheduler{searchResult: &internalpb.SearchResults{}}
-	server := NewPChannelViewQueryServer(manager, scheduler)
-	req := &viewpb.SearchOnViewRequest{
-		LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
-		ShardId:   (&viewpb.ShardID{ReplicaId: 1, Vchannel: "p0_100v0"}),
-		Version:   testViewQueryVersion().IntoProto(),
-		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: 10, TransformingTimetick: 9},
-	}
-
-	resp, err := server.SearchOnView(newIncomingViewSyncContext(types.PChannelInfo{
-		Name:       "p0",
-		Term:       7,
-		AccessMode: types.AccessModeRW,
-	}), req)
-
-	require.NoError(t, err)
-	assert.Same(t, scheduler.searchResult, resp.GetLegacyResults())
-	assert.Equal(t, types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
-	assert.Equal(t, qviews.ShardID{ReplicaID: 1, VChannel: "p0_100v0"}, raw.searchShardID)
-	assert.Equal(t, 1, raw.searchTasks.releaseCount)
-}
-
-func TestPChannelViewQueryServerDelegatesToWrappedWALTaskProvider(t *testing.T) {
-	raw := &fakeViewQueryWAL{
-		searchTasks: &fakeViewQuerySearchTasks{tasks: []viewquery.SearchSegmentTask{struct{}{}}},
-	}
-	manager := &fakeViewQueryWALManager{
-		wal: wrappedTestWAL{WAL: raw, raw: raw},
-	}
-	scheduler := &fakeViewQueryScheduler{searchResult: &internalpb.SearchResults{}}
-	server := NewPChannelViewQueryServer(manager, scheduler)
-	req := &viewpb.SearchOnViewRequest{
-		LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
-		ShardId:   (&viewpb.ShardID{ReplicaId: 1, Vchannel: "p0_100v0"}),
-		Version:   testViewQueryVersion().IntoProto(),
-		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: 10, TransformingTimetick: 9},
-	}
-
-	resp, err := server.SearchOnView(newIncomingViewSyncContext(types.PChannelInfo{
-		Name:       "p0",
-		Term:       7,
-		AccessMode: types.AccessModeRW,
-	}), req)
-
-	require.NoError(t, err)
-	assert.Same(t, scheduler.searchResult, resp.GetLegacyResults())
-	assert.Equal(t, types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
-	assert.Equal(t, qviews.ShardID{ReplicaID: 1, VChannel: "p0_100v0"}, raw.searchShardID)
-	assert.Equal(t, 1, raw.searchTasks.releaseCount)
 }
 
 func TestPChannelViewQueryServerRejectsMismatchedPChannelMetadata(t *testing.T) {
 	manager := &fakeViewQueryWALManager{wal: &fakeViewQueryWAL{}}
-	server := NewPChannelViewQueryServer(manager, &fakeViewQueryScheduler{})
+	server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), nil, nil)
 
 	_, err := server.SearchOnView(newIncomingViewSyncContext(types.PChannelInfo{
 		Name:       "other",
@@ -113,73 +83,34 @@ func (m *fakeViewQueryWALManager) GetAvailableWAL(channel types.PChannelInfo) (w
 }
 
 type fakeViewQueryWAL struct {
-	viewquery.TaskProvider
 	wal.WAL
-	searchTasks   *fakeViewQuerySearchTasks
-	searchShardID qviews.ShardID
-	queryTasks    *fakeViewQueryQueryTasks
-	queryShardID  qviews.ShardID
+	scope    viewquery.ReadScope
+	releases int
 }
 
-func (w *fakeViewQueryWAL) AcquireSearchSegmentTasks(
-	_ context.Context,
-	shardID qviews.ShardID,
-	_ qviews.QueryViewVersion,
-	_ *viewpb.QueryPlanMVCC,
-	_ *internalpb.SearchRequest,
-	_ *viewpb.SegmentSelection,
-) (viewquery.SearchSegmentTasks, error) {
-	w.searchShardID = shardID
-	return w.searchTasks, nil
+func (w *fakeViewQueryWAL) Acquire(_ context.Context, scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+	w.scope = scope
+	return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), scope.ShardID.VChannel, nil, func() { w.releases++ }), nil
 }
 
-func (w *fakeViewQueryWAL) AcquireQuerySegmentTasks(
-	_ context.Context,
-	shardID qviews.ShardID,
-	_ qviews.QueryViewVersion,
-	_ *viewpb.QueryPlanMVCC,
-	_ *internalpb.RetrieveRequest,
-	_ *viewpb.SegmentSelection,
-) (viewquery.QuerySegmentTasks, error) {
-	w.queryShardID = shardID
-	return w.queryTasks, nil
-}
-
-type fakeViewQuerySearchTasks struct {
-	tasks        []viewquery.SearchSegmentTask
-	releaseCount int
-}
-
-func (t *fakeViewQuerySearchTasks) Tasks() []viewquery.SearchSegmentTask {
-	return t.tasks
-}
-
-func (t *fakeViewQuerySearchTasks) Release() {
-	t.releaseCount++
-}
-
-type fakeViewQueryQueryTasks struct {
-	tasks        []viewquery.QuerySegmentTask
-	releaseCount int
-}
-
-func (t *fakeViewQueryQueryTasks) Tasks() []viewquery.QuerySegmentTask {
-	return t.tasks
-}
-
-func (t *fakeViewQueryQueryTasks) Release() {
-	t.releaseCount++
-}
-
-type fakeViewQueryScheduler struct {
-	searchResult *internalpb.SearchResults
-	queryResult  *internalpb.RetrieveResults
-}
-
-func (s *fakeViewQueryScheduler) Search(context.Context, viewquery.SearchSegmentTasks) (*internalpb.SearchResults, error) {
-	return s.searchResult, nil
-}
-
-func (s *fakeViewQueryScheduler) Query(context.Context, viewquery.QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	return s.queryResult, nil
+func TestPChannelSegmentProviderUnavailable(t *testing.T) {
+	scope := viewquery.ReadScope{ShardID: qviews.ShardID{VChannel: "p0_100v0"}}
+	ctx := newIncomingViewSyncContext(types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW})
+	for _, manager := range []pchannelWALProvider{nil, &fakeViewQueryWALManager{err: context.Canceled}} {
+		_, err := NewPChannelSegmentProvider(manager).Acquire(ctx, scope)
+		require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+	}
+	provider := NewPChannelSegmentProvider(&fakeViewQueryWALManager{wal: &struct{ wal.WAL }{}})
+	for _, tc := range []struct {
+		ctx   context.Context
+		scope viewquery.ReadScope
+		cause string
+	}{
+		{ctx, scope, "does not implement segment provider"},
+		{t.Context(), scope, "pchannel"},
+		{ctx, viewquery.ReadScope{}, "empty vchannel"},
+	} {
+		_, err := provider.Acquire(tc.ctx, tc.scope)
+		require.ErrorContains(t, err, tc.cause)
+	}
 }

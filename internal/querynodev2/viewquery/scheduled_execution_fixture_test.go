@@ -1,3 +1,5 @@
+//go:build test && dynamic
+
 package viewquery
 
 import (
@@ -6,16 +8,17 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
 // NewSegmentTaskExecutor adapts the provider's pinned reads to the node's scheduler.
-func NewSegmentTaskExecutor(scheduler *segmentscheduler.SegmentSQScheduler) SegmentTaskExecutor {
+func NewSegmentTaskExecutor(scheduler *segmentscheduler.SQScheduler) SegmentTaskExecutor {
 	return &scheduledExecutor{scheduler: scheduler}
 }
 
 type scheduledExecutor struct {
-	scheduler *segmentscheduler.SegmentSQScheduler
+	scheduler *segmentscheduler.SQScheduler
 }
 
 func (e *scheduledExecutor) Search(ctx context.Context, selection []qnview.QNSearchSegmentTask) (*internalpb.SearchResults, error) {
@@ -29,13 +32,21 @@ func (e *scheduledExecutor) Search(ctx context.Context, selection []qnview.QNSea
 	req := buildQNSearchRequest(first.Request, first.MVCC, handles)
 	req.FilterOnly = first.Options.GetFilterOnly()
 	req.EnableExprCache = first.Options.GetEnableExprCache()
-	return e.scheduler.Search(ctx, collection, selected, req, first.MVCC, func(i int) segmentscheduler.SearchPin {
-		h := handles[i]
+	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	var releases []func()
+	for i, h := range handles {
+		items[i].Segment = selected[i]
 		if id := qnview.SearchReadIdentity(h); id != (qnview.SegmentReadIdentity{}) {
-			return segmentscheduler.NewSearchPin(id, func() func() { return qnview.BorrowSearchHandle(h) })
+			items[i].ReadIdentity = id
+			releases = append(releases, qnview.BorrowSearchHandle(h))
 		}
-		return segmentscheduler.SearchPin{}
+	}
+	reads := segmentscheduler.NewPinnedSegments(collection, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, func() {
+		for _, release := range releases {
+			release()
+		}
 	})
+	return viewquerytest.Search(ctx, e.scheduler, reads, req, first.MVCC)
 }
 
 func (e *scheduledExecutor) Query(ctx context.Context, selection []qnview.QNQuerySegmentTask) (*internalpb.RetrieveResults, error) {
@@ -45,5 +56,10 @@ func (e *scheduledExecutor) Query(ctx context.Context, selection []qnview.QNQuer
 	}
 	first := selection[0]
 	req := buildQNQueryRequest(first.Request, first.MVCC, handles)
-	return e.scheduler.Query(ctx, collection, selected, req)
+	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	for i, seg := range selected {
+		items[i].Segment = seg
+	}
+	reads := segmentscheduler.NewPinnedSegments(collection, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, nil)
+	return viewquerytest.Query(ctx, e.scheduler, reads, req, first.MVCC)
 }

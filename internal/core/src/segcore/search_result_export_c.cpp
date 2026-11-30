@@ -1566,6 +1566,7 @@ PrepareSearchResultsForExportImpl(
     int64_t num_slices,
     int64_t* slice_topKs,
     int64_t* all_search_count,
+    CSearchPreparePhase phase,
     const folly::CancellationToken& cancel_token) {
     SCOPE_CGO_CALL_METRIC();
 
@@ -1603,7 +1604,20 @@ PrepareSearchResultsForExportImpl(
                                              num_slices,
                                              &trace_ctx,
                                              &op_ctx);
-        helper.PreReduce();
+        switch (phase) {
+            case SearchPrepareAll:
+                helper.PreReduce();
+                break;
+            case SearchSelectRefineCandidates:
+                helper.SelectRefineCandidates();
+                break;
+            case SearchFinishRefineSegment:
+                helper.FinishRefineSegment();
+                break;
+            default:
+                ThrowInfo(milvus::ErrorCode::UnexpectedError,
+                          "invalid search prepare phase");
+        }
         if (all_search_count != nullptr) {
             *all_search_count = helper.GetAllSearchCount();
         }
@@ -1625,6 +1639,31 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* slice_topKs,
                               int64_t* all_search_count,
                               void* cancellation_source) {
+    return PrepareSearchResultsPhase(c_trace,
+                                     c_plan,
+                                     c_placeholder_group,
+                                     c_search_results,
+                                     num_segments,
+                                     slice_nqs,
+                                     num_slices,
+                                     slice_topKs,
+                                     all_search_count,
+                                     cancellation_source,
+                                     SearchPrepareAll);
+}
+
+CStatus
+PrepareSearchResultsPhase(CTraceContext c_trace,
+                          CSearchPlan c_plan,
+                          CPlaceholderGroup c_placeholder_group,
+                          CSearchResult* c_search_results,
+                          int64_t num_segments,
+                          int64_t* slice_nqs,
+                          int64_t num_slices,
+                          int64_t* slice_topKs,
+                          int64_t* all_search_count,
+                          void* cancellation_source,
+                          CSearchPreparePhase phase) {
     try {
         if (cancellation_source != nullptr) {
             auto source =
@@ -1638,6 +1677,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                      num_slices,
                                                      slice_topKs,
                                                      all_search_count,
+                                                     phase,
                                                      source->getToken());
         }
 
@@ -1650,6 +1690,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                  num_slices,
                                                  slice_topKs,
                                                  all_search_count,
+                                                 phase,
                                                  folly::CancellationToken());
     }
     CGO_CATCH_AND_RETURN_CSTATUS

@@ -8,34 +8,21 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// SearchPin identifies an exact read state and retains it if this request represents a batch.
-// Its zero value schedules the segment individually.
-type SearchPin struct {
-	identity any
-	borrow   func() func()
-}
-
-func NewSearchPin[K comparable](identity K, borrow func() func()) SearchPin {
-	return SearchPin{identity: identity, borrow: borrow}
-}
-
 type scheduledSearch struct {
-	collection *segments.Collection
-	selected   []segments.Segment
-	req        *querypb.SearchRequest
-	mvcc       *viewpb.QueryPlanMVCC
-	compat     *querypb.SearchRequest
+	h            *SQHandle
+	reads        *PinnedSegments
+	candidate    SearchCandidates
+	globalRefine bool
+	req          *querypb.SearchRequest
+	mvcc         *viewpb.QueryPlanMVCC
+	compat       *querypb.SearchRequest
 }
 
 func newSQRequest(ctx context.Context, op string, count int) *sqRequest {
@@ -44,45 +31,6 @@ func newSQRequest(ctx context.Context, op string, count int) *sqRequest {
 		r.entries[i] = &SegmentSQTask{request: r, index: i}
 	}
 	return r
-}
-
-// Search expects selected and the request's segment IDs in the same canonical order.
-func (s *SegmentSQScheduler) Search(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC, pin func(int) SearchPin) (*internalpb.SearchResults, error) {
-	r := newSQRequest(ctx, "search", len(selected))
-	r.gpu = collection.IsGpuIndex()
-	r.search = &scheduledSearch{collection: collection, selected: selected, req: req, mvcc: mvcc}
-	if req.GetReq().GetNq() < paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
-		r.search.compat = batchSignature(req, collection.Schema())
-		if r.search.compat != nil {
-			for i := range selected {
-				r.entries[i].SearchPin = pin(i)
-			}
-		}
-	}
-	if err := s.enqueue(r); err != nil {
-		return nil, err
-	}
-	return r.result, nil
-}
-
-func (s *SegmentSQScheduler) Query(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.QueryRequest) (*internalpb.RetrieveResults, error) {
-	r := newSQRequest(ctx, "query", len(selected))
-	var result *internalpb.RetrieveResults
-	r.run = func(ctx context.Context, dispatch segments.SegmentDispatch) error {
-		task := tasks.NewQueryTask(ctx, collection, nil, req)
-		if err := task.PreExecute(); err != nil {
-			return err
-		}
-		if err := task.ExecuteScheduledSegments(selected, dispatch); err != nil {
-			return err
-		}
-		result = task.Result()
-		return nil
-	}
-	if err := s.enqueue(r); err != nil {
-		return nil, err
-	}
-	return result, nil
 }
 
 // batchSignature accepts the ordinary single-placeholder float ANN layout.
@@ -169,30 +117,4 @@ func canBatch(members []*sqRequest, next *sqRequest, totalNQ, minNQ int64) bool 
 		}
 	}
 	return proto.Equal(owner.search.mvcc, next.search.mvcc) && proto.Equal(owner.search.compat, next.search.compat)
-}
-
-func (s *SegmentSQScheduler) runSearch(g *executionGroup) error {
-	owner := g.members[0].search
-	groupTasks := make([]*tasks.SearchTask, len(g.members))
-	var nq int64
-	for i, member := range g.members {
-		req := member.search.req
-		groupTasks[i] = tasks.NewSearchTask(g.ctx, owner.collection, nil, req, s.nodeID())
-		nq += req.GetReq().GetNq()
-		if i > 0 && !groupTasks[0].Merge(groupTasks[i]) {
-			if err := context.Cause(g.ctx); err != nil {
-				return err
-			}
-			return merr.WrapErrServiceInternalMsg("incompatible QueryView search batch")
-		}
-	}
-	s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(groupTasks)))
-	s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
-	if err := groupTasks[0].ExecuteScheduledSegments(owner.selected, g.scan); err != nil {
-		return err
-	}
-	for i, task := range groupTasks {
-		g.members[i].result = task.SearchResult()
-	}
-	return nil
 }

@@ -79,6 +79,14 @@ ReduceHelper::PreReduce() {
             : tracer::AutoSpan(
                   "ReduceHelper::PreReduce", tracer::GetRootSpan(), true);
 
+    if (SelectRefineCandidates()) {
+        RefineDistances();
+    }
+    FillPrimaryKey();
+}
+
+bool
+ReduceHelper::SelectRefineCandidates() {
     auto global_refine_enable =
         plan_->plan_node_->search_info_.global_refine_enable_;
     AssertInfo(!(global_refine_enable &&
@@ -90,6 +98,19 @@ ReduceHelper::PreReduce() {
     FilterInvalidSearchResults();
     if (use_global_refine) {
         TruncateToRefineTopk();
+    }
+    return use_global_refine;
+}
+
+void
+ReduceHelper::FinishRefineSegment() {
+    AssertInfo(num_segments_ == 1, "refine stage requires one segment");
+    const auto* result = search_results_.front();
+    if (result->unity_topK_ == 0 || result->seg_offsets_.empty()) {
+        return;
+    }
+    if (plan_->plan_node_->search_info_.global_refine_enable_ &&
+        CanUseGlobalRefine()) {
         RefineDistances();
     }
     FillPrimaryKey();

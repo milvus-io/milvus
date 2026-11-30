@@ -166,7 +166,8 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				await(batch)
 				cancel()
 				require.ErrorIs(t, read(first).err, context.Canceled)
-				require.EqualValues(t, 1, borrows.Load())
+				// The first scan is waiting to reduce, and the merged scan holds its representative.
+				require.EqualValues(t, 2, borrows.Load())
 			}
 			finish()
 			if !tc.cancel {

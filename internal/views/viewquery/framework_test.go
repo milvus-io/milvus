@@ -1,0 +1,80 @@
+package viewquery_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
+	sq "github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
+	provider := &snview.SNQueryViewHandler{}
+	opt := optimizer.NewNoopLocalOptimizer()
+	server := viewquery.NewFramework(provider, opt, nil)
+	releases := 0
+	marker := viewerror.NewViewInvalidated("optimizer rejected plan")
+	pin := mockey.Mock((*snview.SNQueryViewHandler).Acquire).To(func(_ *snview.SNQueryViewHandler, _ context.Context, scope viewquery.ReadScope) (*sq.PinnedSegments, error) {
+		require.NotNil(t, scope.SchemaVersion)
+		return sq.NewPinnedSegments(nil, 0, 112, scope.ShardID.VChannel, []sq.PinnedSegment{{}}, func() { releases++ }), nil
+	}).Build()
+	defer pin.UnPatch()
+	searchOpt := mockey.Mock(mockey.GetMethod(opt, "OptimizeSearch")).To(func(ctx context.Context, req *internalpb.SearchRequest) error {
+		req.Topk = 33
+		return marker
+	}).Build()
+	defer searchOpt.UnPatch()
+	queryOpt := mockey.Mock(mockey.GetMethod(opt, "OptimizeRetrieve")).To(func(ctx context.Context, req *internalpb.RetrieveRequest) error {
+		req.Limit = 77
+		return marker
+	}).Build()
+	defer queryOpt.UnPatch()
+	search := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{Topk: 4}}
+	copy := proto.CloneOf(search)
+	_, err := server.SearchOnView(t.Context(), search)
+	require.Same(t, marker, err)
+	require.True(t, proto.Equal(search, copy))
+	query := &viewpb.QueryOnViewRequest{ShardId: search.ShardId, Version: search.Version, Mvcc: search.Mvcc, LegacyReq: &internalpb.RetrieveRequest{Limit: 9}}
+	_, err = server.QueryOnView(t.Context(), query)
+	require.Same(t, marker, err)
+	require.EqualValues(t, 9, query.LegacyReq.Limit)
+	require.Equal(t, 2, releases)
+}
+
+func TestFrameworkHybridSkipsAndEmptySelections(t *testing.T) {
+	provider := &snview.SNQueryViewHandler{}
+	shard := &viewpb.ShardID{Vchannel: "p0_1v0"}
+	selection := &viewpb.SegmentSelection{}
+	version := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}
+	req := &viewpb.SearchOnViewRequest{ShardId: shard, Version: version, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{
+		IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, Nq: 2}, {Nq: 3}},
+	}, SubSelections: []*viewpb.SegmentSelection{nil, selection}}
+	server := viewquery.NewFramework(provider, nil, nil)
+	var releases int
+	pin := mockey.Mock((*snview.SNQueryViewHandler).Acquire).To(func(_ *snview.SNQueryViewHandler, _ context.Context, scope viewquery.ReadScope) (*sq.PinnedSegments, error) {
+		require.Same(t, selection, scope.Selection)
+		return sq.NewPinnedSegments(nil, 0, 0, scope.ShardID.VChannel, nil, func() { releases++ }), nil
+	}).Build()
+	defer pin.UnPatch()
+	result, err := server.SearchOnView(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, result.LegacyResults.SubResults, 2)
+	require.EqualValues(t, 1, result.LegacyResults.SubResults[1].ReqIndex)
+	require.Equal(t, 1, releases)
+	req.SubSelections = req.SubSelections[:1]
+	_, err = server.SearchOnView(t.Context(), req)
+	require.ErrorContains(t, err, "selections")
+	req.SubSelections = nil
+	req.LegacyReq.SubReqs = nil
+	_, err = server.SearchOnView(t.Context(), req)
+	require.ErrorContains(t, err, "no sub-requests")
+}

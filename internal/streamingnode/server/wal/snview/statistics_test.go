@@ -11,6 +11,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -64,5 +66,45 @@ func TestStatisticsGrowingHandlesUseSelectedDataVersion(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, 1, handle.releaseCount)
 		require.Equal(t, 2, released)
+	})
+}
+
+func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
+	mockey.PatchConvey("release only resources acquired for the requested scope", t, func() {
+		released := 0
+		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{}, Release: func() { released++ }}
+		acquire := mockey.Mock((*SNQueryViewHandler).acquireUpView).Return(lease, nil).Build()
+		handler := &SNQueryViewHandler{}
+		scope := viewquery.ReadScope{SkipGrowing: true}
+		reads, err := handler.Acquire(t.Context(), scope)
+		require.NoError(t, err)
+		require.Empty(t, reads.Segments)
+		reads.Release()
+		require.Zero(t, acquire.Times())
+
+		version := int32(1)
+		scope = viewquery.ReadScope{SchemaVersion: &version}
+		_, err = handler.Acquire(t.Context(), scope)
+		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+		require.Equal(t, 1, released)
+
+		scope.SchemaVersion = nil
+		runtime := &mockQueryRuntime{}
+		getRuntime := mockey.Mock((*SNQueryViewHandler).queryRuntime).Return(nil, context.Canceled).Build()
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 2, released)
+		getRuntime.Return(runtime, nil)
+
+		resolve := mockey.Mock((*mockQueryRuntime).ResolvePartitions).Return(nil, context.DeadlineExceeded).Build()
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 3, released)
+		resolve.Return([]int64{10}, nil)
+
+		runtime.handleErr = context.Canceled
+		_, err = handler.Acquire(t.Context(), scope)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 4, released)
 	})
 }

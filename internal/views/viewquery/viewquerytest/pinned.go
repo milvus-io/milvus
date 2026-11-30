@@ -1,0 +1,32 @@
+//go:build test && dynamic
+
+package viewquerytest
+
+import (
+	"context"
+
+	"github.com/milvus-io/milvus/internal/views/optimizer"
+	sq "github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+type provider struct{ reads *sq.PinnedSegments }
+
+func (p provider) Acquire(context.Context, viewquery.ReadScope) (*sq.PinnedSegments, error) {
+	return p.reads, nil
+}
+
+func Search(ctx context.Context, s *sq.SQScheduler, reads *sq.PinnedSegments, req *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC) (*internalpb.SearchResults, error) {
+	server := viewquery.NewFramework(provider{reads}, optimizer.NewNoopLocalOptimizer(), s)
+	out, err := server.SearchOnView(ctx, &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: reads.VChannel}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: mvcc, LegacyReq: req.Req, ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: req.FilterOnly, EnableExprCache: req.EnableExprCache}})
+	return out.GetLegacyResults(), err
+}
+
+func Query(ctx context.Context, s *sq.SQScheduler, reads *sq.PinnedSegments, req *querypb.QueryRequest, mvcc *viewpb.QueryPlanMVCC) (*internalpb.RetrieveResults, error) {
+	server := viewquery.NewFramework(provider{reads}, optimizer.NewNoopLocalOptimizer(), s)
+	out, err := server.QueryOnView(ctx, &viewpb.QueryOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: reads.VChannel}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: mvcc, LegacyReq: req.Req})
+	return out.GetLegacyResults(), err
+}
