@@ -1871,9 +1871,7 @@ func TestAnalyzerAdmissionPreservesIgnoredLegacyMultiParams(t *testing.T) {
 			require.Error(t, core.validateChangedAnalyzers(context.Background(), activated, previous))
 
 			coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
-				require.Len(t, req.AnalyzerInfos, 1)
-				require.Contains(t, req.AnalyzerInfos[0].Params, "/new.pem")
-				return true
+				return len(req.AnalyzerInfos) == 1 && strings.Contains(req.AnalyzerInfos[0].Params, "/new.pem")
 			})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
 			repaired.Fields[0].TypeParams[1].Value = `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"new.pem"}}}`
 			require.Error(t, core.validateChangedAnalyzers(context.Background(), repaired, previous))
