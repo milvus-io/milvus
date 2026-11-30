@@ -19,6 +19,7 @@
 #include <set>
 
 #include "bitset/bitset.h"
+#include "common/Consts.h"
 #include "exec/expression/ExprCacheHelper.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
@@ -244,7 +245,8 @@ PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
     if (!recheck_legacy_json_stats_nulls_ || result.all()) {
         return;
     }
-    constexpr size_t kRecheckBatchSize = 1024;
+    // Keep a bounded default batch even when batch_size_ is the full segment.
+    constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
     OffsetVector offsets;
     offsets.reserve(kRecheckBatchSize);
     const auto pointer = milvus::Json::pointer(nested_path_);

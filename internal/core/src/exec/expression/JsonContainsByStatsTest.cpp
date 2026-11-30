@@ -2490,9 +2490,10 @@ TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
                                               R"({"k":"z","n":9})",
                                               R"({"k":"w","n":10})"};
     // More than one legacy raw-recheck batch, with a partial final batch.
+    constexpr size_t row_count = 2 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 10;
     std::vector<std::string> raw;
-    std::vector<uint8_t> valid((2050 + 7) / 8, 0);
-    for (size_t i = 0; i < 2050; ++i) {
+    std::vector<uint8_t> valid((row_count + 7) / 8, 0);
+    for (size_t i = 0; i < row_count; ++i) {
         raw.push_back(pattern[i % pattern.size()]);
         if (i % pattern.size() != 7) {
             valid[i / 8] |= 1 << (i % 8);
@@ -2897,9 +2898,14 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
     }
     EXPECT_EQ(fixture.column->scans, 0);
     EXPECT_EQ(fixture.column->rows, expected_reads);
-    for (auto size : fixture.column->batch_sizes) {
-        EXPECT_LE(size, 1024);
+    std::vector<int64_t> expected_batches;
+    for (int64_t remaining = expected_reads.size(); remaining > 0;) {
+        const auto size =
+            std::min(remaining, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+        expected_batches.push_back(size);
+        remaining -= size;
     }
+    EXPECT_EQ(fixture.column->batch_sizes, expected_batches);
 }
 
 }  // namespace
@@ -2952,8 +2958,8 @@ TEST(JsonStatsEmptyStringTest, ScalarParentIgnoresLegacyStringDescendants) {
 
 TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
     DisableExprCache disable_cache;
-    constexpr int64_t n =
-        3131;  // More than 1024 unresolved rows and an odd tail.
+    // More than one default-sized batch of unresolved rows and an odd tail.
+    constexpr int64_t n = 3 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
     std::vector<std::string> raw, legacy;
     std::vector<uint8_t> valid((n + 7) / 8, 0);
     std::vector<int64_t> parent_unresolved, leaf_unresolved;
@@ -2988,7 +2994,9 @@ TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
         if (kind == 4 || kind == 5 || kind >= 9)
             parent_unresolved.push_back(row);
     }
-    ASSERT_GT(parent_unresolved.size(), 1024);
+    ASSERT_GT(parent_unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+    ASSERT_NE(parent_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    ASSERT_NE(leaf_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
     for (bool old : {false, true}) {
         auto fixture =
             MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);

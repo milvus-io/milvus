@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/Array.h"
+#include "common/Consts.h"
 #include "common/StructElementOffsets.h"
 #include "common/FeatureBits.h"
 #include "common/FieldDataInterface.h"
@@ -4215,7 +4216,8 @@ class SegmentExpr : public Expr {
         // Bound scratch space and raw reads. A legacy string column's NULLs
         // include empty strings, missing paths, type mismatches and null rows.
         // Only raw JSON can recover their three-valued predicate semantics.
-        constexpr size_t kRecheckBatchSize = 1024;
+        // Keep a bounded default batch even when batch_size_ is the full segment.
+        constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
         OffsetVector offsets;
         offsets.reserve(kRecheckBatchSize);
         auto pointer = milvus::Json::pointer(nested_path_);
