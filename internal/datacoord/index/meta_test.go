@@ -1236,7 +1236,7 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 	firstSegmentRead := make(chan struct{})
 	continueSnapshot := make(chan struct{})
 	var getSegmentIndexesOrigin func(*IndexMeta, UniqueID, UniqueID) map[UniqueID]*model.SegmentIndex
-	getSegmentIndexesMock := mockey.Mock((*IndexMeta).getSegmentIndexTasksLocked).To(
+	getSegmentIndexesMock := mockey.Mock((*IndexMeta).GetSegmentIndexTasksLocked).To(
 		func(meta *IndexMeta, collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
 			indexes := getSegmentIndexesOrigin(meta, collectionID, segmentID)
 			if segmentID == segment1ID {

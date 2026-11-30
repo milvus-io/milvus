@@ -645,6 +645,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
+		CopyMeta:             s.copySegmentMeta,
 		ImportJobAlive: func(ctx context.Context, jobID int64) bool {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},

@@ -137,8 +137,10 @@ manifest read limit to resolve deferred records from those versions and verify
 that every captured build is accounted for. The self-contained export writes
 the complete file list with rewritten paths.
 
-To move a referenced snapshot to a version without manifest-backed snapshot
-support, export it on the source version and restore the self-contained bundle.
+For a target without manifest-backed snapshot support, export the referenced
+snapshot on the source version. The target DataNode must support every physical
+index layout in the bundle. Export preserves the layout, so v3.0.7 cannot
+restore an export containing layout-v2 (segment-rooted) index files.
 The referenced snapshot's V6 metadata uses `index_files_from_manifest` to mark
 the deferred files. Older readers ignore that field and can accept the snapshot
 without copying its index artifacts, causing the target to rebuild them.

@@ -1777,6 +1777,34 @@ func UpdateManifestHasIndex(segmentID int64) UpdateOperator {
 	}
 }
 
+// ManifestAdoptionConflict rejects a forward adoption that cannot preserve an
+// index inventory. The DDL callback can distinguish it from catalog failures.
+type ManifestAdoptionConflict struct{ error }
+
+func (e *ManifestAdoptionConflict) Unwrap() error { return e.error }
+
+func manifestAdoptionConflict(segmentID int64) error {
+	return &ManifestAdoptionConflict{merr.Wrapf(merr.ErrServiceUnimplemented,
+		"direct manifest adoption for segment %d cannot preserve the published index inventory; use structured backfill", segmentID)}
+}
+
+func hasPublishedIndexInventory(segment *SegmentInfo) bool {
+	return segment != nil && (segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0)
+}
+
+// CheckManifestAdoption is the RPC preflight. UpdateManifestVersion checks
+// again under the segment writer lock.
+func CheckManifestAdoption(segment *SegmentInfo, manifestVersion int64) error {
+	if !hasPublishedIndexInventory(segment) {
+		return nil
+	}
+	_, currentVersion, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+	if err == nil && currentVersion >= manifestVersion {
+		return nil
+	}
+	return manifestAdoptionConflict(segment.GetID())
+}
+
 func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		// Inspect the pending value without registering a write for a stale/no-op
@@ -1815,9 +1843,8 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 			}
 			return false
 		}
-		if segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0 {
-			mlog.Warn(modPack.Meta.Ctx, "manifest adoption skipped after index publication", mlog.FieldSegmentID(segmentID))
-			return false
+		if hasPublishedIndexInventory(segment) {
+			return modPack.Fail(manifestAdoptionConflict(segmentID))
 		}
 		segment = modPack.Get(segmentID)
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)

@@ -145,7 +145,8 @@ func SegmentIndexManifestReadConcurrency() int {
 	return max(1, limit)
 }
 
-// readManifestIndexesWithIO shares a read budget across startup, restore and GC.
+// ReadManifestIndexesWithIO shares a read budget with runtime readers, including
+// snapshot export and restore, index loading, and GC.
 // Waiting for admission is cancellable and does not enter cgo.
 func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
 	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })

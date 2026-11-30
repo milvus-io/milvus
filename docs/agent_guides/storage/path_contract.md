@@ -115,9 +115,10 @@ rows for retry.
 Referenced snapshots retain explicit catalog-backed index files and the
 selected revision and BuildID of each manifest-backed artifact. Restore and
 export resolve those BuildIDs from their pinned manifests. Exported bundles
-carry explicit paths. To move a referenced snapshot to an older reader
-without manifest-backed snapshot support, export it on the source version
-and restore the self-contained bundle.
+carry explicit paths. For a target without manifest-backed snapshot support,
+export the snapshot on the source version. The target DataNode must support
+every physical index layout in the export. Export preserves the layout, so
+v3.0.7 cannot restore an export containing layout-v2 (segment-rooted) index files.
 
 See the [index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
 

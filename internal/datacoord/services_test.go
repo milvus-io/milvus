@@ -42,6 +42,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	streamingcoordkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -58,6 +59,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	streamingresource "github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -66,6 +68,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	types2 "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -76,6 +80,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -6380,6 +6385,108 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 }
 
 // --- Test BatchUpdateManifest ---
+
+func TestBatchUpdateManifestRejectsWholeBatchAfterIndexPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const collectionID, indexedSegmentID, otherSegmentID = 100, 10, 20
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	server := seedCollections(&Server{meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}},
+		&meta.CollectionInfo{ID: collectionID, DatabaseName: "default", Schema: meta.NewTestSchema()})
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	for _, id := range []int64{indexedSegmentID, otherSegmentID} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: collectionID, PartitionID: 1, StorageVersion: storage.StorageV3,
+			State: commonpb.SegmentState_Flushed, ManifestPath: packed.MarshalManifestPath(path.Join(t.TempDir(), "segment"), 5),
+		})))
+	}
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: 1, FieldID: 100, IndexName: "scalar"}))
+	indexRow := &model.SegmentIndex{
+		CollectionID: collectionID, PartitionID: 1, SegmentID: indexedSegmentID, IndexID: 1, BuildID: 30,
+		IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, indexRow))
+	task := index.NewIndexBuildTask(indexRow, 1, mt, dm.IndexMeta, nil, nil, nil)
+
+	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
+	(&ddl.Callbacks{Deps: ddl.Deps{Meta: mt}}).RegisterBatchUpdateManifestCallbacks()
+	streamCatalog := streamingcoordkv.NewCataLog(meta.NewMetaMemoryKV())
+	mix := mocks2.NewMockMixCoordClient(t)
+	mix.EXPECT().AllocID(mock.Anything, mock.Anything).
+		Return(&rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 1, Count: 1000}, nil).Once()
+	mixFuture := syncutil.NewFuture[types.MixCoordClient]()
+	mixFuture.Set(mix)
+	streamingresource.InitForTest(streamingresource.OptStreamingCatalog(streamCatalog), streamingresource.OptMixCoordClient(mixFuture))
+
+	wal := mock_streaming.NewMockWALAccesser(t)
+	wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
+	completion := make(chan error, 1)
+	var appends atomic.Int32
+	wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, msgs ...message.MutableMessage) types2.AppendResponses {
+		// WAL append is after RPC preflight and before the real ACK callback.
+		attempt := appends.Add(1)
+		if attempt == 1 {
+			completion <- task.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: indexRow.BuildID, State: commonpb.IndexState_Finished})
+		}
+		return types2.AppendResponses{Responses: []types2.AppendResponse{{AppendResult: &types2.AppendResult{
+			MessageID: rmq.NewRmqID(int64(attempt)), LastConfirmedMessageID: rmq.NewRmqID(int64(attempt)), TimeTick: uint64(attempt),
+		}}}}
+	}).Twice()
+	streaming.SetWALForTest(wal)
+	bc, err := broadcaster.RecoverBroadcaster(ctx)
+	require.NoError(t, err)
+	defer bc.Close()
+	start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(bc.WithUnreplicableResourceKeys).Build()
+	defer start.UnPatch()
+
+	request := &datapb.BatchUpdateManifestRequest{CollectionId: collectionID, Items: []*datapb.BatchUpdateManifestItem{
+		{SegmentId: otherSegmentID, ManifestVersion: 6},
+		{SegmentId: indexedSegmentID, ManifestVersion: 6},
+	}}
+	status, err := server.BatchUpdateManifest(ctx, request)
+	require.NoError(t, err)
+	select {
+	case err := <-completion:
+		require.NoError(t, err)
+	default:
+		t.Fatal("foreground completion did not run after preflight")
+	}
+	require.ErrorIs(t, merr.Error(status), merr.ErrServiceUnimplemented)
+	require.Contains(t, status.GetReason(), "cannot preserve the published index inventory")
+	require.False(t, status.GetRetriable())
+
+	tombstones, err := streamCatalog.ListBroadcastTask(ctx)
+	require.NoError(t, err)
+	require.Len(t, tombstones, 1)
+	rejected := tombstones[0]
+	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, rejected.GetState())
+	require.ErrorIs(t, merr.Error(rejected.GetAckCallbackError()), merr.ErrServiceUnimplemented)
+	replay := message.NewBroadcastMutableMessageBeforeAppend(rejected.GetMessage().GetPayload(), rejected.GetMessage().GetProperties())
+	var conflict *registry.AckCallbackRejection
+	require.ErrorAs(t, registry.CallMessageAckCallback(ctx, replay, nil), &conflict)
+
+	for _, item := range request.GetItems() {
+		item.ManifestVersion = 5
+	}
+	status, err = server.BatchUpdateManifest(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(status), "an already-reached version is a successful no-op")
+
+	segments, err := mt.Catalog.ListSegments(ctx, collectionID)
+	require.NoError(t, err)
+	require.Len(t, segments, 2)
+	for _, segment := range segments {
+		_, version, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+		require.NoError(t, err)
+		require.EqualValues(t, 5, version)
+		if segment.GetID() == indexedSegmentID {
+			require.Len(t, segment.GetIndexSummaries(), 1)
+			require.False(t, segment.GetIndexSummaries()[0].GetHasArtifact())
+		}
+	}
+}
 
 func TestServer_BatchUpdateManifest(t *testing.T) {
 	t.Run("server_not_healthy", func(t *testing.T) {

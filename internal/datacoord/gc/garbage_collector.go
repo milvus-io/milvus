@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,7 @@ type GcOption struct {
 	// wired by the server from ImportMeta so the orphan scan never deletes an
 	// active job's import_v3/{job_id}/ prefix. nil disables the import_v3 scan.
 	ImportJobAlive func(ctx context.Context, jobID int64) bool
+	CopyMeta       copysegment.CopySegmentMeta
 
 	// indexMeta, analyzeMeta and snapshotMeta are the domain metas the collector reads.
 	IndexMeta    *index.IndexMeta
@@ -2302,6 +2304,27 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 		if segIdx == nil {
+			// Copy persists its exact destination prefix before dispatch and
+			// releases it after installing the index. Recheck installed owners
+			// after the task lookup to cover publication between the two reads.
+			if gc.Option.CopyMeta != nil && len(gc.Option.CopyMeta.GetTaskBy(ctx, func(task copysegment.CopySegmentTask) bool {
+				state := task.GetState()
+				if state != datapb.CopySegmentTaskState_CopySegmentTaskPending &&
+					state != datapb.CopySegmentTaskState_CopySegmentTaskInProgress &&
+					!task.GetCleanupRequired() {
+					return false
+				}
+				// V0 plans own version/partition/segment directories
+				// beneath this slash-terminated build directory.
+				return slices.ContainsFunc(task.GetCleanupPrefixes(), func(ownedPrefix string) bool {
+					return strings.HasPrefix(ownedPrefix, buildPrefix)
+				})
+			})) != 0 {
+				return true
+			}
+			if _, installed := gc.Option.IndexMeta.CheckCleanSegmentIndex(buildID); installed != nil {
+				return true
+			}
 			// A migrated build can still have readers of its source layout.
 			// Publication installs the summary and advances the generation
 			// before the task lookup can miss.

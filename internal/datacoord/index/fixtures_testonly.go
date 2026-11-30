@@ -245,6 +245,14 @@ func (i *ManifestIndexBackfillInspector) RunOnceForTest(ctx context.Context) boo
 	return i.runOnce(ctx)
 }
 
+func (i *ManifestIndexBackfillInspector) RunLoopForTest(ctx context.Context, afterScan func(bool)) {
+	runManifestIndexMigrationLoop(ctx, i.indexMeta.manifestIndexBackfillNotify, manifestIndexBackfillInterval, func(ctx context.Context) bool {
+		active := i.runOnce(ctx)
+		afterScan(active)
+		return active
+	})
+}
+
 func (i *ManifestIndexBackfillInspector) BackfillIndexesForTest(ctx context.Context, segmentID int64, buildIDs ...int64) error {
 	return i.backfillIndexes(ctx, segmentID, buildIDs...)
 }

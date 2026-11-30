@@ -61,9 +61,6 @@ type SegmentIndexCatalog interface {
 	// UnlockBuildIDs releases the locks taken by LockBuildIDs. buildIDs must
 	// not contain duplicates.
 	UnlockBuildIDs(buildIDs []int64)
-	// UpdateSegmentIndex installs a record in memory for test fixtures.
-	// A caller using it concurrently must hold the build-ID lock.
-	UpdateSegmentIndex(segIdx *model.SegmentIndex)
 	// PublishStoredIndexSizes writes the stored index size of every collection
 	// whose size changed to the gauge. A write can wait for a Prometheus scrape,
 	// so callers must not hold a segment writer lock or fieldIndexLock.
@@ -114,6 +111,5 @@ type CompactionProtection interface {
 }
 
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel
-// with segment loading and installs the returned catalog and protection
-// before reloading segment indexes from manifests.
+// with segment loading and binds index summary reads to the loaded segment metadata.
 type DomainMetaLoader func(ctx context.Context, collectionIDs []int64) (SegmentIndexCatalog, CompactionProtection, error)

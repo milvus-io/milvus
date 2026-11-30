@@ -396,6 +396,14 @@ func (m *IndexMeta) NotifyManifestIndexMigration(record *model.SegmentIndex) {
 	if !catalogBackfillCandidate(record) {
 		return
 	}
+	m.WakeManifestIndexBackfill()
+}
+
+// WakeManifestIndexBackfill requests a scan after a segment becomes eligible.
+func (m *IndexMeta) WakeManifestIndexBackfill() {
+	if m == nil {
+		return
+	}
 	select {
 	case m.manifestIndexBackfillNotify <- struct{}{}:
 	default:
@@ -1013,7 +1021,7 @@ func (m *IndexMeta) GetSegmentsIndexTasks(collectionID UniqueID, segIDs []Unique
 	defer m.fieldIndexLock.RUnlock()
 	segmentsIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex)
 	for _, segmentID := range segIDs {
-		segmentsIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID)
+		segmentsIndexes[segmentID] = m.GetSegmentIndexTasksLocked(collectionID, segmentID)
 	}
 	return segmentsIndexes
 }
@@ -1034,7 +1042,7 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 	}
 	segmentIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
-		segmentIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID)
+		segmentIndexes[segmentID] = m.GetSegmentIndexTasksLocked(collectionID, segmentID)
 	}
 	return indexes, segmentIndexes
 }
@@ -1082,10 +1090,11 @@ func (m *IndexMeta) GetAllSegmentIndexSummaries(segID UniqueID) []*model.Segment
 func (m *IndexMeta) GetSegmentIndexTasks(collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-	return m.getSegmentIndexTasksLocked(collectionID, segmentID)
+	return m.GetSegmentIndexTasksLocked(collectionID, segmentID)
 }
 
-func (m *IndexMeta) getSegmentIndexTasksLocked(collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
+// GetSegmentIndexTasksLocked returns detached live records. Hold RLockFieldIndexes.
+func (m *IndexMeta) GetSegmentIndexTasksLocked(collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
 	if m.SegmentIndexes == nil {
 		return nil
 	}

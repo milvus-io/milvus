@@ -667,6 +667,7 @@ func (t *Task) resumeCopyPublication() bool {
 		t.markTaskAndJobFailed(g.FailReason)
 		return true
 	}
+	t.indexMeta.WakeManifestIndexBackfill()
 	if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCleanup(false)); err != nil {
 		mlog.Warn(t.Ctx, "cannot resume copy publication", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return true
@@ -1238,7 +1239,14 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 			// observe its outcome on the next poll without waiting on deletion.
 			return nil
 		}
-		defer locks.Unlock(task.GetTaskId())
+		taskID := task.GetTaskId()
+		wakeBackfill := false
+		defer func() {
+			locks.Unlock(taskID)
+			if wakeBackfill {
+				indexMeta.WakeManifestIndexBackfill()
+			}
+		}()
 		current := copyMeta.GetTask(ctx, task.GetTaskId())
 		if current != nil {
 			task = current
@@ -1261,6 +1269,7 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 			if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
 				return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrDataIntegrityMsg("copy publication group %d failed: %s", group.GroupID, group.FailReason))
 			}
+			wakeBackfill = true
 			return copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCleanup(false))
 		}
 		// Even a late result rejected below owns files that need durable cleanup.
@@ -1331,6 +1340,9 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 				if err != nil {
 					return err
 				}
+				// Staging durably clears IsImporting. Earlier wakes can
+				// have been consumed while the targets were still importing.
+				wakeBackfill = true
 			}
 		}
 

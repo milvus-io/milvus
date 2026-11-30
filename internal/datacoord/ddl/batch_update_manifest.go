@@ -19,7 +19,10 @@ package ddl
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
@@ -78,6 +81,10 @@ func (c *Callbacks) batchUpdateManifestV2AckCallback(ctx context.Context, result
 	if len(operators) > 0 {
 		if err := c.Meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 			mlog.Warn(ctx, "batch update manifest failed", mlog.Err(err))
+			var conflict *meta.ManifestAdoptionConflict
+			if errors.As(err, &conflict) {
+				return registry.RejectAckCallback(err)
+			}
 			return err
 		}
 		// The SegmentMeta mutation is committed (manifest versions advanced

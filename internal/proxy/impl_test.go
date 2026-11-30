@@ -3830,8 +3830,14 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 		})
 	})
 
-	t.Run("success", func(t *testing.T) {
-		mockey.PatchConvey("TestProxy_BatchUpdateManifest_success", t, func() {
+	for _, test := range []struct {
+		name   string
+		result error
+	}{
+		{name: "success"},
+		{name: "manifest_adoption_conflict", result: merr.Wrap(merr.ErrServiceUnimplemented, "index inventory changed after manifest preflight")},
+	} {
+		mockey.PatchConvey(test.name, t, func() {
 			metaCache := &MetaCache{}
 			mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
 				return UniqueID(100), nil
@@ -3848,7 +3854,7 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			mixcoord := &grpcmixcoordclient.Client{}
 			node.mixCoord = mixcoord
 			mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
-				return merr.Success(), nil
+				return merr.Status(test.result), nil
 			}).Build()
 
 			resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
@@ -3860,9 +3866,10 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			})
 
 			assert.NoError(t, err)
-			assert.True(t, merr.Ok(resp))
+			assert.Equal(t, merr.Status(test.result).GetCode(), resp.GetCode())
+			assert.Equal(t, merr.Status(test.result).GetReason(), resp.GetReason())
 		})
-	})
+	}
 }
 
 func TestProxyAdmitsMilvusTableStructSubField(t *testing.T) {

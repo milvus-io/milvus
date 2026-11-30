@@ -19,6 +19,15 @@ type (
 	messageInnerAckCallback                              = func(ctx context.Context, msg message.BroadcastMutableMessage, result map[string]*message.AppendResult) error
 )
 
+// AckCallbackRejection ends a broadcast with a caller-visible error. A
+// callback can reject only if it has left the operation unapplied.
+type AckCallbackRejection struct{ error }
+
+func (r *AckCallbackRejection) Unwrap() error { return r.error }
+
+// RejectAckCallback reports a rejection. Ordinary errors retry the callback.
+func RejectAckCallback(err error) error { return &AckCallbackRejection{err} }
+
 // messageAckCallbacks is the map of message type to the callback function.
 // Protected by messageAckCallbacksMu for concurrent access from tests (ResetRegistration)
 // and broadcaster goroutines (CallMessageAckCallback).

@@ -2540,8 +2540,8 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
 		segment := s.meta.GetSegment(ctx, item.GetSegmentId())
-		if segment != nil && (segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0) {
-			return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest adoption cannot preserve the published index inventory; use structured backfill")), nil
+		if err := meta.CheckManifestAdoption(segment, item.GetManifestVersion()); err != nil {
+			return merr.Status(err), nil
 		}
 		items = append(items, &messagespb.BatchUpdateManifestItem{
 			SegmentId:       item.GetSegmentId(),
