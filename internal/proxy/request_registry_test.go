@@ -307,11 +307,14 @@ func TestCancelCountsOnlyWhatItActuallyCanceled(t *testing.T) {
 	defer node.unregisterRequest(e1)
 	defer node.unregisterRequest(e2)
 
-	// one call, two real cancellations and one id nobody holds
-	canceled, notFound := node.cancelRequests(context.Background(), []string{testReqID(1), testReqID(2), testReqID(99)}, "", "root", "test")
+	// Duplicate IDs in one call must not create another counter increment
+	// or target-side audit. Unknown IDs are reported once as well.
+	logs := captureProxyLogs(t)
+	canceled, notFound := node.cancelRequests(context.Background(), []string{testReqID(1), testReqID(1), testReqID(2), testReqID(99), testReqID(99)}, "", "root", "test")
 	require.Len(t, canceled, 2)
 	assert.Equal(t, []string{testReqID(99)}, notFound)
 	assert.Equal(t, float64(2), testutil.ToFloat64(counter)-before)
+	assert.Equal(t, 2, strings.Count(logs.String(), "request canceled by operator"))
 
 	// canceling the same requests again, before they have left, still
 	// returns them, now in state Canceling, but counts nothing
@@ -322,6 +325,7 @@ func TestCancelCountsOnlyWhatItActuallyCanceled(t *testing.T) {
 		assert.Equal(t, reqregistry.StateCanceling, info.State)
 	}
 	assert.Equal(t, float64(2), testutil.ToFloat64(counter)-before)
+	assert.Equal(t, 2, strings.Count(logs.String(), "request canceled by operator"))
 
 	// and the list shows them as canceling until they leave
 	for _, info := range node.listRunningRequests(reqregistry.Filter{}) {
