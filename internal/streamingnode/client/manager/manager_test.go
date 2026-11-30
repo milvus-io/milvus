@@ -804,7 +804,7 @@ func startTestSNManagerServer(t *testing.T, serverID int64) (string, *fakeStream
 	svc := &fakeStreamingManagerServer{}
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(
-			streamingserviceinterceptor.NewServiceUnaryServerInterceptor(),
+			streamingserviceinterceptor.NewStreamingServiceUnaryServerInterceptor(),
 			pkginterceptor.ServerIDValidationUnaryServerInterceptor(func() int64 { return serverID }),
 		),
 	)
