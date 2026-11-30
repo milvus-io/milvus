@@ -24,8 +24,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -55,9 +58,6 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 		CollectionID: collectionID,
 	})
 	if err := merr.CheckRPCCall(resp, err); err != nil {
-		if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
-			return nil, importPrivilegeDenied()
-		}
 		return nil, merr.Wrap(err, "resolve import resource")
 	}
 	if resp.GetCollectionID() != collectionID || resp.GetDbName() == "" || resp.GetSchema().GetName() == "" {
@@ -68,6 +68,31 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 		updateTimestamp: resp.GetUpdateTimestamp(),
 		revisionKnown:   resp.GetUpdateTimestampStr() == strconv.FormatUint(resp.GetUpdateTimestamp(), 10),
 	}, nil
+}
+
+// authorizeRetainedImport checks grants that apply to every collection in every
+// database. RootCoord expands collection privilege groups into individual grants.
+// Exact scope matters here: a request-side "*" in the ordinary group matcher
+// can match a grant on just one collection.
+func authorizeRetainedImport(subject rbacSubject, requireLiveCollection bool) error {
+	if requireLiveCollection {
+		return importPrivilegeDenied()
+	}
+	if subject.bypass {
+		return nil
+	}
+	allCollections := funcutil.PolicyForResource(util.AnyWord, commonpb.ObjectType_Collection.String(), util.AnyWord)
+	const matcher = `r.sub == "admin" || (r.sub == p.sub && r.obj == p.obj && globMatch(r.act, p.act))`
+	for _, role := range subject.roleNames {
+		allowed, err := privilege.GetEnforcer().EnforceWithMatcher(matcher, role, allCollections, commonpb.ObjectPrivilege_PrivilegeImport.String())
+		if err != nil {
+			return err
+		}
+		if allowed {
+			return nil
+		}
+	}
+	return importPrivilegeDenied()
 }
 
 func importSubject(ctx context.Context) (rbacSubject, error) {
@@ -178,7 +203,7 @@ func (node *Proxy) filterImportJobs(ctx context.Context, dbName string, collecti
 			}
 			decisions[id] = d
 		}
-		if errors.Is(d.err, merr.ErrPrivilegeNotPermitted) {
+		if errors.IsAny(d.err, merr.ErrPrivilegeNotPermitted, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
 			continue
 		}
 		if d.err != nil {

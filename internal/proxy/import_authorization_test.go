@@ -28,7 +28,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -392,6 +394,79 @@ func TestImportMetadataFailsClosed(t *testing.T) {
 			}
 			require.Empty(t, resp.GetJobIDs())
 			require.Empty(t, resp.GetReasons())
+		})
+	}
+}
+
+func TestRetainedImportProgressAfterDrop(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, role, db, collection, action string
+		dropOnRecheck                            bool
+		lookupErr, wantErr                       error
+	}{
+		{"unbound root", "root", "", "", "", "", false, merr.ErrCollectionNotFound, nil},
+		{"admin", "system", "admin", "", "", "", false, merr.ErrDatabaseNotFound, nil},
+		{"all collections import", "user", "rw", "*", "*", "PrivilegeImport", false, merr.ErrCollectionNotFound, nil},
+		{"drop during recheck", "user", "rw", "*", "*", "PrivilegeImport", true, merr.ErrDatabaseNotFound, nil},
+		{"one database", "user", "rw", "tenant_b", "*", "PrivilegeImport", false, merr.ErrCollectionNotFound, merr.ErrPrivilegeNotPermitted},
+		{"one collection legacy group", "user", "rw", "*", "records", "PrivilegeGroupReadWrite", false, merr.ErrCollectionNotFound, merr.ErrPrivilegeNotPermitted},
+		{"progress only", "user", "ro", "*", "*", "PrivilegeGetImportProgress", false, merr.ErrDatabaseNotFound, merr.ErrPrivilegeNotPermitted},
+		{"coordinator unavailable", "system", "admin", "", "", "", false, merr.ErrServiceUnavailable, merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, _ := setupMetadataPrivileges(t)
+			var policies []string
+			if tc.action != "" {
+				policies = []string{funcutil.PolicyForPrivilege(tc.role, "Collection", tc.collection, tc.action, tc.db)}
+			}
+			if tc.role != "" {
+				privilege.GetPrivilegeCache().InitPolicyInfo(policies, []string{funcutil.EncodeUserRoleCache(tc.user, tc.role)})
+			}
+			c := &importAuthorizationCoordinator{metadataPrivilegeCoordinator: coord}
+			lookups := 0
+			c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+				lookups++
+				if tc.dropOnRecheck && lookups == 1 {
+					return &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 41, DbName: "tenant_b", Schema: &schemapb.CollectionSchema{Name: "renamed"}, UpdateTimestampStr: "0"}, nil
+				}
+				return &milvuspb.DescribeCollectionResponse{Status: merr.Status(tc.lookupErr)}, nil
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), tc.user, "tenant_b")
+			req := &internalpb.GetImportProgressRequest{JobID: "100"}
+			for _, snapshot := range []*internalpb.GetImportProgressResponse{
+				{Status: merr.Success(), CollectionId: 41, CollectionName: "original", State: internalpb.ImportJobState_Completed, Progress: 100, ImportedRows: 600},
+				{Status: merr.Success(), CollectionId: 41, CollectionName: "original", State: internalpb.ImportJobState_Failed, Reason: "collection dropped"},
+			} {
+				c.progress = snapshot
+				lookups = 0
+				got, err := node.GetImportProgress(ctx, req)
+				require.NoError(t, err)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, merr.Error(got.GetStatus()), tc.wantErr)
+					require.Empty(t, got.GetCollectionName())
+					require.Empty(t, got.GetReason())
+				} else {
+					require.True(t, proto.Equal(snapshot, got), "got %v", got)
+				}
+				if tc.dropOnRecheck {
+					require.Equal(t, 2, lookups)
+				}
+			}
+			if tc.wantErr == nil {
+				lookups = 0
+				mutation, err := node.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{JobID: "100", RequireLiveCollection: true})
+				require.NoError(t, err)
+				require.ErrorIs(t, merr.Error(mutation.GetStatus()), merr.ErrPrivilegeNotPermitted)
+				require.Empty(t, mutation.GetCollectionName())
+			}
+			c.progress = &internalpb.GetImportProgressResponse{Status: merr.Status(merr.ErrImportSysFailed)}
+			lookups = 0
+			got, err := node.GetImportProgress(ctx, req)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(got.GetStatus()), merr.ErrPrivilegeNotPermitted)
+			require.Zero(t, lookups)
 		})
 	}
 }

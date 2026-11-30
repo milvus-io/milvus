@@ -6321,10 +6321,16 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 		if err == nil {
 			err = node.authorizeImportResource(ctx, resp.GetCollectionId(), resource, subject)
 		}
+		if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
+			// The collection can disappear on either identity lookup. Keep the
+			// job's historical name when returning the DataCoord snapshot.
+			err = authorizeRetainedImport(subject, req.GetRequireLiveCollection())
+		} else if err == nil {
+			resp.CollectionName = resource.collectionName
+		}
 		if err != nil {
 			return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
 		}
-		resp.CollectionName = resource.collectionName
 	}
 	return resp, nil
 }
