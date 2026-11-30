@@ -389,7 +389,9 @@ count under a shared lock. Missing or stale entries return `Miss` without
 reserving bitmap capacity or allocating a result holder. Memory lookup retains
 an immutable payload reference and releases both manager and pool locks;
 disk lookup retains the file owner and uses only its per-file shared lock
-during pread. Prefetch retains a metadata handle without allocating bitmaps.
+during pread. The standalone `Lookup` API is metadata-only. Raw adapter
+prefetch calls `GetWithStatus`, which materializes the complete pair on a hit
+and retains it in the adapter for `Eval()` to consume after joining prefetch.
 Immediately before decoding or reading the value, the manager
 reserves `2 * ceil(active_count / 64) * 8` bytes for the result/validity pair
 and allocates its holder. The reservation is non-blocking. If it would exceed
@@ -568,15 +570,19 @@ ExprSet construction, after normal compilation and optimization
   -> expression cache disabled: return the original expression tree unchanged
   -> expression cache enabled: decorate eligible SegmentExpr leaves
 
-Driver prefetch
+Driver prefetch (when enabled and forwarded by the operator)
   -> cache adapter determines the wrapped expression's execution path
-  -> RawData + eligible: adapter looks up the expression cache
-       -> hit: retain a metadata read handle; do not prefetch raw data
+  -> RawData + eligible: adapter calls GetWithStatus once
+       -> hit: load the full result/validity pair and retain its reservation;
+               release the backend handle and skip raw-data prefetch
        -> miss: delegate to the wrapped expression's existing raw-data prefetch
+       -> resource limit: prepare raw data; disable cache capture for this instance
 
 Eval
-  -> adapter repeats the lookup lazily when the caller did not run prefetch
-  -> hit: decode on demand; move a whole batch, slice batches, or read requested bits
+  -> wait for asynchronous prefetch; if none was scheduled, perform the same
+     lookup and materialization synchronously through EnsureLookup
+  -> hit: reuse the retained pair; move a whole batch, slice batches, or gather
+          requested offsets in memory without another backend read
   -> miss: delegate to the existing RawData evaluator, including SkipIndex
            -> writes enabled: passively append the returned unmasked batch
               and put only after exact full-segment coverage
@@ -598,13 +604,27 @@ policy gates admission, capture, and put, but not lookup. This keeps dynamic
 casts and optimizer behavior unchanged and keeps the disabled Eval path
 identical to the pre-feature path.
 
-`Driver` already invokes expression prefetch, so it requires no new branch. The
-adapter resolves the wrapped `SegmentExpr` execution path before delegating raw
-prefetch. It performs lookup before that delegation, allowing a hit to suppress
-`PrefetchRawData()`. An idempotent lazy lookup in the adapter's `Eval()` covers
-unit tests and other direct callers that do not prefetch. A `std::once_flag`
-owned by the adapter protects this lookup; it does not add state to an
-undecorated expression and must not reuse execution-path initialization state.
+When Driver prefetch is enabled, operators that forward expression prefetch
+schedule the adapter on the prefetch thread pool. The adapter resolves the
+wrapped `SegmentExpr` execution path and calls `EnsureLookup` before delegating
+raw prefetch. A hit decodes the full pair from memory or reads the slot header
+and both complete bitmaps from disk, allowing it to skip `PrefetchRawData()`.
+The full-pair reservation remains held with the retained bitmaps. A miss
+prepares the wrapped expression's data; a materialization-budget rejection
+does the same but disables cache capture for this adapter instance.
+
+`Eval()` joins the prefetch future before consuming the pair. If no asynchronous
+prefetch was scheduled, its `WaitPrefetch()` calls `EnsureLookup` synchronously.
+A `std::once_flag` makes this lookup and materialization run at most once per
+adapter. Subsequent offset batches gather from the private pair in memory.
+
+This schedules cache-hit I/O and decoding before expression evaluation so they
+can overlap other work. It also starts bitmap memory usage earlier. If an
+expression is later skipped by short-circuiting, its prefetched pair may never
+be consumed; the read cost and earlier budget occupancy are performance
+tradeoffs, not a measured latency improvement. Prefetch does not compute and
+populate a missing expression-cache entry; admission and capture remain on the
+normal evaluation path.
 
 On a hit, both cached bitmaps must have exactly `active_count` bits. A malformed
 or stale value is a miss. The expression retains local `shared_ptr`s, so global
@@ -626,8 +646,8 @@ enum class RawCacheLookupState { Unchecked, Ineligible, Miss, Hit };
 struct RawExprCacheState {
     RawCacheLookupState lookup_state{RawCacheLookupState::Unchecked};
 
-    // Metadata retained by prefetch; a sequential hit decodes lazily.
-    ExprResCacheManager::ReadHandle reader;
+    // Full pair materialized during prefetch, or synchronously on first Eval.
+    // Aliasing owners retain the materialization lease, not a backend handle.
     std::shared_ptr<TargetBitmap> result;
     std::shared_ptr<TargetBitmap> valid_result;
 
@@ -696,7 +716,8 @@ non-null. End-of-stream is a handled cache hit whose output is legitimately
 For sequential input:
 
 1. compute `actual_rows = min(batch_size, active_count - sequential_pos)`;
-2. slice both result and validity bitmaps at `sequential_pos`;
+2. move the private pair with its reservation when this batch covers the entire
+   segment from position zero; otherwise slice both bitmaps at `sequential_pos`;
 3. advance the logical position and call the wrapped expression's existing
    `MoveCursor()` once when `actual_rows > 0`;
 4. return `nullptr` when `actual_rows == 0`.
