@@ -54,6 +54,14 @@ func (p runningRequestEvidencePod) run(ctx context.Context, args ...string) (str
 	return strings.TrimSpace(string(out)), err
 }
 
+func (p runningRequestEvidencePod) logs(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "kubectl", "-n", p.namespace, "logs", p.name,
+		"-c", p.container, "--since=3m").CombinedOutput()
+	return string(out), err
+}
+
 func (p runningRequestEvidencePod) mustRun(t *testing.T, ctx context.Context, args ...string) {
 	t.Helper()
 	out, err := p.run(ctx, args...)

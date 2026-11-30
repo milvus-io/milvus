@@ -6,7 +6,7 @@ Run these tests against a dedicated Milvus test deployment. The
 ```sh
 cd tests/go_client
 go test -tags running_requests_l3 ./testcases \
-  -run '^TestGoCancel(HybridSearchWorkerStreams|QueryWaitingForAutoLoad|MergedSearchGroupMember)$' \
+  -run '^TestGoCancel(HybridSearchWorkerStreams|QueryWaitingForAutoLoad|MergedSearchGroupMember|LongSearchWorkerExit)$' \
   -count=1 -v
 ```
 
@@ -22,6 +22,7 @@ Each test uses kubectl in the current context. Set the relevant
 | HybridSearch worker streams | `HYBRID_WORKER` (default container `querynode`). Use the QueryView checkpoint image with streaming reduce enabled and one QueryNode serving the sealed data. The two ANN predicates produce distinct worker plans. |
 | Query waiting for automatic load | `QUERYCOORD` (default container `mixcoord`). Use the QueryView checkpoint image with `proxy.enableAutoLoad=true` and `queryCoord.loadTimeoutSeconds` above 40 seconds. |
 | Merged search group | `MERGE_WORKER` (default container `querynode`). Set `RR_QUERY_PATH=legacy` and use the existing RR19 T10 checkpoint build on a server version that routes Search through the legacy QueryNode scheduler. The default QueryView route does not exercise this case. |
+| Long Search worker exit | `T14_WORKER` (default container `querynode`). Use the existing RR19 T14 native instrumentation and one QueryNode serving the sealed data. The computing case also requires the native Driver cancellation log from that same worker. Keep T14 checkpoint runs serial on the selected worker. |
 
 To prepare the HybridSearch and Query checkpoint image, apply
 `queryview_checkpoints.patch` to a disposable checkout before building the
