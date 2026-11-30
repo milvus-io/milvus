@@ -19,7 +19,9 @@ package rootcoord
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -2212,6 +2214,9 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
 		}}
 		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
+		// The same relative request also matches a previously pinned absolute path.
+		stored.Fields[0].TypeParams[2].Value = strings.Replace(multi.Value, "legacy-ca.pem", filepath.Join(Params.TLSAllowedPath.GetValue(), "legacy-ca.pem"), 1)
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
 		// Collection.Equal omits functions; a newly selected input changes admission.
 		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
 			Name: "signature", Type: schemapb.FunctionType_MinHash, InputFieldNames: []string{field1},
