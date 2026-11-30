@@ -585,9 +585,8 @@ proxy:
     legacyArrayResponse: false
     enablePprof: true # Whether to enable pprof middleware on the metrics port
     # high-level restful api, reject a search/query request with HTTP 429 while the proxy's DQL task
-    # queue is full, before the request body is decoded. The scheduler rejects such a request with the same
-    # TooManyRequests error anyway, but only after the body has been decoded; admission moves the same verdict before that
-    # cost. Disabling restores the old always-decode behavior.
+    # queue is full, before reading or decompressing the request body. If disabled, the scheduler still checks
+    # the queue when the request is enqueued.
     dqlAdmissionEnabled: true
     readHeaderTimeout: 5s # HTTP server timeout for reading request headers
     readTimeout: 0s # HTTP server timeout for reading the entire request, including the body. 0 disables this timeout
@@ -600,6 +599,14 @@ proxy:
     enableWebUI: true # Whether to enable setting the WebUI middleware on the metrics port
     queryDefaultLimit: -1 # Default limit for REST v2 Query requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
     searchDefaultLimit: -1 # Default limit for REST v2 Search and HybridSearch requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
+    compression:
+      # Whether the RESTful API can serve gzip and zstd responses. A client that requires compression receives HTTP 406
+      # if no enabled coding is acceptable, or HTTP 503 if every encoder slot is occupied. These responses have no body and
+      # the route is not invoked. With either setting, the RESTful API decodes gzip and zstd requests after authentication and any applicable
+      # DQL admission check. Every RESTful response advertises Accept-Encoding: zstd, gzip. gRPC requests
+      # on a shared port are not affected.
+      enabled: true
+      minResponseSize: 1024 # Responses smaller than this many bytes can be sent uncompressed when the client accepts identity. Up to this many bytes of each response are held in memory until that is known, so keep it small. Unit: byte
   ip:  # TCP/IP address of proxy. If not specified, use the first unicastable address
   port: 19530 # TCP port of proxy
   internalPort: 19529
@@ -652,10 +659,10 @@ queryCoord:
     enabled: false # whether QueryCoord releases collections after the configured time to idle (TTI) or under Worker QN memory pressure; effective only when proxy.enableAutoLoad is true
     ttiSeconds: 3600
     checkIntervalSeconds: 10
-    releaseConcurrency: 16 # maximum concurrent automatic collection releases per scan; runtime updates take effect on the next scan
+    releaseConcurrency: 16 # maximum concurrent automatic collection releases
     lruHighWatermarkPercentage: 85 # Worker QueryNode pool anonymous resident memory percentage that starts collection LRU release; takes effect on the next scan
     lruLowWatermarkPercentage: 80 # Worker QueryNode pool anonymous resident memory percentage that stops selecting collection LRU releases; must be below the high watermark
-    lruMaxEvictionsPerScan: 64 # maximum collection LRU releases selected per scan, independent of releaseConcurrency
+    lruMaxEvictionsPerScan: 64 # maximum queued and running collection LRU releases across scans
   distRequestTimeout: 5000 # the request timeout for querycoord fetching data distribution from querynodes, in milliseconds
   heatbeatWarningLag: 5000 # the lag value for querycoord report warning when last heatbeat is too old, in milliseconds
   enableDataDistributionDelta: true # whether querycoord requests delta data distribution reports from querynodes

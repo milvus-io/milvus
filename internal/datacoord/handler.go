@@ -821,6 +821,12 @@ func uncompressIndexFiles(ctx context.Context, h *ServerHandler, segment *datapb
 			if segIdx.IndexType != "" {
 				setIndexParam(indexParams, common.IndexTypeKey, segIdx.IndexType)
 			}
+			if segIdx.LegacyRowDomain {
+				indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+					Key:   common.LegacyRowDomainKey,
+					Value: "true",
+				})
+			}
 
 			indexesFiles = append(indexesFiles, &indexpb.IndexFilePathInfo{
 				SegmentID:                 segment.GetID(),

@@ -48,6 +48,7 @@ type SegmentIndex struct {
 	// keep it even after their entry leaves the current manifest. The zero value
 	// conservatively treats a record as catalog-backed. It is not serialized.
 	ManifestPublished bool
+	LegacyRowDomain   bool
 }
 
 func (s *SegmentIndex) NumIndexFiles() int {
@@ -89,6 +90,7 @@ func UnmarshalSegmentIndexModel(segIndex *indexpb.SegmentIndex) *SegmentIndex {
 		CurrentScalarIndexVersion: segIndex.CurrentScalarIndexVersion,
 		IndexType:                 segIndex.IndexType,
 		IndexStorePathVersion:     segIndex.IndexStorePathVersion,
+		LegacyRowDomain:           segIndex.LegacyRowDomain,
 	}
 }
 
@@ -119,6 +121,7 @@ func MarshalSegmentIndexModel(segIdx *SegmentIndex) *indexpb.SegmentIndex {
 		CurrentScalarIndexVersion: segIdx.CurrentScalarIndexVersion,
 		IndexType:                 segIdx.IndexType,
 		IndexStorePathVersion:     segIdx.IndexStorePathVersion,
+		LegacyRowDomain:           segIdx.LegacyRowDomain,
 	}
 }
 
