@@ -1,0 +1,68 @@
+"""Cancel individual in-flight iterator batch RPCs."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from uuid import uuid4
+
+import pytest
+from common.common_type import CaseLabel
+from milvus_client.running_requests_helpers import DIM, management_clients, management_records, search_collection, wait_for_requests
+from pymilvus import MilvusException
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("kind", ["Search", "Query"], ids=["search-iterator", "query-iterator"])
+def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_clients, monkeypatch):
+    app, operator = management_clients
+    collection = f"running_requests_iterator_{uuid4().hex}"
+    expr = f"id >= -{int(uuid4().hex[:7], 16)}"
+    reason = f"iterator-batch-{uuid4().hex}"
+
+    with search_collection(app, collection) as vectors, ExitStack() as resources:
+        def iterator(client):
+            if kind == "Search":
+                return client.search_iterator(
+                    collection, data=vectors[:1].tolist(), anns_field="vector",
+                    batch_size=8192, limit=24576, filter=expr,
+                    search_params={"metric_type": "L2"}, timeout=90,
+                )
+            return client.query_iterator(
+                collection, batch_size=16384, limit=49152, filter=expr,
+                output_fields=["id", "vector"], timeout=90,
+            )
+
+        target = iterator(app)
+        resources.callback(target.close)
+        reference = iterator(operator)
+        resources.callback(reference.close)
+        baseline = reference.next()
+        assert len(baseline) > 0
+
+        stub = app._get_connection()._stub
+        original = getattr(stub, kind)
+        attempts = []
+
+        def counted_rpc(*args, **kwargs):
+            attempts.append(1)
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            patch.setattr(stub, kind, counted_rpc)
+            call = pool.submit(target.next)
+            row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
+            assert len(attempts) == 1 and row.cancellable and row.collection_name == collection, row
+            canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
+            assert [item.request_id for item in canceled.canceled] == [row.request_id], canceled
+            assert canceled.not_found == canceled.undetermined == [], canceled
+            with pytest.raises(MilvusException) as error:
+                call.result(timeout=90)
+            assert error.value.code == 3002 and reason in error.value.message
+            assert len(attempts) == 1
+        assert all(item.request_id != row.request_id for item in management_records(operator, collection_name=collection))
+        following = reference.next()
+        assert len(following) > 0
+        if kind == "Search":
+            assert set(baseline.ids()).isdisjoint(following.ids())
+        else:
+            assert {row["id"] for row in baseline}.isdisjoint(row["id"] for row in following)
+            assert all(len(row["vector"]) == DIM for row in following)

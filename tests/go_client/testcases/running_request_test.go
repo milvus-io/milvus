@@ -160,6 +160,10 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	common.CheckErr(t, err, true)
 	require.Empty(t, again.Canceled)
 	require.Equal(t, []string{running.ID}, again.NotFound)
+
+	t.Run("mixed-batch", func(t *testing.T) {
+		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, running.ID, vectors)
+	})
 }
 
 // TestCancelRequestsEmptyIDs rejects empty/nil IDs before any management RPC.

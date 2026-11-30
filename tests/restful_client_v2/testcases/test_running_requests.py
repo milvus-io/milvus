@@ -264,3 +264,49 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert [row["requestId"] for row in result["canceled"]] == [request_id], result
         assert call.result(timeout=95)["code"] == 3002
     assert all(row["requestId"] != request_id for row in records())
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
+    filters, node_id, vectors = rest_search_workload
+    expr = "id >= 0"
+
+    def records(payload):
+        result = successful(rest, "requests/running/list", payload)
+        assert single_node_id(result) == node_id
+        return result["requests"] or []
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(
+            rest, "entities/search",
+            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            timeout=90,
+        )
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            rows = records(filters)
+            if rows:
+                assert len(rows) == 1 and rows[0]["expr"] == expr, rows
+                request_id = rows[0]["requestId"]
+                break
+            if call.done():
+                pytest.fail(f"Search completed before List captured it: {call.result()}")
+            sleep(0.02)
+        else:
+            pytest.fail("List did not capture the live Search")
+
+        for defaults in (
+            {"dbName": "", "user": "", "minElapsedMs": 0},
+            {"dbName": None, "user": None, "minElapsedMs": None},
+        ):
+            rows = records({**filters, **defaults})
+            assert [row["requestId"] for row in rows] == [request_id], rows
+        assert not call.done(), "Search completed while applying optional List fields"
+        canceled = successful(rest, "requests/running/cancel", {
+            "requestIds": [request_id], "reason": None, "user": None,
+        })
+        assert [row["requestId"] for row in canceled["canceled"]] == [request_id], canceled
+        assert canceled["notFound"] == canceled["undetermined"] == [], canceled
+        response = call.result(timeout=95)
+        assert response["code"] == 3002 and "request canceled" in response["message"], response
+    assert not records(filters)

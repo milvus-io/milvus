@@ -10,7 +10,9 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import NQ, TOPK, search_collection
+from milvus_client.running_requests_helpers import (
+    NQ, TOPK, management_records, search_collection, search_for_management, wait_for_requests,
+)
 from pymilvus import MilvusClient, MilvusException
 
 
@@ -121,3 +123,59 @@ def test_list_and_cancel_search_across_proxies(running_request_proxy_clients):
         remaining = list_requests()
         assert answered_nodes(remaining) == nodes
         assert all(row.request_id != target_row.request_id for row in remaining.requests)
+
+
+
+@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.parametrize("entry", [0, 1], ids=["proxy-a", "proxy-b"])
+def test_batch_cancel_targets_on_both_proxies(running_request_proxy_clients, entry):
+    app_a, _, app_b = running_request_proxy_clients
+    clients = (app_a, app_b)
+    operator = clients[entry]
+    name = f"running_requests_cluster_batch_{uuid4().hex}"
+    reason = f"cluster-batch-{uuid4().hex}"
+    expressions = {f"id >= -{i}": clients[(i - 1) % 2] for i in range(1, 5)}
+    targets = {"id >= -1", "id >= -2"}
+    controls = expressions.keys() - targets
+
+    with search_collection(app_a, name) as vectors:
+        expected = search_for_management(app_a, name, vectors[:1], "id >= 0")[0]
+        assert len(expected) == TOPK
+        expected_ids = [hit["id"] for hit in expected]
+        expected_distances = pytest.approx([hit["distance"] for hit in expected])
+        repeated = np.repeat(vectors[:1], NQ, axis=0)
+        start = Barrier(len(expressions))
+
+        def invoke(client, expr):
+            start.wait(timeout=10)
+            return search_for_management(client, name, repeated, expr)
+
+        with ThreadPoolExecutor(max_workers=len(expressions)) as pool:
+            calls = {expr: pool.submit(invoke, client, expr) for expr, client in expressions.items()}
+            rows = wait_for_requests(operator, name, calls)
+            proxy_a, proxy_b = rows["id >= -1"].proxy_id, rows["id >= -2"].proxy_id
+            assert proxy_a > 0 and proxy_b > 0 and proxy_a != proxy_b, rows
+            assert rows["id >= -3"].proxy_id == proxy_a and rows["id >= -4"].proxy_id == proxy_b, rows
+            assert len({row.request_id for row in rows.values()}) == len(expressions), rows
+            assert not any(call.done() for call in calls.values()), "All requests must be live before batch Cancel"
+
+            target_ids = {rows[expr].request_id for expr in targets}
+            canceled = operator.cancel_requests(sorted(target_ids), reason=reason, timeout=10)
+            assert len(canceled.canceled) == len(target_ids), canceled
+            assert {row.request_id for row in canceled.canceled} == target_ids, canceled
+            assert not canceled.not_found and not canceled.undetermined, canceled
+            assert {node.node_id for node in canceled.node_results} == {proxy_a, proxy_b}, canceled
+            assert all(node.answered and not node.unimplemented for node in canceled.node_results), canceled
+            for expr in targets:
+                with pytest.raises(MilvusException) as error:
+                    calls[expr].result(timeout=60)
+                assert error.value.code == 3002 and reason in error.value.message
+            for expr in controls:
+                result = calls[expr].result(timeout=90)
+                assert len(result) == NQ
+                for hits in result:
+                    assert [hit["id"] for hit in hits] == expected_ids
+                    assert [hit["distance"] for hit in hits] == expected_distances
+
+        remaining = management_records(operator, collection_name=name)
+        assert {row.request_id for row in rows.values()}.isdisjoint(row.request_id for row in remaining)

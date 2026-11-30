@@ -98,3 +98,42 @@ def test_cancel_dql_on_configured_endpoint(management_clients, request_type):
 
         remaining = management_records(operator, collection_name=collection)
         assert {target.request_id, control.request_id}.isdisjoint(row.request_id for row in remaining)
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_invalid_nq_and_placeholders_do_not_leave_registered_requests(management_clients):
+    from pymilvus.client.prepare import Prepare
+    from pymilvus.grpc_gen import milvus_pb2
+
+    app, operator = management_clients
+    collection = f"running_requests_nq_{uuid4().hex}"
+    stub = app._get_connection()._stub
+    with search_collection(app, collection) as vectors:
+        request = Prepare.search_requests_with_expr(
+            collection_name=collection, anns_field="vector", data=vectors[:2].tolist(),
+            param={"metric_type": "L2"}, limit=1,
+        )
+        positive = stub.Search(request, timeout=20)
+        assert positive.status.code == 0 and positive.status.error_code == 0, positive.status
+        valid = request.placeholder_group
+        cases = [
+            ("nq-mismatch", 3, valid, "does not match"),
+            ("no-placeholder", 2, b"", None),
+            ("bad-top-level-tag", 2, b"\x00", "placeholder"),
+            ("truncated-group", 2, b"\x0a\x05\x00", "placeholder"),
+            ("bad-nested-tag", 2, b"\x0a\x01\x00", "placeholder"),
+            ("bad-nested-wire-value", 2, b"\x0a\x02\x18\x80", "placeholder"),
+            ("truncated-value", 2, b"\x0a\x03\x1a\x05\x00", "placeholder"),
+            ("invalid-utf8-tag", 2, b"\x0a\x03\x0a\x01\xff", "placeholder"),
+        ]
+        for name, nq, payload, message in cases:
+            malformed = milvus_pb2.SearchRequest()
+            malformed.CopyFrom(request)
+            malformed.nq, malformed.placeholder_group = nq, payload
+            status = stub.Search(malformed, timeout=20).status
+            assert status.code or status.error_code, (name, status)
+            if name != "no-placeholder":
+                assert status.code == 1100, (name, status)
+            if message:
+                assert message in status.reason.lower(), (name, status)
+            assert not management_records(operator, collection_name=collection), (name, status)
