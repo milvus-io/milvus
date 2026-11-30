@@ -65,9 +65,7 @@ func executeL0RerankChains(ctx context.Context, segDFs []*chain.DataFrame, build
 	}
 
 	var err error
-	if dispatch := segments.SegmentContinuation(ctx); dispatch != nil {
-		err = dispatch(ctx, len(segDFs), executeOneSegment)
-	} else if len(segDFs) == 1 {
+	if len(segDFs) == 1 {
 		err = executeOneSegment(ctx, 0)
 	} else {
 		errGroup, groupCtx := errgroup.WithContext(ctx)

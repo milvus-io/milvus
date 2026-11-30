@@ -91,10 +91,6 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 }
 
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	return s.queryOnView(ctx, req)
-}
-
-func (s *Framework) queryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	if err := validateQueryRequest(req); err != nil {
 		return nil, err
 	}
@@ -141,7 +137,7 @@ func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnView
 		return status.Error(codes.InvalidArgument, "unsupported QueryOnViewStream request or limit")
 	}
 
-	response, err := s.queryOnView(stream.Context(), request)
+	response, err := s.QueryOnView(stream.Context(), request)
 	if err != nil {
 		return err
 	}

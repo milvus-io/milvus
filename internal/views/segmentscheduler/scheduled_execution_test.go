@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -22,7 +23,8 @@ func TestSegmentSQCompatibility(t *testing.T) {
 	makeReq := func() *sqRequest {
 		r := newSQRequest(t.Context(), "search", 1)
 		req := &querypb.SearchRequest{Req: schedulertest.FloatANN(t, 1), DmlChannels: []string{"v1"}}
-		r.search = &scheduledSearch{req: req, compat: batchSignature(req, schema), mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 10}}
+		r.search = &scheduledSearch{req: req, mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 10}}
+		r.search.prepare(schema)
 		return r
 	}
 	owner, other := makeReq(), makeReq()
@@ -61,6 +63,28 @@ func TestSegmentSQCompatibility(t *testing.T) {
 	} {
 		req := proto.CloneOf(owner.search.req)
 		mutate(req)
-		require.Nil(t, batchSignature(req, schema))
+		search := &scheduledSearch{req: req}
+		search.prepare(schema)
+		require.Nil(t, search.compat)
 	}
+	t.Run("request identity belongs to the member", func(t *testing.T) {
+		req := proto.CloneOf(owner.search.req)
+		req.Req.Base = &commonpb.MsgBase{MsgID: 42, Timestamp: 123}
+		search := &scheduledSearch{req: req}
+		search.prepare(schema)
+		require.NotNil(t, search.compat)
+		require.Zero(t, search.compat.Req.Base.MsgID)
+		require.Zero(t, search.compat.Req.Base.Timestamp)
+		require.EqualValues(t, 42, req.Req.Base.MsgID)
+		require.EqualValues(t, 123, req.Req.Base.Timestamp)
+	})
+	t.Run("vector layout must match the pinned schema", func(t *testing.T) {
+		for _, dim := range []string{"0", "3"} {
+			otherSchema := proto.CloneOf(schema)
+			otherSchema.Fields[1].TypeParams[0].Value = dim
+			search := &scheduledSearch{req: owner.search.req}
+			search.prepare(otherSchema)
+			require.Nil(t, search.compat, "schema dimension %s", dim)
+		}
+	})
 }

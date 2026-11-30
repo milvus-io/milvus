@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -326,6 +327,57 @@ func TestFetchFieldsData_ArrowMatchesRetrieveByOffsets(t *testing.T) {
 		require.Truef(t, proto.Equal(refFD, arrowFD),
 			"field %q (id=%d): Arrow and reference FieldData diverge\narrow=%v\nref=%v",
 			arrowFD.GetFieldName(), arrowFD.GetFieldId(), arrowFD, refFD)
+	}
+}
+
+func TestQueryFieldReadsElementResults(t *testing.T) {
+	fx := setupArrowFetchFixture(t, 2)
+	defer fx.teardown()
+	schema := fx.collection.Schema()
+	merged := &MergedResultWithOffsets{
+		IDs: makeSegcoreIntIDs([]int64{1, 2}), ElementLevel: true,
+		Selections: []OffsetSelection{
+			{SegmentIndex: 1, Offset: 0, ElementIndices: makeElementIndices(2, 3)},
+			{SegmentIndex: 0, Offset: 1, ElementIndices: makeElementIndices(1)},
+		},
+	}
+	params := paramtable.Get()
+	for _, mode := range []string{"protobuf", "arrow"} {
+		t.Run(mode, func(t *testing.T) {
+			fields, err := newQueryFieldReads(fx.plan, fx.segments, merged, mode == "arrow", params.QuotaConfig.MaxOutputSize.GetAsInt64())
+			require.NoError(t, err)
+			defer fields.Release()
+			for i := range fields.Count() {
+				require.NoError(t, fields.Fetch(t.Context(), i))
+			}
+			result, err := fields.assemble(schema, merged)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(merged.IDs, result.Ids))
+			require.True(t, result.ElementLevel)
+			require.Len(t, result.ElementIndices, 2)
+			require.Equal(t, []int32{2, 3}, result.ElementIndices[0].Indices)
+			require.Equal(t, []int32{1}, result.ElementIndices[1].Indices)
+			require.Len(t, result.FieldsData, len(fx.fieldSchemaMap))
+			if mode == "arrow" {
+				var size int64
+				for _, field := range result.FieldsData {
+					require.Empty(t, field.FieldName)
+					size += int64(proto.Size(field))
+				}
+				fields.limit = size
+				_, err = fields.assemble(schema, merged)
+				require.NoError(t, err)
+				fields.limit--
+			} else {
+				limit := &params.QuotaConfig.MaxOutputSize
+				old := limit.GetValue()
+				t.Cleanup(func() { require.NoError(t, params.Save(limit.Key, old)) })
+				require.NoError(t, params.Save(limit.Key, "1"))
+			}
+			result, err = fields.assemble(schema, merged)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Nil(t, result)
+		})
 	}
 }
 

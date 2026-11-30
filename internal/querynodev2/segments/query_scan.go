@@ -57,17 +57,12 @@ func RunQueryScanPipeline(ctx context.Context, req *querypb.QueryRequest, schema
 	// wall time. Includes segment preparation, pool waits and read-gate retries;
 	// excludes the subsequent cross-segment merge and output materialization.
 	start := time.Now()
-	scan := work.Scan
-	if dispatch := SegmentContinuation(ctx); dispatch != nil {
-		err = dispatch(ctx, len(results), scan)
-	} else {
-		group, runCtx := errgroup.WithContext(ctx)
-		group.SetLimit(runtime.GOMAXPROCS(0))
-		for i := range results {
-			group.Go(func() error { return scan(runCtx, i) })
-		}
-		err = group.Wait()
+	group, runCtx := errgroup.WithContext(ctx)
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for i := range results {
+		group.Go(func() error { return work.Scan(runCtx, i) })
 	}
+	err = group.Wait()
 	status := metrics.SuccessLabel
 	if err != nil {
 		status = metrics.FailLabel

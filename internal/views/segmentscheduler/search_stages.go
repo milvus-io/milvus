@@ -4,15 +4,11 @@ import (
 	"context"
 	"sync/atomic"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type SearchSegmentsInput struct {
@@ -77,16 +73,11 @@ func (h *SQHandle) SubmitSearchSegments(input SQInput[SearchSegmentsInput]) (*Fu
 	}
 	r := newSQRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = reads.Collection.IsGpuIndex()
-	var plan planpb.PlanNode
-	_ = proto.Unmarshal(req.Req.SerializedExprPlan, &plan)
-	info := plan.GetVectorAnns().GetQueryInfo()
-	r.search = &scheduledSearch{h: h, reads: reads, req: req, mvcc: in.MVCC, globalRefine: !req.GetFilterOnly() && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0}
-	if req.Req.Nq < paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
-		r.search.compat = batchSignature(req, reads.Collection.Schema())
-		if r.search.compat != nil {
-			for i, seg := range reads.Segments {
-				r.entries[i].identity = seg.ReadIdentity
-			}
+	r.search = &scheduledSearch{h: h, reads: reads, req: req, mvcc: in.MVCC}
+	r.search.prepare(reads.Collection.Schema())
+	if r.search.compat != nil {
+		for i, seg := range reads.Segments {
+			r.entries[i].identity = seg.ReadIdentity
 		}
 	}
 	reads.Retain()
