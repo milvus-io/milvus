@@ -21,12 +21,15 @@ import (
 	"context"
 	"slices"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	streamingbroadcaster "github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -76,10 +79,34 @@ func sameAnalyzerParams(a, b string) bool {
 	return bytes.Equal(x, y)
 }
 
+// Duplicate creates must preserve the functions that select analyzer inputs.
+func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[[2]string]schemapb.FunctionType {
+	inputs := make(map[[2]string]schemapb.FunctionType)
+	for _, fn := range schema.GetFunctions() {
+		if fn.GetType() != schemapb.FunctionType_BM25 && fn.GetType() != schemapb.FunctionType_MinHash {
+			continue
+		}
+		for _, name := range fn.GetInputFieldNames() {
+			inputs[[2]string{fn.GetName(), name}] = fn.GetType()
+		}
+	}
+	return inputs
+}
+
 func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) error {
-	oldFields := make(map[string]*schemapb.FieldSchema)
-	for _, field := range previous.GetFields() {
-		oldFields[field.GetName()] = field
+	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
+	for _, field := range schema.GetFields() {
+		if err := resolveFieldAnalyzerPaths(schema, field, previous, oldFields[field.GetName()]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema) error {
+	enabled := typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()
+	if !enabled && !isMinHashAnalyzerInput(schema, field) {
+		return nil
 	}
 	cfg := paramtable.Get()
 	resolve := func(value, before string) (string, error) {
@@ -88,86 +115,96 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 		}
 		return analyzer.ResolveLocalPaths(value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
 	}
-	for _, field := range schema.GetFields() {
-		if !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() && !isMinHashAnalyzerInput(schema, field) {
+	var oldParams map[string]string
+	if old != nil && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || isMinHashAnalyzerInput(previous, old)) {
+		oldParams = common.KeyValuePairs(old.GetTypeParams()).ToMap()
+	}
+	for _, kv := range field.GetTypeParams() {
+		if kv.Key != "analyzer_params" && (kv.Key != "multi_analyzer_params" || !enabled) {
 			continue
 		}
-		oldParams := make(map[string]string)
-		old := oldFields[field.GetName()]
-		if old != nil && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || isMinHashAnalyzerInput(previous, old)) {
-			for _, kv := range old.GetTypeParams() {
-				oldParams[kv.Key] = kv.Value
-			}
+		if sameAnalyzerParams(kv.Value, oldParams[kv.Key]) {
+			kv.Value = oldParams[kv.Key]
+			continue
 		}
-		for _, kv := range field.GetTypeParams() {
-			if kv.Key != "analyzer_params" && (kv.Key != "multi_analyzer_params" || !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()) {
-				continue
+		if kv.Key == "analyzer_params" {
+			value, err := analyzer.ResolveLocalPaths(kv.Value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
+			if err != nil {
+				return err
 			}
-			if sameAnalyzerParams(kv.Value, oldParams[kv.Key]) {
-				continue
-			}
-			if kv.Key == "analyzer_params" {
-				value, err := analyzer.ResolveLocalPaths(kv.Value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
-				if err != nil {
-					return err
-				}
-				kv.Value = value
-				continue
-			}
-			// A change to one named analyzer must not retarget unchanged legacy paths.
-			var multi, oldMulti map[string]json.RawMessage
-			var analyzers, oldAnalyzers map[string]json.RawMessage
-			if json.Unmarshal([]byte(kv.Value), &multi) != nil || json.Unmarshal(multi["analyzers"], &analyzers) != nil {
-				return merr.WrapErrParameterInvalidMsg("invalid multi analyzer parameters")
-			}
-			_ = json.Unmarshal([]byte(oldParams[kv.Key]), &oldMulti)
-			_ = json.Unmarshal(oldMulti["analyzers"], &oldAnalyzers)
-			for name, raw := range analyzers {
-				value, err := resolve(string(raw), string(oldAnalyzers[name]))
-				if err != nil {
-					return err
-				}
-				analyzers[name] = json.RawMessage(value)
-			}
-			multi["analyzers"], _ = json.Marshal(analyzers)
-			data, _ := json.Marshal(multi)
-			kv.Value = string(data)
+			kv.Value = value
+			continue
 		}
+		// A change to one named analyzer must not retarget unchanged legacy paths.
+		var multi, oldMulti map[string]json.RawMessage
+		var analyzers, oldAnalyzers map[string]json.RawMessage
+		if json.Unmarshal([]byte(kv.Value), &multi) != nil || json.Unmarshal(multi["analyzers"], &analyzers) != nil {
+			return merr.WrapErrParameterInvalidMsg("invalid multi analyzer parameters")
+		}
+		_ = json.Unmarshal([]byte(oldParams[kv.Key]), &oldMulti)
+		_ = json.Unmarshal(oldMulti["analyzers"], &oldAnalyzers)
+		for name, raw := range analyzers {
+			value, err := resolve(string(raw), string(oldAnalyzers[name]))
+			if err != nil {
+				return err
+			}
+			analyzers[name] = json.RawMessage(value)
+		}
+		multi["analyzers"], _ = json.Marshal(analyzers)
+		data, _ := json.Marshal(multi)
+		kv.Value = string(data)
 	}
 	return nil
 }
 
+// Older versions ignored malformed analyzer options on fields without a consumer.
+func dormantAnalyzerUnchanged(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, before *schemapb.FieldSchema) bool {
+	dormant := func(s *schemapb.CollectionSchema, f *schemapb.FieldSchema) bool {
+		return typeutil.CreateFieldSchemaHelper(f).EnableAnalyzer() && !typeutil.CreateFieldSchemaHelper(f).EnableMatch() &&
+			!typeutil.IsBm25FunctionInputField(s, f) && !isMinHashAnalyzerInput(s, f)
+	}
+	if !dormant(previous, before) || !dormant(schema, field) {
+		return false
+	}
+	oldParams, params := common.KeyValuePairs(before.GetTypeParams()).ToMap(), common.KeyValuePairs(field.GetTypeParams()).ToMap()
+	for _, key := range []string{"analyzer_params", "multi_analyzer_params"} {
+		old, had := oldParams[key]
+		value, has := params[key]
+		if had != has || !sameAnalyzerParams(value, old) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
 	previous := coll.ToCollectionSchemaPB()
-	// Historical fields could contain ignored, invalid options. Their removal or repair
-	// must remain possible, but none of their entries can exempt a new definition.
-	admitted := &schemapb.CollectionSchema{Functions: previous.GetFunctions()}
-	old := make(map[[2]string]string)
-	for _, field := range previous.GetFields() {
-		var infos []*querypb.AnalyzerInfo
-		if validateAnalyzer(previous, field, &infos) != nil || len(infos) == 0 {
-			continue
-		}
-		admitted.Fields = append(admitted.Fields, field)
-		for _, info := range infos {
-			old[[2]string{info.Field, info.Name}] = info.Params
-		}
-	}
-	if err := resolveSchemaAnalyzerPaths(schema, admitted); err != nil {
-		return nil, err
-	}
-	infos, err := collectAnalyzerInfos(schema)
-	if err != nil {
-		return nil, err
-	}
-	changed := make([]*querypb.AnalyzerInfo, 0, len(infos))
+	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
+	var changed []*querypb.AnalyzerInfo
 	var retained []string
-	for _, info := range infos {
-		before, exists := old[[2]string{info.Field, info.Name}]
-		if exists && sameAnalyzerParams(before, info.Params) {
-			retained = append(retained, info.Params)
-		} else {
-			changed = append(changed, info)
+	for _, field := range schema.GetFields() {
+		before := oldFields[field.GetName()]
+		var oldInfos, infos []*querypb.AnalyzerInfo
+		if before != nil && validateAnalyzer(previous, before, &oldInfos) != nil {
+			// A routing field added by this DDL can make a formerly invalid definition usable.
+			if dormantAnalyzerUnchanged(schema, field, previous, before) && validateAnalyzer(schema, field, &infos) != nil {
+				continue
+			}
+			before, oldInfos, infos = nil, nil, nil
+		}
+		if err := resolveFieldAnalyzerPaths(schema, field, previous, before); err != nil {
+			return nil, err
+		}
+		if err := validateAnalyzer(schema, field, &infos); err != nil {
+			return nil, err
+		}
+		old := lo.KeyBy(oldInfos, (*querypb.AnalyzerInfo).GetName)
+		for _, info := range infos {
+			if prior := old[info.Name]; prior != nil && sameAnalyzerParams(prior.Params, info.Params) {
+				retained = append(retained, info.Params)
+			} else {
+				changed = append(changed, info)
+			}
 		}
 	}
 	added, err := c.validateAnalyzerInfos(ctx, changed)
