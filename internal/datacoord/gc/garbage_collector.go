@@ -2262,6 +2262,85 @@ func (gc *GarbageCollector) getLatestSegmentIndexSummaryForGC(candidate *model.S
 	return gc.Option.IndexMeta.GetSegmentIndexSummary(candidate.SegmentID, candidate.BuildID)
 }
 
+type v0CopyTarget struct {
+	partitionID int64
+	segmentID   int64
+}
+
+// Current tasks reserve exact build prefixes before dispatch. v3.0.7 tasks
+// only persisted the target segment and partition, so any build written for
+// that pair may still be published.
+func (gc *GarbageCollector) v0CopyOwners(ctx context.Context, buildPrefix string) (bool, map[v0CopyTarget]struct{}) {
+	if gc.Option.CopyMeta == nil {
+		return false, nil
+	}
+	var legacyTargets map[v0CopyTarget]struct{}
+	blocked := gc.Option.CopyMeta.GetTaskBy(ctx, func(task copysegment.CopySegmentTask) bool {
+		state := task.GetState()
+		inProgress := state == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+		cleanupRequired := task.GetCleanupRequired()
+		if prefixes := task.GetCleanupPrefixes(); len(prefixes) > 0 {
+			active := state == datapb.CopySegmentTaskState_CopySegmentTaskPending || inProgress || cleanupRequired
+			return active && slices.ContainsFunc(prefixes, func(ownedPrefix string) bool {
+				return strings.HasPrefix(ownedPrefix, buildPrefix)
+			})
+		}
+		if !inProgress && !cleanupRequired {
+			return false
+		}
+		mappings := task.GetIdMappings()
+		if len(mappings) == 0 {
+			return true
+		}
+		if legacyTargets == nil {
+			legacyTargets = make(map[v0CopyTarget]struct{})
+		}
+		for _, mapping := range mappings {
+			if mapping.GetPartitionId() <= 0 || mapping.GetTargetSegmentId() <= 0 {
+				return true
+			}
+			legacyTargets[v0CopyTarget{mapping.GetPartitionId(), mapping.GetTargetSegmentId()}] = struct{}{}
+		}
+		return false
+	})
+	return len(blocked) > 0, legacyTargets
+}
+
+// Use a complete listing to establish which objects are unrelated to legacy
+// work. The caller submits only these keys for deletion, since a worker can
+// add objects under the build prefix after this walk.
+func (gc *GarbageCollector) unrelatedV0CopyFiles(ctx context.Context, buildPrefix string, targets map[v0CopyTarget]struct{}) ([]string, error) {
+	var files []string
+	protected := false
+	err := gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(object *storage.ChunkObjectInfo) bool {
+		// Drain the listing even after finding a protected object so streaming
+		// object store clients can release their listing resources.
+		if protected {
+			return true
+		}
+		rel, underBuild := strings.CutPrefix(object.FilePath, buildPrefix)
+		parts := strings.SplitN(rel, "/", 4) // version/partition/segment/file
+		if !underBuild || len(parts) != 4 || parts[3] == "" {
+			protected = true
+			return true
+		}
+		version, versionErr := strconv.ParseInt(parts[0], 10, 64)
+		partitionID, partitionErr := strconv.ParseInt(parts[1], 10, 64)
+		segmentID, segmentErr := strconv.ParseInt(parts[2], 10, 64)
+		_, owned := targets[v0CopyTarget{partitionID, segmentID}]
+		if owned || versionErr != nil || partitionErr != nil || segmentErr != nil || version < 0 || partitionID <= 0 || segmentID <= 0 {
+			protected = true
+			return true
+		}
+		files = append(files, object.FilePath)
+		return true
+	})
+	if protected || err != nil {
+		return nil, err
+	}
+	return files, err
+}
+
 // recycleUnusedIndexFilesV0 deletes orphan files under the legacy v0 index_files prefix.
 // v0 paths are rooted by buildID, so the first-level directory can be parsed and
 // checked against index meta directly.
@@ -2304,24 +2383,24 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 		if segIdx == nil {
-			// Copy persists its exact destination prefix before dispatch and
-			// releases it after installing the index. Recheck installed owners
-			// after the task lookup to cover publication between the two reads.
-			if gc.Option.CopyMeta != nil && len(gc.Option.CopyMeta.GetTaskBy(ctx, func(task copysegment.CopySegmentTask) bool {
-				state := task.GetState()
-				if state != datapb.CopySegmentTaskState_CopySegmentTaskPending &&
-					state != datapb.CopySegmentTaskState_CopySegmentTaskInProgress &&
-					!task.GetCleanupRequired() {
-					return false
-				}
-				// V0 plans own version/partition/segment directories
-				// beneath this slash-terminated build directory.
-				return slices.ContainsFunc(task.GetCleanupPrefixes(), func(ownedPrefix string) bool {
-					return strings.HasPrefix(ownedPrefix, buildPrefix)
-				})
-			})) != 0 {
+			blocked, legacyTargets := gc.v0CopyOwners(ctx, buildPrefix)
+			if blocked {
 				return true
 			}
+			var files []string
+			if len(legacyTargets) != 0 {
+				var err error
+				files, err = gc.unrelatedV0CopyFiles(ctx, buildPrefix, legacyTargets)
+				if err != nil {
+					logger.Warn(ctx, "failed to list V0 index files for legacy copy ownership", mlog.Err(err))
+					return true
+				}
+				if len(files) == 0 {
+					return true
+				}
+			}
+			// Copy releases its claim after installing the index. Recheck
+			// installed owners after the task lookup and any file walk.
 			if _, installed := gc.Option.IndexMeta.CheckCleanSegmentIndex(buildID); installed != nil {
 				return true
 			}
@@ -2353,9 +2432,12 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 				return true
 			}
 
-			// buildID no longer exists in meta, remove all index files
 			logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 find meta has not exist, remove index files")
-			err = gc.Option.Cli.RemoveWithPrefix(ctx, buildPrefix)
+			if len(legacyTargets) == 0 {
+				err = gc.Option.Cli.RemoveWithPrefix(ctx, buildPrefix)
+			} else {
+				err = gc.Option.Cli.MultiRemove(ctx, files)
+			}
 			if err != nil {
 				logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove index files failed", mlog.Err(err))
 				return true

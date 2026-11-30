@@ -124,10 +124,16 @@ one manifest revision at a time and check snapshot protection again at deletion.
 A pending snapshot blocks new index deletions in its collection and waits for
 already admitted deletions to finish before selecting revisions. The block lasts
 until publication installs the build pins or snapshot creation fails.
-The V0 orphan scan only knows the BuildID. Its prefix deletions wait until no
+The V0 orphan scan starts with the BuildID. Its deletions wait until no
 collection has a pending snapshot, and every snapshot drains already admitted
 V0 orphan deletions before capture. The trailing slash confines each scan and
-deletion to its own build directory.
+deletion to its own build directory. In-flight Copy tasks reserve the build
+prefix before dispatch. For a recovered v3.0.7 task without reserved prefixes,
+GC checks the partition and segment IDs in the listed keys. A matching or
+unrecognized key defers the build. With a complete listing of distinct keys,
+GC submits those keys for removal after rechecking installed ownership.
+A failed Copy task cannot publish a late result after its files become
+eligible for collection.
 
 Snapshot creation captures explicit Finished catalog records and the BuildIDs
 of manifest-backed summaries with the snapshot's exact manifest pointers. The snapshot metadata

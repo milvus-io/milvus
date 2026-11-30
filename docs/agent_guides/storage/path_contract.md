@@ -112,6 +112,12 @@ Queued deletes check pins again before removing files. Dropped-segment GC
 clears index readiness before removing files and keeps the manifest and task
 rows for retry.
 
+V0 orphan GC keeps build directories reserved by active Copy tasks. A recovered
+v3.0.7 Copy task has only its destination partition and segment IDs. While
+that task can still publish, GC keeps build directories containing matching
+or unrecognized objects. GC rechecks installed index ownership before
+submitting listed keys from distinct directories for deletion.
+
 Referenced snapshots retain explicit catalog-backed index files and the
 selected revision and BuildID of each manifest-backed artifact. Restore and
 export resolve those BuildIDs from their pinned manifests. Exported bundles

@@ -248,93 +248,214 @@ func (c localCopyObjects) CopyCrossBucket(ctx context.Context, _, source, _, tar
 	return c.Write(ctx, target, data)
 }
 
-func TestV0RecyclerKeepsUnpublishedCopyDestination(t *testing.T) {
-	for _, handoff := range []bool{false, true} {
-		name := "recovered task owns destination"
-		if handoff {
-			name = "install after first catalog miss"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			root := t.TempDir()
-			cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-			mt, dm, err := index.NewMemoryMetaWithIndex(t)
-			require.NoError(t, err)
-			mt.ChunkManager = cm
-			require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, IndexID: 4, FieldID: 100, IndexName: "scalar"}))
-			segment := copysegment.NewTestCopySegment(2001)
-			segment.StorageVersion = storage.StorageV2
-			segment.IsImporting = true
-			require.NoError(t, mt.AddSegment(ctx, segment))
-			copies, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
-			require.NoError(t, err)
-			task := copysegment.CreateTestCopyTask(100, 2001).(*copysegment.Task)
-			require.NoError(t, copies.AddTask(ctx, task))
-			sourceFile := path.Join(root, "index_files/10/1/2/3/artifact")
-			targetFile := path.Join(root, "index_files/51/1/10/2001/artifact")
-			orphan := path.Join(root, "index_files/5/1/10/2001/orphan")
-			require.NoError(t, cm.Write(ctx, sourceFile, []byte("copied index bytes")))
-			require.NoError(t, cm.Write(ctx, orphan, []byte("unowned")))
-			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
-			source := &datapb.CopySegmentSource{
-				CollectionId:   2,
-				PartitionId:    3,
-				SegmentId:      3,
-				StorageVersion: storage.StorageV2,
-				IndexFiles: []*indexpb.IndexFilePathInfo{{
-					BuildID: 10, IndexVersion: 1, IndexName: "scalar", FieldID: 100, IndexFilePaths: []string{sourceFile},
-				}},
-			}
-			target := &datapb.CopySegmentTarget{CollectionId: 100, PartitionId: 10, SegmentId: 2001, TargetRootPath: root, NewBuildIds: map[int64]int64{10: 51}}
-			require.NoError(t, task.PrepareCopyCleanup(ctx, &datapb.CopySegmentRequest{
-				StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
-			}))
-			result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
-			require.NoError(t, err)
-			require.Contains(t, paths, targetFile)
-			require.False(t, dm.IndexMeta.HasBuildInfo(51))
-			recovered, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
-			require.NoError(t, err)
-			recoveredTask := recovered.GetTask(ctx, task.GetTaskId())
-			require.Contains(t, recoveredTask.GetCleanupPrefixes(), path.Dir(targetFile)+"/")
-			collector := NewGarbageCollector(mt, nil, GcOption{Cli: cm, IndexMeta: dm.IndexMeta, CopyMeta: recovered})
-			t.Cleanup(collector.Close)
-			install := func() {
-				require.NoError(t, copysegment.SyncCopySegmentTask(ctx, recoveredTask, &datapb.QueryCopySegmentResponse{
-					State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: []*datapb.CopySegmentResult{result},
-				}, recovered, mt, dm.IndexMeta))
-			}
-			if handoff {
-				var lookup func(*index.IndexMeta, int64) (bool, *model.SegmentIndex)
-				installed := false
-				patch := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).Origin(&lookup).
-					To(func(im *index.IndexMeta, id int64) (bool, *model.SegmentIndex) {
-						canRecycle, row := lookup(im, id)
-						if id == 51 && !installed {
-							require.Nil(t, row)
-							installed = true
-							install()
-						}
-						return canRecycle, row
-					}).Build()
-				defer patch.UnPatch()
-				collector.RecycleUnusedIndexFilesV0(ctx)
-				require.True(t, installed)
-			} else {
-				collector.RecycleUnusedIndexFilesV0(ctx)
-				require.FileExists(t, targetFile, "copy owns the destination before index installation")
-				install()
-			}
-			require.NoFileExists(t, orphan)
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, 100)
-			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			require.EqualValues(t, 51, rows[0].BuildID)
-			data, err := cm.Read(ctx, targetFile)
-			require.NoError(t, err)
-			require.Equal(t, []byte("copied index bytes"), data)
-		})
+type legacyCopyListing struct {
+	storage.ChunkManager
+	afterList func(string) error
+}
+
+func (c legacyCopyListing) WalkWithPrefix(ctx context.Context, prefix string, recursive bool, walk storage.ChunkObjectWalkFunc) error {
+	if err := c.ChunkManager.WalkWithPrefix(ctx, prefix, recursive, walk); err != nil {
+		return err
 	}
+	if recursive {
+		return c.afterList(prefix)
+	}
+	return nil
+}
+
+type v0CopyScenario int
+
+const (
+	v0CopyInProgress v0CopyScenario = iota
+	v0CopyHandoff
+	v0CopyFailed
+)
+
+func TestV0RecyclerKeepsUnpublishedCopyDestination(t *testing.T) {
+	t.Run("recovered task owns destination", func(t *testing.T) {
+		testV0CopyDestination(t, false, v0CopyInProgress)
+	})
+	t.Run("install after first catalog miss", func(t *testing.T) {
+		testV0CopyDestination(t, false, v0CopyHandoff)
+	})
+}
+
+func TestV0RecyclerKeepsRecoveredLegacyCopyDestination(t *testing.T) {
+	t.Run("before publication", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyInProgress)
+	})
+	t.Run("publication after first catalog miss", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyHandoff)
+	})
+	t.Run("failed task cannot publish after GC", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyFailed)
+	})
+}
+
+func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
+	t.Helper()
+	ctx := t.Context()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	mt.ChunkManager = cm
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, IndexID: 4, FieldID: 100, IndexName: "scalar"}))
+	segment := copysegment.NewTestCopySegment(2001)
+	segment.StorageVersion = storage.StorageV2
+	segment.IsImporting = true
+	require.NoError(t, mt.AddSegment(ctx, segment))
+	task := copysegment.CreateTestCopyTask(100, 2001).(*copysegment.Task)
+	state := datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+	if scenario == v0CopyFailed {
+		state = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+	}
+	if legacy {
+		// v3.0.7 persisted the assignment and segment mappings, but
+		// destination BuildIDs were only in the worker request.
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 2001, PartitionId: 10}}
+		require.NoError(t, mt.Catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2,
+			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: 1,
+		}))
+		require.NoError(t, mt.Catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+			TaskId: task.GetTaskId(), JobId: task.GetJobId(), CollectionId: 100,
+			NodeId: 7, TaskVersion: 1, State: state,
+			IdMappings: mappings,
+		}))
+	} else {
+		copies, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, copies.AddTask(ctx, task))
+	}
+	sourceFile := path.Join(root, "index_files/10/1/2/3/artifact")
+	targetFile := path.Join(root, "index_files/51/1/10/2001/artifact")
+	orphan := path.Join(root, "index_files/5/1/10/2001/orphan")
+	require.NoError(t, cm.Write(ctx, sourceFile, []byte("copied index bytes")))
+	if legacy {
+		orphan = path.Join(root, "index_files/5/1/10/20010/orphan")
+	}
+	require.NoError(t, cm.Write(ctx, orphan, []byte("unowned")))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	source := &datapb.CopySegmentSource{
+		CollectionId:   2,
+		PartitionId:    3,
+		SegmentId:      3,
+		StorageVersion: storage.StorageV2,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{
+			BuildID: 10, IndexVersion: 1, IndexName: "scalar", FieldID: 100, IndexFilePaths: []string{sourceFile},
+		}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 100, PartitionId: 10, SegmentId: 2001, TargetRootPath: root, NewBuildIds: map[int64]int64{10: 51}}
+	if !legacy {
+		require.NoError(t, task.PrepareCopyCleanup(ctx, &datapb.CopySegmentRequest{
+			StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
+		}))
+	}
+	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.Contains(t, paths, targetFile)
+	require.False(t, dm.IndexMeta.HasBuildInfo(51))
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
+	require.NoError(t, err)
+	recoveredTask := recovered.GetTask(ctx, task.GetTaskId())
+	if legacy {
+		require.Empty(t, recoveredTask.GetCleanupPrefixes())
+		require.Equal(t, state, recoveredTask.GetState())
+	} else {
+		require.Contains(t, recoveredTask.GetCleanupPrefixes(), path.Dir(targetFile)+"/")
+	}
+	install := func() error {
+		return copysegment.SyncCopySegmentTask(ctx, recoveredTask, &datapb.QueryCopySegmentResponse{
+			State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: []*datapb.CopySegmentResult{result},
+		}, recovered, mt, dm.IndexMeta)
+	}
+	ambiguous := []string{
+		path.Join(root, "index_files/52/1/10/2001/abandoned"),
+		path.Join(root, "index_files/53/unrecognized"),
+	}
+	var gcStorage storage.ChunkManager = cm
+	late := path.Join(root, "index_files/5/1/10/2001/late")
+	otherPartition := path.Join(root, "index_files/54/1/11/2001/orphan")
+	orphanListings := 0
+	if legacy && scenario == v0CopyInProgress {
+		for _, file := range ambiguous {
+			require.NoError(t, cm.Write(ctx, file, []byte("unowned")))
+		}
+		require.NoError(t, cm.Write(ctx, otherPartition, []byte("unowned")))
+		gcStorage = legacyCopyListing{ChunkManager: cm, afterList: func(prefix string) error {
+			if prefix == path.Join(root, "index_files/5")+"/" {
+				orphanListings++
+				switch orphanListings {
+				case 1:
+					return errors.New("injected V0 listing error")
+				case 2:
+					// Model an object added after enumeration. A prefix
+					// deletion would include it without checking ownership.
+					require.NoError(t, cm.Write(ctx, late, []byte("late write")))
+				}
+			}
+			return nil
+		}}
+	}
+	collector := NewGarbageCollector(mt, nil, GcOption{Cli: gcStorage, IndexMeta: dm.IndexMeta, CopyMeta: recovered})
+	t.Cleanup(collector.Close)
+	if scenario == v0CopyFailed {
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.NoFileExists(t, targetFile)
+		require.ErrorContains(t, install(), "cannot publish a failed copy task")
+		require.False(t, dm.IndexMeta.HasBuildInfo(51))
+		return
+	}
+	if scenario == v0CopyHandoff {
+		var lookup func(*index.IndexMeta, int64) (bool, *model.SegmentIndex)
+		installed := false
+		patch := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).Origin(&lookup).
+			To(func(im *index.IndexMeta, id int64) (bool, *model.SegmentIndex) {
+				canRecycle, row := lookup(im, id)
+				if id == 51 && !installed {
+					require.Nil(t, row)
+					installed = true
+					require.NoError(t, install())
+				}
+				return canRecycle, row
+			}).Build()
+		defer patch.UnPatch()
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.True(t, installed)
+	} else {
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.FileExists(t, targetFile, "copy owns the destination before index installation")
+		if legacy {
+			require.Equal(t, 1, orphanListings)
+			require.FileExists(t, orphan, "a failed listing preserves its entire build")
+			require.NoFileExists(t, otherPartition)
+			collector.RecycleUnusedIndexFilesV0(ctx)
+			require.Equal(t, 2, orphanListings)
+			require.NoFileExists(t, orphan)
+			require.FileExists(t, late)
+			for _, file := range ambiguous {
+				require.FileExists(t, file)
+			}
+		}
+		require.NoError(t, install())
+		if legacy {
+			collector.RecycleUnusedIndexFilesV0(ctx)
+			require.NoFileExists(t, late)
+			for _, file := range ambiguous {
+				require.NoFileExists(t, file)
+			}
+		}
+	}
+	require.NoFileExists(t, orphan)
+	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 100)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 51, rows[0].BuildID)
+	require.Equal(t, commonpb.IndexState_Finished, rows[0].IndexState)
+	data, err := cm.Read(ctx, targetFile)
+	require.NoError(t, err)
+	require.Equal(t, []byte("copied index bytes"), data)
 }
 
 func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {

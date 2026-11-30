@@ -1277,11 +1277,10 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		if err := copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(true)); err != nil {
 			return err
 		}
-		// A failed task with a cleanup plan may already have lost its files,
-		// including after restart when CleanupRequired has been cleared.
-		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed &&
-			len(task.GetCleanupPrefixes()) > 0 {
-			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task after cleanup")
+		// A failed task may already have lost its files to GC, including
+		// a legacy task whose durable record has no cleanup plan.
+		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task")
 		}
 		if staging {
 			expected := make(map[int64]bool, len(task.GetIdMappings()))
