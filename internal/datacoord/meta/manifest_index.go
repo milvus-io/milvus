@@ -19,7 +19,6 @@ package meta
 import (
 	"context"
 	"path"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/semaphore"
@@ -114,6 +113,25 @@ func CollectionFieldName(m *Meta, collectionID, fieldID int64) string {
 
 // ResolveIndexFileKeys reads the segment manifest only for a build whose
 // published file names are absent from memory.
+func SegmentIndexFilePaths(rootPath string, segIdx *model.SegmentIndex, segment *datapb.SegmentInfo) ([]string, error) {
+	builder := metautil.NewIndexPathBuilder(rootPath, segIdx.IndexStorePathVersion,
+		segIdx.CollectionID, segIdx.PartitionID, segIdx.SegmentID, segIdx.BuildID, segIdx.IndexVersion)
+	if metautil.IsSegmentRooted(segIdx.IndexStorePathVersion) && len(segIdx.IndexFileKeys) > 0 {
+		if segment == nil {
+			return nil, merr.WrapErrSegmentNotFound(segIdx.SegmentID, "cannot resolve segment-rooted index files")
+		}
+		base, _, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid manifest path for segment %d index files", segIdx.SegmentID)
+		}
+		if base == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("empty manifest base for segment %d index files", segIdx.SegmentID)
+		}
+		builder.WithManifestPath(segment.GetManifestPath())
+	}
+	return builder.BuildFilePaths(segIdx.IndexFileKeys), nil
+}
+
 func (m *Meta) ResolveIndexFileKeys(ctx context.Context, io *packed.ManifestIOContext, index *model.SegmentIndex) ([]string, error) {
 	if !index.ManifestPublished || len(index.IndexFileKeys) != 0 || index.IndexFileCount == 0 {
 		return index.IndexFileKeys, nil
@@ -273,39 +291,6 @@ func validManifestIndex(manifestIndex packed.ManifestIndexInfo) bool {
 	return true
 }
 
-// manifestIndexFilePathInfo projects a validated artifact into QueryNode load metadata.
-func manifestIndexFilePathInfo(segmentID int64, manifestIndex packed.ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if !validManifestIndex(manifestIndex) {
-		return nil, false
-	}
-	filePaths := make([]string, 0, len(manifestIndex.IndexFileKeys))
-	for _, fileKey := range manifestIndex.IndexFileKeys {
-		if metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) {
-			filePaths = append(filePaths, strings.TrimRight(manifestIndex.Path, "/")+"/"+fileKey)
-		} else {
-			filePaths = append(filePaths, path.Join(manifestIndex.Path, fileKey))
-		}
-	}
-
-	return &indexpb.IndexFilePathInfo{
-		SegmentID:                 segmentID,
-		FieldID:                   manifestIndex.FieldID,
-		IndexID:                   manifestIndex.IndexID,
-		BuildID:                   manifestIndex.BuildID,
-		IndexName:                 manifestIndex.IndexName,
-		IndexType:                 manifestIndex.IndexType,
-		IndexParams:               []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: manifestIndex.IndexType}},
-		IndexFilePaths:            filePaths,
-		SerializedSize:            uint64(manifestIndex.SerializedSize),
-		MemSize:                   uint64(manifestIndex.MemSize),
-		IndexVersion:              manifestIndex.IndexVersion,
-		NumRows:                   manifestIndex.NumRows,
-		CurrentIndexVersion:       manifestIndex.CurrentIndexVersion,
-		CurrentScalarIndexVersion: manifestIndex.CurrentScalarIndexVersion,
-		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
-	}, true
-}
-
 func manifestIndexDirectoryMatches(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) bool {
 	expected := metautil.NewIndexPathBuilder(rootPath, entry.IndexStorePathVersion,
 		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
@@ -321,11 +306,11 @@ func ValidManifestIndexForSegment(rootPath string, segment *datapb.SegmentInfo, 
 	return manifestIndexDirectoryMatches(rootPath, segment, entry) && validManifestIndex(entry)
 }
 
-func ManifestIndexFilePathInfoForSegment(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if !manifestIndexDirectoryMatches(rootPath, segment, entry) {
-		return nil, false
-	}
-	return manifestIndexFilePathInfo(segment.GetID(), entry)
+func ManifestIndexFilePathInfoForSegment(rootPath string, segment *datapb.SegmentInfo,
+	entry packed.ManifestIndexInfo,
+) (*indexpb.IndexFilePathInfo, bool) {
+	return packed.ManifestIndexFilePathInfoForSegment(rootPath, segment.GetManifestPath(),
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
 }
 
 // Bound outstanding reads by both the configured scan concurrency and the
@@ -349,6 +334,11 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	defer m.manifestReadSlots.Release(1)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Per-request readers allocate their native context only after admission.
+	if io == nil {
+		io = packed.NewManifestIOContext(1)
+		defer io.Close()
 	}
 	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
@@ -378,7 +368,7 @@ func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestI
 // predicate rather than restating the field checks, so writer and readers
 // cannot drift apart.
 func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.ManifestIndexInfo) error {
-	if _, ok := manifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
+	if _, ok := packed.ManifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
 		return merr.WrapErrServiceInternalMsg(
 			"refusing to publish unusable index entry for segment %d: indexID %d buildID %d indexName %q",
 			segmentID, manifestIndex.IndexID, manifestIndex.BuildID, manifestIndex.IndexName)

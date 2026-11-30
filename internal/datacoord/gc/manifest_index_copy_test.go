@@ -242,7 +242,7 @@ func TestManifestIndexMigrationWaitsForGCRetirement(t *testing.T) {
 	retired := make(chan struct{})
 	go func() {
 		defer close(retired)
-		gc.recycleManifestSegmentIndexes(ctx, []*model.SegmentIndex{record})
+		gc.recycleManifestSegmentIndexes(ctx, []segmentIndexGCItem{{summary: model.SummarizeSegmentIndex(record), record: record, files: recordedIndexFiles(t, gc, record)}})
 	}()
 	<-entered
 	restored := make(chan int, 1)

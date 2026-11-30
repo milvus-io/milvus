@@ -877,7 +877,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		)
 	}
 
-	snapshotData, err := loadCopySnapshot(ctx, job, t.SnapshotMeta)
+	snapshotData, err := loadCopySnapshot(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO)
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to read snapshot data for copy segment task",
 			append(WrapCopySegmentTaskLog(task), mlog.Err(err))...)
@@ -1924,6 +1924,7 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 				VectorEngineVersion: indexInfo.GetCurrentIndexVersion(),
 				ScalarEngineVersion: indexInfo.GetCurrentScalarIndexVersion(),
 				IndexType:           indexInfo.GetIndexType(),
+				NumRows:             &numRows,
 			})
 			continue
 		}
@@ -2126,7 +2127,7 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 	return nil
 }
 
-func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource) (*snapshotstorage.SnapshotData, error) {
+func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader) (*snapshotstorage.SnapshotData, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {
 		return nil, merr.WrapErrServiceInternalMsg(
@@ -2154,6 +2155,9 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				job.GetSnapshotS3Location(),
 				true,
 			)
+			if err == nil {
+				err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes)
+			}
 		} else {
 			loaded, err = snapshots.ReadSnapshotData(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true)
 		}

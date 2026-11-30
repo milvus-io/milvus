@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1261,76 +1262,189 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 		SegmentInfo: map[int64]*indexpb.SegmentInfo{},
 	}
 
-	segmentsIndexes := s.indexMeta.GetSegmentsIndexes(req.GetCollectionID(), req.GetSegmentIDs())
-	for _, segID := range req.GetSegmentIDs() {
-		info, err := s.getSegmentIndexInfos(ctx, req.GetCollectionID(), segID, segmentsIndexes[segID])
-		if errors.Is(err, meta.ErrSegmentManifestStale) && ctx.Err() == nil {
-			info, err = s.getSegmentIndexInfos(ctx, req.GetCollectionID(), segID, s.indexMeta.GetSegmentIndexes(req.GetCollectionID(), segID))
+	segmentIDs := lo.Uniq(req.GetSegmentIDs())
+	segmentsIndexes := s.indexMeta.GetSegmentsIndexTasks(req.GetCollectionID(), segmentIDs)
+	pinned := make([]*datapb.SegmentInfo, len(segmentIDs))
+	if s.indexMeta.UsesSegmentSummaries() {
+		live := typeutil.NewUniqueSet()
+		for _, index := range s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "") {
+			live.Insert(index.IndexID)
 		}
-		if err != nil {
+		resolved := make([]map[int64]*model.SegmentIndex, len(segmentIDs))
+		group, readCtx := errgroup.WithContext(ctx)
+		group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
+		for i, segID := range segmentIDs {
+			group.Go(func() error {
+				if err := readCtx.Err(); err != nil {
+					return err
+				}
+				segment := s.meta.GetSegment(readCtx, segID)
+				if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
+					return nil
+				}
+				pinned[i] = segment.SegmentInfo
+				var err error
+				resolved[i], err = s.meta.ResolveSegmentIndexes(readCtx, pinned[i], segmentsIndexes[segID], func(id int64) bool { return live.Contain(id) })
+				return err
+			})
+		}
+		if err := group.Wait(); err != nil {
 			return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 		}
-		ret.SegmentInfo[segID] = info
+		for i, segID := range segmentIDs {
+			segmentsIndexes[segID] = resolved[i]
+		}
 	}
+	for i, segID := range segmentIDs {
+		if !s.indexMeta.UsesSegmentSummaries() {
+			segmentInfo, err := s.getLegacySegmentIndexInfos(ctx, req.GetCollectionID(), segID, segmentsIndexes[segID])
+			if errors.Is(err, meta.ErrSegmentManifestStale) && ctx.Err() == nil {
+				tasks := s.indexMeta.GetSegmentIndexTasks(req.GetCollectionID(), segID)
+				segmentInfo, err = s.getLegacySegmentIndexInfos(ctx, req.GetCollectionID(), segID, tasks)
+			}
+			if err != nil {
+				return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
+			}
+			ret.SegmentInfo[segID] = segmentInfo
+			continue
+		}
+		segIdxes := segmentsIndexes[segID]
+		summarySegment := pinned[i]
+		ret.SegmentInfo[segID] = &indexpb.SegmentInfo{
+			CollectionID: req.GetCollectionID(),
+			SegmentID:    segID,
+			EnableIndex:  false,
+			IndexInfos:   make([]*indexpb.IndexFilePathInfo, 0),
+		}
+		if len(segIdxes) != 0 {
+			ret.SegmentInfo[segID].EnableIndex = true
+			for _, segIdx := range segIdxes {
+				if segIdx.IndexState == commonpb.IndexState_Finished {
+					segmentInfo := summarySegment
+					if segmentInfo == nil && metautil.IsSegmentRooted(segIdx.IndexStorePathVersion) {
+						if segment := s.meta.GetSegment(ctx, segID); segment != nil {
+							segmentInfo = segment.SegmentInfo
+						}
+					}
+					indexFilePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segIdx, segmentInfo)
+					if err != nil {
+						return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
+					}
+					indexParams := s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID)
+					indexParams = append(indexParams, s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
+					definition := &indexpb.IndexInfo{
+						FieldID:   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
+						IndexName: s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID),
+					}
+					info := indexFilePathInfo(segID, segIdx, definition, indexParams)
+					info.IndexFilePaths = indexFilePaths
+					ret.SegmentInfo[segID].IndexInfos = append(ret.SegmentInfo[segID].IndexInfos, info)
+				}
+			}
+		}
+	}
+
 	return ret, nil
 }
 
-func (s *Server) getSegmentIndexInfos(ctx context.Context, collectionID, segID int64, indexes map[UniqueID]*model.SegmentIndex) (*indexpb.SegmentInfo, error) {
-	info := &indexpb.SegmentInfo{
+func (s *Server) getLegacySegmentIndexInfos(ctx context.Context, collectionID, segmentID int64, indexes map[UniqueID]*model.SegmentIndex) (*indexpb.SegmentInfo, error) {
+	result := &indexpb.SegmentInfo{
 		CollectionID: collectionID,
-		SegmentID:    segID,
+		SegmentID:    segmentID,
 		EnableIndex:  len(indexes) != 0,
 		IndexInfos:   make([]*indexpb.IndexFilePathInfo, 0, len(indexes)),
 	}
 	var descriptor *datapb.SegmentInfo
-	for _, segIdx := range indexes {
-		if segIdx.IndexState != commonpb.IndexState_Finished {
+	for _, record := range indexes {
+		if record.IndexState != commonpb.IndexState_Finished {
 			continue
 		}
-		if descriptor == nil && segIdx.NumIndexFiles() > 0 && (segIdx.ManifestPublished || metautil.IsSegmentRooted(segIdx.IndexStorePathVersion)) {
-			segment := s.meta.GetSegment(ctx, segID)
+		if descriptor == nil && record.NumIndexFiles() > 0 && (record.ManifestPublished || metautil.IsSegmentRooted(record.IndexStorePathVersion)) {
+			segment := s.meta.GetSegment(ctx, segmentID)
 			if segment == nil {
-				return nil, merr.WrapErrSegmentNotFound(segID, "cannot resolve index files")
+				return nil, merr.WrapErrSegmentNotFound(segmentID, "cannot resolve index files")
 			}
 			descriptor = segment.SegmentInfo
 		}
-		indexFilePaths, err := s.meta.SegmentIndexFilePaths(ctx, segIdx, descriptor)
+		files, err := s.meta.SegmentIndexFilePaths(ctx, record, descriptor)
 		if err != nil {
 			return nil, err
 		}
-		indexParams := s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID)
-		indexParams = append(indexParams, s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
-		// respect segment-based index type
-		for _, param := range indexParams {
-			if param.Key == common.IndexTypeKey && segIdx.IndexType != "" && segIdx.IndexType != param.Value {
-				param.Value = segIdx.IndexType
-				break
-			}
+		params := s.indexMeta.GetIndexParams(collectionID, record.IndexID)
+		params = append(params, s.indexMeta.GetTypeParams(collectionID, record.IndexID)...)
+		definition := &indexpb.IndexInfo{
+			FieldID:   s.indexMeta.GetFieldIDByIndexID(collectionID, record.IndexID),
+			IndexName: s.indexMeta.GetIndexNameByID(collectionID, record.IndexID),
 		}
-		indexName := s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID)
-		if segIdx.IndexType != "" && segIdx.IndexType != indexName {
-			indexName = segIdx.IndexType
-		}
-		info.IndexInfos = append(info.IndexInfos,
-			&indexpb.IndexFilePathInfo{
-				SegmentID:                 segID,
-				FieldID:                   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
-				IndexID:                   segIdx.IndexID,
-				BuildID:                   segIdx.BuildID,
-				IndexName:                 indexName,
-				IndexType:                 segIdx.IndexType,
-				IndexParams:               indexParams,
-				IndexFilePaths:            indexFilePaths,
-				SerializedSize:            segIdx.IndexSerializedSize,
-				MemSize:                   segIdx.IndexMemSize,
-				IndexVersion:              segIdx.IndexVersion,
-				NumRows:                   segIdx.NumRows,
-				CurrentIndexVersion:       segIdx.CurrentIndexVersion,
-				CurrentScalarIndexVersion: segIdx.CurrentScalarIndexVersion,
-				IndexStorePathVersion:     segIdx.IndexStorePathVersion,
-			})
+		info := indexFilePathInfo(segmentID, record, definition, params)
+		info.IndexFilePaths = files
+		result.IndexInfos = append(result.IndexInfos, info)
 	}
-	return info, nil
+	return result, nil
+}
+
+// projectIndexResourceInfo includes only the metadata needed by resource preflight.
+func projectIndexResourceInfo(collectionID int64, segments []*datapb.SegmentInfo, indexes []*model.Index, tasks map[int64]map[int64]*model.SegmentIndex) (map[int64]*indexpb.SegmentInfo, error) {
+	definitions := lo.SliceToMap(packQueryViewCollectionIndexInfos(indexes), func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
+		return index.GetIndexID(), index
+	})
+	result := make(map[int64]*indexpb.SegmentInfo, len(segments))
+	for _, segment := range segments {
+		if segment.GetCollectionID() != collectionID {
+			continue
+		}
+		id := segment.GetID()
+		records, _, err := meta.MergeSegmentIndexSummaries(segment, tasks[id], func(indexID int64) bool {
+			return definitions[indexID] != nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		resourceInfo := &indexpb.SegmentInfo{CollectionID: collectionID, SegmentID: id}
+		for _, record := range records {
+			definition := definitions[record.IndexID]
+			if definition == nil || record.IndexState != commonpb.IndexState_Finished {
+				continue
+			}
+			params := common.CloneKeyValuePairs(definition.GetIndexParams())
+			params = append(params, common.CloneKeyValuePairs(definition.GetTypeParams())...)
+			info := indexFilePathInfo(id, record, definition, params)
+			hasArtifact := record.HasArtifact()
+			info.HasArtifact = &hasArtifact
+			resourceInfo.IndexInfos = append(resourceInfo.IndexInfos, info)
+		}
+		result[id] = resourceInfo
+	}
+	return result, nil
+}
+
+func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *indexpb.IndexInfo, params []*commonpb.KeyValuePair) *indexpb.IndexFilePathInfo {
+	for _, param := range params {
+		if param.GetKey() == common.IndexTypeKey && record.IndexType != "" && record.IndexType != param.GetValue() {
+			param.Value = record.IndexType
+			break
+		}
+	}
+	name := definition.GetIndexName()
+	if record.IndexType != "" {
+		name = record.IndexType
+	}
+	return &indexpb.IndexFilePathInfo{
+		SegmentID:                 segmentID,
+		FieldID:                   definition.GetFieldID(),
+		IndexID:                   record.IndexID,
+		BuildID:                   record.BuildID,
+		IndexName:                 name,
+		IndexType:                 record.IndexType,
+		IndexParams:               params,
+		SerializedSize:            record.IndexSerializedSize,
+		MemSize:                   record.IndexMemSize,
+		IndexVersion:              record.IndexVersion,
+		NumRows:                   record.NumRows,
+		CurrentIndexVersion:       record.CurrentIndexVersion,
+		CurrentScalarIndexVersion: record.CurrentScalarIndexVersion,
+		IndexStorePathVersion:     record.IndexStorePathVersion,
+	}
 }
 
 // ListIndexes returns all indexes created on provided collection.

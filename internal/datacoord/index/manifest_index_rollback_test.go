@@ -30,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -245,7 +244,7 @@ func TestManifestIndexRollbackPreservesCatalogAndReplacement(t *testing.T) {
 			} else {
 				assert.Equal(t, []*model.SegmentIndex{current}, rows)
 			}
-			assert.Equal(t, current, m.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
+			assert.Equal(t, current, m.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
 		})
 	}
 }
@@ -309,21 +308,19 @@ func TestManifestIndexRollbackRestoresSupersededBuilds(t *testing.T) {
 	assert.Equal(t, []string{"0", "1"}, rows[0].IndexFileKeys)
 	requireIndexFiles(t, m, old, "0", "1")
 	assert.Equal(t, current, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath(), "absent old entry requires only an atomic catalog publication")
-	assert.Equal(t, replacement, m.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
+	assert.Equal(t, replacement, m.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
 	inspector.runOnce(ctx)
 	inspector.runOnce(ctx)
 	assert.True(t, inspector.ready)
 	store.FailReadsFrom()
 	restarted := BootMigrationMeta(t, catalog, meta.RestartCollID)
-	assert.Equal(t, replacement.BuildID, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID].BuildID)
+	assert.Equal(t, replacement.BuildID, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID].BuildID)
 	restoredOld, present := restarted.IndexCatalog.(*IndexMeta).GetIndexJob(old.BuildID)
 	require.True(t, present, "superseded artifact remains durably available to GC")
 	requireIndexFiles(t, restarted, restoredOld, "0", "1")
-	requireIndexFiles(t, restarted, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID], "replacement-a", "replacement-b")
-	require.NoError(t, restarted.IndexCatalog.(*IndexMeta).DeleteTask(old.BuildID, storage.StorageV3))
-	require.Equal(t, replacement.BuildID, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID].BuildID)
+	requireIndexFiles(t, restarted, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID], "replacement-a", "replacement-b")
 	require.NoError(t, restarted.IndexCatalog.(*IndexMeta).RemoveSegmentIndex(ctx, old.BuildID))
-	assert.Equal(t, replacement.BuildID, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID].BuildID,
+	assert.Equal(t, replacement.BuildID, restarted.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID].BuildID,
 		"retiring a restored superseded record must preserve the replacement slot")
 }
 

@@ -50,6 +50,6 @@ func TestIndexGCManifestReadinessDeletedRecordWinsOnReload(t *testing.T) {
 	require.Equal(t, []string{"from-etcd"}, record.IndexFileKeys)
 	require.False(t, record.ManifestPublished)
 	require.Equal(t, int64(5100), record.BuildID)
-	require.Empty(t, im.GetSegmentIndexes(100, 5001))
+	require.Empty(t, im.GetSegmentIndexSummaries(100, 5001))
 	require.Nil(t, im.GetSegmentsIndexStates(100, []int64{5001})[5001][500])
 }
