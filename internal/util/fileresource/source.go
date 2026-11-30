@@ -34,12 +34,15 @@ import (
 // Local paths may be relative to the allowed directory; object keys stay complete.
 func RestrictSource(cm storage.ChunkManager) *restrictedSource {
 	root := paramtable.Get().CommonCfg.FileResourceAllowedPath.GetValue()
-	if root == "" {
-		if _, local := cm.(*storage.LocalChunkManager); local {
+	if _, local := cm.(*storage.LocalChunkManager); local {
+		if root == "" {
 			root = filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), "file_resource")
-		} else {
-			root = path.Join(cm.RootPath(), "file_resource")
+		} else if !strings.Contains(root+"/", "/../") {
+			// Cleaning a parent component after a symlink can select a different directory.
+			root = filepath.Clean(root)
 		}
+	} else if root == "" {
+		root = path.Join(cm.RootPath(), "file_resource")
 	}
 	return &restrictedSource{cm: cm, root: strings.TrimRight(root, "/")}
 }
