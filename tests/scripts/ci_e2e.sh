@@ -44,6 +44,20 @@ MILVUS_SERVICE_PORT="19530"
 MINIO_SERVICE_NAME=$(echo "${MILVUS_HELM_RELEASE_NAME}-minio.${MILVUS_HELM_NAMESPACE}" | tr -d '\n')
 
 
+# The distributed Nightly already deploys two Proxy replicas. Pass their
+# direct addresses to the ClusterOnly running-request test.
+if [[ "${MILVUS_DISCOVER_RUNNING_REQUEST_PROXIES:-false}" == "true" ]]; then
+    proxy_selector="app.kubernetes.io/instance=${MILVUS_HELM_RELEASE_NAME},component=proxy"
+    kubectl -n "${MILVUS_HELM_NAMESPACE}" wait --for=condition=Ready pod -l "${proxy_selector}" --timeout=120s
+    proxy_ips=$(kubectl -n "${MILVUS_HELM_NAMESPACE}" get pod -l "${proxy_selector}" -o jsonpath='{.items[*].status.podIP}')
+    read -r proxy_a proxy_b extra_proxy <<< "${proxy_ips}"
+    if [[ -z "${proxy_a}" || -z "${proxy_b}" || -n "${extra_proxy}" || "${proxy_a}" == "${proxy_b}" ]]; then
+        echo "Expected two distinct Proxy Pod addresses, got: ${proxy_ips}" >&2
+        exit 1
+    fi
+    export MILVUS_RUNNING_REQUEST_PROXY_URIS="http://${proxy_a}:${MILVUS_SERVICE_PORT} http://${proxy_b}:${MILVUS_SERVICE_PORT}"
+fi
+
 # Shellcheck source=ci-util.sh
 source "${ROOT}/tests/scripts/ci-util.sh"
 

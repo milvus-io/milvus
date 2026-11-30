@@ -219,6 +219,7 @@ pipeline {
                                                     MILVUS_CLUSTER_ENABLED="${clusterEnabled}" \
                                                     TEST_TIMEOUT="${e2e_timeout_seconds}" \
                                                     MQ_MODE="${mqMode}" \
+                                                    MILVUS_DISCOVER_RUNNING_REQUEST_PROXIES="${clusterEnabled}" \
                                                     ./ci_e2e.sh  "-n ${parallel_num} --tags ${tag}"
                                                     """
                                                 } else {
