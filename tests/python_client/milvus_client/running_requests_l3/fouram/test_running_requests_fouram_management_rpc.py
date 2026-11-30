@@ -1,4 +1,4 @@
-"""Partial responses while one Proxy's internal management RPC is faulted."""
+"""4am fault-image test for partial management responses and recovery."""
 
 from concurrent.futures import ThreadPoolExecutor
 from os import environ
@@ -27,8 +27,12 @@ from pymilvus import MilvusException
 @pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("transport", ["python", "rest"])
 def test_partial_list_and_batch_cancel_when_one_proxy_management_rpc_fails(
-    transport, running_request_proxy_clients, token
+    transport, running_request_proxy_clients, token, request
 ):
+    if not request.config.getoption("--run-running-requests-4am") or "L3" not in (
+        request.config.getoption("--tags", default=[]) or []
+    ):
+        pytest.skip("Requires --tags L3 --run-running-requests-4am")
     marker = environ.get("MILVUS_TEST_MANAGEMENT_RPC_FAULT_FILE")
     if not marker:
         pytest.skip("Requires the management-RPC fault image and its configured marker")

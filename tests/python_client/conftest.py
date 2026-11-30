@@ -44,6 +44,12 @@ delete_timeout = 60
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--run-running-requests-4am",
+        action="store_true",
+        default=False,
+        help="include the running-request 4am tests when selecting L3",
+    )
+    parser.addoption(
         "--pyudf-expected-commit",
         default=None,
         help="Optional deployed Git commit prefix for dedicated PyUDF profiles.",
@@ -224,6 +230,9 @@ def pytest_ignore_collect(collection_path, config):
     path = collection_path if collection_path.is_dir() else collection_path.parent
     if path.name == "running_requests_l3" and path.parent.name == "milvus_client":
         if "L3" not in (config.getoption("--tags", default=[]) or []):
+            return True
+    if path.name == "fouram" and path.parent.name == "running_requests_l3":
+        if not config.getoption("--run-running-requests-4am"):
             return True
     return None
 
