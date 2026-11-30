@@ -196,6 +196,22 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
         return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string& key) override {
+        Update(ez_id, coll_id, key);
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& edek) const override {
+        return GetDecryptor(ez_id, coll_id, edek);
+    }
+
  private:
     mutable std::atomic<uint32_t> next_key_{0};
 };

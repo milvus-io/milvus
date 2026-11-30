@@ -596,8 +596,21 @@ func (s *CipherSuite) TestImportEZ() {
 	artifact := base64.StdEncoding.EncodeToString([]byte(`{"ez_id":123}`))
 	result, err = ResolveImportEZ(artifact)
 	s.ErrorIs(err, errCipherPluginMissing)
-	s.ErrorIs(err, merr.ErrServiceUnavailable)
-	s.True(merr.IsRetryableErr(err))
+	s.ErrorIs(err, merr.ErrOperationNotSupported)
+	s.False(merr.IsRetryableErr(err))
+	s.Nil(result)
+
+	result, err = GetImportStoragePluginContext(artifact, nil, 7)
+	s.ErrorIs(err, errCipherPluginMissing)
+	s.ErrorIs(err, merr.ErrOperationNotSupported)
+	s.False(merr.IsRetryableErr(err))
+	s.Nil(result)
+
+	targetProps := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "123"}}
+	result, err = GetImportStoragePluginContext(artifact, targetProps, 7)
+	s.ErrorIs(err, errCipherPluginMissing)
+	s.ErrorIs(err, merr.ErrOperationNotSupported)
+	s.False(merr.IsRetryableErr(err))
 	s.Nil(result)
 
 	InitTestCipher() // Represents an older plugin without ResolveImportEZ.

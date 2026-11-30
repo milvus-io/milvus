@@ -1750,10 +1750,6 @@ func TestImportDispatchRetriesTransientAssembleAndRPCErrors(t *testing.T) {
 			},
 		},
 		{
-			name:      "missing cipher plugin",
-			makeState: func(*testing.T) hook.Cipher { return nil },
-		},
-		{
 			name: "target key temporarily unavailable",
 			makeState: func(t *testing.T) hook.Cipher {
 				c := &importRequestCipher{
@@ -1784,6 +1780,21 @@ func TestImportDispatchRetriesTransientAssembleAndRPCErrors(t *testing.T) {
 					catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
 				})
 			}
+
+			t.Run("target only missing cipher plugin retries", func(t *testing.T) {
+				t.Cleanup(hookutil.SetTestCipher(nil))
+				alloc := allocator.NewMockAllocator(t)
+				task, im, catalog := newDispatchTestTask(t, state, schema, nil, 100, alloc)
+				cluster := session.NewMockCluster(t)
+
+				task.CreateTaskOnWorker(10, cluster)
+				require.Equal(t, state, im.GetJob(ctx, 1).GetState())
+				require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+				require.Equal(t, int64(1), task.GetTaskVersion())
+				alloc.AssertNotCalled(t, "AllocTimestamp", mock.Anything)
+				alloc.AssertNotCalled(t, "AllocN", mock.Anything)
+				catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
+			})
 
 			t.Run("dispatch rpc error retries", func(t *testing.T) {
 				cipher := &importRequestCipher{
@@ -1870,6 +1881,20 @@ func TestImportDispatchFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 				return mock_hook.NewMockCipher(t)
 			},
 			wantReasonPart: "ResolveImportEZ",
+		},
+		{
+			name:           "missing cipher plugin with ezk and encrypted target",
+			options:        validOptions,
+			props:          validProps,
+			makeCipher:     func(*testing.T) hook.Cipher { return nil },
+			wantReasonPart: "cipher plugin",
+		},
+		{
+			name:           "missing cipher plugin with ezk and plaintext target",
+			options:        validOptions,
+			props:          nil,
+			makeCipher:     func(*testing.T) hook.Cipher { return nil },
+			wantReasonPart: "cipher plugin",
 		},
 	}
 

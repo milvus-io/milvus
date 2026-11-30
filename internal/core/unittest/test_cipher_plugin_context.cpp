@@ -53,6 +53,19 @@ class RecordingCipherPlugin : public plugin::ICipherPlugin {
         return nullptr;
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t, int64_t, const std::string&) override {
+        return {};
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t,
+                          int64_t,
+                          const std::string&,
+                          const std::string&) const override {
+        return nullptr;
+    }
+
     int update_count = 0;
     int64_t updated_ez_id = 0;
     int64_t updated_collection_id = 0;
