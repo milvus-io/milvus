@@ -3854,6 +3854,12 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			mixcoord := &grpcmixcoordclient.Client{}
 			node.mixCoord = mixcoord
 			mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+				if assert.Len(t, req.GetItems(), 2) {
+					assert.EqualValues(t, 1, req.Items[0].GetSegmentId())
+					assert.EqualValues(t, 10, req.Items[0].GetManifestVersion())
+					assert.EqualValues(t, 1, req.Items[1].GetSegmentId())
+					assert.EqualValues(t, 20, req.Items[1].GetManifestVersion())
+				}
 				return merr.Status(test.result), nil
 			}).Build()
 
@@ -3861,7 +3867,7 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 				CollectionName: "test_collection",
 				Items: []*milvuspb.BatchUpdateManifestItem{
 					{SegmentId: 1, ManifestVersion: 10},
-					{SegmentId: 2, ManifestVersion: 20},
+					{SegmentId: 1, ManifestVersion: 20},
 				},
 			})
 

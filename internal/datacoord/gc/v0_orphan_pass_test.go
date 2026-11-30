@@ -25,6 +25,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -217,6 +218,88 @@ func TestV0RecyclerFreezesDirectoriesBeforeReadingCopyClaims(t *testing.T) {
 	data, err = cm.Read(ctx, late)
 	require.NoError(t, err)
 	require.Equal(t, []byte("late copy bytes"), data)
+}
+
+type v0LegacyDeletionProgress struct {
+	v0DirectoryListing
+	listed  int
+	deleted int
+	after   func(string)
+}
+
+func (c *v0LegacyDeletionProgress) WalkWithPrefix(ctx context.Context, prefix string, recursive bool, walk storage.ChunkObjectWalkFunc) error {
+	if !recursive {
+		return c.v0DirectoryListing.WalkWithPrefix(ctx, prefix, false, walk)
+	}
+	c.listed++
+	err := c.ChunkManager.WalkWithPrefix(ctx, prefix, true, walk)
+	c.after(prefix)
+	return err
+}
+
+func (c *v0LegacyDeletionProgress) MultiRemove(ctx context.Context, keys []string) error {
+	c.deleted++
+	return c.ChunkManager.MultiRemove(ctx, keys)
+}
+
+func TestV0RecyclerDeletesEachClassifiedLegacyDirectory(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	copies, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, copies.AddTask(ctx, copysegment.CreateTestCopyTask(100, 2001)))
+	counted := &countedV0CopyTasks{CopySegmentMeta: copies}
+	store := &v0LegacyDeletionProgress{v0DirectoryListing: v0DirectoryListing{ChunkManager: cm}}
+	const directories, filesPerDirectory = 8, 256
+	for id := 1; id <= directories; id++ {
+		prefix := fmt.Sprintf("%s/index_files/%d/", root, id)
+		store.directories = append(store.directories, prefix)
+		for file := range filesPerDirectory {
+			require.NoError(t, cm.Write(ctx, fmt.Sprintf("%s1/10/2002/%d", prefix, file), []byte("orphan")))
+		}
+	}
+	var late []string
+	store.after = func(prefix string) {
+		require.Equal(t, store.listed-1, store.deleted, "reclaim the previous directory before listing the next")
+		file := prefix + "1/10/2001/late"
+		require.NoError(t, cm.Write(ctx, file, []byte("late copy bytes")))
+		late = append(late, file)
+	}
+	collector := NewGarbageCollector(mt, nil, GcOption{Cli: store, IndexMeta: dm.IndexMeta, CopyMeta: counted})
+	t.Cleanup(collector.Close)
+	collector.RecycleUnusedIndexFilesV0(ctx)
+	require.Equal(t, directories, store.listed)
+	require.Equal(t, directories, store.deleted)
+	require.Equal(t, 1, counted.visits)
+	for _, file := range late {
+		require.FileExists(t, file)
+	}
+	for _, prefix := range store.directories {
+		require.NoFileExists(t, prefix+"1/10/2002/0")
+	}
+
+	const newBuildID = directories + 1
+	prefix := fmt.Sprintf("%s/index_files/%d/", root, newBuildID)
+	orphan, target := prefix+"1/10/2002/orphan", prefix+"1/10/2001/artifact"
+	require.NoError(t, cm.Write(ctx, orphan, []byte("orphan")))
+	store.directories = []string{prefix}
+	store.after = func(string) {
+		require.NoError(t, cm.Write(ctx, target, []byte("copy bytes")))
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+			CollectionID: 100, PartitionID: 10, SegmentID: 2001, BuildID: newBuildID, IndexID: 11, IndexVersion: 1,
+			IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"artifact"},
+		}))
+	}
+	collector.RecycleUnusedIndexFilesV0(ctx)
+	require.Equal(t, directories+1, store.listed)
+	require.Equal(t, directories, store.deleted, "recheck the installed row after classification")
+	require.FileExists(t, orphan)
+	data, err := cm.Read(ctx, target)
+	require.NoError(t, err)
+	require.Equal(t, []byte("copy bytes"), data)
 }
 
 func TestV0RecyclerCancellationDiscardsFrozenOrphans(t *testing.T) {

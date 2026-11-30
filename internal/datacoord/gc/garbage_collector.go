@@ -2266,15 +2266,10 @@ type v0CopyTarget struct {
 	segmentID   int64
 }
 
-type v0OrphanCandidate struct {
-	buildID int64
-	files   []string // Set only when a complete legacy Copy classification was required.
-}
-
 // Read all durable Copy claims under its meta read lock, after the candidate
 // listing. Removing an active claim hands ownership to an installed row or
 // summary, which the caller must check after this scan.
-func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix string, candidates map[string]v0OrphanCandidate) (map[v0CopyTarget]struct{}, bool) {
+func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix string, candidates map[string]int64) (map[v0CopyTarget]struct{}, bool) {
 	if gc.Option.CopyMeta == nil {
 		return nil, true
 	}
@@ -2370,7 +2365,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 	// no caching of intermediate state is needed.
 	snapshotMeta := gc.Option.SnapshotMeta
 
-	candidates := make(map[string]v0OrphanCandidate)
+	candidates := make(map[string]int64)
 	keyCount := 0
 	err := gc.Option.Cli.WalkWithPrefix(ctx, prefix, false, func(indexPathInfo *storage.ChunkObjectInfo) bool {
 		if ctx.Err() != nil {
@@ -2403,7 +2398,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 		if segIdx == nil {
-			candidates[buildPrefix] = v0OrphanCandidate{buildID: buildID}
+			candidates[buildPrefix] = buildID
 			return true
 		}
 
@@ -2474,7 +2469,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 // installed catalog rows, then published summaries. New builds reserve fresh
 // IDs before writing. A retired row's summary is visible before the row can
 // miss, and a released Copy claim has already installed its destination.
-func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix string, candidates map[string]v0OrphanCandidate) {
+func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix string, candidates map[string]int64) {
 	if len(candidates) == 0 || ctx.Err() != nil {
 		return
 	}
@@ -2482,46 +2477,42 @@ func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix str
 	if !known {
 		return
 	}
-	if len(targets) != 0 {
-		for prefix, candidate := range candidates {
-			if ctx.Err() != nil {
-				return
-			}
-			files, err := gc.unrelatedV0CopyFiles(ctx, prefix, targets)
+	builds := make(map[int64]struct{}, len(candidates))
+	for prefix, buildID := range candidates {
+		if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+			delete(candidates, prefix)
+			continue
+		}
+		builds[buildID] = struct{}{}
+	}
+	gc.excludeV0SummaryOwners(ctx, builds)
+	for prefix, buildID := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, unowned := builds[buildID]; !unowned {
+			continue
+		}
+		// Active legacy Copy tasks can still write to an existing directory.
+		// Classify and reclaim one listing at a time, keeping only exact keys
+		// unrelated to its frozen targets.
+		var files []string
+		if len(targets) != 0 {
+			var err error
+			files, err = gc.unrelatedV0CopyFiles(ctx, prefix, targets)
 			if err != nil {
 				mlog.Warn(ctx, "failed to list V0 index files for legacy copy ownership", mlog.String("prefix", prefix), mlog.Err(err))
 			}
 			if len(files) == 0 {
-				delete(candidates, prefix)
 				continue
 			}
-			candidate.files = files
-			candidates[prefix] = candidate
 		}
-	}
-
-	builds := make(map[int64]struct{}, len(candidates))
-	for prefix, candidate := range candidates {
-		if gc.Option.IndexMeta.HasBuildInfo(candidate.buildID) {
-			delete(candidates, prefix)
-			continue
-		}
-		builds[candidate.buildID] = struct{}{}
-	}
-	gc.excludeV0SummaryOwners(ctx, builds)
-	for prefix, candidate := range candidates {
-		if ctx.Err() != nil {
-			return
-		}
-		if _, unowned := builds[candidate.buildID]; unowned {
-			gc.removeV0Orphan(ctx, prefix, candidate)
-		}
-		delete(candidates, prefix)
+		gc.removeV0Orphan(ctx, prefix, buildID, files)
 	}
 }
 
-func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, candidate v0OrphanCandidate) {
-	if gc.Option.IndexMeta.HasBuildInfo(candidate.buildID) {
+func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, buildID int64, files []string) {
+	if gc.Option.IndexMeta.HasBuildInfo(buildID) {
 		return
 	}
 	// A row may have been retired after a snapshot captured its files.
@@ -2532,7 +2523,7 @@ func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, c
 		return
 	}
 	defer release()
-	if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, candidate.buildID) {
+	if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, buildID) {
 		return
 	}
 	if ctx.Err() != nil {
@@ -2540,10 +2531,10 @@ func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, c
 	}
 
 	var err error
-	if candidate.files == nil {
+	if files == nil {
 		err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix)
 	} else {
-		err = gc.Option.Cli.MultiRemove(ctx, candidate.files)
+		err = gc.Option.Cli.MultiRemove(ctx, files)
 	}
 	if err != nil {
 		mlog.Warn(ctx, "failed to remove orphan V0 index files", mlog.String("prefix", prefix), mlog.Err(err))

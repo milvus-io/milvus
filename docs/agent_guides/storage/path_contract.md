@@ -108,11 +108,13 @@ Consumers combine existing records and summaries independently of both settings.
 
 `BatchUpdateManifest` and the prepared-version form of `CommitBackfillResult`
 can adopt the requested forward revision when it preserves the segment's
-published index artifacts. DataCoord checks index identity and resolved paths
-against the current inventory under the manifest publication locks.
+published index artifacts. DataCoord checks index identity, physical load
+metadata, and resolved paths against the current inventory under the manifest
+publication locks. Each protected BuildID must identify exactly one entry.
 Summaries without files require no manifest entry. For a marker-only segment,
-the current revision supplies the inventory. The check covers index artifacts
-only. Callers remain responsible for preserving the indexed data.
+the current revision supplies the inventory. Batch admission and replay check the
+highest requested revision per segment. Callers remain responsible for
+preserving the indexed data.
 
 GC checks the current manifest after a task lookup misses. A new snapshot
 blocks index reclamation from revision selection through pin publication.
@@ -124,8 +126,8 @@ V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A recovered
 v3.0.7 Copy task has only its destination partition and segment IDs. While
 that task can still publish, GC keeps directories containing matching or
-unrecognized objects. Deletion after legacy classification uses the exact
-keys from the successful listing and rechecks snapshot protection.
+unrecognized objects. GC classifies each remaining directory and rechecks
+installed ownership and snapshot protection before deleting its listed keys.
 When a persisted dispatch plan exists, Copy checks every returned V0 index
 artifact against its exact planned directory before publishing any target.
 A result outside the plan fails the task and job so the restore can be retried.

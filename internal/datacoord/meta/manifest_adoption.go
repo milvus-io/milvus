@@ -19,6 +19,7 @@ package meta
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -105,6 +106,20 @@ func (m *Meta) checkManifestAdoption(ctx context.Context, segment *SegmentInfo, 
 	if len(required) == 0 {
 		return ctx.Err()
 	}
+	// Query loading selects by IndexID, while pinned snapshot export selects
+	// by BuildID. A foreign IndexID must not claim a protected build even
+	// when the expected entry also exists.
+	buildOwners := make(map[int64]int64, len(required))
+	for id := range required {
+		buildID := old[id].BuildID
+		if _, exists := buildOwners[buildID]; exists {
+			return merr.WrapErrDataIntegrityMsg("segment %d has multiple indexes for build %d", segment.GetID(), buildID)
+		}
+		buildOwners[buildID] = id
+	}
+	if err := validateManifestBuildOwners(segment.GetID(), buildOwners, oldEntries); err != nil {
+		return err
+	}
 	root := m.ChunkManager.RootPath()
 	old, err = resolveSegmentIndexEntries(root, described, old, required, oldEntries)
 	if err != nil {
@@ -117,6 +132,9 @@ func (m *Meta) checkManifestAdoption(ctx context.Context, segment *SegmentInfo, 
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := validateManifestBuildOwners(segment.GetID(), buildOwners, nextEntries); err != nil {
+		return manifestAdoptionConflict(segment.GetID(), err.Error())
 	}
 	next := &datapb.SegmentInfo{
 		ID: described.GetID(), CollectionID: described.GetCollectionID(), PartitionID: described.GetPartitionID(),
@@ -131,13 +149,36 @@ func (m *Meta) checkManifestAdoption(ctx context.Context, segment *SegmentInfo, 
 		return manifestAdoptionConflict(segment.GetID(), err.Error())
 	}
 	for id := range required {
-		before, after := old[id], records[id]
-		if before.IndexStorePathVersion != after.IndexStorePathVersion ||
-			!slices.Equal(slices.Sorted(slices.Values(before.IndexFileKeys)), slices.Sorted(slices.Values(after.IndexFileKeys))) {
-			return manifestAdoptionConflict(segment.GetID(), "artifact file paths changed")
+		if !sameManifestIndexArtifact(old[id], records[id]) {
+			return manifestAdoptionConflict(segment.GetID(), fmt.Sprintf("artifact metadata changed for index %d build %d", id, old[id].BuildID))
 		}
 	}
 	return nil
+}
+
+func validateManifestBuildOwners(segmentID int64, owners map[int64]int64, entries []packed.ManifestIndexInfo) error {
+	for _, entry := range entries {
+		if owner, protected := owners[entry.BuildID]; protected && owner != entry.IndexID {
+			return merr.WrapErrDataIntegrityMsg("segment %d build %d belongs to index %d, also claimed by index %d",
+				segmentID, entry.BuildID, owner, entry.IndexID)
+		}
+	}
+	return nil
+}
+
+// Both records have already passed the reader's identity and namespace
+// checks. Collection definitions supply the names and parameters, and the
+// physical artifact supplies the type, versions, sizing, and file keys.
+func sameManifestIndexArtifact(before, after *model.SegmentIndex) bool {
+	return before.IndexType == after.IndexType &&
+		before.NumRows == after.NumRows &&
+		before.IndexSerializedSize == after.IndexSerializedSize &&
+		before.IndexMemSize == after.IndexMemSize &&
+		before.CurrentIndexVersion == after.CurrentIndexVersion &&
+		before.CurrentScalarIndexVersion == after.CurrentScalarIndexVersion &&
+		before.IndexStorePathVersion == after.IndexStorePathVersion &&
+		(slices.Equal(before.IndexFileKeys, after.IndexFileKeys) ||
+			slices.Equal(slices.Sorted(slices.Values(before.IndexFileKeys)), slices.Sorted(slices.Values(after.IndexFileKeys))))
 }
 
 // Manifest locks serialize index publication. Check the fields used by the
@@ -163,16 +204,15 @@ type ManifestVersionUpdate struct {
 	Version   int64
 }
 
-// AdoptManifestVersions holds all manifest locks before taking any segment
-// writer locks. It reads immutable manifests outside the writer locks and
-// stages every update before any catalog write, including the V2 operators.
-func (m *Meta) AdoptManifestVersions(ctx context.Context, versions []ManifestVersionUpdate, operators ...UpdateOperator) error {
-	if len(versions) == 0 {
-		return m.UpdateSegmentsInfo(ctx, operators...)
-	}
+// The old monotonic operators could only leave the highest version in the
+// segment. Preflight and replay must validate that same effective version.
+func normalizeManifestVersions(versions []ManifestVersionUpdate) ([]int64, map[int64]int64) {
 	latestRequested := make(map[int64]int64, len(versions))
 	ids := make([]int64, 0, len(versions))
 	for _, update := range versions {
+		if update.Version <= 0 {
+			continue
+		}
 		old, exists := latestRequested[update.SegmentID]
 		if !exists {
 			ids = append(ids, update.SegmentID)
@@ -180,6 +220,29 @@ func (m *Meta) AdoptManifestVersions(ctx context.Context, versions []ManifestVer
 		latestRequested[update.SegmentID] = max(old, update.Version)
 	}
 	slices.Sort(ids)
+	return ids, latestRequested
+}
+
+// CheckManifestVersions preflights the same V3 updates that the ACK will
+// verify again while holding the manifest publication locks.
+func (m *Meta) CheckManifestVersions(ctx context.Context, versions []ManifestVersionUpdate) error {
+	ids, latestRequested := normalizeManifestVersions(versions)
+	for _, id := range ids {
+		if err := m.CheckManifestAdoption(ctx, m.Segments.GetSegment(id), latestRequested[id]); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// AdoptManifestVersions holds all manifest locks before taking any segment
+// writer locks. It reads immutable manifests outside the writer locks and
+// stages every update before any catalog write, including the V2 operators.
+func (m *Meta) AdoptManifestVersions(ctx context.Context, versions []ManifestVersionUpdate, operators ...UpdateOperator) error {
+	if len(versions) == 0 {
+		return m.UpdateSegmentsInfo(ctx, operators...)
+	}
+	ids, latestRequested := normalizeManifestVersions(versions)
 
 	var committed []*SegmentInfo
 	defer func() { m.NotifyQueryViewSegmentUpdates(ctx, committed) }()

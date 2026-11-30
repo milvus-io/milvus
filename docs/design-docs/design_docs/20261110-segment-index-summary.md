@@ -116,10 +116,13 @@ for catalog-backed artifacts.
 
 Batch manifest updates and legacy Spark backfill results can publish their exact
 requested forward revision when its index entries preserve the current
-artifact-bearing summaries, including the build identity, layout and files. A
-marker-only segment uses the current manifest's entries as its inventory.
+artifact-bearing summaries, including build identity, physical index type,
+engine versions, sizing, layout, and files. Both manifests must have a unique
+entry for each protected BuildID because pinned snapshots resolve by BuildID.
+A marker-only segment uses the current manifest's entries as its inventory.
 Artifact-free completions require no entry. The publication lock fences the
-current inventory through validation and the catalog write. The Batch ACK
+current inventory through validation and the catalog write. Batch admission
+and replay use the highest requested revision for each segment. The Batch ACK
 rejects an inventory conflict before writing any item. Pre-baked backfill keeps
 the optional source-version check and reports segment statuses.
 

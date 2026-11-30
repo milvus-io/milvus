@@ -4437,10 +4437,10 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		mt, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
 		cfg := newAdoptionTestStorage(t, mt)
-		const good, missing, mismatch, empty, legacy = 1001, 1002, 1003, 1004, 1005
+		const good, missing, mismatch, empty, legacy, wrongType, sharedBuild = 1001, 1002, 1003, 1004, 1005, 1006, 1007
 		candidates := make(map[int64]string)
 		sources := make(map[int64]string)
-		for _, id := range []int64{good, missing, mismatch, empty, legacy} {
+		for _, id := range []int64{good, missing, mismatch, empty, legacy, wrongType, sharedBuild} {
 			seed := seedAdoptionTestSegment(t, mt, cfg, id)
 			entry := packed.ManifestIndexInfo{
 				ColumnName: "100", FieldID: 100, IndexID: 10, IndexName: "scalar", IndexType: "INVERTED",
@@ -4467,6 +4467,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			case mismatch:
 				entry.IndexFileKeys = []string{"different-file"}
 				candidates[id], err = packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+			case wrongType, sharedBuild:
+				candidates[id] = writeAdoptionTestConflict(t, cfg, source, entry, id == sharedBuild)
 			default:
 				candidates[id] = addAdoptionTestColumn(t, cfg, source)
 			}
@@ -4486,14 +4488,14 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		resp, err := s.CommitBackfillResult(ctx, request)
 		require.NoError(t, err)
 		require.NoError(t, merr.Error(resp.GetStatus()))
-		require.EqualValues(t, 3, resp.GetCommittedSegments())
-		require.EqualValues(t, 2, resp.GetFailedSegments())
+		assert.EqualValues(t, 3, resp.GetCommittedSegments())
+		assert.EqualValues(t, 4, resp.GetFailedSegments())
 		for _, status := range resp.GetSegmentStatuses() {
 			id := status.GetSegmentId()
-			if id == missing || id == mismatch {
-				require.False(t, status.GetOk())
-				require.Contains(t, status.GetReason(), "cannot preserve the published index inventory")
-				require.Equal(t, sources[id], mt.GetSegment(ctx, id).GetManifestPath())
+			if id == missing || id == mismatch || id == wrongType || id == sharedBuild {
+				assert.False(t, status.GetOk(), "segment %d", id)
+				assert.Contains(t, status.GetReason(), "cannot preserve the published index inventory", "segment %d", id)
+				assert.Equal(t, sources[id], mt.GetSegment(ctx, id).GetManifestPath(), "segment %d", id)
 				continue
 			}
 			require.True(t, status.GetOk())
@@ -4505,7 +4507,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, err)
 		require.Error(t, merr.Error(replay.GetStatus()))
 		require.EqualValues(t, 0, replay.GetCommittedSegments())
-		require.EqualValues(t, 5, replay.GetFailedSegments())
+		require.EqualValues(t, 7, replay.GetFailedSegments())
 	})
 
 	t.Run("v3_prepared_revision_rechecks_index_publication", func(t *testing.T) {
@@ -6514,6 +6516,173 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 
 // --- Test BatchUpdateManifest ---
 
+func TestBatchUpdateManifestChecksEffectiveInventory(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		sharedBuild  bool
+		duplicates   bool
+		preserving   bool
+		reverseItems bool
+		oldConflict  bool
+	}{
+		{name: "changed_type"},
+		{name: "shared_build", sharedBuild: true},
+		{name: "lower_conflict_first", duplicates: true, preserving: true},
+		{name: "lower_conflict_last", duplicates: true, preserving: true, reverseItems: true},
+		{name: "higher_conflict_last", duplicates: true, sharedBuild: true},
+		{name: "higher_conflict_first", duplicates: true, sharedBuild: true, reverseItems: true},
+		{name: "already_ambiguous_marker_only", oldConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			const indexedID, otherID = 10, 20
+			mt, _, err := index.NewMemoryMetaWithIndex(t)
+			require.NoError(t, err)
+			cfg := newAdoptionTestStorage(t, mt)
+			server := seedCollections(&Server{meta: mt},
+				&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: meta.NewTestSchema()})
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			entry := packed.ManifestIndexInfo{
+				ColumnName: "100", FieldID: 100, IndexID: 10, IndexName: "scalar", IndexType: "INVERTED",
+				BuildID: 30, IndexVersion: 1, Path: "30/1",
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+				IndexFileKeys:         []string{"artifact"}, NumRows: 10,
+			}
+			seed := seedAdoptionTestSegment(t, mt, cfg, indexedID)
+			source, err := packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+			require.NoError(t, err)
+			if tc.oldConflict {
+				source = writeAdoptionTestConflict(t, cfg, source, entry, true)
+			} else {
+				require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIndexSummaries(indexedID, []*datapb.SegmentIndexSummary{{
+					IndexId: 10, FieldId: 100, BuildId: 30, IndexVersion: 1, HasArtifact: true,
+				}})))
+			}
+			require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(indexedID, source), meta.UpdateManifestHasIndex(indexedID)))
+			otherSource := seedAdoptionTestSegment(t, mt, cfg, otherID)
+			otherVersion := adoptionVersion(t, addAdoptionTestColumn(t, cfg, otherSource))
+
+			var versions []int64
+			var adopted string
+			switch {
+			case tc.oldConflict:
+				versions = []int64{adoptionVersion(t, addAdoptionTestColumn(t, cfg, source))}
+			case !tc.duplicates:
+				bad := writeAdoptionTestConflict(t, cfg, source, entry, tc.sharedBuild)
+				versions = []int64{adoptionVersion(t, bad)}
+			case tc.preserving:
+				bad, err := packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{
+					DropIndexes: []packed.DropIndexEntry{{IndexID: entry.IndexID, ExpectedBuildID: entry.BuildID}},
+				})
+				require.NoError(t, err)
+				// Restore the physical descriptor, with a changed display name,
+				// a legacy property, and a separate build.
+				unrelated := entry
+				unrelated.IndexID, unrelated.BuildID, unrelated.Path = 11, 31, "31/1"
+				entry.IndexName = "renamed"
+				entry.Properties = map[string]string{"legacy_property": "ignored"}
+				adopted, err = packed.CommitManifestUpdates(bad, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry, unrelated}})
+				require.NoError(t, err)
+				versions = []int64{adoptionVersion(t, bad), adoptionVersion(t, adopted)}
+			default:
+				good := addAdoptionTestColumn(t, cfg, source)
+				bad := writeAdoptionTestConflict(t, cfg, good, entry, true)
+				versions = []int64{adoptionVersion(t, good), adoptionVersion(t, bad)}
+			}
+			if tc.reverseItems {
+				versions[0], versions[1] = versions[1], versions[0]
+			}
+			request := &datapb.BatchUpdateManifestRequest{CollectionId: 100, Items: []*datapb.BatchUpdateManifestItem{
+				{SegmentId: otherID, ManifestVersion: otherVersion},
+			}}
+			body := &messagespb.BatchUpdateManifestMessageBody{Items: []*messagespb.BatchUpdateManifestItem{
+				{SegmentId: otherID, ManifestVersion: otherVersion},
+			}}
+			for _, version := range versions {
+				request.Items = append(request.Items, &datapb.BatchUpdateManifestItem{SegmentId: indexedID, ManifestVersion: version})
+				body.Items = append(body.Items, &messagespb.BatchUpdateManifestItem{SegmentId: indexedID, ManifestVersion: version})
+			}
+			registry.ResetRegistration()
+			t.Cleanup(registry.ResetRegistration)
+			(&ddl.Callbacks{Deps: ddl.Deps{Meta: mt}}).RegisterBatchUpdateManifestCallbacks()
+			wal := mock_streaming.NewMockWALAccesser(t)
+			wal.EXPECT().ControlChannel().Return("control_channel").Maybe()
+			streaming.SetWALForTest(wal)
+			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+			bapi.EXPECT().Close().Once()
+			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+				func(ctx context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+					return nil, registry.CallMessageAckCallback(ctx, msg, nil)
+				}).Maybe()
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(bapi, nil).Build()
+			defer start.UnPatch()
+
+			// Admit via the DataCoord RPC, then exercise an already persisted
+			// message carrying the original items even if preflight rejects.
+			status, err := server.BatchUpdateManifest(ctx, request)
+			require.NoError(t, err)
+			msg := message.NewBatchUpdateManifestMessageBuilderV2().
+				WithHeader(&message.BatchUpdateManifestMessageHeader{CollectionId: 100}).
+				WithBody(body).
+				WithControlChannelBroadcast().
+				MustBuildBroadcast()
+			if tc.preserving {
+				require.NoError(t, merr.Error(status))
+				require.Equal(t, packed.ManifestPathKey(adopted), packed.ManifestPathKey(mt.GetSegment(ctx, indexedID).GetManifestPath()))
+				require.Equal(t, otherVersion, adoptionVersion(t, mt.GetSegment(ctx, otherID).GetManifestPath()))
+			} else {
+				expected := merr.ErrServiceUnimplemented
+				if tc.oldConflict {
+					expected = merr.ErrDataIntegrity
+				}
+				assert.ErrorIs(t, merr.Error(status), expected)
+				assert.Equal(t, source, mt.GetSegment(ctx, indexedID).GetManifestPath())
+				assert.Equal(t, otherSource, mt.GetSegment(ctx, otherID).GetManifestPath())
+			}
+			// Replay the original body independently of the admission result.
+			require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(indexedID, source), meta.UpdateManifest(otherID, otherSource)))
+			if tc.preserving {
+				require.NoError(t, registry.CallMessageAckCallback(ctx, msg, nil))
+				require.Equal(t, packed.ManifestPathKey(adopted), packed.ManifestPathKey(mt.GetSegment(ctx, indexedID).GetManifestPath()))
+				require.Equal(t, otherVersion, adoptionVersion(t, mt.GetSegment(ctx, otherID).GetManifestPath()))
+				return
+			}
+			err = registry.CallMessageAckCallback(ctx, msg, nil)
+			var rejected *registry.AckCallbackRejection
+			if tc.oldConflict {
+				assert.ErrorIs(t, err, merr.ErrDataIntegrity)
+				assert.NotErrorAs(t, err, &rejected)
+			} else {
+				assert.ErrorAs(t, err, &rejected)
+			}
+			assert.Equal(t, source, mt.GetSegment(ctx, indexedID).GetManifestPath())
+			assert.Equal(t, otherSource, mt.GetSegment(ctx, otherID).GetManifestPath())
+		})
+	}
+}
+
+func writeAdoptionTestConflict(t *testing.T, cfg *indexpb.StorageConfig, source string, entry packed.ManifestIndexInfo, sharedBuild bool) string {
+	t.Helper()
+	if sharedBuild {
+		entry.IndexID++
+		entry.IndexName = "foreign"
+	} else {
+		entry.IndexType = "BITMAP"
+	}
+	candidate, err := packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+	require.NoError(t, err)
+	entries, err := packed.GetManifestIndexInfos(candidate, cfg)
+	require.NoError(t, err)
+	if sharedBuild {
+		require.Len(t, entries, 2)
+		require.Equal(t, entries[0].BuildID, entries[1].BuildID)
+	} else {
+		require.Len(t, entries, 1)
+		require.Equal(t, "BITMAP", entries[0].IndexType)
+	}
+	return candidate
+}
+
 func TestBatchUpdateManifestRejectsWholeBatchAfterIndexPublication(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -6614,6 +6783,7 @@ func TestBatchUpdateManifestRejectsWholeBatchAfterIndexPublication(t *testing.T)
 	request := &datapb.BatchUpdateManifestRequest{CollectionId: collectionID, Items: []*datapb.BatchUpdateManifestItem{
 		{SegmentId: otherSegmentID, ManifestVersion: adoptionVersion(t, otherCandidate)},
 		{SegmentId: indexedSegmentID, ManifestVersion: rejectedVersion},
+		{SegmentId: indexedSegmentID, ManifestVersion: adoptionVersion(t, indexedSeed)},
 	}}
 	status, err := server.BatchUpdateManifest(ctx, request)
 	require.NoError(t, err)
@@ -6647,6 +6817,7 @@ func TestBatchUpdateManifestRejectsWholeBatchAfterIndexPublication(t *testing.T)
 	// the same callback and must not be recorded as a terminal rejection.
 	indexedCandidate := addAdoptionTestColumn(t, cfg, published)
 	request.Items[1].ManifestVersion = adoptionVersion(t, indexedCandidate)
+	request.Items[2].ManifestVersion = rejectedVersion
 	status, err = server.BatchUpdateManifest(ctx, request)
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
