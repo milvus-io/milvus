@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strconv"
 
 	"github.com/samber/lo"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -80,14 +82,35 @@ func sameAnalyzerParams(a, b string) bool {
 }
 
 // Duplicate creates must preserve the functions that select analyzer inputs.
-func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[[2]string]schemapb.FunctionType {
-	inputs := make(map[[2]string]schemapb.FunctionType)
+type analyzerFunctionInput struct {
+	function, declaredField, boundField string
+	position                            int
+}
+
+func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[analyzerFunctionInput]schemapb.FunctionType {
+	inputs := make(map[analyzerFunctionInput]schemapb.FunctionType)
 	for _, fn := range schema.GetFunctions() {
 		if fn.GetType() != schemapb.FunctionType_BM25 && fn.GetType() != schemapb.FunctionType_MinHash {
 			continue
 		}
-		for _, name := range fn.GetInputFieldNames() {
-			inputs[[2]string{fn.GetName(), name}] = fn.GetType()
+		names, ids := fn.GetInputFieldNames(), fn.GetInputFieldIds()
+		for i := range max(len(names), len(ids)) {
+			input := analyzerFunctionInput{function: fn.GetName(), position: i}
+			if i < len(names) {
+				input.declaredField = names[i]
+				input.boundField = names[i]
+			}
+			// Preserved-ID creates keep the supplied bindings; field runners consume those IDs.
+			if i < len(ids) {
+				input.boundField = typeutil.GetFieldByID(schema, ids[i]).GetName()
+				if input.boundField == "" {
+					input.boundField = "#" + strconv.FormatInt(ids[i], 10)
+				}
+				if input.declaredField == "" {
+					input.declaredField = input.boundField
+				}
+			}
+			inputs[input] = fn.GetType()
 		}
 	}
 	return inputs
@@ -192,6 +215,10 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collect
 		if before != nil && validateAnalyzer(previous, before, &oldInfos) != nil {
 			// A routing field added by this DDL can make a formerly invalid definition usable.
 			if dormantAnalyzerUnchanged(schema, field, previous, before) && validateAnalyzer(schema, field, &infos) != nil {
+				// Ordinary field RunAnalyzer still consumes the scalar definition.
+				if scalar, ok := funcutil.TryGetAttrByKeyFromRepeatedKV("analyzer_params", before.GetTypeParams()); ok {
+					retained = append(retained, scalar)
+				}
 				continue
 			}
 			before, oldInfos, infos = nil, nil, nil

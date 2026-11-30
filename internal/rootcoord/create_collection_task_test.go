@@ -2222,6 +2222,14 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 			Name: "signature", Type: schemapb.FunctionType_MinHash, InputFieldNames: []string{field1},
 		}}
 		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
+		fn := task.body.CollectionSchema.Functions[0]
+		fn.InputFieldIds = []int64{stored.Fields[0].FieldID}
+		stored.Functions = model.UnmarshalFunctionModels(task.body.CollectionSchema.Functions)
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
+		fn.InputFieldIds = []int64{stored.Fields[0].FieldID, stored.Fields[0].FieldID}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
+		fn.InputFieldIds = []int64{RowIDField}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
 	})
 }
 

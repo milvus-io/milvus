@@ -2526,11 +2526,13 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 	paramtable.Init()
 	field := &schemapb.FieldSchema{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
 		{Key: "enable_analyzer", Value: "true"},
-		{Key: "analyzer_params", Value: `{"type":"standard","unused":{"type":"remote","resource_name":"unused"}}`},
+		{Key: "analyzer_params", Value: `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"dictionary","file_name":"stop.txt"}}],"unused":{"type":"remote","resource_name":"unused"}}`},
+		{Key: "multi_analyzer_params", Value: `{}`},
 	}}
 	coll := &model.Collection{Fields: model.UnmarshalFieldModels([]*schemapb.FieldSchema{field})}
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(nil).Once()
+	meta.EXPECT().FindFileResource(mock.Anything, "dictionary").Return(&internalpb.FileResourceInfo{Id: 7, Name: "dictionary"}).Once()
 	core := &Core{meta: meta}
 	mockAnalyzerValidation(t)(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error) {
 		t.Fatal("unchanged definition must not be revalidated")
@@ -2538,5 +2540,5 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 	})
 	ids, err := core.validateChangedAnalyzers(context.Background(), coll, coll.ToCollectionSchemaPB())
 	require.NoError(t, err)
-	require.Empty(t, ids)
+	require.Equal(t, []int64{7}, ids)
 }
