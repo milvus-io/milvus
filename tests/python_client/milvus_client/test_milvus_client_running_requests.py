@@ -263,3 +263,143 @@ def test_list_and_cancel_search_across_proxies(running_request_proxy_clients):
         remaining = list_requests()
         assert answered_nodes(remaining) == nodes
         assert all(row.request_id != target_row.request_id for row in remaining.requests)
+
+
+@pytest.fixture
+def management_clients(host, port, token):
+    """Use the configured endpoint for both clients, including on Standalone."""
+    with ExitStack() as resources:
+        clients = []
+        for _ in range(2):
+            client = MilvusClient(
+                uri=f"http://{host}:{port}",
+                token=token,
+                dedicated=True,
+                grpc_options={"grpc.use_local_subchannel_pool": 1},
+            )
+            resources.callback(client.close)
+            clients.append(client)
+        yield tuple(clients)
+
+
+def search_for_management(client, collection, vectors, expr):
+    return client.search(
+        collection,
+        vectors,
+        anns_field="vector",
+        filter=expr,
+        limit=TOPK,
+        search_params={"metric_type": "L2"},
+        timeout=90,
+    )
+
+
+def management_records(operator, **filters):
+    result = operator.list_running_requests(timeout=10, **filters)
+    assert result.complete and result.node_results, result
+    return result.requests
+
+
+def wait_for_searches(operator, collection, calls):
+    deadline = monotonic() + 30
+    while monotonic() < deadline:
+        matches = [
+            row for row in management_records(operator, collection_name=collection)
+            if row.type == "Search" and row.expr in calls
+        ]
+        if {row.expr for row in matches} == calls.keys():
+            assert len(matches) == len(calls), matches
+            return {row.expr: row for row in matches}
+        for call in calls.values():
+            if call.done():
+                call.result()
+                pytest.fail("Search completed before List captured all expected requests")
+        sleep(0.02)
+    pytest.fail("List did not capture all expected requests within 30 seconds")
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_list_filters_on_configured_endpoint(management_clients):
+    app, operator = management_clients
+    collection = f"running_requests_filters_{uuid4().hex}"
+    expr = "id >= 0"
+
+    with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(search_for_management, app, collection, vectors, expr)
+        target = wait_for_searches(operator, collection, {expr: call})[expr]
+        request_id = target.request_id
+        assert target.db_name == "default" and target.collection_name == collection and target.user, target
+        combined = {
+            "db_name": "default",
+            "collection_name": collection,
+            "user": target.user,
+            "min_elapsed_ms": max(1, target.elapsed_ms),
+        }
+        for filters in (
+            {"db_name": "default"},
+            {"collection_name": collection},
+            {"user": target.user},
+            {"min_elapsed_ms": 0},
+            combined,
+        ):
+            records = management_records(operator, **filters)
+            assert [row.request_id for row in records].count(request_id) == 1, filters
+            if filters is combined:
+                observed = next(row for row in records if row.request_id == request_id)
+                assert observed.elapsed_ms >= combined["min_elapsed_ms"], observed
+        for key, value in {
+            "db_name": f"missing_{uuid4().hex}",
+            "collection_name": f"missing_{uuid4().hex}",
+            "user": f"missing_{uuid4().hex}",
+            "min_elapsed_ms": 90_000,
+        }.items():
+            filters = {**combined, key: value}
+            assert all(row.request_id != request_id for row in management_records(operator, **filters)), filters
+        assert not call.done(), "Search completed during the filter checks"
+        reason = f"filters-{uuid4().hex}"
+        canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
+        assert [row.request_id for row in canceled.canceled] == [request_id], canceled
+        with pytest.raises(MilvusException) as error:
+            call.result(timeout=60)
+        assert error.value.code == 3002 and reason in error.value.message
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_cancel_batch_classifies_live_completed_and_unknown_ids(management_clients):
+    app, operator = management_clients
+    collection = f"running_requests_batch_{uuid4().hex}"
+    completed_expr = "id >= 0"
+    live_exprs = ("id >= -1", "id >= -2")
+    missing_id = f"unknown_{uuid4().hex}"
+    reason = f"batch-{uuid4().hex}"
+
+    with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=2) as pool:
+        completed = pool.submit(search_for_management, app, collection, vectors, completed_expr)
+        completed_id = wait_for_searches(operator, collection, {completed_expr: completed})[completed_expr].request_id
+        assert len(completed.result(timeout=90)) == NQ
+        assert all(
+            row.request_id != completed_id for row in management_records(operator, collection_name=collection)
+        )
+        start = Barrier(len(live_exprs))
+
+        def live_search(expr):
+            start.wait(timeout=10)
+            return search_for_management(app, collection, vectors, expr)
+
+        calls = {expr: pool.submit(live_search, expr) for expr in live_exprs}
+        live = wait_for_searches(operator, collection, calls)
+        live_ids = {row.request_id for row in live.values()}
+        assert len(live_ids) == len(live_exprs) and completed_id not in live_ids
+        assert not any(call.done() for call in calls.values()), "Search completed before batch Cancel"
+        canceled = operator.cancel_requests([completed_id, *sorted(live_ids), missing_id], reason=reason, timeout=10)
+        assert len(canceled.canceled) == len(live_ids), canceled
+        assert {row.request_id for row in canceled.canceled} == live_ids, canceled
+        assert len(canceled.not_found) == 2 and set(canceled.not_found) == {completed_id, missing_id}, canceled
+        assert not canceled.undetermined, canceled
+        for call in calls.values():
+            with pytest.raises(MilvusException) as error:
+                call.result(timeout=60)
+            assert error.value.code == 3002 and reason in error.value.message
+        assert live_ids.isdisjoint(
+            row.request_id for row in management_records(operator, collection_name=collection)
+        )

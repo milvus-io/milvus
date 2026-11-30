@@ -76,8 +76,8 @@ def test_list_cancel_invalid_input(rest, method, payload, code):
     assert rest(f"requests/running/{method}", payload)["code"] == code
 
 
-@pytest.mark.tags(CaseLabel.L0)
-def test_rest_search_cancel_lifecycle(rest, request):
+@pytest.fixture
+def rest_search_workload(rest, request):
     collection = f"running_requests_{uuid4().hex}"
     filters = {"collectionName": collection}
     node_id = single_node_id(successful(rest, "requests/running/list", filters))
@@ -120,6 +120,13 @@ def test_rest_search_cancel_lifecycle(rest, request):
         sleep(0.5)
 
     vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
+    return filters, node_id, vectors
+
+
+@pytest.mark.tags(CaseLabel.L0)
+def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
+    filters, node_id, vectors = rest_search_workload
+    collection = filters["collectionName"]
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
     reason = f"rest-cancel-{uuid4().hex}"
 
@@ -164,3 +171,48 @@ def test_rest_search_cancel_lifecycle(rest, request):
     control = search(vectors[:1])
     assert control["code"] == 0 and len(control["data"]) == TOPK, control
     assert row["nq"] == NQ and row["topk"] == TOPK, row
+
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("invalid_first", [False, True], ids=["valid-first", "invalid-first"])
+def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_workload, invalid_first):
+    filters, node_id, vectors = rest_search_workload
+    expr = "id >= 0"
+
+    def records():
+        listed = successful(rest, "requests/running/list", filters)
+        assert single_node_id(listed) == node_id
+        return listed["requests"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(
+            rest, "entities/search",
+            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            timeout=90,
+        )
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            matches = [row for row in records() if row["expr"] == expr]
+            if matches:
+                assert len(matches) == 1, matches
+                request_id = matches[0]["requestId"]
+                break
+            if call.done():
+                pytest.fail(f"Search completed before List captured it: {call.result()}")
+            sleep(0.01)
+        else:
+            pytest.fail("List did not capture REST Search")
+
+        ids = [123, request_id] if invalid_first else [request_id, 123]
+        rejected = rest("requests/running/cancel", {"requestIds": ids})
+        assert rejected["code"] == 1801, rejected
+        assert any(row["requestId"] == request_id for row in records())
+        assert not call.done(), "Search completed during malformed batch validation"
+
+        canceled = successful(rest, "requests/running/cancel", {"requestIds": [request_id]})
+        assert single_node_id(canceled) == node_id
+        assert [row["requestId"] for row in canceled["canceled"]] == [request_id], canceled
+        assert canceled["notFound"] == canceled["undetermined"] == [], canceled
+        assert call.result(timeout=95)["code"] == 3002
+    assert all(row["requestId"] != request_id for row in records())
