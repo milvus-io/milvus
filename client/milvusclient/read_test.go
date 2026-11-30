@@ -268,6 +268,81 @@ func (s *ReadSuite) TestParseEmptyDynamicFieldWithoutFieldData() {
 	s.Zero(columns[0].Len())
 }
 
+func (s *ReadSuite) TestHandleSearchResultShortScoresDoesNotPanic() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+	resp := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			NumQueries: 2,
+			Topks:      []int64{2, 2},
+			Scores:     []float32{0.4, 0.3, 0.2},
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
+				},
+			},
+			FieldsData: []*schemapb.FieldData{s.getInt64FieldData("age", []int64{10, 40, 20, 30})},
+		},
+	}
+
+	results, err := s.client.handleSearchResult(schema, []string{"age"}, 2, resp)
+	s.Require().NoError(err)
+	s.Require().Len(results, 2)
+	// the first entry is fully covered; only the truncated tail entry is flagged
+	s.Require().NoError(results[0].Err)
+	s.Error(results[1].Err)
+	s.Len(results[0].Fields, 1)
+	s.Equal(2, results[0].Fields[0].Len())
+}
+
+func (s *ReadSuite) TestHandleSearchResultShortIDsDoesNotPanic() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true))
+	resp := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			NumQueries: 2,
+			Topks:      []int64{2, 2},
+			Scores:     []float32{0.4, 0.3, 0.2, 0.1},
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
+				},
+			},
+		},
+	}
+
+	results, err := s.client.handleSearchResult(schema, nil, 2, resp)
+	s.Require().NoError(err)
+	s.Require().Len(results, 2)
+	// the first entry is fully covered; only the truncated tail entry is flagged
+	s.Require().NoError(results[0].Err)
+	s.Error(results[1].Err)
+	s.Equal(2, results[0].IDs.Len())
+}
+
+func (s *ReadSuite) TestHandleSearchResultNegativeTopkDoesNotPanic() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true))
+	resp := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			Topks:      []int64{-1},
+			Scores:     []float32{0.4},
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1}},
+				},
+			},
+		},
+	}
+
+	results, err := s.client.handleSearchResult(schema, nil, 1, resp)
+	s.Require().NoError(err)
+	s.Require().Len(results, 1)
+	s.Error(results[0].Err)
+}
+
 func (s *ReadSuite) TestHandleSearchResultSlicesCompactNullableFields() {
 	schema := entity.NewSchema().
 		WithField(entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
