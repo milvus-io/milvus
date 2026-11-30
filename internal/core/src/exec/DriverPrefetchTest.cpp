@@ -105,19 +105,29 @@ class DriverPrefetchTest : public ::testing::Test {
         ENABLE_DRIVER_PREFETCH.store(previous_prefetch_);
     }
 
-    SearchResult
-    Search(const std::string& filter,
-           const SegmentInternalInterface* other = nullptr) {
+    std::unique_ptr<query::Plan>
+    PrepareSearch(const std::string& filter) {
         ScopedSchemaHandle handle(*schema_);
         auto bytes =
             handle.ParseSearch(filter, "vec", 3, knowhere::metric::L2, "{}", 3);
-        auto plan =
-            query::CreateSearchPlanByExpr(schema_, bytes.data(), bytes.size());
+        return query::CreateSearchPlanByExpr(
+            schema_, bytes.data(), bytes.size());
+    }
+
+    SearchResult
+    Search(const query::Plan& plan,
+           const SegmentInternalInterface* other = nullptr) {
         auto placeholder = query::ParsePlaceholderGroup(
-            plan.get(), CreatePlaceholderGroup(1, 8).SerializeAsString());
+            &plan, CreatePlaceholderGroup(1, 8).SerializeAsString());
         query::ExecPlanNodeVisitor visitor(
             other ? *other : *segment_, MAX_TIMESTAMP, placeholder.get());
-        return visitor.get_moved_result(*plan->plan_node_);
+        return visitor.get_moved_result(*plan.plan_node_);
+    }
+
+    SearchResult
+    Search(const std::string& filter,
+           const SegmentInternalInterface* other = nullptr) {
+        return Search(*PrepareSearch(filter), other);
     }
 
     SchemaPtr schema_;
@@ -219,6 +229,8 @@ TEST_F(DriverPrefetchTest, GrowingSearchRunsWithoutPoolSubmissions) {
 }
 
 TEST_F(DriverPrefetchTest, EmptyFilterResultCancelsQueuedVectorRead) {
+    // Keep the parser's one-time configuration initialization outside the wait.
+    auto plan = PrepareSearch("pk == 1 and pk != 1");
     auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
     auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
     auto restore = folly::makeGuard(
@@ -226,8 +238,7 @@ TEST_F(DriverPrefetchTest, EmptyFilterResultCancelsQueuedVectorRead) {
     std::promise<void> release;
     auto gate = release.get_future().share();
     pool->add([gate] { gate.wait(); });
-    auto query = std::async(std::launch::async,
-                            [&] { return Search("pk == 1 and pk != 1"); });
+    auto query = std::async(std::launch::async, [&] { return Search(*plan); });
     const auto status = query.wait_for(5s);
     release.set_value();
     auto result = query.get();
