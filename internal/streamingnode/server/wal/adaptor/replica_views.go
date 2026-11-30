@@ -248,19 +248,16 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady) != nil {
 				return
 			}
+		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
+			// Readers drain the failed view, including in a new writer's first
+			// snapshot. Coord still receives the local failure and owns retirement.
+			h.publishDown(op)
 		case state == qviews.QueryViewStateDown || state == qviews.QueryViewStateDropped:
 			// A lagging Coord can re-push Preparing/Up after local retirement.
 			// Fast-forward its report through the same group Down barrier.
 			if target != qviews.QueryViewStateDropped || retireUp {
 				if target != qviews.QueryViewStateDown && !retireUp {
-					h.mu.Lock()
-					if op.ctx.Err() == nil {
-						if op.cancelPublication != nil {
-							op.cancelPublication()
-						}
-						h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDown)
-					}
-					h.mu.Unlock()
+					h.publishDown(op)
 				}
 				if !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateDown, result.IntoProto()) {
 					return
@@ -282,6 +279,18 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			return
 		}
 	}
+}
+
+func (h *writerViewControl) publishDown(op *viewOperation) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if op.ctx.Err() != nil {
+		return
+	}
+	if op.cancelPublication != nil {
+		op.cancelPublication()
+	}
+	h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDown)
 }
 
 func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, v *viewpb.QueryViewOfShard) bool {
