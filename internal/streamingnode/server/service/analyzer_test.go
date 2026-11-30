@@ -258,21 +258,28 @@ func TestValidateAnalyzerPreparesResources(t *testing.T) {
 			prepared = true
 			return &fileresource.Resources{}, prepareErr
 		}).Build()
-		native := mockey.Mock(analyzer.ValidateAnalyzer).To(func(string, string) ([]int64, error) {
+		native := mockey.Mock(analyzer.ValidateAnalyzer).To(func(params, extra string) ([]int64, error) {
 			require.True(t, prepared)
+			if params == `{"tokenizer":"standard"}` {
+				require.JSONEq(t, `{"storage_name":"","resource_map":{},"check_file_access":false}`, extra)
+				return nil, nil
+			}
+			require.Empty(t, extra)
 			return []int64{10, 20, 10}, nil
 		}).Build()
 		handler := NewHandlerService(nil)
-		req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{{Params: "{}"}, {Params: "{}"}}}
+		req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{
+			{Params: "{}"}, {Params: `{"tokenizer":"standard"}`, PreviouslyAdmitted: true}, {Params: "{}"},
+		}}
 		resp, err := handler.ValidateAnalyzer(context.Background(), req)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []int64{10, 20}, resp.ResourceIds)
-		require.Equal(t, 2, native.Times())
+		require.Equal(t, 3, native.Times())
 		prepareErr = merr.ErrServiceUnavailable
 		resp, err = handler.ValidateAnalyzer(context.Background(), req)
 		require.NoError(t, err)
 		require.ErrorIs(t, merr.Error(resp.GetStatus()), prepareErr)
-		require.Equal(t, 2, native.Times())
+		require.Equal(t, 3, native.Times())
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err = handler.ValidateAnalyzer(ctx, req)

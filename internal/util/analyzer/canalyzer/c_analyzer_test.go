@@ -507,7 +507,9 @@ func testAnalyzerRuntimeIgnoresAdmissionPolicyChanges(t *testing.T) {
 	_, err = NewAnalyzer(string(data), `{"check_file_access":true}`)
 	require.Error(t, err)
 	_, err = ValidateAnalyzer(string(data), `{"check_file_access":false}`)
-	require.Error(t, err, "validation cannot inherit a runtime exemption")
+	require.NoError(t, err, "a stored definition is rebuilt under its admitted path")
+	_, err = ValidateAnalyzer(string(data), "")
+	require.Error(t, err, "a new definition uses the current file policy")
 	// A checked call must not change the policy of another construction.
 	restoredAgain, err := NewAnalyzer(string(data), `{"check_file_access":false}`)
 	require.NoError(t, err)
@@ -543,6 +545,11 @@ func testAnalyzerRuntimePreservesResourceBindingOrigin(t *testing.T) {
 	restored.Destroy()
 	_, err = ValidateAnalyzer(legacy, "")
 	require.Error(t, err)
+	const stored = `{"resource_map":{"dictionary":9007199254740993,"unused":8},"check_file_access":false}`
+	withIgnored := strings.Replace(legacy, `"standard"`, `{"type":"standard","extra_dict_file":{"type":"remote","resource_name":"unused","file_name":"words.txt"}}`, 1)
+	ids, err := ValidateAnalyzer(withIgnored, stored)
+	require.NoError(t, err)
+	require.Equal(t, []int64{id}, ids)
 
 	_, err = NewAnalyzer(params, `{"resource_map":{}}`)
 	require.Error(t, err, "explicit empty bindings must not fall back to global names")

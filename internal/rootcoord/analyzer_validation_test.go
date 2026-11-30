@@ -44,7 +44,8 @@ import (
 // publication continue through their real implementation.
 func mockAnalyzerValidation(t *testing.T) func(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error)) {
 	var validate func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error)
-	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, ctx context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
+	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, ctx context.Context, changed, retained []*querypb.AnalyzerInfo, _ []*internalpb.FileResourceInfo) ([]int64, error) {
+		infos := append(changed, retained...)
 		if len(infos) == 0 {
 			return nil, nil
 		}
@@ -71,32 +72,38 @@ func TestValidateAnalyzerInfosUsesStreaming(t *testing.T) {
 		mockey.Mock((*validationWAL).AnalyzerClient).Return(&validationClient{}).Build()
 		var validationErr error
 		mockey.Mock((*validationClient).ValidateAnalyzer).To(func(_ *validationClient, _ context.Context, req *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error) {
-			require.Len(t, req.AnalyzerInfos, 1)
+			require.Len(t, req.AnalyzerInfos, 2)
 			info := req.AnalyzerInfos[0]
 			require.Equal(t, "body", info.Field)
 			require.Equal(t, "english", info.Name)
 			require.Equal(t, params, info.Params)
+			require.False(t, info.PreviouslyAdmitted)
+			require.True(t, req.AnalyzerInfos[1].PreviouslyAdmitted)
+			require.Equal(t, "old", req.AnalyzerInfos[1].Name)
+			require.Equal(t, []*internalpb.FileResourceInfo{{Name: "dictionary", Id: 11}}, req.AdmittedResources)
 			if validationErr != nil {
 				return nil, validationErr
 			}
 			return &streamingpb.StreamingNodeValidateAnalyzerResponse{ResourceIds: []int64{11}}, nil
 		}).Build()
 		core := &Core{} // No metadata access: SN resolves resource_name from the forwarded params.
-		ids, err := core.validateAnalyzerInfos(context.Background(), nil)
+		ids, err := core.validateAnalyzerInfos(context.Background(), nil, nil, nil)
 		require.NoError(t, err)
 		require.Empty(t, ids)
 		require.Zero(t, wal.Times())
 		infos := []*querypb.AnalyzerInfo{{Field: "body", Name: "english", Params: params}}
-		ids, err = core.validateAnalyzerInfos(context.Background(), infos)
+		retained := []*querypb.AnalyzerInfo{{Field: "body", Name: "old", Params: params}}
+		bindings := []*internalpb.FileResourceInfo{{Name: "dictionary", Id: 11}}
+		ids, err = core.validateAnalyzerInfos(context.Background(), infos, retained, bindings)
 		require.NoError(t, err)
 		require.Equal(t, []int64{11}, ids)
 		validationErr = merr.ErrServiceUnavailable
-		_, err = core.validateAnalyzerInfos(context.Background(), infos)
+		_, err = core.validateAnalyzerInfos(context.Background(), infos, retained, bindings)
 		require.ErrorIs(t, err, validationErr)
 	})
 }
 
-func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
+func TestAnalyzerAdmissionOnlyChecksChangedDefinitions(t *testing.T) {
 	paramtable.Init()
 	previous := `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/legacy/stop.txt"}}]}`
 	field := &schemapb.FieldSchema{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
@@ -104,13 +111,19 @@ func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
 	}}
 	coll := &model.Collection{Fields: []*schemapb.FieldSchema{field}}
 	core := &Core{}
-	calls := 0
-	mockAnalyzerValidation(t)(func(_ context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
-		calls++
-		require.Len(t, infos, 1)
-		require.Equal(t, "text", infos[0].Field)
+	checked, rebuilt := 0, 0
+	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, _ context.Context, changed, retained []*querypb.AnalyzerInfo, _ []*internalpb.FileResourceInfo) ([]int64, error) {
+		rebuilt += len(retained)
+		if len(changed) == 0 {
+			require.Len(t, retained, 1)
+			require.Equal(t, previous, retained[0].Params)
+			return nil, nil
+		}
+		checked += len(changed)
+		require.Equal(t, "text", changed[0].Field)
 		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
-	})
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 	// A dormant invalid field must not block dropping another one.
 	coll.Fields = append(coll.Fields, &model.Field{Name: "dormant", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
 		{Key: "enable_analyzer", Value: "true"}, {Key: "multi_analyzer_params", Value: `{}`},
@@ -119,19 +132,20 @@ func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
 	obsolete := model.CloneField(coll.Fields[1])
 	obsolete.Name = "obsolete"
 	coll.Fields = append(coll.Fields, obsolete)
-	_, err := core.validateChangedAnalyzers(context.Background(), coll, schema)
+	_, err := core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
 	require.NoError(t, err)
-	require.Zero(t, calls)
+	require.Equal(t, 1, rebuilt)
+	require.Zero(t, checked)
 	require.Equal(t, previous, schema.Fields[0].TypeParams[1].Value)
 	schema.Fields[1].TypeParams[1].Value = `{"analyzers":{}}`
-	_, err = core.validateChangedAnalyzers(context.Background(), coll, schema)
+	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
 	require.Error(t, err)
-	require.Zero(t, calls)
+	require.Zero(t, checked)
 	schema.Fields[1].TypeParams[1].Value = `{}`
 	schema.Fields[0].TypeParams[1].Value = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/different/stop.txt"}}]}`
-	_, err = core.validateChangedAnalyzers(context.Background(), coll, schema)
+	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
 	require.Error(t, err)
-	require.Equal(t, 1, calls)
+	require.Equal(t, 1, checked)
 }
 
 func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) {
@@ -174,7 +188,7 @@ func TestMinHashAnalyzerAdmissionWithoutEnableAnalyzer(t *testing.T) {
 	require.Equal(t, 1, calls)
 	// Adding a MinHash function makes a previously unused definition subject to admission.
 	old := &model.Collection{Fields: []*schemapb.FieldSchema{field}}
-	_, err = core.validateChangedAnalyzers(context.Background(), old, schema)
+	_, err = core.rebuildSchemaAnalyzers(context.Background(), old, schema)
 	require.Error(t, err)
 	require.Equal(t, 2, calls)
 }
@@ -188,14 +202,31 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 	}}
 	coll := &model.Collection{Fields: []*schemapb.FieldSchema{field}}
 	meta := mockrootcoord.NewIMetaTable(t)
-	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(nil).Once()
-	meta.EXPECT().FindFileResource(mock.Anything, "dictionary").Return(&internalpb.FileResourceInfo{Id: 7, Name: "dictionary"}).Once()
+	dictionary := &internalpb.FileResourceInfo{Id: 7, Name: "dictionary"}
+	unused := &internalpb.FileResourceInfo{Id: 8, Name: "unused"}
+	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(unused).Once()
+	meta.EXPECT().FindFileResource(mock.Anything, "dictionary").Return(dictionary).Once()
 	core := &Core{meta: meta}
-	mockAnalyzerValidation(t)(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error) {
-		t.Fatal("unchanged definition must not be revalidated")
-		return nil, nil
-	})
-	ids, err := core.validateChangedAnalyzers(context.Background(), coll, coll.ToCollectionSchemaPB())
+	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, _ context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
+		require.Empty(t, changed)
+		require.Len(t, retained, 1)
+		require.Equal(t, field.TypeParams[1].Value, retained[0].Params)
+		require.ElementsMatch(t, []*internalpb.FileResourceInfo{dictionary, unused}, bindings)
+		return []int64{7}, nil
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+	target := coll.ToCollectionSchemaPB()
+	// Removing the last consumer of "unused" releases it even though another definition mentions it.
+	coll.Fields = append(coll.Fields, &model.Field{Name: "removed", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"},
+		{Key: "analyzer_params", Value: `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"unused","file_name":"words.txt"}}]}`},
+	}})
+	ids, err := core.rebuildSchemaAnalyzers(context.Background(), coll, target)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7}, ids)
+	coll.FileResourceIds = []int64{7, 8}
+	meta.EXPECT().GetFileResources(mock.Anything, int64(7), int64(8)).Return([]*internalpb.FileResourceInfo{dictionary, unused}, nil).Once()
+	ids, err = core.rebuildSchemaAnalyzers(context.Background(), coll, target)
 	require.NoError(t, err)
 	require.Equal(t, []int64{7}, ids)
 }

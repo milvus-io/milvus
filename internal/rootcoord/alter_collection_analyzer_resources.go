@@ -40,7 +40,7 @@ import (
 )
 
 func (c *Core) prepareAlterCollectionAnalyzerFileResources(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
-	fileResourceIds, err := c.validateChangedAnalyzers(ctx, coll, schema)
+	fileResourceIds, err := c.rebuildSchemaAnalyzers(ctx, coll, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -204,11 +204,11 @@ func dormantAnalyzerUnchanged(schema *schemapb.CollectionSchema, field *schemapb
 	return true
 }
 
-func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
+func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
 	previous := coll.ToCollectionSchemaPB()
 	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
 	var changed []*querypb.AnalyzerInfo
-	var retained []string
+	var retained []*querypb.AnalyzerInfo
 	for _, field := range schema.GetFields() {
 		before := oldFields[field.GetName()]
 		var oldInfos, infos []*querypb.AnalyzerInfo
@@ -217,7 +217,7 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collect
 			if dormantAnalyzerUnchanged(schema, field, previous, before) && validateAnalyzer(schema, field, &infos) != nil {
 				// Ordinary field RunAnalyzer still consumes the scalar definition.
 				if scalar, ok := funcutil.TryGetAttrByKeyFromRepeatedKV("analyzer_params", before.GetTypeParams()); ok {
-					retained = append(retained, scalar)
+					retained = append(retained, &querypb.AnalyzerInfo{Field: field.GetName(), Params: scalar})
 				}
 				continue
 			}
@@ -232,18 +232,15 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collect
 		old := lo.KeyBy(oldInfos, (*querypb.AnalyzerInfo).GetName)
 		for _, info := range infos {
 			if prior := old[info.Name]; prior != nil && sameAnalyzerParams(prior.Params, info.Params) {
-				retained = append(retained, info.Params)
+				retained = append(retained, info)
 			} else {
 				changed = append(changed, info)
 			}
 		}
 	}
-	added, err := c.validateAnalyzerInfos(ctx, changed)
-	if err != nil {
-		return nil, err
-	}
-	ids := typeutil.NewSet[int64](added...)
-	names := fileresource.AnalyzerResourceNames(retained)
+	// Old bindings select files for reconstruction. Only native validation determines usage.
+	var bindings []*internalpb.FileResourceInfo
+	names := fileresource.AnalyzerResourceNames(lo.Map(retained, func(info *querypb.AnalyzerInfo, _ int) string { return info.Params }))
 	if len(names) != 0 {
 		var resources []*internalpb.FileResourceInfo
 		// Old schemas without ID bindings retain their existing name lookup behavior.
@@ -254,19 +251,19 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collect
 				}
 			}
 		} else {
+			var err error
 			resources, err = c.meta.GetFileResources(ctx, coll.FileResourceIds...)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		// Syntactic candidates can include ignored options; only retain existing bindings.
 		for _, resource := range resources {
-			if _, used := names[resource.GetName()]; used {
-				ids.Insert(resource.GetId())
+			if _, mentioned := names[resource.GetName()]; mentioned {
+				bindings = append(bindings, &internalpb.FileResourceInfo{Name: resource.GetName(), Id: resource.GetId()})
 			}
 		}
 	}
-	return ids.Collect(), nil
+	return c.validateAnalyzerInfos(ctx, changed, retained, bindings)
 }
 
 // Admission precedes ID assignment, so supplied IDs cannot hide a named input.

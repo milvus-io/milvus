@@ -147,10 +147,12 @@ a batch of requested `FileResourceInfo` records by IDs or names; it replaces thi
 Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
 
-Create/Alter validation forwards `AnalyzerInfo` parameters to StreamingNode;
-there is no resource-ID field in the validation request and no local name
-resolution in Coord. StreamingNode extracts and deduplicates remote names and
-fetches them in one RPC. Inline RunAnalyzer and runtime schemas without IDs use
+Create/Alter validation forwards all effective analyzer definitions to StreamingNode.
+RootCoord marks unchanged definitions from the stored schema and supplies their
+existing resource bindings. StreamingNode pins these resources by ID. For new or
+changed definitions, it extracts and deduplicates remote names and fetches them
+in one RPC. Only IDs actually used during native construction are persisted.
+Inline RunAnalyzer and runtime schemas without IDs use
 the same path. Responses carry complete metadata including IDs, so downloading
 requires no additional ID Fetch. Each call performs its own name query; a delayed
 negative query cannot reject a later request after Add. There is no Resolve RPC.
@@ -327,8 +329,9 @@ the schema before validation and WAL publication. Old definitions remain unchang
 including legacy relative paths that use the process working directory. Recovery
 uses the persisted definition, without the current admission directory or limit.
 Only internal schema consumers select this restoration path; client-supplied
-analyzer JSON cannot select it. Native validation always enforces admission even
-if the server omits `check_file_access` from its runtime JSON. Parser errors remain redacted
+analyzer JSON cannot select it. Native validation enforces admission by default.
+For unchanged definitions RootCoord selects reconstruction with `check_file_access=false`.
+Parser errors remain redacted
 on both paths and must not append dictionary contents or analyzer parameters.
 
 `common.fileResource.allowedPath` bounds new source registrations. Remote sources

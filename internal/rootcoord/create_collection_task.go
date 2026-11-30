@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -266,7 +267,7 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 			Fields: schema.GetFields(), Functions: model.UnmarshalFunctionModels(schema.GetFunctions()),
 			FileResourceIds: schema.GetFileResourceIds(),
 		}
-		fileResourceIds, err = t.validateChangedAnalyzers(ctx, previous, schema)
+		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
 	} else {
 		fileResourceIds, err = t.validateSchemaAnalyzerFileResources(ctx, schema)
 	}
@@ -295,19 +296,27 @@ func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAnalyzerInfos(ctx, analyzerInfos)
+	return c.validateAnalyzerInfos(ctx, analyzerInfos, nil, nil)
 }
 
-func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*querypb.AnalyzerInfo) ([]int64, error) {
-	if len(analyzerInfos) == 0 {
+func (c *Core) validateAnalyzerInfos(ctx context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
+	if len(changed)+len(retained) == 0 {
 		return nil, nil
 	}
 
-	infos := make([]*streamingpb.StreamingAnalyzerInfo, 0, len(analyzerInfos))
-	for _, info := range analyzerInfos {
-		infos = append(infos, &streamingpb.StreamingAnalyzerInfo{Params: info.GetParams(), Field: info.GetField(), Name: info.GetName()})
+	infos := make([]*streamingpb.StreamingAnalyzerInfo, 0, len(changed)+len(retained))
+	appendInfos := func(group []*querypb.AnalyzerInfo, admitted bool) {
+		for _, info := range group {
+			infos = append(infos, &streamingpb.StreamingAnalyzerInfo{
+				Params: info.GetParams(), Field: info.GetField(), Name: info.GetName(), PreviouslyAdmitted: admitted,
+			})
+		}
 	}
-	resp, err := streaming.WAL().AnalyzerClient().ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: infos})
+	appendInfos(changed, false)
+	appendInfos(retained, true)
+	resp, err := streaming.WAL().AnalyzerClient().ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{
+		AnalyzerInfos: infos, AdmittedResources: bindings,
+	})
 	if err != nil {
 		return nil, err
 	}
