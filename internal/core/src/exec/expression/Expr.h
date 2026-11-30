@@ -1244,10 +1244,13 @@ class SegmentExpr : public Expr {
     // Install the full cached bitmap pair on demand in ByStats / ByIndex.
     bool
     TryCacheGet() {
-        auto cached = std::move(prefetched_json_stats_cache_);
-        if (!cached.result) {
-            cached = LookupCachedIndexBitmaps();
-        }
+        return TryUseCachedIndexBitmaps(
+                   std::move(prefetched_json_stats_cache_)) ||
+               TryUseCachedIndexBitmaps(LookupCachedIndexBitmaps());
+    }
+
+    bool
+    TryUseCachedIndexBitmaps(ExprCacheHelper::CachedBitmaps cached) {
         if (!cached.result) {
             return false;
         }
@@ -4203,13 +4206,6 @@ class SegmentExpr : public Expr {
     // FallbackToJsonStatsIfEligible().
     virtual bool
     SupportsJsonStatsExecPath() const {
-        return false;
-    }
-
-    // Whether the JsonStats evaluator consumes TryCacheGet() before reading
-    // a projection.
-    virtual bool
-    SupportsJsonStatsPrefetchCacheLookup() const {
         return false;
     }
 

@@ -251,7 +251,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
     auto pointer = milvus::index::JsonPointer(expr_->column_.nested_path_);
     if (cached_index_chunk_id_ != 0 &&
-        segment_->type() == SegmentType::Sealed) {
+        segment_->type() == SegmentType::Sealed &&
+        !TryUseCachedIndexBitmaps(std::move(prefetched_json_stats_cache_))) {
         cached_index_chunk_id_ = 0;
 
         auto cached = ExprCacheHelper::GetOrCompute(

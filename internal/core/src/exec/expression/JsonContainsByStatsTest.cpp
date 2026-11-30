@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -965,7 +966,7 @@ TEST(JsonStatsLazyInitializationTest,
 }
 
 TEST(JsonStatsLazyInitializationTest,
-     CachedRangeBitmapsSkipColdProjectionPrefetch) {
+     CachedJsonStatsBitmapsSkipColdProjectionPrefetch) {
     using exec::ExprResCacheManager;
     auto& cache = ExprResCacheManager::Instance();
     const auto was_enabled = ExprResCacheManager::IsEnabled();
@@ -984,15 +985,16 @@ TEST(JsonStatsLazyInitializationTest,
     constexpr int64_t row_count = 3;
     auto schema = std::make_shared<Schema>();
     const auto field = schema->AddDebugField("json", DataType::JSON);
-    auto built = BuildJsonStatsIndex({R"({"a":1})", R"({"a":9})", R"({})"},
-                                     field,
-                                     TestLocalPath,
-                                     1416,
-                                     2416,
-                                     segment_id,
-                                     field.get(),
-                                     5416,
-                                     1);
+    auto built = BuildJsonStatsIndex(
+        {R"({"a":1,"tags":[1,2]})", R"({"a":9,"tags":[5]})", R"({})"},
+        field,
+        TestLocalPath,
+        1416,
+        2416,
+        segment_id,
+        field.get(),
+        5416,
+        1);
     auto segment =
         segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
     auto* sealed =
@@ -1005,88 +1007,111 @@ TEST(JsonStatsLazyInitializationTest,
     ASSERT_NE(snapshot->GetExprCacheGeneration(), nullptr);
     auto stats = sealed->GetJsonStats(nullptr, field);
     ASSERT_NE(stats, nullptr);
-    auto projection = stats->GetShreddingField("/a", JSONType::INT64);
-    ASSERT_FALSE(projection.empty());
+    auto a_projection = stats->GetShreddingField("/a", JSONType::INT64);
+    auto tags_projection = stats->GetShreddingField("/tags", JSONType::ARRAY);
+    ASSERT_FALSE(a_projection.empty());
+    ASSERT_FALSE(tags_projection.empty());
 
-    const expr::ColumnInfo column(field, DataType::JSON, {"a"});
+    const expr::ColumnInfo a_column(field, DataType::JSON, {"a"});
+    const expr::ColumnInfo tags_column(field, DataType::JSON, {"tags"});
     proto::plan::GenericValue lower;
     lower.set_int64_val(0);
+    proto::plan::GenericValue one;
+    one.set_int64_val(1);
+    proto::plan::GenericValue two;
+    two.set_int64_val(2);
     proto::plan::GenericValue upper;
     upper.set_int64_val(5);
     auto unary = std::make_shared<expr::UnaryRangeFilterExpr>(
-        column,
+        a_column,
         proto::plan::LessThan,
         upper,
         std::vector<proto::plan::GenericValue>{});
     auto binary = std::make_shared<expr::BinaryRangeFilterExpr>(
-        column, lower, upper, true, false);
-    auto make_predicate =
-        [&](bool use_binary) -> std::shared_ptr<exec::SegmentExpr> {
-        if (use_binary) {
-            return std::make_shared<exec::PhyBinaryRangeFilterExpr>(
-                std::vector<exec::ExprPtr>{},
-                binary,
-                "range",
-                nullptr,
-                sealed,
-                row_count,
-                row_count,
-                0);
-        }
-        return std::make_shared<exec::PhyUnaryRangeFilterExpr>(
-            std::vector<exec::ExprPtr>{},
-            unary,
-            "range",
-            nullptr,
-            sealed,
-            row_count,
-            row_count,
-            0);
+        a_column, lower, upper, true, false);
+    auto term = std::make_shared<expr::TermFilterExpr>(
+        a_column, std::vector<proto::plan::GenericValue>{one, two}, false);
+    auto contains = [&](proto::plan::JSONContainsExpr_JSONOp op,
+                        std::vector<proto::plan::GenericValue> values) {
+        return std::make_shared<expr::JsonContainsExpr>(
+            tags_column, op, true, std::move(values));
+    };
+    auto exists = std::make_shared<expr::ExistsExpr>(a_column);
+
+    struct Case {
+        expr::TypedExprPtr predicate;
+        std::string projection;
+        std::array<bool, row_count> matches;
+        std::array<bool, row_count> valid;
+    };
+    const std::vector<Case> cases = {
+        {unary, a_projection, {true, false, false}, {true, true, false}},
+        {binary, a_projection, {true, false, false}, {true, true, false}},
+        {term, a_projection, {true, false, false}, {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_Contains, {one}),
+         tags_projection,
+         {true, false, false},
+         {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                  {one, upper}),
+         tags_projection,
+         {true, true, false},
+         {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_ContainsAll, {one, two}),
+         tags_projection,
+         {true, false, false},
+         {true, true, false}},
+        {exists, a_projection, {true, true, false}, {true, true, true}},
     };
 
     auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(1);
-    exec::QueryContext query("range", sealed, row_count, MAX_TIMESTAMP);
+    exec::QueryContext query("json_cache", sealed, row_count, MAX_TIMESTAMP);
+    query.set_read_snapshot(snapshot);
     exec::ExecContext exec_context(&query);
     exec::EvalCtx context(&exec_context);
-    for (bool use_binary : {false, true}) {
-        SCOPED_TRACE(use_binary ? "binary range" : "unary range");
-        auto initial = make_predicate(use_binary);
-        initial->SetSnapshot(snapshot.get());
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.predicate->ToString());
+        auto initial =
+            exec::CompileExpressions({test_case.predicate}, &exec_context)
+                .front();
         initial->PrefetchAsync(workers);
         initial->WaitPrefetch();
         ASSERT_TRUE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
-            *stats, projection));
+            *stats, test_case.projection));
         VectorPtr initial_rows;
         initial->Eval(context, initial_rows);
         ASSERT_NE(initial_rows, nullptr);
 
-        JsonStatsProjectionTestAccessor::ShreddingColumn(*stats, projection)
+        JsonStatsProjectionTestAccessor::ShreddingColumn(*stats,
+                                                         test_case.projection)
             ->ManualEvictCache();
         ASSERT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
-            *stats, projection));
+            *stats, test_case.projection));
 
-        auto cached = make_predicate(use_binary);
-        cached->SetSnapshot(snapshot.get());
+        auto cached =
+            exec::CompileExpressions({test_case.predicate}, &exec_context)
+                .front();
         cached->PrefetchAsync(workers);
         cached->WaitPrefetch();
         EXPECT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
-            *stats, projection));
+            *stats, test_case.projection));
+        // Evict the cache entry after prefetch. Eval must use the bitmap
+        // retained by this predicate even if a second lookup would miss.
+        cache.Clear();
         VectorPtr rows;
         cached->Eval(context, rows);
         EXPECT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
-            *stats, projection));
+            *stats, test_case.projection));
 
         auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
         ASSERT_NE(bitmap, nullptr);
         ASSERT_EQ(bitmap->size(), row_count);
         TargetBitmapView matches(bitmap->GetRawData(), row_count);
         TargetBitmapView valid(bitmap->GetValidRawData(), row_count);
-        EXPECT_TRUE(matches[0]);
-        EXPECT_FALSE(matches[1]);
-        EXPECT_FALSE(matches[2]);
-        EXPECT_TRUE(valid[0]);
-        EXPECT_TRUE(valid[1]);
-        EXPECT_FALSE(valid[2]);
+        for (int64_t i = 0; i < row_count; ++i) {
+            EXPECT_EQ(bool(matches[i]), test_case.matches[i]) << i;
+            EXPECT_EQ(bool(valid[i]), test_case.valid[i]) << i;
+        }
     }
 }
 
