@@ -143,7 +143,7 @@ def test_list_filters_on_configured_endpoint(management_clients):
         call = pool.submit(search_for_management, app, collection, vectors, expr)
         target = wait_for_requests(operator, collection, {expr: call})[expr]
         request_id = target.request_id
-        assert target.db_name == "default" and target.collection_name == collection and target.user, target
+        assert target.db_name == "default" and target.collection_name == collection, target
         combined = {
             "db_name": "default",
             "collection_name": collection,

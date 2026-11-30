@@ -107,6 +107,8 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	require.True(t, running.Cancellable)
 	require.Regexp(t, `^\d+-[0-9a-z]+-[0-9a-z]+$`, running.ID)
 
+	assertRunningSearchFilters(t, ctx, mc.Client, running)
+
 	res, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).WithReason(reason))
 	common.CheckErr(t, err, true)
 	if slices.Contains(res.NotFound, running.ID) {
@@ -182,4 +184,33 @@ func TestCancelRequestsEmptyIDs(t *testing.T) {
 		require.EqualValues(t, 1101, coded.Code())
 	}
 	require.Zero(t, calls.Load(), "Invalid IDs issued a CancelRequests RPC")
+}
+
+// assertRunningSearchFilters checks the live record using the same endpoint as
+// Search, so Go CI can exercise the contract on either deployment shape.
+func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Client, running *entity.RunningRequest) {
+	t.Helper()
+	require.NotEmpty(t, running.DBName)
+	require.Positive(t, running.ProxyID)
+	require.False(t, running.StartTime.IsZero())
+	require.GreaterOrEqual(t, running.Elapsed, time.Duration(0))
+	require.GreaterOrEqual(t, running.Queued, time.Duration(0))
+	threshold := running.Elapsed.Truncate(time.Millisecond)
+	if threshold < time.Millisecond {
+		threshold = time.Millisecond
+	}
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(running.CollectionName).WithDBName(running.DBName).
+		WithUser(running.User).WithMinElapsed(threshold))
+	require.NoError(t, err)
+	require.Len(t, listed.Requests, 1)
+	current := listed.Requests[0]
+	require.Equal(t, running.ID, current.ID)
+	require.Equal(t, running.StartTime, current.StartTime)
+	require.GreaterOrEqual(t, current.Elapsed, threshold)
+
+	excluded, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(running.CollectionName).WithMinElapsed(2*time.Minute))
+	require.NoError(t, err)
+	require.Empty(t, excluded.Requests)
 }
