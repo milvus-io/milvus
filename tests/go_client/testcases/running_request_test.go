@@ -213,8 +213,23 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 	require.Equal(t, running.StartTime, current.StartTime)
 	require.GreaterOrEqual(t, current.Elapsed, threshold)
 
-	excluded, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
-		WithCollectionName(running.CollectionName).WithMinElapsed(2*time.Minute))
-	require.NoError(t, err)
-	require.Empty(t, excluded.Requests)
+	missing := "missing_" + common.GenRandomString("rr", 8)
+	for _, test := range []struct {
+		name   string
+		option client.ListRunningRequestsOption
+	}{
+		{"database", client.NewListRunningRequestsOption().WithDBName(missing).WithCollectionName(running.CollectionName)},
+		{"collection", client.NewListRunningRequestsOption().WithDBName(running.DBName).WithCollectionName(missing)},
+		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
+		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
+	} {
+		excluded, err := mc.ListRunningRequests(ctx, test.option)
+		require.NoError(t, err, test.name)
+		require.NotEmpty(t, excluded.NodeResults, test.name)
+		for _, node := range excluded.NodeResults {
+			require.NoError(t, node.Err, test.name)
+			require.False(t, node.Unimplemented, test.name)
+		}
+		require.Empty(t, excluded.Requests, test.name)
+	}
 }
