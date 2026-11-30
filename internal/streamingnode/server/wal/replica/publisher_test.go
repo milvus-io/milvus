@@ -104,3 +104,46 @@ func TestSnapshotChangesAndReplacement(t *testing.T) {
 	p.PublishView(view, ready)
 	p.PublishCheckpoint(nil)
 }
+
+func TestCleanupFloorIncludesNewAndReconnectedMembers(t *testing.T) {
+	p := NewPublisher(nil)
+	topology := &streamingpb.WALReplicaTopology{Revision: 7, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}
+	check := func(revision int64, floor uint64) {
+		t.Helper()
+		r, f := p.CleanupFloor(130)
+		require.Equal(t, revision, r)
+		require.Equal(t, floor, f)
+	}
+	check(0, 0)
+	p.SetMembers(topology, true)
+	b, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	check(0, 0)
+	b.ReportFloor(90)
+	check(7, 90)
+	b.ReportFloor(70)
+	check(7, 90)
+	b.ReportFloor(150)
+	check(7, 130)
+	next := proto.CloneOf(topology)
+	next.Revision++
+	next.Members = append(next.Members, &streamingpb.WALReplicaPlacement{WalReplicaId: 3})
+	p.SetMembers(next, true)
+	check(0, 0)
+	c, _, err := p.Subscribe(3)
+	require.NoError(t, err)
+	c.ReportFloor(115)
+	check(8, 115)
+	replacement, _, err := p.Subscribe(3)
+	require.NoError(t, err)
+	c.ReportFloor(200)
+	check(0, 0)
+	replacement.ReportFloor(0)
+	check(8, 0)
+	replacement.Close()
+	check(0, 0)
+	p.SetMembers(topology, false)
+	check(0, 0)
+	p.Close()
+	check(0, 0)
+}

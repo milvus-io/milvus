@@ -6,13 +6,13 @@
 | --- | --- |
 | 目标分配与恢复 | Coord 在 SyncWALReplicas 上发送完整拓扑，SN 回报本地实例及就绪情况；服务路由来自各 SN session。 |
 | RO 冷启动 | 从 etcd 及共享 WAL 建立本地基线；根据历史查询需求读取对象。 |
-| 稳态、重连和换源 | RO 打开 WatchWALReplicaState，首包全量对齐 checkpoint 和 QueryView 信号；后续只发送变化。RO 在同一条流回报 View 的本地状态。 |
+| 稳态、重连和换源 | RO 打开 WatchWALReplicaState，首包全量对齐 checkpoint 和 QueryView 信号；后续只发送变化。RO 在同一条流回报 View 的本地状态和 Buffer 已释放的日志下界。 |
 | A/7 → B/8 | B 向 A 请求 Preparing 取得持久 TimeTick，在本地观察到它后请求 Catchup。A 排尽持久化，B 从冻结的基线预恢复，再请求 Seal。 |
 | 异常接管 | Coord 确认原目标 writer 的 session 失效后重新选主并广播新拓扑；新接任者按授权从持久存储和 WAL 恢复。 |
 
 ## 1. Coord 保存期望，SN 回报实况
 
-**Coord catalog。** 每个 `streamingcoord-meta/pchannel/<name>` 只存一份 WALReplicaTopology。非空成员集合有唯一的目标 writer，其余为 RO；空集合表示关闭。成员 ID 绑定节点，角色切换保留 ID。拓扑 revision 来自全局单调分配器，任期也须防止复用；单纯改变 RO 不换 writer term。空目标保留修订和已分配的任期上界，writer ID 为零。SN 取全量 topologies（含空目标）的最大 revision 作为全集版本，空全集取 0。查询成员确认和实况回报均不推进它。副本地址及实例进度由运行时提供。多副本模式下，Coord 持久化的目标只包含该拓扑。原均衡冷却时间可在恢复首轮 Sync 后重新计时，仅影响可选重平衡。
+**Coord catalog。** 每个 `streamingcoord-meta/pchannel/<name>` 只存一份 WALReplicaTopology。非空成员集合有唯一的目标 writer，其余为 RO；空集合表示关闭。成员 ID 绑定节点，角色切换保留 ID。拓扑 revision 来自全局单调分配器，任期也须防止复用；单纯改变 RO 不换 writer term。空目标保留修订和已分配的任期上界，writer ID 为零。SN 取全量 topologies（含空目标）的最大 revision 作为全集版本，空全集取 0。查询成员确认和实况回报均不推进它。副本地址及实例进度由运行时提供。Coord 在同一事务内把该频道的 revision 以十进制字符串写入 `streamingcoord-meta/pchannel-revision/<name>`。这个值供 SN 在 GC 事务中比较，空拓扑也更新它。原均衡冷却时间可在恢复首轮 Sync 后重新计时，仅影响可选重平衡。
 
 **全量 Sync。** Coord 向所有存活 SN 下发完整目标。SN 接受目标后回报 observed_revision 及完整本地清单。每个实例在操作执行中报 Preparing，结束后报实际的 RO、RW(term) 或 Closed。目标中仍包含已关闭 ID 时持续重报 Closed；拓扑移除该 ID 且本机已排空后才可从清单省略。Coord 用当前控制流的同版本报告驱动下一次规划，客户端从 SN session 获取实际服务端点。[完整判断规则](wal-replica-state-machine.md)
 
@@ -34,7 +34,7 @@ Strong 由当前 RW 提供 MVCC，客户端携带 writer term。Bounded、Sessio
 
 旧升级用途的 access_mode、Assign/Remove 分配流程及其专用类型退出该设计。CollectStatus 的节点指标用途可继续沿用。
 
-## 3. 主备订阅只有两类信号
+## 3. 主备订阅的快照、增量与回报
 
 WatchWALReplicaState 是按 PChannel 建立的双向流。RO 首条请求为 open，指定由 session 发现的 writer 实例和任期，以及本机 subscriber 实例。RW 校验身份和角色；从该端点不再有写权起，旧流的回调和回报失效。每次连接的第一条响应是 snapshot，之后是 changes，两个分支共用以下字段。
 
@@ -42,6 +42,8 @@ WatchWALReplicaState 是按 PChannel 建立的双向流。RO 首条请求为 ope
 | --- | --- | --- |
 | checkpoint | 当前已持久化的 WALCheckpoint，仅投影 time_tick 和 message_id；尚未发布时省略 | 持久提交成功才通知，首次值和同源后续值都可以合并到最新位置。仅用于本地 Buffer 的截断。省略表示本批无变化。 |
 | query_views | 当前 PChannel 的完整有效信号集，每个逻辑 View 一项，包括仍待排空的目标 | RW 在首包和增量中均发送完整的 QueryViewOfShard，包括 meta、控制字段、SN 资源和 QN 分布。meta.state 表示本次同步的目标 Preparing、已持久的 Up、Down 或 Dropped。省略表示该 View 保持原状态。 |
+
+RO 收到首包后，在同一条 Watch 上通过 `view_report` 回报 QueryView 状态，通过 `buffer_floor` 回报 Buffer 已释放的前缀。后者包括加载和恢复游标的约束，可以合并到最新值。连接替换后重新上报，迟到的旧连接回报失效。RW 用全员下界筛选 tombstone，并在实际 GC 事务内验证该 PChannel 的 revision。[回收时序](wal-replica-commit.md#recoverystorage-的-tombstone-回收)
 
 RW 从已恢复的权威 QueryView 目标及 SN 持久 Up 建立初始有效集合。Coord 的 QueryView catalog 支持恢复全量，现有 syncer 重连补发**仍待确认的命令**；仅收到一批补发命令不足以判定全集为空。RW 初始化期间先登记/缓存新命令，与权威基线按 View 对齐后才提供首包。Down/取消优先于残留的持久 Up；尚未持久发布的 Up 目标向未准备的成员发 Preparing。RW 在本地同一临界区固定信号集、最新 checkpoint 并注册订阅。其后的变化进入有界待发队列，同一个 View 可合并为最新动作；要撤销 Preparing 时显式发送 Down 或 Dropped。慢订阅断开后以新首包对齐。RO 只把**完整首包**中的缺项按现有退休、租约及引用排空规则处理。[Coord 恢复](../../../../internal/views/coord/coordview/shard_view_registry.go) · [Syncer 补发语义](../qviews/syncer.md)
 

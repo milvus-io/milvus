@@ -10,6 +10,10 @@ import (
 
 type CleanupContext struct {
 	PhysicalTimeTick uint64
+	// A replicated cleanup is committed separately from normal module progress.
+	// ReplayFloor includes all member buffers and their active pins.
+	Replicated  bool
+	ReplayFloor uint64
 	// SummaryRetired proves the persisted manifest no longer needs this
 	// VChannel tombstone to recover its transform GC frontier.
 	SummaryRetired func(vchannel string, through uint64) bool
@@ -63,6 +67,7 @@ const (
 	SnapshotOpDelete
 	// SnapshotOpDeleteSchemas removes persisted schema tombstones only.
 	SnapshotOpDeleteSchemas
+	SnapshotOpMarkSchemas
 )
 
 type DirtySnapshot interface {

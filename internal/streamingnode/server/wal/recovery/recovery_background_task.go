@@ -33,12 +33,16 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 		case <-rs.backgroundTaskNotifier.Context().Done():
 			return
 		case <-rs.persistNotifier:
+		case <-rs.cleanupChanged:
 		case <-ticker.C:
 		}
 		if rs.persistence != nil && !rs.persistence.Enter() {
 			return
 		}
 		err := rs.persistDirtySnapshot(rs.backgroundTaskNotifier.Context(), mlog.DebugLevel)
+		if err == nil && rs.cleanupFloor != nil {
+			err = rs.gcReplicaTombstones(rs.backgroundTaskNotifier.Context())
+		}
 		if rs.persistence != nil {
 			rs.persistence.Leave()
 		}
@@ -49,6 +53,44 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 			return
 		}
 	}
+}
+
+// The persistence worker serializes this scan with ordinary checkpoint writes.
+func (rs *recoveryStorageImpl) gcReplicaTombstones(ctx context.Context) error {
+	revision, floor := rs.cleanupFloor()
+	if revision <= rs.rejectedCleanupRevision {
+		return nil
+	}
+	rs.mu.Lock()
+	cp := rs.checkpoint.Clone()
+	rs.mu.Unlock()
+	cleanup := rs.cleanupContext(cp)
+	cleanup.Replicated, cleanup.ReplayFloor = true, floor
+	dirty := rs.vchannelManager.ConsumeCleanupSnapshots(cleanup)
+	if len(dirty) == 0 {
+		return nil
+	}
+	snapshot, err := rs.buildRecoverySnapshot(&dirtyPersistSnapshot{Checkpoint: cp, ModuleDirtySnaps: dirty})
+	if err != nil {
+		return err
+	}
+	snapshot.CleanupRevision = revision
+	err = resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+	if errors.Is(err, metastore.ErrStaleCleanupRevision) {
+		rs.rejectedCleanupRevision = revision
+		return nil
+	}
+	if err != nil {
+		if isRetryableRecoveryPersistError(err) {
+			rs.Logger().Warn(ctx, "failed to collect WAL replica tombstones", mlog.Int64("revision", revision), mlog.Err(err))
+			return nil
+		}
+		return err
+	}
+	for _, s := range dirty {
+		s.MarkPersisted()
+	}
+	return nil
 }
 
 // persistDirtySnapshot persists the dirty snapshot to the catalog.
@@ -187,6 +229,11 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 					recoverySnapshot.VChannelBaseMetas = make(map[string]*streamingpb.VChannelMeta)
 				}
 				recoverySnapshot.VChannelBaseMetas[key.VChannel] = meta
+			case moduleapi.SnapshotOpMarkSchemas:
+				if recoverySnapshot.MarkedSchemas == nil {
+					recoverySnapshot.MarkedSchemas = make(map[string][]*streamingpb.CollectionSchemaOfVChannel)
+				}
+				recoverySnapshot.MarkedSchemas[key.VChannel] = meta.GetCollectionInfo().GetSchemas()
 			case moduleapi.SnapshotOpDeleteSchemas:
 				if recoverySnapshot.RemovedVChannelSchemas == nil {
 					recoverySnapshot.RemovedVChannelSchemas = make(map[string][]uint64)

@@ -137,6 +137,16 @@ func WithWriterPersistence(gate *replica.Admission) RecoveryStorageOption {
 	return func(r *recoveryStorageImpl) { r.persistence = gate }
 }
 
+func WithReplicaCleanup(publisher *replica.Publisher, buffer *replica.Buffer) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) {
+		r.cleanupFloor = func() (int64, uint64) {
+			local, _ := buffer.Floor()
+			return publisher.CleanupFloor(local)
+		}
+		r.cleanupChanged = publisher.CleanupChanged()
+	}
+}
+
 func WithFrozenSnapshot(snapshot *FrozenSnapshot) RecoveryStorageOption {
 	return func(r *recoveryStorageImpl) { r.frozen = snapshot }
 }
@@ -213,13 +223,16 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
 // It will consume the message from the wal, consume the message in wal, and update the checkpoint for it.
 type recoveryStorageImpl struct {
-	writerBarrierObserved bool
-	frozen                *FrozenSnapshot
-	persistence           *replica.Admission
-	queryRetention        vchannel.QueryRetention
-	detachWriterQueries   func()
-	publishedCheckpoint   func(*utility.WALCheckpoint)
-	consumedThrough       func(uint64)
+	writerBarrierObserved   bool
+	frozen                  *FrozenSnapshot
+	persistence             *replica.Admission
+	queryRetention          vchannel.QueryRetention
+	detachWriterQueries     func()
+	publishedCheckpoint     func(*utility.WALCheckpoint)
+	cleanupFloor            func() (int64, uint64)
+	cleanupChanged          <-chan struct{}
+	rejectedCleanupRevision int64
+	consumedThrough         func(uint64)
 	mlog.Binder
 	backgroundTaskNotifier  *syncutil.AsyncTaskNotifier[struct{}]
 	cfg                     *config
@@ -541,16 +554,12 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	r.dirtyCounter = 0
 	r.mu.Unlock()
 
-	cleanup := moduleapi.CleanupContext{}
-	if r.summaryManager != nil {
-		cleanup.SummaryRetired = r.summaryManager.CanCleanupVChannel
-	}
-	if checkpoint != nil {
-		cleanup.PhysicalTimeTick = checkpoint.TimeTick
-	}
 	moduleSnapshots := make([]moduleapi.DirtySnapshot, 0)
 	if r.vchannelManager != nil {
-		moduleSnapshots = append(moduleSnapshots, r.vchannelManager.ConsumeCleanupSnapshots(cleanup)...)
+		if r.cleanupFloor == nil {
+			cleanup := r.cleanupContext(checkpoint)
+			moduleSnapshots = append(moduleSnapshots, r.vchannelManager.ConsumeCleanupSnapshots(cleanup)...)
+		}
 		moduleSnapshots = append(moduleSnapshots, r.vchannelManager.ConsumeDirtySnapshots()...)
 	}
 	if !checkpointDirty && salvageCP == nil && len(moduleSnapshots) == 0 {
@@ -792,4 +801,15 @@ func (r *recoveryStorageImpl) getCompletedCheckpoint() *WALCheckpoint {
 		Magic:     r.checkpoint.Magic,
 		Term:      r.channel.Term,
 	}
+}
+
+func (r *recoveryStorageImpl) cleanupContext(cp *WALCheckpoint) moduleapi.CleanupContext {
+	var cleanup moduleapi.CleanupContext
+	if cp != nil {
+		cleanup.PhysicalTimeTick = cp.TimeTick
+	}
+	if r.summaryManager != nil {
+		cleanup.SummaryRetired = r.summaryManager.CanCleanupVChannel
+	}
+	return cleanup
 }

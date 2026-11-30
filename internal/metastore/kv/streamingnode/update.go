@@ -43,6 +43,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	if snapshot == nil {
 		return nil
 	}
+	if snapshot.CleanupRevision != 0 {
+		return c.gcReplicaTombstones(ctx, pChannelName, snapshot)
+	}
 	b := txn.New()
 	// Aggregate every module mutation before adding the checkpoint commit
 	// marker. Closed and tombstoned recovery metadata remains persisted until
@@ -189,8 +192,8 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			b.CommitSave(checkpointKey, checkpointValue)
 		}
 		snapshotKV = &recoverySnapshotKV{
-			TxnKV: c.metaKV,
-			guard: predicates.ValueEqual(checkpointKey, current),
+			TxnKV:  c.metaKV,
+			guards: []predicates.Predicate{predicates.ValueEqual(checkpointKey, current)},
 		}
 	}
 	// A guarded commit is not retried by the kv wrapper, because its predicate
@@ -250,7 +253,7 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 // users retain txn.Commit's ordinary chunked behavior.
 type recoverySnapshotKV struct {
 	kv.TxnKV
-	guard predicates.Predicate
+	guards []predicates.Predicate
 }
 
 func (k *recoverySnapshotKV) MultiSave(ctx context.Context, saves map[string]string) error {
@@ -258,9 +261,9 @@ func (k *recoverySnapshotKV) MultiSave(ctx context.Context, saves map[string]str
 }
 
 func (k *recoverySnapshotKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	return k.TxnKV.MultiSaveAndRemove(ctx, saves, removals, append(preds, k.guard)...)
+	return k.TxnKV.MultiSaveAndRemove(ctx, saves, removals, append(preds, k.guards...)...)
 }
 
 func (k *recoverySnapshotKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	return k.TxnKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removals, append(preds, k.guard)...)
+	return k.TxnKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removals, append(preds, k.guards...)...)
 }

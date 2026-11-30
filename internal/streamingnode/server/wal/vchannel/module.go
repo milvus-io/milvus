@@ -82,7 +82,6 @@ type VChannelRecoveryModule struct {
 	dirtyMu                        sync.Mutex
 	dirtySegments                  map[int64]*segment.SegmentView
 	cleanupSegments                map[int64]*segment.SegmentView
-	pendingCleanup                 map[int64]*segment.SegmentView
 
 	l0Materializer *l0materializer.WALMaterializer
 	pendingDrops   []message.RetainedImmutableMessage
@@ -711,7 +710,7 @@ func (m *VChannelRecoveryModule) HasCleanupCandidates() bool {
 }
 
 func (m *VChannelRecoveryModule) hasCleanupCandidatesLocked() bool {
-	return !m.removed && (len(m.cleanupSegments) > 0 || len(m.pendingCleanup) > 0 ||
+	return !m.removed && (len(m.cleanupSegments) > 0 ||
 		m.vchannelView != nil && m.vchannelView.HasCleanupCandidate())
 }
 
@@ -722,17 +721,20 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		return nil
 	}
 	vchannelChanged := m.vchannelView != nil && m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick)
+	// Existing cleanup checks require physical > tombstone. A buffer at
+	// exactly the tombstone already excludes it from every replay window.
+	physical := cleanup.PhysicalTimeTick
+	schemaFloor := physical
+	if cleanup.Replicated && cleanup.ReplayFloor < physical {
+		physical = cleanup.ReplayFloor + 1
+		schemaFloor = cleanup.ReplayFloor
+	}
 	var snapshots []moduleapi.DirtySnapshot
 	for segmentID, view := range m.cleanupSegments {
-		if !m.segmentCleanupReadyLocked(view, cleanup) {
+		if !m.segmentCleanupReadyLocked(view, physical) {
 			continue
 		}
 		meta := view.AssignmentMeta()
-		delete(m.cleanupSegments, segmentID)
-		if m.pendingCleanup == nil {
-			m.pendingCleanup = make(map[int64]*segment.SegmentView)
-		}
-		m.pendingCleanup[segmentID] = view
 		owner := view
 		snapshots = append(snapshots, newDirtySnapshot(
 			moduleapi.ModuleNameSegment,
@@ -745,7 +747,7 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 	_, queryReferenced := m.oldestQueryVersionLocked()
 	if m.vchannelView != nil {
 		dropSnapshot, cleanupPartitions := m.vchannelView.TombstonedCleanupPlan(
-			cleanup.PhysicalTimeTick,
+			physical,
 			m.vchannelView.PersistedMaterializedTimeTick(),
 		)
 		dropReady := dropSnapshot != nil && len(m.segments) == 0 && !queryReferenced
@@ -756,7 +758,16 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 			m.summaryManager.SetDataViewRetention(m.vchannel, walsummary.DroppedVChannelTimeTick)
 		}
 		if len(cleanupPartitions) > 0 {
-			vchannelChanged = m.vchannelView.ApplyPartitionCleanup(cleanupPartitions) || vchannelChanged
+			if cleanup.Replicated {
+				owner := m.vchannelView
+				if meta := owner.partitionCleanupSnapshot(cleanupPartitions); meta != nil {
+					snapshots = append(snapshots, newDirtySnapshot(moduleapi.ModuleNameVChannel,
+						moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel},
+						moduleapi.SnapshotOpUpsertBase, meta, func() { owner.markPartitionCleanupPersisted(cleanupPartitions) }))
+				}
+			} else {
+				vchannelChanged = m.vchannelView.ApplyPartitionCleanup(cleanupPartitions) || vchannelChanged
+			}
 		} else if dropReady &&
 			cleanup.SummaryRetired != nil && cleanup.SummaryRetired(m.vchannel, dropSnapshot.GetCheckpointTimeTick()) {
 			checkpointTimeTick := dropSnapshot.GetCheckpointTimeTick()
@@ -777,16 +788,21 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 				segments = append(segments, view.SchemaReference())
 			}
 			owner := m.vchannelView
-			deleted, changed := owner.SchemaCleanupPlan(cleanup.PhysicalTimeTick, segments)
-			vchannelChanged = changed || vchannelChanged
-			if deleted != nil {
+			schema, marked := owner.schemaCleanupPlan(schemaFloor, segments, cleanup.Replicated)
+			if schema == nil {
+				vchannelChanged = marked || vchannelChanged
+			} else {
+				op := moduleapi.SnapshotOpDeleteSchemas
+				if marked {
+					op = moduleapi.SnapshotOpMarkSchemas
+				}
 				snapshots = append(snapshots, newDirtySnapshot(
 					moduleapi.ModuleNameVChannel,
 					moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel},
-					moduleapi.SnapshotOpDeleteSchemas,
-					deleted,
+					op,
+					schema,
 					func() {
-						owner.MarkSchemaCleanupPersisted(deleted)
+						owner.applySchemaCleanup(schema, marked)
 						if m.runtime.Notifier != nil {
 							m.runtime.Notifier.NotifyModuleUpdated(moduleapi.ModuleNameVChannel)
 						}
@@ -815,8 +831,8 @@ func (m *VChannelRecoveryModule) completeVChannelCleanup(checkpointTimeTick uint
 	}
 }
 
-func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, cleanup moduleapi.CleanupContext) bool {
-	if m.vchannelView == nil || !view.TombstonedCleanupReady(cleanup.PhysicalTimeTick) {
+func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, physical uint64) bool {
+	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
 		return false
 	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion
@@ -838,10 +854,10 @@ func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.Segment
 func (m *VChannelRecoveryModule) completeSegmentCleanup(segmentID int64, view *segment.SegmentView) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pendingCleanup[segmentID] != view || m.segments[segmentID] != view {
+	if m.cleanupSegments[segmentID] != view || m.segments[segmentID] != view {
 		return
 	}
-	delete(m.pendingCleanup, segmentID)
+	delete(m.cleanupSegments, segmentID)
 	delete(m.segments, segmentID)
 	if m.localQueries != nil {
 		delete(m.localQueries.sealed, segmentID)

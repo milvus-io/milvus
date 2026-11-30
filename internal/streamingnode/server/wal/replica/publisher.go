@@ -18,10 +18,11 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
-	topology      *streamingpb.WALReplicaTopology
-	members       map[int64]bool
-	confirmed     bool
-	reportChanged chan struct{}
+	topology       *streamingpb.WALReplicaTopology
+	members        map[int64]bool
+	confirmed      bool
+	reportChanged  chan struct{}
+	cleanupChanged chan struct{}
 
 	mu            sync.Mutex
 	checkpoint    *streamingpb.WALCheckpoint
@@ -33,7 +34,14 @@ type Publisher struct {
 }
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
-	p := &Publisher{members: make(map[int64]bool), reportChanged: make(chan struct{}), views: make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard), subscriptions: make(map[int64]*Subscription), changed: make(chan struct{})}
+	p := &Publisher{
+		members:        make(map[int64]bool),
+		subscriptions:  make(map[int64]*Subscription),
+		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
+		changed:        make(chan struct{}),
+		reportChanged:  make(chan struct{}),
+		cleanupChanged: make(chan struct{}, 1),
+	}
 	p.PublishCheckpoint(checkpoint)
 	return p
 }
@@ -109,12 +117,14 @@ func (p *Publisher) Subscribe(id int64) (*Subscription, *streamingpb.WALReplicaS
 }
 
 type Subscription struct {
-	publisher  *Publisher
-	id         int64
-	done       chan struct{}
-	previous   map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
-	checkpoint *streamingpb.WALCheckpoint
-	reports    map[qviews.QueryViewKey]viewpb.QueryViewState
+	publisher     *Publisher
+	id            int64
+	done          chan struct{}
+	previous      map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
+	checkpoint    *streamingpb.WALCheckpoint
+	floor         uint64
+	floorReported bool
+	reports       map[qviews.QueryViewKey]viewpb.QueryViewState
 }
 
 func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
@@ -176,6 +186,37 @@ func (s *Subscription) Report(report *streamingpb.WALQueryViewReport) {
 	}
 }
 
+func (s *Subscription) ReportFloor(floor uint64) {
+	p := s.publisher
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.subscriptions[s.id] == s {
+		if !s.floorReported {
+			p.notifyCleanupLocked()
+		}
+		s.floor = max(s.floor, floor)
+		s.floorReported = true
+	}
+}
+
+// CleanupFloor returns the confirmed channel revision and the minimum prefix
+// released by that membership. Revision zero suspends replica metadata GC.
+func (p *Publisher) CleanupFloor(local uint64) (int64, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || !p.confirmed {
+		return 0, 0
+	}
+	for id := range p.members {
+		s := p.subscriptions[id]
+		if s == nil || !s.floorReported {
+			return 0, 0
+		}
+		local = min(local, s.floor)
+	}
+	return p.topology.GetRevision(), local
+}
+
 func (s *Subscription) Close() {
 	p := s.publisher
 	p.mu.Lock()
@@ -217,9 +258,21 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 			close(s.done)
 		}
 	}
+	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
+		p.notifyCleanupLocked()
+	}
 	p.topology = topology
 	p.confirmed = confirmed
 	p.notifyReportsLocked()
+}
+
+func (p *Publisher) CleanupChanged() <-chan struct{} { return p.cleanupChanged }
+
+func (p *Publisher) notifyCleanupLocked() {
+	select {
+	case p.cleanupChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Publisher) notifyReportsLocked() {

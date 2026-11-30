@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -452,6 +453,35 @@ func (info *VChannelView) ApplyPartitionCleanup(partitionIDs map[int64]uint64) b
 	info.meta.CollectionInfo.Partitions = remaining
 	info.dirty = true
 	return true
+}
+
+// Partition tombstones are embedded in the base record. Keep the live base
+// intact until the revision-guarded replacement actually commits.
+func (info *VChannelView) partitionCleanupSnapshot(ids map[int64]uint64) *streamingpb.VChannelMeta {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.dirty || len(info.pendingDrops) > 0 {
+		return nil
+	}
+	meta := proto.CloneOf(info.meta)
+	removePartitionTombstones(meta, ids)
+	return meta
+}
+
+func removePartitionTombstones(meta *streamingpb.VChannelMeta, ids map[int64]uint64) {
+	meta.CollectionInfo.Partitions = slices.DeleteFunc(meta.CollectionInfo.Partitions, func(p *streamingpb.PartitionInfoOfVChannel) bool {
+		tick, ok := ids[p.PartitionId]
+		return ok && p.State == streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED && p.CheckpointTimeTick == tick
+	})
+}
+
+func (info *VChannelView) markPartitionCleanupPersisted(ids map[int64]uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	removePartitionTombstones(info.meta, ids)
+	for _, d := range info.pendingDrops {
+		removePartitionTombstones(d.before, ids)
+	}
 }
 
 func (info *VChannelView) PartitionCleanupPlan(partitionIDs map[int64]uint64) map[int64]uint64 {

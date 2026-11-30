@@ -227,3 +227,37 @@ func TestSchemaGCRescanDoesNotCopySegments(t *testing.T) {
 	require.Equal(t, streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL, schemas[0].GetState(), "the segments pin the first version")
 	require.Equal(t, streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_DROPPED, schemas[1].GetState())
 }
+
+func TestReplicaGCStagesEmbeddedPartitionAndSchemaUpdates(t *testing.T) {
+	meta := schemaGCTestMeta()
+	meta.CollectionInfo.Partitions[0].State = streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED
+	meta.CollectionInfo.Partitions[0].CheckpointTimeTick = 35
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": meta}})
+	require.NoError(t, err)
+	defer manager.Close()
+	cleanup := moduleapi.CleanupContext{Replicated: true, PhysicalTimeTick: 50, ReplayFloor: 35}
+	scan := func(op moduleapi.SnapshotOp) moduleapi.DirtySnapshot {
+		t.Helper()
+		snaps := manager.ConsumeCleanupSnapshots(cleanup)
+		require.Len(t, snaps, 1)
+		require.Equal(t, op, snaps[0].Op())
+		return snaps[0]
+	}
+	view := manager.Module("v1").vchannelView
+	partition := scan(moduleapi.SnapshotOpUpsertBase)
+	require.Empty(t, partition.Payload().(*streamingpb.VChannelMeta).CollectionInfo.Partitions)
+	require.Len(t, view.AssignmentMeta().CollectionInfo.Partitions, 1)
+	require.Empty(t, manager.ConsumeDirtySnapshots(), "a rejected replacement cannot leak into an ordinary checkpoint")
+	scan(moduleapi.SnapshotOpUpsertBase).MarkPersisted()
+	require.Empty(t, view.AssignmentMeta().CollectionInfo.Partitions)
+	mark := scan(moduleapi.SnapshotOpMarkSchemas)
+	require.Len(t, mark.Payload().(*streamingpb.VChannelMeta).CollectionInfo.Schemas, 2)
+	_, old := view.GetSchema(15)
+	require.NotNil(t, old)
+	require.Empty(t, manager.ConsumeDirtySnapshots())
+	scan(moduleapi.SnapshotOpMarkSchemas).MarkPersisted()
+	_, old = view.GetSchema(15)
+	require.Nil(t, old)
+	scan(moduleapi.SnapshotOpDeleteSchemas).MarkPersisted()
+	require.Len(t, view.AssignmentMeta().CollectionInfo.Schemas, 3)
+}

@@ -3,6 +3,7 @@ package streamingcoord
 import (
 	"context"
 	"path"
+	"strconv"
 
 	"google.golang.org/protobuf/proto"
 
@@ -39,6 +40,15 @@ func (c *ReplicaTopologyCatalog) List(ctx context.Context) (map[string]*streamin
 	return result, nil
 }
 
+// Revision keys live outside the topology scan prefix.
+func TopologyRevisionKey(channel string) string {
+	return MetaPrefix + "pchannel-revision/" + channel
+}
+
+func TopologyRevisionValue(revision int64) string {
+	return strconv.FormatInt(revision, 10)
+}
+
 // Save compares the desired state read by the planner. In particular a stale
 // coordinator cannot restore an old membership after a new leader has published.
 func (c *ReplicaTopologyCatalog) Save(ctx context.Context, previous, next *streamingpb.WALReplicaTopology) error {
@@ -55,7 +65,7 @@ func (c *ReplicaTopologyCatalog) Save(ctx context.Context, previous, next *strea
 	if err != nil {
 		return err
 	}
-	return c.kv.MultiSaveAndRemove(ctx, map[string]string{key: string(value)}, nil, guard)
+	return c.kv.MultiSaveAndRemove(ctx, map[string]string{key: string(value), TopologyRevisionKey(next.Pchannel): TopologyRevisionValue(next.Revision)}, nil, guard)
 }
 
 // Get loads the current writer authorization immediately before executing a

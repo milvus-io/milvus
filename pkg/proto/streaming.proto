@@ -1392,6 +1392,8 @@ message WatchWALReplicaStateRequest {
     oneof request {
         OpenWALReplicaWatch open = 1;
         WALQueryViewReport view_report = 2;
+        // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
+        uint64 buffer_floor = 3;
     }
 }
 
