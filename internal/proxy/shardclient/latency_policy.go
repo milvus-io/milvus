@@ -28,8 +28,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+const (
+	replicaRecoveryInitialBackoff = 200 * time.Millisecond
+	replicaRecoveryMaxBackoff     = 3 * time.Second
 )
 
 // statsKey is the key outcome-learning balancers keep statistics under: the
@@ -56,13 +60,14 @@ func snapshotBalancer(balancer LBBalancer) (LBBalancer, *LatencyWeightedBalancer
 	return balancer, lw
 }
 
-// selectNodeWithPolicy may refresh shard locations. Hedge execution performs
-// that lookup asynchronously and calls selectCandidate only after it completes.
-func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBalancer, lw *LatencyWeightedBalancer, workload ChannelWorkload, excludeNodes *typeutil.UniqueSet) (NodeInfo, bool, error) {
-	trySelectNode := func(withCache bool) (NodeInfo, bool, error) {
+// selectNodeWithPolicy may refresh shard locations and returns the scoped leader
+// snapshot used for selection. Hedge execution performs that lookup
+// asynchronously and calls selectCandidate only after it completes.
+func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBalancer, lw *LatencyWeightedBalancer, workload ChannelWorkload, excludeNodes *typeutil.UniqueSet) (NodeInfo, bool, []NodeInfo, error) {
+	trySelectNode := func(withCache bool) (NodeInfo, bool, []NodeInfo, error) {
 		leaders, err := lb.GetShard(ctx, workload.Db, workload.CollectionName, workload.CollectionID, workload.Channel, withCache)
 		if err != nil {
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, nil, err
 		}
 		leaders = FilterByResourceGroup(leaders, workload.ResourceGroup)
 		if !withCache && len(leaders) > 0 {
@@ -77,13 +82,23 @@ func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBal
 				excludeNodes.Clear()
 			}
 		}
-		return lb.selectCandidate(ctx, balancer, lw, workload, leaders, excludeNodes, false)
+		node, selected, err := lb.selectCandidate(ctx, balancer, lw, workload, leaders, excludeNodes, false)
+		return node, selected, leaders, err
 	}
-	node, selected, err := trySelectNode(true)
+	node, selected, leaders, err := trySelectNode(true)
 	if err != nil {
 		return trySelectNode(false)
 	}
-	return node, selected, nil
+	return node, selected, leaders, nil
+}
+
+func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
+	for _, node := range leaders {
+		if !excluded.Contain(node.NodeID) {
+			return true
+		}
+	}
+	return false
 }
 
 // selectCandidate never performs a coordinator RPC or clears exclusions. Its
@@ -195,6 +210,62 @@ func (lb *LBPolicyImpl) executeOverloadAware(
 	}
 }
 
+// retryWithReplicaBackoff uses a short pause when another untried replica can
+// be attempted immediately, and falls back to exponential backoff once a round
+// exhausts all eligible replicas or only one replica exists.
+func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	var lastErr error
+	backoff := replicaRecoveryInitialBackoff
+	for i := 0; i < attempts; i++ {
+		shouldRetry, fastFailover, err := fn()
+		if err == nil {
+			return nil
+		}
+		if !shouldRetry {
+			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
+
+		lastErr = err
+		if i+1 >= attempts {
+			break
+		}
+
+		wait := backoff
+		if fastFailover {
+			wait = latencyWeightedRetryInterval
+		} else {
+			backoff = min(backoff*2, replicaRecoveryMaxBackoff)
+		}
+
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
+			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return lastErr
+		}
+	}
+
+	if lastErr != nil {
+		mlog.Warn(ctx, "retry func failed, reach max retry", mlog.Int("attempt", attempts), mlog.Err(lastErr))
+	}
+	return lastErr
+}
+
 // executeWeightedWithRetry uses request exclusions and decaying penalties rather
 // than the legacy channel blacklist. The policy is captured at request entry.
 func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload ChannelWorkload, balancer LBBalancer, lw *LatencyWeightedBalancer) error {
@@ -204,8 +275,10 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 	var overloadErr error
 	refused := false
 	extraUsed := false
+	fastFailover := false
 	tryOnce := func() (bool, error) {
 		refused = false
+		fastFailover = false
 		var node NodeInfo
 		var selected bool
 		var err error
@@ -216,7 +289,11 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			}
 			overloadErr = nil
 		} else {
-			node, selected, err = lb.selectNodeWithPolicy(ctx, balancer, lw, workload, &excludeNodes)
+			var scopedLeaders []NodeInfo
+			node, selected, scopedLeaders, err = lb.selectNodeWithPolicy(ctx, balancer, lw, workload, &excludeNodes)
+			if err == nil {
+				leaders = scopedLeaders
+			}
 		}
 		if err != nil {
 			// Preserve the existing scoped retry contract when a group's last
@@ -238,6 +315,8 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 					lastErr = err
 					if isOverloadErr(err) {
 						overloadErr, refused = err, true
+					} else if again {
+						fastFailover = hasUntriedLeader(leaders, &excludeNodes)
 					}
 				}
 				return again, err
@@ -262,6 +341,8 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			lastErr = merr.Wrapf(err, "failed to search/query delegator %d for channel %s", node.NodeID, workload.Channel)
 			if isOverloadErr(err) {
 				overloadErr, refused = lastErr, true
+			} else {
+				fastFailover = hasUntriedLeader(leaders, &excludeNodes)
 			}
 			return true, lastErr
 		}
@@ -269,12 +350,17 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		return true, nil
 	}
 	tryExecute := lb.executeOverloadAware(ctx, workload, &refused, &extraUsed, &overloadErr, tryOnce)
-	leaders, err := lb.GetShard(ctx, workload.Db, workload.CollectionName, workload.CollectionID, workload.Channel, true)
+	initialLeaders, err := lb.GetShard(ctx, workload.Db, workload.CollectionName, workload.CollectionID, workload.Channel, true)
 	if err != nil {
 		return err
 	}
+	leaders = initialLeaders
 	// Retain the unscoped retry budget used by the existing resource-group
-	// path. Sleep starts at 10ms and is capped at 20ms by retry options.
-	attempts := len(leaders) + max(lb.retryOnReplica, 1)
-	return retry.Handle(ctx, tryExecute, retry.Attempts(uint(attempts)), retry.Sleep(latencyWeightedRetryInterval), retry.MaxSleepTime(latencyWeightedRetryInterval))
+	// path. Switch to untried replicas after 10ms; use exponential backoff once
+	// all eligible replicas in a round have been tried.
+	attempts := len(initialLeaders) + max(lb.retryOnReplica, 1)
+	return retryWithReplicaBackoff(ctx, attempts, func() (bool, bool, error) {
+		again, err := tryExecute()
+		return again, fastFailover, err
+	})
 }
