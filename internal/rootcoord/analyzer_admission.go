@@ -73,7 +73,7 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 	cfg := paramtable.Get()
 	resolve := func(value, before string) (string, error) {
 		if sameAnalyzerParams(value, before) {
-			return value, nil
+			return before, nil
 		}
 		return analyzer.ResolveLocalPaths(value, cfg.TLSAllowedPath.GetValue())
 	}
@@ -93,8 +93,9 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 			if kv.Key != "analyzer_params" && (kv.Key != "multi_analyzer_params" || !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()) {
 				continue
 			}
-			if sameAnalyzerParams(kv.Value, oldParams[kv.Key]) {
-				kv.Value = oldParams[kv.Key]
+			before, had := oldParams[kv.Key]
+			if had && sameAnalyzerParams(kv.Value, before) {
+				kv.Value = before
 				continue
 			}
 			if kv.Key == "analyzer_params" {
@@ -103,26 +104,29 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 					return err
 				}
 				kv.Value = value
-				continue
-			}
-			// A change to one named analyzer must not retarget unchanged legacy paths.
-			var multi, oldMulti map[string]json.RawMessage
-			var analyzers, oldAnalyzers map[string]json.RawMessage
-			if json.Unmarshal([]byte(kv.Value), &multi) != nil || json.Unmarshal(multi["analyzers"], &analyzers) != nil {
-				return merr.WrapErrParameterInvalidMsg("invalid multi analyzer parameters")
-			}
-			_ = json.Unmarshal([]byte(oldParams[kv.Key]), &oldMulti)
-			_ = json.Unmarshal(oldMulti["analyzers"], &oldAnalyzers)
-			for name, raw := range analyzers {
-				value, err := resolve(string(raw), string(oldAnalyzers[name]))
-				if err != nil {
-					return err
+			} else {
+				// A change to one named analyzer must not retarget unchanged legacy paths.
+				var multi, oldMulti map[string]json.RawMessage
+				var analyzers, oldAnalyzers map[string]json.RawMessage
+				if json.Unmarshal([]byte(kv.Value), &multi) != nil || json.Unmarshal(multi["analyzers"], &analyzers) != nil {
+					return merr.WrapErrParameterInvalidMsg("invalid multi analyzer parameters")
 				}
-				analyzers[name] = json.RawMessage(value)
+				_ = json.Unmarshal([]byte(before), &oldMulti)
+				_ = json.Unmarshal(oldMulti["analyzers"], &oldAnalyzers)
+				for name, raw := range analyzers {
+					value, err := resolve(string(raw), string(oldAnalyzers[name]))
+					if err != nil {
+						return err
+					}
+					analyzers[name] = json.RawMessage(value)
+				}
+				multi["analyzers"], _ = json.Marshal(analyzers)
+				data, _ := json.Marshal(multi)
+				kv.Value = string(data)
 			}
-			multi["analyzers"], _ = json.Marshal(analyzers)
-			data, _ := json.Marshal(multi)
-			kv.Value = string(data)
+			if had && sameAnalyzerParams(kv.Value, before) {
+				kv.Value = before
+			}
 		}
 	}
 	return nil
