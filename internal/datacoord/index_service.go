@@ -1324,6 +1324,12 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 						FieldID:   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
 						IndexName: s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID),
 					}
+					if segIdx.LegacyRowDomain {
+						indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+							Key:   common.LegacyRowDomainKey,
+							Value: "true",
+						})
+					}
 					info := indexFilePathInfo(segID, segIdx, definition, indexParams)
 					info.IndexFilePaths = indexFilePaths
 					ret.SegmentInfo[segID].IndexInfos = append(ret.SegmentInfo[segID].IndexInfos, info)

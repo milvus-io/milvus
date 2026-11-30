@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -789,17 +790,28 @@ func TestExecuteDQLRetriesProxyDQLAdmissionOnly(t *testing.T) {
 }
 
 func TestExecuteDQLHighlightQueueFullDoesNotMarkAdmission(t *testing.T) {
-	p := NewExecuteDQLTestProxy(t, 1, 1)
-	p.sched.DqQueue.SetMaxTaskNum(0)
+	params := paramtable.Get()
+	key, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	require.NoError(t, params.Save(key, "1"))
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	sched, err := scheduler.NewTaskScheduler(t.Context(), &executeDQLTestTSO{})
+	require.NoError(t, err)
+	t.Cleanup(sched.Close)
+	sched.DqQueue.SetMaxTaskNum(0)
 	ctx, rejected := scheduler.WithDQLAdmissionTracking(t.Context())
 	// HighlightTask's request context is private; retain its real task type,
 	// IsSubTask and OnEnqueue implementations while supplying the Search context.
 	defer mockey.Mock((*dql.HighlightTask).TraceCtx).Return(ctx).Build().UnPatch()
+	// Since #55711, Highlight is a subtask. Fill that lane without starting
+	// dispatchers, while the main admission queue is also full.
+	require.NoError(t, sched.DqQueue.Enqueue(&dql.HighlightTask{
+		Condition: taskmodel.NewTaskCondition(ctx), GetHighlightRequest: &querypb.GetHighlightRequest{},
+	}))
 	task := &dql.HighlightTask{GetHighlightRequest: &querypb.GetHighlightRequest{}}
 	require.NoError(t, task.OnEnqueue())
 	require.Equal(t, commonpb.MsgType_Undefined, task.Type())
-	require.False(t, task.IsSubTask())
-	err := p.sched.DqQueue.Enqueue(task)
+	require.True(t, task.IsSubTask())
+	err = sched.DqQueue.Enqueue(task)
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.True(t, scheduler.IsAdmissionQueueFull(err))
 	require.False(t, rejected.Load(), "post-search highlighting must not retry the completed Search")
