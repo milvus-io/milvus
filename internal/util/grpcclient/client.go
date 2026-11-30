@@ -297,7 +297,10 @@ func (c *ClientBase[T]) getGrpcClient(ctx context.Context, pin bool) (*clientCon
 func (c *ClientBase[T]) activeClientLocked(pin bool) (*clientConnWrapper[T], error) {
 	wrapper := c.grpcClient
 	if wrapper == nil {
-		return nil, grpc.ErrClientConnClosing
+		if c.closed {
+			return nil, grpc.ErrClientConnClosing
+		}
+		return nil, merr.WrapErrServiceUnavailableMsg("gRPC connection retired before acquisition")
 	}
 	if pin {
 		wrapper.calls.Add(1)
@@ -311,13 +314,12 @@ func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *co
 	err := c.connect(ctx)
 	pending.cancel()
 	c.grpcClientMtx.Lock()
-	if err == nil && c.grpcClient == nil {
-		// Close/reset may win after connect publishes but before we return.
-		err = grpc.ErrClientConnClosing
-	}
 	pending.err = err
+	if err == nil {
+		// Reset or Close can win between connect publishing and this lock.
+		pending.wrapper, pending.err = c.activeClientLocked(false)
+	}
 	c.connecting = nil
-	pending.wrapper = c.grpcClient
 	close(pending.done)
 	c.grpcClientMtx.Unlock()
 }
