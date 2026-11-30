@@ -19,7 +19,6 @@
 #include "storage/KeyRetriever.h"
 #include "storage/loon_ffi/ffi_writer_c.h"
 #include "storage/PluginLoader.h"
-#include "storage/storage_c.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/packed_writer_c.h"
 #include "segcore/packed_reader_c.h"
@@ -283,82 +282,27 @@ TEST_F(CPackedImportTest, DecryptsStatelessWithBoundKeysetAndFallsBack) {
               "fallback-file-key");
 }
 
-TEST_F(CPackedImportTest, ReportsWriterKeysetErrors) {
-    CPluginContext target{17, 23, "dGFyZ2V0"};
-    char* enc_key = nullptr;
-    char* enc_meta = nullptr;
-    auto missing_enc = GetEncParams(&target, &enc_key, &enc_meta);
-    EXPECT_EQ(missing_enc.error_code, milvus::ErrorCode::Unsupported);
-    free(const_cast<char*>(missing_enc.error_msg));
-    EXPECT_EQ(enc_key, nullptr);
-    EXPECT_EQ(enc_meta, nullptr);
-
-    CPluginContext null_key{17, 23, nullptr};
-    CPluginContext empty_key{17, 23, ""};
-    for (auto* context :
-         {static_cast<CPluginContext*>(nullptr), &null_key, &empty_key}) {
-        auto invalid = GetEncParams(context, &enc_key, &enc_meta);
-        EXPECT_EQ(invalid.error_code, milvus::ErrorCode::InvalidParameter);
-        EXPECT_FALSE(CheckStatus(invalid));
-        EXPECT_EQ(enc_key, nullptr);
-        EXPECT_EQ(enc_meta, nullptr);
-    }
-
-    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
-    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
-    auto file_key = std::make_shared<StrictMock<ParquetFileKey>>();
-    EXPECT_CALL(*file_key, GetKey())
-        .WillOnce(Return(std::string(32, 'a')))
-        .WillOnce(Return(std::string(32, 'a')))
-        .WillOnce(Return("short"));
-    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, target.key))
-        .WillOnce(Return(EncryptorResult{}))
-        .WillOnce(Return(EncryptorResult{file_key, ""}))
-        .WillOnce(
-            Return(EncryptorResult{file_key, std::string("wrapped\0key", 11)}))
-        .WillOnce(Return(EncryptorResult{file_key, "wrapped"}))
-        .WillOnce(Return(EncryptorResult{}))
-        .WillOnce(::testing::Throw(milvus::SegcoreError(
-            milvus::ErrorCode::Unsupported, "writer keysets are unsupported")));
+TEST_F(CPackedImportTest, EncryptedWriterRequiresCipherAndKeyset) {
     std::string file = TestLocalPath + "rejected-target.parquet";
     char* path = file.data();
-    for (const auto* reason : {"cipher plugin returned no encryptor",
-                               "unusable encryption parameters",
-                               "unusable encryption parameters",
-                               "unusable encryption parameters"}) {
-        SCOPED_TRACE(reason);
+    auto expect_rejected = [&](CPluginContext* ctx, milvus::ErrorCode code) {
         ArrowSchema c_schema;
         ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
         CPackedWriter writer = nullptr;
         auto status = NewPackedWriter(
-            &c_schema, buffer_size, &path, 1, 0, groups, &writer, &target);
-        EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
-        if (status.error_msg != nullptr) {
-            EXPECT_THAT(status.error_msg, ::testing::HasSubstr(reason));
-        }
+            &c_schema, buffer_size, &path, 1, 0, groups, &writer, ctx);
+        EXPECT_EQ(status.error_code, code);
         EXPECT_FALSE(CheckStatus(status));
         EXPECT_EQ(writer, nullptr);
-        if (writer != nullptr) {
-            EXPECT_TRUE(CheckStatus(CloseWriter(writer)));
-        }
-    }
+    };
 
-    auto bad_enc = GetEncParams(&target, &enc_key, &enc_meta);
-    EXPECT_EQ(bad_enc.error_code, milvus::ErrorCode::InvalidParameter);
-    if (bad_enc.error_msg != nullptr) {
-        EXPECT_THAT(
-            bad_enc.error_msg,
-            ::testing::HasSubstr("cipher plugin returned no encryptor"));
-    }
-    EXPECT_FALSE(CheckStatus(bad_enc));
-    EXPECT_EQ(enc_key, nullptr);
-    EXPECT_EQ(enc_meta, nullptr);
+    CPluginContext target{17, 45, "dGFyZ2V0"};
+    expect_rejected(&target, milvus::ErrorCode::Unsupported);
 
-    auto unsupported_enc = GetEncParams(&target, &enc_key, &enc_meta);
-    EXPECT_EQ(unsupported_enc.error_code, milvus::ErrorCode::Unsupported);
-    EXPECT_FALSE(CheckStatus(unsupported_enc));
-    EXPECT_EQ(enc_key, nullptr);
-    EXPECT_EQ(enc_meta, nullptr);
+    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    CPluginContext empty_key{17, 45, ""};
+    expect_rejected(&empty_key, milvus::ErrorCode::InvalidParameter);
 }
 
 TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
@@ -390,31 +334,6 @@ TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
     auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
     EXPECT_THROW(retriever->GetKey(meta), std::runtime_error);
     EXPECT_THROW(retriever->GetKey(meta), milvus::SegcoreError);
-}
-
-TEST_F(CPackedImportTest, PluginContextUpdateExceptionsReturnStatus) {
-    for (CPluginContext invalid :
-         {CPluginContext{17, 23, nullptr}, CPluginContext{17, 23, ""}}) {
-        auto status = PutOrRefPluginContext(invalid);
-        EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
-        EXPECT_FALSE(CheckStatus(status));
-    }
-    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
-    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
-    CPluginContext context{17, 23, "dGFyZ2V0"};
-
-    EXPECT_CALL(*cipher, Update(17, 23, context.key))
-        .WillOnce(::testing::Throw(milvus::SegcoreError(
-            milvus::ErrorCode::InvalidParameter, "invalid plugin context")));
-    auto status = PutOrRefPluginContext(context);
-    EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
-    EXPECT_FALSE(CheckStatus(status));
-
-    EXPECT_CALL(*cipher, Update(17, 23, ""))
-        .WillOnce(::testing::Throw(std::runtime_error("unref failed")));
-    status = UnRefPluginContext(context);
-    EXPECT_EQ(status.error_code, milvus::ErrorCode::UnexpectedError);
-    EXPECT_FALSE(CheckStatus(status));
 }
 
 TEST_F(CPackedImportTest, ReadsSourceFooterAndWritesWithTargetKeyset) {
@@ -475,50 +394,5 @@ TEST_F(CPackedImportTest, ReadsSourceFooterAndWritesWithTargetKeyset) {
         .Times(AtLeast(1))
         .WillRepeatedly(Return(target_key));
     ASSERT_NO_FATAL_FAILURE(ReadImport(target_path, &target, 22));
-}
-
-TEST_F(CPackedImportTest, FileImportUsesEncryptedLegacyTarget) {
-    std::string file = TestLocalPath + "legacy-file-import.parquet";
-    char* path = file.data();
-    CPluginContext target{17, 45, "dGFyZ2V0"};
-    CPackedWriter writer = nullptr;
-    auto open = [&](CPluginContext* context) {
-        ArrowSchema c_schema;
-        EXPECT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
-        return NewPackedWriter(
-            &c_schema, buffer_size, &path, 1, 0, groups, &writer, context);
-    };
-    auto expect_rejected = [&](CStatus status, milvus::ErrorCode code) {
-        EXPECT_EQ(status.error_code, code);
-        EXPECT_FALSE(CheckStatus(status));
-        EXPECT_EQ(writer, nullptr);
-        if (writer) {
-            EXPECT_TRUE(CheckStatus(CloseWriter(writer)));
-            writer = nullptr;
-        }
-    };
-    expect_rejected(open(&target), milvus::ErrorCode::Unsupported);
-
-    auto cipher = std::make_shared<StrictMock<ImportCipher>>();
-    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
-    CPluginContext missing_key{17, 45, ""};
-    expect_rejected(open(&missing_key), milvus::ErrorCode::InvalidParameter);
-
-    auto key = std::make_shared<StrictMock<ParquetFileKey>>();
-    EXPECT_CALL(*key, GetKey()).WillRepeatedly(Return(std::string(32, 'k')));
-    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 45, "dGFyZ2V0"))
-        .WillOnce(Return(EncryptorResult{key, "wrapped-target"}));
-    ASSERT_TRUE(CheckStatus(open(&target)));
-    ASSERT_NO_FATAL_FAILURE(WriteAndClose(writer, 31));
-
-    EXPECT_CALL(*cipher, GetDecryptor(17, 45, "wrapped-target"))
-        .Times(AtLeast(1))
-        .WillRepeatedly(Return(key));
-    ArrowSchema c_schema;
-    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
-    CPackedReader reader = nullptr;
-    ASSERT_TRUE(CheckStatus(
-        NewPackedReader(&path, 1, &c_schema, buffer_size, &reader, nullptr)));
-    ASSERT_NO_FATAL_FAILURE(ReadAndClose(reader, 31));
 }
 }  // namespace

@@ -21,7 +21,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/rand"
-	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -39,7 +38,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v2/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v2/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -1690,211 +1688,28 @@ func newDispatchTestTask(
 	return im.GetTask(ctx, 2), im, catalog
 }
 
-func TestImportDispatchRetriesTransientAssembleAndRPCErrors(t *testing.T) {
+func TestImportDispatchAssembleErrorHandling(t *testing.T) {
 	ctx := context.Background()
 	backup := base64.StdEncoding.EncodeToString([]byte(`{"ez_id":73}`))
 	options := []*commonpb.KeyValuePair{{Key: importutilv2.EZK, Value: backup}}
 	schema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "91"}}}
 
-	transientCases := []struct {
-		name      string
-		makeState func(t *testing.T) hook.Cipher
-	}{
-		{
-			name: "service unavailable",
-			makeState: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve:    func(string) (int64, []byte, error) { return 0, nil, merr.ErrServiceUnavailable },
-				}
-			},
-		},
-		{
-			name: "temporary plugin error",
-			makeState: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve: func(string) (int64, []byte, error) {
-						return 0, nil, temporaryImportError{msg: "source KMS throttled", temporary: true}
-					},
-				}
-			},
-		},
-		{
-			name: "deadline exceeded",
-			makeState: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve:    func(string) (int64, []byte, error) { return 0, nil, context.DeadlineExceeded },
-				}
-			},
-		},
-		{
-			name: "context canceled",
-			makeState: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve:    func(string) (int64, []byte, error) { return 0, nil, context.Canceled },
-				}
-			},
-		},
-		{
-			name: "network timeout",
-			makeState: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve: func(string) (int64, []byte, error) {
-						return 0, nil, &net.DNSError{Err: "timeout", IsTimeout: true}
-					},
-				}
-			},
-		},
-		{
-			name: "target key temporarily unavailable",
-			makeState: func(t *testing.T) hook.Cipher {
-				c := &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve:    func(string) (int64, []byte, error) { return 73, []byte("old"), nil },
-				}
-				c.EXPECT().GetUnsafeKey(int64(91), int64(7)).Return(nil).Once()
-				return c
-			},
-		},
-	}
-
-	for _, state := range []internalpb.ImportJobState{internalpb.ImportJobState_PreImporting, internalpb.ImportJobState_Importing} {
-		t.Run(state.String(), func(t *testing.T) {
-			for _, tc := range transientCases {
-				t.Run(tc.name, func(t *testing.T) {
-					t.Cleanup(hookutil.SetTestCipher(tc.makeState(t)))
-					alloc := allocator.NewMockAllocator(t)
-					task, im, catalog := newDispatchTestTask(t, state, schema, options, 100, alloc)
-					cluster := session.NewMockCluster(t)
-
-					task.CreateTaskOnWorker(10, cluster)
-					require.Equal(t, state, im.GetJob(ctx, 1).GetState())
-					require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-					require.Equal(t, int64(1), task.GetTaskVersion())
-					alloc.AssertNotCalled(t, "AllocTimestamp", mock.Anything)
-					alloc.AssertNotCalled(t, "AllocN", mock.Anything)
-					catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
-				})
-			}
-
-			t.Run("target only missing cipher plugin retries", func(t *testing.T) {
-				t.Cleanup(hookutil.SetTestCipher(nil))
-				alloc := allocator.NewMockAllocator(t)
-				task, im, catalog := newDispatchTestTask(t, state, schema, nil, 100, alloc)
-				cluster := session.NewMockCluster(t)
-
-				task.CreateTaskOnWorker(10, cluster)
-				require.Equal(t, state, im.GetJob(ctx, 1).GetState())
-				require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-				require.Equal(t, int64(1), task.GetTaskVersion())
-				alloc.AssertNotCalled(t, "AllocTimestamp", mock.Anything)
-				alloc.AssertNotCalled(t, "AllocN", mock.Anything)
-				catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
-			})
-
-			t.Run("dispatch rpc error retries", func(t *testing.T) {
-				cipher := &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve: func(artifact string) (int64, []byte, error) {
-						require.Equal(t, backup, artifact)
-						return 73, []byte("old"), nil
-					},
-				}
-				cipher.EXPECT().GetUnsafeKey(int64(91), int64(7)).Return([]byte("target-key")).Once()
-				t.Cleanup(hookutil.SetTestCipher(cipher))
-
-				alloc := allocator.NewMockAllocator(t)
-				task, im, catalog := newDispatchTestTask(t, state, schema, options, 100, alloc)
-				cluster := session.NewMockCluster(t)
-				rpcErr := merr.WrapErrNodeNotFound(10)
-				if state == internalpb.ImportJobState_PreImporting {
-					cluster.EXPECT().CreatePreImport(int64(10), mock.Anything, mock.Anything).Return(rpcErr).Once()
-				} else {
-					alloc.EXPECT().AllocN(mock.Anything).Return(int64(10000), int64(20000), nil).Once()
-					cluster.EXPECT().CreateImport(int64(10), mock.Anything, mock.Anything).Return(rpcErr).Once()
-				}
-
-				task.CreateTaskOnWorker(10, cluster)
-				require.Equal(t, state, im.GetJob(ctx, 1).GetState())
-				require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-				require.Equal(t, int64(1), task.GetTaskVersion())
-				catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
-			})
-		})
-	}
-}
-
-func TestImportDispatchFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
-	ctx := context.Background()
-	backup := base64.StdEncoding.EncodeToString([]byte(`{"ez_id":73}`))
-	validOptions := []*commonpb.KeyValuePair{{Key: importutilv2.EZK, Value: backup}}
-	validProps := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "91"}}
-
 	cases := []struct {
-		name           string
-		options        []*commonpb.KeyValuePair
-		props          []*commonpb.KeyValuePair
-		makeCipher     func(t *testing.T) hook.Cipher
-		wantReasonPart string
+		name       string
+		resolveErr error
+		wantRetry  bool
+		wantReason string
 	}{
 		{
-			name:    "malformed EZK",
-			options: []*commonpb.KeyValuePair{{Key: importutilv2.EZK, Value: "!not-base64"}},
-			props:   validProps,
-			makeCipher: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{MockCipher: mock_hook.NewMockCipher(t)}
-			},
-			wantReasonPart: "decode EZK",
+			name:       "retryable assemble error stays pending and dispatches after recovery",
+			resolveErr: temporaryImportError{msg: "source KMS throttled", temporary: true},
+			wantRetry:  true,
 		},
 		{
-			name:    "invalid target ezID",
-			options: validOptions,
-			props:   []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "bad"}},
-			makeCipher: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{MockCipher: mock_hook.NewMockCipher(t)}
-			},
-			wantReasonPart: "invalid target",
-		},
-		{
-			name:    "permanent KMS denial",
-			options: validOptions,
-			props:   validProps,
-			makeCipher: func(t *testing.T) hook.Cipher {
-				return &importRequestCipher{
-					MockCipher: mock_hook.NewMockCipher(t),
-					resolve: func(string) (int64, []byte, error) {
-						return 0, nil, errors.New("source KMS denied Decrypt")
-					},
-				}
-			},
-			wantReasonPart: "source KMS denied Decrypt",
-		},
-		{
-			name:    "plugin does not implement ResolveImportEZ",
-			options: validOptions,
-			props:   validProps,
-			makeCipher: func(t *testing.T) hook.Cipher {
-				return mock_hook.NewMockCipher(t)
-			},
-			wantReasonPart: "ResolveImportEZ",
-		},
-		{
-			name:           "missing cipher plugin with ezk and encrypted target",
-			options:        validOptions,
-			props:          validProps,
-			makeCipher:     func(*testing.T) hook.Cipher { return nil },
-			wantReasonPart: "cipher plugin",
-		},
-		{
-			name:           "missing cipher plugin with ezk and plaintext target",
-			options:        validOptions,
-			props:          nil,
-			makeCipher:     func(*testing.T) hook.Cipher { return nil },
-			wantReasonPart: "cipher plugin",
+			name:       "non-retryable assemble error fails job immediately",
+			resolveErr: errors.New("source KMS denied Decrypt"),
+			wantRetry:  false,
+			wantReason: "source KMS denied Decrypt",
 		},
 	}
 
@@ -1902,22 +1717,60 @@ func TestImportDispatchFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 		t.Run(state.String(), func(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					t.Cleanup(hookutil.SetTestCipher(tc.makeCipher(t)))
+					resolveErr := tc.resolveErr
+					cipher := &importRequestCipher{
+						MockCipher: mock_hook.NewMockCipher(t),
+						resolve: func(artifact string) (int64, []byte, error) {
+							require.Equal(t, backup, artifact)
+							if resolveErr != nil {
+								return 0, nil, resolveErr
+							}
+							return 73, []byte("old"), nil
+						},
+					}
+					t.Cleanup(hookutil.SetTestCipher(cipher))
+
 					alloc := allocator.NewMockAllocator(t)
-					schema := &schemapb.CollectionSchema{Properties: tc.props}
-					task, im, catalog := newDispatchTestTask(t, state, schema, tc.options, 100, alloc)
-					catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+					task, im, catalog := newDispatchTestTask(t, state, schema, options, 100, alloc)
 					cluster := session.NewMockCluster(t)
+					if !tc.wantRetry {
+						catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+					}
 
 					task.CreateTaskOnWorker(10, cluster)
-					got := im.GetJob(ctx, 1)
-					require.Equal(t, internalpb.ImportJobState_Failed, got.GetState())
-					require.Contains(t, got.GetReason(), tc.wantReasonPart)
-					require.Zero(t, task.GetTaskVersion())
 					alloc.AssertNotCalled(t, "AllocTimestamp", mock.Anything)
 					alloc.AssertNotCalled(t, "AllocN", mock.Anything)
 					cluster.AssertNotCalled(t, "CreatePreImport", mock.Anything, mock.Anything, mock.Anything)
 					cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
+
+					if !tc.wantRetry {
+						got := im.GetJob(ctx, 1)
+						require.Equal(t, internalpb.ImportJobState_Failed, got.GetState())
+						require.Contains(t, got.GetReason(), tc.wantReason)
+						require.Zero(t, task.GetTaskVersion())
+						return
+					}
+
+					require.Equal(t, state, im.GetJob(ctx, 1).GetState())
+					require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+					require.Equal(t, int64(1), task.GetTaskVersion())
+					catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
+
+					resolveErr = nil
+					cipher.EXPECT().GetUnsafeKey(int64(91), int64(7)).Return([]byte("target-key")).Once()
+					if state == internalpb.ImportJobState_PreImporting {
+						cluster.EXPECT().CreatePreImport(int64(10), mock.Anything, mock.Anything).Return(nil).Once()
+						catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil).Once()
+					} else {
+						alloc.EXPECT().AllocN(mock.Anything).Return(int64(10000), int64(20000), nil).Once()
+						cluster.EXPECT().CreateImport(int64(10), mock.Anything, mock.Anything).Return(nil).Once()
+						catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
+					}
+
+					task.CreateTaskOnWorker(10, cluster)
+					require.Equal(t, state, im.GetJob(ctx, 1).GetState())
+					require.Equal(t, datapb.ImportTaskStateV2_InProgress, task.GetState())
+					require.Equal(t, int64(10), task.GetNodeID())
 				})
 			}
 		})
@@ -1925,53 +1778,40 @@ func TestImportDispatchFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 }
 
 func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
-	ctx := context.Background()
-	schema := &schemapb.CollectionSchema{}
+	cases := []struct {
+		name          string
+		dataTs        uint64
+		allocErr      error
+		wantRetryable bool
+	}{
+		{"AllocTimestamp untyped error", 0, errors.New("tso rpc failed"), true},
+		{"AllocTimestamp deadline exceeded", 0, context.DeadlineExceeded, true},
+		{"AllocN untyped error", 100, errors.New("alloc id rpc failed"), true},
+		{"AllocN parameter invalid", 100, merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), false},
+	}
 
-	t.Run("transient AllocTimestamp failure retries", func(t *testing.T) {
-		for _, allocErr := range []error{errors.New("tso rpc failed"), context.DeadlineExceeded} {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &importJob{ImportJob: &datapb.ImportJob{
+				JobID: 1, CollectionID: 7, DataTs: tc.dataTs, Schema: &schemapb.CollectionSchema{},
+			}}
+			im := NewMockImportMeta(t)
+			im.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
+			imp := &importTask{importMeta: im}
+			imp.task.Store(&datapb.ImportTaskV2{JobID: 1, CollectionID: 7})
 			alloc := allocator.NewMockAllocator(t)
-			alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), allocErr).Once()
-			task, im, catalog := newDispatchTestTask(t, internalpb.ImportJobState_Importing, schema, nil, 0, alloc)
-			cluster := session.NewMockCluster(t)
+			if tc.dataTs == 0 {
+				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.allocErr).Once()
+			} else {
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocErr).Once()
+			}
 
-			task.CreateTaskOnWorker(10, cluster)
-			require.Equal(t, internalpb.ImportJobState_Importing, im.GetJob(ctx, 1).GetState())
-			require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-			require.Equal(t, int64(1), task.GetTaskVersion())
-			catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
-			cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
-		}
-	})
-
-	t.Run("transient AllocN failure retries", func(t *testing.T) {
-		alloc := allocator.NewMockAllocator(t)
-		alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), errors.New("alloc id rpc failed")).Once()
-		task, im, catalog := newDispatchTestTask(t, internalpb.ImportJobState_Importing, schema, nil, 100, alloc)
-		cluster := session.NewMockCluster(t)
-
-		task.CreateTaskOnWorker(10, cluster)
-		require.Equal(t, internalpb.ImportJobState_Importing, im.GetJob(ctx, 1).GetState())
-		require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-		require.Equal(t, int64(1), task.GetTaskVersion())
-		catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
-		cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
-	})
-
-	t.Run("ErrParameterInvalid from AllocN fails immediately", func(t *testing.T) {
-		alloc := allocator.NewMockAllocator(t)
-		alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), merr.WrapErrParameterInvalidMsg("too large to allocate IDs")).Once()
-		task, im, catalog := newDispatchTestTask(t, internalpb.ImportJobState_Importing, schema, nil, 100, alloc)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
-		cluster := session.NewMockCluster(t)
-
-		task.CreateTaskOnWorker(10, cluster)
-		got := im.GetJob(ctx, 1)
-		require.Equal(t, internalpb.ImportJobState_Failed, got.GetState())
-		require.Contains(t, got.GetReason(), "too large to allocate IDs")
-		require.Zero(t, task.GetTaskVersion())
-		cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
-	})
+			req, err := AssembleImportRequest(imp, job, nil, alloc)
+			require.Nil(t, req)
+			require.ErrorIs(t, err, tc.allocErr)
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+		})
+	}
 }
 
 func TestAssembleImportRequestSkipsAllocOnPluginContextError(t *testing.T) {

@@ -14,10 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -26,6 +28,8 @@
 #include "pb/clustering.pb.h"
 #include "pb/index_cgo_msg.pb.h"
 #include "storage/PluginLoader.h"
+#include "storage/loon_ffi/ffi_writer_c.h"
+#include "storage/storage_c.h"
 #include "test_utils/Constants.h"
 
 namespace milvus::storage {
@@ -164,6 +168,154 @@ TEST(CipherPluginContextTest, RegistersPluginAndReturnsOnlyIdentifiers) {
 TEST(CipherPluginContextTest, RejectsMissingCipherPlugin) {
     EXPECT_ANY_THROW(PluginLoader::GetInstance().registerCipherPluginContext(
         17, 23, "unsafe-key", std::shared_ptr<plugin::ICipherPlugin>()));
+}
+
+using EncryptorResult =
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>;
+using ::testing::HasSubstr;
+using ::testing::Return;
+using ::testing::StrictMock;
+using ::testing::Throw;
+
+class MockCipherPlugin : public plugin::ICipherPlugin {
+ public:
+    std::string
+    getPluginName() const override {
+        return "CipherPlugin";
+    }
+    MOCK_METHOD(void,
+                Update,
+                (int64_t, int64_t, const std::string&),
+                (override));
+    MOCK_METHOD(EncryptorResult,
+                GetEncryptor,
+                (int64_t, int64_t),
+                (const, override));
+    MOCK_METHOD(std::shared_ptr<plugin::IDecryptor>,
+                GetDecryptor,
+                (int64_t, int64_t, const std::string&),
+                (const, override));
+    MOCK_METHOD(EncryptorResult,
+                GetEncryptorForKeyset,
+                (int64_t, int64_t, const std::string&),
+                (override));
+    MOCK_METHOD(std::shared_ptr<plugin::IDecryptor>,
+                GetDecryptorForKeyset,
+                (int64_t, int64_t, const std::string&, const std::string&),
+                (const, override));
+};
+
+class MockEncryptor : public plugin::IEncryptor {
+ public:
+    MOCK_METHOD(std::string, GetKey, (), (const, override));
+    MOCK_METHOD(std::string, Encrypt, (const std::string&), (const, override));
+    MOCK_METHOD(std::string, Encrypt, (std::string_view), (const, override));
+    MOCK_METHOD(std::string, Encrypt, (const void*, size_t), (const, override));
+};
+
+class ScopedCipherPlugin {
+ public:
+    explicit ScopedCipherPlugin(std::shared_ptr<plugin::ICipherPlugin> plugin) {
+        PluginLoader::GetInstance().registerPluginForTest(std::move(plugin));
+    }
+    ~ScopedCipherPlugin() {
+        PluginLoader::GetInstance().unregisterPluginForTest("CipherPlugin");
+    }
+};
+
+::testing::AssertionResult
+CheckStatus(CStatus status) {
+    if (status.error_code == 0) {
+        return ::testing::AssertionSuccess();
+    }
+    auto failure = ::testing::AssertionFailure() << status.error_msg;
+    free(const_cast<char*>(status.error_msg));
+    return failure;
+}
+
+TEST(CipherPluginContextTest, GetEncParamsRejectsInvalidWriterKeysets) {
+    CPluginContext target{17, 23, "dGFyZ2V0"};
+    char* enc_key = nullptr;
+    char* enc_meta = nullptr;
+
+    auto missing_enc = GetEncParams(&target, &enc_key, &enc_meta);
+    EXPECT_EQ(missing_enc.error_code, milvus::ErrorCode::Unsupported);
+    EXPECT_FALSE(CheckStatus(missing_enc));
+    EXPECT_EQ(enc_key, nullptr);
+    EXPECT_EQ(enc_meta, nullptr);
+
+    CPluginContext null_key{17, 23, nullptr};
+    CPluginContext empty_key{17, 23, ""};
+    for (auto* context :
+         {static_cast<CPluginContext*>(nullptr), &null_key, &empty_key}) {
+        auto invalid = GetEncParams(context, &enc_key, &enc_meta);
+        EXPECT_EQ(invalid.error_code, milvus::ErrorCode::InvalidParameter);
+        EXPECT_FALSE(CheckStatus(invalid));
+        EXPECT_EQ(enc_key, nullptr);
+        EXPECT_EQ(enc_meta, nullptr);
+    }
+
+    auto cipher = std::make_shared<StrictMock<MockCipherPlugin>>();
+    ScopedCipherPlugin guard(cipher);
+    auto file_key = std::make_shared<StrictMock<MockEncryptor>>();
+    EXPECT_CALL(*file_key, GetKey())
+        .WillOnce(Return(std::string(32, 'a')))
+        .WillOnce(Return(std::string(32, 'a')))
+        .WillOnce(Return("short"));
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, target.key))
+        .WillOnce(Return(EncryptorResult{}))
+        .WillOnce(Return(EncryptorResult{file_key, ""}))
+        .WillOnce(
+            Return(EncryptorResult{file_key, std::string("wrapped\0key", 11)}))
+        .WillOnce(Return(EncryptorResult{file_key, "wrapped"}))
+        .WillOnce(Throw(milvus::SegcoreError(
+            milvus::ErrorCode::Unsupported, "writer keysets are unsupported")));
+
+    for (const auto* reason : {"cipher plugin returned no encryptor",
+                               "unusable encryption parameters",
+                               "unusable encryption parameters",
+                               "unusable encryption parameters"}) {
+        SCOPED_TRACE(reason);
+        auto status = GetEncParams(&target, &enc_key, &enc_meta);
+        EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+        ASSERT_NE(status.error_msg, nullptr);
+        EXPECT_THAT(status.error_msg, HasSubstr(reason));
+        EXPECT_FALSE(CheckStatus(status));
+        EXPECT_EQ(enc_key, nullptr);
+        EXPECT_EQ(enc_meta, nullptr);
+    }
+
+    auto unsupported_enc = GetEncParams(&target, &enc_key, &enc_meta);
+    EXPECT_EQ(unsupported_enc.error_code, milvus::ErrorCode::Unsupported);
+    EXPECT_FALSE(CheckStatus(unsupported_enc));
+    EXPECT_EQ(enc_key, nullptr);
+    EXPECT_EQ(enc_meta, nullptr);
+}
+
+TEST(CipherPluginContextTest, PluginContextUpdateExceptionsReturnStatus) {
+    for (CPluginContext invalid :
+         {CPluginContext{17, 23, nullptr}, CPluginContext{17, 23, ""}}) {
+        auto status = PutOrRefPluginContext(invalid);
+        EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+        EXPECT_FALSE(CheckStatus(status));
+    }
+
+    auto cipher = std::make_shared<StrictMock<MockCipherPlugin>>();
+    ScopedCipherPlugin guard(cipher);
+    CPluginContext context{17, 23, "dGFyZ2V0"};
+
+    EXPECT_CALL(*cipher, Update(17, 23, context.key))
+        .WillOnce(Throw(milvus::SegcoreError(
+            milvus::ErrorCode::InvalidParameter, "invalid plugin context")));
+    auto status = PutOrRefPluginContext(context);
+    EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+    EXPECT_FALSE(CheckStatus(status));
+
+    EXPECT_CALL(*cipher, Update(17, 23, ""))
+        .WillOnce(Throw(std::runtime_error("unref failed")));
+    status = UnRefPluginContext(context);
+    EXPECT_EQ(status.error_code, milvus::ErrorCode::UnexpectedError);
+    EXPECT_FALSE(CheckStatus(status));
 }
 
 }  // namespace
