@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json as json;
+use tantivy_fst::raw::{self, Fst, Output, Transition};
 
 use super::char_filter::{BoxCharFilter, CharFilter, FilteredText};
 use crate::error::{Result, TantivyBindingError};
@@ -14,95 +14,92 @@ use crate::error::{Result, TantivyBindingError};
 /// existing offset corrections.
 #[derive(Clone)]
 pub(crate) struct MappingCharFilter {
-    trie: Arc<MappingTrie>,
+    mappings: Arc<MappingFst>,
 }
 
-#[derive(Default)]
-struct MappingTrie {
-    // Node 0 is the root. Each edge creates one node.
-    edges: HashMap<(usize, u8), MappingEdge>,
-    rules: Vec<(String, String)>,
+struct MappingFst {
+    fst: Fst<Box<[u8]>>,
+    // An FST output indexes the source byte length and replacement text.
+    replacements: Vec<(usize, String)>,
+    root_index: [u16; 256],
+    root_transitions: Box<[Transition]>,
 }
 
-#[derive(Clone, Copy)]
-struct MappingEdge {
-    child: usize,
-    prefix_len: usize,
-    // The shortest rule below this edge supplies its label and the minimum input length.
-    shortest_rule: usize,
-}
+impl MappingFst {
+    fn build(mut rules: Vec<(String, String)>) -> Result<Self> {
+        // IDs ordered by source length let a partial output prune a whole branch.
+        rules.sort_unstable_by_key(|(source, _)| source.len());
+        let mut keys = Vec::with_capacity(rules.len());
+        let mut replacements = Vec::with_capacity(rules.len());
+        for (source, target) in rules {
+            let id = replacements.len() as u64;
+            replacements.push((source.len(), target));
+            keys.push((source, id));
+        }
 
-impl MappingTrie {
-    fn insert(&mut self, mapping: (String, String)) -> Result<()> {
-        let rule = self.rules.len();
-        self.rules.push(mapping);
-        let source = self.rules[rule].0.as_bytes();
-        let mut parent = 0;
-        let mut start = 0;
-        while start < source.len() {
-            let key = (parent, source[start]);
-            let next = self.edges.len() + 1;
-            let Some(edge) = self.edges.get_mut(&key) else {
-                self.edges.insert(
-                    key,
-                    MappingEdge {
-                        child: next,
-                        prefix_len: source.len(),
-                        shortest_rule: rule,
-                    },
-                );
+        // The FST builder requires unique keys in byte-lexicographic order.
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut builder = raw::Builder::memory();
+        for (source, id) in keys {
+            builder.insert(source, id).map_err(mapping_fst_error)?;
+        }
+        let bytes = builder.into_inner().map_err(mapping_fst_error)?;
+        let fst = Fst::new(bytes.into_boxed_slice()).map_err(mapping_fst_error)?;
+
+        let root_transitions: Box<[_]> = fst.root().transitions().collect();
+        let mut root_index = [u16::MAX; 256];
+        for (index, transition) in root_transitions.iter().enumerate() {
+            root_index[usize::from(transition.inp)] = index as u16;
+        }
+        Ok(Self {
+            fst,
+            replacements,
+            root_index,
+            root_transitions,
+        })
+    }
+
+    fn longest_match(&self, mut bytes: impl ExactSizeIterator<Item = u8>) -> Option<(usize, &str)> {
+        let input_len = bytes.len();
+        let index = self.root_index[usize::from(bytes.next()?)];
+        let mut transition = *self.root_transitions.get(usize::from(index))?;
+        let mut output = Output::zero();
+        let mut longest = None;
+        loop {
+            output = output.cat(transition.out);
+            // Outputs only increase along a path. Every reachable key is at least this long.
+            if self.replacements[output.value() as usize].0 > input_len {
+                break;
+            }
+            let node = self.fst.node(transition.addr);
+            if node.is_final() {
+                let id = output.cat(node.final_output()).value() as usize;
+                let (source_len, target) = &self.replacements[id];
+                longest = Some((*source_len, target.as_str()));
+            }
+            if node.is_empty() {
+                break;
+            }
+            let Some(next) = bytes.next().and_then(|byte| node.find_input(byte)) else {
                 break;
             };
-            let old = *edge;
-            let shortest = self.rules[old.shortest_rule].0.as_bytes();
-            let shared = source[start..]
-                .iter()
-                .zip(&shortest[start..old.prefix_len])
-                .take_while(|(a, b)| a == b)
-                .count();
-            start += shared;
-            if start == source.len() && start == shortest.len() {
-                return Err(TantivyBindingError::InvalidArgument(format!(
-                    "mapping char_filter source must be unique: {:?}",
-                    self.rules[rule].0
-                )));
-            }
-            if source.len() < shortest.len() {
-                edge.shortest_rule = rule;
-            }
-            if start < old.prefix_len {
-                // Split the edge at the common prefix without copying either source.
-                edge.prefix_len = start;
-                edge.child = next;
-                self.edges.insert((next, shortest[start]), old);
-                parent = next;
-            } else {
-                parent = old.child;
-            }
-        }
-        Ok(())
-    }
-
-    fn next_edge(&self, node: usize, start: usize, text: &[u8]) -> Option<&MappingEdge> {
-        let edge = self.edges.get(&(node, *text.get(start)?))?;
-        let source = self.rules[edge.shortest_rule].0.as_bytes();
-        (source.len() <= text.len() && text[start..].starts_with(&source[start..edge.prefix_len]))
-            .then_some(edge)
-    }
-
-    fn longest_match(&self, text: &str) -> Option<(usize, &str)> {
-        let mut node = 0;
-        let mut offset = 0;
-        let mut longest = None;
-        while let Some(edge) = self.next_edge(node, offset, text.as_bytes()) {
-            offset = edge.prefix_len;
-            node = edge.child;
-            let (source, target) = &self.rules[edge.shortest_rule];
-            if offset == source.len() {
-                longest = Some((offset, target.as_str()));
-            }
+            transition = node.transition(next);
         }
         longest
+    }
+}
+
+fn mapping_fst_error(error: tantivy_fst::Error) -> TantivyBindingError {
+    match error {
+        tantivy_fst::Error::Fst(raw::Error::DuplicateKey { got }) => {
+            TantivyBindingError::InvalidArgument(format!(
+                "mapping char_filter source must be unique: {:?}",
+                String::from_utf8_lossy(&got)
+            ))
+        }
+        error => TantivyBindingError::InternalError(format!(
+            "failed to build mapping char_filter FST: {error}"
+        )),
     }
 }
 
@@ -122,25 +119,25 @@ impl MappingCharFilter {
                 )
             })?;
 
-        let mut trie = MappingTrie::default();
+        let mut rules = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let mapping = mapping.as_str().ok_or_else(|| {
                 TantivyBindingError::InvalidArgument(
                     "mapping char_filter mapping item must be string".to_string(),
                 )
             })?;
-            trie.insert(parse_mapping(mapping)?)?;
+            rules.push(parse_mapping(mapping)?);
         }
 
         Ok(MappingCharFilter {
-            trie: Arc::new(trie),
+            mappings: Arc::new(MappingFst::build(rules)?),
         })
     }
 }
 
 impl CharFilter for MappingCharFilter {
     fn apply(&self, input: FilteredText) -> FilteredText {
-        input.replace_matches(|text| self.trie.longest_match(text))
+        input.replace_matches(|text| self.mappings.longest_match(text.bytes()))
     }
 
     fn box_clone(&self) -> BoxCharFilter {
@@ -291,6 +288,20 @@ mod tests {
     }
 
     #[test]
+    fn test_mapping_char_filter_builds_each_configuration_independently() {
+        let build = |mappings: &[&str]| {
+            let params = json::json!({"mappings": mappings});
+            MappingCharFilter::from_json(params.as_object().unwrap()).unwrap()
+        };
+        let empty = build(&[]);
+        let first = build(&["ab=>x"]);
+        let second = build(&["ab=>y"]);
+        for (filter, expected) in [(empty, "ab"), (first, "x"), (second, "y")] {
+            assert_eq!(filter.apply(FilteredText::new("ab")).text, expected);
+        }
+    }
+
+    #[test]
     fn test_mapping_char_filter_falls_back_to_longest_complete_prefix() {
         let params = json::json!({"mappings": ["中ab=>x", "中文=>", "中=>y", "中ac=>z"]});
         let filter = MappingCharFilter::from_json(params.as_object().unwrap()).unwrap();
@@ -304,32 +315,28 @@ mod tests {
     fn test_short_input_skips_unreachable_mapping_prefixes() {
         let params = json::json!({"mappings": ["aaaaaa=>long", "a=>short", "bbbb=>other"]});
         let filter = MappingCharFilter::from_json(params.as_object().unwrap()).unwrap();
-        let trie = &filter.trie;
-        assert!(trie.next_edge(0, 0, b"bbb").is_none());
-        let a = trie.next_edge(0, 0, b"aaa").unwrap();
-        assert!(trie.next_edge(a.child, a.prefix_len, b"aaa").is_none());
-        assert_eq!(trie.longest_match("aaa"), Some((1, "short")));
-        assert_eq!(trie.longest_match("aaaaaa"), Some((6, "long")));
+        for (text, expected, expected_bytes) in [
+            ("bbb", None, 1),
+            ("aaa", Some((1, "short")), 2),
+            ("aaaaaa", Some((6, "long")), 6),
+        ] {
+            let mut visited = 0;
+            let bytes = text.bytes().inspect(|_| visited += 1);
+            assert_eq!(filter.mappings.longest_match(bytes), expected);
+            assert_eq!(visited, expected_bytes);
+        }
     }
 
     #[test]
-    fn test_mapping_trie_compresses_long_shared_prefixes() {
+    fn test_mapping_char_filter_long_shared_utf8_prefix() {
         let prefix = "中".repeat(256);
         let params = json::json!({"mappings": [
             format!("{prefix}甲=>a"), format!("{prefix}申=>b"), format!("{prefix}=>c")
         ]});
         let filter = MappingCharFilter::from_json(params.as_object().unwrap()).unwrap();
-        let trie = &filter.trie;
-        // 甲 and 申 share their first two UTF-8 bytes.
-        assert_eq!(trie.edges.len(), 4);
-        assert_eq!(
-            trie.longest_match(&format!("{prefix}申")),
-            Some((prefix.len() + 3, "b"))
-        );
-        assert_eq!(
-            trie.longest_match(&format!("{prefix}田")),
-            Some((prefix.len(), "c"))
-        );
+        // 甲 and 申 share their first two UTF-8 bytes with 田.
+        let input = format!("{prefix}甲{prefix}申{prefix}田");
+        assert_eq!(filter.apply(FilteredText::new(&input)).text, "abc田");
     }
 
     #[test]
@@ -429,7 +436,11 @@ mod tests {
         }"#;
         let params = json::from_str::<json::Map<String, json::Value>>(params).unwrap();
 
-        assert!(MappingCharFilter::from_json(&params).is_err());
+        assert!(matches!(
+            MappingCharFilter::from_json(&params),
+            Err(crate::error::TantivyBindingError::InvalidArgument(message))
+                if message == r#"mapping char_filter source must be unique: "a""#
+        ));
     }
 
     #[test]
