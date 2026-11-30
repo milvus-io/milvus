@@ -1,3 +1,4 @@
+use crate::analyzer::options::FileResourcePathHelper;
 use std::vec::Vec;
 
 use log::warn;
@@ -64,7 +65,7 @@ impl TokenStream for GrpcTokenStream {
 impl GrpcTokenizer {
     pub fn from_json(
         params: &json::Map<String, json::Value>,
-        enforce_file_access: bool,
+        helper: &FileResourcePathHelper,
     ) -> crate::error::Result<GrpcTokenizer> {
         let endpoint = params
             .get(ENDPOINTKEY)
@@ -183,10 +184,7 @@ impl GrpcTokenizer {
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_else(|| endpoint.to_string());
-            let root = crate::analyzer::options::get_options("tls_allowed_path")
-                .and_then(|v| v.as_str().map(std::path::PathBuf::from))
-                .unwrap_or_default();
-            let config = build_tls_config(params.get(TLSKEY), domain, &root, enforce_file_access)?;
+            let config = build_tls_config(params.get(TLSKEY), domain, helper)?;
             channel_endpoint.tls_config(config).map_err(|_| {
                 TantivyBindingError::InvalidArgument(
                     "grpc tokenizer TLS configuration is invalid".into(),
@@ -271,9 +269,9 @@ impl Tokenizer for GrpcTokenizer {
 fn build_tls_config(
     tls: Option<&json::Value>,
     endpoint_domain: String,
-    root: &std::path::Path,
-    enforce_file_access: bool,
+    helper: &FileResourcePathHelper,
 ) -> crate::error::Result<ClientTlsConfig> {
+    let enforce_file_access = helper.enforce_file_access;
     let Some(tls) = tls else {
         return Ok(ClientTlsConfig::new().domain_name(endpoint_domain));
     };
@@ -296,15 +294,16 @@ fn build_tls_config(
         };
         // Persisted definitions retain the old optional TLS file selection.
         if !enforce_file_access {
-            return Ok(value.as_str().and_then(|path| std::fs::read(path).ok()));
+            return Ok(value
+                .as_str()
+                .and_then(|path| helper.read_tls_file(path).ok()));
         }
         let path = value.as_str().filter(|p| !p.is_empty()).ok_or_else(|| {
             TantivyBindingError::InvalidArgument(
                 "grpc tokenizer TLS file path must be a non-empty string".into(),
             )
         })?;
-        crate::file_reader::read_file_in_root(root, std::path::Path::new(path), 1024 * 1024)
-            .map(Some)
+        helper.read_tls_file(path).map(Some)
     };
     let domain = tls
         .get("domain")
@@ -341,10 +340,12 @@ mod tests {
     #[cfg(feature = "analyzer-remote-tls")]
     #[test]
     fn restore_ignores_legacy_optional_tls_settings() {
-        let root = tempfile::tempdir().unwrap();
+        let mut helper = FileResourcePathHelper::from_json("").unwrap();
         for tls in [json!(null), json!(42), json!({"ca_cert": false})] {
-            assert!(build_tls_config(Some(&tls), "localhost".into(), root.path(), false).is_ok());
-            assert!(build_tls_config(Some(&tls), "localhost".into(), root.path(), true).is_err());
+            helper.enforce_file_access = false;
+            assert!(build_tls_config(Some(&tls), "localhost".into(), &helper).is_ok());
+            helper.enforce_file_access = true;
+            assert!(build_tls_config(Some(&tls), "localhost".into(), &helper).is_err());
         }
     }
 
@@ -361,7 +362,10 @@ mod tests {
         });
 
         let map = params.as_object().unwrap();
-        let tokenizer = GrpcTokenizer::from_json(map, true);
+        let tokenizer = GrpcTokenizer::from_json(
+            map,
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+        );
 
         assert!(tokenizer.is_err()); // This test is expected to fail because the endpoint is not valid for testing
     }
@@ -373,7 +377,10 @@ mod tests {
         });
 
         let map = params.as_object().unwrap();
-        let tokenizer = GrpcTokenizer::from_json(map, true);
+        let tokenizer = GrpcTokenizer::from_json(
+            map,
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+        );
 
         assert!(tokenizer.is_err());
     }
@@ -386,7 +393,10 @@ mod tests {
         });
 
         let map = params.as_object().unwrap();
-        let tokenizer = GrpcTokenizer::from_json(map, true);
+        let tokenizer = GrpcTokenizer::from_json(
+            map,
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+        );
         assert!(tokenizer.is_err());
         let err = tokenizer.err().unwrap().to_string();
         assert!(

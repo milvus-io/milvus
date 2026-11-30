@@ -1,5 +1,5 @@
 use super::common::*;
-use super::resource_info::{FileResourcePathBuilder, FileResourcePathHelper, ResourceInfo};
+use super::resource_info::{FileResourcePathBuilder, ResourceInfo};
 use crate::error::{Result, TantivyBindingError};
 use once_cell::sync::Lazy;
 use serde_json as json;
@@ -21,8 +21,8 @@ pub fn get_lindera_download_url(kind: &str) -> Option<Vec<String>> {
     GLOBAL_OPTIONS.get_lindera_download_urls(kind)
 }
 
-pub fn get_global_file_resource_helper() -> FileResourcePathHelper {
-    FileResourcePathHelper::new(GLOBAL_OPTIONS.clone())
+pub(super) fn get_global_resource_info() -> Arc<dyn FileResourcePathBuilder> {
+    GLOBAL_OPTIONS.clone()
 }
 
 // analyzer options

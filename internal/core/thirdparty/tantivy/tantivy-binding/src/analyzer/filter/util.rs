@@ -1,4 +1,3 @@
-use crate::analyzer::options::with_resource_file;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 use serde_json as json;
@@ -32,7 +31,7 @@ pub(crate) fn read_line_file(
     params: &json::Value,
     key: &str,
 ) -> Result<()> {
-    with_resource_file(helper, params, key, |reader| {
+    helper.with_resource_file(params, key, |reader| {
         for (line_index, line) in reader.lines().enumerate() {
             let mut row_data = line.map_err(|err| {
                 if err.kind() == std::io::ErrorKind::InvalidData {

@@ -1,5 +1,5 @@
 use crate::analyzer::create_analyzer_by_json;
-use crate::analyzer::options::get_global_file_resource_helper;
+use crate::analyzer::options::FileResourcePathHelper;
 use serde_json::{self, Value};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -39,8 +39,8 @@ pub fn compute_phrase_match_slop(
         .ok_or("Tokenizer params must be a JSON object")?;
 
     // 2. Create Analyzer
-    // TODO: support build helper from extra_info
-    let mut helper = get_global_file_resource_helper();
+    let mut helper = FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#)
+        .map_err(|e| e.to_string())?;
     let mut analyzer = create_analyzer_by_json(params_obj, &mut helper)
         .map_err(|e| format!("Failed to create analyzer: {:?}", e))?;
 

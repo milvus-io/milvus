@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,9 +32,11 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -51,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -60,6 +64,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -2397,4 +2402,129 @@ func TestRootCoord_GetFileResources(t *testing.T) {
 
 func TestRootCoordSuite(t *testing.T) {
 	suite.Run(t, new(RootCoordSuite))
+}
+
+func TestResolveLocalPaths(t *testing.T) {
+	params := `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"ca.pem","client_cert":"/old/client.pem","client_key":"key.pem"}}}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"nested/stop.txt"}}],"large_integer":9007199254740993}`
+	resolved, err := analyzer.ResolveLocalPaths(params, "/dictionary", "/credentials")
+	require.NoError(t, err)
+	require.Contains(t, resolved, `"path":"/dictionary/nested/stop.txt"`)
+	require.Contains(t, resolved, `"ca_cert":"/credentials/ca.pem"`)
+	require.Contains(t, resolved, `"client_cert":"/old/client.pem"`)
+	require.Contains(t, resolved, `"client_key":"/credentials/key.pem"`)
+	require.Contains(t, resolved, `9007199254740993`)
+	again, err := analyzer.ResolveLocalPaths(resolved, "/new-dictionary", "/new-credentials")
+	require.NoError(t, err)
+	require.JSONEq(t, resolved, again)
+	_, err = analyzer.ResolveLocalPaths(`{"filter":[{"stop_words_file":{"type":"local","path":"../secret"}}]}`, "/dictionary", "/credentials")
+	require.Error(t, err)
+}
+
+func TestResolveLocalPathsPreservesNestedUnchangedInput(t *testing.T) {
+	params := strings.Repeat(`{"unused":`, 512) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat("}", 512)
+	resolved, err := analyzer.ResolveLocalPaths(params, "/dictionary", "/credentials")
+	require.NoError(t, err)
+	require.Equal(t, params, resolved)
+}
+
+func mockAnalyzerValidation(t *testing.T) func(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error)) {
+	var validate func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error)
+	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, ctx context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
+		if len(infos) == 0 {
+			return nil, nil
+		}
+		return validate(ctx, infos)
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+	return func(f func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error)) { validate = f }
+}
+
+func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
+	paramtable.Init()
+	previous := `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/legacy/stop.txt"}}]}`
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"}, {Key: "analyzer_params", Value: previous},
+	}}
+	coll := &model.Collection{Fields: model.UnmarshalFieldModels([]*schemapb.FieldSchema{field})}
+	core := &Core{}
+	calls := 0
+	mockAnalyzerValidation(t)(func(_ context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
+		calls++
+		require.Len(t, infos, 1)
+		require.Equal(t, "text", infos[0].Field)
+		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
+	})
+	schema := proto.Clone(coll.ToCollectionSchemaPB()).(*schemapb.CollectionSchema)
+	_, err := core.validateChangedAnalyzers(context.Background(), coll, schema)
+	require.NoError(t, err)
+	require.Zero(t, calls)
+	require.Equal(t, previous, schema.Fields[0].TypeParams[1].Value)
+	schema.Fields[0].TypeParams[1].Value = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/different/stop.txt"}}]}`
+	_, err = core.validateChangedAnalyzers(context.Background(), coll, schema)
+	require.Error(t, err)
+	require.Equal(t, 1, calls)
+}
+
+func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) {
+	paramtable.Init()
+	field := func(value string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: "enable_analyzer", Value: "true"}, {Key: "multi_analyzer_params", Value: value},
+		}}
+	}
+	old := `{"analyzers":{"default":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]}}}`
+	changed := `{"analyzers":{"default":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]},"new":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"new.txt"}}]}}}`
+	previous := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field(old)}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field(changed)}}
+	require.NoError(t, resolveSchemaAnalyzerPaths(schema, previous))
+	result := schema.Fields[0].TypeParams[1].Value
+	require.Contains(t, result, `"path":"legacy.txt"`)
+	require.NotContains(t, result, `"path":"new.txt"`)
+	require.Contains(t, result, "/new.txt")
+	require.False(t, sameAnalyzerParams(`{"tokenizer":"standard"} trailing`, `{"tokenizer":"standard"}`))
+}
+
+func TestMinHashAnalyzerAdmissionWithoutEnableAnalyzer(t *testing.T) {
+	paramtable.Init()
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "analyzer_params", Value: `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"dict.txt"}}]}`},
+	}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}, Functions: []*schemapb.FunctionSchema{
+		{Name: "minhash", Type: schemapb.FunctionType_MinHash, InputFieldNames: []string{"text"}, InputFieldIds: []int64{999}},
+	}}
+	calls := 0
+	mockAnalyzerValidation(t)(func(_ context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
+		calls++
+		require.Len(t, infos, 1)
+		require.Contains(t, infos[0].Params, "/dict.txt")
+		return nil, merr.WrapErrParameterInvalidMsg("rejected by admission")
+	})
+	core := &Core{}
+	_, err := core.validateSchemaAnalyzerFileResources(context.Background(), schema)
+	require.Error(t, err)
+	require.Equal(t, 1, calls)
+	// Adding a MinHash function makes a previously unused definition subject to admission.
+	old := &model.Collection{Fields: model.UnmarshalFieldModels([]*schemapb.FieldSchema{field})}
+	_, err = core.validateChangedAnalyzers(context.Background(), old, schema)
+	require.Error(t, err)
+	require.Equal(t, 2, calls)
+}
+
+func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
+	paramtable.Init()
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"},
+		{Key: "analyzer_params", Value: `{"type":"standard","unused":{"type":"remote","resource_name":"unused"}}`},
+	}}
+	coll := &model.Collection{Fields: model.UnmarshalFieldModels([]*schemapb.FieldSchema{field})}
+	meta := mockrootcoord.NewIMetaTable(t)
+	meta.EXPECT().FindFileResource(mock.Anything, "unused").Return(nil).Once()
+	core := &Core{meta: meta}
+	mockAnalyzerValidation(t)(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error) {
+		t.Fatal("unchanged definition must not be revalidated")
+		return nil, nil
+	})
+	ids, err := core.validateChangedAnalyzers(context.Background(), coll, coll.ToCollectionSchemaPB())
+	require.NoError(t, err)
+	require.Empty(t, ids)
 }

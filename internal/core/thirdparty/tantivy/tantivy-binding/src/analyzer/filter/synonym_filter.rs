@@ -1,4 +1,4 @@
-use crate::analyzer::options::{with_resource_file, FileResourcePathHelper};
+use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 use serde_json as json;
 use std::collections::{HashMap, HashSet};
@@ -227,7 +227,7 @@ impl SynonymFilter {
         }
 
         if let Some(file_params) = params.get("synonyms_file") {
-            with_resource_file(helper, file_params, "synonyms dict file", |reader| {
+            helper.with_resource_file(file_params, "synonyms dict file", |reader| {
                 for (index, line) in reader.lines().enumerate() {
                     if let Ok(row_data) = line {
                         builder.add_row(&row_data).map_err(|err| {
