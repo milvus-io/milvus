@@ -1,9 +1,8 @@
-package viewquery
+package segmentscheduler
 
 import (
 	"container/list"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -14,9 +13,9 @@ import (
 type SegmentSQTask struct {
 	request *sqRequest
 	index   int
-	readID  qnview.SegmentReadIdentity
-	fifo    *list.Element
-	bucket  *list.Element
+	SearchPin
+	fifo   *list.Element
+	bucket *list.Element
 }
 
 // pendingQueue defines the policy boundary. Implementations choose the next
@@ -34,7 +33,7 @@ type pendingQueue interface {
 // dispatch hold the same scheduler lock while updating it and request state.
 type fifoPendingQueue struct {
 	order     list.List
-	bySegment map[qnview.SegmentReadIdentity]*list.List
+	bySegment map[any]*list.List
 }
 
 func (q *fifoPendingQueue) pushBatch(batch []*SegmentSQTask) error {
@@ -53,16 +52,16 @@ func (q *fifoPendingQueue) len() int { return q.order.Len() }
 func (q *fifoPendingQueue) push(batch []*SegmentSQTask) {
 	for _, task := range batch {
 		task.fifo = q.order.PushBack(task)
-		if task.readID == (qnview.SegmentReadIdentity{}) {
+		if task.identity == nil {
 			continue
 		}
 		if q.bySegment == nil {
-			q.bySegment = make(map[qnview.SegmentReadIdentity]*list.List)
+			q.bySegment = make(map[any]*list.List)
 		}
-		bucket := q.bySegment[task.readID]
+		bucket := q.bySegment[task.identity]
 		if bucket == nil {
 			bucket = list.New()
-			q.bySegment[task.readID] = bucket
+			q.bySegment[task.identity] = bucket
 		}
 		task.bucket = bucket.PushBack(task)
 	}
@@ -82,11 +81,11 @@ func (q *fifoPendingQueue) remove(task *SegmentSQTask) bool {
 	q.order.Remove(task.fifo)
 	task.fifo = nil
 	if task.bucket != nil {
-		bucket := q.bySegment[task.readID]
+		bucket := q.bySegment[task.identity]
 		bucket.Remove(task.bucket)
 		task.bucket = nil
 		if bucket.Len() == 0 {
-			delete(q.bySegment, task.readID)
+			delete(q.bySegment, task.identity)
 		}
 	}
 	return true

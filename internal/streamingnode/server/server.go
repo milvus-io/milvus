@@ -18,6 +18,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -38,7 +40,8 @@ type Server struct {
 	managerService service.ManagerService
 
 	// basic component instances.
-	walManager walmanager.Manager
+	walManager       walmanager.Manager
+	segmentScheduler *segmentscheduler.SegmentSQScheduler
 }
 
 // Init initializes the streamingnode server.
@@ -68,6 +71,9 @@ func (s *Server) init() {
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")
+	if s.segmentScheduler != nil {
+		s.segmentScheduler.Close()
+	}
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
 	expr.CloseXGBoostModels()
@@ -102,9 +108,10 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
+	s.segmentScheduler = segmentscheduler.NewSegmentSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
 	viewpb.RegisterViewQueryServiceServer(grpcServer, snview.NewPChannelViewQueryServer(
 		s.walManager,
-		snviewquery.NewScheduler(snviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID())),
+		snviewquery.NewScheduler(snviewquery.NewSegmentTaskExecutor(s.segmentScheduler)),
 	))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

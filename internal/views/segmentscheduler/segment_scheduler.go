@@ -1,4 +1,4 @@
-package viewquery
+package segmentscheduler
 
 import (
 	"context"
@@ -6,15 +6,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// SegmentSQScheduler is shared by Search and Query on one QueryNode. Queue
+// SegmentSQScheduler is shared by Search and Query on one QueryNode or StreamingNode. Queue
 // entries are logical segment reads; a slot runs one physical segment.
 type SegmentSQScheduler struct {
 	mu       sync.Mutex
@@ -27,6 +27,7 @@ type SegmentSQScheduler struct {
 	closed   bool
 	wg       sync.WaitGroup
 	serverID int64
+	metrics  *metrics.SegmentSchedulerMetrics
 }
 
 type sqRequest struct {
@@ -56,17 +57,18 @@ type executionGroup struct {
 	visit     func(context.Context, int) error
 }
 
-func NewSegmentSQScheduler(serverID int64) *SegmentSQScheduler {
-	return newSegmentSQScheduler(serverID, &fifoPendingQueue{})
+func NewSegmentSQScheduler(serverID int64, observers *metrics.SegmentSchedulerMetrics) *SegmentSQScheduler {
+	return newSegmentSQScheduler(serverID, &fifoPendingQueue{}, observers)
 }
 
-func newSegmentSQScheduler(serverID int64, queue pendingQueue) *SegmentSQScheduler {
+func newSegmentSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SegmentSchedulerMetrics) *SegmentSQScheduler {
 	s := &SegmentSQScheduler{
 		queue:    queue,
 		requests: make(map[*sqRequest]struct{}),
 		canceled: make(chan *sqRequest),
 		stop:     make(chan struct{}),
 		serverID: serverID,
+		metrics:  observers,
 	}
 	s.changed = sync.NewCond(&s.mu)
 	s.wg.Add(2)
@@ -326,8 +328,8 @@ func (s *SegmentSQScheduler) freeze(head *SegmentSQTask, now time.Time) *executi
 	}
 	var unpin []func()
 	if len(g.members) > 1 {
-		for _, handle := range r.search.handles {
-			unpin = append(unpin, qnview.BorrowSearchHandle(handle))
+		for _, task := range r.entries {
+			unpin = append(unpin, task.borrow())
 		}
 	}
 	g.remaining.Add(len(g.started))

@@ -1,9 +1,9 @@
-package viewquery
+package segmentscheduler
 
 import "github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 
 // segmentExecutionPool accounts for all executing physical segments on this
-// QueryNode. The scheduler lock makes slot reservation and dequeue atomic.
+// node. The scheduler lock makes slot reservation and dequeue atomic.
 type segmentExecutionPool struct {
 	active, gpuActive int
 }

@@ -6,6 +6,8 @@ import (
 	qn "github.com/milvus-io/milvus/internal/querynodev2"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	qnviewquery "github.com/milvus-io/milvus/internal/querynodev2/viewquery"
+	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -19,8 +21,9 @@ func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentMana
 
 func (s *Server) registerQueryViewServers() {
 	node, _ := s.querynode.(*qn.QueryNode)
-	executor := qnviewquery.NewSegmentSQScheduler(paramtable.GetNodeID())
-	s.closeSegmentScheduler = executor.Close
+	scheduler := segmentscheduler.NewSegmentSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSegmentScheduler)
+	executor := qnviewquery.NewSegmentTaskExecutor(scheduler)
+	s.closeSegmentScheduler = scheduler.Close
 	queryViewHandler := registerQueryViewServers(s.grpcServer, &lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {

@@ -242,27 +242,41 @@ func (r *ReadRuntime) AcquireGrowingSegmentHandles(ctx context.Context, version 
 			}
 			return nil, merr.WrapErrServiceNotReadyMsg("query read schema is released")
 		}
-		handles[i] = &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, done: done}
+		pinned := &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, version: version, done: done}
+		pinned.refs.Store(1)
+		handles[i] = pinned
 	}
 	return handles, nil
 }
 
 type readSchemaHandle struct {
 	snview.GrowingSegmentHandle
-	schema *readSchema
-	done   func()
-	once   sync.Once
+	schema  *readSchema
+	version qviews.DataVersion
+	refs    atomic.Int64
+	done    func()
+	once    sync.Once
 }
 
 func (h *readSchemaHandle) Collection() *segcore.CCollection { return h.schema.collection }
-func (h *readSchemaHandle) Release() {
-	h.once.Do(func() {
+func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
+	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
+}
+
+// The scheduler calls Borrow while the submitting RPC still owns the handle.
+func (h *readSchemaHandle) Borrow() func() {
+	h.refs.Add(1)
+	return h.dropRef
+}
+
+func (h *readSchemaHandle) Release() { h.once.Do(h.dropRef) }
+
+func (h *readSchemaHandle) dropRef() {
+	if h.refs.Add(-1) == 0 {
 		h.GrowingSegmentHandle.Release()
 		h.schema.release()
-		if h.done != nil {
-			h.done()
-		}
-	})
+		h.done()
+	}
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
