@@ -34,7 +34,7 @@ def mixed_running_request_clients(token):
         yield tuple(clients)
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 def test_mixed_proxy_lists_and_cancels_only_supported_requests(mixed_running_request_clients):
     new, old = mixed_running_request_clients
     collection = f"running_requests_mixed_{uuid4().hex}"

@@ -10,13 +10,15 @@ import pytest
 from common.common_type import CaseLabel
 from milvus_client.running_requests_checkpoints import checkpoint_pod
 from milvus_client.running_requests_helpers import TOPK, management_records, search_collection
-from milvus_client.test_milvus_client_running_requests_checkpoint import checkpoint_clients as checkpoint_clients
+from milvus_client.running_requests_l3.test_milvus_client_running_requests_checkpoint import (
+    checkpoint_clients as checkpoint_clients,
+)
 from pymilvus import AnnSearchRequest, MilvusException, RRFRanker
 
 CHILD_GATE = "/tmp/milvus-rr19/t12"
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 def test_checkpoint_hybrid_cancel_stops_both_children(checkpoint_clients):
     proxy, app, _ = checkpoint_clients
     node = checkpoint_pod("querynode")

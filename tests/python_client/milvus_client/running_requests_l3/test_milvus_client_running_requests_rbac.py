@@ -16,7 +16,7 @@ from milvus_client.running_requests_helpers import (
 from pymilvus import MilvusClient, MilvusException
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize(
     ("can_list", "can_cancel"),
     [(False, False), (True, False), (False, True), (True, True)],

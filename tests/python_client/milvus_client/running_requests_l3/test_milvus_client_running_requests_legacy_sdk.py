@@ -14,7 +14,7 @@ from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import NQ, TOPK, search_collection
 from milvus_client.running_requests_helpers import management_clients as management_clients
 
-WORKER = Path(__file__).with_name("running_requests_legacy_worker.py")
+WORKER = Path(__file__).resolve().parents[1] / "running_requests_legacy_worker.py"
 
 
 @pytest.fixture(params=["python", "go"])
@@ -30,7 +30,7 @@ def legacy_sdk(request):
     return [executable], "2.6.5"
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("kind", ["Search", "HybridSearch", "Query"])
 def test_legacy_sdk_dql_and_rest_cancel(kind, legacy_sdk, management_clients, host, port, token, tmp_path):
     app, _ = management_clients

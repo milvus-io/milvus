@@ -20,7 +20,7 @@ from pymilvus import MilvusException
 WAIT_IDENTITY = re.compile(r"\[segmentID=(\d+)\].*\[spanID=([0-9a-f]+)\]")
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 def test_cancel_releases_querynode_segment_wait(management_clients):
     node = checkpoint_pod("querynode")
     app, operator = management_clients

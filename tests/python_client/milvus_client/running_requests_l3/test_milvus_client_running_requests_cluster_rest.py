@@ -10,12 +10,12 @@ import pytest
 import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import DIM, TOPK, search_collection
-from milvus_client.test_milvus_client_running_requests_cluster import (
+from milvus_client.running_requests_l3.test_milvus_client_running_requests_cluster import (
     running_request_proxy_clients as running_request_proxy_clients,
 )
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize(
     ("kind", "batch"),
     [("Search", False), ("Query", False), ("HybridSearch", False), ("Search", True)],

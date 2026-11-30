@@ -26,7 +26,7 @@ def checkpoint_clients(token):
         app.close()
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("state", ["Queued", "Running"])
 @pytest.mark.parametrize("transport", ["python", "rest"])
 def test_checkpoint_cancel_and_repeat_while_request_exit_is_held(state, transport, checkpoint_clients, token):
@@ -86,7 +86,7 @@ def test_checkpoint_cancel_and_repeat_while_request_exit_is_held(state, transpor
         assert cancel(request_id) == ([], [request_id], [])
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("path", ["requery", "search_by_id", "retry"])
 def test_checkpoint_cancel_preserves_request_identity_across_internal_tasks(path, checkpoint_clients):
     pod, app, _ = checkpoint_clients

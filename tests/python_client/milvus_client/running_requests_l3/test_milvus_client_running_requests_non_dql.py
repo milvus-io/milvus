@@ -12,7 +12,9 @@ import pytest
 import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import DIM
-from milvus_client.test_milvus_client_running_requests_checkpoint import checkpoint_clients as checkpoint_clients
+from milvus_client.running_requests_l3.test_milvus_client_running_requests_checkpoint import (
+    checkpoint_clients as checkpoint_clients,
+)
 from pymilvus import DataType
 
 ACCESS_LINE = re.compile(
@@ -22,7 +24,7 @@ ACCESS_LINE = re.compile(
 )
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("operation", ["Insert", "CreateIndex"])
 @pytest.mark.parametrize("transport", ["python", "rest"])
 def test_running_request_list_excludes_inflight_non_dql(operation, transport, checkpoint_clients, token):

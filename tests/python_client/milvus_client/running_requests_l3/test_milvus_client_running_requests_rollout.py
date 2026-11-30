@@ -29,7 +29,7 @@ def running_request_upgrade_plan():
     return plan
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 def test_running_requests_through_forward_rollout_and_proxy_restart(running_request_upgrade_plan, token):
     plan = running_request_upgrade_plan
     collection = f"running_requests_upgrade_{uuid4().hex}"

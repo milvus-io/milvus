@@ -26,7 +26,7 @@ def running_requests_old_server(token):
         app.close()
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("action", ["list", "cancel"])
 def test_new_pymilvus_reports_unimplemented_management_on_old_server(action, running_requests_old_server):
     app, _ = running_requests_old_server
@@ -41,7 +41,7 @@ def test_new_pymilvus_reports_unimplemented_management_on_old_server(action, run
     assert isinstance(app.list_collections(timeout=10), list)
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("action", ["list", "cancel"])
 def test_rest_management_route_absent_on_old_server(action, running_requests_old_server, token):
     _, uri = running_requests_old_server
@@ -77,7 +77,7 @@ def old_server_dql_data(request, running_requests_old_server):
     return collection, vectors
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("kind", ["Search", "HybridSearch", "Query"])
 def test_new_pymilvus_and_rest_preserve_dql_on_old_server(
     kind, running_requests_old_server, old_server_dql_data, token

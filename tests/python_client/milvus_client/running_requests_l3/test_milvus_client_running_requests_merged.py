@@ -17,7 +17,7 @@ from pymilvus import MilvusException
 GROUP_GATE = "/tmp/milvus-rr19/t10"
 
 
-@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize(("member", "phase"), [("leader", "queued"), ("member", "executing")])
 def test_cancel_selected_legacy_search_group_member(member, phase, management_clients):
     if environ.get("RR_QUERY_PATH") != "legacy":

@@ -41,7 +41,7 @@ def running_request_proxy_clients(token):
         yield tuple(clients)
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 def test_list_and_cancel_search_across_proxies(running_request_proxy_clients):
     target_client, control_client, operator = running_request_proxy_clients
     collection = f"running_requests_cross_proxy_{uuid4().hex}"
@@ -130,7 +130,7 @@ def test_list_and_cancel_search_across_proxies(running_request_proxy_clients):
         assert all(row.request_id != target_row.request_id for row in remaining.requests)
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("entry", [0, 1], ids=["proxy-a", "proxy-b"])
 def test_batch_cancel_targets_on_both_proxies(running_request_proxy_clients, entry):
     app_a, _, app_b = running_request_proxy_clients

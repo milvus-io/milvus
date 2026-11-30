@@ -18,13 +18,13 @@ from milvus_client.running_requests_helpers import (
     search_for_management,
     wait_for_requests,
 )
-from milvus_client.test_milvus_client_running_requests_cluster import (
+from milvus_client.running_requests_l3.test_milvus_client_running_requests_cluster import (
     running_request_proxy_clients as running_request_proxy_clients,
 )
 from pymilvus import MilvusException
 
 
-@pytest.mark.tags(CaseLabel.ClusterOnly)
+@pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("transport", ["python", "rest"])
 def test_partial_list_and_batch_cancel_when_one_proxy_management_rpc_fails(
     transport, running_request_proxy_clients, token
