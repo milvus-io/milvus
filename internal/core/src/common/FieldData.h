@@ -381,8 +381,7 @@ class FieldDataSparseVectorImpl
                                        int64_t total_num_rows = 0)
         : FieldDataVectorImpl<knowhere::sparse::SparseRow<SparseValueType>,
                               true>(
-              /*dim=*/1, data_type, nullable, total_num_rows),
-          vec_dim_(0) {
+              /*dim=*/1, data_type, nullable, total_num_rows) {
         AssertInfo(data_type == DataType::VECTOR_SPARSE_U32_F32,
                    "invalid data type for sparse vector");
     }
@@ -412,27 +411,20 @@ class FieldDataSparseVectorImpl
 
     void
     FillFieldData(const void* source, ssize_t element_count) override {
-        if (element_count == 0) {
-            return;
+        if (nullable_) {
+            Base::FillFieldData(source, nullptr, element_count, 0);
+        } else {
+            FieldDataImpl::FillFieldData(source, element_count);
         }
-
-        std::lock_guard lck(tell_mutex_);
-        if (length_ + element_count > get_num_rows()) {
-            FieldDataImpl::resize_field_data(length_ + element_count);
-        }
-        auto ptr =
-            static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
-                source);
-        for (int64_t i = 0; i < element_count; ++i) {
-            auto& row = ptr[i];
-            vec_dim_ = std::max(vec_dim_, row.dim());
-        }
-        std::copy_n(ptr, element_count, data_.data() + length_);
-        length_ += element_count;
     }
 
     void
     FillFieldData(const std::shared_ptr<arrow::BinaryArray>& array) override {
+        if (nullable_) {
+            FieldDataImpl::FillFieldData(
+                std::static_pointer_cast<arrow::Array>(array));
+            return;
+        }
         auto n = array->length();
         if (n == 0) {
             return;
@@ -447,18 +439,22 @@ class FieldDataSparseVectorImpl
             auto view = array->GetView(i);
             auto& row = data_[length_ + i];
             row = CopyAndWrapSparseRow(view.data(), view.size());
-            vec_dim_ = std::max(vec_dim_, row.dim());
         }
         length_ += n;
     }
 
     int64_t
     Dim() const {
-        return vec_dim_;
+        std::shared_lock lck(tell_mutex_);
+        std::shared_lock rows_lck(num_rows_mutex_);
+        // Nullable vectors store only valid rows in the physical buffer.
+        const auto count = nullable_ ? valid_count_ : length_;
+        int64_t dim = 0;
+        for (size_t i = 0; i < count; ++i) {
+            dim = std::max(dim, data_[i].dim());
+        }
+        return dim;
     }
-
- private:
-    int64_t vec_dim_ = 0;
 };
 
 template <>

@@ -289,6 +289,11 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
                 DataType::VECTOR_SPARSE_U32_F32, DataType::NONE, true, 1, 3);
             data->FillFieldData(std::make_shared<arrow::ChunkedArray>(arrays));
             EXPECT_EQ(data->get_num_rows(), 3);
+            EXPECT_EQ(data->get_valid_rows(), 2);
+            EXPECT_EQ(
+                std::static_pointer_cast<FieldData<SparseFloatVector>>(data)
+                    ->Dim(),
+                18);
             // Existing encoded sparse columns remain a zero-copy pass-through.
             EXPECT_EQ(storage::NormalizeExternalArrow(binary, meta), binary);
         }
@@ -298,6 +303,11 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
         auto view = boundary->GetView(0);
         auto sparse = CopyAndWrapSparseRow(view.data(), view.size());
         EXPECT_EQ(sparse.dim(), 4294967295LL);
+        FieldData<SparseFloatVector> all_valid(DataType::VECTOR_SPARSE_U32_F32,
+                                               true);
+        all_valid.FillFieldData(boundary);
+        EXPECT_EQ(all_valid.get_valid_rows(), 1);
+        EXPECT_EQ(all_valid.Dim(), 4294967295LL);
     }
 }
 
