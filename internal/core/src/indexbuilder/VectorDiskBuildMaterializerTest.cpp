@@ -27,7 +27,6 @@
 #include "common/FieldData.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
-#include "indexbuilder/test_utils/DiskRawInputTestUtils.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -142,30 +141,6 @@ TEST_F(VectorDiskBuildMaterializerTest, DefaultInputStreamsEachBatchToFile) {
     }
     materializer.FinishPrimary();
     EXPECT_NO_THROW(std::move(materializer).Build());
-}
-
-TEST_F(VectorDiskBuildMaterializerTest,
-       SparseHeaderKeepsLargestBatchDimension) {
-    const auto type = DataType::VECTOR_SPARSE_U32_F32;
-    auto materializer = test::CaptureDiskInput(files_->Path(), type, 0, 4);
-    for (const uint32_t batch_dim : {17U, 4097U, 33U, 0U}) {
-        knowhere::sparse::SparseRow<float> row(batch_dim == 0 ? 0 : 1);
-        if (batch_dim != 0) {
-            row.set_at(0, batch_dim - 1, 1.0f);
-        }
-        FieldDataPtr batch =
-            std::make_shared<FieldData<SparseFloatVector>>(type);
-        batch->FillFieldData(&row, 1);
-        materializer.Add(batch);
-    }
-    materializer.FinishPrimary();
-    std::move(materializer).Build();
-    std::ifstream raw(files_->Path() + "/captured.raw", std::ios::binary);
-    std::array<uint32_t, 2> header{};
-    ASSERT_TRUE(
-        raw.read(reinterpret_cast<char*>(header.data()), sizeof(header)));
-    EXPECT_EQ(header[0], 4U);
-    EXPECT_EQ(header[1], 4097U);
 }
 
 TEST_F(VectorDiskBuildMaterializerTest, OptedInInputRemainsResident) {

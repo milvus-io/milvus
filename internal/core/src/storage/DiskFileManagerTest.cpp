@@ -68,7 +68,6 @@
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
-#include "indexbuilder/test_utils/DiskRawInputTestUtils.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/operands.h"
@@ -1251,7 +1250,45 @@ TEST_F(DiskAnnFileManagerTest, CacheOptFieldToDiskOnlyOneCategory) {
     }
 }
 
-TEST_F(DiskAnnFileManagerTest, NullableVectorDiskInput) {
+TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
+    const auto type = DataType::VECTOR_SPARSE_U32_F32;
+    FieldDataMeta field_meta = {1, 2, 3, 100};
+    IndexMeta index_meta = {3, 100, 1000, 1, "test", "sparse", type, 0};
+    DiskFileManagerImpl manager(
+        storage::FileManagerContext(field_meta, index_meta, cm_, fs_));
+    std::vector<std::string> paths;
+    for (const uint32_t batch_dim : {17U, 4097U, 33U, 0U}) {
+        knowhere::sparse::SparseRow<float> row(batch_dim == 0 ? 0 : 1);
+        if (batch_dim != 0) {
+            row.set_at(0, batch_dim - 1, 1.0f);
+        }
+        auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
+        data->FillFieldData(&row, 1);
+        auto payload_reader = std::make_shared<storage::PayloadReader>(data);
+        storage::InsertData insert(payload_reader);
+        insert.SetFieldDataMeta(field_meta);
+        insert.SetTimestamps(0, 100);
+        auto bytes = insert.Serialize(storage::StorageType::Remote);
+        paths.push_back(TestLocalPath + "diskann/sparse_batches/" +
+                        std::to_string(paths.size()));
+        cm_->Write(paths.back(), bytes.data(), bytes.size());
+    }
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = paths;
+    const auto local_path =
+        manager.CacheRawDataToDisk<knowhere::sparse_u32_f32>(config);
+    auto local = LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    uint32_t header[2] = {};
+    local->Read(local_path, 0, header, sizeof(header));
+    EXPECT_EQ(header[0], paths.size());
+    EXPECT_EQ(header[1], 4097U);
+    local->Remove(local_path);
+    for (const auto& path : paths) {
+        cm_->Remove(path);
+    }
+}
+
+TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNullableVector) {
     const int64_t collection_id = 1;
     const int64_t partition_id = 2;
     const int64_t segment_id = 3;
@@ -1366,18 +1403,19 @@ TEST_F(DiskAnnFileManagerTest, NullableVectorDiskInput) {
                        serialized_data.data(),
                        serialized_data.size());
 
-            int64_t file_size = cm_->Size(insert_file_path);
-            std::vector<uint8_t> buffer(file_size);
-            cm_->Read(insert_file_path, buffer.data(), file_size);
-
-            std::shared_ptr<uint8_t[]> serialized_data_ptr(buffer.data(),
-                                                           [&](uint8_t*) {});
-            auto new_insert_data = storage::DeserializeFileData(
-                serialized_data_ptr, buffer.size());
-            ASSERT_EQ(new_insert_data->GetCodecType(), storage::InsertDataType);
-
-            auto new_payload = new_insert_data->GetFieldData();
             if (vec_type.is_sparse) {
+                int64_t file_size = cm_->Size(insert_file_path);
+                std::vector<uint8_t> buffer(file_size);
+                cm_->Read(insert_file_path, buffer.data(), file_size);
+
+                std::shared_ptr<uint8_t[]> serialized_data_ptr(
+                    buffer.data(), [&](uint8_t*) {});
+                auto new_insert_data = storage::DeserializeFileData(
+                    serialized_data_ptr, buffer.size());
+                ASSERT_EQ(new_insert_data->GetCodecType(),
+                          storage::InsertDataType);
+
+                auto new_payload = new_insert_data->GetFieldData();
                 ASSERT_TRUE(new_payload->get_data_type() ==
                             DataType::VECTOR_SPARSE_U32_F32);
                 ASSERT_EQ(new_payload->get_num_rows(), num_rows)
@@ -1420,23 +1458,56 @@ TEST_F(DiskAnnFileManagerTest, NullableVectorDiskInput) {
                     }
                 }
             } else {
-                auto staging =
-                    LocalDirectory::CreateOwned(TestLocalPath,
-                                                "disk_nullable_XXXXXX",
-                                                "nullable vector test");
-                auto materializer = indexbuilder::test::CaptureDiskInput(
-                    staging->Path(), vec_type.data_type, dim, num_rows, true);
-                materializer.Add(new_payload);
-                materializer.FinishPrimary();
-                EXPECT_EQ(materializer.RequiresEngineBuild(), valid_count != 0);
-                std::move(materializer).Build();
-                std::ifstream raw(staging->Path() + "/captured.raw",
-                                  std::ios::binary);
-                uint32_t read_num_rows = 0, read_dim = 0;
-                ASSERT_TRUE(raw.read(reinterpret_cast<char*>(&read_num_rows),
-                                     sizeof(read_num_rows)));
-                ASSERT_TRUE(raw.read(reinterpret_cast<char*>(&read_dim),
-                                     sizeof(read_dim)));
+                IndexMeta index_meta = {segment_id,
+                                        field_id,
+                                        1000,
+                                        1,
+                                        "test",
+                                        "vec_field",
+                                        vec_type.data_type,
+                                        dim};
+                auto file_manager = std::make_shared<DiskFileManagerImpl>(
+                    storage::FileManagerContext(
+                        field_data_meta, index_meta, cm_, fs_));
+
+                milvus::Config config;
+                config[INSERT_FILES_KEY] =
+                    std::vector<std::string>{insert_file_path};
+
+                std::string local_data_path;
+                if (vec_type.data_type == DataType::VECTOR_FLOAT) {
+                    local_data_path =
+                        file_manager->CacheRawDataToDisk<float>(config);
+                } else if (vec_type.data_type == DataType::VECTOR_INT8) {
+                    local_data_path =
+                        file_manager->CacheRawDataToDisk<int8_t>(config);
+                } else if (vec_type.data_type == DataType::VECTOR_FLOAT16) {
+                    local_data_path =
+                        file_manager->CacheRawDataToDisk<knowhere::fp16>(
+                            config);
+                } else if (vec_type.data_type == DataType::VECTOR_BFLOAT16) {
+                    local_data_path =
+                        file_manager->CacheRawDataToDisk<knowhere::bf16>(
+                            config);
+                } else if (vec_type.data_type == DataType::VECTOR_BINARY) {
+                    local_data_path =
+                        file_manager->CacheRawDataToDisk<uint8_t>(config);
+                }
+
+                ASSERT_FALSE(local_data_path.empty())
+                    << "Failed for " << vec_type.type_name
+                    << " with null_percent=" << null_percent;
+
+                auto local_chunk_manager =
+                    LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+                uint32_t read_num_rows = 0;
+                uint32_t read_dim = 0;
+                local_chunk_manager->Read(
+                    local_data_path, 0, &read_num_rows, sizeof(read_num_rows));
+                local_chunk_manager->Read(local_data_path,
+                                          sizeof(read_num_rows),
+                                          &read_dim,
+                                          sizeof(read_dim));
 
                 EXPECT_EQ(read_num_rows, valid_count)
                     << "Mismatch for " << vec_type.type_name
@@ -1449,10 +1520,11 @@ TEST_F(DiskAnnFileManagerTest, NullableVectorDiskInput) {
                         : (dim * vec_type.element_size);
                 auto data_size = read_num_rows * bytes_per_vector;
                 std::vector<uint8_t> buffer(data_size);
-                if (data_size > 0) {
-                    ASSERT_TRUE(raw.read(reinterpret_cast<char*>(buffer.data()),
-                                         data_size));
-                }
+                local_chunk_manager->Read(
+                    local_data_path,
+                    sizeof(read_num_rows) + sizeof(read_dim),
+                    buffer.data(),
+                    data_size);
 
                 EXPECT_EQ(buffer.size(), vec_data.size())
                     << "Data size mismatch for " << vec_type.type_name;
@@ -1463,6 +1535,8 @@ TEST_F(DiskAnnFileManagerTest, NullableVectorDiskInput) {
                         << vec_type.type_name
                         << " with null_percent=" << null_percent;
                 }
+
+                local_chunk_manager->Remove(local_data_path);
             }
 
             cm_->Remove(insert_file_path);
@@ -1747,41 +1821,104 @@ TEST_F(DiskAnnFileManagerTest, FileCleanup) {
     EXPECT_FALSE(local_chunk_manager->Exist(local_json_stats_file_path));
 }
 
-TEST_F(DiskAnnFileManagerTest, DiskBuildInputValidityFile) {
-    constexpr int64_t rows = 9;
-    constexpr int64_t dim = 2;
-    std::vector<float> values(rows * dim, 1.0f);
-    const std::vector<uint8_t> bitmap{0x55, 0x01};
-    for (const bool nullable : {false, true}) {
-        auto staging = LocalDirectory::CreateOwned(
-            TestLocalPath, "disk_validity_XXXXXX", "validity test");
-        auto materializer = indexbuilder::test::CaptureDiskInput(
-            staging->Path(), DataType::VECTOR_FLOAT, dim, rows, nullable);
-        FieldDataPtr batch =
-            std::make_shared<milvus::FieldData<milvus::FloatVector>>(
-                dim, DataType::VECTOR_FLOAT, nullable);
-        if (nullable) {
-            batch->FillFieldData(values.data(), bitmap.data(), rows, 0);
-        } else {
-            batch->FillFieldData(values.data(), rows);
-        }
-        materializer.Add(batch);
-        materializer.FinishPrimary();
-        std::move(materializer).Build();
-        const auto valid_path = staging->Path() + "/captured.raw.valid";
-        ASSERT_EQ(std::filesystem::exists(valid_path), nullable);
-        if (nullable) {
-            std::ifstream in(valid_path, std::ios::binary);
-            uint64_t count = 0;
-            std::vector<uint8_t> actual(bitmap.size());
-            ASSERT_TRUE(
-                in.read(reinterpret_cast<char*>(&count), sizeof(count)));
-            ASSERT_TRUE(
-                in.read(reinterpret_cast<char*>(actual.data()), actual.size()));
-            EXPECT_EQ(count, rows);
-            EXPECT_EQ(actual, bitmap);
-        }
+TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskValidDataFile) {
+    const int64_t collection_id = 1;
+    const int64_t partition_id = 2;
+    const int64_t segment_id = 3;
+    const int64_t field_id = 100;
+    const int64_t dim = 128;
+    const int64_t num_rows = 100;
+    const int64_t null_percent = 20;  // 20% null
+    const int64_t valid_count = num_rows * (100 - null_percent) / 100;
+
+    std::vector<uint8_t> valid_data((num_rows + 7) / 8, 0);
+    for (int64_t i = 0; i < valid_count; ++i) {
+        valid_data[i >> 3] |= (1 << (i & 0x07));
     }
+
+    std::vector<float> vec_data(valid_count * dim);
+    for (size_t i = 0; i < vec_data.size(); ++i) {
+        vec_data[i] = static_cast<float>(i % 100);
+    }
+
+    auto field_data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, true, dim);
+    auto field_data_impl =
+        std::dynamic_pointer_cast<milvus::FieldData<milvus::FloatVector>>(
+            field_data);
+    field_data_impl->FillFieldData(
+        vec_data.data(), valid_data.data(), num_rows, 0);
+
+    ASSERT_EQ(field_data->get_num_rows(), num_rows);
+    ASSERT_EQ(field_data->get_valid_rows(), valid_count);
+    ASSERT_TRUE(field_data->IsNullable());
+
+    auto payload_reader =
+        std::make_shared<milvus::storage::PayloadReader>(field_data);
+    storage::InsertData insert_data(payload_reader);
+    FieldDataMeta field_data_meta = {
+        collection_id, partition_id, segment_id, field_id};
+    field_data_meta.field_schema.set_nullable(true);
+    insert_data.SetFieldDataMeta(field_data_meta);
+    insert_data.SetTimestamps(0, 100);
+
+    auto serialized_data = insert_data.Serialize(storage::StorageType::Remote);
+
+    std::string insert_file_path = TestLocalPath + "diskann/valid_data_test";
+    boost::filesystem::remove_all(insert_file_path);
+    cm_->Write(
+        insert_file_path, serialized_data.data(), serialized_data.size());
+
+    IndexMeta index_meta = {segment_id,
+                            field_id,
+                            1000,
+                            1,
+                            "test",
+                            "vec_field",
+                            DataType::VECTOR_FLOAT,
+                            dim};
+    auto file_manager = std::make_shared<DiskFileManagerImpl>(
+        storage::FileManagerContext(field_data_meta, index_meta, cm_, fs_));
+
+    std::string valid_data_path =
+        TestLocalPath + "diskann/valid_data_test_output";
+    boost::filesystem::remove_all(valid_data_path);
+
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = std::vector<std::string>{insert_file_path};
+    config[index::VALID_DATA_PATH_KEY] = valid_data_path;
+
+    auto local_data_path = file_manager->CacheRawDataToDisk<float>(config);
+    ASSERT_FALSE(local_data_path.empty());
+
+    auto local_chunk_manager =
+        LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+
+    ASSERT_TRUE(local_chunk_manager->Exist(valid_data_path))
+        << "valid_data file should be created for nullable field";
+
+    uint64_t read_total_num_rows = 0;
+    local_chunk_manager->Read(
+        valid_data_path, 0, &read_total_num_rows, sizeof(uint64_t));
+    EXPECT_EQ(read_total_num_rows, num_rows)
+        << "total_num_rows should match original num_rows";
+
+    size_t bitmap_size = (num_rows + 7) / 8;
+    std::vector<uint8_t> read_bitmap(bitmap_size);
+    local_chunk_manager->Read(
+        valid_data_path, sizeof(uint64_t), read_bitmap.data(), bitmap_size);
+
+    // Verify bitmap content
+    for (int64_t i = 0; i < num_rows; ++i) {
+        bool expected_valid = (i < valid_count);
+        bool actual_valid = (read_bitmap[i / 8] >> (i % 8)) & 1;
+        EXPECT_EQ(actual_valid, expected_valid)
+            << "Validity mismatch at row " << i;
+    }
+
+    local_chunk_manager->Remove(local_data_path);
+    local_chunk_manager->Remove(valid_data_path);
+    cm_->Remove(insert_file_path);
 }
 
 TEST_F(DiskAnnFileManagerTest, BuildAllNullNullableDiskVectorIndexFromDataset) {
@@ -2213,6 +2350,73 @@ TEST_F(DiskAnnFileManagerTest, BuildAllValidEmptyEmbListDiskIndexFromBinlog) {
     for (const auto& file : files) {
         cm_->Remove(file);
     }
+    cm_->Remove(insert_file_path);
+}
+
+TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNoValidDataForNonNullable) {
+    const int64_t collection_id = 1;
+    const int64_t partition_id = 2;
+    const int64_t segment_id = 3;
+    const int64_t field_id = 100;
+    const int64_t dim = 128;
+    const int64_t num_rows = 100;
+
+    std::vector<float> vec_data(num_rows * dim);
+    for (size_t i = 0; i < vec_data.size(); ++i) {
+        vec_data[i] = static_cast<float>(i % 100);
+    }
+
+    auto field_data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim);
+    field_data->FillFieldData(vec_data.data(), num_rows);
+
+    ASSERT_EQ(field_data->get_num_rows(), num_rows);
+    ASSERT_FALSE(field_data->IsNullable());
+
+    auto payload_reader =
+        std::make_shared<milvus::storage::PayloadReader>(field_data);
+    storage::InsertData insert_data(payload_reader);
+    FieldDataMeta field_data_meta = {
+        collection_id, partition_id, segment_id, field_id};
+    insert_data.SetFieldDataMeta(field_data_meta);
+    insert_data.SetTimestamps(0, 100);
+
+    auto serialized_data = insert_data.Serialize(storage::StorageType::Remote);
+
+    std::string insert_file_path = TestLocalPath + "diskann/non_nullable_test";
+    boost::filesystem::remove_all(insert_file_path);
+    cm_->Write(
+        insert_file_path, serialized_data.data(), serialized_data.size());
+
+    IndexMeta index_meta = {segment_id,
+                            field_id,
+                            1000,
+                            1,
+                            "test",
+                            "vec_field",
+                            DataType::VECTOR_FLOAT,
+                            dim};
+    auto file_manager = std::make_shared<DiskFileManagerImpl>(
+        storage::FileManagerContext(field_data_meta, index_meta, cm_, fs_));
+
+    std::string valid_data_path =
+        TestLocalPath + "diskann/non_nullable_valid_data";
+    boost::filesystem::remove_all(valid_data_path);
+
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = std::vector<std::string>{insert_file_path};
+    config[index::VALID_DATA_PATH_KEY] = valid_data_path;
+
+    auto local_data_path = file_manager->CacheRawDataToDisk<float>(config);
+    ASSERT_FALSE(local_data_path.empty());
+
+    auto local_chunk_manager =
+        LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+
+    EXPECT_FALSE(local_chunk_manager->Exist(valid_data_path))
+        << "valid_data file should NOT be created for non-nullable field";
+
+    local_chunk_manager->Remove(local_data_path);
     cm_->Remove(insert_file_path);
 }
 

@@ -38,7 +38,6 @@
 #include "index/Meta.h"
 #include "index/IndexTypeAdapter.h"
 #include "indexbuilder/BuildSession.h"
-#include "indexbuilder/test_utils/DiskRawInputTestUtils.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/expected.h"
 #include "milvus-storage/common/config.h"
@@ -47,6 +46,7 @@
 #include "segcore/Collection.h"
 #include "storage/BinlogReader.h"
 #include "storage/ChunkManager.h"
+#include "storage/DiskFileManagerImpl.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/FileManager.h"
@@ -364,6 +364,37 @@ TEST_F(StorageV2IndexRawDataTest, TestGetRawData) {
     }
 
     {
+        // test disk file manager
+        auto float_field = schema->get_field_id(FieldName("float"));
+
+        milvus::Config config;
+        config["index_type"] = milvus::index::INVERTED_INDEX_TYPE;
+        config[SEGMENT_INSERT_FILES_KEY] =
+            std::vector<std::vector<std::string>>{{paths[0]}, {paths[1]}};
+        config[STORAGE_VERSION_KEY] = STORAGE_V2;
+        config[DATA_TYPE_KEY] = milvus::DataType::FLOAT;
+        config[DIM_KEY] = 0;
+
+        IndexMeta index_meta = {segment_id,
+                                float_field.get(),
+                                index_build_id,
+                                index_version,
+                                "opt_fields",
+                                "field_name",
+                                milvus::DataType::VECTOR_FLOAT,
+                                1};
+        FieldDataMeta field_data_meta = {
+            collection_id, partition_id, segment_id, float_field.get()};
+        auto file_manager =
+            std::make_shared<milvus::storage::DiskFileManagerImpl>(
+                storage::FileManagerContext(
+                    field_data_meta, index_meta, cm_, fs_));
+        auto res = file_manager->CacheRawDataToDisk<float>(config);
+        ASSERT_EQ(res,
+                  file_manager->GetLocalRawDataObjectPrefix() + "raw_data");
+    }
+
+    {
         // test scalar index sort
         auto int32_field = schema->get_field_id(FieldName("int32"));
         milvus::Config config;
@@ -480,8 +511,33 @@ TEST_F(StorageV2IndexRawDataTest, TestGetRawData) {
         }
     }
 }
+// End-to-end coverage for the raw-data spill used by disk index build:
+// manifest -> CacheRawDataToDisk -> local file, asserting the on-disk
+// header and payload against the source data. The pre-existing
+// TestGetRawData above is skipped, which left this path — the one that
+// downloads and writes tens of GB per build — without any effective test.
+// A regression that changed this path's file-creation semantics shipped
+// unnoticed because of that gap; this case reproduces it in one run.
+class CacheRawDataToDiskTest : public ::testing::Test {
+ protected:
+    void
+    SetUp() override {
+        auto storage_config = gen_local_storage_config(path_);
+        fs_ = storage::InitArrowFileSystem(storage_config);
+        cm_ = storage::CreateChunkManager(storage_config);
+    }
 
-TEST_F(StorageV2IndexRawDataTest, ManifestRoundTripHeaderAndPayload) {
+    storage::ChunkManagerPtr cm_;
+    milvus_storage::ArrowFileSystemPtr fs_;
+    std::string path_ = TestLocalPath;
+    int64_t collection_id = 1;
+    int64_t partition_id = 2;
+    int64_t segment_id = 3;
+    int64_t index_build_id = 4101;
+    int64_t index_version = 4101;
+};
+
+TEST_F(CacheRawDataToDiskTest, ManifestRoundTripHeaderAndPayload) {
     constexpr int64_t kDim = 16;
     constexpr int64_t kPerBatch = 500;
     constexpr int64_t kNumBatch = 3;
@@ -519,10 +575,7 @@ TEST_F(StorageV2IndexRawDataTest, ManifestRoundTripHeaderAndPayload) {
     ASSERT_TRUE(read_rows.has_value());
     EXPECT_EQ(*read_rows, total_rows);
 
-    auto staging = LocalDirectory::CreateOwned(
-        path_, "disk_manifest_XXXXXX", "manifest test");
-    auto materializer = indexbuilder::test::CaptureDiskInput(
-        staging->Path(), DataType::VECTOR_FLOAT, kDim, total_rows);
+    std::vector<uint8_t> visited;
     auto outcome = VisitFieldDataFromManifest(
         data.ManifestPathJson(),
         ctx.loon_ffi_properties,
@@ -532,14 +585,32 @@ TEST_F(StorageV2IndexRawDataTest, ManifestRoundTripHeaderAndPayload) {
         DataType::NONE,
         std::nullopt,
         [&](FieldDataPtr field_data) {
-            materializer.Add(field_data);
+            const auto* begin = static_cast<const uint8_t*>(field_data->Data());
+            visited.insert(
+                visited.end(),
+                begin,
+                begin + field_data->get_num_rows() * kDim * sizeof(float));
             return VisitControl::Continue;
         },
         kStreamingInflightBytes);
     EXPECT_EQ(outcome, VisitOutcome::Exhausted);
-    materializer.FinishPrimary();
-    std::move(materializer).Build();
-    const auto local_path = staging->Path() + "/captured.raw";
+    EXPECT_EQ(visited, resident);
+
+    milvus::Config config;
+    config[STORAGE_VERSION_KEY] = STORAGE_V3;
+    config[SEGMENT_MANIFEST_KEY] = data.ManifestPathJson();
+    config[DATA_TYPE_KEY] = DataType::VECTOR_FLOAT;
+    config[ELEMENT_TYPE_KEY] = DataType::NONE;
+    config[DIM_KEY] = kDim;
+    config[INDEX_NUM_ROWS_KEY] = total_rows;
+    config[SEGMENT_INSERT_FILES_KEY] =
+        std::vector<std::vector<std::string>>{{}};
+
+    auto file_manager =
+        std::make_shared<milvus::storage::DiskFileManagerImpl>(ctx);
+    auto local_path = file_manager->CacheRawDataToDisk<float>(config);
+    ASSERT_EQ(local_path,
+              file_manager->GetLocalRawDataObjectPrefix() + "raw_data");
 
     // The file must exist and be exactly header + payload; a wrong size
     // means the header reservation or the tail handling is broken.
@@ -577,7 +648,7 @@ TEST_F(StorageV2IndexRawDataTest, ManifestRoundTripHeaderAndPayload) {
 // (Input). The message is asserted as well: the sibling data-type checks in
 // the same function are also UnexpectedError, so the code alone would not
 // prove which check fired.
-TEST_F(StorageV2IndexRawDataTest, PaginationParamsAreInternalNotInput) {
+TEST_F(CacheRawDataToDiskTest, PaginationParamsAreInternalNotInput) {
     auto field_meta = gen_field_meta(collection_id,
                                      partition_id,
                                      segment_id,

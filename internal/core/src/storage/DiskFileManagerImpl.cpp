@@ -45,11 +45,14 @@
 #include "common/FieldDataInterface.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
+#include "common/VectorArray.h"
+#include "common/VectorTrait.h"
 #include "filemanager/FileManager.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
+#include "knowhere/sparse_utils.h"
 #include "log/Log.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "nlohmann/json.hpp"
@@ -633,6 +636,580 @@ DiskFileManagerImpl::CacheJsonStatsMetaToDisk(
     return local_file;
 }
 
+template <typename DataType>
+std::string
+DiskFileManagerImpl::CacheRawDataToDisk(const Config& config) {
+    auto raw_data_lease =
+        AcquireLocalDirWriteLease(GetLocalRawDataObjectPrefix());
+    std::optional<LocalDirWriteLease> valid_data_lease;
+    if (index::GetValueFromConfig<std::string>(config,
+                                               index::VALID_DATA_PATH_KEY)
+            .has_value()) {
+        valid_data_lease.emplace(
+            AcquireLocalDirWriteLease(GetLocalIndexObjectPrefix()));
+    }
+
+    auto storage_version =
+        index::GetValueFromConfig<int64_t>(config, STORAGE_VERSION_KEY)
+            .value_or(0);
+    if (storage_version == STORAGE_V2 || storage_version == STORAGE_V3) {
+        return cache_raw_data_to_disk_storage_v2<DataType>(config);
+    }
+    return cache_raw_data_to_disk_internal<DataType>(config);
+}
+
+template <typename DataType>
+std::string
+DiskFileManagerImpl::cache_raw_data_to_disk_internal(const Config& config) {
+    auto insert_files = index::GetValueFromConfig<std::vector<std::string>>(
+        config, INSERT_FILES_KEY);
+    AssertInfo(insert_files.has_value(),
+               "insert file paths is empty when build index");
+    auto& remote_files = insert_files.value();
+    SortByPath(remote_files);
+
+    auto local_chunk_manager =
+        LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    std::string local_data_path;
+    bool file_created = false;
+
+    // Check if we're dealing with embedding list (VECTOR_ARRAY)
+    auto is_embedding_list =
+        index::GetValueFromConfig<bool>(config, index::EMB_LIST);
+    bool is_vector_array = is_embedding_list.value_or(false);
+    std::vector<size_t> offsets;
+    if (is_vector_array) {
+        offsets.push_back(0);  // Initialize with 0 for cumulative offsets
+    }
+
+    auto valid_data_path = index::GetValueFromConfig<std::string>(
+        config, index::VALID_DATA_PATH_KEY);
+    std::vector<uint8_t> valid_bitmap;
+    uint64_t total_num_rows = 0;
+    bool nullable = false;
+
+    // get batch raw data from s3 and write batch data to disk file
+    // TODO: load and write of different batches at the same time
+    std::vector<std::string> batch_files;
+
+    // file format
+    // num_rows(uint32) | dim(uint32) | index_data ([]uint8_t)
+    uint32_t num_rows = 0;
+    uint32_t dim = 0;
+    int64_t write_offset = sizeof(num_rows) + sizeof(dim);
+
+    auto FetchRawData = [&]() {
+        auto field_datas = GetObjectData(rcm_.get(), batch_files);
+        storage::ProcessFuturesInOrder(
+            field_datas, [&](std::unique_ptr<DataCodec> codec) {
+                auto field_data = codec->GetFieldData();
+                num_rows += uint32_t(field_data->get_valid_rows());
+
+                if (valid_data_path.has_value() && field_data->IsNullable()) {
+                    nullable = true;
+                    auto rows = field_data->get_num_rows();
+                    if (rows > 0) {
+                        auto new_size = (total_num_rows + rows + 7) / 8;
+                        if (new_size >
+                            static_cast<int64_t>(valid_bitmap.size())) {
+                            valid_bitmap.resize(new_size, 0);
+                        }
+                        for (int64_t i = 0; i < rows; ++i) {
+                            if (field_data->is_valid(i)) {
+                                set_bit(valid_bitmap, total_num_rows + i);
+                            }
+                        }
+                        total_num_rows += rows;
+                    }
+                }
+
+                cache_raw_data_to_disk_common<DataType>(
+                    field_data,
+                    local_chunk_manager,
+                    local_data_path,
+                    file_created,
+                    dim,
+                    write_offset,
+                    is_vector_array ? &offsets : nullptr);
+            });
+    };
+
+    auto parallel_degree =
+        uint64_t(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
+    for (auto& file : remote_files) {
+        if (batch_files.size() >= parallel_degree) {
+            FetchRawData();
+            batch_files.clear();
+        }
+
+        batch_files.emplace_back(file);
+    }
+
+    if (batch_files.size() > 0) {
+        FetchRawData();
+    }
+
+    // For vector arrays, num_rows should be the total flattened vector count,
+    // not the number of emb_lists, because DiskANN reads this from the data file header.
+    if (is_vector_array) {
+        num_rows = static_cast<uint32_t>(offsets.back());
+    }
+
+    // write num_rows and dim value to file header
+    write_offset = 0;
+    local_chunk_manager->Write(
+        local_data_path, write_offset, &num_rows, sizeof(num_rows));
+    write_offset += sizeof(num_rows);
+    local_chunk_manager->Write(
+        local_data_path, write_offset, &dim, sizeof(dim));
+
+    // Write offsets file for VECTOR_ARRAY
+    if (is_vector_array) {
+        if (!(!offsets.empty() && offsets.front() == 0)) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken,
+                "invalid emb_list offsets: size {}, front {}",
+                offsets.size(),
+                offsets.empty() ? -1 : static_cast<int64_t>(offsets.front()));
+        }
+        if (offsets.size() == 1) {
+            AssertInfo(nullable || total_num_rows == 0,
+                       "non-nullable emb_list offsets must include rows");
+            AssertInfo(num_rows == 0,
+                       "empty emb_list offsets cannot reference raw vectors");
+        } else {
+            // Get offsets path from config if provided, otherwise use default
+            auto offsets_path = index::GetValueFromConfig<std::string>(
+                                    config, index::EMB_LIST_OFFSETS_PATH)
+                                    .value();
+            local_chunk_manager->CreateFile(offsets_path);
+
+            size_t num_offsets = offsets.size();
+            int64_t offsets_write_pos = 0;
+
+            local_chunk_manager->Write(
+                offsets_path, offsets_write_pos, &num_offsets, sizeof(size_t));
+            offsets_write_pos += sizeof(size_t);
+
+            local_chunk_manager->Write(offsets_path,
+                                       offsets_write_pos,
+                                       offsets.data(),
+                                       offsets.size() * sizeof(size_t));
+        }
+    }
+
+    if (nullable && valid_data_path.has_value() && total_num_rows > 0) {
+        write_valid_data_file(local_chunk_manager,
+                              valid_data_path.value(),
+                              valid_bitmap,
+                              total_num_rows);
+    }
+
+    return local_data_path;
+}
+
+template <typename DataType>
+void
+DiskFileManagerImpl::cache_raw_data_to_disk_common(
+    const FieldDataPtr& field_data,
+    const std::shared_ptr<LocalChunkManager>& local_chunk_manager,
+    std::string& local_data_path,
+    bool& file_created,
+    uint32_t& dim,
+    int64_t& write_offset,
+    std::vector<size_t>* offsets) {
+    auto data_type = field_data->get_data_type();
+    if (!file_created) {
+        auto init_file_info = [&](milvus::DataType dt) {
+            local_data_path = GetLocalRawDataObjectPrefix() + "raw_data";
+            if (dt == milvus::DataType::VECTOR_SPARSE_U32_F32) {
+                local_data_path += ".sparse_u32_f32";
+            }
+            local_chunk_manager->CreateFile(local_data_path);
+        };
+        init_file_info(data_type);
+        file_created = true;
+    }
+    if (data_type == milvus::DataType::VECTOR_SPARSE_U32_F32) {
+        const auto sparse_data =
+            std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(field_data);
+        dim = std::max(dim, static_cast<uint32_t>(sparse_data->Dim()));
+        auto sparse_rows =
+            static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
+                field_data->Data());
+        for (size_t i = 0; i < field_data->get_valid_rows(); ++i) {
+            auto row = sparse_rows[i];
+            auto row_byte_size = row.data_byte_size();
+            uint32_t nnz = row.size();
+            local_chunk_manager->Write(local_data_path,
+                                       write_offset,
+                                       const_cast<uint32_t*>(&nnz),
+                                       sizeof(nnz));
+            write_offset += sizeof(nnz);
+            local_chunk_manager->Write(
+                local_data_path, write_offset, row.data(), row_byte_size);
+            write_offset += row_byte_size;
+        }
+    } else if (data_type == milvus::DataType::VECTOR_ARRAY) {
+        // Handle VECTOR_ARRAY - need to flatten the array data
+        auto vec_array_data =
+            dynamic_cast<FieldData<VectorArray>*>(field_data.get());
+        if (!(vec_array_data != nullptr)) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "failed to cast field data to vector array");
+        }
+
+        dim = field_data->get_dim();
+        auto rows = vec_array_data->get_num_rows();
+
+        // Calculate total data size needed
+        int64_t total_size = 0;
+        for (auto i = 0; i < vec_array_data->get_valid_rows(); ++i) {
+            total_size += vec_array_data->DataSize(i);
+        }
+
+        // Allocate buffer and copy data
+        auto buf = std::unique_ptr<uint8_t[]>(new uint8_t[total_size]);
+        int64_t buf_offset = 0;
+
+        int64_t physical_row = 0;
+        for (auto i = 0; i < rows; ++i) {
+            if (vec_array_data->IsNullable() && !vec_array_data->is_valid(i)) {
+                continue;
+            }
+
+            auto vec_array = vec_array_data->value_at(physical_row);
+            auto size = vec_array_data->DataSize(physical_row);
+
+            // Collect offsets information if needed (cumulative offsets)
+            if (offsets != nullptr) {
+                // Add cumulative offset (number of vectors processed so far)
+                size_t last_offset = offsets->back();
+                offsets->push_back(last_offset + vec_array->physical_length());
+            }
+
+            if (size > 0) {
+                milvus::fastmem::FastMemcpy(
+                    buf.get() + buf_offset, vec_array->data(), size);
+            }
+            buf_offset += size;
+            physical_row++;
+        }
+
+        // Write flattened data to disk
+        local_chunk_manager->Write(
+            local_data_path, write_offset, buf.get(), total_size);
+        write_offset += total_size;
+    } else {
+        dim = field_data->get_dim();
+        auto data_size =
+            field_data->get_valid_rows() * milvus::GetVecRowSize<DataType>(dim);
+        local_chunk_manager->Write(local_data_path,
+                                   write_offset,
+                                   const_cast<void*>(field_data->Data()),
+                                   data_size);
+        write_offset += data_size;
+    }
+}
+
+void
+DiskFileManagerImpl::write_valid_data_file(
+    const std::shared_ptr<LocalChunkManager>& local_chunk_manager,
+    const std::string& valid_data_path,
+    std::vector<uint8_t>& valid_bitmap,
+    uint64_t total_num_rows) {
+    local_chunk_manager->CreateFile(valid_data_path);
+    int64_t valid_write_pos = 0;
+
+    local_chunk_manager->Write(
+        valid_data_path, valid_write_pos, &total_num_rows, sizeof(uint64_t));
+    valid_write_pos += sizeof(uint64_t);
+
+    local_chunk_manager->Write(valid_data_path,
+                               valid_write_pos,
+                               valid_bitmap.data(),
+                               valid_bitmap.size());
+}
+
+template <typename T>
+std::string
+DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
+    auto data_type = index::GetValueFromConfig<DataType>(config, DATA_TYPE_KEY);
+    auto element_type =
+        index::GetValueFromConfig<DataType>(config, ELEMENT_TYPE_KEY);
+    AssertInfo(data_type.has_value(), "data type is empty when build index");
+    AssertInfo(element_type.has_value(),
+               "element type is empty when build index");
+    auto dim = index::GetValueFromConfig<int64_t>(config, DIM_KEY).value_or(0);
+    auto segment_insert_files =
+        index::GetValueFromConfig<std::vector<std::vector<std::string>>>(
+            config, SEGMENT_INSERT_FILES_KEY);
+    AssertInfo(segment_insert_files.has_value(),
+               "segment insert files is empty when build index");
+    auto& all_remote_files = segment_insert_files.value();
+
+    auto local_chunk_manager =
+        LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    std::string local_data_path;
+    bool file_created = false;
+
+    // Check if we're dealing with embedding list (VECTOR_ARRAY)
+    auto is_embedding_list =
+        index::GetValueFromConfig<bool>(config, index::EMB_LIST);
+    bool is_vector_array = is_embedding_list.value_or(false);
+    std::vector<size_t> offsets;
+    if (is_vector_array) {
+        offsets.push_back(0);  // Initialize with 0 for cumulative offsets
+    }
+
+    // Check if we need to track validity data for nullable vector fields
+    auto valid_data_path = index::GetValueFromConfig<std::string>(
+        config, index::VALID_DATA_PATH_KEY);
+
+    // file format
+    // num_rows(uint32) | dim(uint32) | index_data ([]uint8_t)
+    uint32_t num_rows = 0;
+    uint32_t var_dim = 0;
+    int64_t write_offset = sizeof(num_rows) + sizeof(var_dim);
+
+    std::vector<FieldDataPtr> field_datas;
+    auto manifest =
+        index::GetValueFromConfig<std::string>(config, SEGMENT_MANIFEST_KEY);
+    auto manifest_path_str = manifest.value_or("");
+    bool cached_already = false;
+    bool nullable = false;
+    uint64_t total_num_rows = 0;
+    std::vector<uint8_t> valid_bitmap;
+    int64_t part_chunk_offset = 0;
+
+    // Consumes one batch: accumulate row/validity bookkeeping, then append
+    // the batch to the local raw-data file. The validity bitmap grows
+    // incrementally (mirroring cache_raw_data_to_disk_internal) because in
+    // the streaming manifest path the total row count is unknown upfront.
+    // Nullability is uniform across batches of one column (it comes from
+    // the field schema), so growth from the first batch covers all rows.
+    auto consume_field_data = [&](const FieldDataPtr& field_data) {
+        num_rows += uint32_t(field_data->get_valid_rows());
+        if (valid_data_path.has_value()) {
+            auto rows = field_data->get_num_rows();
+            if (field_data->IsNullable()) {
+                nullable = true;
+            }
+            if (nullable && rows > 0) {
+                auto new_size = (total_num_rows + rows + 7) / 8;
+                if (new_size > static_cast<int64_t>(valid_bitmap.size())) {
+                    valid_bitmap.resize(new_size, 0);
+                }
+                for (int64_t i = 0; i < rows; ++i) {
+                    if (field_data->is_valid(i)) {
+                        set_bit(valid_bitmap, total_num_rows + i);
+                    }
+                }
+            }
+            total_num_rows += rows;
+        }
+
+        cache_raw_data_to_disk_common<T>(field_data,
+                                         local_chunk_manager,
+                                         local_data_path,
+                                         file_created,
+                                         var_dim,
+                                         write_offset,
+                                         is_vector_array ? &offsets : nullptr);
+    };
+
+    if (manifest_path_str != "") {
+        all_remote_files.clear();
+        all_remote_files.push_back({manifest_path_str});
+    }
+
+    // For variable-dimension fields (dim <= 0, e.g. sparse vectors) without a
+    // manifest, GetFieldDatasFromStorageV2 already accepts the complete
+    // all_remote_files collection and returns the full field.  Calling it once
+    // outside the loop avoids redundant downloads when the segment has multiple
+    // column groups.
+    // VECTOR_ARRAY has a positive dim (the element vector dimension), but a
+    // variable number of vectors per row, so GetDataTypeSize() is not defined
+    // for it. Route it through the full-read path to avoid the fixed-width
+    // pagination that would throw DataTypeInvalid.
+    if (dim <= 0 || is_vector_array) {
+        if (manifest_path_str == "") {
+            field_datas =
+                GetFieldDatasFromStorageV2(all_remote_files,
+                                           GetFieldDataMeta().field_id,
+                                           data_type.value(),
+                                           element_type.value(),
+                                           dim,
+                                           fs_);
+        } else {
+            // Variable-width manifest fields (sparse vectors with dim <= 0,
+            // VECTOR_ARRAY) cannot use the fixed-width row pagination the
+            // dense-vector path relies on, but they must NOT fall back to
+            // GetFieldDatasFromManifest: that helper retains every decoded
+            // FieldData until the whole column is read, so a large sparse /
+            // embedding-list segment would need full-column memory plus Arrow
+            // buffers and can OOM the very large-segment index builds this
+            // path is meant to bound. Stream each batch straight to the local
+            // file instead, exactly as the pre-pagination code did: retention
+            // drops to the reader's prefetch window plus the bounded streaming
+            // decode window, and the disk write overlaps fetch/decode. This is
+            // streaming only; it does not add partial-download support for
+            // VECTOR_ARRAY.
+            cached_already = true;
+            IterateFieldDataFromManifest(
+                manifest_path_str,
+                loon_ffi_properties_,
+                field_meta_,
+                data_type,
+                dim,
+                element_type,
+                GetStorageColumnMapping(GetFieldDataMeta().field_id),
+                consume_field_data);
+        }
+    } else {
+        for (auto& remote_files_group : all_remote_files) {
+            // Dense-vector pagination splits the group into single-file
+            // reads. Order the complete group before that split; the shared
+            // reader can only validate each single-file page afterwards.
+            if (manifest_path_str.empty()) {
+                SortBinlogPaths(remote_files_group);
+            }
+            if (dim >
+                0) {  // for vector indices try to use limited RAM when loading
+                cached_already = true;
+                // TODO add bit set handling if nullable
+                for (auto& remote_file : remote_files_group) {
+                    std::vector<std::vector<std::string>> current_files;
+                    std::vector<std::string> vector_file;
+                    vector_file.push_back(remote_file);
+                    current_files.push_back(vector_file);
+                    // Size the page by bytes, not a fixed row count, so the
+                    // memory budget holds regardless of dim and element size.
+                    size_t bytes_per_row =
+                        GetDataTypeSize(data_type.value(), dim);
+                    size_t max_rows =
+                        bytes_per_row > 0
+                            ? static_cast<size_t>(
+                                  DEFAULT_FIELD_MAX_MEMORY_LIMIT) /
+                                  bytes_per_row
+                            : 1000000;
+                    // Guarantee at least one row per page to avoid infinite
+                    // loops when a single row exceeds the budget.
+                    if (max_rows == 0) {
+                        max_rows = 1;
+                    }
+                    size_t offset = 0;
+                    while (true) {
+                        // limit download to max_rows per page to bound memory
+                        auto part_field_datas =
+                            manifest_path_str == ""
+                                ? GetFieldDatasFromStorageV2(
+                                      current_files,
+                                      GetFieldDataMeta().field_id,
+                                      data_type.value(),
+                                      element_type.value(),
+                                      dim,
+                                      fs_,
+                                      max_rows,
+                                      offset)
+                                : GetFieldDatasFromManifest(
+                                      manifest_path_str,
+                                      loon_ffi_properties_,
+                                      field_meta_,
+                                      data_type,
+                                      dim,
+                                      element_type,
+                                      max_rows,
+                                      offset,
+                                      GetStorageColumnMapping(
+                                          GetFieldDataMeta().field_id));
+                        if (part_field_datas.empty()) {
+                            break;
+                        }
+                        for (auto& field_data : part_field_datas) {
+                            offset += field_data->get_num_rows();
+                            consume_field_data(field_data);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cached_already) {
+        if (valid_data_path.has_value()) {
+            for (auto& field_data : field_datas) {
+                if (field_data->IsNullable()) {
+                    nullable = true;
+                }
+            }
+        }
+        if (nullable) {
+            valid_bitmap.resize((total_num_rows + 7) / 8, 0);
+        }
+
+        int64_t chunk_offset = 0;
+        for (auto& field_data : field_datas) {
+            consume_field_data(field_data);
+        }
+    }
+
+    // For vector arrays, num_rows should be the total flattened vector count,
+    // not the number of emb_lists, because DiskANN reads this from the data file header.
+    if (is_vector_array) {
+        num_rows = static_cast<uint32_t>(offsets.back());
+    }
+
+    // write num_rows and dim value to file header
+    write_offset = 0;
+    local_chunk_manager->Write(
+        local_data_path, write_offset, &num_rows, sizeof(num_rows));
+    write_offset += sizeof(num_rows);
+    local_chunk_manager->Write(
+        local_data_path, write_offset, &var_dim, sizeof(var_dim));
+
+    // Write offsets file for VECTOR_ARRAY
+    if (is_vector_array) {
+        // offsets must contain at least the initial sentinel (0).  When all
+        // rows are null or contain empty embedding lists the vector is {0}
+        // which is valid — VectorDiskAnnIndex handles the empty-input case.
+        if (!(offsets.size() >= 1 && offsets.front() == 0)) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken,
+                "invalid emb_list offsets: size {}, front {}",
+                offsets.size(),
+                offsets.empty() ? -1 : static_cast<int64_t>(offsets.front()));
+        }
+        // Get offsets path from config if provided, otherwise use default
+        auto offsets_path = index::GetValueFromConfig<std::string>(
+                                config, index::EMB_LIST_OFFSETS_PATH)
+                                .value();
+
+        local_chunk_manager->CreateFile(offsets_path);
+
+        size_t num_offsets = offsets.size();
+        int64_t offsets_write_pos = 0;
+
+        local_chunk_manager->Write(
+            offsets_path, offsets_write_pos, &num_offsets, sizeof(size_t));
+        offsets_write_pos += sizeof(size_t);
+
+        local_chunk_manager->Write(offsets_path,
+                                   offsets_write_pos,
+                                   offsets.data(),
+                                   offsets.size() * sizeof(size_t));
+    }
+
+    if (nullable && valid_data_path.has_value() && total_num_rows > 0) {
+        write_valid_data_file(local_chunk_manager,
+                              valid_data_path.value(),
+                              valid_bitmap,
+                              total_num_rows);
+    }
+
+    return local_data_path;
+}
+
 void
 DiskFileManagerImpl::RemoveIndexFiles() {
     CloseAndRemoveLocalDir(GetLocalIndexObjectPrefix());
@@ -1194,5 +1771,18 @@ DiskFileManagerImpl::IsExisted(const std::string& file) noexcept {
     }
     return isExist;
 }
+
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<float>(const Config& config);
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<float16>(const Config& config);
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<bfloat16>(const Config& config);
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<bin1>(const Config& config);
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<sparse_u32_f32>(const Config& config);
+template std::string
+DiskFileManagerImpl::CacheRawDataToDisk<int8_t>(const Config& config);
 
 }  // namespace milvus::storage

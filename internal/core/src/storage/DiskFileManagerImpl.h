@@ -224,6 +224,10 @@ class DiskFileManagerImpl : public FileManagerImpl {
                        const std::vector<std::string>& remote_files,
                        const std::vector<int64_t>& remote_file_sizes);
 
+    template <typename DataType>
+    std::string
+    CacheRawDataToDisk(const Config& config);
+
     std::string
     CacheOptFieldToDisk(const Config& config);
 
@@ -278,11 +282,42 @@ class DiskFileManagerImpl : public FileManagerImpl {
                              milvus::proto::common::LoadPriority priority =
                                  milvus::proto::common::LoadPriority::HIGH);
 
+    template <typename DataType>
+    std::string
+    cache_raw_data_to_disk_internal(const Config& config);
+
+    template <typename T>
+    std::string
+    cache_raw_data_to_disk_storage_v2(const Config& config);
+
     std::string
     cache_opt_field_to_disk_v2(const Config& config);
 
     std::string
     cache_opt_field_to_disk_v3(const Config& config);
+
+    template <typename DataType>
+    void
+    cache_raw_data_to_disk_common(
+        const FieldDataPtr& field_data,
+        const std::shared_ptr<LocalChunkManager>& local_chunk_manager,
+        std::string& local_data_path,
+        bool& file_created,
+        uint32_t& dim,
+        int64_t& write_offset,
+        std::vector<size_t>* offsets = nullptr);
+
+    inline void
+    set_bit(std::vector<uint8_t>& bitmap, int64_t bit_pos) {
+        bitmap[bit_pos >> 3] |= (1 << (bit_pos & 0x07));
+    }
+
+    void
+    write_valid_data_file(
+        const std::shared_ptr<LocalChunkManager>& local_chunk_manager,
+        const std::string& valid_data_path,
+        std::vector<uint8_t>& valid_bitmap,
+        uint64_t total_num_rows);
 
  private:
     // local file path (abs path)
