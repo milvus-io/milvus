@@ -303,8 +303,7 @@ fn build_tls_config(
                 "grpc tokenizer TLS file path must be a non-empty string".into(),
             )
         })?;
-        crate::file_reader::read_file_in_root(root, std::path::Path::new(path), 1024 * 1024)
-            .map(Some)
+        crate::util::read_file_in_root(root, std::path::Path::new(path), 1024 * 1024).map(Some)
     };
     let domain = tls
         .get("domain")

@@ -17,8 +17,13 @@
 package analyzer
 
 import (
+	"path/filepath"
+	"strings"
+
+	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/util/analyzer/canalyzer"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 )
 
 type (
@@ -36,4 +41,77 @@ func ValidateAnalyzer(param string) error {
 
 func InitOptions() error {
 	return canalyzer.InitOptions()
+}
+
+// ResolveLocalPaths pins relative TLS paths before schema admission.
+// Persist the result so changing operator base directories cannot retarget old schemas.
+func ResolveLocalPaths(params, tlsRoot string) (string, error) {
+	if params == "" {
+		return params, nil
+	}
+	if !json.Valid([]byte(params)) {
+		return "", merr.WrapErrParameterInvalidMsg("invalid analyzer parameters")
+	}
+	var value any
+	decoder := json.NewDecoder(strings.NewReader(params))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return "", merr.WrapErrParameterInvalidMsg("invalid analyzer parameters")
+	}
+	changed := false
+	resolve := func(object map[string]any, key, root string) error {
+		name, ok := object[key].(string)
+		if !ok || name == "" || filepath.IsAbs(name) {
+			return nil
+		}
+		for _, part := range strings.Split(name, "/") {
+			if part == "" || part == "." || part == ".." {
+				return merr.WrapErrParameterInvalidMsg("invalid relative analyzer file path")
+			}
+		}
+		if !filepath.IsAbs(root) {
+			return merr.WrapErrServiceInternalMsg("analyzer file base directory must be absolute")
+		}
+		object[key] = filepath.Join(root, name)
+		changed = true
+		return nil
+	}
+	var visit func(any) error
+	visit = func(value any) error {
+		switch object := value.(type) {
+		case map[string]any:
+			for _, child := range object {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+			if object["type"] == "grpc" {
+				if tls, ok := object["tls"].(map[string]any); ok {
+					for _, key := range []string{"ca_cert", "client_cert", "client_key"} {
+						if err := resolve(tls, key, tlsRoot); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		case []any:
+			for _, child := range object {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := visit(value); err != nil {
+		return "", err
+	}
+	if !changed {
+		return params, nil
+	}
+	resolved, err := json.Marshal(value)
+	if err != nil {
+		return "", merr.WrapErrServiceInternalMsg("cannot serialize analyzer parameters")
+	}
+	return string(resolved), nil
 }

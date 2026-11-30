@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,15 +30,19 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -48,12 +53,14 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/proxypb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/types"
@@ -1783,4 +1790,139 @@ func (s *RootCoordSuite) TestRestore() {
 
 func TestRootCoordSuite(t *testing.T) {
 	suite.Run(t, new(RootCoordSuite))
+}
+
+func TestResolveLocalPaths(t *testing.T) {
+	params := `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"ca.pem","client_cert":"/old/client.pem","client_key":"key.pem"}}}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"nested/stop.txt"}}],"large_integer":9007199254740993}`
+	resolved, err := analyzer.ResolveLocalPaths(params, "/credentials")
+	require.NoError(t, err)
+	require.Contains(t, resolved, `"path":"nested/stop.txt"`)
+	require.Contains(t, resolved, `"ca_cert":"/credentials/ca.pem"`)
+	require.Contains(t, resolved, `"client_cert":"/old/client.pem"`)
+	require.Contains(t, resolved, `"client_key":"/credentials/key.pem"`)
+	require.Contains(t, resolved, `9007199254740993`)
+	again, err := analyzer.ResolveLocalPaths(resolved, "/new-credentials")
+	require.NoError(t, err)
+	require.JSONEq(t, resolved, again)
+	ignored := `{"tokenizer":"standard","unused":{"type":"local","path":"../metadata"}}`
+	resolved, err = analyzer.ResolveLocalPaths(ignored, "/credentials")
+	require.NoError(t, err)
+	require.Equal(t, ignored, resolved)
+	_, err = analyzer.ResolveLocalPaths(`{"tokenizer":{"type":"grpc","tls":{"ca_cert":"../secret"}}}`, "/credentials")
+	require.Error(t, err)
+}
+
+func TestResolveLocalPathsPreservesNestedUnchangedInput(t *testing.T) {
+	params := strings.Repeat(`{"unused":`, 512) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat("}", 512)
+	resolved, err := analyzer.ResolveLocalPaths(params, "/credentials")
+	require.NoError(t, err)
+	require.Equal(t, params, resolved)
+}
+
+func TestAnalyzerAdmissionDoesNotRecheckExistingTLS(t *testing.T) {
+	paramtable.Init()
+	old := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"},
+		{Key: "analyzer_params", Value: `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"/legacy/ca.pem"}}}`},
+	}}}}
+	core := &Core{} // unchanged schema must never call the validation RPC
+	require.NoError(t, core.validateChangedAnalyzers(context.Background(), proto.Clone(old).(*schemapb.CollectionSchema), old))
+	next := proto.Clone(old).(*schemapb.CollectionSchema)
+	next.Fields[0].TypeParams[1].Value = `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"new.pem"}}}`
+	coordinator := mocks.NewMixCoord(t)
+	coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
+		require.Len(t, req.AnalyzerInfos, 1)
+		require.Contains(t, req.AnalyzerInfos[0].Params, "/new.pem")
+		return true
+	})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
+	core.mixCoord = coordinator
+	require.Error(t, core.validateChangedAnalyzers(context.Background(), next, old))
+}
+
+func TestAnalyzerAdmissionPreservesIgnoredLegacyMultiParams(t *testing.T) {
+	paramtable.Init()
+	for _, multi := range []string{"invalid JSON", `{"by_field":"text","analyzers":{"default":{"tokenizer":"standard"}}}`} {
+		t.Run(multi, func(t *testing.T) {
+			previous := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+				Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+					{Key: "enable_analyzer", Value: "true"},
+					{Key: "analyzer_params", Value: `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"/legacy/ca.pem"}}}`},
+					{Key: "multi_analyzer_params", Value: multi},
+				},
+			}}}
+			core := &Core{}
+			unchanged := proto.Clone(previous).(*schemapb.CollectionSchema)
+			unchanged.Fields[0].Description = "updated description"
+			unchanged.Fields = append(unchanged.Fields, &schemapb.FieldSchema{Name: "other", DataType: schemapb.DataType_Int64})
+			require.NoError(t, core.validateChangedAnalyzers(context.Background(), unchanged, previous))
+
+			repaired := proto.Clone(previous).(*schemapb.CollectionSchema)
+			repaired.Fields[0].TypeParams = repaired.Fields[0].TypeParams[:2]
+			require.NoError(t, core.validateChangedAnalyzers(context.Background(), repaired, previous))
+			require.Error(t, core.validateChangedAnalyzers(context.Background(), proto.Clone(previous).(*schemapb.CollectionSchema), nil))
+
+			activated := proto.Clone(previous).(*schemapb.CollectionSchema)
+			activated.Fields[0].TypeParams = append(activated.Fields[0].TypeParams, &commonpb.KeyValuePair{Key: "enable_match", Value: "true"})
+			require.Error(t, core.validateChangedAnalyzers(context.Background(), activated, previous))
+
+			coordinator := mocks.NewMixCoord(t)
+			coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
+				require.Len(t, req.AnalyzerInfos, 1)
+				require.Contains(t, req.AnalyzerInfos[0].Params, "/new.pem")
+				return true
+			})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
+			core.mixCoord = coordinator
+			repaired.Fields[0].TypeParams[1].Value = `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"new.pem"}}}`
+			require.Error(t, core.validateChangedAnalyzers(context.Background(), repaired, previous))
+		})
+	}
+}
+
+func TestAnalyzerAdmissionValidatesOnlyChangedNamedAnalyzer(t *testing.T) {
+	paramtable.Init()
+	previous := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: "enable_analyzer", Value: "true"},
+			{Key: "multi_analyzer_params", Value: `{"by_field":"text","analyzers":{"default":{"tokenizer":"standard"},"custom":{"tokenizer":"whitespace"}}}`},
+		}}},
+		Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"text"}}},
+	}
+	next := proto.Clone(previous).(*schemapb.CollectionSchema)
+	next.Fields[0].TypeParams[1].Value = `{"by_field":"text","analyzers":{"default":{"tokenizer":"standard"},"custom":{"tokenizer":"jieba"}}}`
+	coordinator := mocks.NewMixCoord(t)
+	coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
+		require.Len(t, req.AnalyzerInfos, 1)
+		require.Equal(t, "custom", req.AnalyzerInfos[0].Name)
+		return true
+	})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Success()}, nil).Once()
+	core := &Core{mixCoord: coordinator}
+	require.NoError(t, core.validateChangedAnalyzers(context.Background(), next, previous))
+}
+
+func TestAnalyzerAdmissionChecksNewConsumers(t *testing.T) {
+	paramtable.Init()
+	for _, consumer := range []string{"match", "bm25"} {
+		t.Run(consumer, func(t *testing.T) {
+			previous := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+				Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+					{Key: "enable_analyzer", Value: "true"},
+					{Key: "analyzer_params", Value: `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"legacy.pem"}}}`},
+				},
+			}}}
+			next := proto.Clone(previous).(*schemapb.CollectionSchema)
+			if consumer == "match" {
+				next.Fields[0].TypeParams = append(next.Fields[0].TypeParams, &commonpb.KeyValuePair{Key: "enable_match", Value: "true"})
+			} else {
+				next.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"text"}}}
+			}
+			coordinator := mocks.NewMixCoord(t)
+			coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
+				require.Len(t, req.AnalyzerInfos, 1)
+				require.Contains(t, req.AnalyzerInfos[0].Params, "/legacy.pem")
+				return true
+			})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
+			core := &Core{mixCoord: coordinator}
+			require.Error(t, core.validateChangedAnalyzers(context.Background(), next, previous))
+		})
+	}
 }
