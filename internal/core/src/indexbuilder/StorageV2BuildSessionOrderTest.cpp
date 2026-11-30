@@ -31,11 +31,11 @@
 
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "indexbuilder/test_utils/DiskRawInputTestUtils.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
 #include "knowhere/comp/index_param.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/metadata.h"
-#include "storage/DiskFileManagerImpl.h"
 #include "storage/MemFileManagerImpl.h"
 
 namespace milvus::indexbuilder::test {
@@ -315,7 +315,7 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
     EXPECT_EQ(categories[2], third);
 }
 
-TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesNumericBinlogOrder) {
+TEST_F(StorageV2BuildSessionOrderTest, DenseDiskInputUsesNumericBinlogOrder) {
     constexpr int64_t rows = 4;
     constexpr int64_t dim = 4;
     const auto prepared = Prepare(DataType::VECTOR_FLOAT,
@@ -342,16 +342,23 @@ TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesNumericBinlogOrder) {
         ASSERT_TRUE(builder.Finish(&array).ok());
         ASSERT_NO_FATAL_FAILURE(WriteColumn(prepared, 100, log_id, array));
     }
-    storage::DiskFileManagerImpl manager(prepared.file_manager_context);
-    Config config{
-        {STORAGE_VERSION_KEY, STORAGE_V2},
-        {SEGMENT_INSERT_FILES_KEY,
-         std::vector<std::vector<std::string>>{{Path(100, 10), Path(100, 2)}}},
-        {DATA_TYPE_KEY, DataType::VECTOR_FLOAT},
-        {ELEMENT_TYPE_KEY, DataType::NONE},
-        {DIM_KEY, dim}};
-    const auto path = manager.CacheRawDataToDisk<float>(config);
-    std::ifstream raw(path, std::ios::binary);
+    auto materializer =
+        CaptureDiskInput(directory_->Path(), DataType::VECTOR_FLOAT, dim, rows);
+    const auto outcome = storage::VisitFieldDataFromStorageV2(
+        {{Path(100, 10), Path(100, 2)}},
+        100,
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        dim,
+        prepared.file_manager_context.fs,
+        [&](FieldDataPtr batch) {
+            materializer.Add(batch);
+            return storage::VisitControl::Continue;
+        });
+    ASSERT_EQ(outcome, storage::VisitOutcome::Exhausted);
+    materializer.FinishPrimary();
+    std::move(materializer).Build();
+    std::ifstream raw(directory_->Path() + "/captured.raw", std::ios::binary);
     ASSERT_TRUE(raw.good());
     uint32_t actual_rows = 0, actual_dim = 0;
     raw.read(reinterpret_cast<char*>(&actual_rows), sizeof(actual_rows));
