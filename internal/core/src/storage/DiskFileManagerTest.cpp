@@ -1508,6 +1508,45 @@ TEST_F(DiskAnnFileManagerTest, CacheOptFieldToDiskOnlyOneCategory) {
     }
 }
 
+TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
+    const auto type = DataType::VECTOR_SPARSE_U32_F32;
+    FieldDataMeta field_meta = {1, 2, 3, 100};
+    IndexMeta index_meta = {3, 100, 1000, 1, "test", "sparse", type, 0};
+    DiskFileManagerImpl manager(
+        storage::FileManagerContext(field_meta, index_meta, cm_, fs_));
+    std::vector<std::string> paths;
+    for (const uint32_t batch_dim : {17U, 4097U, 33U, 0U}) {
+        knowhere::sparse::SparseRow<float> row(batch_dim == 0 ? 0 : 1);
+        if (batch_dim != 0) {
+            row.set_at(0, batch_dim - 1, 1.0f);
+        }
+        auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
+        data->FillFieldData(&row, 1);
+        storage::InsertData insert(
+            std::make_shared<storage::PayloadReader>(data));
+        insert.SetFieldDataMeta(field_meta);
+        insert.SetTimestamps(0, 100);
+        auto bytes = insert.Serialize(storage::StorageType::Remote);
+        paths.push_back(TestLocalPath + "diskann/sparse_batches/" +
+                        std::to_string(paths.size()));
+        cm_->Write(paths.back(), bytes.data(), bytes.size());
+    }
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = paths;
+    const auto cached =
+        manager.CacheRawDataToDisk<knowhere::sparse_u32_f32>(config);
+    EXPECT_EQ(cached.dim, 4097);
+    auto local = LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    uint32_t header[2] = {};
+    local->Read(cached.path, 0, header, sizeof(header));
+    EXPECT_EQ(header[0], paths.size());
+    EXPECT_EQ(header[1], 4097U);
+    local->Remove(cached.path);
+    for (const auto& path : paths) {
+        cm_->Remove(path);
+    }
+}
+
 TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNullableVector) {
     const int64_t collection_id = 1;
     const int64_t partition_id = 2;
