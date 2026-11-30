@@ -3,7 +3,6 @@ package adaptor
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -23,7 +22,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -435,21 +433,11 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALI
 		r.Close()
 		return nil, err
 	}
-	desired, err := resource.Resource().QueryViewCatalog().ListQueryViews(ctx)
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	wanted := make(map[qviews.QueryViewKey]bool)
-	for _, v := range desired {
-		if v.Meta.State == viewpb.QueryViewState_QueryViewStateUp {
-			wanted[viewKey(v)] = true
-		}
-	}
-	kept := slices.DeleteFunc(persisted, func(v *viewpb.QueryViewOfShard) bool { return !wanted[viewKey(v)] })
+	// The WAL catalog owns committed Up records. The writer's first complete
+	// snapshot reconciles pending targets and retires locally recovered views.
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, stored.GetTimeTick())
-	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, l.Channel().Name, nil, r.readQueries, kept)
-	r.follower = newFollower(l.Channel().Name, r.readViews, kept)
+	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, l.Channel().Name, nil, r.readQueries, persisted)
+	r.follower = newFollower(l.Channel().Name, r.readViews, persisted)
 	r.replicaReaderDone = make(chan struct{})
 	r.replicaScanner = newScannerAdaptor(fmt.Sprintf("replica-%d", l.Channel().WALReplicaID), l,
 		wal.ReadOption{DeliverPolicy: policy, IgnorePauseConsumption: true}, r.scanMetrics.NewScannerMetrics(), nil, scannerConfig{replicaBuffer: r.replicaBuffer, replicaObserve: r.readQueries.Observe})

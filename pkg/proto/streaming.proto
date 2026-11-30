@@ -1410,14 +1410,8 @@ message WALReplicaState {
     // Project only message_id (safe restart anchor) and time_tick from the
     // durably published checkpoint. This releases the RO buffer's own references.
     WALCheckpoint checkpoint = 1;
-    repeated WALQueryViewSignal query_views = 2;
-}
-
-// Describes the action for one logical view. Load its versioned resources from
-// the catalog. Up is sent only after the writer has durably published the view.
-message WALQueryViewSignal {
-    view.QueryViewKey view = 1;
-    view.QueryViewState state = 2;
+    // Complete shard definitions. Meta.state is the effective target published by the writer.
+    repeated view.QueryViewOfShard query_views = 2;
 }
 
 // Reports the current local state of this view. The active watch identifies

@@ -7,13 +7,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type followerView struct {
@@ -44,49 +44,25 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 	if !snapshot && len(state.QueryViews) == 0 {
 		return nil
 	}
-	defs, err := resource.Resource().QueryViewCatalog().ListQueryViews(ctx)
-	if err != nil {
-		return err
-	}
-	byKey := make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard)
-	for _, v := range defs {
-		if funcutil.ToPhysicalChannel(v.Meta.Vchannel) == f.channel {
-			byKey[viewKey(v)] = v
+	targets := make(map[qviews.QueryViewKey]*followerView, len(state.QueryViews))
+	for _, view := range state.QueryViews {
+		if view.GetStreamingNode() == nil || view.GetMeta().GetVersion() == nil || funcutil.ToPhysicalChannel(view.Meta.Vchannel) != f.channel {
+			return merr.WrapErrDataIntegrityMsg("invalid QueryView in WAL replica watch for %s", f.channel)
 		}
-	}
-	targets := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
-	for _, signal := range state.QueryViews {
-		id := signal.View
-		key := qviews.QueryViewKey{ShardID: qviews.FromProtoShardID(id.Shard), QueryViewVersion: qviews.FromProtoQueryViewVersion(id.Version)}
-		targets[key] = signal.State
+		targets[viewKey(view)] = &followerView{definition: view, target: view.Meta.State}
 	}
 	f.mu.Lock()
 	if snapshot {
 		clear(f.pending)
-		for key := range f.current {
+		for key, previous := range f.current {
 			if _, ok := targets[key]; !ok {
-				targets[key] = viewpb.QueryViewState_QueryViewStateDropped
+				targets[key] = &followerView{definition: previous.definition, target: viewpb.QueryViewState_QueryViewStateDropped}
 			}
 		}
 	}
 	var preparing, retiring []handler.ApplyView
-	for key, target := range targets {
-		def := byKey[key]
-		if def == nil {
-			if previous := f.current[key]; previous != nil {
-				def = previous.definition
-			}
-			target = viewpb.QueryViewState_QueryViewStateDropped
-		}
-		if def == nil {
-			f.queueLocked(key, viewpb.QueryViewState_QueryViewStateDropped)
-			continue
-		}
-		// A newer durable retire intent fences a delayed Preparing/Up signal.
-		if def.Meta.State == viewpb.QueryViewState_QueryViewStateDown && target != viewpb.QueryViewState_QueryViewStateDropped {
-			target = def.Meta.State
-		}
-		cmd := &followerView{definition: def, target: target}
+	for key, cmd := range targets {
+		target := cmd.target
 		f.current[key] = cmd
 		first := target
 		if target == viewpb.QueryViewState_QueryViewStateUp {
