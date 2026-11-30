@@ -460,7 +460,7 @@ func TestTaskScheduler_DQLAdmissionTracking(t *testing.T) {
 	t.Cleanup(sched.Close)
 	// Fill both lanes without starting dispatchers so every task is rejected
 	// by its actual admission queue, independently of worker timing.
-	sched.DqQueue.BaseTaskQueue.SetMaxTaskNum(0)
+	sched.DqQueue.SetMaxTaskNum(0)
 	sched.DqQueue.subTasks.SetMaxTaskNum(0)
 	ctx := t.Context()
 	for _, msgType := range []commonpb.MsgType{commonpb.MsgType_Search, commonpb.MsgType_Retrieve, commonpb.MsgType_Undefined} {
