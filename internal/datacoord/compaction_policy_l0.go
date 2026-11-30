@@ -42,6 +42,9 @@ func (policy *l0CompactionPolicy) OnCollectionUpdate(collectionID int64) {
 }
 
 func (policy *l0CompactionPolicy) Trigger(ctx context.Context) (events map[CompactionTriggerType][]CompactionView, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	latestCollSegs := policy.meta.GetCompactableSegmentGroupByCollection()
 
 	// 1. Get active collections
@@ -60,6 +63,9 @@ func (policy *l0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 	}
 	events = make(map[CompactionTriggerType][]CompactionView)
 	for collID, segments := range latestCollSegs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		policy.activeCollections.Read(collID)
 		levelZeroSegments := lo.Filter(segments, func(info *SegmentInfo, _ int) bool {
 			return info.GetLevel() == datapb.SegmentLevel_L0

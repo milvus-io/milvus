@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v2/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
@@ -64,6 +65,7 @@ type compactionSignal struct {
 	pos          *msgpb.MsgPosition
 	resultCh     chan error
 	waitResult   bool
+	ctx          context.Context
 }
 
 func NewCompactionSignal() *compactionSignal {
@@ -127,6 +129,12 @@ type compactionTrigger struct {
 	globalTrigger *time.Ticker
 	closeCh       lifetime.SafeChan
 	closeWaiter   sync.WaitGroup
+	workDoneOnce  sync.Once
+	workDone      chan struct{}
+
+	ctxOnce sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	indexEngineVersionManager IndexEngineVersionManager
 
@@ -142,7 +150,7 @@ func newCompactionTrigger(
 	handler Handler,
 	indexVersionManager IndexEngineVersionManager,
 ) *compactionTrigger {
-	return &compactionTrigger{
+	t := &compactionTrigger{
 		meta:                      meta,
 		allocator:                 allocator,
 		signals:                   make(chan *compactionSignal, 100),
@@ -151,10 +159,45 @@ func newCompactionTrigger(
 		indexEngineVersionManager: indexVersionManager,
 		handler:                   handler,
 		closeCh:                   lifetime.NewSafeChan(),
+		workDone:                  make(chan struct{}),
+	}
+	_ = t.lifecycleCtx()
+	return t
+}
+
+func (t *compactionTrigger) lifecycleCtx() context.Context {
+	t.ctxOnce.Do(func() {
+		t.ctx, t.cancel = context.WithCancel(context.Background())
+		if t.closeCh != nil && t.closeCh.IsClosed() {
+			t.cancel()
+		}
+	})
+	return t.ctx
+}
+
+func (t *compactionTrigger) isStopped() bool {
+	return t.lifecycleCtx().Err() != nil || (t.closeCh != nil && t.closeCh.IsClosed())
+}
+
+func (t *compactionTrigger) drainSignals(err error) {
+	for {
+		select {
+		case sig := <-t.manualSignals:
+			if sig != nil {
+				sig.Notify(err)
+			}
+		case sig := <-t.signals:
+			if sig != nil {
+				sig.Notify(err)
+			}
+		default:
+			return
+		}
 	}
 }
 
 func (t *compactionTrigger) start() {
+	_ = t.lifecycleCtx()
 	t.globalTrigger = time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	t.closeWaiter.Add(2)
 	go func() {
@@ -171,6 +214,7 @@ func (t *compactionTrigger) start() {
 // schedule method triggers global signal by configured interval.
 func (t *compactionTrigger) schedule() {
 	defer logutil.LogPanic()
+	ctx := t.lifecycleCtx()
 
 	// If AutoCompaction disabled, global loop will not start
 	if !Params.DataCoordCfg.EnableAutoCompaction.GetAsBool() {
@@ -183,9 +227,18 @@ func (t *compactionTrigger) schedule() {
 			t.globalTrigger.Stop()
 			log.Info("global compaction loop exit")
 			return
+		case <-ctx.Done():
+			t.globalTrigger.Stop()
+			log.Info("global compaction loop exit")
+			return
 		case <-t.globalTrigger.C:
+			if t.isStopped() {
+				t.globalTrigger.Stop()
+				log.Info("global compaction loop exit")
+				return
+			}
 			// default signal, all collections withi isGlobal = true
-			_, err := t.TriggerCompaction(context.Background(),
+			_, err := t.TriggerCompaction(ctx,
 				NewCompactionSignal())
 			if err != nil {
 				log.Warn("unable to triggerCompaction", zap.Error(err))
@@ -195,8 +248,20 @@ func (t *compactionTrigger) schedule() {
 }
 
 // work method listens the signal channels and generate plans from them.
+func (t *compactionTrigger) closeWorkDone() {
+	t.workDoneOnce.Do(func() {
+		if t.workDone != nil {
+			close(t.workDone)
+		}
+	})
+}
+
 func (t *compactionTrigger) work() {
 	defer logutil.LogPanic()
+	ctx := t.lifecycleCtx()
+	stoppedErr := merr.WrapErrServiceUnavailable("compaction trigger is stopped")
+	defer t.closeWorkDone()
+	defer t.drainSignals(stoppedErr)
 
 	for {
 		var signal *compactionSignal
@@ -204,11 +269,24 @@ func (t *compactionTrigger) work() {
 		case <-t.closeCh.CloseCh():
 			log.Info("compaction trigger quit")
 			return
+		case <-ctx.Done():
+			log.Info("compaction trigger quit")
+			return
 		case signal = <-t.signals:
 		case signal = <-t.manualSignals:
 		}
+		if t.isStopped() {
+			if signal != nil {
+				signal.Notify(stoppedErr)
+			}
+			log.Info("compaction trigger quit")
+			return
+		}
 		err := t.handleSignal(signal)
 		if err != nil {
+			if t.isStopped() {
+				err = stoppedErr
+			}
 			log.Warn("unable to handleSignal", zap.Int64("signalID", signal.id), zap.Error(err))
 		}
 		signal.Notify(err)
@@ -216,12 +294,17 @@ func (t *compactionTrigger) work() {
 }
 
 func (t *compactionTrigger) stop() {
-	t.closeCh.Close()
+	_ = t.lifecycleCtx()
+	t.cancel()
+	if t.closeCh != nil {
+		t.closeCh.Close()
+	}
 	t.closeWaiter.Wait()
+	t.closeWorkDone()
 }
 
-func (t *compactionTrigger) getCollection(collectionID UniqueID) (*collectionInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+func (t *compactionTrigger) getCollection(ctx context.Context, collectionID UniqueID) (*collectionInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	coll, err := t.handler.GetCollection(ctx, collectionID)
 	if err != nil {
@@ -271,8 +354,19 @@ func (t *compactionTrigger) TriggerCompaction(ctx context.Context, signal *compa
 		return -1, nil
 	}
 
-	id, err := t.allocSignalID(ctx)
+	lifecycleCtx := t.lifecycleCtx()
+	stoppedErr := merr.WrapErrServiceUnavailable("compaction trigger is stopped")
+	if t.isStopped() {
+		return -1, stoppedErr
+	}
+
+	allocCtx, cancelAlloc := contextutil.MergeContext(ctx, lifecycleCtx)
+	id, err := t.allocSignalID(allocCtx)
+	cancelAlloc()
 	if err != nil {
+		if t.isStopped() && ctx.Err() == nil {
+			return -1, stoppedErr
+		}
 		return -1, err
 	}
 
@@ -286,7 +380,12 @@ func (t *compactionTrigger) TriggerCompaction(ctx context.Context, signal *compa
 
 	// non force mode, try best to sent signal only
 	if !signal.waitResult {
+		if t.isStopped() {
+			return -1, stoppedErr
+		}
 		select {
+		case <-lifecycleCtx.Done():
+			return -1, stoppedErr
 		case signalCh <- signal:
 		default:
 			log.Info("no space to send compaction signal",
@@ -299,15 +398,29 @@ func (t *compactionTrigger) TriggerCompaction(ctx context.Context, signal *compa
 	}
 
 	// force flag make sure signal is handle and returns error if any
+	signal.ctx = ctx
 	select {
-	case signalCh <- signal:
+	case <-lifecycleCtx.Done():
+		return -1, stoppedErr
 	case <-ctx.Done():
 		return -1, ctx.Err()
+	case signalCh <- signal:
 	}
 
+	return t.awaitSignalResult(ctx, id, signal, stoppedErr)
+}
+
+func (t *compactionTrigger) awaitSignalResult(ctx context.Context, id UniqueID, signal *compactionSignal, stoppedErr error) (UniqueID, error) {
 	select {
-	case err = <-signal.resultCh:
+	case err := <-signal.resultCh:
 		return id, err
+	case <-t.workDone:
+		select {
+		case err := <-signal.resultCh:
+			return id, err
+		default:
+			return -1, stoppedErr
+		}
 	case <-ctx.Done():
 		return -1, ctx.Err()
 	}
@@ -321,7 +434,17 @@ func (t *compactionTrigger) allocSignalID(ctx context.Context) (UniqueID, error)
 
 // handleSignal is the internal logic to convert compactionSignal into compaction tasks.
 func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
-	log := log.With(zap.Int64("compactionID", signal.id),
+	ctx := t.lifecycleCtx()
+	if signal.waitResult && signal.ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = contextutil.MergeContext(signal.ctx, ctx)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	log := log.Ctx(ctx).With(zap.Int64("compactionID", signal.id),
 		zap.Int64("signal.collectionID", signal.collectionID),
 		zap.Int64("signal.partitionID", signal.partitionID),
 		zap.Int64s("signal.segmentIDs", signal.segmentIDs))
@@ -343,7 +466,19 @@ func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
 		return nil
 	}
 
+	enqueued := false
+	finishOnCtxErr := func(err error) error {
+		if enqueued {
+			log.Warn("compaction tasks already enqueued before cancellation; preserving signal ID", zap.Error(err))
+			return nil
+		}
+		return err
+	}
 	for _, group := range groups {
+		if err := ctx.Err(); err != nil {
+			return finishOnCtxErr(err)
+		}
+
 		log := log.With(
 			zap.Int64("group.partitionID", group.partitionID),
 			zap.String("group.channel", group.channelName),
@@ -355,11 +490,17 @@ func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
 		}
 
 		if Params.DataCoordCfg.IndexBasedCompaction.GetAsBool() {
-			group.segments = FilterInIndexedSegments(context.Background(), t.handler, t.meta, signal.isForce, group.segments...)
+			group.segments = FilterInIndexedSegments(ctx, t.handler, t.meta, signal.isForce, group.segments...)
+			if err := ctx.Err(); err != nil {
+				return finishOnCtxErr(err)
+			}
 		}
 
-		coll, err := t.getCollection(group.collectionID)
+		coll, err := t.getCollection(ctx, group.collectionID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return finishOnCtxErr(ctx.Err())
+			}
 			log.Warn("get collection info failed, skip handling compaction", zap.Error(err))
 			if signal.collectionID != 0 {
 				return err
@@ -369,18 +510,27 @@ func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
 
 		if !signal.isForce && !isCollectionAutoCompactionEnabled(coll) {
 			log.RatedInfo(20, "collection auto compaction disabled")
-			return nil
+			if signal.collectionID != 0 {
+				return nil
+			}
+			continue
 		}
 
 		ct, err := getCompactTime(tsoutil.ComposeTSByTime(time.Now(), 0), coll)
 		if err != nil {
-			log.Warn("get compact time failed, skip to handle compaction")
-			return err
+			log.Warn("get compact time failed, skip to handle compaction", zap.Error(err))
+			if signal.collectionID != 0 {
+				return err
+			}
+			continue
 		}
 
 		expectedSize := getExpectedSegmentSize(t.meta, coll.ID, coll.Schema)
 		plans := t.generatePlans(group.segments, signal, ct, expectedSize)
 		for _, bucket := range plans {
+			if err := ctx.Err(); err != nil {
+				return finishOnCtxErr(err)
+			}
 			if !signal.isForce && t.inspector.isFull() {
 				log.Warn("skip to generate compaction plan due to handler full")
 				return merr.WrapErrServiceQuotaExceeded("compaction handler full")
@@ -388,10 +538,16 @@ func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
 			inputSegmentIDs := lo.Map(bucket.segments, func(s *SegmentInfo, _ int) int64 { return s.GetID() })
 
 			n := 11 * paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt64()
-			startID, endID, err := t.allocator.AllocN(n)
+			startID, endID, err := allocator.AllocNWithContext(ctx, t.allocator, n)
 			if err != nil {
 				log.Warn("fail to allocate id", zap.Error(err))
+				if ctx.Err() != nil {
+					return finishOnCtxErr(err)
+				}
 				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return finishOnCtxErr(err)
 			}
 			start := time.Now()
 			pts, _ := tsoutil.ParseTS(ct.startTime)
@@ -415,14 +571,19 @@ func (t *compactionTrigger) handleSignal(signal *compactionSignal) error {
 					End:   endID,
 				},
 			}
-			err = t.inspector.enqueueCompaction(task)
+			err = enqueueCompaction(ctx, t.inspector, task)
 			if err != nil {
 				log.Warn("failed to execute compaction task",
 					zap.Int64("planID", task.GetPlanID()),
 					zap.Int64s("inputSegments", inputSegmentIDs),
 					zap.Error(err))
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return finishOnCtxErr(ctxErr)
+				}
 				continue
 			}
+
+			enqueued = true
 
 			log.Info("time cost of generating compaction",
 				zap.Int64("planID", task.GetPlanID()),

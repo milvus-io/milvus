@@ -548,8 +548,26 @@ func (c *compactionInspector) getCompactionTask(planID int64) CompactionTask {
 	return t
 }
 
+type contextCompactionEnqueuer interface {
+	enqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error
+}
+
+func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
+	if enqueuer, ok := inspector.(contextCompactionEnqueuer); ok {
+		return enqueuer.enqueueCompactionWithContext(ctx, task)
+	}
+	return inspector.enqueueCompaction(task)
+}
+
 func (c *compactionInspector) enqueueCompaction(task *datapb.CompactionTask) error {
-	log := log.Ctx(context.TODO()).With(zap.Int64("planID", task.GetPlanID()), zap.Int64("triggerID", task.GetTriggerID()), zap.Int64("collectionID", task.GetCollectionID()), zap.String("type", task.GetType().String()))
+	return c.enqueueCompactionWithContext(context.Background(), task)
+}
+
+func (c *compactionInspector) enqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	log := log.Ctx(ctx).With(zap.Int64("planID", task.GetPlanID()), zap.Int64("triggerID", task.GetTriggerID()), zap.Int64("collectionID", task.GetCollectionID()), zap.String("type", task.GetType().String()))
 	t, err := c.createCompactTask(task)
 	if err != nil {
 		// Conflict is normal
@@ -562,14 +580,27 @@ func (c *compactionInspector) enqueueCompaction(task *datapb.CompactionTask) err
 	}
 
 	t.SetTask(t.ShadowClone(setStartTime(time.Now().Unix())))
-	err = t.SaveTaskMeta()
+	if err := ctx.Err(); err != nil {
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		return err
+	}
+	err = c.meta.SaveCompactionTask(ctx, t.GetTaskProto())
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
+		if ctx.Err() != nil {
+			if dropErr := c.meta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
+				log.Warn("failed to drop compaction task meta after canceled save", zap.Error(dropErr))
+			}
+		}
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
 		log.Warn("Failed to enqueue compaction task, unable to save task meta", zap.Error(err))
 		return err
 	}
 	if err = c.submitTask(t); err != nil {
 		log.Warn("submit compaction task failed", zap.Error(err))
+		if dropErr := c.meta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
+			log.Warn("failed to drop compaction task meta after submit failure", zap.Error(dropErr))
+		}
+		c.meta.GetCompactionTaskMeta().removeTaskStats(t.GetTaskProto().GetPlanID())
 		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
 		return err
 	}
