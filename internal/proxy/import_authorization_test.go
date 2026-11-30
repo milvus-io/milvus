@@ -470,3 +470,34 @@ func TestRetainedImportProgressAfterDrop(t *testing.T) {
 		})
 	}
 }
+
+func TestGetImportStateManualCommitAcrossCollectionDrop(t *testing.T) {
+	coord, _ := setupMetadataPrivileges(t)
+	c := &importAuthorizationCoordinator{
+		metadataPrivilegeCoordinator: coord,
+		progress: &internalpb.GetImportProgressResponse{
+			Status: merr.Success(), CollectionId: 41, CollectionName: "records",
+		},
+	}
+	node := &Proxy{mixCoord: c}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	ctx := NewContextWithMetadata(context.Background(), "root", "tenant_b")
+	req := &milvuspb.GetImportStateRequest{Task: 100}
+
+	poll := func(state internalpb.ImportJobState, want commonpb.ImportState) {
+		t.Run(state.String(), func(t *testing.T) {
+			c.progress.State = state
+			resp, err := node.GetImportState(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Equal(t, want, resp.GetState())
+		})
+	}
+
+	poll(internalpb.ImportJobState_Uncommitted, commonpb.ImportState_ImportStarted)
+	c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+		return &milvuspb.DescribeCollectionResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionID()))}, nil
+	}
+	poll(internalpb.ImportJobState_Committing, commonpb.ImportState_ImportStarted)
+	poll(internalpb.ImportJobState_Completed, commonpb.ImportState_ImportCompleted)
+}

@@ -4821,7 +4821,7 @@ func convertToV1GetImportResponse(rsp *internalpb.GetImportProgressResponse) *mi
 		switch state {
 		case internalpb.ImportJobState_Pending:
 			return commonpb.ImportState_ImportPending
-		case internalpb.ImportJobState_Importing:
+		case internalpb.ImportJobState_Importing, internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
 			return commonpb.ImportState_ImportStarted
 		case internalpb.ImportJobState_Completed:
 			return commonpb.ImportState_ImportCompleted
