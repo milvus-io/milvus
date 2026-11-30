@@ -117,6 +117,9 @@ v3.0.7 Copy task has only its destination partition and segment IDs. While
 that task can still publish, GC keeps build directories containing matching
 or unrecognized objects. GC rechecks installed index ownership before
 submitting listed keys from distinct directories for deletion.
+When a persisted dispatch plan exists, Copy checks every returned V0 index
+artifact against its exact planned directory before publishing any target.
+A result outside the plan fails the task and job so the restore can be retried.
 
 Referenced snapshots retain explicit catalog-backed index files and the
 selected revision and BuildID of each manifest-backed artifact. Restore and

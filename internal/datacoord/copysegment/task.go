@@ -1282,6 +1282,9 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task")
 		}
+		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
+			return failCopySegmentSync(ctx, task, copyMeta, err)
+		}
 		if staging {
 			expected := make(map[int64]bool, len(task.GetIdMappings()))
 			for _, mapping := range task.GetIdMappings() {
@@ -1366,6 +1369,50 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		return copyMeta.UpdateTask(ctx, task.GetTaskId(),
 			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 			UpdateCopyTaskReason(resp.GetReason()))
+	}
+	return nil
+}
+
+func validateV0CopyDestinations(task CopySegmentTask, results []*datapb.CopySegmentResult, mt *meta.Meta) error {
+	// A pre-upgrade InProgress assignment has no saved directories. V0 GC
+	// protects those copies by target partition and segment until handoff.
+	prefixes := task.GetCleanupPrefixes()
+	if len(prefixes) == 0 {
+		return nil
+	}
+	root := storage.PersistentStorageRootPath(Params)
+	if mt.ChunkManager != nil {
+		root = mt.ChunkManager.RootPath()
+	}
+	planned := make(map[string]struct{}, len(prefixes))
+	for _, prefix := range prefixes {
+		planned[prefix] = struct{}{}
+	}
+	partitions := make(map[int64]int64, len(task.GetIdMappings()))
+	for _, mapping := range task.GetIdMappings() {
+		partitions[mapping.GetTargetSegmentId()] = mapping.GetPartitionId()
+	}
+	for _, result := range results {
+		segmentID := result.GetSegmentId()
+		partitionID, mapped := partitions[segmentID]
+		for _, info := range result.GetIndexInfos() {
+			layout := info.GetIndexStorePathVersion()
+			if layout != indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED || len(info.GetIndexFilePaths()) == 0 {
+				continue
+			}
+			// The worker returns file keys. Reconstruct the same directory
+			// the catalog row will use, including the target and index version.
+			builder := metautil.NewIndexPathBuilder(root, layout, task.GetCollectionId(), partitionID, segmentID, info.GetBuildId(), info.GetVersion())
+			prefix := builder.BuildPrefix() + "/"
+			if _, reserved := planned[prefix]; !mapped || !reserved {
+				return merr.WrapErrServiceInternalMsg("copy task %d returned unplanned V0 index destination %s; retry the restore", task.GetTaskId(), prefix)
+			}
+			for _, key := range info.GetIndexFilePaths() {
+				if !strings.HasPrefix(builder.BuildFilePath(key), prefix) {
+					return merr.WrapErrServiceInternalMsg("copy task %d returned V0 index file key %q outside %s; retry the restore", task.GetTaskId(), key, prefix)
+				}
+			}
+		}
 	}
 	return nil
 }
