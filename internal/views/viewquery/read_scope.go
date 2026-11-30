@@ -3,6 +3,7 @@ package viewquery
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -16,24 +17,20 @@ type ReadScope struct {
 	Selection     *viewpb.SegmentSelection
 	SchemaVersion *int32
 	SkipGrowing   bool
-	// KeepViewLease retains topology through a physical row-count sample.
-	KeepViewLease bool
 }
 
 type SegmentHandleProvider interface {
-	Acquire(context.Context, ReadScope) (*segmentscheduler.PinnedSegments, error)
+	OpenScope(context.Context, ReadScope) (*OpenedReadScope, error)
+}
+
+// OpenedReadScope holds the topology lease through local planning and pinning.
+// Pin acquires independent read references. Release the scope even when Pin fails.
+type OpenedReadScope struct {
+	Local   optimizer.LocalSegmentScope
+	Pin     func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error)
+	Release func()
 }
 
 func readScope(shard *viewpb.ShardID, version *viewpb.QueryViewVersion, mvcc *viewpb.QueryPlanMVCC, partitions []int64) ReadScope {
 	return ReadScope{ShardID: qviews.FromProtoShardID(shard), Version: qviews.FromProtoQueryViewVersion(version), MVCC: mvcc, PartitionIDs: partitions}
-}
-
-// BindRelease transfers the selected segments to a read set. Sampling keeps the
-// topology lease until RowNum has been read from every segment.
-func (s ReadScope) BindRelease(releaseView, releaseSegments func()) func() {
-	if !s.KeepViewLease {
-		releaseView()
-		return releaseSegments
-	}
-	return func() { releaseSegments(); releaseView() }
 }

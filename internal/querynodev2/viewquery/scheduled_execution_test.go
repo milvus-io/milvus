@@ -20,14 +20,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	framework "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -131,6 +135,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		baseline[i], err = search(t.Context(), float32(i+1), false)
 		require.NoError(t, err)
 	}
+	t.Run("locally pruned FilterOnly", func(t *testing.T) { testPKPrunedFilterOnly(t, collection, handles, scheduler) })
 	t.Run("filter only returns per segment counts", func(t *testing.T) {
 		req := schedulertest.FloatANN(t, 1)
 		options := &viewpb.SearchExecutionOptions{FilterOnly: true}
@@ -392,4 +397,69 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 	var v T
 	return v
+}
+
+// Exercise the production QN provider and scheduler together, including the
+// zero counts needed by the client's second-round segment selection.
+func testPKPrunedFilterOnly(t *testing.T, collection *segments.Collection, handles []qnview.SealedSegmentHandle, scheduler *segmentscheduler.SQScheduler) {
+	cfg := &paramtable.Get().QueryNodeCfg.EnableSegmentFilter
+	old := cfg.SwapTempValue("true")
+	defer cfg.SwapTempValue(old)
+	view := &viewpb.QueryViewOfQueryNode{Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{1, 2, 3}}}}
+	mgr := &qnview.SegmentResourceManager{}
+	handler := qnview.NewQNQueryViewHandler(mgr)
+	server := framework.NewFramework(handler, handler.LocalOptimizer(), scheduler)
+	var releases int
+	lease := &qnview.QueryViewLease{View: view, Meta: &viewpb.QueryViewMeta{}, Release: func() { releases++ }}
+	defer mockey.Mock((*qnview.QNQueryViewHandler).AcquireReadyView).Return(lease, nil).Build().UnPatch()
+	defer mockey.Mock((*qnview.SegmentResourceManager).WaitTransformVisible).Return(nil).Build().UnPatch()
+	var candidates []pkoracle.PKFilterTarget
+	for _, h := range handles {
+		c := pkoracle.NewBloomFilterSet(h.ID(), 10, commonpb.SegmentState_Sealed)
+		c.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(h.ID())})
+		candidates = append(candidates, c)
+	}
+	defer mockey.Mock((*qnview.SegmentResourceManager).SealedPKCandidates).To(func(_ *qnview.SegmentResourceManager, _ qviews.QueryViewKey, parts []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget {
+		require.Equal(t, []int64{1, 2}, parts[0].GetSegmentIds())
+		return candidates
+	}).Build().UnPatch()
+	var pinned []int64
+	defer mockey.Mock((*qnview.SegmentResourceManager).AcquireSealedSegmentHandles).To(func(_ *qnview.SegmentResourceManager, _ context.Context, _ qviews.QueryViewKey, selected *viewpb.QueryViewOfQueryNode, _ uint64) ([]qnview.SealedSegmentHandle, error) {
+		pinned = nil
+		var out []qnview.SealedSegmentHandle
+		for _, p := range selected.GetPartitions() {
+			for _, id := range p.GetSegmentIds() {
+				pinned = append(pinned, id)
+				out = append(out, handles[id-1])
+			}
+		}
+		return out, nil
+	}).Build().UnPatch()
+	helper, err := typeutil.CreateSchemaHelper(collection.Schema())
+	require.NoError(t, err)
+	for i, tc := range []struct {
+		expr              string
+		pins, ids, counts []int64
+	}{
+		{"id == 2", []int64{2}, []int64{2, 1}, []int64{1, 0}},
+		{"id == -1", nil, []int64{1, 2}, []int64{0, 0}},
+	} {
+		req := schedulertest.FloatANN(t, 2)
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+		pred, err := planparserv2.CreateRetrievePlan(helper, tc.expr, nil)
+		require.NoError(t, err)
+		plan.GetVectorAnns().Predicates = pred.GetQuery().GetPredicates()
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		response, err := server.SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{
+			ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 2},
+			LegacyReq: req, ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: true}, SegmentSelection: &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Exclude, SegmentIds: []int64{3}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.pins, pinned)
+		require.Equal(t, tc.ids, response.LegacyResults.SealedSegmentIDsSearched)
+		require.Equal(t, tc.counts, response.LegacyResults.FilterValidCounts)
+		require.Equal(t, i+1, releases)
+	}
 }

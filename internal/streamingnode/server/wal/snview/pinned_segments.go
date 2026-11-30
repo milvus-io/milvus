@@ -9,13 +9,19 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-func (h *SNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadScope) (_ *segmentscheduler.PinnedSegments, err error) {
+func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
 	ts := scope.MVCC.GetGrowingTimetick()
 	channel := scope.ShardID.VChannel
 	if scope.SkipGrowing {
-		return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, ts, channel, nil, nil), nil
+		return &viewquery.OpenedReadScope{
+			Release: func() {},
+			Pin: func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
+				return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, ts, channel, nil, nil), nil
+			},
+		}, nil
 	}
 	timer := queryLease.Begin()
 	lease, err := h.acquireUpView(ctx, scope.ShardID, scope.Version, false)
@@ -45,7 +51,17 @@ func (h *SNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadSc
 	if err != nil {
 		return nil, err
 	}
-	timer = queryHandles.Begin()
+	return &viewquery.OpenedReadScope{
+		Release: lease.Release,
+		Pin: func(ctx context.Context, _ *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
+			return pinGrowing(ctx, scope, lease.Meta.GetCollectionId(), runtime, partitions)
+		},
+	}, nil
+}
+
+func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int64, runtime QueryRuntime, partitions []int64) (*segmentscheduler.PinnedSegments, error) {
+	channel := scope.ShardID.VChannel
+	timer := queryHandles.Begin()
 	handles, err := runtime.AcquireGrowingSegmentHandles(ctx, scope.Version.DataVersion, partitions)
 	timer.End(err)
 	if err != nil {
@@ -66,10 +82,10 @@ func (h *SNQueryViewHandler) Acquire(ctx context.Context, scope viewquery.ReadSc
 				return nil, err
 			}
 		}
-		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: lease.Meta.GetCollectionId(), PartitionID: handle.PartitionID(), VChannel: channel}, handle.Segment())
+		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: collectionID, PartitionID: handle.PartitionID(), VChannel: channel}, handle.Segment())
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}
 	}
-	return segmentscheduler.NewPinnedSegments(collection, querypb.DataScope_Streaming, ts, channel, selected, scope.BindRelease(lease.Release, release)), nil
+	return segmentscheduler.NewPinnedSegments(collection, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), channel, selected, release), nil
 }

@@ -5,7 +5,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -74,10 +73,10 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 	return w.queryViewHandler, nil
 }
 
-func (w *walAdaptorImpl) Acquire(ctx context.Context, scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	h, err := w.queryViewTaskHandler(scope.ShardID)
 	if err != nil {
 		return nil, err
 	}
-	return h.Acquire(ctx, scope)
+	return h.OpenScope(ctx, scope)
 }

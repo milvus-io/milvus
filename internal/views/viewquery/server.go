@@ -109,9 +109,10 @@ func subSelection(req *viewpb.SearchOnViewRequest, index int) *viewpb.SegmentSel
 }
 
 var (
-	workerQueryTotal   = stage.New("worker", "Search", "total")
-	workerQueryAcquire = stage.New("worker", "Search", "acquire_tasks")
-	workerQueryExecute = stage.New("worker", "Search", "execute_tasks")
+	workerQueryOptimize = stage.New("worker", "query_acquire", "local_optimize")
+	workerQueryTotal    = stage.New("worker", "Search", "total")
+	workerQueryAcquire  = stage.New("worker", "Search", "acquire_tasks")
+	workerQueryExecute  = stage.New("worker", "Search", "execute_tasks")
 )
 
 func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {

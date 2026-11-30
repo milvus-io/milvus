@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -36,6 +37,26 @@ func BorrowSearchHandle(handle SealedSegmentHandle) func() {
 	h := handle.(*resourceSegmentHandle)
 	h.borrowers.Add(1)
 	return h.dropRef
+}
+
+func (m *SegmentResourceManager) SealedPKCandidates(key qviews.QueryViewKey, partitions []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := m.views[key]
+	if v == nil {
+		return nil
+	}
+	var candidates []pkoracle.PKFilterTarget
+	for _, part := range partitions {
+		for _, id := range part.GetSegmentIds() {
+			if b := v.bindings[id]; b != nil && b.prepared != nil {
+				if c := b.prepared.read.PKCandidate(); c != nil && c.PkCandidateExist() {
+					candidates = append(candidates, c)
+				}
+			}
+		}
+	}
+	return candidates
 }
 
 func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, timetick uint64) ([]SealedSegmentHandle, error) {

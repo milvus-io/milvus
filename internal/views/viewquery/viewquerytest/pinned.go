@@ -15,8 +15,8 @@ import (
 
 type provider struct{ reads *sq.PinnedSegments }
 
-func (p provider) Acquire(context.Context, viewquery.ReadScope) (*sq.PinnedSegments, error) {
-	return p.reads, nil
+func (p provider) OpenScope(context.Context, viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sq.PinnedSegments, error) { return p.reads, nil }}, nil
 }
 
 func Search(ctx context.Context, s *sq.SQScheduler, reads *sq.PinnedSegments, req *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC) (*internalpb.SearchResults, error) {
