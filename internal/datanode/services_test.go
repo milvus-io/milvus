@@ -608,8 +608,7 @@ func TestOrdinaryFileImportUsesCollectionKey(t *testing.T) {
 	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
 	entries := []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:bGl2ZQ=="}}
 	cipher := &importContextReceiver{}
-	patch := mockey.Mock(hookutil.GetCipher).Return(cipher).Build()
-	defer patch.UnPatch()
+	t.Cleanup(hookutil.SetTestCipher(cipher))
 	for _, options := range [][]*commonpb.KeyValuePair{nil, {{Key: "backup", Value: "true"}}} {
 		keys, err := prepareImportCipher(options, properties, entries, 23)
 		require.NoError(t, err)

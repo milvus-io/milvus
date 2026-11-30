@@ -22,16 +22,19 @@
 
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "clustering/analyze_c.h"
+#include "common/EasyAssert.h"
 #include "indexbuilder/index_c.h"
 #include "pb/clustering.pb.h"
 #include "pb/index_cgo_msg.pb.h"
 #include "storage/PluginLoader.h"
 #include "storage/loon_ffi/ffi_reader_c.h"
 #include "storage/loon_ffi/ffi_writer_c.h"
+#include "storage/storage_c.h"
 #include "test_utils/Constants.h"
 
 namespace milvus::storage {
@@ -106,6 +109,10 @@ class ImportCipherPlugin : public RecordingCipherPlugin {
  public:
     using EncryptorResult =
         std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>;
+    MOCK_METHOD(void,
+                Update,
+                (int64_t, int64_t, const std::string&),
+                (override));
     MOCK_METHOD(EncryptorResult,
                 GetEncryptorForKeyset,
                 (int64_t, int64_t, const std::string&),
@@ -115,6 +122,18 @@ class ImportCipherPlugin : public RecordingCipherPlugin {
                 (int64_t, int64_t, const std::string&, const std::string&),
                 (const, override));
 };
+
+auto
+MakeCipherPluginGuard() {
+    auto& loader = PluginLoader::GetInstance();
+    auto previous = loader.getCipherPlugin();
+    return folly::makeGuard([&loader, previous = std::move(previous)] {
+        loader.unregisterPluginForTest("CipherPlugin");
+        if (previous) {
+            loader.registerPluginForTest(previous);
+        }
+    });
+}
 
 void
 ExpectMissingCipherPlugin(CStatus status) {
@@ -210,16 +229,9 @@ TEST(CipherPluginContextTest, RejectsMissingCipherPlugin) {
 }
 
 TEST(CipherPluginContextTest, WriterPreservesBinaryKeysAcrossStringBoundary) {
-    auto& loader = PluginLoader::GetInstance();
-    auto previous = loader.getCipherPlugin();
-    auto restore = folly::makeGuard([&] {
-        loader.unregisterPluginForTest("CipherPlugin");
-        if (previous) {
-            loader.registerPluginForTest(previous);
-        }
-    });
+    auto restore = MakeCipherPluginGuard();
     auto cipher = std::make_shared<RecordingCipherPlugin>();
-    loader.registerPluginForTest(cipher);
+    PluginLoader::GetInstance().registerPluginForTest(cipher);
 
     // A NUL at 16 or 24 used to silently select a shorter valid AES key.
     for (size_t nul_position : {0, 16, 24, 31}) {
@@ -257,17 +269,31 @@ TEST(CipherPluginContextTest, WriterPreservesBinaryKeysAcrossStringBoundary) {
 }
 
 TEST(CipherPluginContextTest, ImportWriterRejectsUnusableEncryptionParameters) {
+    auto restore = MakeCipherPluginGuard();
     auto& loader = PluginLoader::GetInstance();
-    auto previous = loader.getCipherPlugin();
-    auto restore = folly::makeGuard([&] {
-        loader.unregisterPluginForTest("CipherPlugin");
-        if (previous) {
-            loader.registerPluginForTest(previous);
-        }
-    });
+    loader.unregisterPluginForTest("CipherPlugin");
+
+    CPluginContext context{17, 23, "a2V5"};
+    char* key = nullptr;
+    char* metadata = nullptr;
+    auto expect_err = [&](CPluginContext* ctx, ErrorCode code) {
+        auto status = GetEncParams(ctx, &key, &metadata);
+        EXPECT_EQ(status.error_code, code);
+        free(const_cast<char*>(status.error_msg));
+        EXPECT_EQ(key, nullptr);
+        EXPECT_EQ(metadata, nullptr);
+    };
+
+    expect_err(&context, ErrorCode::Unsupported);
+    CPluginContext null_key{17, 23, nullptr};
+    CPluginContext empty_key{17, 23, ""};
+    for (auto* invalid :
+         {static_cast<CPluginContext*>(nullptr), &null_key, &empty_key}) {
+        expect_err(invalid, ErrorCode::InvalidParameter);
+    }
+
     auto cipher = std::make_shared<testing::StrictMock<ImportCipherPlugin>>();
     loader.registerPluginForTest(cipher);
-    CPluginContext context{17, 23, "a2V5"};
     auto encryptor = std::make_shared<testing::StrictMock<KeyOnlyEncryptor>>();
     for (const auto& [handle, dek, edek] :
          std::vector<std::tuple<bool, std::string, std::string>>{
@@ -283,22 +309,19 @@ TEST(CipherPluginContextTest, ImportWriterRejectsUnusableEncryptionParameters) {
         if (handle) {
             EXPECT_CALL(*encryptor, GetKey()).WillOnce(testing::Return(dek));
         }
-        char* key = nullptr;
-        char* metadata = nullptr;
-        auto status = GetEncParams(&context, &key, &metadata);
-        ASSERT_EQ(status.error_code, ErrorCode::InvalidParameter);
-        free(const_cast<char*>(status.error_msg));
-        EXPECT_EQ(key, nullptr);
-        EXPECT_EQ(metadata, nullptr);
+        expect_err(&context, ErrorCode::InvalidParameter);
     }
+
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "a2V5"))
+        .WillOnce(testing::Throw(SegcoreError(
+            ErrorCode::Unsupported, "writer keysets are unsupported")));
+    expect_err(&context, ErrorCode::Unsupported);
 
     std::string binary_dek(32, '\0');
     EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "a2V5"))
         .WillOnce(testing::Return(
             ImportCipherPlugin::EncryptorResult{encryptor, "target-edek"}));
     EXPECT_CALL(*encryptor, GetKey()).WillOnce(testing::Return(binary_dek));
-    char* key = nullptr;
-    char* metadata = nullptr;
     auto status = GetEncParams(&context, &key, &metadata);
     ASSERT_EQ(status.error_code, Success) << status.error_msg;
     auto cleanup = folly::makeGuard([&] {
@@ -308,6 +331,33 @@ TEST(CipherPluginContextTest, ImportWriterRejectsUnusableEncryptionParameters) {
     EXPECT_EQ(arrow::util::base64_decode(key), binary_dek);
     EXPECT_STREQ(metadata, "17_23_target-edek");
     EXPECT_EQ(cipher->update_count, 0);
+}
+
+TEST(CipherPluginContextTest, PluginContextUpdateExceptionsReturnStatus) {
+    auto restore = MakeCipherPluginGuard();
+    for (CPluginContext invalid :
+         {CPluginContext{17, 23, nullptr}, CPluginContext{17, 23, ""}}) {
+        auto status = PutOrRefPluginContext(invalid);
+        EXPECT_EQ(status.error_code, ErrorCode::InvalidParameter);
+        free(const_cast<char*>(status.error_msg));
+    }
+
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipherPlugin>>();
+    PluginLoader::GetInstance().registerPluginForTest(cipher);
+    CPluginContext context{17, 23, "dGFyZ2V0"};
+
+    EXPECT_CALL(*cipher, Update(17, 23, context.key))
+        .WillOnce(testing::Throw(SegcoreError(ErrorCode::InvalidParameter,
+                                              "invalid plugin context")));
+    auto status = PutOrRefPluginContext(context);
+    EXPECT_EQ(status.error_code, ErrorCode::InvalidParameter);
+    free(const_cast<char*>(status.error_msg));
+
+    EXPECT_CALL(*cipher, Update(17, 23, ""))
+        .WillOnce(testing::Throw(std::runtime_error("unref failed")));
+    status = UnRefPluginContext(context);
+    EXPECT_EQ(status.error_code, ErrorCode::UnexpectedError);
+    free(const_cast<char*>(status.error_msg));
 }
 
 }  // namespace
