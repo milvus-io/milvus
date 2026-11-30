@@ -11,6 +11,7 @@
 
 #include <arrow/builder.h>
 #include <fmt/core.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
@@ -2797,7 +2798,8 @@ JsonStatsReadFixture
 MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
                          const std::vector<std::string>& stats_input,
                          const std::vector<uint8_t>& valid,
-                         bool legacy) {
+                         bool legacy,
+                         CountedJsonStatsSlot* counted_stats = nullptr) {
     static std::atomic<int64_t> next_id{5597800};
     const auto id = next_id++;
     auto schema = std::make_shared<Schema>();
@@ -2830,8 +2832,13 @@ MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
     }
     auto* sealed =
         static_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
-    sealed->SetJsonStatsForTesting(
-        fid, MakeTestJsonStatsSlot(LoadBuiltJsonStatsIndex(built)));
+    if (counted_stats != nullptr) {
+        *counted_stats = MakeCountedJsonStatsSlot(built, fid);
+        sealed->SetJsonStatsForTesting(fid, counted_stats->slot);
+    } else {
+        sealed->SetJsonStatsForTesting(
+            fid, MakeTestJsonStatsSlot(LoadBuiltJsonStatsIndex(built)));
+    }
     auto snapshot = segment->CaptureReadSnapshot();
     // The base class only needs row metadata; Take/Scan delegate to the loaded
     // column retained by the real snapshot.
@@ -2909,6 +2916,134 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
 }
 
 }  // namespace
+
+TEST(JsonStatsEmptyStringTest, CachedFiltersDoNotLoadColdStats) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+        exec::ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+    exec::ExprResCacheManager::SetEnabled(true);
+    milvus::test::ExprBatchSizeGuard batch_size(5);
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+
+    std::vector<std::string> raw(17, R"({"a":"foo"})");
+    raw[12] = R"({"a":""})";
+    raw[13] = R"({"a":"bar"})";
+    raw[14] = R"({})";
+    raw[15] = R"({"a":null})";
+    auto legacy = raw;
+    legacy[12] = R"({"a":null})";
+    for (bool old : {false, true}) {
+        SCOPED_TRACE(old ? "legacy stats" : "new stats");
+        CountedJsonStatsSlot counted;
+        auto fixture = MakeJsonStatsReadFixture(
+            raw, old ? legacy : raw, {0xff, 0xff, 0x00}, old, &counted);
+        ASSERT_EQ(counted.translator->LoadCount(), 0);
+        const auto column =
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"});
+        proto::plan::GenericValue foo, bar;
+        foo.set_string_val("foo");
+        bar.set_string_val("bar");
+        const std::vector<expr::TypedExprPtr> filters{
+            std::make_shared<expr::UnaryRangeFilterExpr>(
+                column,
+                proto::plan::OpType::Equal,
+                foo,
+                std::vector<proto::plan::GenericValue>()),
+            std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{foo, bar},
+                false),
+            std::make_shared<expr::ExistsExpr>(column)};
+        for (const auto& filter : filters) {
+            SCOPED_TRACE(filter->ToString());
+            cache.Clear();
+            ColumnVectorPtr expected;
+            {
+                DisableExprCache disable_cache;
+                expected = milvus::test::EvalExprInBatches(
+                               filter, fixture.raw_segment.get(), raw.size())
+                               .result;
+            }
+            auto evaluate = [&](bool all_at_once) {
+                exec::QueryContext query(DEAFULT_QUERY_ID,
+                                         fixture.segment.get(),
+                                         raw.size(),
+                                         MAX_TIMESTAMP);
+                query.set_read_snapshot(fixture.snapshot);
+                exec::ExecContext exec_context(&query);
+                // Exercise the leaf's own cache, without the raw-cache adapter.
+                auto compiled =
+                    exec::CompileExpression(filter, &query, {}, false);
+                compiled->PrefetchAsync(pool);
+                compiled->WaitPrefetch();
+                if (all_at_once) {
+                    ASSERT_TRUE(compiled->CanExecuteAllAtOnce());
+                    compiled->SetExecuteAllAtOnce();
+                }
+                exec::EvalCtx eval_context(&exec_context);
+                TargetBitmapView expected_res(expected->GetRawData(),
+                                              raw.size());
+                TargetBitmapView expected_valid(expected->GetValidRawData(),
+                                                raw.size());
+                size_t seen = 0;
+                while (seen < raw.size()) {
+                    VectorPtr result;
+                    compiled->Eval(eval_context, result);
+                    ASSERT_NE(result, nullptr);
+                    auto actual = milvus::test::GetColumnVectorForTest(result);
+                    ASSERT_GT(actual->size(), 0);
+                    ASSERT_LE(seen + actual->size(), raw.size());
+                    TargetBitmapView res(actual->GetRawData(), actual->size());
+                    TargetBitmapView valid(actual->GetValidRawData(),
+                                           actual->size());
+                    for (size_t i = 0; i < actual->size(); ++i) {
+                        EXPECT_EQ(valid[i], expected_valid[seen + i]);
+                        if (expected_valid[seen + i]) {
+                            EXPECT_EQ(res[i], expected_res[seen + i]);
+                        }
+                    }
+                    seen += actual->size();
+                }
+            };
+
+            // A miss must load stats and, for legacy artifacts, repair results.
+            counted.slot->ManualEvictAll();
+            ASSERT_FALSE(counted.slot->IsCached(0));
+            const auto loads_before = counted.translator->LoadCount();
+            evaluate(false);
+            ASSERT_EQ(counted.translator->LoadCount(), loads_before + 1);
+            exec::ExprResCacheManager::Value cached;
+            cached.active_count = raw.size();
+            ASSERT_TRUE(
+                cache.Get(exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
+                                                         fixture.snapshot.get(),
+                                                         filter->ToString()),
+                          cached));
+
+            // Keep the result bitmap cached while making the stats cell cold.
+            ASSERT_TRUE(counted.slot->ManualEvictAll());
+            ASSERT_FALSE(counted.slot->IsCached(0));
+            fixture.column->rows.clear();
+            fixture.column->scans = 0;
+            for (bool all_at_once : {false, true}) {
+                evaluate(all_at_once);
+                EXPECT_FALSE(counted.slot->IsCached(0));
+                EXPECT_EQ(counted.translator->LoadCount(), loads_before + 1);
+                EXPECT_TRUE(fixture.column->rows.empty());
+                EXPECT_EQ(fixture.column->scans, 0);
+            }
+        }
+    }
+}
 
 TEST(JsonStatsEmptyStringTest, ScalarParentIgnoresLegacyStringDescendants) {
     DisableExprCache disable_cache;

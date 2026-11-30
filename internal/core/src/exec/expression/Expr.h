@@ -4282,6 +4282,13 @@ class SegmentExpr : public Expr {
             // EXISTS (which has no comparison value) need the capability check.
             if (IsStringDataType(value_type_) ||
                 value_type_ == DataType::NONE) {
+                // A cached bitmap already includes any legacy recheck. Reuse
+                // it before pinning stats, which may have been evicted while
+                // the expression result stayed cached.
+                if (TryCacheGet()) {
+                    exec_path_ = ExprExecPath::JsonStats;
+                    return;
+                }
                 auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
                 if (stats == nullptr) {
                     return;
