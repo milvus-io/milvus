@@ -470,3 +470,44 @@ The skips are memory variants of disk-only cases; their disk variants passed.
 This logging-only change adds no tests or unlink-fault injection. The failure
 branch was traced in source; this run is regression coverage, not a claim that
 failed-file reclamation or runtime warning output was fault-injection verified.
+
+
+### Immediate disk-read probe cleanup (2026-11-30)
+
+The immediate Get/GetWithStatus path now retains its backend without the
+preliminary Contains probe. DiskSlotFile::Get checks the signature and row count
+once before reserving the full bitmap pair. Successful immediate reads touch
+the segment Clock after the file lock is released. Standalone metadata Lookup
+keeps its original check and touch; deferred ReadWithStatus does not touch the
+segment or heat a replacement file through an old handle.
+
+Integration preserves the remote full-pair implementation from 56688fdd04:
+both memory and disk hits retain complete results for subsequent offset batches,
+and selective backend APIs remain removed. Raw prefetch already materializes
+the full pair through GetWithStatus, so it now also avoids the duplicate probe.
+Gathered outputs retain the existing ordinary query-output allocation semantics.
+Pinned-file eviction, charged-slot reuse and best-effort unlink are unchanged.
+
+New regressions cover large independently constructed signatures, metadata
+misses and stale row counts, budget rejection, Clock touch counts, short reads,
+and detached handles. Raw tests cover hit prefetch and a missing expression in
+an existing segment file. The indexed offset regression covers both backends
+and reuses its private pair after truncation and file deletion. Existing remote
+regressions cover full-pair budget fallback and raw multi-batch lifetime.
+
+The pre-integration source passed Dev CLI cloud C++ task
+`cpp-ut-local-lu-zhang-fix-expr-8dfe75f-7b0c5cc0062d171e-u59677`
+(239 passed, 3 skipped, 0 failed). That result does not validate this integrated
+tree. Integrated validation passed in Dev CLI cloud C++ task
+`cpp-ut-local-lu-zhang-fix-expr-8c5b20a-8db3865f1030244c-u59677`, using
+`cpp-ut local . -b master --allow-dirty -t all_tests` and filter
+`*ExprCache*:*ExprResCacheManager*:*DiskCache*:*DiskSlotFile*:*EntryPool*:*CacheCompressor*:*JsonFlatExpressionTest*:*IterativeFilter*`.
+Post-upload C++ edits only correct comments about standalone metadata Lookup;
+no executable code changed. No latency improvement is claimed.
+
+The integrated run executed 250 tests across 29 suites: 247 passed, 3 skipped,
+0 failed. Both backends passed the new independent-signature and detached-handle
+tests, and the JSON index reuse and raw prefetch regressions passed. The three
+skips are memory variants of disk-only concurrency cases; their disk variants
+passed. These are Dev CLI cloud results, not local C++ or PR Jenkins results.
+Local clang-format-15 and `git diff --check` checks passed.

@@ -17,6 +17,7 @@
 #include "test_utils/ExprCacheTestUtils.h"
 #include <gtest/gtest.h>
 #include <folly/ScopeGuard.h>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -116,6 +117,13 @@ class ExprCacheTestPeer {
     static size_t
     DiskBytes(const ExprResCacheManager& manager) {
         return manager.disk_budget_->GetUsedBytes();
+    }
+
+    static uint8_t
+    DiskSegmentUsage(ExprResCacheManager& manager,
+                     const ExprResCacheManager::Key& key) {
+        std::lock_guard lock(manager.disk_clock_mutex_);
+        return manager.disk_segment_usage_.at(key.SegmentKey());
     }
 
     static ExprResCacheManager::LookupResult
@@ -466,6 +474,123 @@ TEST_P(ExprCacheMaterializationTest,
     EXPECT_EQ(value.result->count(), kRows);
     EXPECT_EQ(value.valid_result->count(), kRows);
     EXPECT_EQ(manager_.GetMaterializationBytes(), kPairBytes);
+}
+
+TEST_P(ExprCacheMaterializationTest,
+       IndependentSignaturesAndMetadataProbesPreserveReadSemantics) {
+    // Separate requests construct equal canonical strings independently.
+    // Exercise the immediate-read path with an identity much larger than its
+    // result, as with large IN predicates.
+    const std::string signature(128 * 1024, 'x');
+    const milvus::test::ExprCacheKey stored{key_.segment_id, signature};
+    const milvus::test::ExprCacheKey requested{key_.segment_id, signature};
+    ExprResCacheManager::Value value;
+    value.active_count = kRows;
+    value.result = std::make_shared<milvus::TargetBitmap>(MakeBits(kRows));
+    value.valid_result =
+        std::make_shared<milvus::TargetBitmap>(MakeBits(kRows));
+    manager_.Put(stored, value);
+    ASSERT_EQ(manager_.GetEntryCount(), 2u);
+
+    const bool disk = GetParam() == milvus::exec::CacheMode::Disk;
+    const auto usage = [&]() {
+        return disk ? milvus::exec::ExprCacheTestPeer::DiskSegmentUsage(
+                          manager_, stored)
+                    : 0;
+    };
+    const auto initial_usage = usage();
+    auto reader = manager_.Lookup(requested, kRows);
+    ASSERT_TRUE(reader);
+    EXPECT_FALSE(manager_.Lookup(requested, kRows + 1));
+    EXPECT_FALSE(manager_.Lookup(
+        milvus::test::ExprCacheKey{key_.segment_id, "absent"}, kRows));
+    EXPECT_EQ(manager_.GetMaterializationBytes(), 0u);
+    const auto lookup_usage = initial_usage + (disk ? 1 : 0);
+    EXPECT_EQ(usage(), lookup_usage);
+
+    auto reservation = manager_.TryAcquireMaterialization(kRows);
+    ASSERT_TRUE(reservation);
+    ExprResCacheManager::Value output;
+    output.active_count = kRows;
+    EXPECT_EQ(manager_.GetWithStatus(requested, output),
+              ExprResCacheManager::LookupResult::ResourceLimit);
+    EXPECT_EQ(usage(), lookup_usage);
+    reservation.reset();
+
+    ASSERT_EQ(manager_.GetWithStatus(requested, output),
+              ExprResCacheManager::LookupResult::Hit);
+    EXPECT_TRUE(output.result->all());
+    EXPECT_TRUE(output.valid_result->all());
+    const auto read_usage = lookup_usage + (disk ? 1 : 0);
+    EXPECT_EQ(usage(), read_usage);
+    output = {};
+
+    // Deferred reads preserve the single Lookup touch. They must not add a
+    // global Clock touch on each read or heat a replacement file.
+    for (int batch = 0; batch < 3; ++batch) {
+        ASSERT_EQ(manager_.ReadWithStatus(reader, output),
+                  ExprResCacheManager::LookupResult::Hit);
+        EXPECT_EQ(output.result->size(), kRows);
+        EXPECT_TRUE(output.result->all());
+        EXPECT_TRUE(output.valid_result->all());
+        EXPECT_EQ(usage(), read_usage);
+        output = {};
+    }
+
+    if (disk) {
+        // A matching in-memory slot is not enough: a failed pread must neither
+        // heat the segment nor retain a materialization reservation.
+        std::filesystem::resize_file(
+            milvus::test::CacheFile(directory_, stored.segment_id), 0);
+        output.active_count = kRows;
+        EXPECT_EQ(manager_.GetWithStatus(requested, output),
+                  ExprResCacheManager::LookupResult::Miss);
+        EXPECT_EQ(manager_.ReadWithStatus(reader, output),
+                  ExprResCacheManager::LookupResult::Miss);
+        EXPECT_EQ(output.result, nullptr);
+        EXPECT_EQ(output.valid_result, nullptr);
+        EXPECT_EQ(usage(), read_usage);
+    }
+    EXPECT_EQ(manager_.GetMaterializationBytes(), 0u);
+}
+
+TEST_P(ExprCacheMaterializationTest,
+       DeferredReadsDoNotTouchReplacementSegments) {
+    auto reader = manager_.Lookup(key_, kRows);
+    ASSERT_TRUE(reader);
+    manager_.Clear();
+
+    // Clear does not retire the snapshot generation. A new file for the same
+    // segment key must not inherit touches from reads of the detached file.
+    ExprResCacheManager::Value value;
+    value.active_count = kRows;
+    value.result =
+        std::make_shared<milvus::TargetBitmap>(MakeBits(kRows, false));
+    value.valid_result =
+        std::make_shared<milvus::TargetBitmap>(MakeBits(kRows));
+    manager_.Put(key_, value);
+    ASSERT_EQ(manager_.GetEntryCount(), 1u);
+    const bool disk = GetParam() == milvus::exec::CacheMode::Disk;
+    const auto usage = [&]() {
+        return disk ? milvus::exec::ExprCacheTestPeer::DiskSegmentUsage(
+                          manager_, key_)
+                    : 0;
+    };
+    const auto replacement_usage = usage();
+    for (int batch = 0; batch < 3; ++batch) {
+        ExprResCacheManager::Value output;
+        ASSERT_EQ(manager_.ReadWithStatus(reader, output),
+                  ExprResCacheManager::LookupResult::Hit);
+        EXPECT_TRUE(output.result->all());
+        EXPECT_TRUE(output.valid_result->all());
+        EXPECT_EQ(usage(), replacement_usage);
+    }
+    EXPECT_EQ(manager_.GetMaterializationBytes(), 0u);
+    ExprResCacheManager::Value current;
+    current.active_count = kRows;
+    ASSERT_EQ(manager_.GetWithStatus(key_, current),
+              ExprResCacheManager::LookupResult::Hit);
+    EXPECT_TRUE(current.result->none());
 }
 
 TEST_P(ExprCacheMaterializationTest,

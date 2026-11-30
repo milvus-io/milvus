@@ -1298,8 +1298,28 @@ TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
 
     auto [sealed_hit_input, sealed_hit_adapter] =
         MakeAdapter("raw:disk-sealed");
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    sealed_hit_adapter->PrefetchAsync(pool);
+    sealed_hit_adapter->WaitPrefetch();
+    EXPECT_EQ(sealed_hit_input->prefetch_count, 0);
+    EXPECT_EQ(manager.GetMaterializationBytes(),
+              2 * ((kActiveCount + 63) / 64) * 8);
     EvalSequential(sealed_hit_adapter, sealed_eval_context);
     EXPECT_EQ(sealed_hit_input->eval_count, 0);
+
+    // A file for this segment exists, but a different expression must still
+    // prefetch its raw data and remain eligible for cache admission.
+    auto [new_input, new_adapter] = MakeAdapter("raw:disk-new-expression");
+    new_adapter->PrefetchAsync(pool);
+    new_adapter->WaitPrefetch();
+    EXPECT_EQ(new_input->prefetch_count, 1);
+    EvalSequential(new_adapter, sealed_eval_context);
+    EXPECT_EQ(new_input->eval_count, 3);
+    EXPECT_EQ(new_input->prefetch_count, 1);
+    ExprResCacheManager::Value new_cached;
+    new_cached.active_count = kActiveCount;
+    EXPECT_TRUE(manager.Get(RawCacheKey(*new_input), new_cached));
+    new_cached = {};
 
     manager.Clear();
     auto data = segcore::DataGen(schema_, kActiveCount, 126);

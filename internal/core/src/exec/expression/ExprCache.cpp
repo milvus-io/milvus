@@ -496,12 +496,34 @@ ExprResCacheManager::LookupResult
 ExprResCacheManager::GetWithStatus(const Key& key,
                                    Value& out_value,
                                    const std::function<void()>& before_decode) {
-    return ReadWithStatus(
-        Lookup(key, out_value.active_count), out_value, before_decode);
+    auto handle = AcquireReadHandle(key, out_value.active_count);
+    const auto status = ReadWithStatus(handle, out_value, before_decode);
+    if (status == LookupResult::Hit && handle.disk) {
+        // The immediate read checks the disk slot once, then touches the
+        // segment after Get() has released the file lock.
+        TryTouchDiskSegment(key.SegmentKey());
+    }
+    return status;
 }
 
 ExprResCacheManager::ReadHandle
 ExprResCacheManager::Lookup(const Key& key, int64_t active_count) {
+    auto handle = AcquireReadHandle(key, active_count);
+    // Standalone metadata callers need a confirmed slot. Immediate reads
+    // bypass this probe and let DiskSlotFile::Get validate the slot once.
+    // No manager lock may cover a file lock: even a metadata lookup can wait
+    // for readers completing pread on that file.
+    if (handle.disk) {
+        if (!handle.disk->Contains(key.signature, active_count)) {
+            return {};
+        }
+        TryTouchDiskSegment(key.SegmentKey());
+    }
+    return handle;
+}
+
+ExprResCacheManager::ReadHandle
+ExprResCacheManager::AcquireReadHandle(const Key& key, int64_t active_count) {
     ReadHandle handle;
     handle.signature = key.signature;
     handle.active_count = active_count;
@@ -522,14 +544,6 @@ ExprResCacheManager::Lookup(const Key& key, int64_t active_count) {
                 handle.disk = it->second;
             }
         }
-    }
-    // No manager lock may cover a file lock: even a metadata lookup can wait
-    // for readers completing pread on that file.
-    if (handle.disk) {
-        if (!handle.disk->Contains(key.signature, active_count)) {
-            return {};
-        }
-        TryTouchDiskSegment(key.SegmentKey());
     }
     return handle;
 }

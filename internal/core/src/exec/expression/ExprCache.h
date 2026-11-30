@@ -337,6 +337,11 @@ class ExprResCacheManager {
  private:
     ExprResCacheManager();
 
+    // Retain the backend without probing disk slots. Immediate reads let Get()
+    // validate the slot once; metadata-only Lookup() keeps its own slot check.
+    ReadHandle
+    AcquireReadHandle(const Key& key, int64_t active_count);
+
     // Requires state_mutex_ to be held.
     bool
     CanCacheSegmentLocked(SegmentType segment_type) const noexcept;
