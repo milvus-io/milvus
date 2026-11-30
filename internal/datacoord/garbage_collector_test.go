@@ -233,8 +233,10 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 	// Setup mocks
 	// New O(1) API: IsBuildIDGCBlocked encodes both "loaded state" and "is referenced".
 	// Block buildID 401; leave 402 unblocked.
+	var checkedBuildIDs []int64
 	mock1 := mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).To(
 		func(sm *snapshot.SnapshotMeta, collID, buildID int64) bool {
+			checkedBuildIDs = append(checkedBuildIDs, buildID)
 			return buildID == 401
 		}).Build()
 	defer mock1.UnPatch()
@@ -280,7 +282,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 
 	// Execute
 	gcx.RecycleUnusedSegIndexes(ctx, nil)
-	assert.Equal(t, 2, mock1.Times(), "snapshot protection must be checked for both build IDs")
+	assert.ElementsMatch(t, []int64{401, 402, 402}, checkedBuildIDs, "check both builds and recheck the deletion candidate")
 
 	// Verify
 	// Only segIdx2 should have its files removed (segIdx1 is protected by snapshot)

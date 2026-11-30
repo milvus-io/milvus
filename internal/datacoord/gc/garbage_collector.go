@@ -2541,7 +2541,7 @@ func (gc *GarbageCollector) recycleRecordOnlySegmentIndexes(ctx context.Context,
 			if ctx.Err() != nil {
 				return
 			}
-			if !gc.collectionGCPaused(item.summary.CollectionID) {
+			if !gc.IsPaused(item.summary.CollectionID) {
 				gc.recycleRecordOnlySegmentIndex(ctx, item.observed, item)
 			}
 		}
@@ -2559,7 +2559,7 @@ func (gc *GarbageCollector) recycleRecordOnlySegmentIndexes(ctx context.Context,
 	active := make([]segmentIndexGCItem, 0, len(items))
 	filePaths := make([]string, 0, len(items))
 	for _, item := range items {
-		if item.segIdx == nil || gc.collectionGCPaused(item.segIdx.CollectionID) ||
+		if item.segIdx == nil || gc.IsPaused(item.segIdx.CollectionID) ||
 			(gc.Option.SnapshotMeta != nil && gc.Option.SnapshotMeta.IsBuildIDGCBlocked(item.segIdx.CollectionID, item.segIdx.BuildID)) {
 			continue
 		}
@@ -2642,7 +2642,7 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 	// batch may have acknowledged a pause since these items were admitted.
 	// Recheck before starting deletion; do not acknowledge again until the
 	// manifest files and metadata have finished retiring.
-	if len(items) == 0 || ctx.Err() != nil || gc.collectionGCPaused(items[0].summary.CollectionID) {
+	if len(items) == 0 || ctx.Err() != nil || gc.IsPaused(items[0].summary.CollectionID) {
 		return
 	}
 	var manifestUpdates []*meta.SegmentInfo
