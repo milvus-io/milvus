@@ -103,7 +103,11 @@ func execute(cfg config, counter *wireCounter, result map[string]any) error {
 			if err != nil {
 				return err
 			}
-			rows = append(rows, map[string]any{"id": id})
+			vector, err := response.GetColumn("vector").Get(i)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, map[string]any{"id": id, "vector": vector})
 		}
 		result["rows"], result["count"] = rows, response.ResultCount
 		return response.Err

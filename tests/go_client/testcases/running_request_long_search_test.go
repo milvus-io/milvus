@@ -3,9 +3,12 @@
 package testcases
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +37,22 @@ type runningSearchExitEvent struct {
 }
 
 func TestGoCancelLongSearchWorkerExit(t *testing.T) {
+	for _, transport := range []string{"go", "rest"} {
+		t.Run(transport, func(t *testing.T) { checkGoCancelLongSearchWorkerExit(t, transport) })
+	}
+}
+
+func checkGoCancelLongSearchWorkerExit(t *testing.T, transport string) {
+	var rest runningSearchREST
+	if transport == "rest" {
+		rest.uri = strings.TrimRight(os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_URI"), "/")
+		if rest.uri == "" {
+			t.Skip("requires the T14 REST management endpoint")
+		}
+		rest.token = os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_TOKEN")
+	}
 	worker := newRunningRequestEvidencePod(t, "T14_WORKER", "querynode")
-	for _, stage := range []string{"waiting", "computing"} {
+	for _, stage := range []string{"waiting", "computing", "compute_log"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(context.Background(), 4*time.Minute)
 			defer stop()
@@ -82,23 +99,32 @@ func TestGoCancelLongSearchWorkerExit(t *testing.T) {
 				}
 				return matching
 			}
-			var requestID string
-			require.Eventually(t, func() bool {
-				response, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection.Name))
-				if err != nil || len(response.NodeResults) == 0 || len(response.Requests) != 1 {
-					return false
-				}
-				for _, node := range response.NodeResults {
-					if node.Err != nil || node.Unimplemented {
-						return false
+			list := func() []*entity.RunningRequest {
+				if transport == "rest" {
+					data := rest.post(t, ctx, "list", map[string]any{"collectionName": collection.Name})
+					rows := make([]*entity.RunningRequest, 0, len(data.Requests))
+					for _, row := range data.Requests {
+						rows = append(rows, &entity.RunningRequest{ID: row.ID, TraceID: row.Trace, Type: row.Type, Cancellable: row.Cancellable})
 					}
+					return rows
 				}
-				row := response.Requests[0]
-				if row.TraceID == traceID && row.Type == "Search" && row.Cancellable {
-					requestID = row.ID
+				return runningRequestSpecialtyList(t, ctx, operator, collection.Name)
+			}
+			var requestID string
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+				rows := list()
+				if len(rows) > 0 {
+					require.Len(t, rows, 1)
+					require.Equal(t, traceID, rows[0].TraceID)
+					require.Equal(t, "Search", rows[0].Type)
+					require.True(t, rows[0].Cancellable)
+					requestID = rows[0].ID
+					break
 				}
-				return requestID != ""
-			}, 10*time.Second, 20*time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
+			}
+			require.NotEmpty(t, requestID)
+
 			waitEvent := func(path string) runningSearchExitEvent {
 				for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
 					if rows := events(path); len(rows) > 0 {
@@ -113,9 +139,39 @@ func TestGoCancelLongSearchWorkerExit(t *testing.T) {
 			start := waitEvent("t14-start")
 			require.Equal(t, stage, start.Stage)
 			require.NotEmpty(t, start.Task)
+			nativePrefix := root + "/native-" + start.Task
+			if stage == "compute_log" {
+				require.Eventually(t, func() bool {
+					_, err := worker.run(ctx, "test", "-s", nativePrefix+".entered.json")
+					return err == nil
+				}, 20*time.Second, 100*time.Millisecond)
+				t.Cleanup(func() {
+					worker.mustRun(t, context.Background(), "rm", "-f", nativePrefix+".entered.json",
+						nativePrefix+".canceled.json", nativePrefix+".released.json", nativePrefix+".release")
+				})
+				var checkpoint struct {
+					Trace     string `json:"trace_id"`
+					Position  string `json:"position"`
+					Completed int    `json:"completed_queries"`
+					Remaining int    `json:"remaining_queries"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(worker.read(ctx, t, nativePrefix+".entered.json")), &checkpoint))
+				require.Equal(t, traceID, checkpoint.Trace)
+				require.Equal(t, "between_vector_batches", checkpoint.Position)
+				require.Equal(t, 1, checkpoint.Completed)
+				require.Equal(t, len(vectors)-1, checkpoint.Remaining)
+			}
 			require.Empty(t, events("t14-exit"), "worker already exited")
 			reason := "cancel long Search during " + stage
-			cancelRunningRequestSpecialty(t, ctx, operator, requestID, reason)
+			if transport == "rest" {
+				data := rest.post(t, ctx, "cancel", map[string]any{"requestIds": []string{requestID}, "reason": reason})
+				require.Len(t, data.Canceled, 1)
+				require.Equal(t, requestID, data.Canceled[0].ID)
+				require.Empty(t, data.NotFound)
+				require.Empty(t, data.Undetermined)
+			} else {
+				cancelRunningRequestSpecialty(t, ctx, operator, requestID, reason)
+			}
 			requireRunningRequestCanceled(t, receiveRunningRequestResult(t, ctx, done), reason)
 			exit := waitEvent("t14-exit")
 			require.Equal(t, start.Task, exit.Task)
@@ -143,9 +199,19 @@ func TestGoCancelLongSearchWorkerExit(t *testing.T) {
 					}
 				}
 				require.True(t, found, "missing native cancellation for trace %s", traceID)
+				if stage == "compute_log" {
+					var checkpoint struct {
+						Trace    string `json:"trace_id"`
+						Canceled bool   `json:"canceled"`
+					}
+					require.NoError(t, json.Unmarshal([]byte(worker.read(ctx, t, nativePrefix+".canceled.json")), &checkpoint))
+					require.Equal(t, traceID, checkpoint.Trace)
+					require.True(t, checkpoint.Canceled)
+					require.Empty(t, worker.read(ctx, t, nativePrefix+".released.json"))
+				}
 			}
 			require.Len(t, events("t14-start"), 1, "unexpected worker restart")
-			require.Empty(t, runningRequestSpecialtyList(t, ctx, operator, collection.Name))
+			require.Empty(t, list())
 			control, err := search(ctx, 1)
 			require.NoError(t, err)
 			require.Len(t, control, 1)
@@ -153,4 +219,55 @@ func TestGoCancelLongSearchWorkerExit(t *testing.T) {
 			require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
 		})
 	}
+}
+
+type runningSearchREST struct {
+	uri, token string
+}
+
+type runningSearchRESTRow struct {
+	ID          string `json:"requestId"`
+	Trace       string `json:"traceId"`
+	Type        string `json:"type"`
+	Cancellable bool   `json:"cancellable"`
+}
+
+type runningSearchRESTResult struct {
+	Requests     []runningSearchRESTRow `json:"requests"`
+	Canceled     []runningSearchRESTRow `json:"canceled"`
+	NotFound     []string               `json:"notFound"`
+	Undetermined []string               `json:"undetermined"`
+	Nodes        []struct {
+		Code          int  `json:"code"`
+		Unimplemented bool `json:"unimplemented"`
+	} `json:"nodeResults"`
+}
+
+func (r runningSearchREST) post(t *testing.T, ctx context.Context, action string, payload map[string]any) runningSearchRESTResult {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.uri+"/v2/vectordb/requests/running/"+action, bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if r.token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.token)
+	}
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	var reply struct {
+		Code *int                    `json:"code"`
+		Data runningSearchRESTResult `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&reply))
+	require.NotNil(t, reply.Code)
+	require.Zero(t, *reply.Code)
+	require.NotEmpty(t, reply.Data.Nodes)
+	for _, node := range reply.Data.Nodes {
+		require.Zero(t, node.Code)
+		require.False(t, node.Unimplemented)
+	}
+	return reply.Data
 }

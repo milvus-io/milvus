@@ -14,7 +14,7 @@ TOPK = 10
 
 
 @contextmanager
-def search_collection(app, collection, *, fields=("vector",), index_type="FLAT"):
+def search_collection(app, collection, *, fields=("vector",), index_type="FLAT", rows=ROWS):
     with ExitStack() as resources:
         schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -23,13 +23,13 @@ def search_collection(app, collection, *, fields=("vector",), index_type="FLAT")
         app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
         resources.callback(app.drop_collection, collection, timeout=30)
         generator = np.random.default_rng(1113)
-        for start in range(0, ROWS, 5000):
-            count = min(5000, ROWS - start)
+        for start in range(0, rows, 5000):
+            count = min(5000, rows - start)
             columns = [generator.random((count, DIM), dtype=np.float32).tolist() for _ in fields]
-            rows = [
+            batch = [
                 {"id": start + offset, **dict(zip(fields, vectors))} for offset, vectors in enumerate(zip(*columns))
             ]
-            app.insert(collection, rows, timeout=60)
+            app.insert(collection, batch, timeout=60)
         app.flush(collection, timeout=120)
         indexes = app.prepare_index_params()
         index_params = {"nlist": 128} if index_type == "IVF_FLAT" else {}

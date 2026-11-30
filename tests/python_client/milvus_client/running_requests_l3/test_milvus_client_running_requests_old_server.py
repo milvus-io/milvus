@@ -1,9 +1,13 @@
 """New clients against the explicitly selected pre-List/Cancel server."""
 
+import json
+import subprocess
 from os import environ
+from pathlib import Path
 from uuid import uuid4
 
 import grpc
+import numpy as np
 import pytest
 import requests
 from common.common_type import CaseLabel
@@ -62,10 +66,10 @@ def test_rest_management_route_absent_on_old_server(action, running_requests_old
 def old_server_dql_data(request, running_requests_old_server):
     app, _ = running_requests_old_server
     collection = f"running_requests_compat_{uuid4().hex}"
-    vectors = [[float(i)] * 8 for i in range(4)]
+    vectors = [[float(i)] * 128 for i in range(4)]
     schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
-    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=8)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=128)
     app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=60)
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=30))
     app.insert(collection, [{"id": i, "vector": vector} for i, vector in enumerate(vectors)], timeout=30)
@@ -136,4 +140,68 @@ def test_new_pymilvus_and_rest_preserve_dql_on_old_server(
     scores = [hit["distance"] for hit in sdk_hits]
     assert [hit["distance"] for hit in body["data"]] == pytest.approx(scores)
     if kind == "Search":
-        assert scores == pytest.approx([0.0, 8.0])
+        assert scores == pytest.approx([0.0, 128.0])
+
+
+@pytest.mark.tags(CaseLabel.L3)
+@pytest.mark.parametrize("sdk", ["python", "go", "node"])
+@pytest.mark.parametrize("kind", ["Search", "HybridSearch", "Query"])
+def test_legacy_sdk_preserves_dql_on_old_server(
+    sdk, kind, running_requests_old_server, old_server_dql_data, token, tmp_path
+):
+    env_key = f"MILVUS_RUNNING_REQUEST_OLD_{sdk.upper()}"
+    # The Node worker uses the pinned dependencies in compat_node/package.json.
+    executable = environ.get(env_key)
+    if not executable:
+        pytest.skip(f"Requires {env_key} with the pinned legacy SDK")
+    command = [executable]
+    version = "2.6.5"
+    if sdk == "python":
+        worker = Path(__file__).resolve().parents[1] / "running_requests_legacy_worker.py"
+        command.append(str(worker))
+        version = "3.0.2"
+
+    _, uri = running_requests_old_server
+    name, vectors = old_server_dql_data
+    vector_file = tmp_path / "vectors.f32"
+    np.asarray(vectors[1:2], dtype="<f4").tofile(vector_file)
+    config = {
+        "uri": uri,
+        "token": token,
+        "kind": kind,
+        "collection": name,
+        "expr": "id in [1, 2]",
+        "limit": 2,
+        "vectors": str(vector_file),
+    }
+    if sdk == "node":
+        version = "3.0.11"
+        node_config = {key.capitalize(): value for key, value in config.items()}
+        node_config["URI"] = config["uri"]
+        node_config["NQ"] = 1
+        node_config["Token"] = config["token"] or ""
+        request = tmp_path / "node-request.json"
+        request.write_text(json.dumps(node_config))
+        command.extend([str(Path(__file__).with_name("compat_node") / "worker.cjs"), str(request)])
+
+    result = subprocess.run(command, input=json.dumps(config), capture_output=True, text=True, timeout=100)
+    assert result.returncode == 0, result.stderr
+    reply = json.loads(result.stdout)
+    assert reply["version"] == version and "code" not in reply, reply
+    assert reply["native_list"] is False and reply["native_cancel"] is False, reply
+    if sdk == "node":
+        assert reply["ok"] and reply["rpc_counts"].get(kind) == 1, reply
+    else:
+        assert reply["rpc_count"] == 1, reply
+    if kind == "Query":
+        assert reply["count"] == 2
+        assert sorted((int(row["id"]), row["vector"]) for row in reply["rows"]) == [
+            (1, vectors[1]), (2, vectors[2])
+        ]
+        return
+    assert reply.get("count", reply.get("groups")) == 1
+    assert [int(hit["id"]) for hit in reply["hits"]] == [1, 2], reply
+    if kind == "Search":
+        assert [hit["distance"] for hit in reply["hits"]] == pytest.approx([0.0, 128.0])
+    else:
+        assert [hit["distance"] for hit in reply["hits"]] == pytest.approx([2 / 61, 2 / 62])
