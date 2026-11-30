@@ -110,15 +110,23 @@ func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
 		require.Equal(t, "text", infos[0].Field)
 		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
 	})
-	schema := coll.ToCollectionSchemaPB()
-	// An old, dormant field could contain invalid routing and can still be dropped.
-	coll.Fields = append(coll.Fields, &model.Field{Name: "obsolete", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+	// A dormant invalid field must not block dropping another one.
+	coll.Fields = append(coll.Fields, &model.Field{Name: "dormant", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
 		{Key: "enable_analyzer", Value: "true"}, {Key: "multi_analyzer_params", Value: `{}`},
 	}})
+	schema := coll.ToCollectionSchemaPB()
+	obsolete := model.CloneField(coll.Fields[1])
+	obsolete.Name = "obsolete"
+	coll.Fields = append(coll.Fields, obsolete)
 	_, err := core.validateChangedAnalyzers(context.Background(), coll, schema)
 	require.NoError(t, err)
 	require.Zero(t, calls)
 	require.Equal(t, previous, schema.Fields[0].TypeParams[1].Value)
+	schema.Fields[1].TypeParams[1].Value = `{"analyzers":{}}`
+	_, err = core.validateChangedAnalyzers(context.Background(), coll, schema)
+	require.Error(t, err)
+	require.Zero(t, calls)
+	schema.Fields[1].TypeParams[1].Value = `{}`
 	schema.Fields[0].TypeParams[1].Value = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/different/stop.txt"}}]}`
 	_, err = core.validateChangedAnalyzers(context.Background(), coll, schema)
 	require.Error(t, err)
