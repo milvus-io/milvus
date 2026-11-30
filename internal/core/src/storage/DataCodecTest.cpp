@@ -290,10 +290,10 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
             data->FillFieldData(std::make_shared<arrow::ChunkedArray>(arrays));
             EXPECT_EQ(data->get_num_rows(), 3);
             EXPECT_EQ(data->get_valid_rows(), 2);
-            EXPECT_EQ(
-                std::static_pointer_cast<FieldData<SparseFloatVector>>(data)
-                    ->Dim(),
-                18);
+            EXPECT_EQ(std::static_pointer_cast<
+                          milvus::FieldData<milvus::SparseFloatVector>>(data)
+                          ->Dim(),
+                      18);
             // Existing encoded sparse columns remain a zero-copy pass-through.
             EXPECT_EQ(storage::NormalizeExternalArrow(binary, meta), binary);
         }
@@ -304,7 +304,7 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
         auto sparse = CopyAndWrapSparseRow(view.data(), view.size());
         EXPECT_EQ(sparse.dim(), 4294967295LL);
         for (bool nullable : {false, true}) {
-            FieldData<SparseFloatVector> all_valid(
+            milvus::FieldData<milvus::SparseFloatVector> all_valid(
                 DataType::VECTOR_SPARSE_U32_F32, nullable);
             all_valid.FillFieldData(boundary);
             EXPECT_EQ(all_valid.get_valid_rows(), 1);
@@ -321,8 +321,8 @@ TEST(storage, SparseVectorDimensionAcrossAppends) {
 
     for (bool nullable : {false, true}) {
         SCOPED_TRACE(nullable);
-        FieldData<SparseFloatVector> field(DataType::VECTOR_SPARSE_U32_F32,
-                                           nullable);
+        milvus::FieldData<milvus::SparseFloatVector> field(
+            DataType::VECTOR_SPARSE_U32_F32, nullable);
         EXPECT_EQ(field.Dim(), 0);
         field.FillFieldData(&rows[1], 1);
         EXPECT_EQ(field.Dim(), 3);
@@ -352,7 +352,8 @@ TEST(storage, NullableSparseRowsAcrossDifferentValidityDensities) {
     rows[0].set_at(0, 4096, 1.0f);
     rows[1].set_at(0, 2, 1.0f);
     rows[2].set_at(0, 7, 1.0f);
-    FieldData<SparseFloatVector> field(DataType::VECTOR_SPARSE_U32_F32, true);
+    milvus::FieldData<milvus::SparseFloatVector> field(
+        DataType::VECTOR_SPARSE_U32_F32, true);
 
     field.FillFieldData(&rows[0], 1);
     const uint8_t validity[] = {0, 1};  // Only row 8 of the 16 is valid.
