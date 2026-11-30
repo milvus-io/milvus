@@ -30,7 +30,7 @@ void
 SegcoreSetEnableInterminSegmentIndex(const bool);
 
 void
-SegcoreSetMutableScalarIndex(bool enabled);
+SegcoreSetMutableScalarIndex(bool enabled, bool single);
 
 CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);

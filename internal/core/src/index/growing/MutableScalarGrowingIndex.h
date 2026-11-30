@@ -22,11 +22,15 @@
 
 namespace milvus::index {
 
+enum class MutableScalarIndexFormat { Posting, Single };
+
 // Construction is the only place that knows the backend. Segment and Expr use
 // the existing growing and reader contracts. Accounting stays with storage,
 // including allocations retained by older pins; the index reports it through
 // MemoryUsage() without charging it again.
 std::unique_ptr<IGrowingIndex>
-CreateMutableScalarGrowingIndex(DataType type);
+CreateMutableScalarGrowingIndex(
+    DataType type,
+    MutableScalarIndexFormat format = MutableScalarIndexFormat::Posting);
 
 }  // namespace milvus::index

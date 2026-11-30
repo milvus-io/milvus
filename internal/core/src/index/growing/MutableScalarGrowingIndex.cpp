@@ -141,6 +141,32 @@ OwnScalarKey(const T& value, const ByteCounter& bytes) {
     }
 }
 
+// A scalar search key compares equal to all (value, offset) keys for that
+// value. Composite keys retain offset ordering for bounded cursor resumption.
+template <typename T>
+struct SingleScalarLess {
+    using is_transparent = void;
+    template <typename A, typename B>
+    bool
+    operator()(const std::pair<A, uint32_t>& a,
+               const std::pair<B, uint32_t>& b) const {
+        return ScalarLess<T>{}(a.first, b.first) ||
+               (!ScalarLess<T>{}(b.first, a.first) && a.second < b.second);
+    }
+    template <typename A>
+    bool
+    operator()(const std::pair<A, uint32_t>& a, const T& b) const {
+        return ScalarLess<T>{}(a.first, b);
+    }
+    template <typename B>
+    bool
+    operator()(const T& a, const std::pair<B, uint32_t>& b) const {
+        return ScalarLess<T>{}(a, b.first);
+    }
+};
+
+struct EmptyScalarPayload {};
+
 template <typename T>
 ReaderCaps
 MutableScalarCaps() {
@@ -150,7 +176,7 @@ MutableScalarCaps() {
             .pattern_match = std::is_same_v<T, std::string_view>};
 }
 
-template <typename T>
+template <typename T, bool Single>
 struct MutableScalarStorage {
     using Offsets = absl::InlinedVector<uint32_t, 2>;
     struct Posting {
@@ -213,16 +239,18 @@ struct MutableScalarStorage {
         };
     };
     using PostingPtr = std::shared_ptr<Posting>;
-    using Pair = std::pair<const ScalarKey<T>, PostingPtr>;
-    using Tree = absl::btree_map<ScalarKey<T>,
-                                 PostingPtr,
-                                 ScalarLess<T>,
-                                 ScalarAllocator<Pair>>;
+    using Key = std::
+        conditional_t<Single, std::pair<ScalarKey<T>, uint32_t>, ScalarKey<T>>;
+    using Less = std::conditional_t<Single, SingleScalarLess<T>, ScalarLess<T>>;
+    using Payload = std::conditional_t<Single, EmptyScalarPayload, PostingPtr>;
+    using Entry = std::conditional_t<Single, uint32_t, const Posting*>;
+    using Pair = std::pair<const Key, Payload>;
+    using Tree = absl::btree_map<Key, Payload, Less, ScalarAllocator<Pair>>;
     MutableScalarStorage(DataType type, ByteCounter bytes)
         : bytes(std::move(bytes)),
           object_charge(this->bytes, sizeof(MutableScalarStorage)),
           type(type),
-          tree(ScalarLess<T>{}, ScalarAllocator<Pair>(this->bytes)) {
+          tree(Less{}, ScalarAllocator<Pair>(this->bytes)) {
     }
 
     ~MutableScalarStorage() {
@@ -313,33 +341,60 @@ struct MutableScalarStorage {
         }
     }
 
-    size_t
-    EstimatedCount(const Posting& posting) const {
-        CheckHealthy();
-        // Advisory use only; this relaxed read never authorizes element access.
-        return posting.completed.load(std::memory_order_relaxed);
+    void
+    AppendValue(const T& value, uint32_t offset) {
+        if constexpr (Single) {
+            auto key = Key{OwnScalarKey<T>(value, bytes), offset};
+            // Every row changes the tree. Never expose an iterator across an
+            // unlock; single entries have no separate allocation or admission.
+            std::unique_lock tree_lock(tree_mutex);
+            try {
+                tree.try_emplace(std::move(key));
+            } catch (...) {
+                RecordFailure();
+                throw;
+            }
+        } else {
+            AppendOffset(GetOrCreatePosting(value), offset);
+        }
     }
 
-    // Emit the pinned reader's prefix into a query-private result. Later
-    // appends cannot change existing offsets. Fix set/clear at compile time
-    // instead of carrying a runtime bool through each bitmap assignment.
+    size_t
+    EstimatedCount(Entry entry) const {
+        CheckHealthy();
+        if constexpr (Single) {
+            return 1;
+        } else {
+            // Advisory only; this never authorizes element access.
+            return entry->completed.load(std::memory_order_relaxed);
+        }
+    }
+
     template <bool Matched>
     void
-    Emit(const Posting& posting, TargetBitmap& result, int64_t count) const {
-        typename Posting::ReadGuard read_guard(posting);
-        CheckHealthy();
-        const auto completed =
-            posting.completed.load(std::memory_order_acquire);
-        const auto* end = posting.read_data + completed;
-        for (auto* current = posting.read_data; current != end; ++current) {
-            const auto offset = *current;
-            if (offset >= count) {
-                break;
+    Emit(Entry entry, TargetBitmap& result, int64_t count) const {
+        if constexpr (Single) {
+            if (entry < count) {
+                if constexpr (Matched)
+                    result.set(entry);
+                else
+                    result.reset(entry);
             }
-            if constexpr (Matched) {
-                result.set(offset);
-            } else {
-                result.reset(offset);
+        } else {
+            const auto& posting = *entry;
+            typename Posting::ReadGuard read_guard(posting);
+            CheckHealthy();
+            const auto completed =
+                posting.completed.load(std::memory_order_acquire);
+            const auto* end = posting.read_data + completed;
+            for (auto* current = posting.read_data; current != end; ++current) {
+                const auto offset = *current;
+                if (offset >= count)
+                    break;
+                if constexpr (Matched)
+                    result.set(offset);
+                else
+                    result.reset(offset);
             }
         }
     }
@@ -367,17 +422,20 @@ struct MutableScalarStorage {
     std::atomic<bool> failed{false};
 };
 
-template <typename T>
+template <typename T, bool Single>
 class MutableScalarReader final
     : public IIndexReaderBase,
       public IScalarPredicateReader<T>,
       public INullReader,
-      public PatternMatchReaderAdapter<MutableScalarReader<T>, T, true> {
+      public PatternMatchReaderAdapter<MutableScalarReader<T, Single>,
+                                       T,
+                                       true> {
  public:
-    MutableScalarReader(std::shared_ptr<MutableScalarStorage<T>> storage,
-                        int64_t count,
-                        SharedValidityBitmap::Snapshot validity,
-                        std::shared_ptr<ScalarMemoryCharge> validity_charge)
+    MutableScalarReader(
+        std::shared_ptr<MutableScalarStorage<T, Single>> storage,
+        int64_t count,
+        SharedValidityBitmap::Snapshot validity,
+        std::shared_ptr<ScalarMemoryCharge> validity_charge)
         : storage_(std::move(storage)),
           count_(count),
           validity_(std::move(validity)),
@@ -407,16 +465,29 @@ class MutableScalarReader final
         storage_->CheckHealthy();
         TargetBitmap result(count_, false);
         for (size_t i = 0; i < n; ++i) {
-            const Posting* posting = nullptr;
-            {
-                std::shared_lock lock(storage_->tree_mutex);
-                storage_->CheckHealthy();
-                const auto it = storage_->tree.find(values[i]);
-                if (it != storage_->tree.end())
-                    posting = it->second.get();
+            if constexpr (Single) {
+                const auto last_key = LastKey();
+                auto seek = [&](const auto& tree) {
+                    return tree.lower_bound(values[i]);
+                };
+                auto in_range = [&](const auto& key) {
+                    return !ScalarLess<T>{}(values[i], key);
+                };
+                MembershipCursor<decltype(seek), decltype(in_range)> cursor(
+                    *storage_, seek, in_range, last_key);
+                EmitCursor<true>(cursor, result);
+            } else {
+                Entry posting = nullptr;
+                {
+                    std::shared_lock lock(storage_->tree_mutex);
+                    storage_->CheckHealthy();
+                    const auto it = storage_->tree.find(values[i]);
+                    if (it != storage_->tree.end())
+                        posting = it->second.get();
+                }
+                if (posting != nullptr)
+                    storage_->template Emit<true>(posting, result, count_);
             }
-            if (posting != nullptr)
-                storage_->template Emit<true>(*posting, result, count_);
         }
         storage_->CheckHealthy();
         return result;
@@ -528,17 +599,35 @@ class MutableScalarReader final
     }
 
  private:
-    using Posting = typename MutableScalarStorage<T>::Posting;
-    using ResumeKey =
+    using Storage = MutableScalarStorage<T, Single>;
+    using Entry = typename Storage::Entry;
+    using ValueKey =
         std::conditional_t<std::is_same_v<T, std::string_view>, std::string, T>;
+    using ResumeKey =
+        std::conditional_t<Single, std::pair<ValueKey, uint32_t>, ValueKey>;
+
+    static ValueKey
+    CopyValue(const ScalarKey<T>& key) {
+        if constexpr (std::is_same_v<T, std::string_view>)
+            return std::string(std::string_view(key));
+        else
+            return key;
+    }
 
     static ResumeKey
-    CopyKey(const ScalarKey<T>& key) {
-        if constexpr (std::is_same_v<T, std::string_view>) {
-            return std::string(std::string_view(key));
-        } else {
+    CopyKey(const typename Storage::Key& key) {
+        if constexpr (Single)
+            return {CopyValue(key.first), key.second};
+        else
+            return CopyValue(key);
+    }
+
+    static const ScalarKey<T>&
+    ValueOf(const typename Storage::Key& key) {
+        if constexpr (Single)
+            return key.first;
+        else
             return key;
-        }
     }
 
     std::optional<ResumeKey>
@@ -550,16 +639,16 @@ class MutableScalarReader final
         return CopyKey(storage_->tree.rbegin()->first);
     }
 
-    // Query-local cursor: capture bounded groups of stable Posting addresses,
-    // then release the tree lock before counting/emitting. No iterator or key
-    // reference escapes a lock interval; the reader retains the storage.
+    // Capture bounded groups of stable Posting addresses (grouped layout) or
+    // copied offsets (single layout), then release the tree lock. No iterator
+    // or key reference escapes a lock interval; the reader retains storage.
     template <typename Seek, typename InRange>
-    class PostingCursor {
+    class MembershipCursor {
      public:
-        PostingCursor(MutableScalarStorage<T>& storage,
-                      Seek seek,
-                      InRange in_range,
-                      const std::optional<ResumeKey>& last_key)
+        MembershipCursor(MutableScalarStorage<T, Single>& storage,
+                         Seek seek,
+                         InRange in_range,
+                         const std::optional<ResumeKey>& last_key)
             : storage_(storage),
               seek_(std::move(seek)),
               in_range_(std::move(in_range)),
@@ -567,11 +656,11 @@ class MutableScalarReader final
               done_(!last_key.has_value()) {
         }
 
-        const Posting*
+        const Entry*
         Next() {
             if (position_ == size_ && !done_)
                 Fill();
-            return position_ < size_ ? postings_[position_++] : nullptr;
+            return position_ < size_ ? &entries_[position_++] : nullptr;
         }
 
         void
@@ -588,13 +677,17 @@ class MutableScalarReader final
             storage_.CheckHealthy();
             const auto& tree = storage_.tree;
             const auto within_range = [&](const auto& key) {
-                return !ScalarLess<T>{}(*last_key_, key) && in_range_(key);
+                return !typename Storage::Less{}(*last_key_, key) &&
+                       in_range_(ValueOf(key));
             };
             auto it = resume_ ? tree.upper_bound(*resume_) : seek_(tree);
             position_ = size_ = 0;
             while (it != tree.end() && within_range(it->first) &&
-                   size_ < postings_.size()) {
-                postings_[size_++] = it->second.get();
+                   size_ < entries_.size()) {
+                if constexpr (Single)
+                    entries_[size_++] = it->first.second;
+                else
+                    entries_[size_++] = it->second.get();
                 ++it;
             }
             done_ = it == tree.end() || !within_range(it->first);
@@ -602,12 +695,12 @@ class MutableScalarReader final
                 resume_.emplace(CopyKey(std::prev(it)->first));
         }
 
-        MutableScalarStorage<T>& storage_;
+        MutableScalarStorage<T, Single>& storage_;
         const Seek seek_;
         const InRange in_range_;
         const std::optional<ResumeKey>& last_key_;
         std::optional<ResumeKey> resume_;
-        std::array<const Posting*, 256> postings_;
+        std::array<Entry, 256> entries_;
         size_t position_ = 0;
         size_t size_ = 0;
         bool done_;
@@ -626,7 +719,7 @@ class MutableScalarReader final
     TargetBitmap
     ScanRange(Seek seek, InRange in_range) const {
         const auto last_key = LastKey();
-        PostingCursor<Seek, InRange> cursor(
+        MembershipCursor<Seek, InRange> cursor(
             *storage_, std::move(seek), std::move(in_range), last_key);
         TargetBitmap result(count_, false);
         EmitCursor<true>(cursor, result);
@@ -652,14 +745,14 @@ class MutableScalarReader final
                   BeforeUpper before_upper) const {
         const auto last_key = LastKey();
         const auto make_cursor = [&](auto seek, auto in_range) {
-            return PostingCursor<decltype(seek), decltype(in_range)>(
+            return MembershipCursor<decltype(seek), decltype(in_range)>(
                 *storage_, std::move(seek), std::move(in_range), last_key);
         };
         auto inside = make_cursor(lower, before_upper);
         auto left = make_cursor([](const auto& tree) { return tree.begin(); },
                                 before_lower);
         auto right = make_cursor(upper, [](const auto&) { return true; });
-        const auto next_outside = [&]() -> const Posting* {
+        const auto next_outside = [&]() -> const Entry* {
             if (const auto* posting = left.Next())
                 return posting;
             return right.Next();
@@ -707,17 +800,17 @@ class MutableScalarReader final
         storage_->CheckHealthy();
         return result;
     }
-    std::shared_ptr<MutableScalarStorage<T>> storage_;
+    std::shared_ptr<MutableScalarStorage<T, Single>> storage_;
     const int64_t count_;
     const SharedValidityBitmap::Snapshot validity_;
     const std::shared_ptr<ScalarMemoryCharge> validity_charge_;
 };
 
-template <typename T>
+template <typename T, bool Single>
 class MutableScalarPublication final : public IIndex {
  public:
     explicit MutableScalarPublication(
-        std::shared_ptr<MutableScalarStorage<T>> storage)
+        std::shared_ptr<MutableScalarStorage<T, Single>> storage)
         : storage_(std::move(storage)),
           count_(storage_->accepted_end),
           validity_(storage_->validity.Freeze()),
@@ -729,7 +822,7 @@ class MutableScalarPublication final : public IIndex {
     }
     IIndexReaderBasePtr
     CreateReader(milvus::OpContext*) const override {
-        return std::make_unique<MutableScalarReader<T>>(
+        return std::make_unique<MutableScalarReader<T, Single>>(
             storage_, count_, validity_, validity_charge_);
     }
     void
@@ -737,18 +830,18 @@ class MutableScalarPublication final : public IIndex {
     }
 
  private:
-    std::shared_ptr<MutableScalarStorage<T>> storage_;
+    std::shared_ptr<MutableScalarStorage<T, Single>> storage_;
     const int64_t count_;
     const SharedValidityBitmap::Snapshot validity_;
     const std::shared_ptr<ScalarMemoryCharge> validity_charge_;
 };
 
-template <typename T>
+template <typename T, bool Single>
 class MutableScalarGrowingIndex final : public IGrowingIndex,
                                         public IAppendable<ScalarBatch<T>> {
  public:
     MutableScalarGrowingIndex(DataType type, ByteCounter bytes)
-        : storage_(std::make_shared<MutableScalarStorage<T>>(
+        : storage_(std::make_shared<MutableScalarStorage<T, Single>>(
               type, std::move(bytes))) {
         PublishAccepted();
     }
@@ -825,8 +918,8 @@ class MutableScalarGrowingIndex final : public IGrowingIndex,
                     storage_->validity.AppendNull(offset);
                     continue;
                 }
-                auto& posting = storage_->GetOrCreatePosting(batch.values[i]);
-                storage_->AppendOffset(posting, static_cast<uint32_t>(offset));
+                storage_->AppendValue(batch.values[i],
+                                      static_cast<uint32_t>(offset));
             }
             storage_->validity.FinishAppend(row_end);
             storage_->accepted_end = row_end;
@@ -846,39 +939,43 @@ class MutableScalarGrowingIndex final : public IGrowingIndex,
         if (storage_->published_end == storage_->accepted_end)
             return;
         auto publication =
-            std::make_shared<MutableScalarPublication<T>>(storage_);
+            std::make_shared<MutableScalarPublication<T, Single>>(storage_);
         PublishSnapshot(std::move(publication), storage_->accepted_end);
         storage_->published_end = storage_->accepted_end;
     }
-    std::shared_ptr<MutableScalarStorage<T>> storage_;
+    std::shared_ptr<MutableScalarStorage<T, Single>> storage_;
 };
 
 template <typename T>
 std::unique_ptr<IGrowingIndex>
-MakeMutableScalarGrowingIndex(DataType type) {
+MakeMutableScalarGrowingIndex(DataType type, MutableScalarIndexFormat format) {
     auto bytes = std::make_shared<ScalarAllocationCounter>();
-    return std::make_unique<MutableScalarGrowingIndex<T>>(type,
-                                                          std::move(bytes));
+    if (format == MutableScalarIndexFormat::Single)
+        return std::make_unique<MutableScalarGrowingIndex<T, true>>(type,
+                                                                    bytes);
+    return std::make_unique<MutableScalarGrowingIndex<T, false>>(type, bytes);
 }
 
 }  // namespace
 
 std::unique_ptr<IGrowingIndex>
-CreateMutableScalarGrowingIndex(DataType type) {
+CreateMutableScalarGrowingIndex(DataType type,
+                                MutableScalarIndexFormat format) {
     switch (type) {
         case DataType::BOOL:
-            return MakeMutableScalarGrowingIndex<bool>(type);
+            return MakeMutableScalarGrowingIndex<bool>(type, format);
         case DataType::INT8:
-            return MakeMutableScalarGrowingIndex<int8_t>(type);
+            return MakeMutableScalarGrowingIndex<int8_t>(type, format);
         case DataType::INT16:
-            return MakeMutableScalarGrowingIndex<int16_t>(type);
+            return MakeMutableScalarGrowingIndex<int16_t>(type, format);
         case DataType::INT32:
-            return MakeMutableScalarGrowingIndex<int32_t>(type);
+            return MakeMutableScalarGrowingIndex<int32_t>(type, format);
         case DataType::INT64:
         case DataType::TIMESTAMPTZ:
-            return MakeMutableScalarGrowingIndex<int64_t>(type);
+            return MakeMutableScalarGrowingIndex<int64_t>(type, format);
         case DataType::VARCHAR:
-            return MakeMutableScalarGrowingIndex<std::string_view>(type);
+            return MakeMutableScalarGrowingIndex<std::string_view>(type,
+                                                                   format);
         default:
             ThrowInfo(
                 UnexpectedError, "unsupported mutable scalar type {}", type);

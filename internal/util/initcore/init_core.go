@@ -920,10 +920,15 @@ func SetupCoreConfigChangelCallback() {
 
 func InitInterminIndexConfig(params *paramtable.ComponentParam) error {
 	mutableEnabled := params.QueryNodeCfg.MutableScalarIndexEnabled.GetAsBool()
-	C.SegcoreSetMutableScalarIndex(C.bool(mutableEnabled))
+	mutableFormat := params.QueryNodeCfg.MutableScalarIndexFormat.GetValue()
+	if mutableFormat != "posting" && mutableFormat != "single" {
+		return merr.WrapErrParameterInvalid("posting or single", mutableFormat,
+			"queryNode.segcore.mutableScalarIndex.format")
+	}
+	C.SegcoreSetMutableScalarIndex(C.bool(mutableEnabled), C.bool(mutableFormat == "single"))
 	mlog.Info(context.TODO(), "growing mutable scalar index configuration",
 		mlog.Bool("enabled", mutableEnabled), mlog.String("backend", "btree"),
-		mlog.String("postings", "offsets"))
+		mlog.String("format", mutableFormat))
 
 	targetVersion := C.int64_t(params.QueryNodeCfg.InterimIndexTargetIndexVersion.GetAsInt64())
 	status := C.SegcoreSetInterimIndexTargetVersion(targetVersion)

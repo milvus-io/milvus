@@ -77,13 +77,19 @@ class SegcoreConfig {
     }
 
     void
-    set_mutable_scalar_index(bool enabled) {
+    set_mutable_scalar_index(bool enabled, bool single = false) {
         enable_mutable_scalar_index_ = enabled;
+        mutable_scalar_index_single_ = single;
     }
 
     bool
     get_enable_mutable_scalar_index() const {
         return enable_mutable_scalar_index_;
+    }
+
+    bool
+    get_mutable_scalar_index_single() const {
+        return mutable_scalar_index_single_;
     }
 
     int32_t
@@ -369,6 +375,7 @@ class SegcoreConfig {
     inline static std::string sparse_bm25_index_algo_;
     inline static bool enable_interim_segment_index_ = false;
     inline static bool enable_mutable_scalar_index_ = false;
+    inline static bool mutable_scalar_index_single_ = false;
     inline static int32_t interim_index_target_version_ = -1;
     inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;

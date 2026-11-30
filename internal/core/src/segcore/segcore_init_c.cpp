@@ -71,8 +71,8 @@ SegcoreSetEnableInterminSegmentIndex(const bool value) {
 }
 
 extern "C" void
-SegcoreSetMutableScalarIndex(bool enabled) {
-    SegcoreConfig::default_config().set_mutable_scalar_index(enabled);
+SegcoreSetMutableScalarIndex(bool enabled, bool single) {
+    SegcoreConfig::default_config().set_mutable_scalar_index(enabled, single);
 }
 
 extern "C" CStatus

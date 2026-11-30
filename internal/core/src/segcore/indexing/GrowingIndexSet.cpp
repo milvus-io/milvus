@@ -302,7 +302,11 @@ GrowingIndexSet::StageAppender(const Schema& schema,
     if (field_id.get() >= START_USER_FIELDID &&
         schema.get_primary_field_id() != field_id && mutable_scalar &&
         segcore_config.get_enable_mutable_scalar_index()) {
-        auto owner = index::CreateMutableScalarGrowingIndex(scalar_type);
+        const bool single = segcore_config.get_mutable_scalar_index_single();
+        auto owner = index::CreateMutableScalarGrowingIndex(
+            scalar_type,
+            single ? index::MutableScalarIndexFormat::Single
+                   : index::MutableScalarIndexFormat::Posting);
         // VARCHAR exposes IPatternMatchReader for literal PrefixMatch only.
         // Expr checks ShouldUseForOp before executing a pattern operation.
         Appender appender(field_meta.get_id(),
@@ -312,9 +316,10 @@ GrowingIndexSet::StageAppender(const Schema& schema,
                           std::move(owner));
         LOG_INFO(
             "growing mutable scalar index created: segment={}, field={}, "
-            "backend=btree, postings=offsets",
+            "backend=btree, format={}",
             segment_id,
-            field_meta.get_id().get());
+            field_meta.get_id().get(),
+            single ? "single" : "posting");
         return appender;
     }
 

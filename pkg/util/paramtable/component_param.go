@@ -4747,6 +4747,7 @@ type queryNodeConfig struct {
 	FmindexCostRatio                   ParamItem `refreshable:"false"`
 	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
 	MutableScalarIndexEnabled          ParamItem `refreshable:"false"`
+	MutableScalarIndexFormat           ParamItem `refreshable:"false"`
 	InterimIndexNlist                  ParamItem `refreshable:"false"`
 	InterimIndexNProbe                 ParamItem `refreshable:"false"`
 	InterimIndexSubDim                 ParamItem `refreshable:"false"`
@@ -5533,6 +5534,12 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Doc: "Enable the experimental append-only scalar index on Growing segments. Captured at segment creation; VARCHAR fields with text match retain their existing index.",
 	}
 	p.MutableScalarIndexEnabled.Init(base.mgr)
+	p.MutableScalarIndexFormat = ParamItem{
+		Key:     "queryNode.segcore.mutableScalarIndex.format",
+		Version: "3.0.0", DefaultValue: "posting", Export: true,
+		Doc: "Growing scalar B-tree layout: posting groups offsets per value; single stores one (value, offset) key per row. Requires restart.",
+	}
+	p.MutableScalarIndexFormat.Init(base.mgr)
 
 	p.DenseVectorInterminIndexType = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.denseVectorIndexType",

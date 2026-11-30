@@ -29,7 +29,7 @@ Existing insert / Growing recovery
 | --- | --- |
 | `SegmentGrowingImpl` | Keep its existing resource accounting, feed contiguous raw-ready rows, then publish the visible insert prefix. |
 | `GrowingIndexSet` | Select eligible fields, own their appenders, and expose existing abstract reader capabilities. |
-| `MutableScalarGrowingIndex<T>` | Maintain value memberships and publish fixed-prefix readers over shared storage. |
+| `MutableScalarGrowingIndex` | Maintain value memberships and publish fixed-prefix readers over shared storage. |
 | Expr | Use existing predicate dispatch, bound results to the query prefix, and retain existing NULL and visibility semantics. |
 
 The owner is ephemeral derived state. Existing insert/recovery paths reconstruct it; no new WAL
@@ -62,6 +62,27 @@ Adopt the existing [Abseil B-tree implementation](https://abseil.io/about/design
 its iterator invalidation rules. Adapt it with synchronized append-only postings and Milvus's
 [Growing publication contract](../../../internal/core/src/index/contracts/README.md#growing-publication-protocol).
 Do not add a second index manager or per-posting MVCC timestamps.
+
+## Experimental storage layout comparison
+
+`queryNode.segcore.mutableScalarIndex.format` selects `posting` (default) or `single`
+at startup. Invalid values fail initialization. Both formats use the same image,
+reader interfaces, fixed-prefix publication, NULL bitmap, accounting counter and
+range/complement selection. The enable switch and field exclusions still apply.
+
+- `posting` retains one owned value key and a stable Posting per distinct value.
+- `single` uses `absl::btree_map<(value, uint32 row_offset), empty payload>`; offset
+  breaks ties so repeated values remain distinct. It allocates no Posting or
+  per-row shared handle. String keys are owned once per row, so this layout can
+  duplicate string bytes. Actual entry size includes compiler alignment.
+- Single traversal copies up to 256 offsets under the tree lock, then emits after
+  unlocking; composite resume keys preserve duplicate values across batches.
+  Every single append changes the tree and takes its exclusive lock. No per-entry
+  admission state is required. Both layouts enforce the reader's captured prefix.
+- The initial comparison is static: 10M shuffled distinct INT64 values, one Growing
+  segment, no Sealed segment, expression cache off, warmup, one query thread, IN and
+  10%/90% ranges. Base/raw, posting and single use identical data and resources.
+  This POC does not introduce an adaptive grouping policy or claim a concurrency gain.
 
 ## Synchronization
 

@@ -697,6 +697,7 @@ queryNode:
     chunkRows: 128 # Row count by which Segcore divides a segment into chunks.
     mutableScalarIndex:
       enabled: false # Experimental append-only Growing scalar index; preserves existing text-match owners.
+      format: posting # posting: value -> offsets; single: one (value, offset) entry per row. Requires restart.
     interimIndex:
       # Whether to create a temporary index for growing segments and sealed segments not yet indexed, improving search performance.
       # Milvus will eventually seals and indexes all segments, but enabling this optimizes search performance for immediate queries following data insertion.
