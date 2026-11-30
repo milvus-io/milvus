@@ -32,7 +32,7 @@ def main():
             reply["rows"] = rows[:10]
             reply["count"] = len(rows)
         else:
-            vectors = np.load(cfg["vectors"]).tolist()
+            vectors = np.fromfile(cfg["vectors"], dtype="<f4").reshape(-1, 128).tolist()
             if kind == "Search":
                 result = client.search(
                     **options,

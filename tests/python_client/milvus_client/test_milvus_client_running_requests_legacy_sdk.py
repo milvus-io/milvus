@@ -17,18 +17,24 @@ from milvus_client.running_requests_helpers import management_clients as managem
 WORKER = Path(__file__).with_name("running_requests_legacy_worker.py")
 
 
-@pytest.fixture
-def legacy_python():
-    python = environ.get("MILVUS_RUNNING_REQUEST_OLD_PYTHON")
-    if not python:
-        pytest.skip("Requires MILVUS_RUNNING_REQUEST_OLD_PYTHON with PyMilvus 3.0.2")
-    return python
+@pytest.fixture(params=["python", "go"])
+def legacy_sdk(request):
+    if request.param == "python":
+        interpreter = environ.get("MILVUS_RUNNING_REQUEST_OLD_PYTHON")
+        if not interpreter:
+            pytest.skip("Requires MILVUS_RUNNING_REQUEST_OLD_PYTHON with PyMilvus 3.0.2")
+        return [interpreter, str(WORKER)], "3.0.2"
+    executable = environ.get("MILVUS_RUNNING_REQUEST_OLD_GO")
+    if not executable:
+        pytest.skip("Requires MILVUS_RUNNING_REQUEST_OLD_GO built from tests/go_client/compat/running_requests_v2")
+    return [executable], "2.6.5"
 
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.parametrize("kind", ["Search", "HybridSearch", "Query"])
-def test_legacy_pymilvus_dql_and_rest_cancel(kind, legacy_python, management_clients, host, port, token, tmp_path):
+def test_legacy_sdk_dql_and_rest_cancel(kind, legacy_sdk, management_clients, host, port, token, tmp_path):
     app, _ = management_clients
+    command, expected_version = legacy_sdk
     collection = f"running_requests_legacy_{uuid4().hex}"
     uri = f"http://{host}:{port}"
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -46,8 +52,8 @@ def test_legacy_pymilvus_dql_and_rest_cancel(kind, legacy_python, management_cli
         return data
 
     def start(vectors, expr, limit):
-        vector_file = tmp_path / "vectors.npy"
-        np.save(vector_file, vectors)
+        vector_file = tmp_path / "vectors.f32"
+        np.asarray(vectors, dtype="<f4").tofile(vector_file)
         config = {
             "uri": uri,
             "token": token,
@@ -58,7 +64,7 @@ def test_legacy_pymilvus_dql_and_rest_cancel(kind, legacy_python, management_cli
             "vectors": str(vector_file),
         }
         child = subprocess.Popen(
-            [legacy_python, str(WORKER)],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -73,7 +79,7 @@ def test_legacy_pymilvus_dql_and_rest_cancel(kind, legacy_python, management_cli
         stdout, _ = child.communicate(timeout=100)
         assert child.returncode == 0, child.returncode
         reply = json.loads(stdout)
-        assert reply["version"] == "3.0.2", reply
+        assert reply["version"] == expected_version, reply
         assert reply["native_list"] is False and reply["native_cancel"] is False, reply
         assert reply["rpc_count"] == 1, reply
         return reply
