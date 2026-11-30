@@ -29,8 +29,8 @@ const (
 )
 
 type hedgeOutcome struct {
-	at  time.Time
-	won bool
+	atNs int64
+	won  bool
 }
 
 // hedgeOutcomes holds the latest hedgeOutcomesCap hedge outcomes of a
@@ -42,7 +42,7 @@ type hedgeOutcomes struct {
 }
 
 func (h *hedgeOutcomes) add(now time.Time, won bool) {
-	h.ring[h.next] = hedgeOutcome{at: now, won: won}
+	h.ring[h.next] = hedgeOutcome{atNs: now.UnixNano(), won: won}
 	h.next = (h.next + 1) % len(h.ring)
 	if h.count < len(h.ring) {
 		h.count++
@@ -53,10 +53,12 @@ func (h *hedgeOutcomes) add(now time.Time, won bool) {
 // within hedgeWindow, and false when these are fewer than
 // hedgeWinRateMinSamples: too few, or too old, to tell.
 func (h *hedgeOutcomes) winRate(now time.Time) (float64, bool) {
+	nowNs := now.UnixNano()
+	windowNs := hedgeWindow.Nanoseconds()
 	n, won := 0, 0
 	for i := 0; i < h.count; i++ {
 		o := h.ring[i]
-		if now.Sub(o.at) > hedgeWindow {
+		if nowNs-o.atNs > windowNs {
 			continue
 		}
 		n++
@@ -70,9 +72,16 @@ func (h *hedgeOutcomes) winRate(now time.Time) (float64, bool) {
 	return float64(won) / float64(n), true
 }
 
+func (h *hedgeOutcomes) lastUsedNs() int64 {
+	if h.count == 0 {
+		return 0
+	}
+	return h.ring[(h.next-1+len(h.ring))%len(h.ring)].atNs
+}
+
 func (h *hedgeOutcomes) lastUsed() time.Time {
 	if h.count == 0 {
 		return time.Time{}
 	}
-	return h.ring[(h.next-1+len(h.ring))%len(h.ring)].at
+	return time.Unix(0, h.lastUsedNs())
 }

@@ -277,6 +277,13 @@ func (lb *LBPolicyImpl) selectCandidate(ctx context.Context, balancer LBBalancer
 	}
 	var targetNodeID int64
 	if lw != nil {
+		if len(shardLeaders) == 1 && len(nodes) == 1 {
+			if !lw.isNodeAvailable(nodes[0]) {
+				err = merr.WrapErrServiceUnavailable("all available nodes are unreachable")
+				return NodeInfo{}, false, err
+			}
+			return candidateNodes[nodes[0]], false, nil
+		}
 		targetNodeID, err = lw.SelectNodeForKey(ctx, statsKey(workload), nodes)
 	} else if roundRobin, ok := balancer.(*RoundRobinBalancer); ok && forHedge {
 		targetNodeID = roundRobin.selectHedgeNode(nodes)
@@ -312,6 +319,15 @@ const (
 func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
 	for _, node := range leaders {
 		if !excluded.Contain(node.NodeID) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAlternativeLeader(leaders []NodeInfo, primary int64, excluded *typeutil.UniqueSet) bool {
+	for _, node := range leaders {
+		if node.NodeID != primary && !excluded.Contain(node.NodeID) {
 			return true
 		}
 	}
@@ -422,7 +438,8 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		attemptStart := time.Now()
-		if workload.Hedgeable && !extraUsed {
+		multiReplica := len(shardLeaders) > 1
+		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(shardLeaders, targetNode.NodeID, &excludeNodes) {
 			if delay, ok := lb.hedging.HedgeDelay(statsKey(workload)); ok {
 				shouldRetry, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, targetNode, selectedByBalancer, attemptStart, delay, &excludeNodes)
 				if hedged {
@@ -444,7 +461,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			defer balancer.CancelWorkload(targetNode.NodeID, workload.Nq)
 		}
 		observe := func(err error) {
-			if lw != nil {
+			if lw != nil && (selectedByBalancer || multiReplica) {
 				lw.ObserveAttempt(ctx, statsKey(workload), targetNode.NodeID, selectedByBalancer, attemptStart, err)
 			}
 		}
@@ -492,7 +509,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		if workload.Hedgeable {
+		if workload.Hedgeable && multiReplica {
 			lb.hedging.ObserveRequest(statsKey(workload), time.Since(attemptStart))
 		}
 		return true, nil
