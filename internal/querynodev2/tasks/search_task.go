@@ -50,7 +50,6 @@ var (
 )
 
 type SearchTask struct {
-	segmentDispatch  segments.SegmentDispatch
 	ctx              context.Context
 	collection       *segments.Collection
 	segmentManager   *segments.Manager
@@ -181,13 +180,6 @@ func (t *SearchTask) ExecuteOnSegments(selected []segments.Segment) error {
 	return t.execute(selected)
 }
 
-// ExecuteScheduledSegments preserves request-wide plan preparation and reduce.
-// dispatch governs the scan calls against the already pinned segment set.
-func (t *SearchTask) ExecuteScheduledSegments(selected []segments.Segment, dispatch segments.SegmentDispatch) error {
-	t.segmentDispatch = dispatch
-	return t.ExecuteOnSegments(selected)
-}
-
 func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	totalTimer := taskSearchTotal.Begin()
 	var covered time.Duration
@@ -233,11 +225,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	searchTimer := taskSegmentSearch.Begin()
 	if selected != nil {
 		searchedSegments = selected
-		if t.segmentDispatch != nil {
-			results, err = segments.SearchScheduledSegments(t.ctx, searchReq, selected, t.segmentDispatch)
-		} else {
-			results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
-		}
+		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
 	} else if req.GetScope() == querypb.DataScope_Historical {
 		results, searchedSegments, err = segments.SearchHistorical(
 			t.ctx,

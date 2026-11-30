@@ -180,13 +180,7 @@ func (t *SearchTask) exportSearchResultsAsArrow(
 		return nil
 	}
 
-	if dispatch := segments.SegmentContinuation(t.ctx); dispatch != nil {
-		if err := dispatch(t.ctx, len(results), func(ctx context.Context, i int) error {
-			return exportOne(ctx, i, results[i])
-		}); err != nil {
-			return segDFs, err
-		}
-	} else if len(results) == 1 {
+	if len(results) == 1 {
 		if err := exportOne(t.ctx, 0, results[0]); err != nil {
 			return nil, err
 		}

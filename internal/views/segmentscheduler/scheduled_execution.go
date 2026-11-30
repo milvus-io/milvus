@@ -2,7 +2,6 @@ package segmentscheduler
 
 import (
 	"context"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -26,24 +25,36 @@ type scheduledSearch struct {
 }
 
 func newSQRequest(ctx context.Context, op string, count int) *sqRequest {
-	r := &sqRequest{ctx: ctx, op: op, enqueued: time.Now(), entries: make([]*SegmentSQTask, count)}
+	r := &sqRequest{ctx: ctx, op: op, entries: make([]*SegmentSQTask, count)}
 	for i := range r.entries {
 		r.entries[i] = &SegmentSQTask{request: r, index: i}
 	}
 	return r
 }
 
+// Inspect the plan once for both execution and optional NQ batching. Invalid
+// plans still reach the normal search path so it reports their original error.
+func (s *scheduledSearch) prepare(schema *schemapb.CollectionSchema) {
+	req := s.req
+	var plan planpb.PlanNode
+	err := proto.Unmarshal(req.Req.SerializedExprPlan, &plan)
+	info := plan.GetVectorAnns().GetQueryInfo()
+	s.globalRefine = !req.GetFilterOnly() && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
+	if err == nil && req.Req.Nq < paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
+		s.compat = batchSignature(req, schema, &plan)
+	}
+}
+
 // batchSignature accepts the ordinary single-placeholder float ANN layout.
 // Validate each member separately so malformed vectors fail their own request.
 // All other fields, including newly added protobuf fields, compare exactly.
-func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchema) *querypb.SearchRequest {
+func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchema, plan *planpb.PlanNode) *querypb.SearchRequest {
 	in := req.GetReq()
 	if len(req.GetDmlChannels()) == 0 || req.GetFilterOnly() || in.GetIsAdvanced() || in.GetIsIterator() || len(in.GetSubReqs()) != 0 ||
 		in.GetGroupByFieldId() > 0 || len(in.GetGroupByFieldIds()) != 0 || in.GetNq() <= 0 || in.GetTopk() <= 0 {
 		return nil
 	}
-	var plan planpb.PlanNode
-	if proto.Unmarshal(in.GetSerializedExprPlan(), &plan) != nil || len(plan.GetQuerynodeFunctionChains()) > 0 || len(plan.GetScorers()) > 0 {
+	if len(plan.GetQuerynodeFunctionChains()) > 0 || len(plan.GetScorers()) > 0 {
 		return nil
 	}
 	ann := plan.GetVectorAnns()

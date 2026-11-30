@@ -63,7 +63,6 @@ type executionGroup struct {
 	cancel  context.CancelCauseFunc
 	members []*sqRequest
 	physicalStage
-	starts []time.Time
 	active int
 }
 
@@ -243,9 +242,9 @@ func (s *SQScheduler) abort(r *sqRequest, err error) {
 	if len(g.members) > 1 {
 		// A merged stage owns the representative's inputs independently.
 		now := time.Now()
-		for _, start := range g.starts {
-			if !start.IsZero() {
-				r.observation.ExecutionDuration += now.Sub(start)
+		for _, entry := range r.entries {
+			if !entry.timing.start.IsZero() && entry.timing.end.IsZero() {
+				r.observation.ExecutionDuration += now.Sub(entry.timing.start)
 			}
 		}
 		s.finish(r)
@@ -303,7 +302,7 @@ func (s *SQScheduler) dispatchLoop() {
 func (s *SQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup {
 	r := head.request
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
-	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*sqRequest{r}, starts: make([]time.Time, len(r.entries))}
+	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*sqRequest{r}}
 	if r.search != nil && r.search.compat != nil {
 		cfg := &paramtable.Get().QueryNodeCfg
 		nq := r.search.req.GetReq().GetNq()
@@ -330,7 +329,6 @@ func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
 	defer s.wg.Done()
 	s.mu.Lock()
 	start := time.Now()
-	g.starts[task.index] = start
 	for _, member := range g.members {
 		member.entries[task.index].timing.start = start
 	}
@@ -345,7 +343,6 @@ func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
 	for _, member := range g.members {
 		member.entries[task.index].timing.end = start.Add(elapsed)
 	}
-	g.starts[task.index] = time.Time{}
 	g.active--
 	for _, r := range g.members {
 		if _, live := s.requests[r]; live {

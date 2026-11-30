@@ -5,16 +5,13 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/arrowconv"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -136,39 +133,41 @@ func PrepareQueryFields(ctx context.Context, req *querypb.QueryRequest, schema *
 		return nil, err
 	}
 	return &QueryOutputPlan{Fields: fields, Finish: func(ctx context.Context) (*segcorepb.RetrieveResults, error) {
-		ret := &segcorepb.RetrieveResults{Ids: merged.IDs, ElementLevel: merged.ElementLevel}
-		if fields.Count() > 0 {
-			if fields.useArrow {
-				rec, err := fields.record()
-				if err != nil {
-					return nil, err
-				}
-				defer rec.Release()
-				definitions := make(map[int64]*schemapb.FieldSchema)
-				for _, f := range typeutil.GetAllFieldSchemas(schema) {
-					definitions[f.FieldID] = f
-				}
-				ret.FieldsData, err = arrowconv.ArrowFieldsToProto(rec, definitions)
-				if err != nil {
-					return nil, err
-				}
-				var size int64
-				for _, fd := range ret.FieldsData {
-					fd.FieldName = ""
-					size += int64(proto.Size(fd))
-				}
-				if size > fields.limit {
-					return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", fields.limit)
-				}
-				if merged.ElementLevel {
-					for _, row := range merged.Selections {
-						ret.ElementIndices = append(ret.ElementIndices, row.ElementIndices)
-					}
-				}
-			} else if _, err := assembleFetchedFields(fields.results, merged, ret); err != nil {
-				return nil, err
-			}
+		ret, err := fields.assemble(schema, merged)
+		if err != nil {
+			return nil, err
 		}
 		return extractSegcoreResult(queryutil.OpMsg{queryutil.PipelineOutput: ret}, raw, req, schema)
 	}}, nil
+}
+
+func (f *QueryFieldReads) assemble(schema *schemapb.CollectionSchema, merged *MergedResultWithOffsets) (*segcorepb.RetrieveResults, error) {
+	ret := &segcorepb.RetrieveResults{Ids: merged.IDs, ElementLevel: merged.ElementLevel}
+	if f.Count() == 0 {
+		return ret, nil
+	}
+	if !f.useArrow {
+		if err := assembleFetchedFields(f.results, merged, ret); err != nil {
+			return nil, err
+		}
+		return ret, nil
+	}
+
+	rec, err := f.record()
+	if err != nil {
+		return nil, err
+	}
+	defer rec.Release()
+	definitions := make(map[int64]*schemapb.FieldSchema)
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		definitions[field.FieldID] = field
+	}
+	columns, err := decodeFetchedArrowFields(rec, definitions)
+	if err != nil {
+		return nil, err
+	}
+	if err := assembleArrowFields(columns, merged, ret, f.limit); err != nil {
+		return nil, err
+	}
+	return ret, nil
 }
