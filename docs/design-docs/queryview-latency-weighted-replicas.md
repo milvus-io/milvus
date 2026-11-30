@@ -18,10 +18,10 @@ attempt against another replica.
 Replica selection (`proxy.replicaSelectionPolicy`) and hedged execution
 (`proxy.hedging.*`) are configured orthogonally and cover shard Search and Query
 in both QueryView client entry points. Statistics and requery bound to retained
-Search plans keep their existing execution paths. Defaults remain unchanged
-(`proxy.replicaSelectionPolicy: look_aside`, which preserves QueryView's
-round-robin router, and `proxy.hedging.enabled: false`). Both can be toggled
-live for new shard requests without restarting the proxy. This is a local proxy
+Search plans keep their existing execution paths. Latency-weighted selection
+and hedging are enabled by default (`proxy.replicaSelectionPolicy: latency_weighted`
+and `proxy.hedging.enabled: true`). Both can be toggled live for new shard
+requests without restarting the proxy. This is a local proxy
 routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
@@ -125,7 +125,7 @@ excess traffic into long queue latency. Four pieces bound answered-request
 queue time and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `0`, off; refreshable) bounds how long a read task may wait in the
+(default `0.15`; refreshable) bounds how long a read task may wait in the
 queue (`min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)`,
 where `queryNode.scheduler.maxQueueWait` defaults to `1s` and also applies to
 tasks without a deadline). A new task is refused immediately with
@@ -138,11 +138,11 @@ With a positive ratio, QueryNode also submits QueryView Search and Query tasks
 to its read scheduler. The view retains its selected segment handles until
 the task completes or the queue refuses it. The scheduler executes those
 exact handles and keeps each view's Search separate from other tasks. With
-the default zero ratio, QueryView continues to execute directly. StreamingNode
+an explicit zero ratio, QueryView executes directly. StreamingNode
 growing reads use their own executor.
 
 **One extra attempt, then the refusal goes to the client.** Across both the
-default router (`executeShard`) and the adaptive selector (`executeAdaptiveShard`),
+non-adaptive router (`executeShard`) and the adaptive selector (`executeAdaptiveShard`),
 a shard read gets at most one extra attempt on another replica across hedging
 and overload failover combined. When a replica refuses as overloaded, the
 client moves immediately (without retry backoff or waiting for hedge delay) to
@@ -172,12 +172,12 @@ requests:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `proxy.replicaSelectionPolicy` | `look_aside` | Replica selection policy (`round_robin`, `look_aside`, `refined_look_aside`, or `latency_weighted`); QueryView uses round-robin unless `latency_weighted` is selected. |
+| `proxy.replicaSelectionPolicy` | `latency_weighted` | Replica selection policy (`round_robin`, `look_aside`, `refined_look_aside`, or `latency_weighted`); QueryView uses round-robin unless `latency_weighted` is selected. |
 | `proxy.latencyWeighted.decay` | `10s` | Exponential decay time constant for replica latency samples and failure penalties. |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection share per eligible replica, capped by replica count. |
-| `proxy.hedging.enabled` | `false` | Enable hedged Search/Query attempts across replicas, independent of `replicaSelectionPolicy`. |
+| `proxy.hedging.enabled` | `true` | Enable hedged Search/Query attempts across replicas, independent of `replicaSelectionPolicy`. |
 | `proxy.hedging.minDelay` | `200ms` | Lower bound of the p99-based hedge trigger delay. |
-| `queryNode.scheduler.maxQueueWaitRatio` | `0` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait for any read task (and limit when without deadline). |
 
 `milvus_proxy_replica_hedge_total` uses only proxy node ID and decision labels:
@@ -219,12 +219,14 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and streaming boundary
 
-Queue wait limiting remains disabled by default (`maxQueueWaitRatio=0`), and
-hedging remains disabled by default. Overload propagation and the bounded serial
-failover are active independently of those switches: existing queue-capacity
-refusals can therefore return sooner, with less retry amplification, than before
-this PR. A refusal is a transient capacity signal; bounded failover can trade
-requests that might have succeeded after a longer wait for lower queue latency.
+Latency-weighted selection, hedging, and queue wait limiting are enabled by
+default (`maxQueueWaitRatio=0.15`). Explicit configuration overrides continue
+to apply. Setting `maxQueueWaitRatio=0` disables the queue wait limit, and
+`proxy.hedging.enabled=false` disables hedging. Overload propagation and bounded
+serial failover remain active independently of those switches, including for
+existing queue-capacity refusals. A refusal is a transient capacity signal;
+bounded failover can trade requests that might have succeeded after a longer
+wait for lower queue latency.
 
 For ordinary Search and Query streams, an overload surfaced by the first
 `Recv()` is eligible for the same single extra attempt as an overload during
