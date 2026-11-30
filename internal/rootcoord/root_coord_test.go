@@ -2457,7 +2457,11 @@ func TestAnalyzerAdmissionOnlyChecksChangedDefinitions(t *testing.T) {
 			return nil, nil
 		}
 		checked += len(changed)
-		require.Equal(t, "text", changed[0].Field)
+		if changed[0].Field == "dormant" {
+			require.Equal(t, "default", changed[0].Name)
+		} else {
+			require.Equal(t, "text", changed[0].Field)
+		}
 		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
@@ -2474,15 +2478,20 @@ func TestAnalyzerAdmissionOnlyChecksChangedDefinitions(t *testing.T) {
 	require.Equal(t, 1, rebuilt)
 	require.Zero(t, checked)
 	require.Equal(t, previous, schema.Fields[0].TypeParams[1].Value)
-	schema.Fields[1].TypeParams[1].Value = `{"analyzers":{}}`
+	schema.Fields[1].TypeParams[1].Value = `{"by_field":"text","analyzers":{"default":{"tokenizer":"unknown"}}}`
 	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
-	require.Error(t, err)
+	require.NoError(t, err)
 	require.Zero(t, checked)
-	schema.Fields[1].TypeParams[1].Value = `{}`
-	schema.Fields[0].TypeParams[1].Value = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/different/stop.txt"}}]}`
+	coll.Fields[1].TypeParams[1].Value = schema.Fields[1].TypeParams[1].Value
+	schema.Functions = []*schemapb.FunctionSchema{{Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"dormant"}}}
 	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
 	require.Error(t, err)
 	require.Equal(t, 1, checked)
+	schema.Functions = nil
+	schema.Fields[0].TypeParams[1].Value = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"/different/stop.txt"}}]}`
+	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, schema)
+	require.Error(t, err)
+	require.Equal(t, 2, checked)
 }
 
 func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) {
@@ -2496,6 +2505,14 @@ func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) 
 	changed := `{"analyzers":{"default":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]},"new":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"new.txt"}}]}}}`
 	previous := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field(old)}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field(changed)}}
+	require.NoError(t, resolveSchemaAnalyzerPaths(schema, previous))
+	require.Equal(t, changed, schema.Fields[0].TypeParams[1].Value)
+	bm25 := []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"text"}}}
+	schema.Functions = bm25
+	require.NoError(t, resolveSchemaAnalyzerPaths(schema, previous))
+	require.Contains(t, schema.Fields[0].TypeParams[1].Value, "/legacy.txt")
+	previous.Functions = bm25
+	schema.Fields[0] = field(changed)
 	require.NoError(t, resolveSchemaAnalyzerPaths(schema, previous))
 	result := schema.Fields[0].TypeParams[1].Value
 	require.Contains(t, result, `"path":"legacy.txt"`)

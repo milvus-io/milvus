@@ -33,7 +33,8 @@ uses the persisted definition, without the current admission directory or limit.
 Only internal schema consumers select this restoration path; client-supplied
 analyzer JSON cannot select it. Native validation enforces admission by default.
 When schema DDL recalculates analyzer bindings, it sends all effective definitions
-to native validation. Unchanged definitions use their stored bindings and
+to native validation. An enabled field can run its scalar analyzer directly. Named analyzers
+are first resolved and checked when a BM25 function selects the field. Unchanged definitions use their stored bindings and
 `check_file_access=false`. The schema records the IDs actually used. During a rolling
 upgrade, validation follows the selected QueryNode's version until all QueryNodes
 have upgraded. Parser errors remain redacted on both paths.

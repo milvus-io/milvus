@@ -74,30 +74,9 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 				// Storage admission must not block unrelated DDL.
 				broadcaster.Close()
 				broadcaster = nil
-				source := fileresource.RestrictSource(c.storage)
-				size, err = source.Size(ctx, req.GetPath())
-				if errors.Is(err, merr.ErrIoKeyNotFound) {
-					return merr.WrapErrParameterInvalidMsg("file resource path not exist")
-				}
+				size, err = c.fileResourceAdmissionSize(ctx, req.GetPath(), maxFileSize)
 				if err != nil {
 					return err
-				}
-				if maxFileSize > 0 {
-					if size >= 0 && size <= maxFileSize {
-						reader, readErr := source.Reader(ctx, req.GetPath())
-						if readErr != nil {
-							return readErr
-						}
-						readSize, readErr := io.Copy(io.Discard, io.LimitReader(reader, maxFileSize+1))
-						closeErr := reader.Close()
-						if readErr != nil {
-							return merr.Wrap(readErr, "validate file resource")
-						}
-						if closeErr != nil {
-							return merr.Wrap(closeErr, "close file resource")
-						}
-						size = readSize
-					}
 				}
 				broadcaster, err = broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
 				if err != nil {
@@ -130,6 +109,35 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		_, err = broadcaster.Broadcast(ctx, msg)
 		return err
 	}
+}
+
+func (c *Core) fileResourceAdmissionSize(ctx context.Context, path string, limit int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, Params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
+	defer cancel()
+	source := fileresource.RestrictSource(c.storage)
+	size, err := source.Size(ctx, path)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return 0, merr.WrapErrParameterInvalidMsg("file resource path not exist")
+	}
+	if err != nil {
+		return 0, err
+	}
+	if limit <= 0 || size < 0 || size > limit {
+		return size, ctx.Err()
+	}
+	reader, err := source.Reader(ctx, path)
+	if err != nil {
+		return 0, err
+	}
+	size, err = io.Copy(io.Discard, io.LimitReader(reader, limit+1))
+	closeErr := reader.Close()
+	if err != nil {
+		return 0, merr.Wrap(err, "validate file resource")
+	}
+	if closeErr != nil {
+		return 0, merr.Wrap(closeErr, "close file resource")
+	}
+	return size, ctx.Err()
 }
 
 func (c *Core) broadcastRemoveFileResource(ctx context.Context, req *milvuspb.RemoveFileResourceRequest) (bool, error) {

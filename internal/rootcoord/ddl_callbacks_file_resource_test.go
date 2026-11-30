@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
@@ -310,16 +311,33 @@ func TestFileResourceAdmissionChecksActualBytes(t *testing.T) {
 	old := Params.CommonCfg.FileResourceMaxFileSize.SwapTempValue("4")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceMaxFileSize.SwapTempValue(old) })
 	cm := mock_storage.NewMockChunkManager(t)
-	cm.EXPECT().Size(mock.Anything, "dict/large.txt").Return(int64(1), nil)
-	cm.EXPECT().Reader(mock.Anything, "dict/large.txt").Run(func(context.Context, string) {
+	var readCtx context.Context
+	cm.EXPECT().Size(mock.Anything, "dict/slow.txt").RunAndReturn(func(ctx context.Context, _ string) (int64, error) {
+		_, bounded := ctx.Deadline()
+		require.True(t, bounded)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}).Once()
+	cm.EXPECT().Size(mock.Anything, "dict/large.txt").Run(func(ctx context.Context, _ string) {
+		_, hasDeadline := ctx.Deadline()
+		require.True(t, hasDeadline)
+		readCtx = ctx
+	}).Return(int64(1), nil)
+	cm.EXPECT().Reader(mock.Anything, "dict/large.txt").Run(func(ctx context.Context, _ string) {
+		require.Same(t, readCtx, ctx)
 		Params.CommonCfg.FileResourceMaxFileSize.SwapTempValue("8")
 	}).Return(&admissionFileReader{strings.NewReader("SECRET_MARKER")}, nil).Once()
 	core := newTestCore(withStorage(cm))
 	api := mockFileResourceBroadcast(t, core)
 	err := core.broadcastAddFileResource(context.Background(), &milvuspb.AddFileResourceRequest{Name: "large", Path: "dict/large.txt"})
 	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.ErrorIs(t, readCtx.Err(), context.Canceled)
 	require.NotContains(t, err.Error(), "SECRET_MARKER")
 	api.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	synctest.Test(t, func(t *testing.T) {
+		_, err := core.fileResourceAdmissionSize(t.Context(), "dict/slow.txt", 4)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
 
 func TestFileResourceExistingRegistrationSurvivesPolicyChange(t *testing.T) {

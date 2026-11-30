@@ -2214,7 +2214,11 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
 		}}
 		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
-		// The same relative request also matches a previously pinned absolute path.
+		// Enable the named analyzer before checking its previously pinned absolute path.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field1},
+		}}
+		stored.Functions = model.UnmarshalFunctionModels(task.body.CollectionSchema.Functions)
 		stored.Fields[0].TypeParams[2].Value = strings.Replace(multi.Value, "legacy-ca.pem", filepath.Join(Params.TLSAllowedPath.GetValue(), "legacy-ca.pem"), 1)
 		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
 		// Collection.Equal omits functions; a newly selected input changes admission.

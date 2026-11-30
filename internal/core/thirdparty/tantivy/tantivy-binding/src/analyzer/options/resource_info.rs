@@ -94,9 +94,7 @@ impl ResourceInfo {
             resource_map,
         })
     }
-}
 
-impl FileResourcePathBuilder for ResourceInfo {
     fn get_resource_file_path(
         &self,
         resource_name: &str,
@@ -153,16 +151,8 @@ impl FileResourcePathBuilder for ResourceInfo {
     }
 }
 
-pub trait FileResourcePathBuilder {
-    fn get_resource_file_path(
-        &self,
-        resource_name: &str,
-        file_name: &str,
-    ) -> Result<(i64, PathBuf)>;
-}
-
 pub struct FileResourcePathHelper {
-    builder: Arc<dyn FileResourcePathBuilder>,
+    resources: Arc<ResourceInfo>,
     ids: HashSet<i64>,
     pub(crate) enforce_file_access: bool,
     #[cfg(test)]
@@ -170,9 +160,9 @@ pub struct FileResourcePathHelper {
 }
 
 impl FileResourcePathHelper {
-    pub fn new(builder: Arc<dyn FileResourcePathBuilder>) -> Self {
+    pub fn new(resources: Arc<ResourceInfo>) -> Self {
         Self {
-            builder,
+            resources,
             ids: HashSet::new(),
             enforce_file_access: true,
             #[cfg(test)]
@@ -191,12 +181,12 @@ impl FileResourcePathHelper {
             .get("check_file_access")
             .and_then(json::Value::as_bool)
             .unwrap_or(check_by_default);
-        let builder = if extra.contains_key(RESOURCE_MAP_KEY) {
+        let resources = if extra.contains_key(RESOURCE_MAP_KEY) {
             Arc::new(ResourceInfo::from_json(&json::Value::Object(extra))?)
         } else {
             super::runtime_option::get_global_resource_info()
         };
-        let mut helper = Self::new(builder);
+        let mut helper = Self::new(resources);
         helper.enforce_file_access = check_file_access;
         Ok(helper)
     }
@@ -207,7 +197,7 @@ impl FileResourcePathHelper {
         file_name: &str,
     ) -> Result<PathBuf> {
         let (resource_id, path) = self
-            .builder
+            .resources
             .get_resource_file_path(resource_name, file_name)?;
         self.ids.insert(resource_id);
         Ok(path)
