@@ -39,8 +39,7 @@ pub fn compute_phrase_match_slop(
         .ok_or("Tokenizer params must be a JSON object")?;
 
     // 2. Create Analyzer
-    let mut helper = FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#)
-        .map_err(|e| e.to_string())?;
+    let mut helper = FileResourcePathHelper::from_json("", true).map_err(|e| e.to_string())?;
     let mut analyzer = create_analyzer_by_json(params_obj, &mut helper)
         .map_err(|e| format!("Failed to create analyzer: {:?}", e))?;
 

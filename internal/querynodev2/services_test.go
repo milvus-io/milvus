@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -3089,7 +3091,9 @@ func (suite *ServiceSuite) TestRunAnalyzer() {
 func (suite *ServiceSuite) TestValidateAnalyzer() {
 	ctx := context.Background()
 
-	suite.Run("normal validate", func() {
+	suite.Run("validate new and stored definitions together", func() {
+		dictionary := filepath.Join(suite.T().TempDir(), "stop.txt")
+		suite.Require().NoError(os.WriteFile(dictionary, []byte("the\n"), 0o600))
 		req := &querypb.ValidateAnalyzerRequest{
 			AnalyzerInfos: []*querypb.AnalyzerInfo{
 				{
@@ -3097,12 +3101,20 @@ func (suite *ServiceSuite) TestValidateAnalyzer() {
 					Name:   "test_analyzer",
 					Params: `{}`,
 				},
+				{
+					Field: "stored", PreviouslyAdmitted: true,
+					Params: fmt.Sprintf(`{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":%q}}]}`, dictionary),
+				},
 			},
 		}
 
 		resp, err := suite.node.ValidateAnalyzer(ctx, req)
 		suite.Require().NoError(err)
 		suite.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+		req.AnalyzerInfos[1].PreviouslyAdmitted = false
+		resp, err = suite.node.ValidateAnalyzer(ctx, req)
+		suite.Require().NoError(err)
+		suite.Require().Error(merr.Error(resp.GetStatus()))
 	})
 
 	suite.Run("invalid analyzer params", func() {

@@ -340,7 +340,7 @@ mod tests {
     #[cfg(feature = "analyzer-remote-tls")]
     #[test]
     fn restore_ignores_legacy_optional_tls_settings() {
-        let mut helper = FileResourcePathHelper::from_json("").unwrap();
+        let mut helper = FileResourcePathHelper::from_json("", false).unwrap();
         for tls in [json!(null), json!(42), json!({"ca_cert": false})] {
             helper.enforce_file_access = false;
             assert!(build_tls_config(Some(&tls), "localhost".into(), &helper).is_ok());
@@ -364,7 +364,7 @@ mod tests {
         let map = params.as_object().unwrap();
         let tokenizer = GrpcTokenizer::from_json(
             map,
-            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#, false).unwrap(),
         );
 
         assert!(tokenizer.is_err()); // This test is expected to fail because the endpoint is not valid for testing
@@ -379,7 +379,7 @@ mod tests {
         let map = params.as_object().unwrap();
         let tokenizer = GrpcTokenizer::from_json(
             map,
-            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#, false).unwrap(),
         );
 
         assert!(tokenizer.is_err());
@@ -395,7 +395,7 @@ mod tests {
         let map = params.as_object().unwrap();
         let tokenizer = GrpcTokenizer::from_json(
             map,
-            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#).unwrap(),
+            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#, false).unwrap(),
         );
         assert!(tokenizer.is_err());
         let err = tokenizer.err().unwrap().to_string();

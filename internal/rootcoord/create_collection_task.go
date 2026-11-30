@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	util "github.com/milvus-io/milvus/pkg/v3/util"
@@ -274,11 +275,11 @@ func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAnalyzerInfos(ctx, analyzerInfos)
+	return c.validateAnalyzerInfos(ctx, analyzerInfos, nil, nil)
 }
 
-func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*querypb.AnalyzerInfo) ([]int64, error) {
-	if len(analyzerInfos) == 0 {
+func (c *Core) validateAnalyzerInfos(ctx context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
+	if len(changed)+len(retained) == 0 {
 		return nil, nil
 	}
 
@@ -297,8 +298,11 @@ func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*query
 		return nil, err
 	}
 
+	for _, info := range retained {
+		info.PreviouslyAdmitted = true
+	}
 	resp, err := c.mixCoord.ValidateAnalyzer(ctx, &querypb.ValidateAnalyzerRequest{
-		AnalyzerInfos: analyzerInfos,
+		AnalyzerInfos: append(changed, retained...), AdmittedResources: bindings,
 	})
 	if err != nil {
 		return nil, err

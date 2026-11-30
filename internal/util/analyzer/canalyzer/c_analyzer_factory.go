@@ -118,6 +118,7 @@ func updateParams() error {
 func BuildExtraResourceInfo(storage string, resources []*internalpb.FileResourceInfo) (string, error) {
 	result := map[string]any{}
 	result[StorageNameKey] = storage
+	result["check_file_access"] = false
 
 	resultMap := map[string]int64{}
 	for _, resource := range resources {

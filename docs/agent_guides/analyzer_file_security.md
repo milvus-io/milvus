@@ -31,8 +31,10 @@ the schema before validation and WAL publication. Old definitions remain unchang
 including legacy relative paths that use the process working directory. Recovery
 uses the persisted definition, without the current admission directory or limit.
 Only internal schema consumers select this restoration path; client-supplied
-analyzer JSON cannot select it. Native validation always enforces admission even
-if the server omits `check_file_access` from its runtime JSON. Parser errors remain redacted
+analyzer JSON cannot select it. Native validation enforces admission by default.
+Alter forwards all effective definitions to native validation. Unchanged definitions use their
+stored resource bindings and `check_file_access=false`. The schema records the IDs actually used.
+Parser errors remain redacted
 on both paths and must not append dictionary contents or analyzer parameters.
 
 `common.fileResource.allowedPath` bounds new source registrations. Remote sources

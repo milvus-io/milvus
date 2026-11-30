@@ -178,7 +178,7 @@ pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = FileResourcePathHelper::from_json(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, false)?;
     create_analyzer_by_json(json_params, &mut helper)
 }
 
@@ -190,8 +190,7 @@ pub fn validate_analyzer(params: &str, extra_info: &str) -> Result<Vec<i64>> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = FileResourcePathHelper::from_json(extra_info)?;
-    helper.enforce_file_access = true;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, true)?;
     create_analyzer_by_json(json_params, &mut helper)?;
     Ok(helper.get_resource_ids())
 }

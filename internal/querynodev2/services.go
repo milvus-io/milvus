@@ -1842,8 +1842,16 @@ func (node *QueryNode) ValidateAnalyzer(ctx context.Context, req *querypb.Valida
 
 	resourceSet := typeutil.NewSet[int64]()
 
+	storedOptions, err := analyzer.BuildExtraResourceInfo("", req.GetAdmittedResources())
+	if err != nil {
+		return &querypb.ValidateAnalyzerResponse{Status: merr.Status(err)}, nil
+	}
 	for _, info := range req.AnalyzerInfos {
-		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), "")
+		extra := ""
+		if info.GetPreviouslyAdmitted() {
+			extra = storedOptions
+		}
+		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), extra)
 		if err != nil {
 			if info.GetName() != "" {
 				return &querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("validate analyzer failed for field: %s, name: %s, error: %v", info.GetField(), info.GetName(), err))}, nil

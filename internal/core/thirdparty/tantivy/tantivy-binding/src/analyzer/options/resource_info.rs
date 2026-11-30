@@ -181,7 +181,7 @@ impl FileResourcePathHelper {
     }
 
     // Runtime options belong to this helper, never to the shared resource provider.
-    pub fn from_json(extra_info: &str) -> Result<Self> {
+    pub fn from_json(extra_info: &str, check_by_default: bool) -> Result<Self> {
         let extra: json::Map<String, json::Value> = if extra_info.is_empty() {
             json::Map::new()
         } else {
@@ -190,7 +190,7 @@ impl FileResourcePathHelper {
         let check_file_access = extra
             .get("check_file_access")
             .and_then(json::Value::as_bool)
-            == Some(true);
+            .unwrap_or(check_by_default);
         let builder = if extra.contains_key(RESOURCE_MAP_KEY) {
             Arc::new(ResourceInfo::from_json(&json::Value::Object(extra))?)
         } else {
