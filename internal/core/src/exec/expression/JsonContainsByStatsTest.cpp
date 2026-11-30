@@ -2866,7 +2866,8 @@ MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
 void
 CheckJsonStatsReads(JsonStatsReadFixture& fixture,
                     const expr::TypedExprPtr& filter,
-                    const std::vector<int64_t>& expected_reads) {
+                    const std::vector<int64_t>& expected_reads,
+                    bool null_rejecting = false) {
     const auto rows = fixture.snapshot->get_row_count();
     milvus::test::ExprBatchSizeGuard batch_size(37);
     auto expected =
@@ -2881,6 +2882,9 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
     exec::ExecContext exec_context(&query);
     auto compiled =
         exec::CompileExpressions({filter}, &exec_context, {}, false);
+    if (null_rejecting) {
+        compiled[0]->MarkNullRejecting();
+    }
     exec::EvalCtx eval_context(&exec_context);
     TargetBitmapView expected_res(expected->GetRawData(), rows);
     TargetBitmapView expected_valid(expected->GetValidRawData(), rows);
@@ -2896,9 +2900,15 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
         TargetBitmapView actual(column->GetRawData(), column->size());
         TargetBitmapView valid(column->GetValidRawData(), column->size());
         for (int64_t i = 0; i < column->size(); ++i) {
-            EXPECT_EQ(valid[i], expected_valid[seen + i]) << seen + i;
-            if (expected_valid[seen + i]) {
-                EXPECT_EQ(actual[i], expected_res[seen + i]) << seen + i;
+            if (null_rejecting) {
+                EXPECT_EQ(actual[i] && valid[i],
+                          expected_res[seen + i] && expected_valid[seen + i])
+                    << seen + i;
+            } else {
+                EXPECT_EQ(valid[i], expected_valid[seen + i]) << seen + i;
+                if (expected_valid[seen + i]) {
+                    EXPECT_EQ(actual[i], expected_res[seen + i]) << seen + i;
+                }
             }
         }
         seen += column->size();
@@ -2916,6 +2926,126 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
 }
 
 }  // namespace
+
+TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+        exec::ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+
+    const std::vector<std::string> pattern{R"({"a":"foo"})",
+                                           R"({"a":"bar"})",
+                                           R"({"a":"foo"})",
+                                           R"({"a":"baz"})",
+                                           R"({"a":""})",
+                                           R"({})",
+                                           R"({"a":null})",
+                                           R"({"a":7})",
+                                           R"({"a":"foo"})",
+                                           R"({"a":""})"};
+    constexpr int64_t n = 2 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
+    std::vector<std::string> raw, legacy;
+    std::vector<uint8_t> valid((n + 7) / 8, 0);
+    std::vector<int64_t> unresolved, exists_unresolved;
+    for (int64_t row = 0; row < n; ++row) {
+        const auto kind = row % pattern.size();
+        raw.push_back(pattern[kind]);
+        legacy.push_back(kind == 4 || kind == 9 ? R"({"a":null})"
+                                                : pattern[kind]);
+        if (kind != 8) {
+            valid[row / 8] |= 1 << (row % 8);
+        }
+        if (kind >= 4) {
+            unresolved.push_back(row);
+            // Shared numeric values already establish existence.
+            if (kind != 7) {
+                exists_unresolved.push_back(row);
+            }
+        }
+    }
+    ASSERT_GT(unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+    ASSERT_NE(unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    for (bool old : {false, true}) {
+        auto fixture =
+            MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::STRING).empty());
+        const auto column =
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"});
+        proto::plan::GenericValue foo, bar;
+        foo.set_string_val("foo");
+        bar.set_string_val("bar");
+        const std::vector<expr::TypedExprPtr> filters{
+            std::make_shared<expr::UnaryRangeFilterExpr>(
+                column,
+                proto::plan::OpType::Equal,
+                foo,
+                std::vector<proto::plan::GenericValue>()),
+            std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{foo, bar},
+                false)};
+        for (bool cache_enabled : {false, true}) {
+            exec::ExprResCacheManager::SetEnabled(cache_enabled);
+            for (const auto& filter : filters) {
+                SCOPED_TRACE(::testing::Message()
+                             << "legacy=" << old << " cache=" << cache_enabled
+                             << " filter=" << filter->ToString());
+                cache.Clear();
+                auto has_cached_leaf = [&] {
+                    exec::ExprResCacheManager::Value cached;
+                    cached.active_count = n;
+                    return cache.Get(
+                        exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
+                                                       fixture.snapshot.get(),
+                                                       filter->ToString()),
+                        cached);
+                };
+                // A direct filter needs no raw JSON to recover FALSE vs UNKNOWN.
+                // Only complete new-format results may enter the shared cache.
+                CheckJsonStatsReads(fixture, filter, {}, true);
+                EXPECT_EQ(has_cached_leaf(), cache_enabled && !old);
+
+                // NOT must still repair empty-string validity after that filter.
+                // The null-rejecting mark stops at NOT, preserving its operand.
+                auto negated = std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, filter);
+                const auto repairs = old ? unresolved : std::vector<int64_t>{};
+                CheckJsonStatsReads(fixture, negated, repairs, true);
+                EXPECT_EQ(has_cached_leaf(), cache_enabled);
+
+                // Complete cached results are safe for both consumers, in either
+                // order. With caching disabled, NOT continues to repair validity.
+                CheckJsonStatsReads(fixture, filter, {}, true);
+                CheckJsonStatsReads(
+                    fixture,
+                    negated,
+                    cache_enabled ? std::vector<int64_t>{} : repairs,
+                    true);
+                CheckJsonStatsReads(
+                    fixture,
+                    filter,
+                    cache_enabled ? std::vector<int64_t>{} : repairs);
+            }
+            // EXISTS repairs can change matches, so the mark must not skip them.
+            cache.Clear();
+            auto exists = std::make_shared<expr::ExistsExpr>(column);
+            CheckJsonStatsReads(
+                fixture,
+                exists,
+                old ? exists_unresolved : std::vector<int64_t>{},
+                true);
+        }
+    }
+}
 
 TEST(JsonStatsEmptyStringTest, CachedFiltersDoNotLoadColdStats) {
     auto& cache = exec::ExprResCacheManager::Instance();

@@ -1247,7 +1247,9 @@ class SegmentExpr : public Expr {
     // Call after full bitset computation completes.
     void
     CachePut(int64_t eval_duration_us) {
-        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
+        // Shared entries must preserve UNKNOWN for consumers such as NOT.
+        if (legacy_json_stats_validity_unrepaired_ ||
+            !ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
             return;
         }
         if (!cached_index_chunk_res_ || !cached_index_chunk_valid_res_) {
@@ -4198,8 +4200,9 @@ class SegmentExpr : public Expr {
         return false;
     }
 
-    // Opt-in requires the stats evaluator to recheck unknown rows against raw
-    // JSON before publishing/caching its result, including the validity bitmap.
+    // Opt-in evaluators repair ambiguous stats results against raw JSON.
+    // Scalar validity-only repairs may be skipped for null-rejecting consumers,
+    // but incomplete validity must not enter the shared cache.
     virtual bool
     SupportsLegacyJsonStatsRecheck() const {
         return false;
@@ -4211,6 +4214,14 @@ class SegmentExpr : public Expr {
                                 TargetBitmapView valid_res,
                                 StringPredicate matches) {
         if (!recheck_legacy_json_stats_nulls_) {
+            return;
+        }
+        // Only nonempty string equality/IN opt into this scalar recheck: a
+        // recovered empty string cannot match, so only validity can change.
+        // Null-rejecting consumers discard both FALSE and UNKNOWN. Keep the
+        // incomplete validity local so a later NOT cannot reuse it from cache.
+        if (null_rejecting_) {
+            legacy_json_stats_validity_unrepaired_ = !valid_res.all();
             return;
         }
         // Bound scratch space and raw reads. A legacy string column's NULLs
@@ -4751,6 +4762,7 @@ class SegmentExpr : public Expr {
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
     bool recheck_legacy_json_stats_nulls_{false};
+    bool legacy_json_stats_validity_unrepaired_{false};
     mutable std::once_flag determine_exec_path_once_;
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
