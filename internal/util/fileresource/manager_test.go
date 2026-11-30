@@ -617,12 +617,16 @@ func TestFileResourceLocalSourceIsConfined(t *testing.T) {
 	require.NoError(t, os.Symlink(outside, filepath.Join(root, "link")))
 	require.NoError(t, os.Symlink(filepath.Join(outside, "secret"), filepath.Join(root, "file_link")))
 	require.NoError(t, unix.Mkfifo(filepath.Join(root, "fifo"), 0o600))
-	source := &restrictedSource{cm: storage.NewLocalChunkManager(), root: root}
+	setSourceRoot(t, filepath.Dir(root)+"/./"+filepath.Base(root)+"/.")
+	source := RestrictSource(storage.NewLocalChunkManager())
 	for _, key := range []string{"dict", filepath.Join(root, "dict")} {
-		size, err := source.Size(context.Background(), key)
+		resolved, err := source.ResolvePath(key)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(root, "dict"), resolved)
+		size, err := source.Size(context.Background(), resolved)
 		require.NoError(t, err)
 		require.EqualValues(t, 2, size)
-		reader, err := source.Reader(context.Background(), key)
+		reader, err := source.Reader(context.Background(), resolved)
 		require.NoError(t, err)
 		content, err := io.ReadAll(reader)
 		require.NoError(t, reader.Close())
@@ -683,6 +687,7 @@ func TestFileResourceRemoteDefaultPrefix(t *testing.T) {
 		{name: "bucket_root", storageRoot: ".", prefix: "file_resource"},
 		{name: "empty_root", storageRoot: "", prefix: "file_resource"},
 		{name: "explicit_override", storageRoot: "files", configured: "dictionaries", prefix: "dictionaries"},
+		{name: "literal_dot", storageRoot: "files", configured: "tenant/./dictionaries", prefix: "tenant/./dictionaries"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setSourceRoot(t, tc.configured)
