@@ -84,11 +84,12 @@ func (s *SegmentsInfo) invalidateQuotaCollection(id int64) {
 	q.dirty[id] = q.generation
 }
 
-func computeCollectionQuota(segments []*SegmentInfo, generation uint64) *metricsinfo.CollectionQuotaSnapshot {
+func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation uint64, aggregate bool) *metricsinfo.CollectionQuotaSnapshot {
 	result := &metricsinfo.CollectionQuotaSnapshot{Generation: generation, Present: len(segments) != 0}
 	var deltalog deltalogAggregate
-	for _, segment := range segments {
-		if !IsSegmentHealthy(segment) {
+	for _, info := range segments {
+		segment := SegmentInfo{SegmentInfo: info}
+		if !IsSegmentHealthy(&segment) {
 			continue
 		}
 		result.HasRows = true
@@ -97,14 +98,17 @@ func computeCollectionQuota(segments []*SegmentInfo, generation uint64) *metrics
 			continue
 		}
 		result.HasQuota = true
-		deltalog.observe(segment)
+		isL0 := segment.GetLevel() == datapb.SegmentLevel_L0
+		if !aggregate || isL0 {
+			deltalog.observe(&segment)
+		}
 		size := segment.GetSegmentSize()
 		result.Bytes += size
 		if result.PartitionBytes == nil {
 			result.PartitionBytes = make(map[int64]int64)
 		}
 		result.PartitionBytes[segment.GetPartitionID()] += size
-		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+		if isL0 {
 			result.HasL0 = true
 			result.L0Rows += segment.getDeltaCount()
 		}
@@ -175,6 +179,7 @@ func (s *SegmentsInfo) refreshQuota() int {
 		cache.pending = make(map[int64]*metricsinfo.CollectionQuotaSnapshot)
 	}
 	scanned := 0
+	aggregate := metrics.IsCollectionLevelMetricsAggregateMode()
 	for id, generation := range dirtyCollections {
 		// Read the generation before copying the collection. GetSegments holds
 		// the master's collection shard, so a compaction is seen whole.
@@ -183,13 +188,9 @@ func (s *SegmentsInfo) refreshQuota() int {
 			generation = newer
 		}
 		cache.dirtyMu.Unlock()
-		protos := s.store.GetSegments(id)
-		segments := make([]*SegmentInfo, 0, len(protos))
-		for _, p := range protos {
-			segments = append(segments, &SegmentInfo{SegmentInfo: p})
-		}
+		segments := s.store.GetSegments(id)
 		scanned += len(segments)
-		next := computeCollectionQuota(segments, generation)
+		next := computeCollectionQuota(segments, generation, aggregate)
 		if old := cache.values[id]; old != nil {
 			if old.Generation >= generation {
 				continue

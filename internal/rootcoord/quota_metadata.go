@@ -31,9 +31,9 @@ type quotaCollectionMetadata struct {
 	AllPartitions []int64
 }
 type quotaMetadataSnapshot struct {
-	Full        bool
-	Generation  uint64
-	Collections map[int64]*quotaCollectionMetadata
+	Full         bool
+	DBGeneration uint64
+	Collections  map[int64]*quotaCollectionMetadata
 }
 
 // resetQuotaMetadataLocked makes the next projection read a full one, after a
@@ -63,7 +63,7 @@ func (mt *MetaTable) readQuotaMetadata(full bool) *quotaMetadataSnapshot {
 	defer mt.ddLock.Unlock()
 	full = full || mt.quotaReset
 	mt.quotaReset = false
-	result := &quotaMetadataSnapshot{Full: full, Generation: mt.quotaGeneration, Collections: make(map[int64]*quotaCollectionMetadata)}
+	result := &quotaMetadataSnapshot{Full: full, DBGeneration: mt.quotaDBGeneration, Collections: make(map[int64]*quotaCollectionMetadata)}
 	add := func(id int64) {
 		result.Collections[id] = &quotaCollectionMetadata{Generation: mt.quotaDirty[id]}
 		coll := mt.collID2Meta[id]
@@ -108,10 +108,10 @@ func (mt *MetaTable) acknowledgeQuotaMetadata(snapshot *quotaMetadataSnapshot) {
 	}
 }
 
-func (mt *MetaTable) quotaMetadataGeneration() uint64 {
+func (mt *MetaTable) quotaDatabaseGeneration() uint64 {
 	mt.ddLock.RLock()
 	defer mt.ddLock.RUnlock()
-	return mt.quotaGeneration
+	return mt.quotaDBGeneration
 }
 
 func (q *QuotaCenter) quotaCollection(ctx context.Context, id int64) (*model.Collection, error) {

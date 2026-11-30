@@ -138,6 +138,12 @@ func TestQuotaSyncValidationRestartAndTokens(t *testing.T) {
 	require.ErrorIs(t, merr.Error(limiter.ApplyQuotaRequest(invalid)), merr.ErrServiceInternal)
 	require.EqualValues(t, 100, bucket.Limit())
 	require.Equal(t, quotasync.FromVersion(first.TargetVersion), limiter.quotaSync.version)
+	// The retired probe mode is a reserved wire value.
+	retired := proto.Clone(publisher.Delta).(*proxypb.SetRatesRequest)
+	retired.QuotaMode = proxypb.QuotaSyncMode(2)
+	retired.QuotaSession = limiter.quotaSync.session
+	require.ErrorContains(t, merr.Error(limiter.ApplyQuotaRequest(retired)), "invalid quota mode")
+	require.Equal(t, quotasync.FromVersion(first.TargetVersion), limiter.quotaSync.version)
 	// New epoch cannot start with DELTA. Older epoch FULL cannot roll it back.
 	newEpoch := proto.Clone(publisher.Delta).(*proxypb.SetRatesRequest)
 	newEpoch.TargetVersion.Epoch = 11

@@ -221,12 +221,12 @@ func TestQuotaCachePublishesWhileCollectionKeepsChanging(t *testing.T) {
 	segment := BuildSegment(1, 1, 1, "channel")
 	segment.NumOfRows = 10
 	s.SetSegment(1, segment)
-	var original func([]*SegmentInfo, uint64) *metricsinfo.CollectionQuotaSnapshot
-	patch := mockey.Mock(computeCollectionQuota).To(func(segments []*SegmentInfo, generation uint64) *metricsinfo.CollectionQuotaSnapshot {
+	var original func(map[int64]*datapb.SegmentInfo, uint64, bool) *metricsinfo.CollectionQuotaSnapshot
+	patch := mockey.Mock(computeCollectionQuota).To(func(segments map[int64]*datapb.SegmentInfo, generation uint64, aggregate bool) *metricsinfo.CollectionQuotaSnapshot {
 		// Every reduction observes a new write after its pointer snapshot was
 		// captured. Reject-and-retry publication would never make progress.
-		s.ModifyProto(1, func(p *datapb.SegmentInfo) { p.NumOfRows = segments[0].GetNumOfRows() + 1 })
-		return original(segments, generation)
+		s.ModifyProto(1, func(p *datapb.SegmentInfo) { p.NumOfRows = segments[1].GetNumOfRows() + 1 })
+		return original(segments, generation, aggregate)
 	}).Origin(&original).Build()
 	defer patch.UnPatch()
 	for expected := int64(10); expected < 20; expected++ {

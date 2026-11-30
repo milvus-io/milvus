@@ -128,8 +128,8 @@ message SetRatesRequest {
 enum QuotaSyncMode {
   QUOTA_FULL = 0;
   QUOTA_DELTA = 1;
-  // Read capability/applied version without applying a policy.
-  QUOTA_PROBE = 2;
+  reserved 2;
+  reserved "QUOTA_PROBE";
 }
 
 message QuotaRuleVersion {

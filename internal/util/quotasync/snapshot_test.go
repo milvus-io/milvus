@@ -41,6 +41,35 @@ func TestQuotaPolicySemanticEquality(t *testing.T) {
 	require.Nil(t, publisher.Delta)
 }
 
+func TestQuotaPublishAndPatchVersioning(t *testing.T) {
+	var full, patch Publisher
+	db := Key{Scope: internalpb.RateScope_Database, DB: 1}
+	initial := map[Key]*proxypb.Limiter{db: {}}
+	require.True(t, full.Publish(1, initial, nil))
+	require.True(t, patch.PublishPatch(1, initial, nil, nil))
+	require.Nil(t, full.Delta)
+	require.Nil(t, patch.Delta)
+
+	require.True(t, full.Publish(1, nil, nil))
+	require.True(t, patch.PublishPatch(1, nil, map[Key]bool{db: true}, nil))
+	require.Equal(t, Version{Epoch: 1, Seq: 2}, full.Version)
+	require.True(t, proto.Equal(full.Delta, patch.Delta))
+	require.Empty(t, patch.Policies)
+
+	previous := patch.Delta
+	require.False(t, full.Publish(1, nil, nil))
+	require.False(t, patch.PublishPatch(1, nil, nil, nil))
+	require.Same(t, previous, patch.Delta)
+
+	defaults := map[int32]*proxypb.Limiter{int32(internalpb.RateScope_Database): {}}
+	require.True(t, full.Publish(1, nil, defaults))
+	require.True(t, patch.PublishPatch(1, nil, nil, defaults))
+	require.Equal(t, Version{Epoch: 1, Seq: 3}, patch.Version)
+	require.Nil(t, full.Delta)
+	require.Nil(t, patch.Delta)
+	require.True(t, proto.Equal(full.Full(), patch.Full()))
+}
+
 func BenchmarkQuotaFullEncoding(b *testing.B) {
 	for _, count := range []int{1000, 1050104} {
 		for _, finite := range []bool{false, true} {

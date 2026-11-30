@@ -61,8 +61,9 @@ even when its collection has no new segment statistics. Configuration or
 Proxy-count changes revisit the full collection baseline.
 
 The calculation uses the existing rule order and rate-limiter tree. A candidate
-with a changed configuration, metadata generation or Proxy count is retried.
-Failed calculations retain dirty scopes for the next round. Versioned
+with a changed configuration, database metadata generation or Proxy count is
+retried. Collection metadata changes during calculation are picked up in the
+next round. Failed calculations retain dirty scopes for the next round. Versioned
 reconciliation can use the last complete publication while calculations
 are unavailable. With versioning disabled, RootCoord continues sending the
 full tree through the existing `SetRates` RPC.

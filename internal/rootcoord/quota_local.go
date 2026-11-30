@@ -40,7 +40,7 @@ type localQuotaSource interface {
 type localQuotaMetadataSource interface {
 	readQuotaMetadata(bool) *quotaMetadataSnapshot
 	acknowledgeQuotaMetadata(*quotaMetadataSnapshot)
-	quotaMetadataGeneration() uint64
+	quotaDatabaseGeneration() uint64
 }
 
 type localQuotaState struct {
@@ -57,7 +57,7 @@ type localQuotaState struct {
 	previousEffects       map[int64]bool
 	metricNodes           map[quotasync.Key]*rlinternal.RateLimiterNode
 	config                map[string]string
-	generation            uint64
+	dbGeneration          uint64
 	initialized           bool
 	full                  bool
 }
@@ -101,7 +101,7 @@ func (q *QuotaCenter) prepareLocalQuota() {
 			}
 		}
 	}
-	local.generation = snapshot.Generation
+	local.dbGeneration = snapshot.DBGeneration
 	for id, value := range snapshot.Collections {
 		local.dirty[id] = true
 		old := local.metadata[id]
@@ -441,9 +441,9 @@ func (q *QuotaCenter) checkLocalDiskQuota(denied map[int64]struct{}) error {
 	return nil
 }
 
-// No half-round policies are published if config or catalog changed while the
-// calculation was reading their values. Segment sampling is already a fixed
-// immutable snapshot and may progress normally under continuous ingestion.
+// Reject a round if database metadata, configuration or Proxy membership count
+// changed. Collection metadata and segment stats use snapshots, with newer
+// changes carried forward to the next round.
 func (q *QuotaCenter) finishLocalQuotaCalculation() error {
 	if q.localQuota == nil {
 		return nil
@@ -474,7 +474,7 @@ func (q *QuotaCenter) finishLocalQuotaCalculation() error {
 
 func (q *QuotaCenter) validateLocalQuotaInputs() error {
 	local := q.localQuota
-	if local != nil && (q.meta.(localQuotaMetadataSource).quotaMetadataGeneration() != local.generation ||
+	if local != nil && (q.meta.(localQuotaMetadataSource).quotaDatabaseGeneration() != local.dbGeneration ||
 		local.calculationProxyCount != q.proxies.GetProxyCount() ||
 		!maps.Equal(local.config, Params.GetComponentConfigurations("rootcoord", "quota"))) {
 		local.config = nil

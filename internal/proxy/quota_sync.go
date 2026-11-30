@@ -124,9 +124,6 @@ func (m *SimpleLimiter) ApplyQuotaRequest(req *proxypb.SetRatesRequest) *commonp
 	if !state.enabled || req.GetQuotaProtocol() != quotasync.Protocol {
 		return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "quota protocol unsupported"))
 	}
-	if req.GetQuotaMode() == proxypb.QuotaSyncMode_QUOTA_PROBE {
-		return reply(quotasync.AlreadyApplied)
-	}
 	if req.GetQuotaSession() != state.session {
 		return reply(quotasync.NeedFull)
 	}

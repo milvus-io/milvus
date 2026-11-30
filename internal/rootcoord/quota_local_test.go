@@ -30,11 +30,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	metamocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/quotasync"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -173,12 +176,12 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 	// DB deny and release, including without new collection data.
 	meta.ddLock.Lock()
 	meta.dbName2Meta["quota"].Properties = []*commonpb.KeyValuePair{{Key: common.DatabaseForceDenyWritingKey, Value: "true"}}
-	meta.quotaGeneration++
+	meta.quotaDBGeneration++
 	meta.ddLock.Unlock()
 	round()
 	meta.ddLock.Lock()
 	meta.dbName2Meta["quota"].Properties = nil
-	meta.quotaGeneration++
+	meta.quotaDBGeneration++
 	meta.ddLock.Unlock()
 	round()
 	// Changed collection properties and restoration of a default.
@@ -240,7 +243,7 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 		meta.invalidateQuotaMetadataLocked(id)
 	}
 	delete(meta.dbName2Meta, "quota")
-	meta.quotaGeneration++
+	meta.quotaDBGeneration++
 	meta.ddLock.Unlock()
 	round()
 	require.NotContains(t, sent.RootLimiter.Children, int64(10))
@@ -393,7 +396,11 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	manager.GetProxyClients().Insert(1, client)
 	allocator := newMockTsoAllocator()
 	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 100, nil }
-	q := NewQuotaCenter(manager, source, allocator, quotaMetaForTest(2))
+	meta := quotaMetaForTest(2)
+	catalog := metamocks.NewRootCoordCatalog(t)
+	meta.catalog = catalog
+	meta.partitionName2ID = make(map[int64]map[string]int64)
+	q := NewQuotaCenter(manager, source, allocator, meta)
 	t.Cleanup(q.cancel)
 
 	calculate := func() error {
@@ -441,8 +448,39 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	require.True(t, proto.Equal(delta.GetTargetVersion(), client.sent[2].GetTargetVersion()))
 	require.ErrorContains(t, check(100), "disk quota exceeded")
 	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 100, nil }
-	round()
+
+	// A partition published for another collection after calculation must
+	// not block releasing an existing denial. Read it in the next round.
+	require.NoError(t, calculate())
+	partition := &model.Partition{
+		PartitionID: 1012, CollectionID: 101, PartitionName: "new_partition",
+		PartitionCreatedTimestamp: 1, State: etcdpb.PartitionState_PartitionCreated,
+	}
+	catalog.EXPECT().CreatePartition(mock.Anything, int64(10), partition, uint64(1)).Return(nil).Once()
+	require.NoError(t, meta.AddPartition(context.Background(), partition))
+	require.NoError(t, q.sendRatesToProxy())
 	require.Len(t, client.sent, 4)
 	require.Equal(t, proxypb.QuotaSyncMode_QUOTA_DELTA, client.sent[3].GetQuotaMode())
 	require.NoError(t, check(100))
+	require.NotContains(t, q.localQuota.metadata[101].AllPartitions, partition.PartitionID)
+	round()
+	require.Contains(t, q.localQuota.metadata[101].AllPartitions, partition.PartitionID)
+
+	// A database rule that changes after calculation still invalidates the
+	// candidate, leaving the last publication in effect until a fresh round.
+	source.put(100, 2*1024*1024)
+	require.NoError(t, calculate())
+	beforeVersion, beforeSends := q.publishedRules.Version, len(client.sent)
+	db := meta.dbName2Meta["quota"].Clone()
+	db.Properties = []*commonpb.KeyValuePair{{Key: common.DatabaseForceDenyWritingKey, Value: "true"}}
+	catalog.EXPECT().AlterDatabase(mock.Anything, db, uint64(2)).Return(nil).Once()
+	require.NoError(t, meta.AlterDatabase(context.Background(), db, 2))
+	require.ErrorIs(t, q.sendRatesToProxy(), merr.ErrServiceNotReady)
+	require.Equal(t, beforeVersion, q.publishedRules.Version)
+	require.Len(t, client.sent, beforeSends)
+	require.NoError(t, check(100))
+
+	source.put(100, 100)
+	round()
+	require.ErrorContains(t, check(100), "force deny writing in database properties")
 }

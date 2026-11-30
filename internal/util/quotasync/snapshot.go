@@ -216,6 +216,14 @@ func (s *Publisher) Publish(epoch uint64, policies map[Key]*proxypb.Limiter, def
 			deletes = append(deletes, k.Proto())
 		}
 	}
+	if !s.commitVersion(epoch, defaults, upserts, deletes) {
+		return false
+	}
+	s.Policies = policies
+	return true
+}
+
+func (s *Publisher) commitVersion(epoch uint64, defaults map[int32]*proxypb.Limiter, upserts []*proxypb.QuotaScopePolicy, deletes []*proxypb.QuotaScopeKey) bool {
 	changedDefaults := !maps.EqualFunc(s.Defaults, defaults, func(a, b *proxypb.Limiter) bool { return proto.Equal(a, b) })
 	if len(upserts) == 0 && len(deletes) == 0 && !changedDefaults && s.Version.Valid() && s.Version.Epoch == epoch {
 		return false
@@ -225,14 +233,14 @@ func (s *Publisher) Publish(epoch uint64, policies map[Key]*proxypb.Limiter, def
 	if base.Epoch != epoch {
 		next.Seq = 1
 	}
-	s.Policies = policies
 	s.Defaults = defaults
 	s.Version = next
-	s.Delta = &proxypb.SetRatesRequest{QuotaProtocol: Protocol, QuotaMode: proxypb.QuotaSyncMode_QUOTA_DELTA, BaseVersion: base.Proto(), TargetVersion: next.Proto(), Upserts: upserts, Deletes: deletes}
 	// Defaults affect lazy buckets as well as explicit policies. Keep this case
 	// simple: a defaults change establishes a new full baseline for every Proxy.
 	if changedDefaults || base.Epoch != epoch {
 		s.Delta = nil
+	} else {
+		s.Delta = &proxypb.SetRatesRequest{QuotaProtocol: Protocol, QuotaMode: proxypb.QuotaSyncMode_QUOTA_DELTA, BaseVersion: base.Proto(), TargetVersion: next.Proto(), Upserts: upserts, Deletes: deletes}
 	}
 	return true
 }
@@ -301,29 +309,17 @@ func (s *Publisher) PublishPatch(epoch uint64, policies map[Key]*proxypb.Limiter
 			removed = append(removed, key.Proto())
 		}
 	}
-	defaultsChanged := !maps.EqualFunc(s.Defaults, defaults, func(a, b *proxypb.Limiter) bool { return proto.Equal(a, b) })
-	if len(upserts) == 0 && len(removed) == 0 && !defaultsChanged && s.Version.Valid() && s.Version.Epoch == epoch {
+	if !s.commitVersion(epoch, defaults, upserts, removed) {
 		return false
 	}
 	if s.Policies == nil {
 		s.Policies = make(map[Key]*proxypb.Limiter)
-	}
-	base := s.Version
-	target := Version{Epoch: epoch, Seq: base.Seq + 1}
-	if base.Epoch != epoch {
-		target.Seq = 1
 	}
 	for _, p := range upserts {
 		s.Policies[FromKey(p.Key)] = p.Limiter
 	}
 	for _, key := range removed {
 		delete(s.Policies, FromKey(key))
-	}
-	s.Version = target
-	s.Defaults = defaults
-	s.Delta = &proxypb.SetRatesRequest{QuotaProtocol: Protocol, QuotaMode: proxypb.QuotaSyncMode_QUOTA_DELTA, TargetVersion: target.Proto(), BaseVersion: base.Proto(), Upserts: upserts, Deletes: removed}
-	if defaultsChanged || base.Epoch != epoch {
-		s.Delta = nil
 	}
 	return true
 }

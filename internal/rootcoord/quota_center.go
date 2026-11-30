@@ -1558,7 +1558,7 @@ func (q *QuotaCenter) getCollectionMaxLimit(rt internalpb.RateType, collectionID
 }
 
 func (q *QuotaCenter) getCollectionLimitProperties(collection int64) map[string]string {
-	if props, ok := q.collectionProps[collection]; ok {
+	if props, ok := q.collectionProps[collection]; ok || q.localQuota != nil {
 		return props
 	}
 
