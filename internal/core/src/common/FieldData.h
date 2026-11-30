@@ -254,9 +254,9 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
                 if (it != l2p_map.end()) {
                     return it->second;
                 }
-                return -1;
             }
-            if (logical_offset < static_cast<int64_t>(l2p_vec.size())) {
+            // Appends can use different mappings depending on their valid count.
+            if (static_cast<size_t>(logical_offset) < l2p_vec.size()) {
                 return l2p_vec[logical_offset];
             }
             return -1;
