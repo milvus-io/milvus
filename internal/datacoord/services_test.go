@@ -14,6 +14,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -60,6 +61,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -7928,6 +7930,72 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			default:
 				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 			}
+		})
+	}
+}
+
+func TestSnapshotCreateDurationMetrics(t *testing.T) {
+	paramtable.Init()
+	for i, tc := range []struct {
+		name         string
+		state        commonpb.StateCode
+		broadcastErr error
+		wantStatus   string
+	}{
+		{name: "success", state: commonpb.StateCode_Healthy, wantStatus: "success"},
+		{name: "unhealthy", state: commonpb.StateCode_Abnormal, wantStatus: "failed"},
+		{name: "broadcast_failure", state: commonpb.StateCode_Healthy, broadcastErr: merr.ErrServiceNotReady, wantStatus: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collectionID := int64(47097 + i)
+			t.Cleanup(func() {
+				metrics.DataCoordSnapshotCreateDuration.DeleteLabelValues(strconv.FormatInt(collectionID, 10), tc.wantStatus)
+			})
+			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("backup", "not found")).Build()
+			defer lookup.UnPatch()
+			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(&meta.CollectionInfo{
+				ID: collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"},
+			}, nil).Build()
+			defer collection.UnPatch()
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build()
+			defer start.UnPatch()
+			close := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
+			defer close.UnPatch()
+			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return((*types2.BroadcastAppendResult)(nil), tc.broadcastErr).Build()
+			defer publish.UnPatch()
+			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}}, &meta.CollectionInfo{ID: collectionID})
+			server.stateCode.Store(tc.state)
+			before := time.Now()
+			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: collectionID})
+			elapsed := time.Since(before).Seconds()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus == "success", merr.Ok(status))
+			registry := prometheus.NewRegistry()
+			metrics.RegisterDataCoord(registry)
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			found := false
+			for _, family := range families {
+				if family.GetName() != "milvus_snapshot_create_duration_seconds" {
+					continue
+				}
+				for _, sample := range family.GetMetric() {
+					labels := make(map[string]string)
+					for _, label := range sample.GetLabel() {
+						labels[label.GetName()] = label.GetValue()
+					}
+					if labels["collection_id"] != strconv.FormatInt(collectionID, 10) {
+						continue
+					}
+					require.False(t, found, "request must produce only one outcome")
+					found = true
+					require.Equal(t, tc.wantStatus, labels["status"])
+					require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
+					require.Positive(t, sample.GetHistogram().GetSampleSum())
+					require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
+				}
+			}
+			require.True(t, found, "snapshot creation duration metric is missing")
 		})
 	}
 }

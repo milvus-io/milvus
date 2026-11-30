@@ -2412,6 +2412,12 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 }
 
 func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
+	started := time.Now()
+	status := "failed"
+	defer func() {
+		metrics.DataCoordSnapshotCreateDuration.WithLabelValues(strconv.FormatInt(req.GetCollectionId(), 10), status).Observe(time.Since(started).Seconds())
+	}()
+
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
@@ -2510,6 +2516,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 
 	mlog.Info(context.TODO(), "CreateSnapshot completed successfully")
+	status = metrics.SuccessLabel
 	return merr.Success(), nil
 }
 

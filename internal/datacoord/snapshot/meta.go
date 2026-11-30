@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1194,6 +1196,7 @@ func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo)
 	}
 	snapshotIDs.Insert(snapshotInfo.GetId())
 	sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
+	metrics.DataCoordSnapshotTotal.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(snapshotIDs.Len()))
 }
 
 // removeFromSecondaryIndexes removes a snapshot from the secondary indexes (name and collection).
@@ -1219,8 +1222,10 @@ func (sm *SnapshotMeta) removeFromSecondaryIndexes(snapshotInfo *datapb.Snapshot
 	// Clean up empty collection entry or update the map
 	if snapshotIDs.Len() == 0 {
 		sm.CollectionID2Snapshots.Remove(collectionID)
+		metrics.DataCoordSnapshotTotal.DeleteLabelValues(strconv.FormatInt(collectionID, 10))
 	} else {
 		sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
+		metrics.DataCoordSnapshotTotal.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(snapshotIDs.Len()))
 	}
 }
 
