@@ -18,8 +18,6 @@ package meta
 
 import (
 	"context"
-	"path"
-	"strings"
 
 	"golang.org/x/sync/semaphore"
 
@@ -136,74 +134,11 @@ func SegmentIndexFilePaths(rootPath string, segIdx *model.SegmentIndex, segment 
 	return builder.BuildFilePaths(segIdx.IndexFileKeys), nil
 }
 
-// manifestIndexFilePathInfo projects one manifest index entry into the load
-// metadata QueryNode consumes. A valid skipped build returns nil with ok
-// set, while a malformed entry returns nil with ok clear.
-func manifestIndexFilePathInfo(segmentID int64, manifestIndex packed.ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
-		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
-		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 {
-		return nil, false
-	}
-	if manifestIndex.IsSkippedBuild() {
-		return nil, manifestIndex.IndexID > 0 && manifestIndex.BuildID > 0 &&
-			manifestIndex.ColumnName != "" && metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) &&
-			len(manifestIndex.IndexFileKeys) == 0 && manifestIndex.SerializedSize == 0 && manifestIndex.MemSize == 0
-	}
-	if len(manifestIndex.IndexFileKeys) == 0 {
-		return nil, false
-	}
-
-	filePaths := make([]string, 0, len(manifestIndex.IndexFileKeys))
-	for _, fileKey := range manifestIndex.IndexFileKeys {
-		// Index file keys are plain file names under Path. Reject anything that
-		// could escape the artifact directory of a manifest we did not write.
-		if fileKey == "" || path.IsAbs(fileKey) || path.Base(fileKey) != fileKey || fileKey == "." || fileKey == ".." {
-			return nil, false
-		}
-		if metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) {
-			filePaths = append(filePaths, strings.TrimRight(manifestIndex.Path, "/")+"/"+fileKey)
-		} else {
-			filePaths = append(filePaths, path.Join(manifestIndex.Path, fileKey))
-		}
-	}
-
-	return &indexpb.IndexFilePathInfo{
-		SegmentID:                 segmentID,
-		FieldID:                   manifestIndex.FieldID,
-		IndexID:                   manifestIndex.IndexID,
-		BuildID:                   manifestIndex.BuildID,
-		IndexName:                 manifestIndex.IndexName,
-		IndexType:                 manifestIndex.IndexType,
-		IndexParams:               []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: manifestIndex.IndexType}},
-		IndexFilePaths:            filePaths,
-		SerializedSize:            uint64(manifestIndex.SerializedSize),
-		MemSize:                   uint64(manifestIndex.MemSize),
-		IndexVersion:              manifestIndex.IndexVersion,
-		NumRows:                   manifestIndex.NumRows,
-		CurrentIndexVersion:       manifestIndex.CurrentIndexVersion,
-		CurrentScalarIndexVersion: manifestIndex.CurrentScalarIndexVersion,
-		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
-	}, true
-}
-
-// manifestIndexFilePathInfoForSegment validates resolved reader paths against the
-// owning segment and storage root. Writers use manifestIndexFilePathInfo for
-// staged relative paths, before milvus-storage resolves them.
 func ManifestIndexFilePathInfoForSegment(rootPath string, segment *datapb.SegmentInfo,
 	entry packed.ManifestIndexInfo,
 ) (*indexpb.IndexFilePathInfo, bool) {
-	expected := metautil.NewIndexPathBuilder(rootPath, entry.IndexStorePathVersion,
-		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-		entry.BuildID, entry.IndexVersion).WithManifestPath(segment.GetManifestPath()).BuildPrefix()
-	if metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
-		if entry.Path != expected {
-			return nil, false
-		}
-	} else if path.Clean(entry.Path) != expected {
-		return nil, false
-	}
-	return manifestIndexFilePathInfo(segment.GetID(), entry)
+	return packed.ManifestIndexFilePathInfoForSegment(rootPath, segment.GetManifestPath(),
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
 }
 
 // Bound outstanding reads by both the configured scan concurrency and the
@@ -228,6 +163,11 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Per-request readers allocate their native context only after admission.
+	if io == nil {
+		io = packed.NewManifestIOContext(1)
+		defer io.Close()
+	}
 	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
 
@@ -250,13 +190,13 @@ func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestI
 }
 
 // validateManifestIndexPublishable is the writer-side twin of
-// manifestIndexFilePathInfo: an entry the fail-closed readers (GC's
+// packed.ManifestIndexFilePathInfo: an entry the fail-closed readers (GC's
 // retraction resolve, the startup reload) would refuse can neither be served
 // nor retired, so no writer may commit one. It applies the exact reader
 // predicate rather than restating the field checks, so writer and readers
 // cannot drift apart.
 func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.ManifestIndexInfo) error {
-	if _, ok := manifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
+	if _, ok := packed.ManifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
 		return merr.WrapErrServiceInternalMsg(
 			"refusing to publish unusable index entry for segment %d: indexID %d buildID %d indexName %q",
 			segmentID, manifestIndex.IndexID, manifestIndex.BuildID, manifestIndex.IndexName)
