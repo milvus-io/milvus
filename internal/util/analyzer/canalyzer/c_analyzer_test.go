@@ -266,6 +266,8 @@ func testAnalyzerTLSFiles(t *testing.T) {
 		{"absolute", filepath.Join(root, "ca.pem"), filepath.Join(root, "client.pem"), filepath.Join(root, "client.key"), ""},
 		{"outside", outside, "client.pem", "client.key", "outside the configured directory"},
 		{"traversal", "../outside.pem", "client.pem", "client.key", "outside the configured directory"},
+		{"trailing_slash", filepath.Join(root, "ca.pem") + "/", "client.pem", "client.key", "outside the configured directory"},
+		{"trailing_dot", filepath.Join(root, "ca.pem") + "/.", "client.pem", "client.key", "outside the configured directory"},
 		{"symlink", "link.pem", "client.pem", "client.key", "symbolic link"},
 		{"oversized", "large.pem", "client.pem", "client.key", "read limit"},
 		{"malformed_key", "ca.pem", "client.pem", "bad.key", "TLS configuration is invalid"},

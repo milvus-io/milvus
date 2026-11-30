@@ -189,10 +189,6 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	if err := t.validateChangedAnalyzers(ctx, schema, nil); err != nil {
-		return err
-	}
-
 	return validateFieldDataType(schema.GetFields())
 }
 
@@ -497,7 +493,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	return t.validateIfCollectionExists(ctx)
+	if err := t.validateIfCollectionExists(ctx); err != nil {
+		return err
+	}
+	return t.validateChangedAnalyzers(ctx, t.body.CollectionSchema, nil)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
@@ -511,6 +510,10 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp)
 	if err == nil {
+		// Compare legacy spellings and pinned paths without reopening an admitted file.
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, existedCollInfo.ToCollectionSchemaPB()); err != nil {
+			return err
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
 		if equal := existedCollInfo.Equal(*newCollInfo); !equal {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())

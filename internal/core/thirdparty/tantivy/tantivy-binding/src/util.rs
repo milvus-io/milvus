@@ -69,6 +69,11 @@ pub(crate) fn read_file_in_root(root: &Path, path: &Path, limit: u64) -> Result<
             "invalid file directory or read limit configuration".into(),
         ));
     }
+    // components() drops directory-only endings that a later File::open would reject.
+    let raw = path.as_os_str().as_bytes();
+    if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+        return Err(denied());
+    }
     let relative = if path.is_absolute() {
         path.strip_prefix(root).map_err(|_| denied())?
     } else {

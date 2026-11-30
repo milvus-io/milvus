@@ -29,6 +29,6 @@ unrelated fields does not revalidate existing analyzers.
 Admission does not freeze file contents. Operators must retain the admitted
 files and protect them from replacement; missing or invalid files can still
 fail recovery. CDC carries the resolved paths in the existing schema messages;
-corresponding paths and contents must be provisioned on each cluster. No public
-RPC or protobuf field is added. The 2.6 internal tokenizer C interface carries
-an explicit restoration flag because it has no resource-extra-info argument.
+corresponding paths and contents must be provisioned on each cluster. The internal tokenizer C interface receives server-owned `extra_info` JSON.
+Admission supplies `{"check_file_access":true}`. An empty runtime envelope is
+used when restoring a persisted analyzer.
