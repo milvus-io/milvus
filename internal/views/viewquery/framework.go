@@ -187,12 +187,12 @@ func finishSearch(h *sq.SQHandle, scan *sq.Future[sq.SearchCandidates]) (*intern
 	if filter := candidates.Payload.FilterResult(); filter != nil {
 		return filter, nil
 	}
-	if candidates.Payload.NeedsGlobalRefine() {
+	if candidates.Payload.NeedsLocalRefine() {
 		selected, err := await(h.SubmitRefineSelection(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}))
 		if err != nil {
 			return nil, err
 		}
-		candidates, err = await(h.SubmitGlobalRefine(sq.SQInput[sq.RefineSelection]{Payload: selected.Payload}))
+		candidates, err = await(h.SubmitLocalRefine(sq.SQInput[sq.RefineSelection]{Payload: selected.Payload}))
 		if err != nil {
 			return nil, err
 		}

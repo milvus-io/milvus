@@ -15,13 +15,13 @@ import (
 )
 
 type scheduledSearch struct {
-	h            *SQHandle
-	reads        *PinnedSegments
-	candidate    SearchCandidates
-	globalRefine bool
-	req          *querypb.SearchRequest
-	mvcc         *viewpb.QueryPlanMVCC
-	compat       *querypb.SearchRequest
+	h           *SQHandle
+	reads       *PinnedSegments
+	candidate   SearchCandidates
+	localRefine bool
+	req         *querypb.SearchRequest
+	mvcc        *viewpb.QueryPlanMVCC
+	compat      *querypb.SearchRequest
 }
 
 func newSQRequest(ctx context.Context, op string, count int) *sqRequest {
@@ -39,7 +39,7 @@ func (s *scheduledSearch) prepare(schema *schemapb.CollectionSchema) {
 	var plan planpb.PlanNode
 	err := proto.Unmarshal(req.Req.SerializedExprPlan, &plan)
 	info := plan.GetVectorAnns().GetQueryInfo()
-	s.globalRefine = !req.GetFilterOnly() && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
+	s.localRefine = !req.GetFilterOnly() && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
 	if err == nil && req.Req.Nq < paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
 		s.compat = batchSignature(req, schema, &plan)
 	}

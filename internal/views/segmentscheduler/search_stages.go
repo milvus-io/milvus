@@ -22,7 +22,7 @@ type SearchCandidates struct {
 	member int
 }
 
-func (c SearchCandidates) NeedsGlobalRefine() bool { return c.batch.globalRefine }
+func (c SearchCandidates) NeedsLocalRefine() bool { return c.batch.localRefine }
 
 func (c SearchCandidates) FilterResult() *internalpb.SearchResults { return c.batch.filterResult }
 
@@ -39,7 +39,7 @@ type (
 		cancel       context.CancelCauseFunc
 		refs, owners atomic.Int64
 
-		globalRefine bool
+		localRefine  bool
 		filterResult *internalpb.SearchResults
 		refine       sharedStage[struct{}]
 		export       sharedStage[struct{}]
@@ -92,7 +92,7 @@ func (h *SQHandle) SubmitSearchSegments(input SQInput[SearchSegmentsInput]) (*Fu
 
 func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
 	owner := members[0].search
-	b := &searchBatch{reads: owner.reads.Retain(), parts: make([]*tasks.ViewSearchPart, len(owner.reads.Segments)), globalRefine: owner.globalRefine}
+	b := &searchBatch{reads: owner.reads.Retain(), parts: make([]*tasks.ViewSearchPart, len(owner.reads.Segments)), localRefine: owner.localRefine}
 	b.ctx, b.cancel = context.WithCancelCause(context.WithoutCancel(owner.h.ctx))
 	b.refs.Store(1 + int64(len(members)))
 	b.owners.Store(int64(len(members)))
@@ -119,7 +119,7 @@ func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
 	s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
 	selected := b.reads.selected()
 	visit := func(ctx context.Context, i int) error {
-		return b.parts[i].Scan(ctx, b.reads.Collection, selected[i:i+1], requests, s.nodeID(), b.globalRefine)
+		return b.parts[i].Scan(ctx, b.reads.Collection, selected[i:i+1], requests, s.nodeID(), b.localRefine)
 	}
 	if owner.req.GetFilterOnly() {
 		visit = finishAfterVisits(len(selected), visit, func(context.Context) error {
@@ -153,10 +153,11 @@ func (h *SQHandle) SubmitRefineSelection(in SQInput[SearchCandidates]) (*Future[
 	return project(f, err, func(struct{}) RefineSelection { return RefineSelection{c} })
 }
 
-func (h *SQHandle) SubmitGlobalRefine(in SQInput[RefineSelection]) (*Future[SearchCandidates], error) {
+// SubmitLocalRefine refines candidates selected across this worker's segments.
+func (h *SQHandle) SubmitLocalRefine(in SQInput[RefineSelection]) (*Future[SearchCandidates], error) {
 	c := in.Payload.SearchCandidates
 	b := c.batch
-	f, err := batchPhase(h, b, &b.export, "global_refine", len(b.parts), func(ctx context.Context, i int) error { return b.parts[i].Refine(ctx) }, emptyValue)
+	f, err := batchPhase(h, b, &b.export, "local_refine", len(b.parts), func(ctx context.Context, i int) error { return b.parts[i].Refine(ctx) }, emptyValue)
 	return project(f, err, func(struct{}) SearchCandidates { return c })
 }
 
