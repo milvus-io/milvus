@@ -225,6 +225,9 @@ func TestFileResourceRemoveChecksReferencesBeforeBroadcast(t *testing.T) {
 }
 
 func TestFileResourceAddKeepsMetadataUnchangedBeforeBroadcast(t *testing.T) {
+	// An ordinary registration succeeds at the largest configurable read limit.
+	previous := Params.CommonCfg.FileResourceMaxFileSize.SwapTempValue("9223372036854775807")
+	t.Cleanup(func() { Params.CommonCfg.FileResourceMaxFileSize.SwapTempValue(previous) })
 	meta, _ := fileResourceTestMeta(t)
 	storage := mock_storage.NewMockChunkManager(t)
 	tso := newMockTsoAllocator()
@@ -256,8 +259,7 @@ func TestFileResourceRejectsMalformedMetadata(t *testing.T) {
 func TestFileResourceSizeAdmissionReleasesGuardAndRechecksIdentity(t *testing.T) {
 	oldRoot := Params.CommonCfg.FileResourceAllowedPath.SwapTempValue("dict")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceAllowedPath.SwapTempValue(oldRoot) })
-	// The largest configured byte count must still admit an ordinary file.
-	Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "9223372036854775807")
+	Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
 	t.Cleanup(func() { Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key) })
 	meta, catalog := fileResourceTestMeta(t)
 	resource := &internalpb.FileResourceInfo{Id: 789, Name: "dictionary", Path: "dict/custom.txt"}
