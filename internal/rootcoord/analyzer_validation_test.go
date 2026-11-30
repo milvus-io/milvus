@@ -268,20 +268,26 @@ func TestAnalyzerAdmissionOnlyExemptsStoredSnapshots(t *testing.T) {
 		FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "100"}, {Key: "enable_analyzer", Value: "true"}, {Key: "analyzer_params", Value: params}},
 	}}}
-	calls := 0
-	mockAnalyzerValidation(t)(func(context.Context, []*querypb.AnalyzerInfo) ([]int64, error) {
-		calls++
-		return nil, merr.WrapErrParameterInvalidMsg("current policy rejects definition")
-	})
+	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, _ context.Context, changed, retained []*querypb.AnalyzerInfo, _ []*internalpb.FileResourceInfo) ([]int64, error) {
+		if len(changed) != 0 {
+			require.Len(t, changed, 1)
+			require.Empty(t, retained)
+			return nil, merr.ErrParameterInvalid
+		}
+		require.Len(t, retained, 1)
+		require.Equal(t, params, retained[0].Params)
+		return nil, nil
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 	task := &createCollectionTask{Core: &Core{}, Req: &milvuspb.CreateCollectionRequest{CollectionName: "restored"}, preserveFieldID: true, restoreAnalyzerDefinitions: true}
 	restored := proto.Clone(schema).(*schemapb.CollectionSchema)
 	require.NoError(t, task.admitCollectionAnalyzers(context.Background(), restored))
 	require.Equal(t, params, restored.Fields[0].TypeParams[2].Value)
-	require.Zero(t, calls)
+	require.Equal(t, 1, patch.Times())
 	// A client-provided preserve_field_ids request is still new admission.
 	task.restoreAnalyzerDefinitions = false
-	require.Error(t, task.admitCollectionAnalyzers(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)))
-	require.Equal(t, 1, calls)
+	require.ErrorIs(t, task.admitCollectionAnalyzers(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)), merr.ErrParameterInvalid)
+	require.Equal(t, 2, patch.Times())
 }
 
 func TestResolveLocalPaths(t *testing.T) {

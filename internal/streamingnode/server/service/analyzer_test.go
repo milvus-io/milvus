@@ -461,6 +461,7 @@ func TestValidateAnalyzerFetchesMissingNames(t *testing.T) {
 }
 
 func TestValidateAnalyzerMissingFileStatus(t *testing.T) {
+	require.NoError(t, analyzer.InitOptions())
 	mockey.PatchConvey("missing local file is a validation result, not a transport failure", t, func() {
 		mockey.Mock(fileresource.Acquire).Return(&fileresource.Resources{}, nil).Build()
 		previous := fileresource.GlobalFileManager
