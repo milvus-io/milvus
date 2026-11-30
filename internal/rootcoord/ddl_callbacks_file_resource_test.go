@@ -256,7 +256,8 @@ func TestFileResourceRejectsMalformedMetadata(t *testing.T) {
 func TestFileResourceSizeAdmissionReleasesGuardAndRechecksIdentity(t *testing.T) {
 	oldRoot := Params.CommonCfg.FileResourceAllowedPath.SwapTempValue("dict")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceAllowedPath.SwapTempValue(oldRoot) })
-	Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
+	// The largest configured byte count must still admit an ordinary file.
+	Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "9223372036854775807")
 	t.Cleanup(func() { Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key) })
 	meta, catalog := fileResourceTestMeta(t)
 	resource := &internalpb.FileResourceInfo{Id: 789, Name: "dictionary", Path: "dict/custom.txt"}

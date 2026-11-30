@@ -240,7 +240,6 @@ impl FileResourcePathHelper {
             == Some(true);
         let builder = if extra.contains_key(RESOURCE_MAP_KEY) {
             Arc::new(ResourceInfo::from_json(&json::Value::Object(extra))?)
-                as Arc<dyn FileResourcePathBuilder>
         } else {
             super::runtime_option::get_global_resource_info()
         };

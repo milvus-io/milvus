@@ -317,13 +317,18 @@ Descriptor-relative reads reject traversal, symlinks and non-regular files befor
 reading. Text dictionaries stream through a bounded reader; TLS and binary
 Lindera dictionaries use byte snapshots, and Lindera CSV uses a temporary file.
 
+For nodes using prebuilt Lindera system dictionaries, the `lindera/` directory
+is also below `function.analyzer.local_resource_path`. Before upgrading a node
+that used the former default, pin this setting to `/var/lib/milvus/analyzer`
+or provision its `lindera/` directory under the new base, especially on offline nodes.
+
 Create/Alter resolves new relative dictionary and TLS paths to absolute paths in
 the schema before validation and WAL publication. Old definitions remain unchanged,
 including legacy relative paths that use the process working directory. Recovery
 uses the persisted definition, without the current admission directory or limit.
 Only internal schema consumers select this restoration path; client-supplied
 analyzer JSON cannot select it. Native validation always enforces admission even
-if its server extra info contains a restoration flag. Parser errors remain redacted
+if the server omits `check_file_access` from its runtime JSON. Parser errors remain redacted
 on both paths and must not append dictionary contents or analyzer parameters.
 
 `common.fileResource.allowedPath` bounds new source registrations. Remote sources

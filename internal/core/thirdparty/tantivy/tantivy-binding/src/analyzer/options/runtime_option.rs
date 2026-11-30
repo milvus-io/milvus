@@ -1,13 +1,12 @@
 use super::common::*;
-use super::resource_info::{FileResourcePathBuilder, ResourceInfo};
+use super::resource_info::ResourceInfo;
 use crate::error::{Result, TantivyBindingError};
 use once_cell::sync::Lazy;
 use serde_json as json;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-static GLOBAL_OPTIONS: Lazy<Arc<RuntimeOption>> = Lazy::new(|| Arc::new(RuntimeOption::new()));
+static GLOBAL_OPTIONS: Lazy<RuntimeOption> = Lazy::new(RuntimeOption::new);
 
 pub fn set_options(params: &String) -> Result<()> {
     GLOBAL_OPTIONS.set_json(params)
@@ -21,8 +20,8 @@ pub fn get_lindera_download_url(kind: &str) -> Option<Vec<String>> {
     GLOBAL_OPTIONS.get_lindera_download_urls(kind)
 }
 
-pub(super) fn get_global_resource_info() -> Arc<dyn FileResourcePathBuilder> {
-    GLOBAL_OPTIONS.clone()
+pub(super) fn get_global_resource_info() -> Arc<ResourceInfo> {
+    GLOBAL_OPTIONS.inner.read().unwrap().resource_info.clone()
 }
 
 // analyzer options
@@ -53,23 +52,9 @@ impl RuntimeOption {
     }
 }
 
-// file resource
-impl FileResourcePathBuilder for RuntimeOption {
-    fn get_resource_file_path(
-        &self,
-        resource_name: &str,
-        file_name: &str,
-    ) -> Result<(i64, PathBuf)> {
-        let r = self.inner.read().unwrap();
-        return r
-            .resource_info
-            .get_resource_file_path(resource_name, file_name);
-    }
-}
-
 struct RuntimeOptionInner {
     params: HashMap<String, json::Value>,
-    resource_info: ResourceInfo, // resource name -> resource id
+    resource_info: Arc<ResourceInfo>, // resource name -> resource id
     lindera_download_urls: HashMap<String, Vec<String>>, // dict name -> url
 }
 
@@ -77,7 +62,7 @@ impl RuntimeOptionInner {
     fn new() -> Self {
         RuntimeOptionInner {
             params: HashMap::new(),
-            resource_info: ResourceInfo::new(),
+            resource_info: Arc::new(ResourceInfo::new()),
             lindera_download_urls: HashMap::new(),
         }
     }
@@ -127,7 +112,7 @@ impl RuntimeOptionInner {
         }
 
         if key == RESOURCE_MAP_KEY {
-            self.resource_info = ResourceInfo::from_global_json(&value)?;
+            self.resource_info = Arc::new(ResourceInfo::from_global_json(&value)?);
             return Ok(());
         }
 

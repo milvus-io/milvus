@@ -111,6 +111,10 @@ func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
 		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
 	})
 	schema := coll.ToCollectionSchemaPB()
+	// An old, dormant field could contain invalid routing and can still be dropped.
+	coll.Fields = append(coll.Fields, &model.Field{Name: "obsolete", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"}, {Key: "multi_analyzer_params", Value: `{}`},
+	}})
 	_, err := core.validateChangedAnalyzers(context.Background(), coll, schema)
 	require.NoError(t, err)
 	require.Zero(t, calls)
@@ -199,12 +203,12 @@ func TestAnalyzerAdmissionOnlyExemptsStoredSnapshots(t *testing.T) {
 	})
 	task := &createCollectionTask{Core: &Core{}, Req: &milvuspb.CreateCollectionRequest{CollectionName: "restored"}, preserveFieldID: true, restoreAnalyzerDefinitions: true}
 	restored := proto.Clone(schema).(*schemapb.CollectionSchema)
-	require.NoError(t, task.validateSchema(context.Background(), restored))
+	require.NoError(t, task.admitCollectionAnalyzers(context.Background(), restored))
 	require.Equal(t, params, restored.Fields[0].TypeParams[2].Value)
 	require.Zero(t, calls)
 	// A client-provided preserve_field_ids request is still new admission.
 	task.restoreAnalyzerDefinitions = false
-	require.Error(t, task.validateSchema(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)))
+	require.Error(t, task.admitCollectionAnalyzers(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)))
 	require.Equal(t, 1, calls)
 }
 
