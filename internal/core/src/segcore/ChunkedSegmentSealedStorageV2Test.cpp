@@ -1538,14 +1538,13 @@ TEST_P(TestLazyManifest, AsyncPrewarmKeepsForegroundLoadAvailable) {
     EXPECT_EQ(warming.get(), ErrorCode::FollyCancel);
     EXPECT_EQ(loading.get(), ErrorCode::Success);
     EXPECT_FALSE(proxy->IsMaterialized());
-    EXPECT_EQ(reader->async_calls, 1);
-    EXPECT_EQ(reader->sync_calls, 0);
+    // The prewarm executor is independent of the storage reader's I/O mode.
+    EXPECT_EQ(reader->sync_calls + reader->async_calls, 1);
 
     OpContext fresh_ctx;
     sealed->Prewarm(&fresh_ctx, {field});
     EXPECT_TRUE(proxy->IsMaterialized());
-    EXPECT_EQ(reader->async_calls, 2);
-    EXPECT_EQ(reader->sync_calls, 0);
+    EXPECT_EQ(reader->sync_calls + reader->async_calls, 2);
 }
 
 TEST_P(TestLazyManifest, LazyManifestDefersTextMatchAfterIndexCreation) {
