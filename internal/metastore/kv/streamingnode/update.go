@@ -39,6 +39,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	if snapshot == nil {
 		return nil
 	}
+	if snapshot.CleanupRevision != 0 {
+		return c.gcReplicaTombstones(ctx, pChannelName, snapshot)
+	}
 	b := txn.New()
 	// Aggregate every module mutation before adding the checkpoint commit
 	// marker. Closed and tombstoned recovery metadata remains persisted until
@@ -181,9 +184,78 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			b.CommitSave(checkpointKey, checkpointValue)
 		}
 		snapshotKV = &recoverySnapshotKV{
-			TxnKV: c.metaKV,
-			guard: predicates.ValueEqual(checkpointKey, current),
+			TxnKV:  c.metaKV,
+			guards: []predicates.Predicate{predicates.ValueEqual(checkpointKey, current)},
 		}
 	}
-	return txn.Commit(ctx, snapshotKV, b)
+	// A guarded commit is not retried by the kv wrapper, because its predicate
+	// cannot be re-sent: a leader change or a timeout can apply the transaction
+	// and still report an error, and the guard would then compare against a
+	// value this very attempt replaced. The error therefore arrives here, and it
+	// does not say whether the write landed -- only a read does. Re-read before
+	// deciding: finding our own value there means the commit applied and the
+	// error described the reply, not the write.
+	commitErr := txn.Commit(ctx, snapshotKV, b)
+	// An unchanged checkpoint cannot prove that component writes landed.
+	// Keep the dirty snapshot and retry instead of acknowledging an uncertain write.
+	if commitErr != nil && (snapshot.ConsumeCheckpoint == nil || checkpointFirstCreation || current == checkpointValue) {
+		return commitErr
+	}
+	if commitErr != nil {
+		after, err := c.metaKV.Load(ctx, checkpointKey)
+		if err != nil {
+			return commitErr
+		}
+		if after != checkpointValue {
+			return commitErr
+		}
+	}
+	// The guard can also fail silently on a store that reports a rejected
+	// predicate as a successful commit, so the checkpoint write is verified
+	// either way: a stale publisher that lost the CAS must be told the write did
+	// not land, or it would keep advancing components against a checkpoint it no
+	// longer owns.
+	if snapshot.ConsumeCheckpoint != nil {
+		if checkpointFirstCreation {
+			ok, err := c.metaKV.CompareVersionAndSwap(ctx, checkpointKey, 0, checkpointValue)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return merr.WrapErrIoKeyNotFound("consume checkpoint of pchannel %s was created concurrently", pChannelName)
+			}
+			return nil
+		}
+		after, err := c.metaKV.Load(ctx, checkpointKey)
+		if err != nil {
+			return err
+		}
+		if after != checkpointValue {
+			return merr.WrapErrServiceInternalMsg(
+				"consume checkpoint of pchannel %s advanced concurrently: CAS on term %d lost",
+				pChannelName, snapshot.ConsumeCheckpoint.GetTerm(),
+			)
+		}
+	}
+	return nil
+}
+
+// recoverySnapshotKV applies the same ownership guard to every transaction,
+// including component batches before the final checkpoint commit. Other catalog
+// users retain txn.Commit's ordinary chunked behavior.
+type recoverySnapshotKV struct {
+	kv.TxnKV
+	guards []predicates.Predicate
+}
+
+func (k *recoverySnapshotKV) MultiSave(ctx context.Context, saves map[string]string) error {
+	return k.MultiSaveAndRemove(ctx, saves, nil)
+}
+
+func (k *recoverySnapshotKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	return k.TxnKV.MultiSaveAndRemove(ctx, saves, removals, append(preds, k.guards...)...)
+}
+
+func (k *recoverySnapshotKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	return k.TxnKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removals, append(preds, k.guards...)...)
 }

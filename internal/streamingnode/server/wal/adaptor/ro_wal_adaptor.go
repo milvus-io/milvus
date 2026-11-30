@@ -253,7 +253,9 @@ func (w *roWALAdaptorImpl) startFollowing() {
 				w.replicaBuffer.Truncate(cp.TimeTick)
 			}
 			return w.follower.apply(ctx, state, snapshot)
-		}, w.follower.next)
+		}, func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+			return w.follower.nextRequest(ctx, w.replicaBuffer)
+		})
 	}()
 }
 

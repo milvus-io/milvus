@@ -306,11 +306,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	if readSide != nil {
 		retention = readSide.readQueries
 	}
-	rs, snapshot, err := frozen.Recover(
-		ctx,
-		streamBuilder,
-		cp,
-		firstBarrier,
+	opts := []recovery.RecoveryStorageOption{
 		recovery.WithWriterPersistence(roWAL.writerPersistence),
 		recovery.WithQueryRetention(retention),
 		recovery.WithObservedWriterBarrier(cursor != nil),
@@ -342,7 +338,11 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, queryViewCatalog, manager, persistedViews)
 			return nil
 		}),
-	)
+	}
+	if readSide != nil {
+		opts = append(opts, recovery.WithReplicaCleanup(roWAL.replicaPublisher, readSide.replicaBuffer))
+	}
+	rs, snapshot, err := frozen.Recover(ctx, streamBuilder, cp, firstBarrier, opts...)
 	if err != nil {
 		return nil, errors.Wrap(err, "when recovering recovery storage")
 	}

@@ -65,14 +65,19 @@ type StreamingNodeCataLog interface {
 	SaveRecoverySnapshot(ctx context.Context, pChannelName string, snapshot *WALRecoverySnapshot) error
 }
 
-// ErrRecoveryWriterFenced ends catalog persistence for the superseded grant.
-var ErrRecoveryWriterFenced = errors.New("recovery catalog writer fenced")
+// ErrStaleCleanupRevision asks RecoveryStorage to rescan after adopting a newer topology.
+var ErrStaleCleanupRevision = errors.New("WAL tombstone GC topology revision changed")
 
 // WALRecoverySnapshot is the compound payload of
 // StreamingNodeCataLog.SaveRecoverySnapshot. It is a delta, not a full
 // snapshot: absent sections mean "unchanged", and deletion is carried by
 // explicit Removed* sections, not by omission. See SaveRecoverySnapshot.
 type WALRecoverySnapshot struct {
+	// CleanupRevision guards physical tombstone removal on a replicated WAL.
+	// A cleanup-only batch never advances the consume checkpoint.
+	CleanupRevision int64
+	// MarkedSchemas publishes only the captured schema tombstones during replica GC.
+	MarkedSchemas map[string][]*streamingpb.CollectionSchemaOfVChannel
 	// ExpectedCheckpoint guards a term claim against changes to the baseline,
 	// including control metadata that advanced without moving its TimeTick.
 	ExpectedCheckpoint *streamingpb.WALCheckpoint

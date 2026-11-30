@@ -14,7 +14,7 @@ import (
 
 // Follow resolves the writer again after every lost stream. Each subscription
 // starts at a new full snapshot; no cursor survives the writer's term.
-func (c *WALReplicaClient) Follow(ctx context.Context, channel types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WALQueryViewReport, error)) {
+func (c *WALReplicaClient) Follow(ctx context.Context, channel types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
 	delay := backoff.NewExponentialBackOff()
 	delay.InitialInterval = 100 * time.Millisecond
 	delay.MaxInterval = 3 * time.Second
@@ -41,7 +41,7 @@ func (c *WALReplicaClient) Follow(ctx context.Context, channel types.PChannelInf
 	}
 }
 
-func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChannelInfoAssigned, id int64, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WALQueryViewReport, error), connected func()) error {
+func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChannelInfoAssigned, id int64, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error), connected func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := c.Watch(ctx, writer, id)
@@ -68,7 +68,7 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 			if err != nil {
 				return
 			}
-			if err := stream.Send(&streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_ViewReport{ViewReport: report}}); err != nil {
+			if err := stream.Send(report); err != nil {
 				return
 			}
 		}

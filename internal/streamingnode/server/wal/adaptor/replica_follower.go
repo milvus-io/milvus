@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -21,13 +22,14 @@ type followerView struct {
 	target     viewpb.QueryViewState
 }
 type replicaFollower struct {
-	channel string
-	handler *snview.SNQueryViewHandler
-	mu      sync.Mutex
-	current map[qviews.QueryViewKey]*followerView
-	pending map[qviews.QueryViewKey]*streamingpb.WALQueryViewReport
-	changed chan struct{}
-	applyMu sync.Mutex
+	channel   string
+	handler   *snview.SNQueryViewHandler
+	mu        sync.Mutex
+	current   map[qviews.QueryViewKey]*followerView
+	pending   map[qviews.QueryViewKey]*streamingpb.WALQueryViewReport
+	changed   chan struct{}
+	applyMu   sync.Mutex
+	sentFloor *uint64
 }
 
 func newFollower(channel string, h *snview.SNQueryViewHandler, recovered []*viewpb.QueryViewOfShard) *replicaFollower {
@@ -54,6 +56,7 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 	f.mu.Lock()
 	if snapshot {
 		clear(f.pending)
+		f.sentFloor = nil
 		for key, previous := range f.current {
 			if _, ok := targets[key]; !ok {
 				targets[key] = &followerView{definition: previous.definition, target: viewpb.QueryViewState_QueryViewStateDropped}
@@ -131,16 +134,23 @@ func (f *replicaFollower) queueLocked(key qviews.QueryViewKey, state viewpb.Quer
 	}
 }
 
-func (f *replicaFollower) next(ctx context.Context) (*streamingpb.WALQueryViewReport, error) {
+func (f *replicaFollower) nextRequest(ctx context.Context, buffer *replica.Buffer) (*streamingpb.WatchWALReplicaStateRequest, error) {
 	for {
 		f.mu.Lock()
 		for k, r := range f.pending {
 			delete(f.pending, k)
 			f.mu.Unlock()
-			return r, nil
+			return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_ViewReport{ViewReport: r}}, nil
+		}
+		floor, changed := buffer.Floor()
+		if f.sentFloor == nil || floor != *f.sentFloor {
+			f.sentFloor = &floor
+			f.mu.Unlock()
+			return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_BufferFloor{BufferFloor: floor}}, nil
 		}
 		f.mu.Unlock()
 		select {
+		case <-changed:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-f.changed:

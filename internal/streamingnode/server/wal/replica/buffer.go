@@ -25,6 +25,7 @@ type Buffer struct {
 	readers                    map[*Reader]struct{}
 	closed                     bool
 	changed                    chan struct{}
+	floorChanged               chan struct{}
 	cursors                    map[*RecoveryCursor]struct{}
 }
 
@@ -73,6 +74,10 @@ func (b *Buffer) truncateLocked() {
 		return
 	}
 	b.floor = floor
+	if b.floorChanged != nil {
+		close(b.floorChanged)
+		b.floorChanged = nil
+	}
 	n := 0
 	for n < len(b.tail) && b.tail[n].TimeTick() <= floor {
 		n++
@@ -82,6 +87,17 @@ func (b *Buffer) truncateLocked() {
 	if len(b.tail) == 0 {
 		b.tail = nil
 	}
+}
+
+// Floor returns the prefix that no recovery cursor can replay. A watcher can
+// take the notification and its value under the same lock.
+func (b *Buffer) Floor() (uint64, <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.floorChanged == nil {
+		b.floorChanged = make(chan struct{})
+	}
+	return b.floor, b.floorChanged
 }
 
 // Capture pins the suffix and registers for later batches at the same point.

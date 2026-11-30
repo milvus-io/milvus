@@ -109,6 +109,10 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 				cancel(err)
 				return
 			}
+			if floor, ok := request.Request.(*streamingpb.WatchWALReplicaStateRequest_BufferFloor); ok {
+				sub.ReportFloor(floor.BufferFloor)
+				continue
+			}
 			report := request.GetViewReport()
 			key := report.GetView()
 			if key.GetShard() == nil || key.GetVersion().GetDataVersion() == nil {

@@ -572,3 +572,62 @@ func TestFailedCatalogReadLeavesAssignmentPrefixUnchanged(t *testing.T) {
 	require.ErrorIs(t, q.syncAssignments(t.Context(), "v1", &covered, 8, nil), io.ErrUnexpectedEOF)
 	require.Zero(t, covered.Load())
 }
+
+func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
+	buffer := replica.NewBuffer(90)
+	defer buffer.Close()
+	cursor, _, err := buffer.Pin(false)
+	require.NoError(t, err)
+	defer cursor.Close()
+	create := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 101, SchemaVersion: 1}).
+		WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(100).IntoImmutableMessage(walimplstest.NewTestMessageID(100))
+	buffer.Observe([]message.ImmutableMessage{create}, 150)
+	buffer.Truncate(150)
+	vc := restoreSchemaTestMeta()
+	version := &viewpb.DataVersion{StreamingVersion: 11}
+	vc.SegmentDataVersionSummary = version
+	segment := &streamingpb.SegmentAssignmentMeta{CollectionId: 1, Vchannel: "v1", PartitionId: 10, SegmentId: 101, CheckpointTimeTick: 120, SchemaVersion: 1, SealedAtDataVersion: version, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED}
+	assignments := map[int64]*streamingpb.SegmentAssignmentMeta{101: segment}
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": vc}, Segments: assignments})
+	require.NoError(t, err)
+	defer manager.Close()
+	floor, _ := buffer.Floor()
+	cleanup := moduleapi.CleanupContext{PhysicalTimeTick: 150, Replicated: true, ReplayFloor: floor}
+	for _, snap := range manager.ConsumeCleanupSnapshots(cleanup) {
+		require.NotEqual(t, moduleapi.ModuleNameSegment, snap.ModuleName())
+	}
+	tail, err := cursor.Window(150)
+	require.NoError(t, err)
+	require.Len(t, tail, 1)
+	query := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: version}}
+	check := func(tail []message.ImmutableMessage) {
+		t.Helper()
+		view, err := buildReplicaView(query, NewVChannelViewFromMeta(vc), assignments, tail, 150)
+		require.NoError(t, err)
+		for _, s := range view.SegmentSnapshot.Segments {
+			require.NotNil(t, s.SealedAtDataVersion, "replayed Create must not revive sealed segment 101")
+		}
+	}
+	check(tail)
+	cursor.Close()
+	cleanup.ReplayFloor, _ = buffer.Floor()
+	require.EqualValues(t, 150, cleanup.ReplayFloor)
+	deleted := false
+	for _, snap := range manager.ConsumeCleanupSnapshots(cleanup) {
+		if snap.ModuleName() == moduleapi.ModuleNameSegment {
+			require.Equal(t, moduleapi.SnapshotOpDelete, snap.Op())
+			snap.MarkPersisted()
+			deleted = true
+		}
+	}
+	require.True(t, deleted)
+	delete(assignments, 101)
+	next, _, err := buffer.Pin(false)
+	require.NoError(t, err)
+	defer next.Close()
+	tail, err = next.Window(150)
+	require.NoError(t, err)
+	require.Empty(t, tail)
+	check(tail)
+}
