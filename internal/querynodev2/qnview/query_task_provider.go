@@ -47,9 +47,9 @@ func (h *QNQueryViewHandler) AcquireSearchSegmentTasks(
 	if err != nil {
 		return nil, err
 	}
-	view = qviews.FilterSelectedSegments(view, optimization.SegmentSelection)
+	selectedView := qviews.FilterSelectedSegments(view, optimization.SegmentSelection)
 	handlesTimer := queryHandles.Begin()
-	handles, err := h.segMgr.AcquireSealedSegmentHandles(ctx, key, view, mvcc.GetTransformingTimetick())
+	handles, err := h.segMgr.AcquireSealedSegmentHandles(ctx, key, selectedView, mvcc.GetTransformingTimetick())
 	handlesTimer.End(err)
 	if err != nil {
 		return nil, err
@@ -62,7 +62,10 @@ func (h *QNQueryViewHandler) AcquireSearchSegmentTasks(
 			MVCC:    mvcc,
 		})
 	}
-	return NewQNSearchSegmentTasks(tasks), nil
+	group := NewQNSearchSegmentTasks(tasks)
+	group.localSelection = optimization.SegmentSelection
+	group.partitions = view.GetPartitions()
+	return group, nil
 }
 
 func (h *QNQueryViewHandler) AcquireQuerySegmentTasks(

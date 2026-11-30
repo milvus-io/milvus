@@ -246,6 +246,7 @@ func (s *fakeScheduler) Query(_ context.Context, tasks QuerySegmentTasks) (*inte
 }
 
 type fakeSearchSegmentTasks struct {
+	pruned       []int64
 	tasks        []SearchSegmentTask
 	releaseCount int
 }
@@ -253,6 +254,8 @@ type fakeSearchSegmentTasks struct {
 func (t *fakeSearchSegmentTasks) Tasks() []SearchSegmentTask {
 	return t.tasks
 }
+
+func (t *fakeSearchSegmentTasks) PrunedSegmentIDs() []int64 { return t.pruned }
 
 func (t *fakeSearchSegmentTasks) Release() {
 	t.releaseCount++
@@ -280,4 +283,33 @@ func TestServerSearchPassesExecutionOptionsAndReleasesOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, req.ExecutionOptions, SearchOptions(scheduler.searchTasks))
 	require.Equal(t, 1, provider.searchTasks.releaseCount)
+}
+
+func TestSearchOnViewPrunedFilterCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		filterOnly          bool
+		tasks               []SearchSegmentTask
+		pruned              []int64
+		wantIDs, wantCounts []int64
+	}{
+		{"partially pruned", true, []SearchSegmentTask{struct{}{}}, []int64{20}, []int64{10, 20}, []int64{7, 0}},
+		{"fully pruned", true, nil, []int64{10, 20}, []int64{10, 20}, []int64{0, 0}},
+		{"ordinary ANN", false, nil, []int64{10, 20}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeTaskProvider{searchTasks: &fakeSearchSegmentTasks{tasks: tc.tasks, pruned: tc.pruned}}
+			ids, counts := []int64{10, 99}, []int64{7, 99}
+			scheduler := &fakeScheduler{searchResult: &internalpb.SearchResults{SealedSegmentIDsSearched: ids[:1], FilterValidCounts: counts[:1]}}
+			req := validSearchRequest()
+			req.ExecutionOptions = &viewpb.SearchExecutionOptions{FilterOnly: tc.filterOnly}
+			response, err := NewServer(provider, scheduler).SearchOnView(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIDs, response.GetLegacyResults().GetSealedSegmentIDsSearched())
+			require.Equal(t, tc.wantCounts, response.GetLegacyResults().GetFilterValidCounts())
+			require.Equal(t, len(tc.tasks) > 0, scheduler.searchTasks != nil)
+			require.Equal(t, int64(99), ids[1])
+			require.Equal(t, int64(99), counts[1])
+		})
+	}
 }

@@ -147,7 +147,7 @@ func TestQNHandler_AcquireSearchSegmentTasksReleasesViewRefAfterHandles(t *testi
 	mgr := newMockSegmentManager()
 	handles := []*mockSealedSegmentHandle{{id: 1001, partitionID: 10}}
 	mgr.queryHandles = []SealedSegmentHandle{handles[0]}
-	optimizer := &fakeLocalOptimizer{}
+	optimizer := &fakeLocalOptimizer{selection: &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{1001}}}
 	mgr.beforeQuery = func() {
 		assert.True(t, optimizer.searchCalled)
 		assert.True(t, mgr.waitCalled)
@@ -167,11 +167,12 @@ func TestQNHandler_AcquireSearchSegmentTasksReleasesViewRefAfterHandles(t *testi
 		view.ShardID(),
 		key.QueryViewVersion,
 		&viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 10},
-		&internalpb.SearchRequest{CollectionID: testCollectionID, PartitionIDs: []int64{10}},
+		&internalpb.SearchRequest{CollectionID: testCollectionID, PartitionIDs: []int64{10, 20}},
 		&viewpb.SegmentSelection{SegmentIds: []int64{1000}, Mode: viewpb.SegmentSelection_Exclude},
 	)
 	require.NoError(t, err)
 	require.Equal(t, key, optimizer.scope.Key)
+	require.Equal(t, []int64{2000}, tasks.(*QNSearchSegmentTasks).PrunedSegmentIDs())
 	require.Equal(t, []int64{1001}, optimizer.scope.Partitions[0].GetSegmentIds())
 	assert.Equal(t, testCollectionID, optimizer.searchReq.GetCollectionID())
 	assert.Equal(t, key, mgr.waitKey)
@@ -293,4 +294,23 @@ func (o *fakeLocalOptimizer) OptimizeRetrieve(_ context.Context, req *internalpb
 	o.queryCalled = true
 	o.queryReq = req
 	return optimizer.LocalOptimization{SegmentSelection: o.selection}, o.queryErr
+}
+
+func TestSearchTasksPrunedSegmentIDs(t *testing.T) {
+	partitions := []*viewpb.QueryViewOfPartition{{SegmentIds: []int64{10, 20}}, {SegmentIds: []int64{30}}}
+	for _, tc := range []struct {
+		name      string
+		selection *viewpb.SegmentSelection
+		pruned    []int64
+	}{
+		{"no local pruning", nil, nil},
+		{"PK exclusion", &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Exclude, SegmentIds: []int64{20}}, []int64{20}},
+		{"include only one", &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{10}}, []int64{20, 30}},
+		{"none", &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_None}, []int64{10, 20, 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tasks := &QNSearchSegmentTasks{partitions: partitions, localSelection: tc.selection}
+			require.Equal(t, tc.pruned, tasks.PrunedSegmentIDs())
+		})
+	}
 }

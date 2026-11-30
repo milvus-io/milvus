@@ -70,9 +70,7 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 	seen := make(map[int64]struct{}, info.GetSealedSegmentCount())
 	for _, result := range stage.filters {
 		if len(result.GetFilterValidCounts()) != len(result.GetSealedSegmentIDsSearched()) {
-			// Old executors may not supply statistics. Search normally rather
-			// than tuning against partial cardinalities.
-			return nil
+			return merr.WrapErrServiceInternalMsg("filter-only search returned %d counts for %d segment IDs", len(result.GetFilterValidCounts()), len(result.GetSealedSegmentIDsSearched()))
 		}
 		for i, count := range result.GetFilterValidCounts() {
 			if count < 0 {
@@ -87,7 +85,7 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 		}
 	}
 	if len(counts) != int(info.GetSealedSegmentCount()) {
-		return nil
+		return merr.WrapErrServiceInternalMsg("filter-only search accounted for %d of %d planned sealed segments", len(counts), info.GetSealedSegmentCount())
 	}
 
 	effective := optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, req.GetTopk())
