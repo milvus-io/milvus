@@ -5,7 +5,6 @@
 - **Status:** Under Review
 - **Component:** QueryNode / Segcore
 - **Related Issues:** #55658
-- **Follow-up design:** [sealed leaf cache, disk lifetime, signatures and selective reads](20261118-expression-cache-followups.md)
 - **Released:** N/A
 
 ## Summary
