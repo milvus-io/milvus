@@ -7,7 +7,6 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -16,9 +15,15 @@ type MetricsLockManager struct {
 }
 
 type MetricsRWMutex struct {
-	mutex          sync.RWMutex
-	lockName       string
-	acquireTimeMap map[string]time.Time
+	mutex    sync.RWMutex
+	lockName string
+
+	// acquireTimeMap is guarded by mapMu rather than mutex: readers hold mutex
+	// in shared mode while recording their acquire time, so mutex cannot protect
+	// the map. The value is a stack because several readers may lock the same
+	// source concurrently, and each of them must be able to pop its own entry.
+	mapMu          sync.Mutex
+	acquireTimeMap map[string][]time.Time
 }
 
 const (
@@ -32,7 +37,7 @@ func (mRWLock *MetricsRWMutex) RLock(source string) {
 	if paramtable.Get().CommonCfg.EnableLockMetrics.GetAsBool() {
 		before := time.Now()
 		mRWLock.mutex.RLock()
-		mRWLock.acquireTimeMap[source] = time.Now()
+		mRWLock.recordAcquire(source)
 		logLock(time.Since(before), mRWLock.lockName, source, readLock, acquire)
 	} else {
 		mRWLock.mutex.RLock()
@@ -43,7 +48,7 @@ func (mRWLock *MetricsRWMutex) Lock(source string) {
 	if paramtable.Get().CommonCfg.EnableLockMetrics.GetAsBool() {
 		before := time.Now()
 		mRWLock.mutex.Lock()
-		mRWLock.acquireTimeMap[source] = time.Now()
+		mRWLock.recordAcquire(source)
 		logLock(time.Since(before), mRWLock.lockName, source, writeLock, acquire)
 	} else {
 		mRWLock.mutex.Lock()
@@ -51,32 +56,51 @@ func (mRWLock *MetricsRWMutex) Lock(source string) {
 }
 
 func (mRWLock *MetricsRWMutex) UnLock(source string) {
-	if mRWLock.maybeLogUnlockDuration(source, writeLock) != nil {
-		return
-	}
+	mRWLock.logUnlockDuration(source, writeLock)
+	// Always release the lock. A missing history entry only means the metrics
+	// could not be recorded; returning here would leak the lock forever.
 	mRWLock.mutex.Unlock()
 }
 
 func (mRWLock *MetricsRWMutex) RUnLock(source string) {
-	if mRWLock.maybeLogUnlockDuration(source, readLock) != nil {
-		return
-	}
+	mRWLock.logUnlockDuration(source, readLock)
 	mRWLock.mutex.RUnlock()
 }
 
-func (mRWLock *MetricsRWMutex) maybeLogUnlockDuration(source string, lockType string) error {
-	if paramtable.Get().CommonCfg.EnableLockMetrics.GetAsBool() {
-		acquireTime, ok := mRWLock.acquireTimeMap[source]
-		if ok {
-			logLock(time.Since(acquireTime), mRWLock.lockName, source, lockType, hold)
-			delete(mRWLock.acquireTimeMap, source)
-		} else {
-			mlog.Error(context.TODO(), "there's no lock history for the source, there may be some defects in codes",
-				mlog.String("source", source))
-			return merr.WrapErrParameterInvalidMsg("unknown source")
-		}
+func (mRWLock *MetricsRWMutex) recordAcquire(source string) {
+	mRWLock.mapMu.Lock()
+	mRWLock.acquireTimeMap[source] = append(mRWLock.acquireTimeMap[source], time.Now())
+	mRWLock.mapMu.Unlock()
+}
+
+func (mRWLock *MetricsRWMutex) takeAcquireTime(source string) (time.Time, bool) {
+	mRWLock.mapMu.Lock()
+	defer mRWLock.mapMu.Unlock()
+
+	times := mRWLock.acquireTimeMap[source]
+	if len(times) == 0 {
+		return time.Time{}, false
 	}
-	return nil
+	acquireTime := times[len(times)-1]
+	if len(times) == 1 {
+		delete(mRWLock.acquireTimeMap, source)
+	} else {
+		mRWLock.acquireTimeMap[source] = times[:len(times)-1]
+	}
+	return acquireTime, true
+}
+
+func (mRWLock *MetricsRWMutex) logUnlockDuration(source string, lockType string) {
+	if !paramtable.Get().CommonCfg.EnableLockMetrics.GetAsBool() {
+		return
+	}
+	acquireTime, ok := mRWLock.takeAcquireTime(source)
+	if !ok {
+		mlog.Error(context.TODO(), "there's no lock history for the source, there may be some defects in codes",
+			mlog.String("source", source))
+		return
+	}
+	logLock(time.Since(acquireTime), mRWLock.lockName, source, lockType, hold)
 }
 
 func logLock(duration time.Duration, lockName string, source string, lockType string, opType string) {
@@ -97,6 +121,6 @@ func logLock(duration time.Duration, lockName string, source string, lockType st
 func (mlManager *MetricsLockManager) applyRWLock(name string) *MetricsRWMutex {
 	return &MetricsRWMutex{
 		lockName:       name,
-		acquireTimeMap: make(map[string]time.Time, 0),
+		acquireTimeMap: make(map[string][]time.Time),
 	}
 }
