@@ -1280,12 +1280,11 @@ func TestRESTSearchKeepsOrdinaryPartitionQuotaLookup(t *testing.T) {
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
 			return body.Code
 		}
-		require.Zero(t, search("e.*"), "an exact quota lookup miss lets ordinary Search resolve the partition pattern")
-		require.Empty(t, limiter.snapshot())
+		expected := executeDQLQuotaCall{dbID: 10, partitions: map[int64][]int64{11: {12}}, rateType: internalpb.RateType_DQLSearch, nq: 2}
+		require.Zero(t, search("e.*"), "ordinary Search resolves regex partitions during quota lookup when partitionNameRegexp is enabled")
+		require.Equal(t, []executeDQLQuotaCall{expected}, limiter.snapshot())
 		require.Zero(t, search("east"))
-		require.Equal(t, []executeDQLQuotaCall{
-			{dbID: 10, partitions: map[int64][]int64{11: {12}}, rateType: internalpb.RateType_DQLSearch, nq: 2},
-		}, limiter.snapshot())
+		require.Equal(t, []executeDQLQuotaCall{expected, expected}, limiter.snapshot())
 		require.Equal(t, []int64{0, 0}, searched)
 	})
 }
