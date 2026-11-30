@@ -205,10 +205,10 @@ func TestHedgeTargetStaysInRequestScope(t *testing.T) {
 				})
 			}()
 			if !hasAlternative {
-				// Wait until the lookup has been consumed and rejected before
-				// allowing the primary to finish. A replica in another group
-				// must not be dispatched while the primary is still pending.
-				require.Eventually(t, func() bool { return testutil.ToFloat64(skipped) > before }, 3*time.Second, time.Millisecond)
+				// Without a second eligible replica in the scope, hedging is
+				// bypassed immediately and a replica in another group is never
+				// dispatched while the primary runs.
+				time.Sleep(30 * time.Millisecond)
 				release()
 			}
 			select {
@@ -225,6 +225,7 @@ func TestHedgeTargetStaysInRequestScope(t *testing.T) {
 				require.Equal(t, []int64{2, 3}, visited)
 			} else {
 				require.Equal(t, []int64{2}, visited)
+				require.Zero(t, testutil.ToFloat64(skipped)-before)
 			}
 		})
 	}
@@ -336,4 +337,33 @@ func TestLatencyWeightedRetryBackoffSplit(t *testing.T) {
 		require.Less(t, failoverGap, 100*time.Millisecond)
 		require.GreaterOrEqual(t, roundGap, 180*time.Millisecond)
 	})
+}
+
+func TestSingleReplicaSkipsWeightedStatsAndHedgeTimer(t *testing.T) {
+	h := newHedgeHarness(t, 1)
+	skipped := metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), hedgeSkippedNoReplica)
+	before := testutil.ToFloat64(skipped)
+
+	err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+		Channel:    hedgeTestChannel,
+		Nq:         1,
+		StatsClass: hedgeTestClass,
+		Hedgeable:  true,
+		Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+			require.Equal(t, int64(1), node)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Zero(t, testutil.ToFloat64(skipped)-before)
+
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	require.Empty(t, bShard.replicas, "single-replica requests must not retain replica latency state")
+	bShard.mu.Unlock()
+
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	require.Empty(t, hShard.keys, "single-replica requests must not retain hedge tracker state")
+	hShard.mu.Unlock()
 }

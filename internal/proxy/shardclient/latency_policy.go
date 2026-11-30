@@ -101,6 +101,15 @@ func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
 	return false
 }
 
+func hasAlternativeLeader(leaders []NodeInfo, primary int64, excluded *typeutil.UniqueSet) bool {
+	for _, node := range leaders {
+		if node.NodeID != primary && !excluded.Contain(node.NodeID) {
+			return true
+		}
+	}
+	return false
+}
+
 // selectCandidate never performs a coordinator RPC or clears exclusions. Its
 // selection and workload reservation both belong to the calling goroutine.
 func (lb *LBPolicyImpl) selectCandidate(ctx context.Context, balancer LBBalancer, lw *LatencyWeightedBalancer, workload ChannelWorkload, shardLeaders []NodeInfo, excludeNodes *typeutil.UniqueSet, forHedge bool) (_ NodeInfo, _ bool, err error) {
@@ -158,6 +167,13 @@ func (lb *LBPolicyImpl) selectCandidate(ctx context.Context, balancer LBBalancer
 	}
 	var targetNodeID int64
 	if lw != nil {
+		if len(shardLeaders) == 1 && len(nodes) == 1 {
+			if !lw.isNodeAvailable(nodes[0]) {
+				err = merr.WrapErrServiceUnavailable("all available nodes are unreachable")
+				return NodeInfo{}, false, err
+			}
+			return candidateNodes[nodes[0]], false, nil
+		}
 		targetNodeID, err = lw.SelectNodeForKey(ctx, statsKey(workload), nodes)
 	} else if roundRobin, ok := balancer.(*RoundRobinBalancer); ok && forHedge {
 		targetNodeID = roundRobin.selectHedgeNode(nodes)
@@ -305,7 +321,8 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			return true, err
 		}
 		start := time.Now()
-		if workload.Hedgeable && !extraUsed {
+		multiReplica := len(leaders) > 1
+		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(leaders, node.NodeID, &excludeNodes) {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
 				again, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes)
 				if hedged {
@@ -332,7 +349,9 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		if err == nil {
 			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
 		}
-		lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
+		if selected || multiReplica {
+			lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
+		}
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
@@ -346,7 +365,9 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			}
 			return true, lastErr
 		}
-		lb.hedging.ObserveRequest(hedgeStatsKey(workload), time.Since(start))
+		if workload.Hedgeable && multiReplica {
+			lb.hedging.ObserveRequest(hedgeStatsKey(workload), time.Since(start))
+		}
 		return true, nil
 	}
 	tryExecute := lb.executeOverloadAware(ctx, workload, &refused, &extraUsed, &overloadErr, tryOnce)

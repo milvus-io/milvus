@@ -479,7 +479,8 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		start := time.Now()
-		if workload.Hedgeable && !extraUsed {
+		canHedge := len(scopedLeaders) == 0 || hasAlternativeLeader(scopedLeaders, targetNode.NodeID, &excludeNodes)
+		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
 				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
 				if hedged {
@@ -544,7 +545,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		if workload.Hedgeable {
+		if workload.Hedgeable && len(scopedLeaders) != 1 {
 			lb.hedging.ObserveRequest(hedgeStatsKey(workload), time.Since(start))
 		}
 		return true, nil

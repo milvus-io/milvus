@@ -41,7 +41,9 @@ func newTestBalancer(t *testing.T) (*LatencyWeightedBalancer, *testClock) {
 	b := NewLatencyWeightedBalancer(nil)
 	clock := &testClock{t: testEpoch}
 	b.now = clock.now
-	b.rng = rand.New(rand.NewSource(1))
+	for i := range b.shards {
+		b.shards[i].rng = rand.New(rand.NewSource(1))
+	}
 	return b, clock
 }
 
@@ -61,9 +63,10 @@ func observe(b *LatencyWeightedBalancer, clock *testClock, key string, node int6
 }
 
 func shares(b *LatencyWeightedBalancer, clock *testClock, key string, nodes ...int64) []float64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.sharesLocked(clock.now(), key, nodes, loadLatencyConfig())
+	shard := b.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	return shard.sharesLocked(clock.now(), key, nodes, loadLatencyConfig())
 }
 
 func TestLatencyWeightedShares(t *testing.T) {
@@ -110,11 +113,12 @@ func TestLatencyWeightedInflight(t *testing.T) {
 	b, clock := newTestBalancer(t)
 	observe(b, clock, testKey, 1, 10*time.Millisecond, nil)
 	observe(b, clock, testKey, 2, 10*time.Millisecond, nil)
-	b.mu.Lock()
+	shard := b.shardFor(testKey)
+	shard.mu.Lock()
 	for i := 0; i < 3; i++ {
-		b.replicaLocked(testKey, 2).begin()
+		shard.replicaLocked(testKey, 2).begin()
 	}
-	b.mu.Unlock()
+	shard.mu.Unlock()
 	assert.InDelta(t, 0.2, shares(b, clock, testKey, 1, 2)[1], 0.001)
 	clock.advance(time.Minute)
 	observe(b, clock, testKey, 1, 10*time.Millisecond, nil)
@@ -256,9 +260,10 @@ func TestLatencyWeightedIgnoredOutcomes(t *testing.T) {
 func TestLatencyWeightedSelectionRelease(t *testing.T) {
 	b, clock := newTestBalancer(t)
 	inflight := func(node int64) int {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.replicas[replicaKey{testKey, node}].inflight
+		shard := b.shardFor(testKey)
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		return shard.replicas[replicaKey{testKey, node}].inflight
 	}
 	node, err := b.SelectNodeForKey(context.Background(), testKey, []int64{7})
 	require.NoError(t, err)
@@ -319,7 +324,7 @@ func TestLatencyWeightedAllowHedge(t *testing.T) {
 	clock := &testClock{t: testEpoch}
 	h := newHedgeTracker()
 	h.now = clock.now
-	h.rng = rand.New(rand.NewSource(1))
+	h.shardFor(testKey).rng = rand.New(rand.NewSource(1))
 	assert.True(t, h.AllowHedge(testKey), "no hedge seen")
 	allowed := func(key string) int {
 		n := 0
@@ -372,11 +377,19 @@ func TestLatencyWeightedCleanup(t *testing.T) {
 	h.ObserveRequest(testKey, 10*time.Millisecond)
 	h.ObserveHedge("hedged", true)
 	count := func() (int, int) {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return len(b.replicas), len(h.keys)
+		replicas := 0
+		for i := range b.shards {
+			b.shards[i].mu.Lock()
+			replicas += len(b.shards[i].replicas)
+			b.shards[i].mu.Unlock()
+		}
+		keys := 0
+		for i := range h.shards {
+			h.shards[i].mu.Lock()
+			keys += len(h.shards[i].keys)
+			h.shards[i].mu.Unlock()
+		}
+		return replicas, keys
 	}
 	clock.advance(statsIdleTimeout / 2)
 	b.cleanup()
@@ -484,10 +497,13 @@ func TestLatencyWeightedRediscoveryAfterHealthyHeartbeat(t *testing.T) {
 func TestUnknownReplicaPenaltyUsesFallback(t *testing.T) {
 	b, clock := newTestBalancer(t)
 	observe(b, clock, testKey, 1, 50*time.Millisecond, nil)
-	s := b.replicaLocked(testKey, 2)
+	shard := b.shardFor(testKey)
+	shard.mu.Lock()
+	s := shard.replicaLocked(testKey, 2)
 	for i := 0; i < failuresBeforePenalty; i++ {
 		s.fail(clock.now(), 5*time.Second, testDecay)
 	}
+	shard.mu.Unlock()
 	require.Less(t, shares(b, clock, testKey, 1, 2)[1], 0.02)
 	clock.advance(100 * time.Second)
 	observe(b, clock, testKey, 1, 50*time.Millisecond, nil)
