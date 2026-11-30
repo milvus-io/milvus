@@ -37,8 +37,11 @@ func taskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
 func TestMaxQueueWait(t *testing.T) {
 	now := time.Now()
 
-	// Off by default: a task waits until it is executed or expires.
+	// By default, a task may spend 15% of its remaining time in the queue.
 	paramtable.Init()
+	assert.Equal(t, 300*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
+
+	setQueueWait(t, "0", "1s")
 	assert.Zero(t, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
 
 	setQueueWait(t, "0.1", "1s")

@@ -3209,7 +3209,7 @@ please adjust in embedded Milvus: false`,
 	p.ReplicaSelectionPolicy = ParamItem{
 		Key:          "proxy.replicaSelectionPolicy",
 		Version:      "2.3.0",
-		DefaultValue: "look_aside",
+		DefaultValue: "latency_weighted",
 		Doc:          "Replica selection policy in multiple replicas load balancing: round_robin, look_aside, or latency_weighted. Live changes apply to new channel requests.",
 		Export:       true,
 	}
@@ -3236,7 +3236,7 @@ please adjust in embedded Milvus: false`,
 	p.HedgingEnabled = ParamItem{
 		Key:          "proxy.hedging.enabled",
 		Version:      "3.0.0",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per channel request across all retry rounds.",
 		Export:       true,
 	}
@@ -5556,7 +5556,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0",
+		DefaultValue: "0.15",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
