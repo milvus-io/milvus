@@ -26,6 +26,7 @@ import (
 	"github.com/samber/lo"
 	"golang.org/x/time/rate"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
@@ -387,20 +388,18 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 		}
 
 		expectedSize := policy.GetExpectedSegmentSize(t.indexMeta, coll.ID, coll.Schema)
-		plans := t.generatePlans(group.Segments, signal, ct, expectedSize)
+		maxRows := policy.GetSegmentMaxRows()
+		plans := t.generatePlans(group.Segments, signal, ct, expectedSize, maxRows)
 		for _, bucket := range plans {
 			if inspectorFull() {
 				return nil
 			}
 			inputSegmentIDs := lo.Map(bucket.segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 
-			inputs := typeutil.NewSet[int64](inputSegmentIDs...)
-			totalSize := lo.SumBy(group.Segments, func(s *meta.SegmentInfo) int64 {
-				if inputs.Contain(s.GetID()) {
-					return s.GetSegmentSize()
-				}
-				return 0
-			})
+			// The bucket holds the copies the planner sized, so under a row
+			// cap the total counts every row at its minimum size and the
+			// writer gets enough segment IDs to cut its outputs on rows.
+			totalSize := lo.SumBy(bucket.segments, func(s *meta.SegmentInfo) int64 { return s.GetSegmentSize() })
 			planID, preAllocatedSegmentIDs, err := allocCompactionPlanIDs(t.allocator, float64(totalSize), float64(expectedSize))
 			if err != nil {
 				log.Warn(context.TODO(), "fail to allocate id", mlog.Err(err))
@@ -423,6 +422,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				TotalRows:              bucket.totalRows,
 				Schema:                 coll.Schema,
 				MaxSize:                bucket.maxSize,
+				MaxSegmentRows:         policy.PlanMaxSegmentRows(bucket.maxSize, expectedSize, maxRows),
 				PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
 			}
 			err = t.inspector.EnqueueCompaction(task)
@@ -453,7 +453,17 @@ type compactionBucket struct {
 	maxSize   int64
 }
 
-func (t *compactionTrigger) generatePlans(segments []*meta.SegmentInfo, signal *CompactionSignal, compactTime *view.CompactTime, expectedSize int64) []*compactionBucket {
+// generatePlans packs the candidate segments of one partition and channel into
+// compaction buckets against expectedSize bytes. maxRows is the row cap of the
+// collection (0 for none): every segment is then charged at least
+// expectedSize / maxRows bytes per row, so a segment holding maxRows rows is
+// full however few bytes it stores, and the packing below stays byte based.
+func (t *compactionTrigger) generatePlans(segments []*meta.SegmentInfo, signal *CompactionSignal, compactTime *view.CompactTime, expectedSize int64, maxRows int64) []*compactionBucket {
+	if minRowSize := policy.MinRowSize(expectedSize, maxRows); minRowSize > 0 {
+		segments = lo.Map(segments, func(s *meta.SegmentInfo, _ int) *meta.SegmentInfo {
+			return s.ShadowClone(meta.WithMinRowSize(minRowSize))
+		})
+	}
 	if Params.DataCoordCfg.TwoTierCompaction.GetAsBool() {
 		return t.generatePlansTwoTier(segments, signal, compactTime, expectedSize)
 	}
@@ -645,7 +655,7 @@ func (t *compactionTrigger) generatePlansLegacy(segments []*meta.SegmentInfo, si
 		reasons = append(reasons, fmt.Sprintf("packing all %d small segments", len(pack)))
 		buckets = append(buckets, pack)
 	}
-	smallRemaining := t.squeezeSmallSegmentsToBuckets(toMerge.Candidates, buckets, expectedSize)
+	t.squeezeSmallSegmentsToBuckets(toMerge.Candidates, buckets, expectedSize)
 
 	result := make([]*compactionBucket, 0, len(buckets))
 	for _, b := range buckets {
@@ -668,13 +678,6 @@ func (t *compactionTrigger) generatePlansLegacy(segments []*meta.SegmentInfo, si
 			mlog.Int("nonPlannedSegments", len(nonPlannedSegments)),
 			mlog.Strings("reasons", reasons))
 	}
-	if len(smallRemaining) > 0 {
-		mlog.RatedInfo(context.TODO(), rate.Limit(300), "remain small segments",
-			mlog.FieldCollectionID(signal.CollectionID),
-			mlog.FieldPartitionID(signal.partitionID),
-			mlog.String("channel", signal.channel),
-			mlog.Int("smallRemainingCount", len(smallRemaining)))
-	}
 	return result
 }
 
@@ -686,7 +689,7 @@ func isExpandableSmallSegment(segment *meta.SegmentInfo, expectedSize int64) boo
 	return segment.GetSegmentSize() < int64(float64(expectedSize)*(Params.DataCoordCfg.SegmentExpansionRate.GetAsFloat()-1))
 }
 
-func (t *compactionTrigger) squeezeSmallSegmentsToBuckets(small []*meta.SegmentInfo, buckets [][]*meta.SegmentInfo, expectedSize int64) (remaining []*meta.SegmentInfo) {
+func (t *compactionTrigger) squeezeSmallSegmentsToBuckets(small []*meta.SegmentInfo, buckets [][]*meta.SegmentInfo, expectedSize int64) {
 	for i := len(small) - 1; i >= 0; i-- {
 		s := small[i]
 		if !isExpandableSmallSegment(s, expectedSize) {
@@ -698,11 +701,9 @@ func (t *compactionTrigger) squeezeSmallSegmentsToBuckets(small []*meta.SegmentI
 				continue
 			}
 			buckets[bidx] = append(buckets[bidx], s)
-			small = append(small[:i], small[i+1:]...)
 			break
 		}
 	}
-	return small
 }
 
 // getCandidates converts signal criterion into corresponding compaction candidate groups
@@ -911,11 +912,27 @@ func (t *compactionTrigger) ShouldDoSingleCompaction(segment *meta.SegmentInfo, 
 }
 
 func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo) bool {
-	if Params.DataCoordCfg.AutoUpgradeSegmentIndex.GetAsBool() {
-		// index version of segment lower than resolved version and IndexFileKeys should have value, trigger compaction
-		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
+	if t.indexMeta != nil {
+		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexTasks(segment.CollectionID, segment.ID)
 		for _, idx := range indexIDToSegIdxes {
-			if len(idx.IndexFileKeys) == 0 {
+			if idx.LegacyRowDomain && !idx.IsDeleted && idx.IndexState == commonpb.IndexState_Finished && idx.HasArtifact() {
+				if t.indexEngineVersionManager != nil && t.indexEngineVersionManager.ResolveScalarIndexVersion() >= 4 {
+					mlog.Info(context.TODO(), "segment has legacy row-domain scalar index, trigger compaction",
+						mlog.FieldSegmentID(segment.ID),
+						mlog.FieldIndexID(idx.IndexID),
+						mlog.Strings("indexFileKeys", idx.IndexFileKeys))
+					return true
+				}
+				break
+			}
+		}
+	}
+
+	if Params.DataCoordCfg.AutoUpgradeSegmentIndex.GetAsBool() {
+		// Rebuild an existing artifact when its engine version is below the resolved version.
+		summaries := t.indexMeta.GetSegmentIndexSummaries(segment.CollectionID, segment.ID)
+		for _, idx := range summaries {
+			if !idx.HasArtifact {
 				continue
 			}
 
@@ -939,7 +956,7 @@ func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo)
 					mlog.FieldIndexID(idx.IndexID),
 					mlog.String("indexType", indexType),
 					mlog.Bool("isVectorIndex", isVectorIndex),
-					mlog.Strings("indexFileKeys", idx.IndexFileKeys),
+					mlog.FieldBuildID(idx.BuildID),
 					mlog.Int32("segmentIndexVersion", segmentIndexVersion),
 					mlog.Int32("resolvedEngineVersion", resolvedEngineVersion))
 				return true
@@ -950,9 +967,9 @@ func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo)
 	// enable force rebuild index with target index version (only for vector index)
 	if Params.DataCoordCfg.ForceRebuildSegmentIndex.GetAsBool() && Params.DataCoordCfg.TargetVecIndexVersion.GetAsInt64() != -1 {
 		resolvedVecTarget := t.indexEngineVersionManager.ResolveVecIndexVersion()
-		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
-		for _, idx := range indexIDToSegIdxes {
-			if len(idx.IndexFileKeys) == 0 {
+		summaries := t.indexMeta.GetSegmentIndexSummaries(segment.CollectionID, segment.ID)
+		for _, idx := range summaries {
+			if !idx.HasArtifact {
 				continue
 			}
 
@@ -970,7 +987,7 @@ func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo)
 					mlog.FieldSegmentID(segment.ID),
 					mlog.FieldIndexID(idx.IndexID),
 					mlog.String("indexType", indexType),
-					mlog.Strings("indexFileKeys", idx.IndexFileKeys),
+					mlog.FieldBuildID(idx.BuildID),
 					mlog.Int32("currentIndexVersion", idx.CurrentIndexVersion),
 					mlog.Int32("resolvedTargetVersion", resolvedVecTarget))
 				return true
@@ -981,9 +998,9 @@ func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo)
 	// enable force rebuild scalar index with target scalar index version
 	if Params.DataCoordCfg.ForceRebuildScalarSegmentIndex.GetAsBool() && Params.DataCoordCfg.TargetScalarIndexVersion.GetAsInt64() != -1 {
 		resolvedScalarTarget := t.indexEngineVersionManager.ResolveScalarIndexVersion()
-		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
-		for _, idx := range indexIDToSegIdxes {
-			if len(idx.IndexFileKeys) == 0 {
+		summaries := t.indexMeta.GetSegmentIndexSummaries(segment.CollectionID, segment.ID)
+		for _, idx := range summaries {
+			if !idx.HasArtifact {
 				continue
 			}
 

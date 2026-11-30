@@ -20,12 +20,14 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -33,6 +35,9 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -64,7 +69,7 @@ func TestJSONFlatIndexLogicalAndPhysicalViews(t *testing.T) {
 	assert.True(t, m.IsIndexExist(1, 10))
 	assert.Empty(t, m.GetIndexesForCollection(1, "missing"))
 	assert.False(t, m.HasIndex(1))
-	assert.Empty(t, m.GetSegmentIndexes(1, 100))
+	assert.Empty(t, m.GetSegmentIndexTasks(1, 100))
 	assert.Len(t, m.GetAllSegmentIndexSummaries(100), 1)
 	assert.Empty(t, m.GetUnIndexedSegmentIDsForIndexTask(1, []int64{100, 101}))
 	assert.Empty(t, m.GetUnindexedSegments(1, []int64{100, 101}))
@@ -121,7 +126,7 @@ func TestJSONFlatIndexLogicalAndPhysicalViews(t *testing.T) {
 	assert.Equal(t, []int64{100}, m.GetUnIndexedSegmentIDsForIndexTask(1, []int64{100}).Collect())
 	m.UpdateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 11, BuildID: 1001, IndexState: commonpb.IndexState_Finished})
 	assert.Equal(t, []int64{100}, m.GetIndexedSegments(1, []int64{100}, []int64{101}))
-	assert.Len(t, m.GetSegmentIndexes(1, 100), 1)
+	assert.Len(t, m.GetSegmentIndexTasks(1, 100), 1)
 	flat.IsDeleted = true
 	assert.Empty(t, m.GetIndexesForCollection(1, "json_flat"))
 	assert.False(t, m.IsIndexExist(1, 10))
@@ -158,12 +163,79 @@ func TestJSONFlatIndexPreservesScalarWithIgnoredJSONExtras(t *testing.T) {
 	m.UpdateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 10, BuildID: 1000, IndexState: commonpb.IndexState_Failed, FailReason: "real scalar failure"})
 	assert.True(t, m.HasIndex(1))
 	assert.Len(t, m.GetPhysicalIndexesForCollection(1), 1)
-	assert.Len(t, m.GetSegmentIndexes(1, 100), 1)
+	assert.Len(t, m.GetSegmentIndexTasks(1, 100), 1)
 	info := &indexpb.IndexInfo{IndexID: scalar.IndexID}
 	(&Server{meta: &meta.Meta{}, domainMetas: domainMetas{indexMeta: m}}).completeIndexInfo(info, scalar, map[int64]*indexStats{100: {numRows: 100, state: commonpb.SegmentState_Flushed, indexStates: map[int64]*indexpb.SegmentIndexState{10: {State: commonpb.IndexState_Failed, FailReason: "real scalar failure"}}}}, true, 0)
 	assert.Equal(t, commonpb.IndexState_Failed, info.GetState())
 	assert.Zero(t, info.GetIndexedRows())
 	assert.EqualValues(t, 100, info.GetPendingIndexRows())
+}
+
+func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	dm.IndexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
+	flat := jsonFlatDefinition()
+	typed := model.CloneIndex(flat)
+	typed.IndexID, typed.IndexName = 11, "typed"
+	typed.IndexParams[1].Value = "DOUBLE"
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, flat))
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, typed))
+	s := seedCollections(&Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}, &meta.CollectionInfo{ID: 1, Schema: jsonFlatTestSchema(), Partitions: []int64{2}})
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, CollectionID: 1, PartitionID: 2, InsertChannel: "ch-1", StorageVersion: storage.StorageV3,
+		State: commonpb.SegmentState_Flushed, ManifestPath: packed.MarshalManifestPath(t.TempDir(), 1),
+		ManifestHasIndex: true, CommitTimestamp: 10, TransformStartAfterTimetick: 17,
+		IndexSummaries: []*datapb.SegmentIndexSummary{
+			{IndexId: 10, FieldId: 101, BuildId: 1000, HasArtifact: true},
+			{IndexId: 11, FieldId: 101, BuildId: 1001},
+		},
+	})))
+	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer read.UnPatch()
+
+	t.Run("index files", func(t *testing.T) {
+		response, err := s.GetIndexInfos(ctx, &indexpb.GetIndexInfoRequest{CollectionID: 1, SegmentIDs: []int64{100}})
+		require.NoError(t, merr.CheckRPCCall(response, err))
+		require.Len(t, response.GetSegmentInfo()[100].GetIndexInfos(), 1)
+		require.EqualValues(t, 11, response.GetSegmentInfo()[100].GetIndexInfos()[0].GetIndexID())
+	})
+	t.Run("resource estimate", func(t *testing.T) {
+		response, err := s.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: []int64{100}, IndexResourceCollectionId: 1})
+		require.NoError(t, merr.CheckRPCCall(response, err))
+		require.Len(t, response.GetIndexResourceInfo()[100].GetIndexInfos(), 1)
+		require.EqualValues(t, 11, response.GetIndexResourceInfo()[100].GetIndexInfos()[0].GetIndexID())
+	})
+	t.Run("query view", func(t *testing.T) {
+		for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexFull, types.QueryViewIndexMetadataOnly, types.QueryViewIndexResolveLocally} {
+			results, definitions, err := s.GetQueryViewSegmentLoadInfos(ctx, 1, []int64{100}, mode)
+			require.NoError(t, err)
+			require.Len(t, definitions, 1)
+			require.EqualValues(t, 11, definitions[0].GetIndexID())
+			require.Len(t, results, 1)
+			require.NoError(t, merr.Error(results[0].GetStatus()))
+			if mode == types.QueryViewIndexResolveLocally {
+				require.Len(t, results[0].GetManifestIndexes().GetSummaries(), 1)
+				require.EqualValues(t, 11, results[0].GetManifestIndexes().GetSummaries()[0].GetIndexId())
+			} else {
+				require.Len(t, results[0].GetLoadInfo().GetIndexInfos(), 1)
+				require.EqualValues(t, 11, results[0].GetLoadInfo().GetIndexInfos()[0].GetIndexID())
+			}
+		}
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		snapshot, err := (&ServerHandler{s: s}).GenSnapshot(ctx, 1, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
+		require.NoError(t, err)
+		require.Len(t, snapshot.Indexes, 2, "logical definitions survive in snapshots")
+		require.Empty(t, snapshot.BuildIDs, "retired artifacts must not be pinned or restored")
+		require.Len(t, snapshot.Segments, 1)
+		require.Len(t, snapshot.Segments[0].GetIndexFiles(), 1)
+		require.EqualValues(t, 11, snapshot.Segments[0].GetIndexFiles()[0].GetIndexID())
+	})
+	require.Zero(t, read.Times(), "retired artifacts must not trigger manifest reads")
 }
 
 func TestJSONFlatPinnedQueryViewClassification(t *testing.T) {

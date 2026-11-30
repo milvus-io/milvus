@@ -493,8 +493,9 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				assert.Equal(t, visible && !logical, buildable)
 				physical := !candidate || (visible && !logical)
 				assert.Equal(t, physical, len(im.GetPhysicalIndexesForCollection(1)) == 1)
-				assert.Equal(t, physical, len(im.GetSegmentIndexes(1, 100)) == 1)
-				assert.Equal(t, physical, len(im.GetSegmentsIndexes(1, []int64{100})[100]) == 1)
+				assert.Equal(t, physical, len(im.GetSegmentIndexTasks(1, 100)) == 1)
+				assert.Equal(t, physical, len(im.GetSegmentsIndexTasks(1, []int64{100})[100]) == 1)
+				assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
 				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100})
 				assert.Equal(t, physical, len(defs) == 1)
 				assert.Equal(t, physical, len(records[100]) == 1)
@@ -703,6 +704,64 @@ func TestJSONFlatRecoveryDoesNotReviveSupersededBuild(t *testing.T) {
 	(&IndexInspector{meta: mt, indexMeta: im, scheduler: scheduler}).reloadFromMeta()
 	scheduler.AssertNotCalled(t, "Enqueue", mock.Anything)
 	require.Len(t, im.GetAllSegmentIndexSummaries(100), 2, "retain superseded ownership for garbage collection")
+}
+
+func TestJSONFlatSummaryModeProjections(t *testing.T) {
+	for _, scenario := range []string{"flat", "cold schema", "scalar extras", "typed path"} {
+		t.Run(scenario, func(t *testing.T) {
+			im := NewSegmentIndexMeta(nil)
+			definition := jsonFlatDefinition()
+			schema := jsonFlatTestSchema()
+			switch scenario {
+			case "cold schema":
+				schema = nil
+			case "scalar extras":
+				definition.FieldID = 102
+			case "typed path":
+				definition.IndexParams[1].Value = "DOUBLE"
+			}
+			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+			im.updateCollectionIndex(definition)
+			store := metacache.NewMetaStore(nil)
+			store.LoadSegments([]*datapb.SegmentInfo{{ID: 100, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: definition.FieldID, BuildId: 1000, HasArtifact: true}}}})
+			require.NoError(t, im.UseSegmentSummaries(store))
+			physical := scenario == "scalar extras" || scenario == "typed path"
+			assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
+			assert.Equal(t, physical, len(im.GetSegmentsIndexStates(1, []int64{100})[100]) == 1)
+			assert.Equal(t, scenario != "cold schema", len(im.GetUnindexedSegments(1, []int64{100})) == 0)
+			assert.Equal(t, scenario != "cold schema", len(im.GetIndexedSegments(1, []int64{100}, []int64{definition.FieldID})) == 1)
+			state := commonpb.IndexState_Finished
+			if scenario == "cold schema" {
+				state = commonpb.IndexState_Unissued
+			}
+			assert.Equal(t, state, im.GetSegmentIndexState(1, 100, 10).GetState())
+			assert.Empty(t, im.GetSegmentIndexTasks(1, 100))
+			assert.Len(t, im.GetAllSegmentIndexSummaries(100), 1, "retirement does not erase ownership inventory")
+			assert.Empty(t, im.GetUnIndexedSegmentIDsForIndexTask(1, []int64{100}))
+		})
+	}
+}
+
+func TestJSONFlatInspectorDeduplicatesCompletedSummaryWithColdSchema(t *testing.T) {
+	im := NewSegmentIndexMeta(nil)
+	definition := jsonFlatDefinition()
+	definition.FieldID = 102
+	im.updateCollectionIndex(definition)
+	var schema *schemapb.CollectionSchema
+	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+	store := metacache.NewMetaStore(nil)
+	store.LoadSegments([]*datapb.SegmentInfo{{ID: 100, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 102, BuildId: 1000}}}})
+	require.NoError(t, im.UseSegmentSummaries(store))
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) (*meta.CollectionInfo, error) {
+		schema = jsonFlatTestSchema()
+		return &meta.CollectionInfo{ID: 1, Schema: schema}, nil
+	}).Maybe()
+	inspector := &IndexInspector{indexMeta: im, Handler: handler}
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
+	require.NoError(t, inspector.createIndexesForSegment(context.Background(), segment))
+	assert.Empty(t, im.getCurrentSegmentIndexTasks(100), "a completed summary must not create a replacement task")
+	assert.Len(t, im.GetAllSegmentIndexSummaries(100), 1)
 }
 
 func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {

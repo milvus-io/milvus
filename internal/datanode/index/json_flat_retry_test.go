@@ -53,8 +53,9 @@ func newJSONFlatWorkerTask(t *testing.T, fieldType schemapb.DataType, cast strin
 		req.Field = nil // Older requests carry FieldID and FieldType separately.
 	}
 	manager := NewTaskManager(ctx)
-	manager.LoadOrStoreIndexTask(req.GetClusterID(), req.GetBuildID(), &IndexTaskInfo{State: commonpb.IndexState_InProgress})
-	return NewIndexBuildTask(ctx, cancel, req, nil, manager, nil, taskcommon.Resource{}), manager
+	attempt := &IndexTaskInfo{State: commonpb.IndexState_InProgress}
+	manager.LoadOrStoreIndexTask(req.GetClusterID(), req.GetBuildID(), attempt)
+	return NewIndexBuildTask(ctx, cancel, req, nil, manager, attempt, nil, taskcommon.Resource{}), manager
 }
 
 func TestJSONFlatWorkerPreExecuteDefersLegacyBuilds(t *testing.T) {

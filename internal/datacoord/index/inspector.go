@@ -321,20 +321,14 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 
 	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
-	// Deduplicate against current records, not the physical projection: an
-	// unknown record must remain present if schema visibility changes at admission.
-	indexIDsWithBuild := typeutil.NewUniqueSet()
-	for _, record := range i.indexMeta.getCurrentSegmentIndexTasks(segment.ID) {
-		if !record.IsDeleted {
-			indexIDsWithBuild.Insert(record.IndexID)
-		}
-	}
-
+	// Keep cold-schema and retired builds visible while deduplicating; the
+	// physical projection must not hide a current task or completed summary.
+	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
 	for _, index := range indexes {
 		if classify(index) == indexLogicalOnlyJSONFlat {
 			continue
 		}
-		if indexIDsWithBuild.Contain(index.IndexID) {
+		if summary := indexSummaries[index.IndexID]; summary != nil && !summary.IsDeleted {
 			continue
 		}
 		collection, ok := i.CanCreateIndexForSegment(ctx, segment, index)
