@@ -6,7 +6,8 @@ from uuid import uuid4
 
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import NQ, TOPK, management_clients, search_collection
+from milvus_client.running_requests_helpers import NQ, TOPK, search_collection
+from milvus_client.running_requests_helpers import management_clients as management_clients
 from pymilvus import AsyncMilvusClient, MilvusException
 from pymilvus.exceptions import ParamError
 
@@ -51,10 +52,16 @@ def test_async_list_and_cancel_search_without_retry(host, port, token, managemen
                 assert result.complete and result.node_results, result
                 return result.requests
 
-            search = asyncio.create_task(caller.search(
-                collection, vectors, anns_field="vector", limit=TOPK,
-                search_params={"metric_type": "L2"}, timeout=90,
-            ))
+            search = asyncio.create_task(
+                caller.search(
+                    collection,
+                    vectors,
+                    anns_field="vector",
+                    limit=TOPK,
+                    search_params={"metric_type": "L2"},
+                    timeout=90,
+                )
+            )
             try:
                 deadline = asyncio.get_running_loop().time() + 30
                 while asyncio.get_running_loop().time() < deadline:

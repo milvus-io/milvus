@@ -1,12 +1,14 @@
 """Search and Query cancellation against StructArray data."""
 
 from concurrent.futures import ThreadPoolExecutor
+from operator import itemgetter
 from uuid import uuid4
 
 import numpy as np
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import management_clients, management_records, wait_for_requests
+from milvus_client.running_requests_helpers import management_clients as management_clients
+from milvus_client.running_requests_helpers import management_records, wait_for_requests
 from pymilvus import DataType, MilvusException
 from pymilvus.client.embedding_list import EmbeddingList
 
@@ -28,14 +30,21 @@ def running_request_struct_collection(request, management_clients):
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
     rng = np.random.default_rng(1313)
     for start in range(0, ROWS, 1000):
-        app.insert(collection, [
-            {"id": i, "chunks": [{"value": i % 2, "embedding": rng.random(DIM).tolist()} for _ in range(2)]}
-            for i in range(start, start + 1000)
-        ], timeout=60)
+        app.insert(
+            collection,
+            [
+                {"id": i, "chunks": [{"value": i % 2, "embedding": rng.random(DIM).tolist()} for _ in range(2)]}
+                for i in range(start, start + 1000)
+            ],
+            timeout=60,
+        )
     app.flush(collection, timeout=120)
     indexes = app.prepare_index_params()
     indexes.add_index(
-        "chunks[embedding]", index_type="HNSW", metric_type="MAX_SIM_COSINE", params={"M": 8, "efConstruction": 64},
+        "chunks[embedding]",
+        index_type="HNSW",
+        metric_type="MAX_SIM_COSINE",
+        params={"M": 8, "efConstruction": 64},
     )
     app.create_index(collection, indexes, timeout=120)
     app.load_collection(collection, timeout=120)
@@ -55,8 +64,13 @@ def test_cancel_struct_array_dql(kind, management_clients, running_request_struc
     def invoke(nq):
         if kind == "Search":
             return app.search(
-                collection, [query] * nq, anns_field="chunks[embedding]", filter=expr, limit=10,
-                search_params={"metric_type": "MAX_SIM_COSINE", "params": {"ef": 64}}, timeout=90,
+                collection,
+                [query] * nq,
+                anns_field="chunks[embedding]",
+                filter=expr,
+                limit=10,
+                search_params={"metric_type": "MAX_SIM_COSINE", "params": {"ef": 64}},
+                timeout=90,
             )
         return app.query(collection, filter=expr, output_fields=["id", "chunks"], limit=ROWS // 2, timeout=90)
 
@@ -87,5 +101,5 @@ def test_cancel_struct_array_dql(kind, management_clients, running_request_struc
         assert [hit["id"] for hit in actual[0]] == [hit["id"] for hit in baseline[0]]
         assert [hit["distance"] for hit in actual[0]] == pytest.approx([hit["distance"] for hit in baseline[0]])
     else:
-        by_id = lambda row: row["id"]
+        by_id = itemgetter("id")
         assert sorted(actual, key=by_id) == sorted(baseline, key=by_id)

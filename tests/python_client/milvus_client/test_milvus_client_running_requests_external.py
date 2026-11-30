@@ -1,0 +1,151 @@
+"""Cancel Search and Query against a refreshed external Parquet collection."""
+
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from time import monotonic, sleep
+from uuid import uuid4
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import requests
+from common.common_type import CaseLabel
+from common.external_table_common import build_external_spec, upload_parquet
+from common.external_table_fixtures import external_prefix as external_prefix
+from common.external_table_fixtures import minio_env as minio_env
+from milvus_client.running_requests_helpers import (
+    NQ,
+    management_records,
+    wait_for_requests,
+)
+from milvus_client.running_requests_helpers import management_clients as management_clients
+from pymilvus import DataType, MilvusException
+
+
+@pytest.fixture
+def running_request_external_collection(request, management_clients, minio_env, external_prefix, kind):
+    app, _ = management_clients
+    minio, config = minio_env
+    collection = f"running_requests_external_{uuid4().hex}"
+    dim = 512 if kind == "Query" else 128
+    vectors = np.random.default_rng(1314).random((40_000, dim), dtype=np.float32)
+    table = pa.table(
+        {
+            "id": pa.array(np.arange(len(vectors))),
+            "embedding": pa.array(vectors.tolist(), type=pa.list_(pa.float32())),
+        }
+    )
+    with BytesIO() as data:
+        pq.write_table(table, data)
+        upload_parquet(minio, config["bucket"], f"{external_prefix['key']}/data.parquet", data.getvalue())
+
+    schema = app.create_schema(external_source=external_prefix["url"], external_spec=build_external_spec(config))
+    schema.add_field("id", DataType.INT64, external_field="id")
+    schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
+    app.create_collection(collection, schema=schema, timeout=90)
+    request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
+    job = app.refresh_external_collection(collection, timeout=30)
+    deadline = monotonic() + 180
+    while monotonic() < deadline:
+        progress = app.get_refresh_external_collection_progress(job, timeout=10)
+        assert progress.state != "RefreshFailed", "External Parquet refresh failed"
+        if progress.state == "RefreshCompleted":
+            break
+        sleep(1)
+    else:
+        pytest.fail("External Parquet refresh did not finish within 180 seconds")
+
+    indexes = app.prepare_index_params()
+    indexes.add_index("embedding", index_type="FLAT", metric_type="L2")
+    app.create_index(collection, indexes, timeout=120)
+    app.load_collection(collection, timeout=120)
+    return collection, vectors
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("kind", ["Search", "Query"])
+@pytest.mark.parametrize("transport", ["python", "rest"])
+def test_cancel_external_dql(
+    kind, transport, running_request_external_collection, management_clients, host, port, token
+):
+    app, operator = management_clients
+    collection, vectors = running_request_external_collection
+    expr = "id >= 0"
+    reason = f"external-cancel-{uuid4().hex}"
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def post(action, payload):
+        reply = requests.post(
+            f"http://{host}:{port}/v2/vectordb/requests/running/{action}",
+            headers=headers,
+            json=payload,
+            timeout=10,
+        )
+        reply.raise_for_status()
+        body = reply.json()
+        assert body["code"] == 0, body
+        data = body["data"]
+        assert data["nodeResults"] and all(
+            node["code"] == 0 and not node["unimplemented"] for node in data["nodeResults"]
+        ), data
+        return data
+
+    def invoke(client, nq):
+        if kind == "Search":
+            return client.search(
+                collection,
+                vectors[:nq],
+                anns_field="embedding",
+                filter=expr,
+                limit=1,
+                search_params={"metric_type": "L2"},
+                timeout=90,
+            )
+        return client.query(collection, filter=expr, output_fields=["id", "embedding"], limit=16_000, timeout=90)
+
+    baseline = invoke(operator, 1)
+    if kind == "Search":
+        assert baseline[0][0]["distance"] == pytest.approx(0, abs=1e-5)
+    else:
+        ids = [row["id"] for row in baseline]
+        assert len(set(ids)) == len(ids) == 16_000
+        assert np.allclose([row["embedding"] for row in baseline], vectors[ids])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(invoke, app, NQ)
+        if transport == "rest":
+            deadline = monotonic() + 30
+            while monotonic() < deadline:
+                listed = post("list", {"collectionName": collection})
+                rows = [row for row in listed["requests"] or [] if row["expr"] == expr and row["type"] == kind]
+                if rows:
+                    assert len(rows) == 1, rows
+                    request_id = rows[0]["requestId"]
+                    break
+                if call.done():
+                    call.result()
+                    pytest.fail("External request completed before REST List captured it")
+                sleep(0.02)
+            else:
+                pytest.fail("REST List did not capture the external request")
+            canceled = post("cancel", {"requestIds": [request_id], "reason": reason})
+            assert [row["requestId"] for row in canceled["canceled"]] == [request_id], canceled
+            assert canceled["notFound"] == canceled["undetermined"] == [], canceled
+        else:
+            request_id = wait_for_requests(operator, collection, {expr: call}, kind)[expr].request_id
+            canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
+            assert [row.request_id for row in canceled.canceled] == [request_id], canceled
+            assert canceled.not_found == canceled.undetermined == [], canceled
+
+        with pytest.raises(MilvusException) as error:
+            call.result(timeout=90)
+        assert error.value.code == 3002 and reason in error.value.message
+
+    assert all(row.request_id != request_id for row in management_records(operator, collection_name=collection))
+    actual = invoke(operator, 1)
+    if kind == "Search":
+        assert actual[0][0]["id"] == baseline[0][0]["id"]
+        assert actual[0][0]["distance"] == pytest.approx(baseline[0][0]["distance"], abs=1e-5)
+    else:
+        assert {row["id"] for row in actual} == set(ids)

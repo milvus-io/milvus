@@ -7,7 +7,8 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import ROWS, TOPK, management_clients, management_records, wait_for_requests
+from milvus_client.running_requests_helpers import ROWS, TOPK, management_records, wait_for_requests
+from milvus_client.running_requests_helpers import management_clients as management_clients
 from pymilvus import DataType, Function, FunctionType, MilvusException
 
 
@@ -31,25 +32,26 @@ def indexed_search(request, management_clients):
         index, metric = "SPARSE_INVERTED_INDEX", "BM25" if path == "bm25" else "IP"
         if path == "bm25":
             schema.add_field("text", DataType.VARCHAR, max_length=128, enable_analyzer=True)
-            schema.add_function(Function(
-                name="bm25", input_field_names=["text"], output_field_names=["vector"],
-                function_type=FunctionType.BM25,
-            ))
+            schema.add_function(
+                Function(
+                    name="bm25",
+                    input_field_names=["text"],
+                    output_field_names=["vector"],
+                    function_type=FunctionType.BM25,
+                )
+            )
 
         def samples(count):
             if path == "bm25":
-                return ["request cancellation" if i % 2 else "request cancellation search"
-                        for i in range(count)]
-            return [{0: 1.0, int(i): float(rng.random())}
-                    for i in rng.integers(1, 64, count)]
+                return ["request cancellation" if i % 2 else "request cancellation search" for i in range(count)]
+            return [{0: 1.0, int(i): float(rng.random())} for i in rng.integers(1, 64, count)]
+
     target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
     request.addfinalizer(lambda: target.drop_collection(collection, timeout=30))
     input_field = "text" if path == "bm25" else "vector"
     for first in range(0, ROWS, 5000):
         data = samples(min(5000, ROWS - first))
-        target.insert(collection, [
-            {"id": first + i, input_field: value} for i, value in enumerate(data)
-        ], timeout=60)
+        target.insert(collection, [{"id": first + i, input_field: value} for i, value in enumerate(data)], timeout=60)
     target.flush(collection, timeout=120)
     indexes = target.prepare_index_params()
     indexes.add_index("vector", index_type=index, metric_type=metric)
@@ -57,10 +59,15 @@ def indexed_search(request, management_clients):
     target.load_collection(collection, timeout=120)
 
     def invoke(client, data, *, filter_expr="", limit=TOPK):
-        return client.search(collection, data, anns_field="vector", limit=limit,
-                             filter=filter_expr,
-                             search_params={"metric_type": metric},
-                             timeout=90)
+        return client.search(
+            collection,
+            data,
+            anns_field="vector",
+            limit=limit,
+            filter=filter_expr,
+            search_params={"metric_type": metric},
+            timeout=90,
+        )
 
     return path, collection, target, operator, samples(nq), invoke
 
@@ -85,7 +92,7 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
         key = repr(vector), frozenset(extra), cutoff
         if key in verified:
             continue
-        candidates, = invoke(control, [vector], filter_expr=f"id in {sorted(extra)}", limit=len(extra))
+        (candidates,) = invoke(control, [vector], filter_expr=f"id in {sorted(extra)}", limit=len(extra))
         assert {hit["id"] for hit in candidates} == extra
         assert all(hit["distance"] == pytest.approx(cutoff) for hit in candidates)
         verified.add(key)
@@ -120,7 +127,12 @@ def test_cancel_search_on_specialized_index(indexed_search):
             calls[target_expr].result(timeout=60)
         assert error.value.code == 3002 and reason in error.value.message
         assert_ranked_control(
-            calls[control_expr].result(timeout=90), baseline, vectors, search, app, descending=path != "binary",
+            calls[control_expr].result(timeout=90),
+            baseline,
+            vectors,
+            search,
+            app,
+            descending=path != "binary",
         )
 
     remaining = management_records(operator, collection_name=collection)

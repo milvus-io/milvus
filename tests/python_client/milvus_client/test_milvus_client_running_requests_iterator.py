@@ -6,7 +6,8 @@ from uuid import uuid4
 
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import DIM, management_clients, management_records, search_collection, wait_for_requests
+from milvus_client.running_requests_helpers import DIM, management_records, search_collection, wait_for_requests
+from milvus_client.running_requests_helpers import management_clients as management_clients
 from pymilvus import MilvusException
 
 
@@ -19,16 +20,26 @@ def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_c
     reason = f"iterator-batch-{uuid4().hex}"
 
     with search_collection(app, collection) as vectors, ExitStack() as resources:
+
         def iterator(client):
             if kind == "Search":
                 return client.search_iterator(
-                    collection, data=vectors[:1].tolist(), anns_field="vector",
-                    batch_size=8192, limit=24576, filter=expr,
-                    search_params={"metric_type": "L2"}, timeout=90,
+                    collection,
+                    data=vectors[:1].tolist(),
+                    anns_field="vector",
+                    batch_size=8192,
+                    limit=24576,
+                    filter=expr,
+                    search_params={"metric_type": "L2"},
+                    timeout=90,
                 )
             return client.query_iterator(
-                collection, batch_size=16384, limit=49152, filter=expr,
-                output_fields=["id", "vector"], timeout=90,
+                collection,
+                batch_size=16384,
+                limit=49152,
+                filter=expr,
+                output_fields=["id", "vector"],
+                timeout=90,
             )
 
         target = iterator(app)
@@ -58,7 +69,9 @@ def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_c
                 call.result(timeout=90)
             assert error.value.code == 3002 and reason in error.value.message
             assert len(attempts) == 1
-        assert all(item.request_id != row.request_id for item in management_records(operator, collection_name=collection))
+        assert all(
+            item.request_id != row.request_id for item in management_records(operator, collection_name=collection)
+        )
         following = reference.next()
         assert len(following) > 0
         if kind == "Search":

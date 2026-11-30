@@ -7,7 +7,9 @@ import pytest
 import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import (
-    management_clients,
+    management_clients as management_clients,
+)
+from milvus_client.running_requests_helpers import (
     management_records,
     search_collection,
     search_for_management,
@@ -27,7 +29,7 @@ def test_running_request_expression_prefix(boundary, host, port, token, manageme
     else:
         offset = int(boundary.rsplit("-", 1)[1])
         expr = "id >= 0 and ".ljust(offset - 1) + '"你" == "你"'
-        assert expr.encode("utf-8").index("你".encode("utf-8")) == offset
+        assert expr.encode("utf-8").index("你".encode()) == offset
     expected = expr.encode("utf-8")[:256].decode("utf-8", errors="ignore")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -55,4 +57,6 @@ def test_running_request_expression_prefix(boundary, host, port, token, manageme
         with pytest.raises(MilvusException) as error:
             call.result(timeout=60)
         assert error.value.code == 3002
-        assert all(item.request_id != row.request_id for item in management_records(operator, collection_name=collection))
+        assert all(
+            item.request_id != row.request_id for item in management_records(operator, collection_name=collection)
+        )

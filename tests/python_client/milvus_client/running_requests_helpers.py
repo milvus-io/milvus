@@ -27,8 +27,7 @@ def search_collection(app, collection, *, fields=("vector",), index_type="FLAT")
             count = min(5000, ROWS - start)
             columns = [generator.random((count, DIM), dtype=np.float32).tolist() for _ in fields]
             rows = [
-                {"id": start + offset, **dict(zip(fields, vectors))}
-                for offset, vectors in enumerate(zip(*columns))
+                {"id": start + offset, **dict(zip(fields, vectors))} for offset, vectors in enumerate(zip(*columns))
             ]
             app.insert(collection, rows, timeout=60)
         app.flush(collection, timeout=120)
@@ -80,7 +79,8 @@ def wait_for_requests(operator, collection, calls, request_type="Search"):
     deadline = monotonic() + 30
     while monotonic() < deadline:
         matches = [
-            row for row in management_records(operator, collection_name=collection)
+            row
+            for row in management_records(operator, collection_name=collection)
             if row.type == request_type and row.expr in calls
         ]
         if {row.expr for row in matches} == calls.keys():

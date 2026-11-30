@@ -12,11 +12,13 @@ from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import (
     NQ,
     TOPK,
-    management_clients,
     management_records,
     search_collection,
     search_for_management,
     wait_for_requests,
+)
+from milvus_client.running_requests_helpers import (
+    management_clients as management_clients,
 )
 from pymilvus import MilvusClient, MilvusException
 from pymilvus.exceptions import ParamError
@@ -192,9 +194,7 @@ def test_cancel_batch_classifies_live_completed_and_unknown_ids(management_clien
         completed = pool.submit(search_for_management, app, collection, vectors, completed_expr)
         completed_id = wait_for_requests(operator, collection, {completed_expr: completed})[completed_expr].request_id
         assert len(completed.result(timeout=90)) == NQ
-        assert all(
-            row.request_id != completed_id for row in management_records(operator, collection_name=collection)
-        )
+        assert all(row.request_id != completed_id for row in management_records(operator, collection_name=collection))
         start = Barrier(len(live_exprs))
 
         def live_search(expr):
@@ -215,6 +215,4 @@ def test_cancel_batch_classifies_live_completed_and_unknown_ids(management_clien
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=60)
             assert error.value.code == 3002 and reason in error.value.message
-        assert live_ids.isdisjoint(
-            row.request_id for row in management_records(operator, collection_name=collection)
-        )
+        assert live_ids.isdisjoint(row.request_id for row in management_records(operator, collection_name=collection))

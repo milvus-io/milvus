@@ -11,7 +11,12 @@ import numpy as np
 import pytest
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import (
-    NQ, TOPK, management_records, search_collection, search_for_management, wait_for_requests,
+    NQ,
+    TOPK,
+    management_records,
+    search_collection,
+    search_for_management,
+    wait_for_requests,
 )
 from pymilvus import MilvusClient, MilvusException
 
@@ -123,7 +128,6 @@ def test_list_and_cancel_search_across_proxies(running_request_proxy_clients):
         remaining = list_requests()
         assert answered_nodes(remaining) == nodes
         assert all(row.request_id != target_row.request_id for row in remaining.requests)
-
 
 
 @pytest.mark.tags(CaseLabel.ClusterOnly)

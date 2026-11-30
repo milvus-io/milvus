@@ -12,10 +12,12 @@ from milvus_client.running_requests_helpers import (
     DIM,
     NQ,
     TOPK,
-    management_clients,
     management_records,
     search_collection,
     wait_for_requests,
+)
+from milvus_client.running_requests_helpers import (
+    management_clients as management_clients,
 )
 from pymilvus import AnnSearchRequest, MilvusException, RRFRanker
 
@@ -34,22 +36,36 @@ def test_cancel_dql_on_configured_endpoint(management_clients, request_type):
     nq = 2048 if request_type == "HybridSearch" else NQ
 
     with search_collection(app, collection, fields=fields, index_type=index_type) as vectors:
+
         def execute(client, expr, data):
             if request_type == "Query":
                 return client.query(
-                    collection, filter=expr, output_fields=["id", "vector"], limit=query_limit, timeout=90,
+                    collection,
+                    filter=expr,
+                    output_fields=["id", "vector"],
+                    limit=query_limit,
+                    timeout=90,
                 )
             if request_type == "HybridSearch":
                 requests = [
                     AnnSearchRequest(
-                        data=data, anns_field=field, param={"metric_type": "L2"}, limit=TOPK, expr=expr,
+                        data=data,
+                        anns_field=field,
+                        param={"metric_type": "L2"},
+                        limit=TOPK,
+                        expr=expr,
                     )
                     for field in fields
                 ]
                 return client.hybrid_search(collection, requests, RRFRanker(), limit=TOPK, timeout=90)
             return client.search(
-                collection, data, anns_field="vector", filter=expr, limit=TOPK,
-                search_params={"metric_type": "L2", "params": {"nprobe": 128}}, timeout=90,
+                collection,
+                data,
+                anns_field="vector",
+                filter=expr,
+                limit=TOPK,
+                search_params={"metric_type": "L2", "params": {"nprobe": 128}},
+                timeout=90,
             )
 
         # Repeating the control vector keeps the workload concurrent while a
@@ -110,8 +126,11 @@ def test_invalid_nq_and_placeholders_do_not_leave_registered_requests(management
     stub = app._get_connection()._stub
     with search_collection(app, collection) as vectors:
         request = Prepare.search_requests_with_expr(
-            collection_name=collection, anns_field="vector", data=vectors[:2].tolist(),
-            param={"metric_type": "L2"}, limit=1,
+            collection_name=collection,
+            anns_field="vector",
+            data=vectors[:2].tolist(),
+            param={"metric_type": "L2"},
+            limit=1,
         )
         positive = stub.Search(request, timeout=20)
         assert positive.status.code == 0 and positive.status.error_code == 0, positive.status
