@@ -60,8 +60,8 @@ Native cancellation is included in `error`, matching the native stage family.
 | `clone_state` | Clone runtime/published state, construct staged committer. |
 | `parallel_prepare` | ASYNC_LOAD dispatch, preparation setup (including LOB metadata), and the complete fan-out/join of index, reload, column-group, binlog, pre-built Text and JSON tasks. |
 | `finalize` | Joined dependent work: struct offsets, retirement of obsolete resources, and interim index groups. Accumulates intervals around default filling and Text creation. |
-| `create_text_indexes` | Create missing Text indexes before or after default filling according to the plan; both visits accumulate in the same sample. |
-| `default_fields` | Fill default-value fields. |
+| `create_text_indexes` | Create every missing Text index after default filling. |
+| `default_fields` | Fill default-value fields before Text creation. |
 | `publish` | Compact runtime info, build delta, publish, return cleanup. |
 
 The old `indexes`, `reload_columns`, `column_groups`, `text_lob`, `field_data`,

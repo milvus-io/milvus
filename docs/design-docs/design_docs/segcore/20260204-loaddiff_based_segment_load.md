@@ -344,19 +344,19 @@ restore the old selection and then replace it again with a lazy target column.
 External manifests retain their dedicated loading path and select changed or
 newly required data using the input snapshot.
 
-### Text and interim prerequisites
+### Text and interim planning
 
-`text_indexes_to_create` records whether each Text build requires default-value
-filling. All field and formal-index preparation tasks are joined before any Text
-build starts, so existing and newly loaded sources need no separate dependency
-states. Builds marked `requires_default_fill` run after default filling; the
-others run before it. The Text builder supports both columns and scalar value
-readers.
+`text_indexes_to_create` is the set of Text builds scheduled from raw data. All
+field and formal-index preparation tasks are joined before any Text build
+starts, so existing and newly loaded sources need no separate dependency
+states. Every default-value field is filled before the single Text-build pass,
+so a build never observes a field that is still awaiting its defaults. The Text
+builder supports both columns and scalar value readers.
 
 Default planning uses the input snapshot's normalized field-ready bits to exclude
 existing physical columns, even when a legacy direct load did not record them in
 binlog metadata. Reopen no longer
-rewrites the default actions or Text dependencies after computing the diff.
+rewrites the default actions after computing the diff.
 Loading an existing Text index from files remains independent of creating one
 from raw values.
 
@@ -390,8 +390,8 @@ resources, and final publication. A single outer `blockingWait` runs
 2. Start independent formal-index, raw-field, reload, pre-built Text, and JSON
    preparation tasks together. Their task vector is joined before dependent
    operations begin.
-3. Build struct offsets, create Text indexes using existing/loaded data, fill
-   defaults, and create Text indexes requiring defaults in an ordered MIDDLE task.
+3. Build struct offsets, fill defaults, then create every planned Text index in
+   one pass in an ordered MIDDLE task.
 4. Finalize resource removals in staged state, then execute the planned interim
    groups. Each group's fields build serially; separate groups may overlap.
 5. Return to the caller and publish the complete snapshot.
