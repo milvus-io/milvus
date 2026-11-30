@@ -2659,7 +2659,7 @@ func TestUncompressIndexFilesLegacyRowDomain(t *testing.T) {
 		},
 	}
 
-	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 		return map[int64]*model.SegmentIndex{
 			10: {
 				CollectionID:          collectionID,

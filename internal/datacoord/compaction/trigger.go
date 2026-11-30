@@ -913,7 +913,7 @@ func (t *compactionTrigger) ShouldDoSingleCompaction(segment *meta.SegmentInfo, 
 
 func (t *compactionTrigger) ShouldRebuildSegmentIndex(segment *meta.SegmentInfo) bool {
 	if t.indexMeta != nil {
-		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
+		indexIDToSegIdxes := t.indexMeta.GetSegmentIndexTasks(segment.CollectionID, segment.ID)
 		for _, idx := range indexIDToSegIdxes {
 			if idx.LegacyRowDomain && !idx.IsDeleted && idx.IndexState == commonpb.IndexState_Finished && idx.HasArtifact() {
 				if t.indexEngineVersionManager != nil && t.indexEngineVersionManager.ResolveScalarIndexVersion() >= 4 {
