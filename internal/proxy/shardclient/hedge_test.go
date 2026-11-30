@@ -808,3 +808,55 @@ func TestHedgeCancellationPreservesSystemError(t *testing.T) {
 		})
 	}
 }
+
+func TestLatencyWeightedRetryBackoffSplit(t *testing.T) {
+	t.Run("single_replica_exponential_backoff", func(t *testing.T) {
+		h := newHedgeHarness(t, 1)
+		h.policy.retryOnReplica = 2
+
+		var timestamps []time.Time
+		err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+			Channel: hedgeTestChannel, Nq: 1,
+			Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+				require.EqualValues(t, 1, node)
+				timestamps = append(timestamps, time.Now())
+				if len(timestamps) < 3 {
+					return merr.ErrChannelNotAvailable
+				}
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, timestamps, 3)
+		firstGap := timestamps[1].Sub(timestamps[0])
+		secondGap := timestamps[2].Sub(timestamps[1])
+		require.GreaterOrEqual(t, firstGap, 180*time.Millisecond)
+		require.GreaterOrEqual(t, secondGap, 360*time.Millisecond)
+	})
+
+	t.Run("multi_replica_fast_failover_then_round_backoff", func(t *testing.T) {
+		h := newHedgeHarness(t, 1, 2)
+		h.policy.retryOnReplica = 1
+
+		var visited []int64
+		var timestamps []time.Time
+		err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+			Channel: hedgeTestChannel, Nq: 1,
+			Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+				visited = append(visited, node)
+				timestamps = append(timestamps, time.Now())
+				if len(visited) < 3 {
+					return merr.ErrChannelNotAvailable
+				}
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, visited, 3)
+		require.NotEqual(t, visited[0], visited[1])
+		failoverGap := timestamps[1].Sub(timestamps[0])
+		roundGap := timestamps[2].Sub(timestamps[1])
+		require.Less(t, failoverGap, 100*time.Millisecond)
+		require.GreaterOrEqual(t, roundGap, 180*time.Millisecond)
+	})
+}

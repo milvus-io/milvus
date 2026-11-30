@@ -304,6 +304,76 @@ func (lb *LBPolicyImpl) selectAfterOverload(ctx context.Context, balancer LBBala
 	return lb.selectCandidate(ctx, balancer, lw, workload, leaders, excluded, false)
 }
 
+const (
+	replicaRecoveryInitialBackoff = 200 * time.Millisecond
+	replicaRecoveryMaxBackoff     = 3 * time.Second
+)
+
+func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
+	for _, node := range leaders {
+		if !excluded.Contain(node.NodeID) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryWithReplicaBackoff uses a short pause when another untried replica can
+// be attempted immediately, and falls back to exponential backoff once a round
+// exhausts all eligible replicas or only one replica exists.
+func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	var lastErr error
+	backoff := replicaRecoveryInitialBackoff
+	for i := 0; i < attempts; i++ {
+		shouldRetry, fastFailover, err := fn()
+		if err == nil {
+			return nil
+		}
+		if !shouldRetry {
+			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
+
+		lastErr = err
+		if i+1 >= attempts {
+			break
+		}
+
+		wait := backoff
+		if fastFailover {
+			wait = latencyWeightedRetryInterval
+		} else {
+			backoff = min(backoff*2, replicaRecoveryMaxBackoff)
+		}
+
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
+			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return lastErr
+		}
+	}
+
+	if lastErr != nil {
+		log.Ctx(ctx).Warn("retry func failed, reach max retry", zap.Int("attempt", attempts), zap.Error(lastErr))
+	}
+	return lastErr
+}
+
 // ExecuteWithRetry will choose a qn to execute the workload, and retry if failed, until reach the max retryTimes.
 func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWorkload) error {
 	log := log.Ctx(ctx).With(
@@ -324,8 +394,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 	// extraUsed tells that the request has had its one extra attempt, see
 	// ChannelWorkload.Hedgeable.
 	extraUsed := false
+	fastFailover := false
 	tryOnce := func() (bool, error) {
 		refused = false
+		fastFailover = false
 		var targetNode NodeInfo
 		var selectedByBalancer bool
 		var err error
@@ -360,6 +432,8 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 					lastErr = err
 					if isOverloadErr(err) {
 						overloadErr, refused = err, true
+					} else if lw != nil && shouldRetry {
+						fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
 					}
 				}
 				return shouldRetry, err
@@ -390,6 +464,9 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			excludeNodes.Insert(targetNode.NodeID)
 
 			lastErr = errors.Wrapf(err, "failed to get delegator %d for channel %s", targetNode.NodeID, workload.Channel)
+			if lw != nil {
+				fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
+			}
 			return true, lastErr
 		}
 
@@ -409,6 +486,8 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			lastErr = errors.Wrapf(err, "failed to search/query delegator %d for channel %s", targetNode.NodeID, workload.Channel)
 			if isOverloadErr(err) {
 				overloadErr, refused = lastErr, true
+			} else if lw != nil {
+				fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
 			}
 			return true, lastErr
 		}
@@ -447,12 +526,14 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 	}
 	// Sweep all shard leaders once, then allow configured request-level retries after every leader has been tried.
 	retryTimes := len(shardLeaders) + max(lb.retryOnReplica, 1)
-	retryOpts := []retry.Option{retry.Attempts(uint(retryTimes))}
 	if lw != nil {
-		// The failed replica is excluded for this request; retry another after a short backoff.
-		retryOpts = append(retryOpts, retry.Sleep(latencyWeightedRetryInterval), retry.MaxSleepTime(latencyWeightedRetryInterval))
+		err = retryWithReplicaBackoff(ctx, retryTimes, func() (bool, bool, error) {
+			again, err := tryExecute()
+			return again, fastFailover, err
+		})
+	} else {
+		err = retry.Handle(ctx, tryExecute, retry.Attempts(uint(retryTimes)))
 	}
-	err = retry.Handle(ctx, tryExecute, retryOpts...)
 	if err != nil {
 		log.Warn("failed to execute",
 			zap.String("channel", workload.Channel),

@@ -37,9 +37,9 @@ const (
 	// statsIdleTimeout how long they are kept without use.
 	statsCleanupInterval = time.Minute
 	statsIdleTimeout     = 10 * time.Minute
-	// latencyWeightedRetryInterval is the initial pause before retrying a
-	// failed attempt on another replica. The retry utility caps subsequent
-	// intervals at twice this value.
+	// latencyWeightedRetryInterval is the pause before failing over a failed
+	// attempt to another untried replica. Once all replicas in a round fail,
+	// retryWithReplicaBackoff falls back to exponential backoff.
 	latencyWeightedRetryInterval = 10 * time.Millisecond
 )
 
