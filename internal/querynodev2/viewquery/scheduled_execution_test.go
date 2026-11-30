@@ -11,7 +11,9 @@ import (
 	"unsafe"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -203,8 +205,13 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		}
 	})
 	t.Run("split native refine across two segments", func(t *testing.T) {
+		execution := metrics.QueryNodeSegmentScheduler.SegmentExecution.WithLabelValues("705", "local_refine").(prometheus.Histogram)
+		var before, after dto.Metric
+		require.NoError(t, execution.Write(&before))
 		result, err := refinedSearch(t)
 		require.NoError(t, err)
+		require.NoError(t, execution.Write(&after))
+		require.Equal(t, before.GetHistogram().GetSampleCount()+2, after.GetHistogram().GetSampleCount())
 		got, want := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
 		require.NoError(t, proto.Unmarshal(result.SlicedBlob, got))
 		require.NoError(t, proto.Unmarshal(baseline[1].SlicedBlob, want))

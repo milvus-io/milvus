@@ -55,7 +55,7 @@ class ReduceHelper {
     virtual void
     PreReduce();
 
-    // Compacts all coarse results and selects the global refine candidates.
+    // Selects candidates across this worker's segments and compacts the results.
     // The caller retains the individual results across scheduler stages.
     bool
     SelectRefineCandidates();

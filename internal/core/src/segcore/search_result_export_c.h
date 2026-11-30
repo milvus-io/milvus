@@ -111,7 +111,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* all_search_count,
                               void* cancellation_source);
 
-// Split prepare across a global selection and one finish call per segment.
+// Select candidates across this worker's segments, then finish each segment.
 typedef enum CSearchPreparePhase {
     SearchPrepareAll,
     SearchSelectRefineCandidates,
