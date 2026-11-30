@@ -1355,10 +1355,12 @@ func (sm *Manager) restoreData(
 			sourceCollectionID,
 			snapshotName,
 			snapshotS3Location,
+			externalSpec,
 			collectionID,
 			jobID,
 			operation,
 			err,
+			publication...,
 		)
 	}
 
@@ -1394,10 +1396,12 @@ func (sm *Manager) restoreData(
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
 	}
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to read snapshot data", mlog.Err(err))
 		if external {
+			mlog.Error(ctx, "failed to read external snapshot data",
+				mlog.String("reason", sanitizeSnapshotExportReason(err, externalSpec)))
 			return handleExternalError("failed to read external snapshot data", err)
 		}
+		mlog.Error(context.TODO(), "failed to read snapshot data", mlog.Err(err))
 		return 0, merr.Wrap(err, "failed to read snapshot data")
 	}
 	actualSnapshotFingerprint := ""
@@ -1417,10 +1421,12 @@ func (sm *Manager) restoreData(
 	// ========== Phase 2: Build partition mapping ==========
 	partitionMapping, err := sm.buildPartitionMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to build partition mapping", mlog.Err(err))
 		if external {
+			mlog.Error(ctx, "failed to build partition mapping",
+				mlog.String("reason", sanitizeSnapshotExportReason(err, externalSpec)))
 			return handleExternalError("partition mapping failed", err)
 		}
+		mlog.Error(context.TODO(), "failed to build partition mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "partition mapping failed")
 	}
 	mlog.Info(context.TODO(), "partition mapping built", mlog.Any("partitionMapping", partitionMapping))
@@ -1428,10 +1434,12 @@ func (sm *Manager) restoreData(
 	// ========== Phase 3: Build channel mapping ==========
 	channelMapping, err := sm.buildChannelMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to build channel mapping", mlog.Err(err))
 		if external {
+			mlog.Error(ctx, "failed to build channel mapping",
+				mlog.String("reason", sanitizeSnapshotExportReason(err, externalSpec)))
 			return handleExternalError("channel mapping failed", err)
 		}
+		mlog.Error(context.TODO(), "failed to build channel mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "channel mapping failed")
 	}
 
@@ -1451,10 +1459,12 @@ func (sm *Manager) restoreData(
 		actualSnapshotFingerprint,
 		publication...,
 	); err != nil {
-		mlog.Error(context.TODO(), "failed to create restore job", mlog.Err(err))
 		if external {
+			mlog.Error(ctx, "failed to create restore job",
+				mlog.String("reason", sanitizeSnapshotExportReason(err, externalSpec)))
 			return handleExternalError("restore job creation failed", err)
 		}
+		mlog.Error(context.TODO(), "failed to create restore job", mlog.Err(err))
 		return 0, merr.Wrap(err, "restore job creation failed")
 	}
 
@@ -1470,16 +1480,20 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	sourceCollectionID int64,
 	snapshotName string,
 	snapshotS3Location string,
+	externalSpec string,
 	collectionID int64,
 	jobID int64,
 	operation string,
 	err error,
+	publication ...*restorePublication,
 ) (int64, error) {
 	wrappedErr := merr.Wrap(err, operation)
 	if !copysegment.IsPermanentSnapshotError(err) {
 		return 0, wrappedErr
 	}
 
+	createsCollection := len(publication) > 0 && publication[0] != nil && publication[0].createsCollection
+	sanitizedReason := sanitizeSnapshotExportReason(wrappedErr, externalSpec)
 	now := uint64(time.Now().UnixNano())
 	failedJob := &copysegment.Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -1492,11 +1506,12 @@ func (sm *Manager) handleExternalRestoreSourceError(
 			SourceCollectionId: sourceCollectionID,
 			External:           true,
 			SnapshotS3Location: snapshotS3Location,
+			CreatesCollection:  createsCollection,
 		},
 		Tr: timerecord.NewTimeRecorder("copy segment job"),
 	}
 	copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed)(failedJob)
-	copysegment.UpdateCopyJobReason(wrappedErr.Error())(failedJob)
+	copysegment.UpdateCopyJobReason(sanitizedReason)(failedJob)
 	if addErr := sm.copySegmentMeta.AddJob(ctx, failedJob); addErr != nil {
 		return 0, merr.Wrap(addErr, "failed to persist failed external restore job")
 	}
@@ -1505,7 +1520,7 @@ func (sm *Manager) handleExternalRestoreSourceError(
 		mlog.FieldJobID(jobID),
 		mlog.Int64("collectionID", collectionID),
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
-		mlog.Err(wrappedErr))
+		mlog.String("reason", sanitizedReason))
 	return jobID, nil
 }
 
