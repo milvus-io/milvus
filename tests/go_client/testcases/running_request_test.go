@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
@@ -58,7 +59,10 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	t.Parallel()
 
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateDefaultMilvusClient(ctx, t)
+	counter := &runningRequestSearchWireCounter{}
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(counter))
+	mc := hp.CreateMilvusClient(ctx, t, cfg)
 
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, mc, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
 	prepare.InsertData(ctx, t, mc, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000))
@@ -136,6 +140,8 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatal("the search did not return within 60s of being canceled")
 	}
+
+	require.EqualValues(t, 1, counter.sent.Load(), "operator-canceled Search must not be retransmitted")
 
 	// Match the Python lifecycle: check List once immediately after error 3002.
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
@@ -233,3 +239,26 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		require.Empty(t, excluded.Requests, test.name)
 	}
 }
+
+type runningRequestSearchWireCounter struct {
+	sent atomic.Int32
+}
+
+type runningRequestSearchWireKey struct{}
+
+func (*runningRequestSearchWireCounter) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	return context.WithValue(ctx, runningRequestSearchWireKey{}, strings.HasSuffix(info.FullMethodName, "/Search"))
+}
+
+func (c *runningRequestSearchWireCounter) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	search, _ := ctx.Value(runningRequestSearchWireKey{}).(bool)
+	if _, sent := event.(*stats.OutHeader); search && sent {
+		c.sent.Add(1)
+	}
+}
+
+func (*runningRequestSearchWireCounter) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (*runningRequestSearchWireCounter) HandleConn(context.Context, stats.ConnStats) {}

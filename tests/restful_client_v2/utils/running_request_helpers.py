@@ -16,11 +16,15 @@ TOPK = 10
 def rest(endpoint, token):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def post(path, payload, timeout=10):
+    def post(path, payload, timeout=10, *, allow_int64=False):
         response = requests.post(
             f"{endpoint.rstrip('/')}/v2/vectordb/{path}",
             data=json.dumps(payload, separators=(",", ":")),
-            headers={"Content-Type": "application/json", **headers},
+            headers={
+                "Content-Type": "application/json",
+                **headers,
+                **({"Accept-Type-Allow-Int64": "true"} if allow_int64 else {}),
+            },
             timeout=timeout,
         )
         assert response.status_code == 200, response.text

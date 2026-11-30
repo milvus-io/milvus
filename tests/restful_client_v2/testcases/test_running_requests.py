@@ -131,3 +131,13 @@ def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_wo
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         assert call.result(timeout=95)["code"] == 3002
     assert all(row["requestId"] != request_id for row in records())
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize(
+    "payload",
+    [{"dbName": 1}, {"user": 1}],
+    ids=["database-type", "user-type"],
+)
+def test_rest_list_rejects_additional_invalid_filter_types(rest, payload):
+    assert rest("requests/running/list", payload)["code"] == 1801
