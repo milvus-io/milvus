@@ -467,6 +467,54 @@ func TestWriterViewReplayedUpAfterLocalDown(t *testing.T) {
 	require.Empty(t, obsolete)
 }
 
+func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	var loads atomic.Int32
+	reader, sub := f.startReader(func(context.Context) error {
+		loads.Add(1)
+		return nil
+	})
+	f.local.OnReady()
+	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateReady)
+	for {
+		report, err := reader.next(f.ctx)
+		require.NoError(t, err)
+		sub.Report(report)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateReady {
+			break
+		}
+	}
+	f.expectReport(qviews.QueryViewStateReady)
+	f.reports = f.push(qviews.QueryViewStateUp)
+	f.expectReport(qviews.QueryViewStateUp)
+	// End the old subscription before it delivers the committed Up to the reader.
+	sub.Close()
+	f.control.Stop()
+	_, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
+	require.Error(t, err)
+
+	persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
+	require.NoError(t, err)
+	desired, err := resource.Resource().QueryViewCatalog().ListQueryViews(f.ctx)
+	require.NoError(t, err)
+	publisher := replica.NewPublisher(nil)
+	defer publisher.Close()
+	promoted := newWriterViewControl(f.ctx, &roWALAdaptorImpl{readViews: reader.handler, follower: reader}, publisher, persisted)
+	defer promoted.Stop()
+	promoted.seed("p", desired)
+
+	// The old writer already acknowledged Coord. No command or vote is replayed.
+	require.Eventually(t, func() bool {
+		lease, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
+		if err != nil {
+			return false
+		}
+		lease.Release()
+		return true
+	}, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, loads.Load())
+}
+
 func TestRecoveredPreparingWaitsBeforeFirstSnapshot(t *testing.T) {
 	f := newReplicaPreparationTest(t)
 	view := proto.CloneOf(f.template)
@@ -503,6 +551,31 @@ func TestRecoveredPreparingWaitsBeforeFirstSnapshot(t *testing.T) {
 		}
 	}
 	t.Fatal("certified recovered Preparing missing from first snapshot")
+}
+
+func TestRecoveredUpRequiresChannelLocalCommit(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	committed := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	pending := proto.CloneOf(f.template)
+	pending.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	foreign := newQueryShutdownTestView("other_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	f.control.seed("p", []*viewpb.QueryViewOfShard{pending, foreign, committed})
+
+	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	got := make(map[qviews.QueryViewKey]viewpb.QueryViewState)
+	for _, signal := range snapshot.QueryViews {
+		key := qviews.QueryViewKey{
+			ShardID:          qviews.FromProtoShardID(signal.View.Shard),
+			QueryViewVersion: qviews.FromProtoQueryViewVersion(signal.View.Version),
+		}
+		got[key] = signal.State
+	}
+	require.Equal(t, map[qviews.QueryViewKey]viewpb.QueryViewState{
+		f.v1:  viewpb.QueryViewState_QueryViewStateUp,
+		f.key: viewpb.QueryViewState_QueryViewStatePreparing,
+	}, got)
 }
 
 func TestDownCancelsPendingAssignmentPublication(t *testing.T) {
