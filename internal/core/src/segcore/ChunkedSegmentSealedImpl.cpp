@@ -8762,28 +8762,8 @@ ChunkedSegmentSealedImpl::ExecuteLoadDiffAsync(
                     diff.load_external_manifest && diff.manifest_updated);
             });
 
-        // Index, field and LOB preparation above satisfies every non-default dependency.
-        auto create_text_indexes = [&](bool defaults_filled) {
-            milvus::monitor::SegmentLoadTiming::SwitchTo(
-                timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
-            for (const auto& [field_id, dependencies] :
-                 diff.text_indexes_to_create) {
-                if (dependencies.requires_default_fill != defaults_filled) {
-                    continue;
-                }
-                CreateTextIndexWithSchema(
-                    field_id, schema_snapshot, op_ctx, committer);
-                RecordTextIndexCreated(segment_load_info, field_id);
-                committer.Commit([&](RuntimeResourceState&,
-                                     PublishedSegmentState& staged_state) {
-                    staged_state.load_info =
-                        std::make_shared<const SegmentLoadInfo>(
-                            segment_load_info);
-                });
-            }
-        };
-        create_text_indexes(false);
-
+        // Index, field and LOB preparation above satisfies every non-default
+        // dependency; defaults are filled before every Text build runs.
         milvus::monitor::SegmentLoadTiming::SwitchTo(
             timing, milvus::monitor::SegmentLoadPhase::DefaultFields);
         CheckCancellation(
@@ -8794,7 +8774,19 @@ ChunkedSegmentSealedImpl::ExecuteLoadDiffAsync(
                                    schema_snapshot,
                                    committer);
         }
-        create_text_indexes(true);
+
+        milvus::monitor::SegmentLoadTiming::SwitchTo(
+            timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
+        for (const auto field_id : diff.text_indexes_to_create) {
+            CreateTextIndexWithSchema(
+                field_id, schema_snapshot, op_ctx, committer);
+            RecordTextIndexCreated(segment_load_info, field_id);
+            committer.Commit([&](RuntimeResourceState&,
+                                 PublishedSegmentState& staged_state) {
+                staged_state.load_info =
+                    std::make_shared<const SegmentLoadInfo>(segment_load_info);
+            });
+        }
         milvus::monitor::SegmentLoadTiming::SwitchTo(
             timing, milvus::monitor::SegmentLoadPhase::Finalize);
         FinalizeLoadDiffForReopen(
@@ -9745,32 +9737,6 @@ ChunkedSegmentSealedImpl::InitTextLobPaths(
                      lob_path);
         }
     });
-}
-
-void
-ChunkedSegmentSealedImpl::LoadColumnGroups(
-    const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& eager_cg_field_ids,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& lazy_cg_field_ids,
-    const std::vector<VortexColumnGroupLocalFormat>& local_formats,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot,
-    milvus::OpContext* op_ctx,
-    bool is_replace,
-    StagedStateCommitter& committer) {
-    folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({}, segment_load_info.GetPriority()),
-        LoadColumnGroupsAsync(column_groups,
-                              properties,
-                              eager_cg_field_ids,
-                              lazy_cg_field_ids,
-                              local_formats,
-                              segment_load_info,
-                              schema_snapshot,
-                              op_ctx,
-                              is_replace,
-                              committer)));
 }
 
 folly::coro::Task<void>

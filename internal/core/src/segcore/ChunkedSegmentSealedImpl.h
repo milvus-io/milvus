@@ -90,6 +90,9 @@
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
+#ifdef MILVUS_UNIT_TEST
+#include "storage/AsyncLoadExecutor.h"
+#endif
 
 namespace milvus::monitor {
 class SegmentLoadTiming;
@@ -2125,23 +2128,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     SynthesizeExternalSystemFields(RuntimeResourceState* runtime);
 
-    // Loads eager and lazy column group projections in one parallel batch.
-    void
-    LoadColumnGroups(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        const std::vector<std::pair<int, std::vector<FieldId>>>&
-            eager_cg_field_ids,
-        const std::vector<std::pair<int, std::vector<FieldId>>>&
-            lazy_cg_field_ids,
-        const std::vector<VortexColumnGroupLocalFormat>& local_formats,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        milvus::OpContext* op_ctx,
-        bool is_replace,
-        StagedStateCommitter& committer);
-
     // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
     folly::coro::Task<void>
     LoadColumnGroupsAsync(
@@ -2640,17 +2626,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         NormalizePublishedState(*staged);
 
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        LoadColumnGroups(column_groups,
-                         properties,
-                         eager_cg_field_ids,
-                         lazy_cg_field_ids,
-                         ResolveVortexColumnGroupLocalFormats(column_groups,
-                                                              schema_snapshot),
-                         segment_load_info,
-                         schema_snapshot,
-                         op_ctx,
-                         false,
-                         committer);
+        folly::coro::blockingWait(folly::coro::co_withExecutor(
+            storage::ResolveAsyncLoadExecutor({},
+                                              segment_load_info.GetPriority()),
+            LoadColumnGroupsAsync(column_groups,
+                                  properties,
+                                  eager_cg_field_ids,
+                                  lazy_cg_field_ids,
+                                  ResolveVortexColumnGroupLocalFormats(
+                                      column_groups, schema_snapshot),
+                                  segment_load_info,
+                                  schema_snapshot,
+                                  op_ctx,
+                                  false,
+                                  committer)));
 
         BuildInterimIndexes(
             interim_indexes, schema_snapshot, op_ctx, committer);

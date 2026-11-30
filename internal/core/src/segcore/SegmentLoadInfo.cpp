@@ -958,17 +958,7 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             created_text_indexes_.end()) {
             continue;
         }
-        diff.text_indexes_to_create.emplace(field_id,
-                                            TextIndexBuildDependencies{});
-    }
-    if (diff.text_indexes_to_create.empty()) {
-        return;
-    }
-    for (const auto field_id : diff.fields_to_fill_default) {
-        if (auto it = diff.text_indexes_to_create.find(field_id);
-            it != diff.text_indexes_to_create.end()) {
-            it->second.requires_default_fill = true;
-        }
+        diff.text_indexes_to_create.insert(field_id);
     }
 }
 

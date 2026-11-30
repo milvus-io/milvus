@@ -2041,8 +2041,7 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToCreate) {
     LoadDiff diff;
     EXPECT_FALSE(diff.HasChanges());
 
-    diff.text_indexes_to_create.emplace(FieldId(102),
-                                        TextIndexBuildDependencies{});
+    diff.text_indexes_to_create.insert(FieldId(102));
     EXPECT_TRUE(diff.HasChanges());
 }
 
@@ -2051,8 +2050,7 @@ TEST_F(SegmentLoadInfoTest, LoadDiffToStringIncludesTextIndexes) {
     LoadDiff diff;
     diff.text_indexes_to_load[FieldId(101)] =
         std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
-    diff.text_indexes_to_create.emplace(FieldId(102),
-                                        TextIndexBuildDependencies{});
+    diff.text_indexes_to_create.insert(FieldId(102));
 
     std::string str = diff.ToString();
     EXPECT_TRUE(str.find("text_indexes_to_load") != std::string::npos);
@@ -4777,11 +4775,12 @@ TEST_F(SegmentLoadInfoTest, TextBuildPlansDefaultFillDependency) {
     SegmentLoadInfo defaults(proto, fields);
     auto diff = defaults.GetLoadDiff(fields);
     ASSERT_EQ(diff.text_indexes_to_create.size(), 1);
-    EXPECT_TRUE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(std::count(diff.fields_to_fill_default.begin(),
+                         diff.fields_to_fill_default.end(),
+                         text_field),
+              1);
     diff = defaults.GetLoadDiff(fields, ExistingSnapshot(fields, {text_field}));
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(text_field), 1);
     EXPECT_EQ(std::count(diff.fields_to_fill_default.begin(),
                          diff.fields_to_fill_default.end(),
                          text_field),
@@ -4792,12 +4791,14 @@ TEST_F(SegmentLoadInfoTest, TextBuildPlansDefaultFillDependency) {
     raw->add_binlogs()->set_log_path("text-binlog");
     SegmentLoadInfo current(proto, fields);
     diff = current.GetLoadDiff(fields);
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(text_field), 1);
+    EXPECT_EQ(std::count(diff.fields_to_fill_default.begin(),
+                         diff.fields_to_fill_default.end(),
+                         text_field),
+              0);
     SegmentLoadInfo unchanged(proto, fields);
     diff = current.ComputeDiff(unchanged, fields);
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(text_field), 1);
 
     auto* index = proto.add_index_infos();
     index->set_fieldid(text_field.get());
@@ -4808,14 +4809,12 @@ TEST_F(SegmentLoadInfoTest, TextBuildPlansDefaultFillDependency) {
     param->set_value(milvus::index::INVERTED_INDEX_TYPE);
     SegmentLoadInfo indexed(proto, fields);
     diff = current.ComputeDiff(indexed, fields);
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(text_field), 1);
     proto.mutable_binlog_paths(1)->mutable_binlogs(0)->set_log_path(
         "new-text-binlog");
     SegmentLoadInfo replaced(proto, fields);
     diff = current.ComputeDiff(replaced, fields);
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(text_field).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(text_field), 1);
 }
 
 TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForLazyManifestColumn) {
@@ -4827,8 +4826,11 @@ TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForLazyManifestColumn) {
         MakeExternalColumnGroups({{{"102"}, {"text.parquet"}}}));
     const auto diff = info.GetLoadDiff(fields);
     ASSERT_EQ(diff.column_groups_to_lazyload.size(), 1);
-    EXPECT_FALSE(
-        diff.text_indexes_to_create.at(FieldId(102)).requires_default_fill);
+    EXPECT_EQ(diff.text_indexes_to_create.count(FieldId(102)), 1);
+    EXPECT_EQ(std::count(diff.fields_to_fill_default.begin(),
+                         diff.fields_to_fill_default.end(),
+                         FieldId(102)),
+              0);
 }
 
 TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForExternalColumns) {
@@ -4839,20 +4841,25 @@ TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForExternalColumns) {
     SegmentLoadInfo current(MakeManifestProto("/manifest/v1"), fields);
     current.SetColumnGroupsForTesting(groups);
     const auto text_field = FieldId(102);
-    EXPECT_FALSE(current.GetLoadDiff(fields)
-                     .text_indexes_to_create.at(text_field)
-                     .requires_default_fill);
-    EXPECT_FALSE(
+    EXPECT_EQ(
+        current.GetLoadDiff(fields).text_indexes_to_create.count(text_field),
+        1);
+    EXPECT_EQ(
+        std::count(current.GetLoadDiff(fields).fields_to_fill_default.begin(),
+                   current.GetLoadDiff(fields).fields_to_fill_default.end(),
+                   text_field),
+        0);
+    EXPECT_EQ(
         current.GetLoadDiff(fields, ExistingSnapshot(fields, {text_field}))
-            .text_indexes_to_create.at(text_field)
-            .requires_default_fill);
+            .text_indexes_to_create.count(text_field),
+        1);
     SegmentLoadInfo target(MakeManifestProto("/manifest/v2"), fields);
     target.SetColumnGroupsForTesting(groups);
-    EXPECT_FALSE(
+    EXPECT_EQ(
         current
             .ComputeDiff(target, fields, ExistingSnapshot(fields, {text_field}))
-            .text_indexes_to_create.at(text_field)
-            .requires_default_fill);
+            .text_indexes_to_create.count(text_field),
+        1);
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {

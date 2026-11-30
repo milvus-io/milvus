@@ -44,12 +44,6 @@ namespace milvus::segcore {
 
 struct PublishedSegmentState;
 
-// All field/index preparation is joined before Text builds; only defaults
-// require an additional ordering dependency.
-struct TextIndexBuildDependencies {
-    bool requires_default_fill{false};
-};
-
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -135,9 +129,9 @@ struct LoadDiff {
     // JSON stats that need to be dropped
     std::unordered_set<FieldId> json_stats_to_drop;
 
-    // Text builds and their field-data/index preparation dependencies.
-    std::unordered_map<FieldId, TextIndexBuildDependencies>
-        text_indexes_to_create;
+    // Text builds scheduled from raw data. Defaults for any field here (and
+    // other fields) are filled before these builds run.
+    std::unordered_set<FieldId> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
     // (their column names are parquet field names, not numeric field IDs)
@@ -390,12 +384,11 @@ struct LoadDiff {
         // text_indexes_to_create
         oss << "text_indexes_to_create=[";
         first = true;
-        for (const auto& [field_id, dependencies] : text_indexes_to_create) {
+        for (const auto& field_id : text_indexes_to_create) {
             if (!first)
                 oss << ", ";
             first = false;
-            oss << field_id.get() << "(requires_default_fill="
-                << dependencies.requires_default_fill << ")";
+            oss << field_id.get();
         }
         oss << "], ";
 
