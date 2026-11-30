@@ -52,7 +52,8 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 	}()
 
 	// Keep the read bound and its final check consistent across the unlocked I/O.
-	maxFileSize := Params.CommonCfg.FileResourceMaxFileSize.GetAsSize()
+	// One extra byte distinguishes a complete read from truncation.
+	maxFileSize := min(Params.CommonCfg.FileResourceMaxFileSize.GetAsSize(), int64(math.MaxInt64-1))
 	var size int64
 	sizeChecked := false
 	for {
@@ -83,9 +84,6 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 				}
 				if maxFileSize > 0 {
 					if size >= 0 && size <= maxFileSize {
-						if maxFileSize == math.MaxInt64 {
-							return merr.WrapErrServiceInternalMsg("file resource read limit is too large")
-						}
 						reader, readErr := source.Reader(ctx, req.GetPath())
 						if readErr != nil {
 							return readErr

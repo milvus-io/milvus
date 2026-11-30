@@ -243,6 +243,10 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
+	return validateFieldDataType(schema.GetFields())
+}
+
+func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, schema *schemapb.CollectionSchema) error {
 	fileResourceIds, err := t.validateSchemaAnalyzerFileResources(ctx, schema)
 	if err != nil {
 		return err
@@ -258,7 +262,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		t.heldFileResourceIds = schema.FileResourceIds
 	}
 
-	return validateFieldDataType(schema.GetFields())
+	return nil
 }
 
 func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *schemapb.CollectionSchema) ([]int64, error) {
@@ -785,7 +789,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	return t.validateIfCollectionExists(ctx)
+	if err := t.validateIfCollectionExists(ctx); err != nil {
+		return err
+	}
+	return t.admitCollectionAnalyzers(ctx, t.body.CollectionSchema)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
@@ -799,6 +806,10 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
+		// Compare legacy spellings and pinned paths without reopening an admitted file.
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, existedCollInfo.ToCollectionSchemaPB()); err != nil {
+			return err
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
 		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())

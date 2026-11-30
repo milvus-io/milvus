@@ -2455,6 +2455,10 @@ func TestAnalyzerAdmissionOnlyValidatesChangedDefinitions(t *testing.T) {
 		return nil, merr.WrapErrParameterInvalidMsg("outside current policy")
 	})
 	schema := proto.Clone(coll.ToCollectionSchemaPB()).(*schemapb.CollectionSchema)
+	// An old, dormant field could contain invalid routing and can still be dropped.
+	coll.Fields = append(coll.Fields, &model.Field{Name: "obsolete", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: "enable_analyzer", Value: "true"}, {Key: "multi_analyzer_params", Value: `{}`},
+	}})
 	_, err := core.validateChangedAnalyzers(context.Background(), coll, schema)
 	require.NoError(t, err)
 	require.Zero(t, calls)

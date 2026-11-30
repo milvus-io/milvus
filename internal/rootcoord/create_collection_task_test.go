@@ -1600,7 +1600,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		}
 
 		err = task.prepareSchema(context.TODO())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.NoError(t, task.admitCollectionAnalyzers(context.TODO(), schema))
 	})
 
 	t.Run("normal with file resource observer", func(t *testing.T) {
@@ -1661,7 +1662,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 
 		task.fileResourceObserver = fileResourceObserver
 		err = task.prepareSchema(context.TODO())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.NoError(t, task.admitCollectionAnalyzers(context.TODO(), schema))
 
 		assert.Equal(t, []int64{1, 2, 3}, task.body.CollectionSchema.FileResourceIds)
 	})
@@ -2117,7 +2119,7 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 	}, nil)
 	meta.EXPECT().GetGeneralCount(mock.Anything).Return(0)
 	meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
-	meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
+	lookup := meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
 
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNum.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNum.Key)
@@ -2191,7 +2193,22 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 		assert.Error(t, err)
 		task.Req.ShardsNum = common.DefaultShardsNum
 		err = task.Prepare(context.Background())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+
+		// An identical retry of a pre-upgrade collection keeps its relative TLS path.
+		field := &schemapb.FieldSchema{Name: field1, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: "max_length", Value: "100"},
+			{Key: "enable_analyzer", Value: "true"},
+			{Key: "analyzer_params", Value: `{"tokenizer":{"type":"grpc","endpoint":"https://localhost:443","tls":{"ca_cert":"legacy-ca.pem"}}}`},
+		}}
+		task.body.CollectionSchema.Fields[0].DataType = field.DataType
+		task.body.CollectionSchema.Fields[0].TypeParams = field.TypeParams
+		stored := newCollectionModel(task.header, task.body, 0)
+		lookup.Return(stored, nil)
+		task.body = &message.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{
+			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
+		}}
+		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
 	})
 }
 

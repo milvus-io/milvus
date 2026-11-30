@@ -139,20 +139,26 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 
 func (c *Core) validateChangedAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
 	previous := coll.ToCollectionSchemaPB()
-	if err := resolveSchemaAnalyzerPaths(schema, previous); err != nil {
-		return nil, err
+	// Historical fields could contain ignored, invalid options. Their removal or repair
+	// must remain possible, but none of their entries can exempt a new definition.
+	admitted := &schemapb.CollectionSchema{Functions: previous.GetFunctions()}
+	old := make(map[[2]string]string)
+	for _, field := range previous.GetFields() {
+		var infos []*querypb.AnalyzerInfo
+		if validateAnalyzer(previous, field, &infos) != nil || len(infos) == 0 {
+			continue
+		}
+		admitted.Fields = append(admitted.Fields, field)
+		for _, info := range infos {
+			old[[2]string{info.Field, info.Name}] = info.Params
+		}
 	}
-	oldInfos, err := collectAnalyzerInfos(previous)
-	if err != nil {
+	if err := resolveSchemaAnalyzerPaths(schema, admitted); err != nil {
 		return nil, err
 	}
 	infos, err := collectAnalyzerInfos(schema)
 	if err != nil {
 		return nil, err
-	}
-	old := make(map[[2]string]string, len(oldInfos))
-	for _, info := range oldInfos {
-		old[[2]string{info.Field, info.Name}] = info.Params
 	}
 	changed := make([]*querypb.AnalyzerInfo, 0, len(infos))
 	var retained []string
