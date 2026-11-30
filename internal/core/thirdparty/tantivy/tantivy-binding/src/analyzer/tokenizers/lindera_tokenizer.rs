@@ -19,8 +19,7 @@ use lindera_dictionary::viterbi::Lattice;
 
 use crate::analyzer::dict::lindera::load_dictionary_from_kind;
 use crate::analyzer::options::{
-    get_lindera_download_url, get_options, get_resource_path, read_resource_file,
-    with_resource_file, FileResourcePathHelper, DEFAULT_DICT_PATH_KEY,
+    get_lindera_download_url, get_options, FileResourcePathHelper, DEFAULT_DICT_PATH_KEY,
 };
 use crate::error::{Result, TantivyBindingError};
 use serde_json as json;
@@ -365,7 +364,7 @@ fn fetch_lindera_user_dict(
         None => return Ok(None),
     };
 
-    let path = get_resource_path(helper, v, "lindera user dict file")?;
+    let path = helper.get_resource_path(v, "lindera user dict file")?;
     let ext = path.extension().and_then(|e| e.to_str());
     if !matches!(ext, Some("csv") | Some("bin")) {
         return Err(TantivyBindingError::InvalidArgument(
@@ -379,14 +378,14 @@ fn fetch_lindera_user_dict(
         Some("csv") => {
             // The CSV parser needs a path; never reopen the caller's file.
             let mut snapshot = tempfile::NamedTempFile::new()?;
-            with_resource_file(helper, v, "lindera user dict file", |mut reader| {
+            helper.with_resource_file(v, "lindera user dict file", |mut reader| {
                 std::io::copy(&mut reader, &mut snapshot)?;
                 Ok(())
             })?;
             load_user_dictionary_from_csv(kind.clone(), snapshot.path())
         }
         _ => {
-            let bytes = read_resource_file(helper, v, "lindera user dict file")?;
+            let bytes = helper.read_resource_file(v, "lindera user dict file")?;
             UserDictionary::load(&bytes)
         }
     }

@@ -227,16 +227,26 @@ impl FileResourcePathHelper {
         }
     }
 
-    pub fn from_json(value: &json::Value) -> Result<Self> {
-        let info = ResourceInfo::from_json(value)?;
-        let builder: Arc<dyn FileResourcePathBuilder> = Arc::new(info);
-        Ok(Self {
-            builder,
-            ids: HashSet::new(),
-            enforce_file_access: true,
-            #[cfg(test)]
-            test_root: None,
-        })
+    // Runtime options belong to this helper, never to the shared resource provider.
+    pub fn from_json(extra_info: &str) -> Result<Self> {
+        let extra: json::Map<String, json::Value> = if extra_info.is_empty() {
+            json::Map::new()
+        } else {
+            json::from_str(extra_info).map_err(TantivyBindingError::JsonError)?
+        };
+        let check_file_access = extra
+            .get("check_file_access")
+            .and_then(json::Value::as_bool)
+            == Some(true);
+        let builder = if extra.contains_key(RESOURCE_MAP_KEY) {
+            Arc::new(ResourceInfo::from_json(&json::Value::Object(extra))?)
+                as Arc<dyn FileResourcePathBuilder>
+        } else {
+            super::runtime_option::get_global_resource_info()
+        };
+        let mut helper = Self::new(builder);
+        helper.enforce_file_access = check_file_access;
+        Ok(helper)
     }
 
     pub fn get_resource_file_path(

@@ -2,7 +2,7 @@ use serde_json as json;
 use std::collections::HashMap;
 use tantivy::tokenizer::*;
 
-use super::options::{get_global_file_resource_helper, FileResourcePathHelper};
+use super::options::FileResourcePathHelper;
 use super::{
     build_in_analyzer::*,
     char_filter::{build_char_filters, OffsetMappingMode},
@@ -204,27 +204,6 @@ pub fn create_analyzer_by_json(
     builder.build()
 }
 
-// Extra info carries server-owned runtime options, independently of resource bindings.
-fn create_helper(extra_info: &str) -> Result<FileResourcePathHelper> {
-    let extra: json::Map<String, json::Value> = if extra_info.is_empty() {
-        json::Map::new()
-    } else {
-        json::from_str(extra_info).map_err(TantivyBindingError::JsonError)?
-    };
-    let check_file_access = extra
-        .get("check_file_access")
-        .and_then(json::Value::as_bool)
-        == Some(true);
-    let mut helper = if extra.contains_key("resource_map") {
-        FileResourcePathHelper::from_json(&json::Value::Object(extra))?
-    } else {
-        get_global_file_resource_helper()
-    };
-    // Persisted definitions remain usable after operator policy changes.
-    helper.enforce_file_access = check_file_access;
-    Ok(helper)
-}
-
 pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     if params.len() == 0 {
         return Ok(standard_analyzer(vec![]));
@@ -233,7 +212,7 @@ pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info)?;
     create_analyzer_by_json(json_params, &mut helper)
 }
 
@@ -246,7 +225,7 @@ pub fn validate_analyzer(params: &str, extra_info: &str) -> Result<Vec<i64>> {
         TantivyBindingError::InvalidArgument(format!("invalid analyzer parameters: {}", e))
     })?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info)?;
     helper.enforce_file_access = true;
     create_analyzer_by_json(json_params, &mut helper)?;
     Ok(helper.get_resource_ids())

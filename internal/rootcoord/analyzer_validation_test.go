@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -204,4 +206,27 @@ func TestAnalyzerAdmissionOnlyExemptsStoredSnapshots(t *testing.T) {
 	task.restoreAnalyzerDefinitions = false
 	require.Error(t, task.validateSchema(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)))
 	require.Equal(t, 1, calls)
+}
+
+func TestResolveLocalPaths(t *testing.T) {
+	params := `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"ca.pem","client_cert":"/old/client.pem","client_key":"key.pem"}}}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"nested/stop.txt"}}],"large_integer":9007199254740993}`
+	resolved, err := analyzer.ResolveLocalPaths(params, "/dictionary", "/credentials")
+	require.NoError(t, err)
+	require.Contains(t, resolved, `"path":"/dictionary/nested/stop.txt"`)
+	require.Contains(t, resolved, `"ca_cert":"/credentials/ca.pem"`)
+	require.Contains(t, resolved, `"client_cert":"/old/client.pem"`)
+	require.Contains(t, resolved, `"client_key":"/credentials/key.pem"`)
+	require.Contains(t, resolved, `9007199254740993`)
+	again, err := analyzer.ResolveLocalPaths(resolved, "/new-dictionary", "/new-credentials")
+	require.NoError(t, err)
+	require.JSONEq(t, resolved, again)
+	_, err = analyzer.ResolveLocalPaths(`{"filter":[{"stop_words_file":{"type":"local","path":"../secret"}}]}`, "/dictionary", "/credentials")
+	require.Error(t, err)
+}
+
+func TestResolveLocalPathsPreservesNestedUnchangedInput(t *testing.T) {
+	params := strings.Repeat(`{"unused":`, 512) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat("}", 512)
+	resolved, err := analyzer.ResolveLocalPaths(params, "/dictionary", "/credentials")
+	require.NoError(t, err)
+	require.Equal(t, params, resolved)
 }

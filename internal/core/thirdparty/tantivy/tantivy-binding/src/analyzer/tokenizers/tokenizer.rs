@@ -77,7 +77,7 @@ pub fn grpc_builder(
             "grpc tokenizer must be customized"
         )));
     }
-    let tokenizer = GrpcTokenizer::from_json(params.unwrap(), helper.enforce_file_access)?;
+    let tokenizer = GrpcTokenizer::from_json(params.unwrap(), helper)?;
     Ok(TextAnalyzer::builder(tokenizer).dynamic())
 }
 

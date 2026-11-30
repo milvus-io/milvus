@@ -6,7 +6,7 @@ use std::io::BufReader;
 use std::sync::Arc;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 
-use crate::analyzer::options::{with_resource_file, FileResourcePathHelper};
+use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 
 lazy_static! {
@@ -175,21 +175,14 @@ impl JiebaTokenizer {
         }
 
         if let Some(file_params) = params.get("extra_dict_file") {
-            with_resource_file(
-                helper,
-                file_params,
-                "jieba extra dict file",
-                |mut reader| {
-                    tokenizer.load_dict(&mut reader).map_err(|err| match err {
-                        jieba_rs::Error::Io(err) => TantivyBindingError::IOError(err),
-                        jieba_rs::Error::InvalidDictEntry(_) => {
-                            TantivyBindingError::InvalidArgument(
-                                "jieba dictionary contains an invalid entry".into(),
-                            )
-                        }
-                    })
-                },
-            )?;
+            helper.with_resource_file(file_params, "jieba extra dict file", |mut reader| {
+                tokenizer.load_dict(&mut reader).map_err(|err| match err {
+                    jieba_rs::Error::Io(err) => TantivyBindingError::IOError(err),
+                    jieba_rs::Error::InvalidDictEntry(_) => TantivyBindingError::InvalidArgument(
+                        "jieba dictionary contains an invalid entry".into(),
+                    ),
+                })
+            })?;
         }
 
         let mode = get_jieba_mode(params)?;
