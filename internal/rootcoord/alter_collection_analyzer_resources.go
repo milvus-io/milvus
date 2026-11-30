@@ -19,7 +19,6 @@ package rootcoord
 import (
 	"bytes"
 	"context"
-	"slices"
 	"strconv"
 
 	"github.com/samber/lo"
@@ -127,7 +126,7 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 
 func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema) error {
 	enabled := typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()
-	if !enabled && !isAnalyzerFunctionInput(schema, field, schemapb.FunctionType_MinHash) {
+	if !enabled && !typeutil.IsMinHashFunctionInputField(schema, field) {
 		return nil
 	}
 	cfg := paramtable.Get()
@@ -139,7 +138,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 	}
 	named := usesNamedAnalyzers(schema, field)
 	var oldParams map[string]string
-	if old != nil && named == usesNamedAnalyzers(previous, old) && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || isAnalyzerFunctionInput(previous, old, schemapb.FunctionType_MinHash)) {
+	if old != nil && named == usesNamedAnalyzers(previous, old) && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || typeutil.IsMinHashFunctionInputField(previous, old)) {
 		oldParams = common.KeyValuePairs(old.GetTypeParams()).ToMap()
 	}
 	for _, kv := range field.GetTypeParams() {
@@ -190,7 +189,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 // Named analyzers are selected only by a BM25 runner. Ordinary field analysis uses the scalar.
 func usesNamedAnalyzers(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
 	_, configured := typeutil.CreateFieldSchemaHelper(field).GetMultiAnalyzerParams()
-	return configured && isAnalyzerFunctionInput(schema, field, schemapb.FunctionType_BM25)
+	return configured && typeutil.IsBm25FunctionInputField(schema, field)
 }
 
 func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
@@ -244,16 +243,4 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 		}
 	}
 	return c.validateAnalyzerInfos(ctx, changed, retained, bindings)
-}
-
-// Admission precedes ID assignment, so supplied IDs cannot hide a named input.
-func isAnalyzerFunctionInput(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, kind schemapb.FunctionType) bool {
-	for _, fn := range schema.GetFunctions() {
-		if fn.GetType() == kind &&
-			(slices.Contains(fn.GetInputFieldNames(), field.GetName()) ||
-				(field.GetFieldID() != 0 && slices.Contains(fn.GetInputFieldIds(), field.GetFieldID()))) {
-			return true
-		}
-	}
-	return false
 }

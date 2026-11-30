@@ -201,6 +201,10 @@ func TestMinHashAnalyzerAdmissionWithoutEnableAnalyzer(t *testing.T) {
 	})
 	core := &Core{}
 	_, err := core.validateSchemaAnalyzerFileResources(context.Background(), schema)
+	require.NoError(t, err)
+	require.Zero(t, calls)
+	require.NoError(t, (&createCollectionTask{}).assignFieldAndFunctionID(schema))
+	_, err = core.validateSchemaAnalyzerFileResources(context.Background(), schema)
 	require.Error(t, err)
 	require.Equal(t, 1, calls)
 	// Adding a MinHash function makes a previously unused definition subject to admission.

@@ -992,12 +992,12 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.Ana
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
 	matchEnabled := typeutil.IsTextMatchEnabled(fieldSchema)
-	bm25 := isAnalyzerFunctionInput(collSchema, fieldSchema, schemapb.FunctionType_BM25)
+	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
 	active := matchEnabled || bm25
 	if active && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
-	if !h.EnableAnalyzer() && !isAnalyzerFunctionInput(collSchema, fieldSchema, schemapb.FunctionType_MinHash) {
+	if !h.EnableAnalyzer() && !typeutil.IsMinHashFunctionInputField(collSchema, fieldSchema) {
 		return nil
 	}
 
