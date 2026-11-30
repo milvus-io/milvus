@@ -385,8 +385,7 @@ func TestExecuteDQLLimitsConfig(t *testing.T) {
 		item     *ParamItem
 		fallback int64
 	}{
-		{&params.ExecuteDQLMaxBatchSize, 256},
-		{&params.ExecuteDQLMaxResultBytes, 64 * 1024 * 1024},
+		{&params.ExecuteDQLMaxTaskNum, 64},
 	} {
 		t.Run(tc.item.Key, func(t *testing.T) {
 			require.Equal(t, tc.fallback, tc.item.GetAsInt64())
@@ -398,6 +397,9 @@ func TestExecuteDQLLimitsConfig(t *testing.T) {
 			}
 		})
 	}
+	require.EqualValues(t, 16, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
+	require.NoError(t, base.Save(params.ExecuteDQLMaxConcurrencyPerTask.Key, "3"))
+	require.EqualValues(t, 3, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
 }
 
 func TestMembershipFilterConfig(t *testing.T) {

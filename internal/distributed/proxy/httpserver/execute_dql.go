@@ -322,11 +322,13 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 			return nil, err
 		}
 	}
-	if err := h.checkExecuteDQLQuota(ctx, req); err != nil {
-		return nil, err
-	}
-	response, err := proxy.HookInterceptor(ctx, req, username, searchMethod, func(ctx context.Context, req any) (any, error) {
-		return forwardRESTProxy(ctx, req, token, searchMethod, func(ctx context.Context, req any) (any, error) {
+	response, err := proxy.HookInterceptor(ctx, req, username, searchMethod, func(reqCtx context.Context, req any) (any, error) {
+		if err := h.checkExecuteDQLQuota(reqCtx, req.(*milvuspb.SearchRequest)); err != nil {
+			// After must see the native failure status to release resources
+			// allocated by Before, including on attempts that will be retried.
+			return &milvuspb.SearchResults{Status: merr.Status(err)}, nil
+		}
+		return forwardRESTProxy(reqCtx, req, token, searchMethod, func(ctx context.Context, req any) (any, error) {
 			return h.proxy.Search(ctx, req.(*milvuspb.SearchRequest))
 		})
 	})

@@ -86,9 +86,12 @@ func (node *Proxy) CheckExecuteDQLAdmission() error {
 
 // CheckExecuteDQLBatchSize bounds item preparation on both transports.
 func CheckExecuteDQLBatchSize(count int) error {
-	limit := paramtable.Get().ProxyCfg.ExecuteDQLMaxBatchSize.GetAsInt64()
+	limit := paramtable.Get().ProxyCfg.MaxTaskNum.GetAsInt64()
+	if limit <= 0 {
+		limit = 1024
+	}
 	if int64(count) > limit {
-		return merr.Wrapf(merr.ErrParameterTooLarge, "ExecuteDQL item count %d exceeds proxy.executeDQL.maxBatchSize %d", count, limit)
+		return merr.Wrapf(merr.ErrParameterTooLarge, "ExecuteDQL item count %d exceeds proxy.maxTaskNum %d", count, limit)
 	}
 	return nil
 }
@@ -119,7 +122,11 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 	if s == nil || execute == nil {
 		return nil, merr.WrapErrServiceInternalMsg("ExecuteDQL scheduler or Search entry is unavailable")
 	}
-	maxResultBytes := uint64(paramtable.Get().ProxyCfg.ExecuteDQLMaxResultBytes.GetAsInt64())
+	limit := paramtable.Get().ProxyGrpcServerCfg.ServerMaxSendSize.GetAsInt64()
+	if limit <= 0 {
+		limit = paramtable.DefaultServerMaxSendSize
+	}
+	maxResultBytes := uint64(limit)
 	if executeDQLSuccessStatusBytes > maxResultBytes {
 		return nil, executeDQLResultLimitError(maxResultBytes, executeDQLSuccessStatusBytes, false)
 	}
@@ -239,7 +246,9 @@ func (b *ExecuteDQLTask) PreExecute(ctx context.Context) error {
 	if requested == 0 {
 		requested = defaultExecuteDQLConcurrency
 	}
-	limit := max(1, paramtable.Get().ProxyCfg.ExecuteDQLMaxConcurrency.GetAsUint64())
+	maxPerTask := max(uint64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxConcurrencyPerTask.GetAsUint64())
+	maxTasks := max(uint64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxTaskNum.GetAsUint64())
+	limit := min(maxPerTask, maxTasks)
 	b.concurrency = int(min(uint64(requested), limit, uint64(len(b.items))))
 	return nil
 }
@@ -285,7 +294,7 @@ func executeDQLResultSize(result *milvuspb.DQLResult) uint64 {
 }
 
 func executeDQLResultLimitError(limit, observed uint64, singleItem bool) error {
-	message := "ExecuteDQL response has at least %d bytes, exceeding proxy.executeDQL.maxResultBytes (%d bytes)"
+	message := "ExecuteDQL response has at least %d bytes, exceeding proxy.grpc.serverMaxSendSize (%d bytes)"
 	if singleItem {
 		message += ". One Search result exceeds the batch limit. Reduce nq, topK, or outputFields"
 	}

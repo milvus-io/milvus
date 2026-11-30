@@ -171,6 +171,10 @@ func recordExecuteDQL(t *testing.T, handler http.Handler, payload io.Reader, req
 }
 
 func TestExecuteDQLRESTRejectsBatchLimits(t *testing.T) {
+	params := paramtable.Get()
+	batchKey, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	require.NoError(t, params.Save(batchKey, "2"))
+	t.Cleanup(func() { require.NoError(t, params.Save(batchKey, previous)) })
 	result := successfulSearchResult()
 	var prepared, executed int
 	p := newExecuteDQLHTTPProxy(t, func(context.Context, string) { prepared++ }, func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
@@ -191,18 +195,17 @@ func TestExecuteDQLRESTRejectsBatchLimits(t *testing.T) {
 		require.Contains(t, string(body["message"]), setting)
 	}
 	// Reject the size before trying to parse the unrecognized last item.
-	post(`{"requests":[`+strings.Repeat(readySearch+",", 256)+`null]}`, "maxBatchSize")
+	post(`{"requests":[`+strings.Repeat(readySearch+",", 2)+`null]}`, "proxy.maxTaskNum")
 	require.Zero(t, prepared)
 	require.Zero(t, executed)
 
 	size := proto.Size(&milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: []*milvuspb.DQLResult{
 		{Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: result}},
 	}})
-	params := paramtable.Get()
-	key := params.ProxyCfg.ExecuteDQLMaxResultBytes.Key
+	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
 	require.NoError(t, params.Save(key, strconv.Itoa(size-1)))
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
-	post(`{"requests":[`+readySearch+`]}`, "maxResultBytes")
+	post(`{"requests":[`+readySearch+`]}`, "proxy.grpc.serverMaxSendSize")
 	require.Equal(t, 1, prepared)
 	require.Equal(t, 1, executed)
 }
@@ -251,6 +254,7 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		{cfg.LocalPath.Key, logDir},
 		{cfg.Filename.Key, filename},
 		{cfg.Enable.Key, "true"},
+		{"proxy.accessLog.formatters.search.format", "$user_name $method_name [status: $method_status] [timeCost: $time_cost] [database: $database_name] [collection: $collection_name] [nq: $nq] [consistency_level: $consistency_level]"},
 	} {
 		require.NoError(t, params.Save(setting.key, setting.value))
 		t.Cleanup(func() { require.NoError(t, params.Reset(setting.key)) })
@@ -928,7 +932,7 @@ func TestExecuteDQLRESTRetryChargesEachAttemptToItsTarget(t *testing.T) {
 			count                                  float64
 		}{
 			{"Search", "catalog_a", "ready", metrics.TotalLabel, metrics.CauseNA, 2},
-			{"Search", "catalog_a", "ready", metrics.RejectedLabel, metrics.CauseSystem, 1},
+			{"Search", "catalog_a", "ready", metrics.RetryLabel, metrics.CauseNA, 1},
 			{"Search", "catalog_a", "ready", metrics.SuccessLabel, metrics.CauseNA, 1},
 			{"Search", "catalog_b", "ready", metrics.TotalLabel, metrics.CauseNA, 1},
 			{"Search", "catalog_b", "ready", metrics.SuccessLabel, metrics.CauseNA, 1},
@@ -944,15 +948,30 @@ func TestExecuteDQLRESTRetryChargesEachAttemptToItsTarget(t *testing.T) {
 
 type executeDQLMetricsHook struct {
 	hookutil.DefaultHook
-	before func(context.Context, any) (context.Context, error)
-	after  func(context.Context) error
+	before        func(context.Context, any) (context.Context, error)
+	after         func(context.Context) error
+	mock          func(context.Context, any) (bool, any, error)
+	afterResponse func(context.Context, any, error) error
 }
 
 func (h executeDQLMetricsHook) Before(ctx context.Context, req any, _ string) (context.Context, error) {
-	return h.before(ctx, req)
+	if h.before != nil {
+		return h.before(ctx, req)
+	}
+	return ctx, nil
 }
 
-func (h executeDQLMetricsHook) After(ctx context.Context, _ any, _ error, _ string) error {
+func (h executeDQLMetricsHook) Mock(ctx context.Context, req any, _ string) (bool, any, error) {
+	if h.mock != nil {
+		return h.mock(ctx, req)
+	}
+	return false, nil, nil
+}
+
+func (h executeDQLMetricsHook) After(ctx context.Context, resp any, err error, _ string) error {
+	if h.afterResponse != nil {
+		return h.afterResponse(ctx, resp, err)
+	}
 	if h.after != nil {
 		return h.after(ctx)
 	}
@@ -1286,5 +1305,146 @@ func TestRESTSearchKeepsOrdinaryPartitionQuotaLookup(t *testing.T) {
 		require.Zero(t, search("east"))
 		require.Equal(t, []executeDQLQuotaCall{expected, expected}, limiter.snapshot())
 		require.Equal(t, []int64{0, 0}, searched)
+	})
+}
+
+func TestExecuteDQLRESTHookShortCircuitSkipsQuota(t *testing.T) {
+	for _, phase := range []string{"mock", "before"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				metrics.ProxyFunctionCall.Reset()
+				t.Cleanup(metrics.ProxyFunctionCall.Reset)
+				p := newExecuteDQLHTTPProxy(t, nil, func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+					t.Error("hook short circuit must not execute Search")
+					return successfulSearchResult(), nil
+				})
+				params := paramtable.Get()
+				require.NoError(t, params.Save(params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true"))
+				limiter := &executeDQLQuotaLimiter{denyFirst: true}
+				mockCalls, beforeCalls, afterCalls := 0, 0, 0
+				hookutil.InitOnceHook()
+				hookutil.SetTestHook(executeDQLMetricsHook{
+					mock: func(context.Context, any) (bool, any, error) {
+						mockCalls++
+						if phase == "mock" {
+							return true, successfulSearchResult(), nil
+						}
+						return false, nil, nil
+					},
+					before: func(ctx context.Context, _ any) (context.Context, error) {
+						beforeCalls++
+						return ctx, merr.ErrPrivilegeNotPermitted
+					},
+					after: func(context.Context) error { afterCalls++; return nil },
+				})
+				t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+				handler := newExecuteDQLRESTHandler(&executeDQLQuotaProxy{Proxy: p.Proxy, cache: executeDQLQuotaCache{p.cache}, search: p.Search, limiter: limiter})
+				status, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[{"search":{"dbName":"catalog_a","collectionName":"ready","data":[[1,0]]}}]}`), "")
+				require.Equal(t, http.StatusOK, status)
+				require.Zero(t, body.Code)
+				require.Len(t, body.Data, 1)
+				require.Empty(t, limiter.snapshot(), "a hook response must not consume quota or trigger rate-limit retries")
+				require.Equal(t, 1, mockCalls)
+				require.Zero(t, afterCalls)
+				outcome, cause := metrics.SuccessLabel, metrics.CauseNA
+				if phase == "mock" {
+					require.Zero(t, beforeCalls)
+					require.Zero(t, body.Data[0].Code)
+					require.NotNil(t, body.Data[0].Search)
+				} else {
+					require.Equal(t, 1, beforeCalls)
+					require.Equal(t, merr.Code(merr.ErrParameterInvalid), body.Data[0].Code)
+					require.Nil(t, body.Data[0].Search)
+					outcome, cause = metrics.RejectedLabel, metrics.CauseUser
+				}
+				for _, labels := range [][2]string{{metrics.TotalLabel, metrics.CauseNA}, {outcome, cause}} {
+					require.EqualValues(t, 1, testutil.ToFloat64(metrics.ProxyFunctionCall.WithLabelValues(paramtable.GetStringNodeID(), "Search", labels[0], labels[1], "catalog_a", "ready", "")))
+				}
+				require.Equal(t, 4, testutil.CollectAndCount(metrics.ProxyFunctionCall), "only one Search attempt and one outer batch")
+			})
+		})
+	}
+}
+
+type executeDQLHookQuotaCache struct {
+	executeDQLQuotaCache
+	onQuotaLookup func(context.Context, string)
+}
+
+func (c executeDQLHookQuotaCache) GetDatabaseInfo(ctx context.Context, name string) (*metacache.DatabaseInfo, error) {
+	c.onQuotaLookup(ctx, name)
+	return c.executeDQLQuotaCache.GetDatabaseInfo(ctx, name)
+}
+
+func TestExecuteDQLRESTQuotaRefusalRunsAfterWithRequestMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		metrics.ProxyFunctionCall.Reset()
+		t.Cleanup(metrics.ProxyFunctionCall.Reset)
+		var searched, allocated, released, quotaLookups int
+		var statuses []int32
+		p := newExecuteDQLHTTPProxy(t, nil, func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			searched++
+			assert.Equal(t, "catalog_b", req.GetDbName())
+			assert.Equal(t, "rg-b", extension.QueryResourceGroupFromContext(ctx))
+			return successfulSearchResult(), nil
+		})
+		params := paramtable.Get()
+		require.NoError(t, params.Save(params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true"))
+		limiter := &executeDQLQuotaLimiter{denyFirst: true}
+		cache := executeDQLHookQuotaCache{
+			executeDQLQuotaCache: executeDQLQuotaCache{p.cache},
+			onQuotaLookup: func(ctx context.Context, db string) {
+				quotaLookups++
+				assert.Equal(t, "catalog_b", db)
+				assert.Equal(t, "rg-b", extension.QueryResourceGroupFromContext(ctx), "quota must use the context returned by Before")
+			},
+		}
+		hookutil.InitOnceHook()
+		hookutil.SetTestHook(executeDQLMetricsHook{
+			before: func(ctx context.Context, req any) (context.Context, error) {
+				assert.Equal(t, "catalog_a", req.(*milvuspb.SearchRequest).GetDbName(), "each retry starts with the original request")
+				req.(*milvuspb.SearchRequest).DbName = "catalog_b"
+				allocated++
+				return extension.WithQueryResourceGroup(ctx, "rg-b"), nil
+			},
+			afterResponse: func(ctx context.Context, resp any, err error) error {
+				released++
+				assert.NoError(t, err)
+				assert.Equal(t, "rg-b", extension.QueryResourceGroupFromContext(ctx))
+				result, ok := resp.(*milvuspb.SearchResults)
+				if assert.True(t, ok) {
+					statuses = append(statuses, result.GetStatus().GetCode())
+				}
+				return nil
+			},
+		})
+		t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+		handler := newExecuteDQLRESTHandler(&executeDQLQuotaProxy{Proxy: p.Proxy, cache: cache, search: p.Search, limiter: limiter})
+		status, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[{"search":{"dbName":"catalog_a","collectionName":"ready","data":[[1,0]]}}]}`), "")
+		require.Equal(t, http.StatusOK, status)
+		require.Zero(t, body.Code)
+		require.Len(t, body.Data, 1)
+		require.Zero(t, body.Data[0].Code)
+		require.NotNil(t, body.Data[0].Search)
+		require.Equal(t, []int32{merr.Code(merr.ErrServiceRateLimit), 0}, statuses)
+		require.Equal(t, 2, allocated)
+		require.Equal(t, allocated, released, "Before resources are released after the quota refusal and successful retry")
+		require.Equal(t, 2, quotaLookups)
+		require.Equal(t, 1, searched)
+		calls := limiter.snapshot()
+		require.Len(t, calls, 2)
+		for _, call := range calls {
+			require.EqualValues(t, 20, call.dbID)
+		}
+		for _, expected := range []struct {
+			outcome string
+			count   int
+		}{
+			{metrics.TotalLabel, 2}, {metrics.RetryLabel, 1}, {metrics.SuccessLabel, 1},
+		} {
+			require.EqualValues(t, expected.count, testutil.ToFloat64(metrics.ProxyFunctionCall.WithLabelValues(
+				paramtable.GetStringNodeID(), "Search", expected.outcome, metrics.CauseNA, "catalog_a", "ready", "rg-b")))
+		}
+		require.Equal(t, 5, testutil.CollectAndCount(metrics.ProxyFunctionCall), "no unscoped rejection series or extra attempts")
 	})
 }

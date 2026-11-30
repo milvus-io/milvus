@@ -195,8 +195,12 @@ func TestExecuteDQLRecoversItemPanic(t *testing.T) {
 }
 
 func TestExecuteDQLBatchSizeLimit(t *testing.T) {
+	params := paramtable.Get()
+	key, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	require.NoError(t, params.Save(key, "2"))
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
 	p := NewExecuteDQLTestProxy(t, 1, 1)
-	for _, count := range []int{256, 257} {
+	for _, count := range []int{2, 3} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			items := make([]ExecuteDQLPrepare, count)
 			prepared, executed := 0, 0
@@ -211,7 +215,7 @@ func TestExecuteDQLBatchSizeLimit(t *testing.T) {
 					executed++
 					return &milvuspb.SearchResults{Status: merr.Success()}, nil
 				})
-			if count == 256 {
+			if count == 2 {
 				require.NoError(t, err)
 				require.Len(t, results, count)
 				require.Equal(t, count, prepared)
@@ -219,8 +223,8 @@ func TestExecuteDQLBatchSizeLimit(t *testing.T) {
 				return
 			}
 			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
-			require.ErrorContains(t, err, "item count 257")
-			require.ErrorContains(t, err, "maxBatchSize 256")
+			require.ErrorContains(t, err, "item count 3")
+			require.ErrorContains(t, err, "proxy.maxTaskNum 2")
 			require.Empty(t, results)
 			require.Zero(t, prepared)
 			require.Zero(t, executed)
@@ -231,7 +235,7 @@ func TestExecuteDQLBatchSizeLimit(t *testing.T) {
 func setExecuteDQLResultLimit(t *testing.T, limit int) {
 	t.Helper()
 	params := paramtable.Get()
-	key := params.ProxyCfg.ExecuteDQLMaxResultBytes.Key
+	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
 	require.NoError(t, params.Save(key, strconv.Itoa(limit)))
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
 }
@@ -280,7 +284,7 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 			require.False(t, merr.Status(err).GetRetriable())
 			require.ErrorContains(t, err, "at least "+strconv.Itoa(len(encoded))+" bytes")
-			require.ErrorContains(t, err, "maxResultBytes ("+strconv.Itoa(limit)+" bytes)")
+			require.ErrorContains(t, err, "proxy.grpc.serverMaxSendSize ("+strconv.Itoa(limit)+" bytes)")
 			require.Empty(t, results)
 			if tc.singleItem {
 				require.ErrorContains(t, err, "Reduce nq, topK, or outputFields")
@@ -291,8 +295,9 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 	}
 }
 
-func TestExecuteDQLDefaultResultByteLimit(t *testing.T) {
-	const maxResultBytes = 64 * 1024 * 1024
+func TestExecuteDQLConfiguredResultByteLimit(t *testing.T) {
+	const maxResultBytes = 4096
+	setExecuteDQLResultLimit(t, maxResultBytes)
 	payload := strings.Repeat("x", maxResultBytes)
 	envelope := func(value string) *milvuspb.ExecuteDQLResponse {
 		return &milvuspb.ExecuteDQLResponse{
@@ -302,7 +307,7 @@ func TestExecuteDQLDefaultResultByteLimit(t *testing.T) {
 			)},
 		}
 	}
-	// All length prefixes have the same width near 64 MiB.
+	// Keep the test small while exercising the complete protobuf envelope.
 	exactLength := 2*maxResultBytes - proto.Size(envelope(payload))
 	p := NewExecuteDQLTestProxy(t, 1, 1)
 	for _, extra := range []int{0, 1} {
@@ -470,6 +475,7 @@ func TestExecuteDQLLimitsActiveItems(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
 		configured     string
+		maxTasks       string
 		maxConcurrency uint32
 		wantActive     int
 	}{
@@ -479,6 +485,7 @@ func TestExecuteDQLLimitsActiveItems(t *testing.T) {
 		{name: "factory maximum", maxConcurrency: ^uint32(0), wantActive: 16},
 		{name: "configured below default", configured: "2", wantActive: 2},
 		{name: "configured below explicit request", configured: "3", maxConcurrency: ^uint32(0), wantActive: 3},
+		{name: "per-task concurrency capped by batch workers", configured: "16", maxTasks: "2", maxConcurrency: 8, wantActive: 2},
 		{name: "limited by batch size", configured: "32", maxConcurrency: ^uint32(0), wantActive: itemCount},
 		{name: "zero maximum still makes progress", configured: "0", maxConcurrency: 8, wantActive: 1},
 		{name: "negative maximum still makes progress", configured: "-1", maxConcurrency: 8, wantActive: 1},
@@ -486,9 +493,15 @@ func TestExecuteDQLLimitsActiveItems(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.configured != "" {
 				params := paramtable.Get()
-				key := params.ProxyCfg.ExecuteDQLMaxConcurrency.Key
+				key := params.ProxyCfg.ExecuteDQLMaxConcurrencyPerTask.Key
 				require.NoError(t, params.Save(key, tt.configured))
 				t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+			}
+			if tt.maxTasks != "" {
+				params := paramtable.Get()
+				key, previous := params.ProxyCfg.ExecuteDQLMaxTaskNum.Key, params.ProxyCfg.ExecuteDQLMaxTaskNum.GetValue()
+				require.NoError(t, params.Save(key, tt.maxTasks))
+				t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
 			}
 			synctest.Test(t, func(t *testing.T) {
 				p := NewExecuteDQLTestProxy(t, 1, 1)
@@ -1263,6 +1276,51 @@ func TestExecuteDQLTaskIDAllocation(t *testing.T) {
 				require.Equal(t, outcome == "success", prepared)
 				require.NoError(t, p.CheckExecuteDQLAdmission())
 			})
+		})
+	}
+}
+
+func TestCheckExecuteDQLBatchSizeInheritsProxyLimit(t *testing.T) {
+	params := paramtable.Get()
+	key, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	for _, tc := range []struct {
+		value string
+		limit int
+	}{
+		{"1024", 1024}, {"2", 2}, {"0", 1024}, {"-1", 1024},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			require.NoError(t, params.Save(key, tc.value))
+			require.NoError(t, CheckExecuteDQLBatchSize(tc.limit))
+			err := CheckExecuteDQLBatchSize(tc.limit + 1)
+			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+			require.ErrorContains(t, err, "proxy.maxTaskNum "+strconv.Itoa(tc.limit))
+			require.False(t, merr.Status(err).GetRetriable())
+		})
+	}
+}
+
+func TestRunExecuteDQLResultLimitPositiveFallback(t *testing.T) {
+	for _, value := range []int{0, -1} {
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			setExecuteDQLResultLimit(t, value)
+			// Observe the admitted batch's limit instead of allocating a 512 MiB result.
+			seen := make(chan uint64, 1)
+			var original func(*ExecuteDQLTask, context.Context) error
+			patch := mockey.Mock((*ExecuteDQLTask).PreExecute).Origin(&original).To(func(b *ExecuteDQLTask, ctx context.Context) error {
+				seen <- b.maxResultBytes
+				return original(b, ctx)
+			}).Build()
+			t.Cleanup(func() { patch.UnPatch() })
+			p := NewExecuteDQLTestProxy(t, 1, 1)
+			results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{}, []ExecuteDQLPrepare{executeDQLTestPrepare("ready")},
+				func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+					return &milvuspb.SearchResults{Status: merr.Success()}, nil
+				})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.EqualValues(t, paramtable.DefaultServerMaxSendSize, <-seen)
 		})
 	}
 }

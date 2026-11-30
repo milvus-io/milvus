@@ -247,7 +247,10 @@ func TestExecuteDQLGRPCRejectsBatchLimits(t *testing.T) {
 			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
 		},
 	}
-	requests := make([]*milvuspb.DQLRequest, 257)
+	batchKey, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	require.NoError(t, params.Save(batchKey, "2"))
+	t.Cleanup(func() { require.NoError(t, params.Save(batchKey, previous)) })
+	requests := make([]*milvuspb.DQLRequest, 3)
 	for i := range requests {
 		requests[i] = executeDQLSearchRequest(request)
 	}
@@ -261,17 +264,17 @@ func TestExecuteDQLGRPCRejectsBatchLimits(t *testing.T) {
 		require.Contains(t, response.GetStatus().GetReason(), setting)
 		require.Empty(t, response.GetResults())
 	}
-	checkLimit(requests, "maxBatchSize")
+	checkLimit(requests, "proxy.maxTaskNum")
 	require.Zero(t, component.batchCalls.Load())
 	require.Zero(t, component.searchCalls.Load())
 
 	size := proto.Size(&milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: []*milvuspb.DQLResult{
 		{Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: result}},
 	}})
-	key := params.ProxyCfg.ExecuteDQLMaxResultBytes.Key
+	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
 	require.NoError(t, params.Save(key, strconv.Itoa(size-1)))
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
-	checkLimit(requests[:1], "maxResultBytes")
+	checkLimit(requests[:1], "proxy.grpc.serverMaxSendSize")
 	require.EqualValues(t, 1, component.searchCalls.Load())
 }
 

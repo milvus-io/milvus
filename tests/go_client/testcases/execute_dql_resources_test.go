@@ -88,7 +88,7 @@ func executeDQLAttemptCount(t *testing.T, ctx context.Context) int64 {
 	return executeDQLMetric(t, ctx, "milvus_proxy_execute_dql_attempts_total")
 }
 
-// Use proxy.executeDQL.maxConcurrency=2 and proxy.http.requestTimeoutMs=500.
+// Use proxy.executeDQL.maxConcurrencyPerTask=2 and proxy.http.requestTimeoutMs=500.
 func TestExecuteDQLConfiguredConcurrency(t *testing.T) {
 	if !*executeDQLResourceProbes {
 		t.Skip("requires -execute-dql-resource-probes and an idle deployment with the documented Proxy limits")
@@ -141,6 +141,7 @@ func executeDQLMetric(t *testing.T, ctx context.Context, name string, labels ...
 	return total
 }
 
+// Requires the default proxy.executeDQL.maxTaskNum=64 on an idle Proxy.
 func TestExecuteDQLClusterQueueCapacity(t *testing.T) {
 	if !*executeDQLResourceProbes {
 		t.Skip("requires -execute-dql-resource-probes and an idle distributed deployment")
@@ -154,7 +155,7 @@ func TestExecuteDQLClusterQueueCapacity(t *testing.T) {
 		WithANNSField("vector").Request()
 	require.NoError(t, err)
 	blocked := executeDQLBlockingRequest(search)
-	const workers, waiting, submitted = 8, 64, 80
+	const workers, waiting, submitted = 64, 64, 144
 	budget := int64(15000)
 	batch := &milvuspb.ExecuteDQLRequest{Requests: executeDQLSearchRequests(blocked), TimeoutMs: &budget}
 	type outcome struct {

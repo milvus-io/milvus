@@ -2894,9 +2894,8 @@ type proxyConfig struct {
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
-	ExecuteDQLMaxConcurrency          ParamItem `refreshable:"true"`
-	ExecuteDQLMaxBatchSize            ParamItem `refreshable:"true"`
-	ExecuteDQLMaxResultBytes          ParamItem `refreshable:"true"`
+	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
+	ExecuteDQLMaxConcurrencyPerTask   ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
 	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
 	LatencyWeightedDecay              ParamItem `refreshable:"true"`
@@ -3247,34 +3246,24 @@ For migration, enable streaming.splitChunkSN first, then disable proxy.splitChun
 	}
 	p.DCLConcurrency.Init(base.mgr)
 
-	p.ExecuteDQLMaxConcurrency = ParamItem{
-		Key:          "proxy.executeDQL.maxConcurrency",
+	p.ExecuteDQLMaxTaskNum = ParamItem{
+		Key:          "proxy.executeDQL.maxTaskNum",
+		Version:      "3.0.1",
+		DefaultValue: "64",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxTaskNum.Init(base.mgr)
+
+	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
+		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
 		Version:      "3.0.1",
 		DefaultValue: "16",
-		Doc:          "Maximum number of active Search items per ExecuteDQL batch. Values below 1 use 1.",
+		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
 		Export:       true,
 	}
-	p.ExecuteDQLMaxConcurrency.Init(base.mgr)
-
-	p.ExecuteDQLMaxBatchSize = ParamItem{
-		Key:          "proxy.executeDQL.maxBatchSize",
-		Version:      "3.0.1",
-		DefaultValue: "256",
-		Doc:          "Maximum number of Search items per ExecuteDQL batch. Non-positive or invalid values use 256.",
-		Export:       true,
-		Formatter:    positiveProxyLimitFormatter("256"),
-	}
-	p.ExecuteDQLMaxBatchSize.Init(base.mgr)
-
-	p.ExecuteDQLMaxResultBytes = ParamItem{
-		Key:          "proxy.executeDQL.maxResultBytes",
-		Version:      "3.0.1",
-		DefaultValue: "67108864",
-		Doc:          "Maximum uncompressed protobuf response size in bytes per ExecuteDQL batch on both gRPC and REST. Non-positive or invalid values use 64 MiB.",
-		Export:       true,
-		Formatter:    positiveProxyLimitFormatter("67108864"),
-	}
-	p.ExecuteDQLMaxResultBytes.Init(base.mgr)
+	p.ExecuteDQLMaxConcurrencyPerTask.Init(base.mgr)
 
 	p.GinLogging = ParamItem{
 		Key:          "proxy.ginLogging",
