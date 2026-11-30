@@ -65,6 +65,12 @@ func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[[2]string]sch
 	return inputs
 }
 
+// Named analyzers are selected only by a BM25 runner. Ordinary field analysis uses the scalar.
+func usesNamedAnalyzers(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
+	_, configured := typeutil.CreateFieldSchemaHelper(field).GetMultiAnalyzerParams()
+	return configured && typeutil.IsBm25FunctionInputField(schema, field)
+}
+
 func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) error {
 	oldFields := make(map[string]*schemapb.FieldSchema)
 	for _, field := range previous.GetFields() {
@@ -81,21 +87,25 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 		if !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() {
 			continue
 		}
+		named := usesNamedAnalyzers(schema, field)
 		oldParams := make(map[string]string)
 		old := oldFields[field.GetName()]
 		if old != nil && typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() &&
-			!analyzerConsumerActivated(schema, field, previous, old) {
+			!analyzerConsumerActivated(schema, field, previous, old) && named == usesNamedAnalyzers(previous, old) {
 			for _, kv := range old.GetTypeParams() {
 				oldParams[kv.Key] = kv.Value
 			}
 		}
 		for _, kv := range field.GetTypeParams() {
-			if kv.Key != "analyzer_params" && (kv.Key != "multi_analyzer_params" || !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()) {
+			if kv.Key != "analyzer_params" && kv.Key != "multi_analyzer_params" {
 				continue
 			}
 			before, had := oldParams[kv.Key]
 			if had && sameAnalyzerParams(kv.Value, before) {
 				kv.Value = before
+				continue
+			}
+			if (kv.Key == "multi_analyzer_params") != named {
 				continue
 			}
 			if kv.Key == "analyzer_params" {
@@ -136,59 +146,30 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, schema, previous *s
 	if err := resolveSchemaAnalyzerPaths(schema, previous); err != nil {
 		return err
 	}
-	old := make(map[[2]string]string)
 	oldFields := make(map[string]*schemapb.FieldSchema)
 	for _, field := range previous.GetFields() {
 		oldFields[field.GetName()] = field
-		if !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() {
-			continue
-		}
-		params := analyzerDefinitionParams(field)
-		if multi, ok := params["multi_analyzer_params"]; ok && typeutil.IsBm25FunctionInputField(previous, field) {
-			var stored struct {
-				Analyzers map[string]json.RawMessage `json:"analyzers"`
-			}
-			if json.Unmarshal([]byte(multi), &stored) == nil {
-				for name, value := range stored.Analyzers {
-					old[[2]string{field.GetName(), name}] = string(value)
-				}
-			}
-		} else if value, ok := params["analyzer_params"]; ok {
-			old[[2]string{field.GetName(), ""}] = value
-		}
 	}
-	var infos []*querypb.AnalyzerInfo
-	newConsumers := make(map[string]bool)
+	var changed []*querypb.AnalyzerInfo
 	for _, field := range schema.GetFields() {
 		before := oldFields[field.GetName()]
-		newConsumers[field.GetName()] = analyzerConsumerActivated(schema, field, previous, before)
-		h, oldHelper := typeutil.CreateFieldSchemaHelper(field), typeutil.CreateFieldSchemaHelper(before)
-		unchanged := before != nil && h.EnableAnalyzer() == oldHelper.EnableAnalyzer() &&
-			h.EnableMatch() == oldHelper.EnableMatch() &&
-			typeutil.IsBm25FunctionInputField(schema, field) == typeutil.IsBm25FunctionInputField(previous, before)
-		params, oldParams := analyzerDefinitionParams(field), analyzerDefinitionParams(before)
-		if len(params) != len(oldParams) {
-			unchanged = false
-		}
-		for key, value := range params {
-			oldValue, exists := oldParams[key]
-			if !exists || !sameAnalyzerParams(value, oldValue) {
-				unchanged = false
+		old := make(map[string]string)
+		if before != nil && !analyzerConsumerActivated(schema, field, previous, before) && usesNamedAnalyzers(previous, before) == usesNamedAnalyzers(schema, field) {
+			var infos []*querypb.AnalyzerInfo
+			if validateAnalyzer(previous, before, &infos) == nil {
+				for _, info := range infos {
+					old[info.Name] = info.Params
+				}
 			}
 		}
-		// Older versions allowed ignored options on fields without match/BM25.
-		if unchanged {
-			continue
-		}
+		var infos []*querypb.AnalyzerInfo
 		if err := validateAnalyzer(schema, field, &infos); err != nil {
 			return err
 		}
-	}
-	changed := make([]*querypb.AnalyzerInfo, 0, len(infos))
-	for _, info := range infos {
-		before, exists := old[[2]string{info.Field, info.Name}]
-		if newConsumers[info.Field] || !exists || !sameAnalyzerParams(before, info.Params) {
-			changed = append(changed, info)
+		for _, info := range infos {
+			if prior, ok := old[info.Name]; !ok || !sameAnalyzerParams(prior, info.Params) {
+				changed = append(changed, info)
+			}
 		}
 	}
 	if len(changed) == 0 {
@@ -196,16 +177,6 @@ func (c *Core) validateChangedAnalyzers(ctx context.Context, schema, previous *s
 	}
 	response, err := c.mixCoord.ValidateAnalyzer(ctx, &querypb.ValidateAnalyzerRequest{AnalyzerInfos: changed})
 	return merr.CheckRPCCall(response, err)
-}
-
-func analyzerDefinitionParams(field *schemapb.FieldSchema) map[string]string {
-	params := make(map[string]string)
-	for _, kv := range field.GetTypeParams() {
-		if kv.Key == "analyzer_params" || kv.Key == "multi_analyzer_params" {
-			params[kv.Key] = kv.Value
-		}
-	}
-	return params
 }
 
 func analyzerConsumerActivated(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, before *schemapb.FieldSchema) bool {

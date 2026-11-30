@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"maps"
 
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -34,10 +35,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
-func callAlterCollection(ctx context.Context, c *Core, broadcaster broadcaster.BroadcastAPI, coll *model.Collection, dbName string, collectionName string) error {
+func callAlterCollection(ctx context.Context, c *Core, broadcaster broadcaster.BroadcastAPI, previous, coll *model.Collection, dbName string, collectionName string) error {
 	// build new collection schema.
 	schema := coll.ToCollectionSchemaPB()
 	schema.Version = coll.SchemaVersion + 1
+	oldSchema := previous.ToCollectionSchemaPB()
+	if !maps.Equal(analyzerFunctionInputs(schema), analyzerFunctionInputs(oldSchema)) {
+		if err := c.validateChangedAnalyzers(ctx, schema, oldSchema); err != nil {
+			return err
+		}
+	}
 
 	cacheExpirations, err := c.getCacheExpireForCollection(ctx, dbName, collectionName)
 	if err != nil {
@@ -152,7 +159,7 @@ func (c *Core) broadcastAlterCollectionForAlterFunction(ctx context.Context, req
 	if err := alterFunctionGenNewCollection(ctx, req.FunctionSchema, newColl); err != nil {
 		return err
 	}
-	return callAlterCollection(ctx, c, broadcaster, newColl, req.GetDbName(), req.GetCollectionName())
+	return callAlterCollection(ctx, c, broadcaster, oldColl, newColl, req.GetDbName(), req.GetCollectionName())
 }
 
 func (c *Core) broadcastAlterCollectionForDropFunction(ctx context.Context, req *milvuspb.DropCollectionFunctionRequest) error {
@@ -199,7 +206,7 @@ func (c *Core) broadcastAlterCollectionForDropFunction(ctx context.Context, req 
 		}
 		field.IsFunctionOutput = false
 	}
-	return callAlterCollection(ctx, c, broadcaster, newColl, req.GetDbName(), req.GetCollectionName())
+	return callAlterCollection(ctx, c, broadcaster, oldColl, newColl, req.GetDbName(), req.GetCollectionName())
 }
 
 func (c *Core) broadcastAlterCollectionForAddFunction(ctx context.Context, req *milvuspb.AddCollectionFunctionRequest) error {
@@ -259,5 +266,5 @@ func (c *Core) broadcastAlterCollectionForAddFunction(ctx context.Context, req *
 	}
 	newFunc := model.UnmarshalFunctionModel(fSchema)
 	newColl.Functions = append(newColl.Functions, newFunc)
-	return callAlterCollection(ctx, c, broadcaster, newColl, req.GetDbName(), req.GetCollectionName())
+	return callAlterCollection(ctx, c, broadcaster, oldColl, newColl, req.GetDbName(), req.GetCollectionName())
 }

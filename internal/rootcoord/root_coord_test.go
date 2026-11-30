@@ -1859,19 +1859,22 @@ func TestAnalyzerAdmissionPreservesIgnoredLegacyMultiParams(t *testing.T) {
 			repaired := proto.Clone(previous).(*schemapb.CollectionSchema)
 			repaired.Fields[0].TypeParams = repaired.Fields[0].TypeParams[:2]
 			require.NoError(t, core.validateChangedAnalyzers(context.Background(), repaired, previous))
+			coordinator := mocks.NewMixCoord(t)
+			core.mixCoord = coordinator
+			coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
+				return len(req.AnalyzerInfos) == 1 && req.AnalyzerInfos[0].Name == "" && strings.Contains(req.AnalyzerInfos[0].Params, "legacy/ca.pem")
+			})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
 			require.Error(t, core.validateChangedAnalyzers(context.Background(), proto.Clone(previous).(*schemapb.CollectionSchema), nil))
 
 			activated := proto.Clone(previous).(*schemapb.CollectionSchema)
-			activated.Fields[0].TypeParams = append(activated.Fields[0].TypeParams, &commonpb.KeyValuePair{Key: "enable_match", Value: "true"})
+			activated.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"text"}}}
 			require.Error(t, core.validateChangedAnalyzers(context.Background(), activated, previous))
 
-			coordinator := mocks.NewMixCoord(t)
 			coordinator.EXPECT().ValidateAnalyzer(mock.Anything, mock.MatchedBy(func(req *querypb.ValidateAnalyzerRequest) bool {
 				require.Len(t, req.AnalyzerInfos, 1)
 				require.Contains(t, req.AnalyzerInfos[0].Params, "/new.pem")
 				return true
 			})).Return(&querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil).Once()
-			core.mixCoord = coordinator
 			repaired.Fields[0].TypeParams[1].Value = `{"tokenizer":{"type":"grpc","endpoint":"https://host","tls":{"ca_cert":"new.pem"}}}`
 			require.Error(t, core.validateChangedAnalyzers(context.Background(), repaired, previous))
 		})

@@ -603,7 +603,8 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
-	if (h.EnableMatch() || typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)) && !h.EnableAnalyzer() {
+	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	if (h.EnableMatch() || bm25) && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
 
@@ -611,7 +612,7 @@ func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schema
 		return nil
 	}
 
-	if params, ok := h.GetMultiAnalyzerParams(); ok {
+	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
 		if h.EnableMatch() {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}

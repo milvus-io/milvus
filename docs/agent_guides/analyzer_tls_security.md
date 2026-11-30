@@ -18,7 +18,7 @@ preserves custom CA and mTLS support using confined files; it does not introduce
 public CA roots. TLS-disabled builds continue to reject HTTPS endpoints.
 
 Directory and byte limits are admission rules: new or changed schema analyzers
-and every inline analyzer request are checked. Persisted definitions restore
+and every inline analyzer request are checked. A named analyzer is admitted when a BM25 function selects it. Until then its configuration is stored as supplied. Persisted definitions restore
 without applying the current operator directory or byte limit, including after
 restart and index rebuild. Errors remain redacted. New relative TLS paths are
 resolved to absolute paths before validation and schema WAL publication, so a
