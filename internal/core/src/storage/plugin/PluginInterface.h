@@ -54,18 +54,13 @@ class ICipherPlugin : public IPlugin {
     virtual std::pair<std::shared_ptr<IEncryptor>, std::string>
     GetEncryptorForKeyset(int64_t ez_id,
                           int64_t coll_id,
-                          const std::string& key) {
-        Update(ez_id, coll_id, key);
-        return GetEncryptor(ez_id, coll_id);
-    }
+                          const std::string& key) = 0;
 
     virtual std::shared_ptr<IDecryptor>
     GetDecryptorForKeyset(int64_t ez_id,
                           int64_t coll_id,
                           const std::string& key,
-                          const std::string& safeKey) const {
-        return GetDecryptor(ez_id, coll_id, safeKey);
-    }
+                          const std::string& safeKey) const = 0;
 };
 
 class IEncryptor {

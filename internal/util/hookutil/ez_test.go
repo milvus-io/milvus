@@ -90,7 +90,7 @@ func TestBackupSourcePluginContext(t *testing.T) {
 		cipher hook.Cipher
 		err    error
 	}{
-		{"missing cipher", nil, merr.ErrServiceUnavailable},
+		{"missing cipher", nil, merr.ErrOperationNotSupported},
 		{"cipher without resolver", testCipher{}, merr.ErrServiceUnimplemented},
 		{"empty resolved keyset", importResolverCipher{resolve: func(string) (int64, []byte, error) {
 			return 17, nil, nil
@@ -109,7 +109,7 @@ func TestBackupSourcePluginContext(t *testing.T) {
 			if tc.cipher == nil {
 				require.ErrorIs(t, err, errCipherPluginMissing)
 			}
-			if tc.name == "provider error survives" || tc.name == "cipher without resolver" {
+			if tc.cipher == nil || tc.name == "provider error survives" || tc.name == "cipher without resolver" {
 				require.False(t, merr.IsRetryableErr(err))
 				require.False(t, merr.IsCanceledOrTimeout(err))
 			}
@@ -260,5 +260,26 @@ func TestBackupSourcePluginContext(t *testing.T) {
 			{Key: common.EncryptionEzIDKey, Value: "0"},
 		}, 23)
 		require.ErrorContains(t, err, "invalid target")
+	})
+
+	t.Run("GetImportStoragePluginContext missing cipher preserves source non-retryable and target retryable", func(t *testing.T) {
+		storeCipher(nil)
+		targetProps := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
+
+		// Encrypted source (with or without encrypted target) fails fast with ErrOperationNotSupported.
+		for _, props := range [][]*commonpb.KeyValuePair{nil, targetProps} {
+			ctx, err := GetImportStoragePluginContext(artifact, props, 23)
+			require.Nil(t, ctx)
+			require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+			require.ErrorIs(t, err, errCipherPluginMissing)
+			require.False(t, merr.IsRetryableErr(err))
+		}
+
+		// Plaintext source into encrypted target still uses requiredEZKey and stays retryable.
+		ctx, err := GetImportStoragePluginContext("", targetProps, 23)
+		require.Nil(t, ctx)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, err, errCipherPluginMissing)
+		require.True(t, merr.IsRetryableErr(err))
 	})
 }

@@ -220,7 +220,7 @@ func ResolveImportEZ(artifact string) ([]*commonpb.KeyValuePair, error) {
 	}
 	cipher := GetCipher()
 	if cipher == nil {
-		return nil, merr.WrapErrServiceUnavailableErr(errCipherPluginMissing, "cipher plugin is unavailable for encrypted backup")
+		return nil, merr.WrapErrOperationNotSupported(errCipherPluginMissing, "cipher plugin is unavailable for encrypted backup")
 	}
 	resolver, ok := cipher.(ImportEZResolver)
 	if !ok {

@@ -203,8 +203,11 @@ class TestParquetKey : public milvus::test::PlannerIdentityEncryptor,
     }
 };
 
-class OrdinaryPackedCipher : public milvus::test::PlannerCipherPlugin {
+class PackedImportCipher : public milvus::test::PlannerCipherPlugin {
  public:
+    using EncryptorResult =
+        std::pair<std::shared_ptr<milvus::storage::plugin::IEncryptor>,
+                  std::string>;
     MOCK_METHOD(void,
                 Update,
                 (int64_t, int64_t, const std::string&),
@@ -213,13 +216,6 @@ class OrdinaryPackedCipher : public milvus::test::PlannerCipherPlugin {
                 GetDecryptor,
                 (int64_t, int64_t, const std::string&),
                 (const, override));
-};
-
-class PackedImportCipher : public OrdinaryPackedCipher {
- public:
-    using EncryptorResult =
-        std::pair<std::shared_ptr<milvus::storage::plugin::IEncryptor>,
-                  std::string>;
     MOCK_METHOD(EncryptorResult,
                 GetEncryptorForKeyset,
                 (int64_t, int64_t, const std::string&),
@@ -365,18 +361,6 @@ TEST(CPackedTest, ImportWriterAndReadersUseTaskKeysets) {
     EXPECT_EQ(file_ids[0], 100);
     free(file_ids);
     free(file_counts);
-
-    // Default ICipherPlugin::GetDecryptorForKeyset falls back to GetDecryptor.
-    auto ordinary =
-        std::make_shared<testing::StrictMock<OrdinaryPackedCipher>>();
-    loader.registerPluginForTest(ordinary);
-    EXPECT_CALL(*ordinary, GetDecryptor(17, 23, "target-edek"))
-        .WillOnce(testing::Return(dek));
-    auto ordinary_props = milvus::storage::GetReaderProperties(&source);
-    EXPECT_EQ(
-        ordinary_props.file_decryption_properties()->key_retriever()->GetKey(
-            milvus::storage::EncodeKeyMetadata(17, 23, "target-edek")),
-        dek->GetKey());
 }
 
 TEST(CPackedTest, PlaintextImportOpensPackedDataAndFooterWithoutCipher) {

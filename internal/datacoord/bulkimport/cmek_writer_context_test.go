@@ -402,6 +402,20 @@ func TestImportFailsFastOnNonRetryableAssembleErrors(t *testing.T) {
 			cipher:         &writerContextCipher{key: []byte("ordinary")},
 			wantReasonPart: "ResolveImportEZ",
 		},
+		{
+			name:           "missing cipher plugin with encrypted target",
+			options:        backupContextOptions(),
+			props:          []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+			cipher:         nil,
+			wantReasonPart: "cipher plugin",
+		},
+		{
+			name:           "missing cipher plugin with plaintext target",
+			options:        backupContextOptions(),
+			props:          nil,
+			cipher:         nil,
+			wantReasonPart: "cipher plugin",
+		},
 	}
 
 	for _, stage := range backupDispatchStages {

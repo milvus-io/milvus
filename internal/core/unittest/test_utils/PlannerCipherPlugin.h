@@ -41,6 +41,22 @@ class PlannerCipherPlugin : public storage::plugin::ICipherPlugin {
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return nullptr;
     }
+
+    std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string& key) override {
+        Update(ez_id, coll_id, key);
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<storage::plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safeKey) const override {
+        return GetDecryptor(ez_id, coll_id, safeKey);
+    }
 };
 
 class PlannerIdentityEncryptor : public storage::plugin::IEncryptor {
@@ -117,6 +133,22 @@ class CollectionBoundPlannerCipherPlugin
                  const std::string&) const override {
         CheckCollection(collection_id);
         return std::make_shared<PlannerIdentityDecryptor>();
+    }
+
+    std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t collection_id,
+                          const std::string& key) override {
+        Update(ez_id, collection_id, key);
+        return GetEncryptor(ez_id, collection_id);
+    }
+
+    std::shared_ptr<storage::plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t collection_id,
+                          const std::string&,
+                          const std::string& safeKey) const override {
+        return GetDecryptor(ez_id, collection_id, safeKey);
     }
 
  private:

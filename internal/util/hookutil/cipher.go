@@ -327,9 +327,6 @@ func GetImportStoragePluginContext(artifact string, collProps []*commonpb.KeyVal
 	if err != nil {
 		return nil, err
 	}
-	if (artifact != "" || hasTarget) && !IsClusterEncryptionEnabled() {
-		return nil, merr.WrapErrServiceUnavailableErr(errCipherPluginMissing, "cipher plugin is unavailable for encrypted import")
-	}
 	source, err := ResolveImportEZ(artifact)
 	if err != nil || !hasTarget {
 		return source, err
