@@ -97,7 +97,7 @@ func TestJSONFlatRetirementPreservesArtifactOwnership(t *testing.T) {
 				IndexState: state, IndexFileKeys: []string{"historical-file"}, FailReason: "original", IndexVersion: 7,
 			}
 			m.updateSegmentIndex(model.CloneSegmentIndex(original))
-			require.NoError(t, m.retireJSONFlatTask(1000))
+			require.NoError(t, m.retireJSONFlatTask(context.Background(), 1000))
 			got, _ := m.GetIndexJob(1000)
 			assert.Equal(t, model.CloneSegmentIndex(original), got)
 		})
@@ -121,7 +121,7 @@ func TestJSONFlatRetirementPreservesTerminalTasks(t *testing.T) {
 			// even when their reason happens to match the API deprecation hint.
 			scheduler := task.NewMockGlobalScheduler(t)
 			(&IndexInspector{ctx: context.Background(), meta: mt, indexMeta: m, scheduler: scheduler}).reloadFromMeta()
-			require.NoError(t, m.retireJSONFlatTask(1000))
+			require.NoError(t, m.retireJSONFlatTask(context.Background(), 1000))
 			got, ok := m.GetIndexJob(1000)
 			require.True(t, ok)
 			assert.Equal(t, model.CloneSegmentIndex(original), got)

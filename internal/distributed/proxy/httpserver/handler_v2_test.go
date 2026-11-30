@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -56,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -1061,6 +1063,7 @@ func TestTimeoutMiddlewareLateHandlerWritesUseCopiedContext(t *testing.T) {
 		c.Next()
 	})
 	ginHandler.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		handlerCtx <- c
 		<-c.Request.Context().Done()
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: int32(12345), HTTPReturnMessage: "late write"})
@@ -1158,11 +1161,67 @@ func TestRestfulSizeMiddlewarePreservesRequestContextCancel(t *testing.T) {
 	assert.True(t, errors.Is(<-observed, context.Canceled))
 }
 
+func TestConditionalUpsertTimeoutResponse(t *testing.T) {
+	paramtable.Init()
+	for _, timerExit := range []bool{false, true} {
+		for _, submitted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timer=%t/submitted=%t", timerExit, submitted), func(t *testing.T) {
+				key := paramtable.Get().HTTPCfg.RequestTimeoutMs.Key
+				require.NoError(t, paramtable.Get().Save(key, "20"))
+				t.Cleanup(func() { paramtable.Get().Reset(key) })
+				timer := time.NewTimer(time.Hour)
+				defer timer.Stop()
+				patch := mockey.Mock(time.NewTimer).Return(timer).Build()
+				defer patch.UnPatch()
+				release, done := make(chan struct{}), make(chan struct{})
+				defer func() {
+					close(release)
+					<-done
+				}()
+				router := gin.New()
+				router.POST("/upsert", upsertTimeoutMiddleware(func(c *gin.Context) {
+					defer close(done)
+					state := requestutil.ConditionalWriteStateFromContext(c.Request.Context())
+					if submitted {
+						assert.True(t, state.TryAppend())
+					}
+					if timerExit {
+						timer.Reset(0)
+						<-release
+						assert.Equal(t, submitted, state.TryAppend(), "a pre-submission timeout must close the append gate")
+						return
+					}
+					task := dml.NewUpsertTask(c.Request.Context(), &proxy.Proxy{}, &milvuspb.UpsertRequest{
+						WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT},
+					}, nil)
+					err := task.WaitToFinish()
+					HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+				}))
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/upsert", nil))
+				var body ReturnErrMsg
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+				want := merr.TimeoutCode
+				if submitted {
+					want = 112
+				}
+				require.Equal(t, want, body.Code)
+				if timerExit {
+					require.Equal(t, http.StatusRequestTimeout, response.Code)
+				} else {
+					require.Equal(t, http.StatusOK, response.Code)
+				}
+			})
+		}
+	}
+}
+
 func TestTimeoutMiddlewarePassesDeadline(t *testing.T) {
 	ginHandler := gin.Default()
 	app := ginHandler.Group("")
 	path := "/middleware/timeout/deadline"
 	app.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		deadline, ok := c.Request.Context().Deadline()
 		assert.True(t, ok)
 		assert.LessOrEqual(t, time.Until(deadline), 3*time.Second)
@@ -8036,4 +8095,71 @@ func TestTopLevelResultShapeErrorResponse(t *testing.T) {
 	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
 	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
 	assert.NotContains(t, resp, HTTPReturnData)
+}
+
+func TestInsertRejectsWriteCondition(t *testing.T) {
+	mp := &mockProxyComponent{}
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, InsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, merr.Code(merr.ErrParameterInvalid), resp.Code)
+	assert.Contains(t, resp.Message, "writeCondition is only supported for upsert")
+}
+
+func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	mp := &mockProxyComponent{}
+	describePatch := mockey.Mock((*mockProxyComponent).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         schema,
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Build()
+	defer describePatch.UnPatch()
+	upsertPatch := mockey.Mock((*mockProxyComponent).Upsert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		require.True(t, req.GetPartialUpdate())
+		require.NotNil(t, req.GetWriteCondition())
+		assert.Equal(t, "version", req.GetWriteCondition().GetField())
+		assert.Equal(t, milvuspb.WriteCondition_GT, req.GetWriteCondition().GetOp())
+		return &milvuspb.MutationResult{
+			Status:    commonSuccessStatus,
+			UpsertCnt: 0,
+			IDs: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{}}},
+			},
+		}, nil
+	}).Build()
+	defer upsertPatch.UnPatch()
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, UpsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.EqualValues(t, merr.Code(nil), resp[HTTPReturnCode])
+	data, ok := resp[HTTPReturnData].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 0, data["upsertCount"])
+	assert.Equal(t, []interface{}{}, data["upsertIds"])
+	assert.Equal(t, []interface{}{}, data["succIndex"])
 }

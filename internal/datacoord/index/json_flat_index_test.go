@@ -20,6 +20,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -115,7 +117,7 @@ func TestJSONFlatIndexRecoveryRemovesUndispatchedBuilds(t *testing.T) {
 			if nodeID != 0 {
 				worker.EXPECT().DropIndex(nodeID, int64(1000)).Return(nil).Once()
 			}
-			recovered.CreateTaskOnWorker(20, worker)
+			recovered.CreateTaskOnWorker(20, worker, taskcommon.Resource{})
 			_, ok := m.GetIndexJob(1000)
 			require.False(t, ok)
 			assert.Empty(t, m.GetAllSegmentIndexes(100))
@@ -157,7 +159,7 @@ func TestJSONFlatIndexColdTaskResolution(t *testing.T) {
 			if inProgress {
 				build.QueryTaskOnWorker(worker)
 			} else {
-				build.CreateTaskOnWorker(20, worker)
+				build.CreateTaskOnWorker(20, worker, taskcommon.Resource{})
 			}
 			_, ok := m.GetIndexJob(1000)
 			require.False(t, ok)
@@ -179,7 +181,7 @@ func TestJSONFlatIndexColdTaskDefersWhenSchemaUnavailable(t *testing.T) {
 	mt := &meta.Meta{IndexCatalog: m, Collections: typeutil.NewConcurrentMap[UniqueID, *meta.CollectionInfo](), Segments: meta.NewSegmentsInfo()}
 	mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}})
 	build := newIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, m, handler, nil, nil)
-	build.CreateTaskOnWorker(20, worker)
+	build.CreateTaskOnWorker(20, worker, taskcommon.Resource{})
 	build.QueryTaskOnWorker(worker)
 	require.ErrorIs(t, build.setJobInfo(&workerpb.IndexTaskInfo{BuildID: 1000, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"late-file"}}), merr.ErrServiceNotReady)
 	persisted, ok := m.GetIndexJob(1000)
@@ -537,4 +539,49 @@ func TestJSONFlatTaskMissingFieldDefers(t *testing.T) {
 	assert.Empty(t, im.GetAllSegmentIndexes(101))
 	retained, _ := im.GetIndexJob(1000)
 	assert.Equal(t, original, retained)
+}
+
+func TestJSONFlatTaskCoordinatorCompletion(t *testing.T) {
+	for _, assigned := range []bool{false, true} {
+		t.Run(strconv.FormatBool(assigned), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			catalog := catalogmocks.NewDataCoordCatalog(t)
+			m := NewSegmentIndexMeta(catalog)
+			m.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
+			putJSONFlatTestIndex(m, jsonFlatDefinition())
+			nodeID := int64(0)
+			if assigned {
+				nodeID = 20
+			}
+			// Zero rows must not fake-finish a retired pending build.
+			job := &model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 10, BuildID: 1000, NodeID: nodeID, IndexState: commonpb.IndexState_Unissued}
+			m.updateSegmentIndex(job)
+			mt := &meta.Meta{IndexCatalog: m, Collections: typeutil.NewConcurrentMap[UniqueID, *meta.CollectionInfo](), Segments: meta.NewSegmentsInfo()}
+			mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}})
+			build := newIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, m, nil, nil, nil)
+			assert.Equal(t, !assigned, build.CanCompleteOnCoordinator())
+			if assigned {
+				assert.Equal(t, task.LocalNeedsWorker, build.CompleteOnCoordinator(ctx))
+				_, exists := m.GetIndexJob(1000)
+				require.True(t, exists, "assigned work must be canceled before cleanup")
+				worker := session.NewMockCluster(t)
+				worker.EXPECT().DropIndex(nodeID, int64(1000)).Return(nil).Once()
+				catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+				build.CreateTaskOnWorker(20, worker, taskcommon.Resource{})
+			} else {
+				// Local cleanup must retain the scheduler's bounded context.
+				catalog.EXPECT().DropSegmentIndex(ctx, int64(1), int64(0), int64(100), int64(1000)).Return(merr.ErrServiceUnavailable).Once()
+				assert.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(ctx))
+				_, exists := m.GetIndexJob(1000)
+				require.True(t, exists, "failed persistence must remain scheduled")
+				catalog.EXPECT().DropSegmentIndex(ctx, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+				assert.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(ctx))
+			}
+			_, exists := m.GetIndexJob(1000)
+			assert.False(t, exists)
+			assert.Equal(t, taskcommon.None, build.GetTaskState())
+			assert.Len(t, m.GetIndexesForCollection(1, "json_flat"), 1)
+		})
+	}
 }

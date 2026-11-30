@@ -20,6 +20,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -77,6 +78,8 @@ type IndexMeta struct {
 	// collectionIndexes records which indexes are on the collection
 	// collID -> indexID -> index
 	fieldIndexLock      sync.RWMutex
+	segmentLocksOnce    sync.Once
+	segmentLocks        *lock.KeyLock[int64]
 	Indexes             map[UniqueID]map[UniqueID]*model.Index
 	getCollectionSchema func(UniqueID) *schemapb.CollectionSchema
 
@@ -279,9 +282,13 @@ func (m *IndexMeta) updateSegmentIndex(segIdx *model.SegmentIndex) {
 }
 
 func (m *IndexMeta) alterSegmentIndexes(segIdxes []*model.SegmentIndex) error {
-	err := m.Catalog.AlterSegmentIndexes(m.ctx, segIdxes)
+	return m.alterSegmentIndexesWithContext(m.ctx, segIdxes)
+}
+
+func (m *IndexMeta) alterSegmentIndexesWithContext(ctx context.Context, segIdxes []*model.SegmentIndex) error {
+	err := m.Catalog.AlterSegmentIndexes(ctx, segIdxes)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to alter segments index in meta store", mlog.Int("segment indexes num", len(segIdxes)),
+		mlog.Error(ctx, "failed to alter segments index in meta store", mlog.Int("segment indexes num", len(segIdxes)),
 			mlog.Err(err))
 		return err
 	}
@@ -565,8 +572,19 @@ func (m *IndexMeta) addStoredIndexSizeMetric(collID, indexID UniqueID, delta flo
 	}
 }
 
-// AddSegmentIndex adds the index meta corresponding the indexBuildID to meta table.
+// lockSegmentIndexes serializes membership changes with backfill replacement.
+// Acquire it before individual build locks. Ordinary task state transitions
+// only need their build lock.
+func (m *IndexMeta) lockSegmentIndexes(id int64) func() {
+	m.segmentLocksOnce.Do(func() { m.segmentLocks = lock.NewKeyLock[int64]() })
+	m.segmentLocks.Lock(id)
+	return func() { m.segmentLocks.Unlock(id) }
+}
+
+// AddSegmentIndex persists the new build before making it available to the scheduler.
 func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.SegmentIndex) error {
+	unlock := m.lockSegmentIndexes(segIndex.SegmentID)
+	defer unlock()
 	switch m.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
 	case indexLogicalOnlyJSONFlat:
 		return nil
@@ -1123,27 +1141,32 @@ func (m *IndexMeta) UpdateVersion(buildID, nodeID UniqueID) error {
 }
 
 func (m *IndexMeta) UpdateIndexState(buildID UniqueID, state commonpb.IndexState, failReason string) error {
+	return m.UpdateIndexStateWithContext(m.ctx, buildID, state, failReason)
+}
+
+// UpdateIndexStateWithContext allows local completion to bound catalog writes.
+func (m *IndexMeta) UpdateIndexStateWithContext(ctx context.Context, buildID UniqueID, state commonpb.IndexState, failReason string) error {
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 
 	segIdx, ok := m.SegmentBuildInfo.Get(buildID)
 	if !ok {
-		mlog.Warn(m.ctx, "there is no index with buildID", mlog.Int64("buildID", buildID))
+		mlog.Warn(ctx, "there is no index with buildID", mlog.FieldBuildID(buildID))
 		return merr.WrapErrServiceInternalMsg("there is no index with buildID: %d", buildID)
 	}
 
 	updateFunc := func(segIdx *model.SegmentIndex) error {
 		segIdx.IndexState = state
 		segIdx.FailReason = failReason
-		return m.alterSegmentIndexes([]*model.SegmentIndex{segIdx})
+		return m.alterSegmentIndexesWithContext(ctx, []*model.SegmentIndex{segIdx})
 	}
 
 	if err := m.updateSegIndexMeta(segIdx, updateFunc); err != nil {
-		mlog.Warn(m.ctx, "failed to update index meta", mlog.Int64("buildID", buildID), mlog.Err(err))
+		mlog.Warn(ctx, "failed to update index meta", mlog.FieldBuildID(buildID), mlog.Err(err))
 		return err
 	}
 
-	mlog.Info(m.ctx, "update index task state success", mlog.Int64("buildID", buildID),
+	mlog.Info(ctx, "update index task state success", mlog.FieldBuildID(buildID),
 		mlog.String("state", state.String()), mlog.String("fail reason", failReason))
 	return nil
 }
@@ -1151,7 +1174,14 @@ func (m *IndexMeta) UpdateIndexState(buildID UniqueID, state commonpb.IndexState
 // retireJSONFlatTask removes an artifact-free pending build after its worker
 // has been canceled. Keep completed/history records and their file ownership.
 // Downgrade recreates missing builds from the retained collection definition.
-func (m *IndexMeta) retireJSONFlatTask(buildID UniqueID) error {
+func (m *IndexMeta) retireJSONFlatTask(ctx context.Context, buildID UniqueID) error {
+	current, exists := m.SegmentBuildInfo.Get(buildID)
+	if !exists {
+		return nil
+	}
+	unlock := m.lockSegmentIndexes(current.SegmentID)
+	defer unlock()
+
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 	segIdx, ok := m.SegmentBuildInfo.Get(buildID)
@@ -1168,7 +1198,7 @@ func (m *IndexMeta) retireJSONFlatTask(buildID UniqueID) error {
 	if len(segIdx.IndexFileKeys) != 0 {
 		return nil
 	}
-	return m.removeSegmentIndex(m.ctx, segIdx)
+	return m.removeSegmentIndex(ctx, segIdx)
 }
 
 func (m *IndexMeta) FinishTask(taskInfo *workerpb.IndexTaskInfo) error {
@@ -1303,7 +1333,50 @@ func (m *IndexMeta) GetAllSegIndexes() map[int64]*model.SegmentIndex {
 	return segIndexes
 }
 
+// PublishColumnReplacement keeps matching build records stable until the
+// caller saves their removals and the new manifest pointer in one transaction.
+// A build admitted afterwards will read the replacement manifest.
+func (m *IndexMeta) PublishColumnReplacement(segmentID int64, fields map[int64]struct{}, publish func([]metastore.UpdateAction, func()) error) error {
+	unlock := m.lockSegmentIndexes(segmentID)
+	defer unlock()
+
+	var builds []int64
+	for _, si := range m.GetAllSegmentIndexes(segmentID) {
+		fieldID := m.GetFieldIDByIndexID(si.CollectionID, si.IndexID)
+		if _, replaced := fields[fieldID]; replaced && !si.IsDeleted {
+			builds = append(builds, si.BuildID)
+		}
+	}
+	slices.Sort(builds)
+	var records []*model.SegmentIndex
+	var actions []metastore.UpdateAction
+	for _, id := range builds {
+		m.KeyLock.Lock(id)
+		defer m.KeyLock.Unlock(id)
+		si, exists := m.SegmentBuildInfo.Get(id)
+		if exists && !si.IsDeleted {
+			records = append(records, si)
+			actions = append(actions, metastore.DropSegmentIndex(si))
+		}
+	}
+	// Hold the read lock through the gauge changes to serialize with DropIndex.
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+	return publish(actions, func() {
+		for _, si := range records {
+			m.removeSegmentIndexFromMemory(si)
+		}
+	})
+}
+
 func (m *IndexMeta) RemoveSegmentIndex(ctx context.Context, buildID UniqueID) error {
+	current, exists := m.SegmentBuildInfo.Get(buildID)
+	if !exists {
+		return nil
+	}
+	unlock := m.lockSegmentIndexes(current.SegmentID)
+	defer unlock()
+
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 
@@ -1315,7 +1388,7 @@ func (m *IndexMeta) RemoveSegmentIndex(ctx context.Context, buildID UniqueID) er
 	return m.removeSegmentIndex(ctx, segIdx)
 }
 
-// removeSegmentIndex requires the caller to hold KeyLock for this build.
+// removeSegmentIndex requires the caller to hold the segment membership and build locks.
 func (m *IndexMeta) removeSegmentIndex(ctx context.Context, segIdx *model.SegmentIndex) error {
 	buildID := segIdx.BuildID
 
@@ -1327,25 +1400,24 @@ func (m *IndexMeta) removeSegmentIndex(ctx context.Context, segIdx *model.Segmen
 	// Reclaim size only when the index is still alive (segment-drop case);
 	// MarkIndexAsDeleted already subtracted otherwise.
 	m.fieldIndexLock.RLock()
-	m.addStoredIndexSizeMetric(segIdx.CollectionID, segIdx.IndexID,
-		-float64(segIdx.IndexSerializedSize))
-	m.fieldIndexLock.RUnlock()
-
-	segIndexes, ok := m.SegmentIndexes.Get(segIdx.SegmentID)
-	if ok {
-		if current, exists := segIndexes.Get(segIdx.IndexID); exists && current.BuildID == segIdx.BuildID {
-			segIndexes.Remove(segIdx.IndexID)
-		}
-		if segIndexes.Len() == 0 {
-			m.SegmentIndexes.Remove(segIdx.SegmentID)
-		} else {
-			m.SegmentIndexes.Insert(segIdx.SegmentID, segIndexes)
-		}
-	}
-
-	m.SegmentBuildInfo.Remove(buildID)
+	defer m.fieldIndexLock.RUnlock()
+	m.removeSegmentIndexFromMemory(segIdx)
 
 	return nil
+}
+
+// Caller holds the segment membership lock, build lock and field index read lock.
+func (m *IndexMeta) removeSegmentIndexFromMemory(si *model.SegmentIndex) {
+	m.addStoredIndexSizeMetric(si.CollectionID, si.IndexID, -float64(si.IndexSerializedSize))
+	if indexes, ok := m.SegmentIndexes.Get(si.SegmentID); ok {
+		if current, ok := indexes.Get(si.IndexID); ok && current.BuildID == si.BuildID {
+			indexes.Remove(si.IndexID)
+			if indexes.Len() == 0 {
+				m.SegmentIndexes.Remove(si.SegmentID)
+			}
+		}
+	}
+	m.SegmentBuildInfo.Remove(si.BuildID)
 }
 
 func (m *IndexMeta) GetDeletedIndexes() []*model.Index {

@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -66,6 +67,10 @@ type QueryTask struct {
 	queryParams    *queryParams
 	schema         *schemaInfo
 
+	// Only Search requery supplies this version, including zero. It detects
+	// schema changes without pinning an unavailable execution schema.
+	requerySchemaVersion *int32
+
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
@@ -83,8 +88,11 @@ type QueryTask struct {
 	actualChannelsMvcc *typeutil.ConcurrentMap[string, uint64]
 	preferredNodes     map[string]int64
 	fastSkip           bool
-	node               taskmodel.TaskNode
+	// The level after applying the collection default, used for latency statistics.
+	resolvedConsistencyLevel commonpb.ConsistencyLevel
+	node                     taskmodel.TaskNode
 
+	internalTask         bool
 	reQuery              bool
 	allQueryCnt          int64
 	totalRelatedDataSize int64
@@ -632,6 +640,14 @@ func (t *QueryTask) createPlan(ctx context.Context) error {
 
 func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv2.ParserVisitorArgs) error {
 	schema := t.schema
+	if t.reQuery && t.requerySchemaVersion != nil && *t.requerySchemaVersion != schema.GetVersion() {
+		// Rebuild the whole Search before interpreting its expanded projection
+		// with another schema. Validation alone is insufficient: with dynamic
+		// fields enabled, a dropped field can silently resolve to a $meta key.
+		return merr.WrapErrInconsistentRequery(fmt.Sprintf(
+			"schema changed during requery, collection=%d, search schema version=%d, query schema version=%d",
+			t.CollectionID, *t.requerySchemaVersion, schema.GetVersion()))
+	}
 	var err error
 	if t.plan == nil {
 		start := time.Now()
@@ -830,8 +846,8 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 
 	t.queryParams = queryParams
 
-	// ORDER BY requires explicit limit to prevent segment-level OOM.
-	// SortBuffer loads all matching rows into memory for sorting;
+	// ORDER BY requires an explicit limit so segcore can use bounded TopK
+	// storage. Without a limit, SortBuffer would retain all matching rows;
 	// MaxOutputSize only guards proxy reduce, not segment sorting.
 	if len(queryParams.orderByFields) > 0 && queryParams.limit == typeutil.Unlimited {
 		return merr.WrapErrParameterInvalidMsg("ORDER BY requires explicit limit")
@@ -961,6 +977,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 
 	// update actual consistency level
 	accesslog.SetActualConsistencyLevel(ctx, consistencyLevel)
+	t.resolvedConsistencyLevel = consistencyLevel
 
 	// use collection schema updated timestamp if it's greater than calculate guarantee timestamp
 	// this make query view updated happens before new read request happens
@@ -1021,6 +1038,9 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 		CollectionName: t.collectionName,
 		Nq:             1,
 		Exec:           t.queryShard,
+		SkipChannel:    t.skipRequeryChannel,
+		StatsClass:     "query/" + t.resolvedConsistencyLevel.String(),
+		Hedgeable:      true,
 		PreferredNodes: t.preferredNodes,
 	}
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
@@ -1178,8 +1198,18 @@ func (t *QueryTask) formatTimeFields(ctx context.Context) error {
 	return nil
 }
 
+// MarkInternal excludes synthesized reads from request-level phase observation.
+func (t *QueryTask) MarkInternal() { t.internalTask = true }
+
+func (t *QueryTask) IsInternalTask() bool { return t.internalTask || t.reQuery }
+
 func (t *QueryTask) IsSubTask() bool {
 	return t.reQuery
+}
+
+func (t *QueryTask) skipRequeryChannel(channel string) bool {
+	_, present := t.channelsMvcc[channel]
+	return t.fastSkip && len(t.channelsMvcc) > 0 && !present
 }
 
 func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
@@ -1214,7 +1244,9 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 	result, err := qn.Query(ctx, req)
 	if err != nil {
 		log.Warn(ctx, "QueryNode query return error", mlog.Err(err))
-		t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		if !errors.Is(ctx.Err(), context.Canceled) && !grpcclient.IsRequestNotDispatched(err) {
+			t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
 		return err
 	}
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
@@ -1232,6 +1264,9 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 	}
 
 	log.Debug(ctx, "get query result")
+	if !shardclient.CommitAttempt(ctx) {
+		return shardclient.ErrAttemptSuperseded
+	}
 	t.resultBuf.Insert(result)
 	if t.actualChannelsMvcc != nil {
 		t.actualChannelsMvcc.Insert(channel, result.GetMvccTimestamp())
