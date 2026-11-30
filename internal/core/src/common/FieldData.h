@@ -474,7 +474,6 @@ class FieldDataSparseVectorImpl
 
     int64_t
     Dim() const {
-        std::shared_lock lck(tell_mutex_);
         return vec_dim_;
     }
 
