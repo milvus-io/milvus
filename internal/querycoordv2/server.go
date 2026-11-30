@@ -81,6 +81,7 @@ type Server struct {
 	sessionOwned        bool
 	sessionWatcher      sessionutil.SessionWatcher
 	sessionWatcherMu    sync.Mutex
+	watchNodesMu        sync.Mutex
 	kv                  kv.MetaKv
 	idAllocator         func() (int64, error)
 	metricsCacheManager *metricsinfo.MetricsCacheManager
@@ -658,44 +659,125 @@ func (s *Server) watchNodes(revision int64) {
 				return
 			}
 
-			nodeID := event.Session.ServerID
-			addr := event.Session.Address
-			log := log.With(
-				zap.Int64("nodeID", nodeID),
-				zap.String("nodeAddr", addr),
-			)
-
-			switch event.EventType {
-			case sessionutil.SessionAddEvent:
-				s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-					NodeID:   nodeID,
-					Address:  addr,
-					Hostname: event.Session.HostName,
-					Version:  event.Session.Version,
-					Labels:   event.Session.GetServerLabel(),
-				}))
-				s.handleNodeUp(nodeID)
-
-			case sessionutil.SessionUpdateEvent:
-				log.Info("stopping the node")
-				s.nodeMgr.Stopping(nodeID)
-				s.handleNodeStopping(nodeID)
-
-			case sessionutil.SessionDelEvent:
-				log.Info("a node down, remove it")
-				s.nodeMgr.Remove(nodeID)
-				s.handleNodeDown(nodeID)
-			}
+			s.handleSessionEvent(event)
 		}
 	}
 }
 
+func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
+	s.watchNodesMu.Lock()
+	defer s.watchNodesMu.Unlock()
+
+	nodeID := event.Session.ServerID
+	addr := event.Session.Address
+	logger := log.With(
+		zap.Int64("nodeID", nodeID),
+		zap.String("nodeAddr", addr),
+	)
+
+	switch event.EventType {
+	case sessionutil.SessionAddEvent:
+		if addr != "" {
+			var staleNodes []*session.NodeInfo
+			for _, existing := range s.nodeMgr.GetAll() {
+				if existing.Addr() != addr {
+					continue
+				}
+				if existing.ID() > nodeID {
+					logger.Warn("ignore stale node add event sharing same address with newer node",
+						zap.Int64("existingNodeID", existing.ID()),
+					)
+					return
+				}
+				if existing.ID() < nodeID {
+					staleNodes = append(staleNodes, existing)
+				}
+			}
+			for _, old := range staleNodes {
+				log.Warn("evict stale node sharing same address with new node",
+					zap.Int64("oldNodeID", old.ID()),
+					zap.Int64("newNodeID", nodeID),
+					zap.String("nodeAddr", addr),
+				)
+				s.nodeMgr.Remove(old.ID())
+				s.handleNodeDown(old.ID())
+			}
+		}
+		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   nodeID,
+			Address:  addr,
+			Hostname: event.Session.HostName,
+			Version:  event.Session.Version,
+			Labels:   event.Session.GetServerLabel(),
+		}))
+		s.handleNodeUp(nodeID)
+
+	case sessionutil.SessionUpdateEvent:
+		if s.nodeMgr.Get(nodeID) == nil {
+			logger.Info("node already removed, skip SessionUpdateEvent")
+			return
+		}
+		logger.Info("stopping the node")
+		s.nodeMgr.Stopping(nodeID)
+		s.handleNodeStopping(nodeID)
+
+	case sessionutil.SessionDelEvent:
+		if s.nodeMgr.Get(nodeID) == nil {
+			logger.Info("node already removed, skip duplicate SessionDelEvent")
+			return
+		}
+		logger.Info("a node down, remove it")
+		s.nodeMgr.Remove(nodeID)
+		s.handleNodeDown(nodeID)
+	}
+}
+
+// dedupSessionsByAddress indexes sessions by ServerID while discarding stale sessions
+// that share the same non-empty Address as a session with a higher ServerID.
+func (s *Server) dedupSessionsByAddress(sessions map[string]*sessionutil.Session) map[int64]*sessionutil.Session {
+	sessionMap := make(map[int64]*sessionutil.Session, len(sessions))
+	latestByAddr := make(map[string]*sessionutil.Session, len(sessions))
+	for _, sess := range sessions {
+		if sess.Address == "" {
+			sessionMap[sess.ServerID] = sess
+			continue
+		}
+		if existing, ok := latestByAddr[sess.Address]; ok {
+			if sess.ServerID > existing.ServerID {
+				log.Warn("rewatch discarding stale session sharing same address with newer session",
+					zap.Int64("oldNodeID", existing.ServerID),
+					zap.Int64("newNodeID", sess.ServerID),
+					zap.String("nodeAddr", sess.Address),
+				)
+				delete(sessionMap, existing.ServerID)
+				latestByAddr[sess.Address] = sess
+				sessionMap[sess.ServerID] = sess
+			} else if sess.ServerID < existing.ServerID {
+				log.Warn("rewatch discarding stale session sharing same address with newer session",
+					zap.Int64("oldNodeID", sess.ServerID),
+					zap.Int64("newNodeID", existing.ServerID),
+					zap.String("nodeAddr", sess.Address),
+				)
+			}
+			continue
+		}
+		latestByAddr[sess.Address] = sess
+		sessionMap[sess.ServerID] = sess
+	}
+	return sessionMap
+}
+
 // rewatchNodes is used to re-watch nodes when querycoord restart or reconnect to etcd
-// Note: may apply same node multiple times, so rewatchNodes must be idempotent
+// Note: may apply same node multiple times, so rewatchNodes must be idempotent.
+// If a newer same-address node shuts down gracefully (revoking its session) while an
+// already-evicted older node's etcd lease is still alive, a reconnect rewatchNodes may
+// transiently re-add the older node; the subsequent SessionDelEvent on lease expiry will
+// remove it cleanly because it is back in nodeMgr.
 func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
-	sessionMap := lo.MapKeys(sessions, func(s *sessionutil.Session, _ string) int64 {
-		return s.ServerID
-	})
+	s.watchNodesMu.Lock()
+	defer s.watchNodesMu.Unlock()
+
+	sessionMap := s.dedupSessionsByAddress(sessions)
 
 	// first remove all offline nodes
 	for _, node := range s.nodeMgr.GetAll() {
