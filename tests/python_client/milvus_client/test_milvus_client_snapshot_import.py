@@ -2,8 +2,8 @@
 
 Each test method has one level shared by all its parameterized instances.
 PR CI runs L0/L1; the daily regression runs L2.
-Native Vortex decoding checks for FN-15/FN-24/FN-25 are maintained in
-Agentic #327, test_snapshot_import_followup.py::TestSnapshotPhysicalDecoding.
+SI-FN-07, SI-FN-15, SI-FN-24 and SI-FN-25 run in the Agentic Snapshot Import
+L3 regression (agentic-milvus-test #351).
 """
 
 import base64
@@ -31,7 +31,6 @@ from common.snapshot_import_common import (
     IndexEvidencePending,
     SnapshotBatchBase,
     _data_key,
-    _legacy_delete_records,
     _segment_header,
     _snapshot_read_path,
     assert_external_credentials_rejected,
@@ -53,8 +52,6 @@ from common.snapshot_import_common import (
     function_spec,
     inspect_snapshot_lob_inventory,
     inspect_snapshot_ownership,
-    inspect_snapshot_text_lobs,
-    int64_partition_slot,
     normalize_output,
     object_bytes,
     owned_bundle_fingerprints,
@@ -63,7 +60,6 @@ from common.snapshot_import_common import (
     plain_rows,
     put_target_bucket_decoys,
     read_referenced_snapshot,
-    read_segment_rows,
     read_snapshot_inventory,
     read_snapshot_objects,
     read_snapshot_partition_inventory,
@@ -75,7 +71,6 @@ from common.snapshot_import_common import (
     scalar_rows,
     snapshot_file_fingerprints,
     snapshot_manifest_versions,
-    snapshot_text_rows,
     wait_for_snapshot_export,
 )
 from minio.credentials import StaticProvider
@@ -952,174 +947,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     self._assert_rows(client, target, partition_rows, partition_names=[partition])
                 self._assert_rows(client, target, expected)
             assert self.describe_collection(client, target)[0]["num_shards"] == actual_shards
-        for objects in captured_objects:
-            assert_snapshot_objects_unchanged(store, bucket, objects)
-
-    @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize("layout", ["referenced", "self_contained"])
-    @pytest.mark.parametrize("source_kind", ["values", "missing", "null"])
-    def test_snapshot_import_partition_key_defaults(
-        self, snapshot_key_resources, source_kind, layout, db_name, tmp_path
-    ):
-        """
-        target: SI-FN-07, hash stored/default-filled partition keys into the correct physical partitions
-        method: import stored/missing keys and inspect routing; reject a nullable source key before job admission
-        expected: compatible keys route by value/default 7; nullable mismatch preserves the target sentinel after reload
-        """
-        client, source, target, control, snapshot, output_snapshots, store, bucket, export_prefix = (
-            snapshot_key_resources
-        )
-        url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        api_key = cf.param_info.param_token
-
-        # Step 1: Key is last in the schema, so missing-source fields cannot shift common FieldIDs.
-        self._create_key_fixture_collection(client, source, source_kind)
-        self._create_key_fixture_collection(client, target, "partitioned_target")
-        source_fields = {f["name"]: f for f in self.describe_collection(client, source)[0]["fields"]}
-        target_fields = {f["name"]: f for f in self.describe_collection(client, target)[0]["fields"]}
-        assert set(target_fields) == set(FIELDS) | {"route_key"}
-        assert set(source_fields) == (set(FIELDS) if source_kind == "missing" else set(target_fields))
-        for name in FIELDS:
-            assert source_fields[name]["field_id"] == target_fields[name]["field_id"]
-        if source_kind == "missing":
-            assert target_fields["route_key"]["field_id"] not in {f["field_id"] for f in source_fields.values()}
-        else:
-            assert source_fields["route_key"]["field_id"] == target_fields["route_key"]["field_id"]
-            assert not source_fields["route_key"].get("is_partition_key", False)
-            assert source_fields["route_key"].get("nullable", False) == (source_kind == "null")
-        assert target_fields["route_key"].get("is_partition_key")
-        assert not target_fields["route_key"].get("nullable", False)
-        assert target_fields["route_key"]["default_value"].long_data == 7
-        assert len(self.list_partitions(client, target)[0]) == 8
-
-        # Step 2: Freeze input truth; source NULL has no default and is not a partition key.
-        rows = [
-            {
-                "id": i,
-                "source_uid": f"src_{i}",
-                "score": i * 10,
-                "flag": i % 2 == 0,
-                "tag": f"tag_{i}",
-                "vec": [(i * DIM + j) / 4096 for j in range(DIM)],
-            }
-            for i in range(128)
-        ]
-        for row in rows:
-            if source_kind != "missing":
-                row["route_key"] = row["id"] % 4 if source_kind == "values" else None
-        expected = {r["id"]: {**deepcopy(r), "route_key": r["id"] % 4 if source_kind == "values" else 7} for r in rows}
-        assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
-        self.flush(client, source)
-        if source_kind == "null":
-            self.load_collection(client, source)
-            self._assert_key_values(client, source, {row["id"]: row for row in rows})
-            metadata_uri = self._default_snapshot_uri(client, source, snapshot, export_prefix, layout, db_name)
-            sentinel = {
-                "id": 10000,
-                "source_uid": "target_sentinel",
-                "score": 777,
-                "flag": True,
-                "tag": "sentinel",
-                "vec": [0.5] * DIM,
-                "route_key": 7,
-            }
-            assert self.insert(client, target, [deepcopy(sentinel)])[0]["insert_count"] == 1
-            self.flush(client, target)
-            self.load_collection(client, target)
-            definitions = self._definitions(client, target)
-            expected_target = {sentinel["id"]: sentinel}
-            self._assert_rows(client, target, expected_target)
-            self._assert_key_values(client, target, expected_target)
-            self._assert_snapshot_import_admission_rejected(
-                url, target, metadata_uri, db_name, r"nullable mismatch for field route_key .*source true, target false"
-            )
-            self._assert_rows(client, target, expected_target)
-            self._assert_key_values(client, target, expected_target)
-            self.release_collection(client, target)
-            self.load_collection(client, target)
-            self._assert_rows(client, target, expected_target)
-            self._assert_key_values(client, target, expected_target)
-            assert self._definitions(client, target) == definitions
-            return
-        self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
-        metadata_uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
-        source_ids = {"id": source_fields["id"]["field_id"], "vector": source_fields["vec"]["field_id"]}
-        if source_kind != "missing":
-            source_ids["route_key"] = source_fields["route_key"]["field_id"]
-        _, captured, objects = read_snapshot_partition_rows(store, bucket, metadata_uri, source_ids, tmp_path)
-        assert len(captured) == len(rows) and {r["id"] for r in captured} == expected.keys()
-        for row in captured:
-            if source_kind != "missing":
-                assert row["route_key"] == (row["id"] % 4 if source_kind == "values" else None)
-            np.testing.assert_array_equal(row["vector"], expected[row["id"]]["vec"])
-        captured_objects = [objects]
-        if layout == "self_contained":
-            self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
-            exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
-            self._retain_import_resources = False
-            assert exported["state"] == "ExportSnapshotCompleted", exported
-            assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
-            metadata_uri = exported["snapshotMetadataURI"]
-            _, copied, objects = read_snapshot_partition_rows(store, bucket, metadata_uri, source_ids, tmp_path, layout)
-            assert sorted(copied, key=lambda row: row["id"]) == sorted(captured, key=lambda row: row["id"])
-            captured_objects.append(objects)
-
-        # Step 3: Missing-key case also imports into an ordinary single destination as a control.
-        destinations = [target]
-        if source_kind == "missing":
-            self._create_key_fixture_collection(client, control, "plain_target")
-            destinations.append(control)
-        for destination in destinations:
-            fields = {f["name"]: f for f in self.describe_collection(client, destination)[0]["fields"]}
-            assert {n: f["field_id"] for n, f in fields.items()} == {n: f["field_id"] for n, f in target_fields.items()}
-            assert fields["route_key"]["default_value"].long_data == 7
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=destination,
-                db_name=db_name,
-                files=[[metadata_uri]],
-                options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=api_key,
-                timeout=30,
-            ).json()
-            assert response["code"] == 0, response
-            job_id = response["data"]["jobId"]
-            assert job_id
-            log.info(f"SI-FN-07 source_kind={source_kind}, layout={layout}, target={destination}, job_id={job_id}")
-            progress = self._wait_for_import(url, job_id, db_name)
-            self._retain_import_resources = False
-            assert progress["state"] == "Completed" and progress["importedRows"] == len(expected), progress
-            assert self.wait_for_index_ready(client, destination, index_name="vec_idx", timeout=120)
-
-            # Step 4: Query values independently of the physical routing check; repeat after reload.
-            self.load_collection(client, destination)
-            for reload in (False, True):
-                if reload:
-                    self.release_collection(client, destination)
-                    assert self.get_load_state(client, destination)[0]["state"].name == "NotLoad"
-                    self.load_collection(client, destination)
-                    assert self.get_load_state(client, destination)[0]["state"].name == "Loaded"
-                self._assert_rows(client, destination, expected)
-                self._assert_key_values(client, destination, expected)
-
-            # Step 5: Snapshot the completed target, then inspect actual rows per segment/partition.
-            output_snapshot = output_snapshots[destination]
-            self.create_snapshot(
-                client, output_snapshot, destination, db_name=db_name, compaction_protection_seconds=3600
-            )
-            output_uri = self.describe_snapshot(client, output_snapshot, destination, db_name=db_name)[0].s3_location
-            physical_ids = {
-                "id": fields["id"]["field_id"],
-                "vector": fields["vec"]["field_id"],
-                "route_key": fields["route_key"]["field_id"],
-            }
-            metadata, physical, objects = read_snapshot_partition_rows(
-                store, bucket, output_uri, physical_ids, tmp_path
-            )
-            self._assert_key_placement(metadata, physical, expected, destination == target)
-            captured_objects.append(objects)
         for objects in captured_objects:
             assert_snapshot_objects_unchanged(store, bucket, objects)
 
@@ -2315,74 +2142,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert self._definitions(client, target) == definitions
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_snapshot_import_text_lob_projection(
-        self, snapshot_text_resources, minio_host, minio_bucket, tmp_path, db_name
-    ):
-        """
-        target: SI-FN-15, preserve inline/LOB TEXT values and respect target column projection
-        method: 1. Snapshot 32 rows with real LOB evidence; 2. Import into three schemas; 3. compare and reload
-        expected: three Completed/32 jobs; exact kept text; omitted text_b absent; new text_c NULL after reload
-        """
-        client, source, snapshot, targets = snapshot_text_resources
-        rows, threshold = snapshot_text_rows()
-        source_fields = self._create_snapshot_text_collection(client, source, ("text_a", "text_b"))
-        self.insert(client, source, deepcopy(rows))
-        self.flush(client, source)
-        self.load_collection(client, source)
-        self._assert_snapshot_text_rows(client, source, rows, ("text_a", "text_b"))
-        self.create_snapshot(client, snapshot, source, db_name=db_name)
-        uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
-
-        # Prove the source really contains inline data and out-of-line LOBs before any Import.
-        cfg = get_minio_config(minio_host, minio_bucket)
-        store, bucket = new_minio_client(cfg), cfg["bucket"]
-        evidence = inspect_snapshot_text_lobs(store, bucket, uri, source_fields, rows, threshold, tmp_path)
-        log.info(f"SI-FN-15 source={source}, threshold_hint={threshold}, LOB evidence={evidence}")
-        scenarios = {
-            "keep_both": ("text_a", "text_b"),
-            "project_b": ("text_a",),
-            "append_nullable": ("text_a", "text_b", "text_c"),
-        }
-        url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        for scenario, text_fields in scenarios.items():
-            target = targets[scenario]
-            fields = self._create_snapshot_text_collection(client, target, text_fields)
-            for name in set(source_fields) & set(fields):
-                assert fields[name]["field_id"] == source_fields[name]["field_id"]
-                assert fields[name]["type"] == source_fields[name]["type"]
-            if scenario == "project_b":
-                assert "text_b" not in fields
-            if scenario == "append_nullable":
-                assert fields["text_c"].get("nullable") is True
-                assert fields["text_c"]["field_id"] not in {f["field_id"] for f in source_fields.values()}
-            definitions = self._definitions(client, target)
-
-            # Reuse exactly the same Referenced URI for all three targets.
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[uri]],
-                options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=cf.param_info.param_token,
-                timeout=30,
-            ).json()
-            assert response["code"] == 0 and response["data"]["jobId"], response
-            job_id = response["data"]["jobId"]
-            log.info(f"SI-FN-15 scenario={scenario}, target={target}, job_id={job_id}, uri={uri}")
-            progress = self._wait_for_import(url, job_id, db_name)
-            self._retain_import_resources = progress["state"] not in ("Completed", "Failed")
-            assert progress["state"] == "Completed" and progress["importedRows"] == len(rows), progress
-            self.load_collection(client, target)
-            self._assert_snapshot_text_rows(client, target, rows, text_fields)
-            self.release_collection(client, target)
-            assert self.get_load_state(client, target)[0]["state"].name == "NotLoad"
-            self.load_collection(client, target)
-            self._assert_snapshot_text_rows(client, target, rows, text_fields)
-            assert self._definitions(client, target) == definitions
-
-    @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("scenario", ["plain", "l0", "mapping"])
     def test_snapshot_import_external_bucket(self, snapshot_external_resources, scenario, db_name):
         """
@@ -3178,84 +2937,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert_owned_hnsw_search(results, queries, rows)
 
     @pytest.fixture
-    def snapshot_text_resources(self, snapshot_resources):
-        client, source, target, snapshot = snapshot_resources
-        targets = {"keep_both": target, "project_b": target + "_project", "append_nullable": target + "_nullable"}
-        try:
-            yield client, source, snapshot, targets
-        finally:
-            if not self._retain_import_resources:
-                # snapshot_resources owns the source, snapshot and keep_both target.
-                for name in (targets["project_b"], targets["append_nullable"]):
-                    if self.has_collection(client, name)[0]:
-                        self.drop_collection(client, name)
-                        assert not self.has_collection(client, name)[0]
-
-    def _create_snapshot_text_collection(self, client, name, text_fields):
-        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
-        self.add_field(schema, "id", DataType.INT64, is_primary=True)
-        self.add_field(schema, "marker", DataType.INT64)
-        self.add_field(schema, "vec", DataType.FLOAT_VECTOR, dim=DIM)
-        for field in text_fields:
-            self.add_field(schema, field, DataType.TEXT, nullable=field == "text_c")
-        indexes = self.prepare_index_params(client)[0]
-        indexes.add_index(field_name="vec", index_name="vec_idx", index_type="FLAT", metric_type="L2")
-        self.create_collection(
-            client,
-            name,
-            schema=schema,
-            index_params=indexes,
-            shards_num=1,
-            consistency_level="Strong",
-            force_teardown=False,
-        )
-        fields = {f["name"]: f for f in self.describe_collection(client, name)[0]["fields"]}
-        assert set(fields) == {"id", "marker", "vec", *text_fields}
-        return fields
-
-    def _assert_snapshot_text_rows(self, client, name, expected_rows, text_fields):
-        expected = {row["id"]: row for row in expected_rows}
-        wanted = {"id", "marker", "vec", *text_fields}
-        deadline, actual = time.monotonic() + 120, []
-        while (remaining := deadline - time.monotonic()) > 0:
-            actual = self.query(
-                client,
-                name,
-                filter="",
-                output_fields=sorted(wanted),
-                limit=len(expected) + 1,
-                consistency_level="Strong",
-                timeout=min(30, remaining),
-            )[0]
-            if len(actual) >= len(expected):
-                break
-            time.sleep(min(1, max(0, deadline - time.monotonic())))
-        assert len(actual) == len(expected), (name, len(actual), len(expected))
-        assert {row["id"] for row in actual} == set(expected)
-        for row in actual:
-            assert set(row) == wanted, (name, row["id"], set(row))
-            original = expected[row["id"]]
-            assert row["marker"] == original["marker"]
-            np.testing.assert_array_equal(np.asarray(row["vec"], dtype=np.float32), original["vec"])
-            for field in text_fields:
-                if field == "text_c":
-                    assert row[field] is None, (row["id"], field)
-                else:
-                    assert row[field] == original[field], (row["id"], field, "TEXT differs")
-                    assert len(row[field].encode("utf-8")) == len(original[field].encode("utf-8"))
-        remaining = deadline - time.monotonic()
-        assert remaining > 0, (name, "TEXT verification exhausted its 120s budget")
-        count = self.query(
-            client,
-            name,
-            filter="",
-            output_fields=["count(*)"],
-            consistency_level="Strong",
-            timeout=min(30, remaining),
-        )[0]
-        assert count[0]["count(*)"] == len(expected)
-
-    @pytest.fixture
     def snapshot_function_reader(self, snapshot_resources, minio_host, minio_bucket, tmp_path, db_name):
         client, _, _, _ = snapshot_resources
         cfg = get_minio_config(minio_host, minio_bucket)
@@ -3602,108 +3283,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 if self.has_collection(client, merged)[0]:
                     self.drop_collection(client, merged)
                     assert not self.has_collection(client, merged)[0]
-
-    def _create_key_fixture_collection(self, client, name, role):
-        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
-        for field, dtype, options in (
-            ("id", DataType.INT64, {"is_primary": True}),
-            ("source_uid", DataType.VARCHAR, {"max_length": 64}),
-            ("score", DataType.INT64, {}),
-            ("flag", DataType.BOOL, {}),
-            ("tag", DataType.VARCHAR, {"max_length": 64}),
-            ("vec", DataType.FLOAT_VECTOR, {"dim": DIM}),
-        ):
-            self.add_field(schema, field, dtype, **options)
-        if role != "missing":
-            options = {"nullable": role == "null"}
-            if role in ("partitioned_target", "plain_target"):
-                options["default_value"] = 7
-            if role == "partitioned_target":
-                options["is_partition_key"] = True
-            self.add_field(schema, "route_key", DataType.INT64, **options)
-        indexes = self.prepare_index_params(client)[0]
-        indexes.add_index(field_name="vec", index_name="vec_idx", index_type="FLAT", metric_type="L2")
-        options = {"num_partitions": 8} if role == "partitioned_target" else {}
-        self.create_collection(
-            client,
-            name,
-            schema=schema,
-            index_params=indexes,
-            shards_num=1,
-            consistency_level="Strong",
-            force_teardown=False,
-            **options,
-        )
-
-    def _assert_key_values(self, client, name, expected):
-        rows = self.query(
-            client,
-            name,
-            filter="id >= 0",
-            output_fields=["id", "route_key"],
-            limit=len(expected) + 1,
-            consistency_level="Strong",
-        )[0]
-        assert len(rows) == len(expected)
-        assert {r["id"]: r["route_key"] for r in rows} == {pk: r["route_key"] for pk, r in expected.items()}
-        for key in (0, 1, 2, 3, 7):
-            rows = self.query(
-                client,
-                name,
-                filter=f"route_key == {key}",
-                output_fields=["id", "route_key"],
-                limit=len(expected) + 1,
-                consistency_level="Strong",
-            )[0]
-            ids = {pk for pk, r in expected.items() if r["route_key"] == key}
-            assert len(rows) == len(ids) and {r["id"] for r in rows} == ids
-            assert all(r["route_key"] == key for r in rows)
-
-    @staticmethod
-    def _assert_key_placement(metadata, rows, expected, partition_key):
-        partitions = {name: int(pid) for name, pid in metadata["collection"]["partitions"].items()}
-        assert len(set(partitions.values())) == len(partitions)
-        if partition_key:
-            slots = {int(name.rsplit("_", 1)[1]): pid for name, pid in partitions.items()}
-            assert len(partitions) == 8 and set(slots) == set(range(8)), partitions
-        else:
-            assert set(partitions) == {"_default"}, partitions
-        assert len(rows) == len(expected) and {r["id"] for r in rows} == expected.keys()
-        counts = {pid: 0 for pid in partitions.values()}
-        for row in rows:
-            truth = expected[row["id"]]
-            assert row["route_key"] == truth["route_key"]
-            expected_partition = (
-                slots[int64_partition_slot(truth["route_key"], 8)] if partition_key else partitions["_default"]
-            )
-            assert row["partition_id"] == expected_partition, (row["id"], row["partition_id"], expected_partition)
-            np.testing.assert_array_equal(row["vector"], truth["vec"])
-            counts[expected_partition] += 1
-        log.info(f"SI-FN-07 physical routing verified, partitions={partitions}, row_counts={counts}")
-
-    @pytest.fixture
-    def snapshot_key_resources(self, snapshot_resources, minio_host, minio_bucket, db_name):
-        client, source, target, snapshot = snapshot_resources
-        control = f"{target}_control"
-        output_snapshots = {target: f"{snapshot}_routed", control: f"{snapshot}_control"}
-        cfg = get_minio_config(minio_host, minio_bucket)
-        store, bucket = new_minio_client(cfg), cfg["bucket"]
-        prefix = f"snapshot_import_fn07_{uuid4().hex}/export_a/"
-        assert not list(store.list_objects(bucket, prefix=prefix, recursive=True)), prefix
-        try:
-            yield client, source, target, control, snapshot, output_snapshots, store, bucket, prefix
-        finally:
-            if self._retain_import_resources:
-                log.warning(f"Export/Import may be active; retaining {control}, {prefix}, {output_snapshots}")
-            else:
-                for name, output_snapshot in output_snapshots.items():
-                    if self.has_collection(client, name)[0]:
-                        if output_snapshot in self.list_snapshots(client, name, db_name=db_name)[0]:
-                            self.drop_snapshot(client, output_snapshot, name, db_name=db_name)
-                remove_snapshot_export(store, bucket, prefix)
-                if self.has_collection(client, control)[0]:
-                    self.drop_collection(client, control)
-                    assert not self.has_collection(client, control)[0]
 
     @staticmethod
     def _assert_routing_snapshot_input(metadata, data, deletes):
@@ -4185,7 +3764,7 @@ OPTION_ERRORS = {
     "bad_timestamp": ("start_ts", "not-a-timestamp"),
     "reverse_range": ("start_ts", "18446744073709551615"),
 }
-FILE_ERRORS = ("empty_files", "two_entries", "two_uris", "empty_uri", "bare_key", "segment_manifest")
+FILE_ERRORS = ("empty_files", "two_entries", "two_uris", "empty_uri", "segment_manifest")
 REQUEST_FAILURES = {
     "missing_backup": ("create", r"source_type=snapshot requires backup=true"),
     "backup_false": ("create", r"source_type=snapshot requires backup=true"),
@@ -4204,7 +3783,6 @@ REQUEST_FAILURES = {
     "two_entries": ("create", r"snapshot-source import requires exactly one snapshot metadata path"),
     "two_uris": ("create", r"snapshot-source import requires exactly one snapshot metadata path"),
     "empty_uri": ("create", r"foreign_uri is empty"),
-    "bare_key": ("create", r"snapshot-source import requires a complete metadata URI"),
     "segment_manifest": (
         "create",
         r"restore metadata URI must end with snapshots/\{collectionID\}/metadata/\{snapshotID\}\.json",
@@ -4234,21 +3812,21 @@ OBJECT_FAILURES = {
     "missing_lob": ("job", r"snapshot LOB does not exist"),
     "corrupt_lob": ("job", r"failed to read TEXT-decoded segment batch.*Malformed file, invalid magic bytes"),
 }
-MAPPING_ERRORS = (
-    "missing_A",
-    "missing_empty",
-    "unknown_source",
-    "unknown_target",
-    "empty_source",
-    "empty_target",
-    "non_string",
-    "invalid_json",
-    "duplicate_key",
-    "oversized_utf8",
-    "partition_conflict",
-    "partition_key",
-    "missing_collection",
-)
+MAPPING_CREATE_FAILURES = {
+    "missing_A": r"partition_mapping must cover every source snapshot partition",
+    "missing_empty": r"partition_mapping must cover every source snapshot partition",
+    "unknown_source": r"partition_mapping source partition Unknown does not exist in the snapshot",
+    "unknown_target": r"partition not found\[partition=Unknown\]",
+    "empty_source": r"partition_mapping requires nonempty source and target names",
+    "empty_target": r"partition_mapping requires nonempty source and target names",
+    "non_string": r"partition_mapping requires nonempty source and target names",
+    "invalid_json": r"partition_mapping contains an invalid source name",
+    "duplicate_key": r"duplicate source partition in partition_mapping: A\b",
+    "oversized_utf8": r"partition_mapping must be at most 64 KiB",
+    "partition_conflict": r"partition_mapping cannot be combined with partition_name or a partition-key target collection",
+    "partition_key": r"partition_mapping cannot be combined with partition_name or a partition-key target collection",
+    "missing_collection": r"collection not found(?:\[database={db}\])?\[collection={collection}\]",
+}
 
 
 class TestSnapshotImportErrors(SnapshotBatchBase):
@@ -4276,6 +3854,48 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
     def _unchanged(batch, target, before):
         batch.reload_assert(target, plain_rows([-1]))
         assert batch.client.describe_collection(target) == before
+
+    @staticmethod
+    def _bucket_relative_key(batch, uri):
+        bucket, key = unquote(urlsplit(uri).path.lstrip("/")).split("/", 1)
+        assert bucket == batch.bucket
+        return key
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_batch_er01_import_bucket_relative_key(self, batch):
+        """
+        target: SI-ER-01, a bucket-relative metadata key uses instance storage
+        method: Import 32 snapshot rows using only the object key, then reload
+        expected: Completed/32; exact 33 rows including the target sentinel
+        """
+        _, uri, rows = self._source(batch)
+        target = self._target(batch)
+        key = self._bucket_relative_key(batch, uri)
+        batch.import_ok(target, key, len(rows), options=BASE_OPTIONS, label="SI-ER-01/bare_key")
+        batch.reload_assert(target, plain_rows([-1]) + rows)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_batch_er01_rejects_bucket_relative_key_with_external_spec(self, batch, minio_host, minio_bucket):
+        """
+        target: SI-ER-01, explicit external storage requires a complete metadata URI
+        method: submit a real snapshot key with a well-formed external_spec
+        expected: creation rejected for the missing URI authority; no job and no target changes
+        """
+        _, uri, _ = self._source(batch)
+        target = self._target(batch)
+        before = batch.client.describe_collection(target)
+        key = self._bucket_relative_key(batch, uri)
+        config = get_minio_config(minio_host, minio_bucket)
+        batch.secret_tokens.extend([config["access_key"], config["secret_key"]])
+        options = {**BASE_OPTIONS, "external_spec": build_external_spec(config, fmt="milvus-table")}
+        response = batch.request(target, key, options=options, label="SI-ER-01/bare_key_with_external_spec")
+
+        assert response["code"] != 0, batch.redact(response)
+        assert not (response.get("data") or {}).get("jobId"), batch.redact(response)
+        assert "snapshot-source import with external_spec requires a complete metadata URI" in response.get(
+            "message", ""
+        ), batch.redact(response)
+        self._unchanged(batch, target, before)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_batch_er01_valid_control(self, batch):
@@ -4335,7 +3955,6 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
                 "two_entries": [[uri], [uri]],
                 "two_uris": [[uri, uri]],
                 "empty_uri": [[""]],
-                "bare_key": [[urlsplit(uri).path.split("/" + batch.bucket + "/", 1)[1]]],
                 "segment_manifest": [
                     [urlsplit(uri)._replace(path=f"/{batch.bucket}/{metadata['manifest_list'][0]}").geturl()]
                 ],
@@ -4347,12 +3966,12 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         batch.assert_rows(source, rows)
 
     @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize("variant", MAPPING_ERRORS)
+    @pytest.mark.parametrize("variant", MAPPING_CREATE_FAILURES)
     def test_batch_er02_invalid_mapping(self, batch, variant):
         """
         target: SI-ER-02, reject incomplete/malformed/conflicting routing without partial data
         method: capture A/B/C/Empty source; alter one mapping condition; check target schema/partitions/sentinel
-        expected: rejection/Failed; no auto-created collection or partition
+        expected: create rejects with the specific reason and no job ID; partitions and data stay intact
         """
         source, uri, rows = self._source(batch, partitions=["A", "B", "C", "Empty"])
         target = self._target(batch, partitions=["X", "Y", "Z"])
@@ -4360,6 +3979,7 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         partitions = sorted(batch.client.list_partitions(target))
         mapping = {"_default": "_default", "A": "X", "B": "Y", "C": "Z", "Empty": "Z"}
         partition = None
+        reason = MAPPING_CREATE_FAILURES[variant]
         if variant == "missing_A":
             mapping.pop("A")
         elif variant == "missing_empty":
@@ -4384,7 +4004,7 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
                 uri,
                 options={**BASE_OPTIONS, "partition_mapping": json.dumps(mapping)},
                 label="SI-ER-02/" + variant,
-                reason=["collection", "not exist", "not found"],
+                failure=("create", reason.format(db=re.escape(batch.db), collection=re.escape(missing))),
             )
             assert not batch.client.has_collection(missing)
             self._unchanged(batch, target, before)
@@ -4404,15 +4024,18 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
                 keyed, schema=schema, index_params=index, num_partitions=2, consistency_level="Strong"
             )
             batch.client.insert(keyed, plain_rows([-1]))
-            mapping = {name: batch.client.list_partitions(keyed)[0] for name in mapping}
+            keyed_before = batch.client.describe_collection(keyed)
+            keyed_partitions = sorted(batch.client.list_partitions(keyed))
+            mapping = dict.fromkeys(mapping, keyed_partitions[0])
             batch.import_rejected(
                 keyed,
                 uri,
                 options={**BASE_OPTIONS, "partition_mapping": json.dumps(mapping)},
                 label="SI-ER-02/" + variant,
-                reason=["partition key", "partition-key", "partition_key"],
+                failure=("create", reason),
             )
-            batch.reload_assert(keyed, plain_rows([-1]))
+            self._unchanged(batch, keyed, keyed_before)
+            assert sorted(batch.client.list_partitions(keyed)) == keyed_partitions
             self._unchanged(batch, target, before)
             batch.assert_rows(source, rows)
             return
@@ -4430,13 +4053,7 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
             options={**BASE_OPTIONS, "partition_mapping": raw},
             partition=partition,
             label="SI-ER-02/" + variant,
-            reason=["64", "KiB", "size"]
-            if variant == "oversized_utf8"
-            else ["duplicate"]
-            if variant == "duplicate_key"
-            else ["source partition Unknown does not exist"]
-            if variant == "unknown_source"
-            else ["partition", "mapping", "JSON"],
+            failure=("create", reason),
         )
         self._unchanged(batch, target, before)
         assert sorted(batch.client.list_partitions(target)) == partitions
@@ -4675,15 +4292,45 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
 
 class TestSnapshotImportLegacyAssets(SnapshotBatchBase):
     @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize("kind", ["storage_v1", "storage_v2"])
-    def test_batch_er03_real_source_assets(self, request, kind):
+    def test_batch_er03_rejects_storage_v1(self, batch):
         """
-        target: SI-ER-03, real unsupported source assets must fail without partial data
-        method: 1. construct real V1/V2 files 2. require exact backup Import control 3. snapshot Import to sentinel target
-        expected: physical files readable by ordinary backup Import; snapshot source rejected; sentinel unchanged
+        target: SI-ER-03, reject a readable Storage V1 snapshot
+        method: verify the V1 fixture through ordinary backup Import, then submit it as a snapshot source
+        expected: Storage V1 is rejected and the target sentinel survives reload
         """
-        batch = request.getfixturevalue("batch")
-        fixture = build_legacy_storage_fixture(batch, 1 if kind == "storage_v1" else 2)
+        uri = self._legacy_source_uri(batch, version=1)
+        target = batch.create("target")
+        sentinel = plain_rows([-1])
+        batch.client.insert(target, sentinel)
+        batch.import_rejected(
+            target,
+            uri,
+            label="SI-ER-03/real_storage_v1",
+            reason=["snapshot-source import only supports StorageV2 and StorageV3 segments"],
+        )
+        batch.reload_assert(target, sentinel)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_batch_fn28_imports_storage_v2_into_storage_v3(self, batch):
+        """
+        target: SI-FN-28, import readable Storage V2 packed Parquet into Storage V3
+        method: import a V2 snapshot into a V3 target with a preexisting row, then reload
+        expected: 32 imported rows and one unchanged sentinel; all persisted target segments are V3
+        """
+        uri = self._legacy_source_uri(batch, version=2)
+        target = batch.create("target", properties={"collection.autocompaction.enabled": "false"})
+        sentinel = plain_rows([-1])
+        batch.client.insert(target, sentinel)
+        batch.client.flush(target)
+        rows = plain_rows(range(32))
+        batch.import_ok(target, uri, len(rows), label="SI-FN-28/storage_v2_to_v3")
+        batch.reload_assert(target, sentinel + rows)
+        segments = [s for s in batch.client.list_persistent_segments(target) if s.num_rows > 0]
+        assert sum(s.num_rows for s in segments) == len(rows) + len(sentinel), segments
+        assert {s.storage_version for s in segments} == {3}, segments
+
+    def _legacy_source_uri(self, batch, version):
+        fixture = build_legacy_storage_fixture(batch, version)
         uri = fixture["uri"]
         metadata = batch.metadata(uri)
         key = uri.split("/" + batch.bucket + "/", 1)[1]
@@ -4699,8 +4346,8 @@ class TestSnapshotImportLegacyAssets(SnapshotBatchBase):
             )
             for path in metadata["manifest_list"]
         ]
-        expected = 0 if kind == "storage_v1" else 2
-        assert any(segment["num_of_rows"] > 0 and segment["storage_version"] == expected for segment in segments)
+        data_segments = [segment for segment in segments if segment["num_of_rows"] > 0]
+        assert {segment["storage_version"] for segment in data_segments} == {0 if version == 1 else 2}
         checksums = fixture.get("physical_file_checksums")
         assert isinstance(checksums, dict) and checksums, "Authentic data-file evidence required"
         dependencies = {
@@ -4714,176 +4361,20 @@ class TestSnapshotImportLegacyAssets(SnapshotBatchBase):
         for path in dependencies:
             data = object_bytes(batch.store, batch.bucket, path)
             assert hashlib.sha256(data).hexdigest() == checksums[path]
-            assert data[:4] == (b"\xbc\xfa\xff\x00" if expected == 0 else b"PAR1"), "Not actual legacy data encoding"
-        target = batch.create("target")
-        batch.client.insert(target, plain_rows([-1]))
-        batch.import_rejected(
-            target,
-            uri,
-            label="SI-ER-03/real_" + kind,
-            reason=["snapshot-source import only supports StorageV3 segments"],
-        )
-        batch.reload_assert(target, plain_rows([-1]))
+            assert data[:4] == (b"\xbc\xfa\xff\x00" if version == 1 else b"PAR1"), "Not actual legacy data encoding"
+        return uri
 
 
-# Snapshot time windows, mixed-schema input and post-Import DML/compaction.
+# Post-Import DML and compaction.
 
 
 class TestSnapshotImportMutations(SnapshotBatchBase):
     @pytest.mark.tags(CaseLabel.L2)
-    def test_batch_fn24_time_windows(self, batch, tmp_path):
-        """
-        target: SI-FN-24, inclusive HybridTS filtering applies to both rows and deletes
-        method: 1. capture five mutation timestamps 2. prove raw input 3. Import seven windows 4. reload
-        expected: 80/88/56/64/32/32/0 source rows plus sentinel; out-of-window deletes have no effect
-        """
-        source = batch.create("source", properties={"collection.autocompaction.enabled": "false"})
-        connection = batch.client._get_connection()
-        context = batch.client._generate_call_context()
-        timestamps = []
-        for action, values in (
-            ("insert", range(32)),
-            ("insert", range(32, 64)),
-            ("delete", range(8)),
-            ("insert", range(64, 96)),
-            ("delete", [*range(8), *range(32, 40)]),
-        ):
-            mutation = (
-                connection.insert_rows(source, plain_rows(values), context=context, timeout=30)
-                if action == "insert"
-                else connection.delete(source, f"id in {list(values)}", context=context, timeout=30)
-            )
-            timestamps.append(mutation.timestamp)
-            batch.client.flush(source)
-        assert all(a < b for a, b in zip(timestamps, timestamps[1:]))
-        uri = batch.snapshot(source)
-        metadata, segments, _, _ = read_snapshot_inventory(batch.store, batch.bucket, uri)
-        data = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
-        assert sum(s["num_of_rows"] for s in data) == 96, "Missing raw history: fixture blocked"
-        manifests = snapshot_manifest_versions(metadata)
-        fields = {f["name"]: f["field_id"] for f in batch.client.describe_collection(source)["fields"]}
-        physical = []
-        for segment in data:
-            base, version = manifests[segment["segment_id"]]
-            physical.extend(
-                read_segment_rows(
-                    batch.store,
-                    batch.bucket,
-                    json.dumps({"base_path": base, "ver": version}),
-                    {"id": fields["id"], "vector": fields["vec"], "timestamp": 1},
-                    segment["num_of_rows"],
-                    16,
-                    tmp_path,
-                )
-            )
-        assert len(physical) == 96
-        for row in physical:
-            assert row["timestamp"] == timestamps[0 if row["id"] < 32 else 1 if row["id"] < 64 else 3]
-        deletes = []
-        metadata_key = uri.split("/" + batch.bucket + "/", 1)[1]
-        for segment in segments:
-            if segment["segment_level"] == 1:
-                for field in segment["deltalog_files"]:
-                    for entry in field["binlogs"]:
-                        key = _snapshot_read_path(entry["log_path"], metadata, metadata_key, batch.bucket, "referenced")
-                        deletes.extend(_legacy_delete_records(object_bytes(batch.store, batch.bucket, key)))
-        assert {(pk, ts) for pk, ts in deletes} >= {
-            *((pk, timestamps[2]) for pk in range(8)),
-            *((pk, timestamps[4]) for pk in [*range(8), *range(32, 40)]),
-        }, "Missing duplicate-delete history: fixture blocked"
-        batch.record("time_fixture", timestamps=timestamps, raw_rows=len(physical), deletes=deletes)
-        windows = [
-            ("all", None, None, [*range(8, 32), *range(40, 96)]),
-            ("T1-T4", timestamps[0], timestamps[3], range(8, 96)),
-            ("T1-T3", timestamps[0], timestamps[2], range(8, 64)),
-            ("T2-T4", timestamps[1], timestamps[3], range(32, 96)),
-            ("T2plus1-T4", timestamps[1] + 1, timestamps[3], range(64, 96)),
-            ("T2-T2", timestamps[1], timestamps[1], range(32, 64)),
-            ("T3-T3", timestamps[2], timestamps[2], []),
-        ]
-        for label, start, end, pks in windows:
-            target = batch.create("target_" + label.replace("-", "_"))
-            batch.client.insert(target, plain_rows([-1]))
-            options = {"backup": "true", "source_type": "snapshot", "auto_commit": "true"}
-            if start is not None:
-                options.update(start_ts=str(start), end_ts=str(end))
-            batch.import_ok(target, uri, len(pks), options, label="SI-FN-24/" + label)
-            batch.reload_assert(target, plain_rows([-1, *pks]))
-
-    @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize("default", [None, 7], ids=["nullable", "default7"])
-    def test_batch_fn25_mixed_schema_segments(self, batch, default, tmp_path):
-        """
-        target: SI-FN-25, each input manifest independently projects missing/new columns
-        method: 1. flush old rows 2. add score and write NULL/0/value 3. inspect manifests 4. Import/reload
-        expected: 96 rows; missing and NULL score fill target default; explicit 0/value retained
-        """
-        source = batch.create("source", properties={"collection.autocompaction.enabled": "false"})
-        rows = plain_rows(range(96))
-        batch.client.insert(source, deepcopy(rows[:32]))
-        batch.client.flush(source)
-        batch.client.add_collection_field(source, "score", DataType.INT64, nullable=True)
-        for row in rows[32:]:
-            row["score"] = None if row["id"] < 64 and row["id"] % 2 == 0 else 0 if row["id"] < 64 else 1000 + row["id"]
-        batch.client.insert(source, deepcopy(rows[32:64]))
-        batch.client.flush(source)
-        batch.client.insert(source, deepcopy(rows[64:]))
-        batch.client.flush(source)
-        uri = batch.snapshot(source)
-        metadata, segments, _, deleted = read_snapshot_inventory(batch.store, batch.bucket, uri)
-        assert not deleted
-        score_id = next(
-            f["field_id"] for f in batch.client.describe_collection(source)["fields"] if f["name"] == "score"
-        )
-        present = []
-        physical_ids = {f["name"]: f["field_id"] for f in batch.client.describe_collection(source)["fields"]}
-        observed = set()
-        segment_rows = {s["segment_id"]: s["num_of_rows"] for s in segments}
-        for segment_id, (base, version) in snapshot_manifest_versions(metadata).items():
-            manifest = avro_manifest(batch.store, batch.bucket, base, version)
-            columns = {column for group in manifest["column_groups"] for column in group["columns"]}
-            present.append(str(score_id) in columns)
-            selected = {"id": physical_ids["id"], "vector": physical_ids["vec"]}
-            if present[-1]:
-                selected["score"] = score_id
-            physical = read_segment_rows(
-                batch.store,
-                batch.bucket,
-                json.dumps({"base_path": base, "ver": version}),
-                selected,
-                segment_rows[segment_id],
-                16,
-                tmp_path,
-            )
-            for row in physical:
-                pk = row["id"]
-                assert pk not in observed
-                observed.add(pk)
-                assert present[-1] == (pk >= 32), (pk, present[-1])
-                if pk >= 32:
-                    assert row["score"] == rows[pk]["score"], row
-        assert any(present) and not all(present), "No physically mixed schema: fixture blocked"
-        assert observed == set(range(96))
-        assert sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1) == 96
-        batch.record("mixed_schema_fixture", score_field_id=score_id, manifests_have_score=present)
-        options = {"nullable": True}
-        if default is not None:
-            options["default_value"] = default
-        target = batch.create("target", [("score", DataType.INT64, options)])
-        assert (
-            batch.client.describe_collection(source)["fields"][-1]["field_id"]
-            == batch.client.describe_collection(target)["fields"][-1]["field_id"]
-        )
-        expected = [{**row, "score": default if row.get("score") is None else row["score"]} for row in rows]
-        batch.import_ok(target, uri, 96, label="SI-FN-25")
-        batch.reload_assert(target, expected)
-
-    @pytest.mark.tags(CaseLabel.L2)
     def test_batch_fn26_mutations_and_compaction(self, batch):
         """
         target: SI-FN-26, imported rows remain mutable through real compaction
-        method: 1. Import 128+sentinel 2. delete/upsert/insert 3. require compaction input IDs 4. reload
-        expected: 129 exact rows; deleted absent, updates/new rows preserved; plans include Import segment
+        method: 1. Import 128+sentinel 2. delete/upsert/insert 3. confirm compaction output 4. reload
+        expected: successful compaction of an imported segment; 129 exact rows after reload
         """
         source = batch.create("source")
         target = batch.create("target", properties={"collection.autocompaction.enabled": "false"})
@@ -4909,20 +4400,16 @@ class TestSnapshotImportMutations(SnapshotBatchBase):
         expected = plain_rows([-1]) + updates + plain_rows(range(32, 144))
         batch.assert_rows(target, expected)
         compact_id = batch.client.compact(target, timeout=30)
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            state = batch.client.get_compaction_state(compact_id, timeout=min(30, max(1, deadline - time.monotonic())))
-            if "completed" in str(state).lower():
-                break
-            time.sleep(2)
-        else:
-            pytest.fail("Compaction did not complete within 600s")
-        plans = batch.client.get_compaction_plans(compact_id, timeout=30)
-        sources = {segment for plan in plans.plans for segment in plan.sources}
-        assert sources & imported_ids, ("Compaction did not process imported rows", sources, imported_ids)
-        batch.record(
-            "compaction", compact_id=compact_id, imported_ids=sorted(imported_ids), processed_ids=sorted(sources)
-        )
+        assert compact_id > 0, f"No compaction tasks scheduled for {target}: {compact_id}"
+        self.wait_for_compaction_ready(batch.client, compact_id, timeout=600)
+        plans = batch.client.get_compaction_plans(compact_id, timeout=30).plans
+        imported_outputs = [
+            {"sources": list(plan.sources), "target": plan.target}
+            for plan in plans
+            if imported_ids.intersection(plan.sources) and plan.target > 0 and plan.target not in plan.sources
+        ]
+        assert imported_outputs, f"No compaction output for imported segments {imported_ids}: {plans}"
+        batch.record("compaction", compact_id=compact_id, imported_ids=sorted(imported_ids), plans=imported_outputs)
         batch.reload_assert(target, expected)
         assert (
             batch.client.query(target, filter="id in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", output_fields=["id"])

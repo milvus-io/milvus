@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import fastavro
 import numpy as np
@@ -445,15 +445,6 @@ def read_snapshot_partition_rows(
     return metadata, rows, objects
 
 
-def int64_partition_slot(value, partition_count):
-    """Independent Murmur3 implementation for Milvus Int64 routing, not Python hash()."""
-    from sklearn.utils import murmurhash3_32
-
-    assert type(value) is int and -(2**63) <= value < 2**63 and partition_count > 0
-    digest = murmurhash3_32(value.to_bytes(8, "little", signed=True), seed=0, positive=True)
-    return (digest & 0x7FFFFFFF) % partition_count
-
-
 def read_snapshot_commit_timestamps(store, bucket, metadata_uri, layout="referenced"):
     """Require nonzero captured commit timestamps in the no-L0 FN-04 fixture."""
     _, segments, objects, deleted = read_snapshot_inventory(store, bucket, metadata_uri, layout)
@@ -767,6 +758,8 @@ class BatchContext:
         if failure:
             expected_stage, pattern = failure
             assert stage == expected_stage, (label, expected_stage, stage, self.redact(message))
+            if expected_stage == "create":
+                assert not (result.get("data") or {}).get("jobId"), (label, self.redact(result))
             assert re.search(pattern, message, re.IGNORECASE), (label, pattern, self.redact(message))
         self.record("rejected", label=label, stage=stage, reason=message)
 
@@ -2120,46 +2113,12 @@ def scalar_filters(fields, expected):
 # FN-15 text fixtures and read-only evidence from exact snapshot manifests.
 
 
-def snapshot_text_rows():
-    """Generate 32 rows with different inline/LOB text positions in each column.
-
-    The threshold environment value is a fixture sizing hint, to be checked in
-    environment preflight. Actual reference flags and files must still prove LOB.
-    """
-    threshold = int(os.getenv("MILVUS_TEXT_INLINE_THRESHOLD", "65536"))
-    assert threshold > 0
-
-    def text(field, pk, kind):
-        prefix = f"{field}:PK={pk}:"
-        if kind == 0:
-            return ""
-        if kind == 1:
-            return prefix + "short English"
-        if kind == 2:
-            return prefix + "中文🙂不同内容"
-        unit = "中文🙂/snapshot payload/"
-        size = max(96 * 1024, threshold + 1024)
-        return prefix + unit * (size // len(unit.encode("utf-8")) + 1)
-
-    rows = [
-        {
-            "id": pk,
-            "marker": 1000 + pk,
-            "vec": [(pk * 32 + i) / 4096 for i in range(32)],
-            "text_a": text("text_a", pk, pk % 4),
-            "text_b": text("text_b", pk, (pk + 1) % 4),
-        }
-        for pk in range(32)
-    ]
-    return rows, threshold
-
-
 def inspect_snapshot_lob_inventory(store, bucket, uri, fields, case_id="SI-FN-17"):
     """Prove real registered TEXT LOB objects without decoding private data encodings.
 
     This is the ownership case's fixture check. Exact logical TEXT values are
     checked separately through query before and after deleting the export.
-    Per-row inline/reference encoding checks remain in inspect_snapshot_text_lobs.
+    SI-FN-15 checks per-row inline/reference encoding in the Agentic L3 regression.
     """
     metadata, segments, deletes, _ = read_snapshot_partition_inventory(store, bucket, uri, case_id=case_id)
     assert metadata["layout"] in ("SnapshotLayoutReferenced", 1)
@@ -2189,73 +2148,3 @@ def inspect_snapshot_lob_inventory(store, bucket, uri, fields, case_id="SI-FN-17
             evidence[names[field_id]].add(key)
     assert all(evidence.values()), f"{case_id} requires actual LOB objects in both TEXT columns"
     return {name: sorted(keys) for name, keys in evidence.items()}
-
-
-def inspect_snapshot_text_lobs(store, bucket, uri, fields, expected_rows, threshold, tmp_path, case_id="SI-FN-15"):
-    """Require real inline values and existing, nonempty registered LOB objects in both TEXT columns.
-
-    This checks source preparation only. Public query assertions verify text
-    values; it does not claim that an unprojected LOB is never opened by Import.
-    """
-    metadata, segments, deletes, _ = read_snapshot_partition_inventory(store, bucket, uri, case_id=case_id)
-    assert metadata["layout"] in ("SnapshotLayoutReferenced", 1)
-    assert not deletes, f"{case_id} requires a source without L0 deletes"
-    manifests = snapshot_manifest_versions(metadata)
-    expected = {row["id"]: row for row in expected_rows}
-    seen = set()
-    evidence = {name: {"inline": 0, "lob": 0, "files": set()} for name in ("text_a", "text_b")}
-    physical_ids = {"id": fields["id"]["field_id"], "vector": fields["vec"]["field_id"]}
-    physical_ids.update({name: fields[name]["field_id"] for name in evidence})
-    for segment in segments:
-        base, version = manifests[segment["segment_id"]]
-        manifest_key = f"{base}/_metadata/manifest-{version}.avro"
-        records = list(fastavro.reader(io.BytesIO(object_bytes(store, bucket, manifest_key))))
-        assert len(records) == 1
-        manifest = records[0]
-        lob_root = base.rsplit("/", 1)[0] + "/lobs/"
-        registered = {}
-        for entry in manifest.get("lob_files", []):
-            path = entry["path"]
-            assert path and "://" not in path and ".." not in path.split("/")
-            key = path if path.startswith(lob_root) else lob_root + path
-            identity = (entry["field_id"], key)
-            assert identity not in registered, "Duplicate manifest LOB registration"
-            registered[identity] = entry
-        physical = read_segment_rows(
-            store,
-            bucket,
-            json.dumps({"base_path": base, "ver": version}),
-            physical_ids,
-            segment["num_of_rows"],
-            32,
-            tmp_path,
-        )
-        for row in physical:
-            pk = row["id"]
-            assert pk in expected and pk not in seen, ("Unexpected or repeated source PK", pk)
-            seen.add(pk)
-            for name, counts in evidence.items():
-                ref = row[name]
-                assert isinstance(ref, bytes) and ref, ("Expected encoded TEXT reference", pk, name)
-                original = expected[pk][name].encode("utf-8")
-                if ref[0] == 0:
-                    assert ref[1:] == original, ("Inline TEXT bytes differ", pk, name)
-                    assert len(original) < threshold, ("Long fixture stayed inline; check actual threshold", pk, name)
-                    counts["inline"] += 1
-                else:
-                    assert ref[0] == 1 and len(ref) == 24 and ref[1:4] == b"\x00\x00\x00"
-                    assert len(original) >= threshold, ("Short fixture became LOB; check actual threshold", pk, name)
-                    file_id = str(UUID(bytes=ref[4:20]))
-                    key = f"{lob_root}{fields[name]['field_id']}/_data/{file_id}.vx"
-                    entry = registered[(fields[name]["field_id"], key)]
-                    offset = int.from_bytes(ref[20:24], "little", signed=True)
-                    assert 0 <= offset < entry["total_rows"] and entry["valid_rows"] > 0
-                    if key not in counts["files"]:
-                        assert store.stat_object(bucket, key).size > 0, key
-                        counts["files"].add(key)
-                    counts["lob"] += 1
-    assert seen == set(expected)
-    for counts in evidence.values():
-        assert counts["inline"] > 0 and counts["lob"] > 0 and counts["files"], f"{case_id} LOB fixture not established"
-        counts["files"] = sorted(counts["files"])
-    return evidence

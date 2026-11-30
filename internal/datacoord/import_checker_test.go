@@ -555,6 +555,7 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 		jobID        int64 = 1
 		collectionID int64 = 100
 		partitionID  int64 = 101
+		channelName        = "v1"
 		taskA        int64 = 10
 		taskB        int64 = 20
 		segmentA     int64 = 1001
@@ -563,23 +564,21 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 		nodeID       int64 = 7
 	)
 
-	mt, err := meta.NewMemoryMeta(t)
+	mt, dm, err := newMemoryMetaWithDomainMetas(t)
 	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema()})
 	for _, id := range []int64{segmentA, segmentB} {
 		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
-			ID: id, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: "v1",
+			ID: id, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: channelName,
 			State: commonpb.SegmentState_Importing, IsImporting: true, StorageVersion: storage.StorageV3,
 		})))
 	}
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: existingID, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: "v1",
+		ID: existingID, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: channelName,
 		State: commonpb.SegmentState_Flushed, NumOfRows: 1, CommitTimestamp: 50,
 		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/100/101/1003", 1),
 	})))
 	existing := mt.GetSegment(ctx, existingID).Clone()
-	canLoad, err := isQueryRecoverableSegment(existing)
-	require.NoError(t, err)
-	require.True(t, canLoad, "the existing segment is the visibility control")
 	// Seed the tasks in the catalog and use the normal loader to attach their dependencies.
 	for _, ids := range [][2]int64{{taskA, segmentA}, {taskB, segmentB}} {
 		require.NoError(t, mt.Catalog.SaveImportTask(ctx, &datapb.ImportTaskV2{
@@ -592,7 +591,7 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{
 			JobID: jobID, CollectionID: collectionID, PartitionIDs: []int64{partitionID},
-			Vchannels: []string{"v1"}, State: internalpb.ImportJobState_Importing,
+			Vchannels: []string{channelName}, State: internalpb.ImportJobState_Importing,
 			Options: append(bulkimport.SnapshotImportTestOptions(), &commonpb.KeyValuePair{
 				Key: importutilv2.AutoCommitKey, Value: "false",
 			}),
@@ -600,6 +599,19 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 		},
 		Tr: timerecord.NewTimeRecorder("snapshot import"),
 	}))
+	server := &Server{ctx: ctx, meta: mt, domainMetas: *dm, importMeta: imports}
+	handler := newServerHandler(server)
+	channel := &meta.ChannelMeta{
+		Name: channelName, CollectionID: collectionID,
+		StartPosition: &msgpb.MsgPosition{ChannelName: channelName, Timestamp: 1},
+	}
+	assertRecovery := func(stage string) {
+		t.Helper()
+		recovery := handler.GetQueryVChanPositions(channel, partitionID)
+		require.Equal(t, []int64{existingID}, recovery.GetFlushedSegmentIds(), stage)
+		require.Empty(t, recovery.GetUnflushedSegmentIds(), stage)
+	}
+
 	checker := &bulkimport.Checker{Ctx: ctx, Meta: mt, ImportMeta: imports}
 	workers := session.NewMockCluster(t)
 	outputManifest := packed.MarshalManifestPath("files/insert_log/100/101/1001", 1)
@@ -620,6 +632,7 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 	require.True(t, output.GetIsImporting())
 	checker.CheckImportingJob(imports.GetJob(ctx, jobID))
 	require.Equal(t, internalpb.ImportJobState_Importing, imports.GetJob(ctx, jobID).GetState())
+	assertRecovery("after task A completes while task B is still running")
 
 	const failure = "second snapshot import task could not read its source"
 	workers.EXPECT().QueryImport(nodeID, &datapb.QueryImportRequest{JobID: jobID, TaskID: taskB}).
@@ -632,7 +645,8 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 	require.Equal(t, datapb.ImportTaskStateV2_Failed, imports.GetTask(ctx, taskA).GetState())
 	require.Equal(t, datapb.ImportTaskStateV2_Failed, imports.GetTask(ctx, taskB).GetState())
 
-	server := &Server{meta: mt, importMeta: imports}
+	assertRecovery("after task B fails and the failed job is processed")
+
 	server.UpdateStateCode(commonpb.StateCode_Healthy)
 	status, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: jobID})
 	require.NoError(t, err)
@@ -643,10 +657,6 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 	for _, id := range []int64{segmentA, segmentB} {
 		segment := mt.GetSegment(ctx, id)
 		require.Zero(t, segment.GetCommitTimestamp())
-		canLoad, err := isQueryRecoverableSegment(segment)
-		require.NoError(t, err)
-		require.True(t, !canLoad || segment.GetState() == commonpb.SegmentState_Dropped,
-			"query recovery must exclude segment %d", id)
 	}
 	require.True(t, proto.Equal(existing.SegmentInfo, mt.GetSegment(ctx, existingID).SegmentInfo))
 }
