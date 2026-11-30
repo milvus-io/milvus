@@ -156,16 +156,13 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
 		impl.replicatedMu.Lock()
 		defer impl.replicatedMu.Unlock()
-		// The inner interceptor switches role before the final WAL append.
 		id, err := append(ctx, msg)
-		if message.MustAsMutableAlterReplicateConfigMessageV2(msg).Header().Ignore {
+		if err != nil || message.MustAsMutableAlterReplicateConfigMessageV2(msg).Header().Ignore {
 			return id, err
 		}
 		impl.topologyGeneration++
-		if err == nil {
-			// The WAL lock interceptor has aborted every session on this PChannel.
-			impl.txnInsertResultBuffers.Clear()
-		}
+		// The WAL lock interceptor has aborted every session on this PChannel.
+		impl.txnInsertResultBuffers.Clear()
 		return id, err
 	}
 	replicated := msg.ReplicateHeader() != nil
@@ -363,7 +360,7 @@ func (impl *idempotencyInterceptor) appendIdempotentMessage(ctx context.Context,
 			return nil, err
 		}
 		failpoint.Inject("beforeIdempotencyAppend", func(value failpoint.Value) {
-			walpoint.Hit(ctx, value, walpoint.BeforeIdempotencyAppend, msg, nil, insertResult)
+			walpoint.Hit(ctx, value, msg, nil, insertResult)
 		})
 		msgID, err := append(ctx, msg)
 		if err != nil {
@@ -382,7 +379,7 @@ func (impl *idempotencyInterceptor) appendIdempotentMessage(ctx context.Context,
 			return nil, err
 		}
 		failpoint.Inject("afterIdempotencyAppend", func(value failpoint.Value) {
-			walpoint.Hit(ctx, value, walpoint.AfterIdempotencyAppend, msg, msgID, insertResult)
+			walpoint.Hit(ctx, value, msg, msgID, insertResult)
 		})
 		window.Complete(begin.Pending, commitResultFromAppendContext(ctx, msgID, insertResult), msg)
 		return msgID, nil
@@ -432,7 +429,7 @@ func (impl *idempotencyInterceptor) appendIdempotentTxnCommitMessage(ctx context
 			return nil, err
 		}
 		failpoint.Inject("beforeIdempotencyAppend", func(value failpoint.Value) {
-			walpoint.Hit(ctx, value, walpoint.BeforeIdempotencyAppend, msg, nil, insertResult)
+			walpoint.Hit(ctx, value, msg, nil, insertResult)
 		})
 		msgID, err := append(ctx, msg)
 		if err != nil {
@@ -440,7 +437,7 @@ func (impl *idempotencyInterceptor) appendIdempotentTxnCommitMessage(ctx context
 			return nil, err
 		}
 		failpoint.Inject("afterIdempotencyAppend", func(value failpoint.Value) {
-			walpoint.Hit(ctx, value, walpoint.AfterIdempotencyAppend, msg, msgID, insertResult)
+			walpoint.Hit(ctx, value, msg, msgID, insertResult)
 		})
 		window.Complete(begin.Pending, commitResultFromAppendContext(ctx, msgID, insertResult), msg)
 		return msgID, nil

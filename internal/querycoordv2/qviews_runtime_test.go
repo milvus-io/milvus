@@ -50,7 +50,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
@@ -261,19 +260,9 @@ func newRuntimeDataViewProvider(t *testing.T) *fakeRuntimeDataViewProvider {
 }
 
 type fakeRuntimeBalancer struct {
-	started    bool
-	stopped    bool
-	triggers   []balancer.TriggerScope
-	completion *syncutil.Future[error]
-}
-
-func (b *fakeRuntimeBalancer) TriggerWithCompletion(...balancer.TriggerScope) *syncutil.Future[error] {
-	if b.completion != nil {
-		return b.completion
-	}
-	completion := syncutil.NewFuture[error]()
-	completion.Set(nil)
-	return completion
+	started  bool
+	stopped  bool
+	triggers []balancer.TriggerScope
 }
 
 func (b *fakeRuntimeBalancer) Start(context.Context) {
