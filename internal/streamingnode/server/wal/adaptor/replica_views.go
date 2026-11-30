@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -20,10 +22,10 @@ func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 	return qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(v.Meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(v.Meta.Version)}
 }
 
-// Restore pending prepares through the same assignment fence as live commands.
-// A reader treats omission from its first snapshot as a retirement.
+// A promoted reader may still be Ready for a durable Up. Reconcile those views
+// locally and restore pending prepares through the same fence as live commands.
 func (h *writerViewControl) seed(pchannel string, desired []*viewpb.QueryViewOfShard) {
-	var prepares []handler.ApplyView
+	var commands []handler.ApplyView
 	for _, v := range desired {
 		if funcutil.ToPhysicalChannel(v.Meta.Vchannel) != pchannel {
 			continue
@@ -34,15 +36,16 @@ func (h *writerViewControl) seed(pchannel string, desired []*viewpb.QueryViewOfS
 		}
 		if state == viewpb.QueryViewState_QueryViewStatePreparing && v.Meta.RequiredStreamingVersion > 0 {
 			h.publisher.ExpectInitialView(key)
-			local := qviews.NewFullQueryViewAtStreamingNode(v.Meta, v.StreamingNode, v.QueryNode).IntoProto()
-			local.Meta.State = state
-			prepares = append(prepares, handler.ApplyView{View: qviews.NewQueryViewAtWorkNodeFromProto(local)})
-		} else {
+		} else if state != viewpb.QueryViewState_QueryViewStateUp {
 			h.publisher.PublishView(key, state)
+			continue
 		}
+		local := proto.CloneOf(v)
+		local.Meta.State = state
+		commands = append(commands, handler.ApplyView{View: qviews.NewQueryViewAtWorkNodeFromProto(local)})
 	}
-	sort.SliceStable(prepares, func(i, j int) bool { return prepares[j].View.Version().GT(prepares[i].View.Version()) })
-	h.ApplyViews(prepares)
+	sort.SliceStable(commands, func(i, j int) bool { return commands[j].View.Version().GT(commands[i].View.Version()) })
+	h.ApplyViews(commands)
 }
 
 type viewOperation struct {
