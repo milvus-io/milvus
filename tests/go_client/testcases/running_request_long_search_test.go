@@ -43,13 +43,13 @@ func TestGoCancelLongSearchWorkerExit(t *testing.T) {
 }
 
 func checkGoCancelLongSearchWorkerExit(t *testing.T, transport string) {
-	var rest runningSearchREST
+	var rest *runningSearchREST
 	if transport == "rest" {
-		rest.uri = strings.TrimRight(os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_URI"), "/")
-		if rest.uri == "" {
+		uri := strings.TrimRight(os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_URI"), "/")
+		if uri == "" {
 			t.Skip("requires the T14 REST management endpoint")
 		}
-		rest.token = os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_TOKEN")
+		rest = &runningSearchREST{uri: uri, token: os.Getenv("MILVUS_RUNNING_REQUEST_T14_REST_TOKEN")}
 	}
 	worker := newRunningRequestEvidencePod(t, "T14_WORKER", "querynode")
 	for _, stage := range []string{"waiting", "computing", "compute_log"} {
@@ -100,15 +100,7 @@ func checkGoCancelLongSearchWorkerExit(t *testing.T, transport string) {
 				return matching
 			}
 			list := func() []*entity.RunningRequest {
-				if transport == "rest" {
-					data := rest.post(t, ctx, "list", map[string]any{"collectionName": collection.Name})
-					rows := make([]*entity.RunningRequest, 0, len(data.Requests))
-					for _, row := range data.Requests {
-						rows = append(rows, &entity.RunningRequest{ID: row.ID, TraceID: row.Trace, Type: row.Type, Cancellable: row.Cancellable})
-					}
-					return rows
-				}
-				return runningRequestSpecialtyList(t, ctx, operator, collection.Name)
+				return rest.list(t, ctx, operator, collection.Name)
 			}
 			var requestID string
 			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
@@ -163,15 +155,7 @@ func checkGoCancelLongSearchWorkerExit(t *testing.T, transport string) {
 			}
 			require.Empty(t, events("t14-exit"), "worker already exited")
 			reason := "cancel long Search during " + stage
-			if transport == "rest" {
-				data := rest.post(t, ctx, "cancel", map[string]any{"requestIds": []string{requestID}, "reason": reason})
-				require.Len(t, data.Canceled, 1)
-				require.Equal(t, requestID, data.Canceled[0].ID)
-				require.Empty(t, data.NotFound)
-				require.Empty(t, data.Undetermined)
-			} else {
-				cancelRunningRequestSpecialty(t, ctx, operator, requestID, reason)
-			}
+			rest.cancel(t, ctx, operator, requestID, reason)
 			requireRunningRequestCanceled(t, receiveRunningRequestResult(t, ctx, done), reason)
 			exit := waitEvent("t14-exit")
 			require.Equal(t, start.Task, exit.Task)
@@ -226,10 +210,11 @@ type runningSearchREST struct {
 }
 
 type runningSearchRESTRow struct {
-	ID          string `json:"requestId"`
-	Trace       string `json:"traceId"`
-	Type        string `json:"type"`
-	Cancellable bool   `json:"cancellable"`
+	ID          string  `json:"requestId"`
+	Trace       string  `json:"traceId"`
+	Type        string  `json:"type"`
+	Cancellable bool    `json:"cancellable"`
+	TaskIDs     []int64 `json:"taskIds"`
 }
 
 type runningSearchRESTResult struct {
@@ -270,4 +255,42 @@ func (r runningSearchREST) post(t *testing.T, ctx context.Context, action string
 		require.False(t, node.Unimplemented)
 	}
 	return reply.Data
+}
+
+func runRunningRequestCheckpointTransports(t *testing.T, check func(*testing.T, *runningSearchREST)) {
+	t.Helper()
+	t.Run("go", func(t *testing.T) { check(t, nil) })
+	t.Run("rest", func(t *testing.T) {
+		uri := strings.TrimRight(os.Getenv("MILVUS_RUNNING_REQUEST_CHECKPOINT_REST_URI"), "/")
+		if uri == "" {
+			t.Skip("requires MILVUS_RUNNING_REQUEST_CHECKPOINT_REST_URI")
+		}
+		check(t, &runningSearchREST{uri: uri, token: os.Getenv("MILVUS_RUNNING_REQUEST_CHECKPOINT_REST_TOKEN")})
+	})
+}
+
+func (r *runningSearchREST) list(t *testing.T, ctx context.Context, operator *client.Client, collection string) []*entity.RunningRequest {
+	if r == nil {
+		return runningRequestSpecialtyList(t, ctx, operator, collection)
+	}
+	data := r.post(t, ctx, "list", map[string]any{"collectionName": collection})
+	rows := make([]*entity.RunningRequest, 0, len(data.Requests))
+	for _, row := range data.Requests {
+		rows = append(rows, &entity.RunningRequest{
+			ID: row.ID, TraceID: row.Trace, Type: row.Type, Cancellable: row.Cancellable, TaskIDs: row.TaskIDs,
+		})
+	}
+	return rows
+}
+
+func (r *runningSearchREST) cancel(t *testing.T, ctx context.Context, operator *client.Client, id, reason string) {
+	if r == nil {
+		cancelRunningRequestSpecialty(t, ctx, operator, id, reason)
+		return
+	}
+	data := r.post(t, ctx, "cancel", map[string]any{"requestIds": []string{id}, "reason": reason})
+	require.Len(t, data.Canceled, 1)
+	require.Equal(t, id, data.Canceled[0].ID)
+	require.Empty(t, data.NotFound)
+	require.Empty(t, data.Undetermined)
 }

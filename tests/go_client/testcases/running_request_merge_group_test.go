@@ -18,6 +18,10 @@ import (
 )
 
 func TestGoCancelMergedSearchGroupMember(t *testing.T) {
+	runRunningRequestCheckpointTransports(t, checkGoCancelMergedSearchGroupMember)
+}
+
+func checkGoCancelMergedSearchGroupMember(t *testing.T, rest *runningSearchREST) {
 	if os.Getenv("RR_QUERY_PATH") != "legacy" {
 		t.Skip("requires a checkpoint build that uses the legacy QueryNode search scheduler")
 	}
@@ -79,7 +83,7 @@ func TestGoCancelMergedSearchGroupMember(t *testing.T) {
 				}
 				return false
 			})
-			rows := runningRequestSpecialtyList(t, ctx, operator, collection.Name)
+			rows := rest.list(t, ctx, operator, collection.Name)
 			require.Len(t, rows, 2)
 			ids := make(map[string]string)
 			for _, row := range rows {
@@ -108,7 +112,7 @@ func TestGoCancelMergedSearchGroupMember(t *testing.T) {
 				})
 			}
 			reason := "cancel one member of a merged Search group"
-			cancelRunningRequestSpecialty(t, ctx, operator, ids[target], reason)
+			rest.cancel(t, ctx, operator, ids[target], reason)
 			wait(func(events []runningRequestSpecialtyEvent) bool {
 				for _, event := range events {
 					if event.Event == "cancel_arrived" && event.Trace == target {
@@ -142,7 +146,7 @@ func TestGoCancelMergedSearchGroupMember(t *testing.T) {
 				}
 				return finished[traces[0]] && finished[traces[1]] && (phase != "queued" || pruned)
 			})
-			require.Empty(t, runningRequestSpecialtyList(t, ctx, operator, collection.Name))
+			require.Empty(t, rest.list(t, ctx, operator, collection.Name))
 		})
 	}
 }

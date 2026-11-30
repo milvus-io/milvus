@@ -32,3 +32,9 @@ the coordinator readiness wait. A marker scopes each hook to the test's
 unique collection ID.
 The merge test uses the existing RR19 event files. Run that test without
 concurrent users of the same T10 checkpoint on the selected QueryNode.
+
+To run REST management variants of the internal task chain, HybridSearch
+worker streams, and legacy merge tests, set
+`MILVUS_RUNNING_REQUEST_CHECKPOINT_REST_URI` and, if required,
+`MILVUS_RUNNING_REQUEST_CHECKPOINT_REST_TOKEN`. The original DQL call still
+uses the Go SDK so the test can assert its server error code.

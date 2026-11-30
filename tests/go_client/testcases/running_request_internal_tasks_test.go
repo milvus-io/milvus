@@ -30,6 +30,10 @@ type runningRequestTaskEvent struct {
 }
 
 func TestGoCancelAcrossRunningRequestInternalTasks(t *testing.T) {
+	runRunningRequestCheckpointTransports(t, checkGoCancelAcrossRunningRequestInternalTasks)
+}
+
+func checkGoCancelAcrossRunningRequestInternalTasks(t *testing.T, rest *runningSearchREST) {
 	pod := runningRequestCheckpointPod{
 		namespace: os.Getenv("MILVUS_RUNNING_REQUEST_CHECKPOINT_NAMESPACE"),
 		name:      os.Getenv("MILVUS_RUNNING_REQUEST_CHECKPOINT_PROXY_POD"),
@@ -105,15 +109,9 @@ func TestGoCancelAcrossRunningRequestInternalTasks(t *testing.T) {
 				return runningRequestTaskEvent{}
 			}
 			checkSnapshot := func(event runningRequestTaskEvent) {
-				list, err := app.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
-				require.NoError(t, err)
-				require.NotEmpty(t, list.NodeResults)
-				for _, node := range list.NodeResults {
-					require.NoError(t, node.Err)
-					require.False(t, node.Unimplemented)
-				}
-				require.Len(t, list.Requests, 1)
-				row := list.Requests[0]
+				rows := rest.list(t, ctx, app.Client, collection)
+				require.Len(t, rows, 1)
+				row := rows[0]
 				require.Equal(t, event.RequestID, row.ID)
 				require.Equal(t, trace, row.TraceID)
 				require.Contains(t, event.TaskIDs, event.TaskID)
@@ -134,12 +132,7 @@ func TestGoCancelAcrossRunningRequestInternalTasks(t *testing.T) {
 			}
 
 			reason := "go checkpoint task cancellation"
-			result, err := app.CancelRequests(ctx, client.NewCancelRequestsOption(during.RequestID).WithReason(reason))
-			require.NoError(t, err)
-			require.Len(t, result.Canceled, 1)
-			require.Equal(t, during.RequestID, result.Canceled[0].ID)
-			require.Empty(t, result.NotFound)
-			require.Empty(t, result.Undetermined)
+			rest.cancel(t, ctx, app.Client, during.RequestID, reason)
 			run("rm", "-f", gate+".armed")
 			select {
 			case err := <-finished:
@@ -155,9 +148,7 @@ func TestGoCancelAcrossRunningRequestInternalTasks(t *testing.T) {
 			require.Equal(t, during.TaskID, exit.TaskID)
 			require.True(t, exit.Canceled)
 			run("test", "!", "-e", gate+".unexpected")
-			list, err := app.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
-			require.NoError(t, err)
-			require.Empty(t, list.Requests)
+			require.Empty(t, rest.list(t, ctx, app.Client, collection))
 		})
 	}
 }

@@ -195,6 +195,10 @@ func waitRunningRequestEvidence(t *testing.T, ctx context.Context, pod runningRe
 }
 
 func TestGoCancelHybridSearchWorkerStreams(t *testing.T) {
+	runRunningRequestCheckpointTransports(t, checkGoCancelHybridSearchWorkerStreams)
+}
+
+func checkGoCancelHybridSearchWorkerStreams(t *testing.T, rest *runningSearchREST) {
 	worker := newRunningRequestEvidencePod(t, "HYBRID_WORKER", "querynode")
 	ctx, stop := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer stop()
@@ -233,12 +237,12 @@ func TestGoCancelHybridSearchWorkerStreams(t *testing.T) {
 		require.LessOrEqual(t, len(taskIDs), 2)
 		return len(taskIDs) == 2
 	})
-	rows := runningRequestSpecialtyList(t, ctx, operator, collection.Name)
+	rows := rest.list(t, ctx, operator, collection.Name)
 	require.Len(t, rows, 1)
 	require.Equal(t, traceID, rows[0].TraceID)
 	require.Equal(t, "HybridSearch", rows[0].Type)
 	reason := "cancel both HybridSearch worker streams"
-	cancelRunningRequestSpecialty(t, ctx, operator, rows[0].ID, reason)
+	rest.cancel(t, ctx, operator, rows[0].ID, reason)
 	requireRunningRequestCanceled(t, receiveRunningRequestResult(t, ctx, done), reason)
 	waitRunningRequestEvidence(t, ctx, worker, gate+"/events", func(events []runningRequestSpecialtyEvent) bool {
 		exited := make(map[string]bool)
@@ -260,7 +264,7 @@ func TestGoCancelHybridSearchWorkerStreams(t *testing.T) {
 		require.Equal(t, 2, starts)
 		return len(exited) == len(taskIDs)
 	})
-	require.Empty(t, runningRequestSpecialtyList(t, ctx, operator, collection.Name))
+	require.Empty(t, rest.list(t, ctx, operator, collection.Name))
 	worker.mustRun(t, ctx, "rm", "-f", gate+"/armed")
 	control, err := hybrid(ctx)
 	require.NoError(t, err)
