@@ -147,7 +147,8 @@ a batch of requested `FileResourceInfo` records by IDs or names; it replaces thi
 Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
 
-Create/Alter validation forwards all effective analyzer definitions to StreamingNode.
+When schema DDL recalculates analyzer bindings, RootCoord forwards all effective
+analyzer definitions to StreamingNode.
 RootCoord marks unchanged definitions from the stored schema and supplies their
 existing resource bindings. StreamingNode pins these resources by ID. For new or
 changed definitions, it extracts and deduplicates remote names and fetches them
@@ -254,7 +255,9 @@ stream context; no per-message cancellation protocol is introduced.
 New StreamingNodes require a Coordinator supporting Fetch; the new DDL
 validation path requires StreamingNodes supporting ValidateAnalyzer. Milvus
 upgrades MixCoord before worker nodes. Existing published RPCs remain available;
-an unsupported new RPC surfaces as Unimplemented.
+an unsupported new RPC surfaces as Unimplemented. During a rolling upgrade,
+file admission policy and stored-definition handling follow the selected
+StreamingNode's version until all StreamingNodes have upgraded.
 
 ## Key Packages
 
