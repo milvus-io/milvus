@@ -2219,6 +2219,9 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
             ASSERT_TRUE(built.TryReserveBuild(config));
             built.Build(config);
         }
+        if (all_null) {
+            EXPECT_EQ(built.GetDim(), 0);
+        }
         files = built.Upload(config)->GetIndexFiles();
     }
     if (all_null) {
