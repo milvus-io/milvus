@@ -324,10 +324,10 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 	}
 
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
-	indexIDToSegIndexes := i.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
+	indexSummaries := i.indexMeta.GetSegmentIndexSummaries(segment.CollectionID, segment.ID)
 
 	for _, index := range indexes {
-		if _, ok := indexIDToSegIndexes[index.IndexID]; ok {
+		if _, ok := indexSummaries[index.IndexID]; ok {
 			continue
 		}
 		collection, ok := i.CanCreateIndexForSegment(ctx, segment, index)

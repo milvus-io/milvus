@@ -75,7 +75,7 @@ func TestManifestIndexUsableMatchesLoadMetadata(t *testing.T) {
 		wantInfo, wantOK := LegacyManifestIndexFilePathInfo(5, entry)
 		require.Equal(t, wantOK, manifestIndexUsable(entry), name)
 		require.Equal(t, wantOK, ValidateManifestIndexPublishable(5, entry) == nil, name)
-		gotInfo, gotOK := manifestIndexFilePathInfo(5, entry)
+		gotInfo, gotOK := packed.ManifestIndexFilePathInfo(5, entry)
 		require.Equal(t, wantOK, gotOK, name)
 		require.True(t, !wantOK || proto.Equal(wantInfo, gotInfo), name)
 

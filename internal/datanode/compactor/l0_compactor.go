@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -166,8 +165,6 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 		Type:     t.plan.GetType(),
 	}
 
-	metrics.DataNodeCompactionLatency.WithLabelValues(paramtable.GetStringNodeID(), t.plan.GetType().String()).
-		Observe(float64(t.tr.ElapseSpan().Milliseconds()))
 	mlog.Info(context.TODO(), "L0 compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()))
 
 	return result, nil
@@ -329,7 +326,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 					// L0 output: only delta side has data; no stats blobs
 					// are written so statsBlobSize is 0. Insert aggregates
 					// are zero by construction since insertLogs is nil.
-					Stats: buildCompactionOutputStats(nil, deltalogs, 0),
+					Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
 				}, nil
 			}
 			// V1: Return deltalog in FieldBinlog format
@@ -354,7 +351,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 				Deltalogs: deltalogs,
 				NumOfRows: int64(len(deletes.pks)),
 				// L0 output: only delta side has data; no stats blobs.
-				Stats: buildCompactionOutputStats(nil, deltalogs, 0),
+				Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
 			}, nil
 		}()
 		if err != nil {

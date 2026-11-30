@@ -50,6 +50,8 @@ type SegmentIndexCatalog interface {
 	GetIndexNameByID(collID, indexID UniqueID) string
 
 	GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool)
+	// PublishStoredIndexSizes refreshes gauges after retiring index summaries.
+	PublishStoredIndexSizes()
 	NotifyManifestIndexMigration(record *model.SegmentIndex)
 	// LockBuildIDs takes the write lock of each build ID, in ascending order
 	// after removing duplicates, so overlapping callers cannot deadlock.
