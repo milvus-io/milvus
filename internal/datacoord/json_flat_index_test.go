@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -175,6 +176,7 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 	ctx := t.Context()
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
 	dm.IndexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
 	flat := jsonFlatDefinition()

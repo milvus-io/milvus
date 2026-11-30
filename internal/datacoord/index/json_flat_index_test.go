@@ -528,9 +528,11 @@ func TestJSONFlatFilterInIndexedSegments(t *testing.T) {
 			handler := meta.NewNMockHandler(t)
 			handler.EXPECT().GetCollection(mock.Anything, int64(1)).Return(&meta.CollectionInfo{ID: 1, Schema: jsonFlatTestSchema()}, nil).Maybe()
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
-			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment))
+			// Without vector targets, the filter need not consult the local
+			// index schema or wait for scalar indexes unless forceAll is enabled.
+			assert.Equal(t, !forceAll, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
 			schema = jsonFlatTestSchema()
-			assert.Equal(t, !withScalar, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
+			assert.Equal(t, !forceAll || !withScalar, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
 			if !withScalar {
 				// No allocator or scheduler: any new placeholder/build is a failure.
 				inspector := &IndexInspector{indexMeta: im, Handler: handler}
@@ -545,6 +547,42 @@ func TestJSONFlatFilterInIndexedSegments(t *testing.T) {
 			assert.Len(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), 1)
 			assert.Empty(t, im.GetUnindexedSegments(1, []int64{100}))
 		}
+	}
+}
+
+func TestJSONFlatFilterInIndexedSegmentsWithVector(t *testing.T) {
+	paramtable.Init()
+	for _, forceAll := range []bool{false, true} {
+		t.Run(strconv.FormatBool(forceAll), func(t *testing.T) {
+			SetRollbackTestParam(t, &Params.DataCoordCfg.DVForceAllIndexReady, strconv.FormatBool(forceAll))
+			im := NewSegmentIndexMeta(nil)
+			im.updateCollectionIndex(jsonFlatDefinition())
+			warm := jsonFlatTestSchema()
+			warm.Fields = append(warm.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "vector", DataType: schemapb.DataType_FloatVector})
+			var schema *schemapb.CollectionSchema
+			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+			handler := meta.NewNMockHandler(t)
+			handler.EXPECT().GetCollection(mock.Anything, int64(1)).Return(&meta.CollectionInfo{ID: 1, Schema: warm}, nil)
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}}
+			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "cold schema remains pending when a vector target exists")
+			schema = warm
+			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector field must have an index definition")
+			im.updateCollectionIndex(&model.Index{CollectionID: 1, FieldID: 103, IndexID: 12, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}})
+			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector index must have a completed build")
+			for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_Failed, commonpb.IndexState_Finished} {
+				for _, deleted := range []bool{false, true} {
+					im.updateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 12, BuildID: 1002, IndexState: state, IsDeleted: deleted})
+					ready := state == commonpb.IndexState_Finished && !deleted
+					assert.Equal(t, ready, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
+				}
+			}
+			im.updateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 12, BuildID: 1002, IndexState: commonpb.IndexState_Finished})
+			schema = nil
+			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a finished vector build does not resolve an unknown JSON definition")
+			schema = warm
+			assert.Len(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), 1, "logical flat needs no task once the vector index is ready")
+			assert.Len(t, im.GetAllSegmentIndexSummaries(segment.ID), 1, "readiness must not create a JSON flat placeholder")
+		})
 	}
 }
 
