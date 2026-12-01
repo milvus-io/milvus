@@ -505,8 +505,8 @@ func (node *QueryNode) Start() error {
 // non-stopping query node, including one embedded in a streaming node. While one
 // exists the cluster is still serving, and the data can be migrated to it or to
 // a replacement node. An error means the answer is unknown.
-func (node *QueryNode) hasOtherActiveQueryNode() (bool, error) {
-	ctx, cancel := context.WithTimeout(node.ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
+func (node *QueryNode) hasOtherActiveQueryNode(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
 	defer cancel()
 	sessions, _, err := node.session.GetSessions(ctx, typeutil.QueryNodeRole)
 	if err != nil {
@@ -560,8 +560,7 @@ func (node *QueryNode) Stop() error {
 			migrateDeadline := time.Now().Add(migrateTimeout)
 
 		outer:
-			for (node.manager != nil && !node.manager.Segment.Empty()) ||
-				(node.pipelineManager != nil && node.pipelineManager.Num() != 0) {
+			for {
 				var (
 					sealedSegments  = []segments.Segment{}
 					growingSegments = []segments.Segment{}
@@ -574,8 +573,17 @@ func (node *QueryNode) Stop() error {
 				if node.pipelineManager != nil {
 					channelNum = node.pipelineManager.Num()
 				}
+				// A node can still have QueryViews to migrate after its legacy
+				// resources are gone. Enable the completion case once only views
+				// remain, so finishing either path alone cannot end migration.
+				var viewsDone <-chan struct{}
 				if len(sealedSegments) == 0 && len(growingSegments) == 0 && channelNum == 0 {
-					break outer
+					viewsDone = queryViewClosed
+					select {
+					case <-viewsDone:
+						break outer
+					default:
+					}
 				}
 
 				// After the migrate timeout, stop waiting once every other query node is
@@ -583,7 +591,7 @@ func (node *QueryNode) Stop() error {
 				// to take the data. A failed lookup keeps waiting, so a transient etcd
 				// error never skips migration.
 				if time.Now().After(migrateDeadline) {
-					hasOther, err := node.hasOtherActiveQueryNode()
+					hasOther, err := node.hasOtherActiveQueryNode(migrationCtx)
 					if err != nil {
 						mlog.Warn(node.ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
 					} else if !hasOther {
@@ -604,6 +612,8 @@ func (node *QueryNode) Stop() error {
 				}
 
 				select {
+				case <-viewsDone:
+					break outer
 				case <-migrationCtx.Done():
 					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()),
 						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
@@ -618,6 +628,9 @@ func (node *QueryNode) Stop() error {
 				case <-time.After(time.Second):
 					metrics.StoppingBalanceSegmentNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(len(sealedSegments)))
 					metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(channelNum))
+					if viewsDone != nil {
+						continue
+					}
 					mlog.Info(node.ctx, "migrate data...", mlog.Int64("ServerID", node.GetNodeID()),
 						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
 							return s.ID()
@@ -635,8 +648,7 @@ func (node *QueryNode) Stop() error {
 			metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
 		}
 
-		// Legacy resources may be empty while QueryViews are still migrating.
-		// Let Close finish with the original deadline before stopping queries.
+		// Join QueryView cleanup even if the migration context was canceled.
 		<-queryViewClosed
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
