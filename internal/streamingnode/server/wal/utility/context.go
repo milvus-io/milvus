@@ -105,3 +105,8 @@ func GetFlushFromOldArch(ctx context.Context) bool {
 	result := ctx.Value(flushFromOldArchValue)
 	return result != nil
 }
+
+// GetExtraAppendResult returns the result installed by the WAL append context.
+func GetExtraAppendResult(ctx context.Context) *ExtraAppendResult {
+	return ctx.Value(extraAppendResultValue).(*ExtraAppendResult)
+}
