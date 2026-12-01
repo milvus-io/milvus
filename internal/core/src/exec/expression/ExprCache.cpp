@@ -507,22 +507,6 @@ ExprResCacheManager::GetWithStatus(const Key& key,
 }
 
 ExprResCacheManager::ReadHandle
-ExprResCacheManager::Lookup(const Key& key, int64_t active_count) {
-    auto handle = AcquireReadHandle(key, active_count);
-    // Standalone metadata callers need a confirmed slot. Immediate reads
-    // bypass this probe and let DiskSlotFile::Get validate the slot once.
-    // No manager lock may cover a file lock: even a metadata lookup can wait
-    // for readers completing pread on that file.
-    if (handle.disk) {
-        if (!handle.disk->Contains(key.signature, active_count)) {
-            return {};
-        }
-        TryTouchDiskSegment(key.SegmentKey());
-    }
-    return handle;
-}
-
-ExprResCacheManager::ReadHandle
 ExprResCacheManager::AcquireReadHandle(const Key& key, int64_t active_count) {
     ReadHandle handle;
     handle.signature = key.signature;

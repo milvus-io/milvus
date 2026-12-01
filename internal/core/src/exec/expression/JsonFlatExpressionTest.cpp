@@ -864,10 +864,13 @@ TEST_F(JsonFlatExpressionTest, ExprCacheOffsetRangeReusesBackendResults) {
             EvalExprInBatches(logical, segment_.get(), json_data_.size())
                 .result;
         auto snapshot = segment_->CaptureReadSnapshot();
-        ASSERT_TRUE(cache.Lookup({segment_->get_segment_id(),
-                                  logical->CacheSignature(),
-                                  snapshot->GetExprCacheGeneration()},
-                                 json_data_.size()));
+        ASSERT_EQ(
+            milvus::test::CacheReadStatus(cache,
+                                          {segment_->get_segment_id(),
+                                           logical->CacheSignature(),
+                                           snapshot->GetExprCacheGeneration()},
+                                          json_data_.size()),
+            milvus::exec::ExprResCacheManager::LookupResult::Hit);
         ASSERT_EQ(cache.GetMaterializationBytes(), 0);
 
         auto query = std::make_shared<exec::QueryContext>(

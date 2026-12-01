@@ -276,25 +276,6 @@ class ExprResCacheManager {
     LookupResult
     GetWithStatus(const Key& key, Value& out_value);
 
-    // A metadata-only lookup retains the backend, never a materialized pair.
-    // Retain it only while materializing the complete bitmap pair; batched
-    // consumers keep that private pair rather than the backend handle.
-    struct ReadHandle {
-        EntryPool::Handle memory;
-        std::shared_ptr<DiskSlotFile> disk;
-        ExprCacheSignature signature;
-        int64_t active_count{0};
-        explicit operator bool() const {
-            return memory || disk;
-        }
-    };
-    ReadHandle
-    Lookup(const Key& key, int64_t active_count);
-    LookupResult
-    ReadWithStatus(const ReadHandle& handle,
-                   Value& out_value,
-                   const std::function<void()>& before_decode = {});
-
     // Insert or update cache entry. The provided value.result must be non-null.
     void
     Put(const Key& key, const Value& value) noexcept;
@@ -337,10 +318,27 @@ class ExprResCacheManager {
  private:
     ExprResCacheManager();
 
-    // Retain the backend without probing disk slots. Immediate reads let Get()
-    // validate the slot once; metadata-only Lookup() keeps its own slot check.
+    // Keep backend ownership only for the duration of an immediate read.
+    // Callers receive the materialized pair rather than a backend handle.
+    struct ReadHandle {
+        EntryPool::Handle memory;
+        std::shared_ptr<DiskSlotFile> disk;
+        ExprCacheSignature signature;
+        int64_t active_count{0};
+        explicit operator bool() const {
+            return memory || disk;
+        }
+    };
+
+    // Acquire ownership without probing disk slots. DiskSlotFile::Get checks
+    // the signature and row count before materialization, outside manager locks.
     ReadHandle
     AcquireReadHandle(const Key& key, int64_t active_count);
+
+    LookupResult
+    ReadWithStatus(const ReadHandle& handle,
+                   Value& out_value,
+                   const std::function<void()>& before_decode = {});
 
     // Requires state_mutex_ to be held.
     bool

@@ -18,6 +18,7 @@
 #include "exec/expression/DiskSlotFile.h"
 #include "expr/ITypeExpr.h"
 #include "test_utils/ExprCacheTestUtils.h"
+#include "test_utils/ExprCacheTestPeer.h"
 
 #include <gtest/gtest.h>
 #include <folly/ScopeGuard.h>
@@ -92,7 +93,8 @@ TEST(ExprCacheReadViewTest, FullHitsReuseChargedViewWithoutRoaringAllocations) {
     for (int64_t i = 7; i < rows; i += 1001) (*value.valid_result)[i] = false;
     const test::ExprCacheKey key{82001, "read-view"};
     manager.Put(key, value);
-    auto reader = manager.Lookup(key, rows);
+    auto reader =
+        milvus::exec::ExprCacheTestPeer::AcquireReadHandle(manager, key, rows);
     ASSERT_TRUE(reader.memory);
     ASSERT_GT(reader.memory->ReadViewBytes(), 0u);
     const auto charge = manager.GetMemoryBytes();
@@ -126,8 +128,9 @@ TEST(ExprCacheReadViewTest, FullHitsReuseChargedViewWithoutRoaringAllocations) {
                                             rows - 1,
                                             batch * 1000};
         ExprResCacheManager::Value output;
-        ASSERT_EQ(manager.ReadWithStatus(reader, output),
-                  ExprResCacheManager::LookupResult::Hit);
+        ASSERT_EQ(
+            milvus::exec::ExprCacheTestPeer::Read(manager, reader, output),
+            ExprResCacheManager::LookupResult::Hit);
         for (size_t i = 0; i < selected.size(); ++i) {
             EXPECT_EQ((*output.result)[selected[i]],
                       (*value.result)[selected[i]]);
@@ -137,8 +140,9 @@ TEST(ExprCacheReadViewTest, FullHitsReuseChargedViewWithoutRoaringAllocations) {
         EXPECT_EQ(manager.GetMaterializationBytes(),
                   config.materialization_max_bytes);
         ExprResCacheManager::Value blocked;
-        EXPECT_EQ(manager.ReadWithStatus(reader, blocked),
-                  ExprResCacheManager::LookupResult::ResourceLimit);
+        EXPECT_EQ(
+            milvus::exec::ExprCacheTestPeer::Read(manager, reader, blocked),
+            ExprResCacheManager::LookupResult::ResourceLimit);
         EXPECT_EQ(reader.memory.get(), payload);
         EXPECT_EQ(manager.GetMemoryBytes(), charge);
     }
@@ -295,11 +299,10 @@ TEST_P(ExprCacheFollowupsTest, FullHitsDecodeAllCodecsAndKeepMovedOutputLease) {
                                                              : true;
             }
             manager_.Put(key, value);
-            auto reader = manager_.Lookup(key, rows);
-            ASSERT_TRUE(reader);
             EXPECT_EQ(manager_.GetMaterializationBytes(), 0);
             ExprResCacheManager::Value subset;
-            ASSERT_EQ(manager_.ReadWithStatus(reader, subset),
+            subset.active_count = rows;
+            ASSERT_EQ(manager_.GetWithStatus(key, subset),
                       ExprResCacheManager::LookupResult::Hit);
             EXPECT_TRUE(*subset.result == *value.result);
             EXPECT_TRUE(*subset.valid_result == *value.valid_result);
@@ -310,7 +313,6 @@ TEST_P(ExprCacheFollowupsTest, FullHitsDecodeAllCodecsAndKeepMovedOutputLease) {
                 std::move(subset.result), std::move(subset.valid_result));
             EXPECT_EQ(output->GetRawData(), result_buffer);
             EXPECT_EQ(output->GetValidRawData(), valid_buffer);
-            reader = {};
             manager_.Clear();
             EXPECT_EQ(manager_.GetMaterializationBytes(), pair_bytes);
             output.reset();
@@ -327,23 +329,24 @@ TEST_P(ExprCacheFollowupsTest,
     value.result = std::make_shared<TargetBitmap>(128, true);
     value.valid_result = std::make_shared<TargetBitmap>(128, true);
     manager_.Put(key, value);
-    auto reader = manager_.Lookup(key, 128);
-    ASSERT_TRUE(reader);
     ExprResCacheManager::Value output;
-    EXPECT_EQ(manager_.ReadWithStatus(reader, output),
+    output.active_count = 128;
+    EXPECT_EQ(manager_.GetWithStatus(key, output),
               ExprResCacheManager::LookupResult::ResourceLimit);
     EXPECT_EQ(manager_.GetMaterializationBytes(), 0);
     EXPECT_EQ(output.result, nullptr);
     EXPECT_EQ(output.valid_result, nullptr);
     ExprResCacheManager::Key invalid{key.segment_id, key.signature, nullptr};
     manager_.Put(invalid, value);
-    EXPECT_FALSE(manager_.Lookup(invalid, 128));
+    EXPECT_EQ(milvus::test::CacheReadStatus(manager_, invalid, 128),
+              milvus::exec::ExprResCacheManager::LookupResult::Miss);
     EXPECT_FALSE(
         manager_.ObserveMiss(invalid, 128, SegmentType::Sealed).admitted);
     EXPECT_EQ(manager_.GetEntryCount(), 1);
 }
 
-TEST_P(ExprCacheFollowupsTest, ReadHandleSurvivesRetirementAndReconfiguration) {
+TEST_P(ExprCacheFollowupsTest,
+       InternalReadSurvivesRetirementAndReconfiguration) {
     config_.materialization_max_bytes = 1024;
     ASSERT_TRUE(manager_.SetConfig(config_));
     test::ExprCacheKey key{81003, "held"};
@@ -352,7 +355,8 @@ TEST_P(ExprCacheFollowupsTest, ReadHandleSurvivesRetirementAndReconfiguration) {
     value.result = std::make_shared<TargetBitmap>(128, true);
     value.valid_result = std::make_shared<TargetBitmap>(128, true);
     manager_.Put(key, value);
-    auto held = manager_.Lookup(key, 128);
+    auto held =
+        milvus::exec::ExprCacheTestPeer::AcquireReadHandle(manager_, key, 128);
     ASSERT_TRUE(held);
     const auto old_path =
         test::CacheFile(path_, key.segment_id, key.generation->id);
@@ -361,11 +365,12 @@ TEST_P(ExprCacheFollowupsTest, ReadHandleSurvivesRetirementAndReconfiguration) {
             manager_.RetireGeneration(key.segment_id, key.generation);
     }
     ASSERT_TRUE(manager_.SetConfig(config_));
-    EXPECT_FALSE(manager_.Lookup(key, 128));
+    EXPECT_EQ(milvus::test::CacheReadStatus(manager_, key, 128),
+              milvus::exec::ExprResCacheManager::LookupResult::Miss);
     test::ExprCacheKey next{key.segment_id, key.signature};
     manager_.Put(next, value);
     ExprResCacheManager::Value output;
-    ASSERT_EQ(manager_.ReadWithStatus(held, output),
+    ASSERT_EQ(milvus::exec::ExprCacheTestPeer::Read(manager_, held, output),
               ExprResCacheManager::LookupResult::Hit);
     EXPECT_TRUE(output.result->all());
     if (GetParam() == CacheMode::Disk) {
@@ -375,7 +380,8 @@ TEST_P(ExprCacheFollowupsTest, ReadHandleSurvivesRetirementAndReconfiguration) {
     }
     held = {};
     EXPECT_FALSE(std::filesystem::exists(old_path));
-    EXPECT_TRUE(manager_.Lookup(next, 128));
+    EXPECT_EQ(milvus::test::CacheReadStatus(manager_, next, 128),
+              milvus::exec::ExprResCacheManager::LookupResult::Hit);
 }
 
 TEST_P(ExprCacheFollowupsTest, HashCollisionsCannotAliasResultsOrDerivedKeys) {
@@ -415,7 +421,8 @@ TEST_P(ExprCacheFollowupsTest, HashCollisionsCannotAliasResultsOrDerivedKeys) {
                 EXPECT_EQ(found.valid_result->count(), valid ? 64 : 0);
             };
         manager_.Put(left_key, make_value(true, true));
-        EXPECT_FALSE(manager_.Lookup(right_key, 64));
+        EXPECT_EQ(milvus::test::CacheReadStatus(manager_, right_key, 64),
+                  milvus::exec::ExprResCacheManager::LookupResult::Miss);
         manager_.Put(right_key, make_value(false, false));
         EXPECT_EQ(manager_.GetEntryCount(), 2);
         expect_value(left_key, true, true);

@@ -50,6 +50,17 @@ struct ExprCacheKey : exec::ExprResCacheManager::Key {
     }
 };
 
+// Exercise the public full-read path and release the returned pair before
+// checking the next entry or its materialization accounting.
+inline exec::ExprResCacheManager::LookupResult
+CacheReadStatus(exec::ExprResCacheManager& manager,
+                const exec::ExprResCacheManager::Key& key,
+                int64_t rows) {
+    exec::ExprResCacheManager::Value value;
+    value.active_count = rows;
+    return manager.GetWithStatus(key, value);
+}
+
 inline std::filesystem::path
 CacheFile(const std::filesystem::path& directory,
           int64_t segment,

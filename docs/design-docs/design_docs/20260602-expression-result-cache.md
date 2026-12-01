@@ -389,9 +389,10 @@ count under a shared lock. Missing or stale entries return `Miss` without
 reserving bitmap capacity or allocating a result holder. Memory lookup retains
 an immutable payload reference and releases both manager and pool locks;
 disk lookup retains the file owner and uses only its per-file shared lock
-during pread. The standalone `Lookup` API is metadata-only. Raw adapter
-prefetch calls `GetWithStatus`, which materializes the complete pair on a hit
-and retains it in the adapter for `Eval()` to consume after joining prefetch.
+during pread. Backend read handles and the acquisition/read helpers are private
+to the immediate-read implementation; callers use `Get` or `GetWithStatus`.
+Raw adapter prefetch calls `GetWithStatus`, which materializes the complete pair
+on a hit and retains it in the adapter for `Eval()` to consume after joining prefetch.
 Immediately before decoding or reading the value, the manager
 reserves `2 * ceil(active_count / 64) * 8` bytes for the result/validity pair
 and allocates its holder. The reservation is non-blocking. If it would exceed
@@ -1051,10 +1052,9 @@ when the owning file is destroyed after close/unlink is attempted, including whe
 unlink fails. Index detachment and backend switches do not reset this gauge.
 Failed-unlink leftovers are not charged; this is not a strict physical disk cap.
 
-`internal_expr_cache_hit_total` increments exactly once when
-`ExprResCacheManager::ReadWithStatus` returns `Hit`. Metadata lookup alone does
-not increment the hit counter. Misses, stale entries, and
-materialization-budget rejections do not increment it.
+`internal_expr_cache_hit_total` increments exactly once when an immediate read
+through `Get` or `GetWithStatus` successfully materializes the complete pair.
+Misses, stale entries, and materialization-budget rejections do not increment it.
 
 Decoded hit values and RawData capture buffers are accounted separately by
 the materialization lease counter and bounded by

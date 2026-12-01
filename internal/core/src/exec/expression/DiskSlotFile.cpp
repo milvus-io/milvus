@@ -289,15 +289,6 @@ DiskSlotFile::Get(ExprCacheSignature signature,
     return true;
 }
 
-bool
-DiskSlotFile::Contains(ExprCacheSignature signature,
-                       int64_t active_count) const {
-    std::shared_lock lock(mutex_);
-    const auto it = slot_index_.find(signature);
-    return fd_ >= 0 && it != slot_index_.end() &&
-           it->second->active_count == active_count;
-}
-
 void
 DiskSlotFile::Put(ExprCacheSignature signature,
                   int64_t active_count,
