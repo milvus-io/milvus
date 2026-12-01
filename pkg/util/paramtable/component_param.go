@@ -3248,7 +3248,7 @@ For migration, enable streaming.splitChunkSN first, then disable proxy.splitChun
 
 	p.ExecuteDQLMaxTaskNum = ParamItem{
 		Key:          "proxy.executeDQL.maxTaskNum",
-		Version:      "3.0.1",
+		Version:      "3.1.0",
 		DefaultValue: "64",
 		Formatter:    positiveProxyLimitFormatter("64"),
 		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
@@ -3258,7 +3258,7 @@ For migration, enable streaming.splitChunkSN first, then disable proxy.splitChun
 
 	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
 		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
-		Version:      "3.0.1",
+		Version:      "3.1.0",
 		DefaultValue: "16",
 		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
 		Export:       true,
