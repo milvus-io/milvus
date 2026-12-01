@@ -484,8 +484,7 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	if ts == 0 {
 		ts, err = alloc.AllocTimestamp(ctx)
 		if err != nil {
-			if !merr.IsRetryableErr(err) && !errors.Is(err, context.Canceled) &&
-				!errors.Is(err, merr.ErrParameterInvalid) {
+			if !merr.IsMilvusError(err) && !merr.IsCanceledOrTimeout(err) {
 				return nil, merr.WrapErrServiceUnavailableErr(err, "allocate import timestamp")
 			}
 			return nil, merr.Wrap(err, "allocate import timestamp")
@@ -504,13 +503,10 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	idRange, err := importid.ReserveLogIDs(job.GetSchema(), task.GetFileStats(),
 		alloc.AllocN, Params.CommonCfg.ClusterID.GetAsUint64())
 	if err != nil {
-		if !errors.Is(err, importid.ErrIDRangeTooSmall) &&
-			!errors.Is(err, merr.ErrParameterInvalid) &&
-			!merr.IsRetryableErr(err) &&
-			!errors.Is(err, context.Canceled) {
+		if !merr.IsMilvusError(err) && !merr.IsCanceledOrTimeout(err) {
 			return nil, merr.WrapErrServiceUnavailableErr(err, "reserve import log IDs")
 		}
-		return nil, err
+		return nil, merr.Wrap(err, "reserve import log IDs")
 	}
 
 	mlog.Info(context.TODO(), "pre-allocate ids and ts for import task", WrapTaskLog(task,

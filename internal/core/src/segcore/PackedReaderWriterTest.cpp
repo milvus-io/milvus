@@ -357,7 +357,8 @@ TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
     auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
     auto dek = std::make_shared<ParquetFileKey>();
-    CPluginContext target{17, 23, "dGFyZ2V0"}, source{17, 0, "c291cmNl"};
+    CPluginContext writer_context{17, 23, "dGFyZ2V0"};
+    CPluginContext reader_context{17, 45, "c291cmNl"};
     EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "dGFyZ2V0"))
         .WillOnce(
             testing::Return(ImportCipher::EncryptorResult{dek, "target-edek"}));
@@ -366,24 +367,34 @@ TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
         .Times(testing::AtLeast(3))
         .WillRepeatedly(testing::Return(dek));
     EXPECT_CALL(*cipher, GetDecryptor(17, 23, "target-edek"))
-        .Times(testing::AtLeast(2))
-        .WillRepeatedly(testing::Return(dek));
+        .WillOnce(testing::Return(dek));
 
     auto path = TestLocalPath + "import_task_keysets";
     std::shared_ptr<arrow::Schema> written_schema;
-    ASSERT_NO_FATAL_FAILURE(WriteInt64File(path, 3, &written_schema, &target));
     ASSERT_NO_FATAL_FAILURE(
-        VerifyPackedFileReadable(path, written_schema, &source, 3));
+        WriteInt64File(path, 3, &written_schema, &writer_context));
+    // Cross-collection restores and same-zone snapshot copies use the footer's
+    // collection ID even when the bound reader context belongs to another one.
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyPackedFileReadable(path, written_schema, &reader_context, 3));
 
-    // Mismatched EZ falls back to GetDecryptor; FFI reader with nullptr skips key retriever.
-    CPluginContext other{29, 0, "b3RoZXI="};
-    auto other_rows = ReadImportFFIFile(path, written_schema, &other);
-    ASSERT_TRUE(other_rows.ok()) << other_rows.status();
-    EXPECT_EQ(*other_rows, 3);
+    CPluginContext wrong_zone{29, 45, "b3RoZXI="};
+    auto other_rows = ReadImportFFIFile(path, written_schema, &wrong_zone);
+    ASSERT_FALSE(other_rows.ok());
+    EXPECT_THAT(other_rows.status().ToString(),
+                testing::HasSubstr("file encryption zone 17 does not match "
+                                   "bound keyset zone 29"));
+    // The FFI reader with nullptr skips key retriever setup.
     EXPECT_FALSE(ReadImportFFIFile(path, written_schema, nullptr).ok());
 
     char* paths[] = {path.data()};
     int64_t *file_ids = nullptr, *file_counts = nullptr;
+    auto status = GetPackedFileFieldIDs(
+        paths, 1, nullptr, &wrong_zone, &file_ids, &file_counts);
+    EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+    EXPECT_FALSE(CheckStatus(status));
+
+    // Only an unbound reader may use the ordinary decryptor.
     ASSERT_TRUE(CheckStatus(GetPackedFileFieldIDs(
         paths, 1, nullptr, nullptr, &file_ids, &file_counts)));
     EXPECT_EQ(file_counts[0], 1);
@@ -463,25 +474,38 @@ TEST(CPackedTest, PackedReaderEagerPrebuffer) {
     }
 }
 
-TEST_F(CPackedImportTest, DecryptsStatelessWithBoundKeysetAndFallsBack) {
+TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
     auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
-    CPluginContext source{17, 0, "c291cmNl"};
     auto bound_key = std::make_shared<ParquetFileKey>("bound-file-key");
-    auto fallback_key = std::make_shared<ParquetFileKey>("fallback-file-key");
     EXPECT_CALL(*cipher, GetDecryptorForKeyset(17, 23, "c291cmNl", "wrapped"))
-        .WillOnce(testing::Return(bound_key));
-    EXPECT_CALL(*cipher, GetDecryptor(18, 23, "wrapped"))
-        .WillOnce(testing::Return(fallback_key));
+        .Times(2)
+        .WillRepeatedly(testing::Return(bound_key));
+    EXPECT_CALL(*cipher, GetDecryptor(testing::_, testing::_, testing::_))
+        .Times(0);
 
-    auto properties = milvus::storage::GetReaderProperties(&source);
-    auto retriever = properties.file_decryption_properties()->key_retriever();
-    EXPECT_EQ(retriever->GetKey(
-                  milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
-              "bound-file-key");
-    EXPECT_EQ(retriever->GetKey(
-                  milvus::storage::EncodeKeyMetadata(18, 23, "wrapped")),
-              "fallback-file-key");
+    // Backup import binds only the source zone (collection 0); snapshot copies
+    // can bind the target collection. Both decrypt using the file's collection 23.
+    for (int64_t reader_collection : {0, 45}) {
+        CPluginContext reader_context{17, reader_collection, "c291cmNl"};
+        auto properties = milvus::storage::GetReaderProperties(&reader_context);
+        auto retriever =
+            properties.file_decryption_properties()->key_retriever();
+        EXPECT_EQ(retriever->GetKey(
+                      milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
+                  "bound-file-key");
+        try {
+            retriever->GetKey(
+                milvus::storage::EncodeKeyMetadata(18, 23, "wrapped"));
+            FAIL() << "bound reader accepted a mismatched encryption zone";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::InvalidParameter);
+            EXPECT_THAT(error.what(),
+                        testing::HasSubstr("file encryption zone 18 does not "
+                                           "match bound keyset zone 17"));
+        }
+    }
 }
 
 TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {

@@ -55,6 +55,11 @@ type BackupInterface interface {
 
 // ImportEZResolver resolves a backup artifact with its source credentials on
 // each call and returns the original EZ ID and raw keyset for that artifact.
+// Transient or throttling errors (for example AWS ThrottlingException, HTTP
+// 408/429/5xx, or network timeouts) must implement Temporary() bool returning
+// true, wrap or return context.DeadlineExceeded, or carry a retryable merr code.
+// DataCoord treats plugin errors without this retryability contract as permanent
+// and fails the import immediately.
 type ImportEZResolver interface {
 	ResolveImportEZ(artifact string) (int64, []byte, error)
 }

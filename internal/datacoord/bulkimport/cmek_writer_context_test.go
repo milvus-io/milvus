@@ -425,6 +425,51 @@ func TestAssembleImportRequestSkipsAllocOnPluginContextError(t *testing.T) {
 	alloc.AssertNotCalled(t, "AllocN", mock.Anything)
 }
 
+func TestImportAllocErrorsFailFast(t *testing.T) {
+	for _, operation := range []string{"AllocTimestamp", "AllocN"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, allocErr := range []error{
+				merr.WrapErrServiceInternalMsg("allocator invariant failed"),
+				merr.WrapErrParameterInvalidMsg("invalid allocation count"),
+				merr.Wrap(merr.ErrImportSysFailed, "allocation failed"),
+			} {
+				t.Run(allocErr.Error(), func(t *testing.T) {
+					setTestCipher(t, &writerContextCipher{key: []byte("ordinary")})
+					job := preImportWriterContextJob(internalpb.ImportVersion_ImportVersionV2)
+					job.State, job.DataTs = internalpb.ImportJobState_Importing, 1000
+					if operation == "AllocTimestamp" {
+						job.DataTs = 0
+					}
+					im := newWriterContextImportMeta(t, job)
+					alloc := allocator.NewMockAllocator(t)
+					if operation == "AllocTimestamp" {
+						alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), allocErr).Once()
+					} else {
+						alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), allocErr).Once()
+					}
+					task := &Task{ImportMeta: im, alloc: alloc, Tr: timerecord.NewTimeRecorder("import allocation test"), times: taskcommon.NewTimes()}
+					task.Task.Store(&datapb.ImportTaskV2{
+						JobID: job.GetJobID(), TaskID: 32, CollectionID: job.GetCollectionID(),
+						NodeID: meta.NullNodeID, State: datapb.ImportTaskStateV2_Pending,
+						FileStats: []*datapb.ImportFileStats{{ImportFile: job.GetFiles()[0], TotalRows: 1}},
+					})
+					require.NoError(t, im.AddTask(context.Background(), task))
+					cluster := session.NewMockCluster(t)
+					task.CreateTaskOnWorker(41, cluster, task.GetTaskResource())
+					requireStageFailed(t, job.GetVersion(), task, im, job.GetJobID(), allocErr.Error())
+					require.Equal(t, int64(0), task.GetTaskVersion())
+
+					// A later scheduler tick must not allocate again or dispatch the failed job.
+					task.CreateTaskOnWorker(42, cluster, task.GetTaskResource())
+					require.Equal(t, int64(0), task.GetTaskVersion())
+					require.Equal(t, int64(meta.NullNodeID), task.GetNodeID())
+					cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				})
+			}
+		})
+	}
+}
+
 func TestBackupImportPluginContexts(t *testing.T) {
 	source := &commonpb.KeyValuePair{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:aGlzdG9yaWNhbA=="}
 	target := &commonpb.KeyValuePair{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:b3JkaW5hcnk="}
