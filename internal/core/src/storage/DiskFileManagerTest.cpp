@@ -2179,7 +2179,7 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
     using SparseDiskIndex =
         milvus::index::VectorDiskAnnIndex<knowhere::sparse_u32_f32>;
 
-    const uint8_t valid[] = {static_cast<uint8_t>(all_null ? 0 : 0b10010), 0};
+    const uint8_t valid[] = {static_cast<uint8_t>(all_null ? 0 : 0b10011), 0};
     const auto path = TestLocalPath + "diskann/nullable_sparse/" +
                       std::to_string(segment_id) + "/1";
     std::vector<std::string> files;
@@ -2203,11 +2203,10 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
                 knowhere::IdMapData::FromValidBitmap(valid, logical_rows));
             built.BuildWithDataset(dataset, config);
         } else {
-            knowhere::sparse::SparseRow<float> rows[] = {
-                knowhere::sparse::SparseRow<float>(1),
-                knowhere::sparse::SparseRow<float>(1)};
-            rows[0].set_at(0, dim - 1, 1.0F);
-            rows[1].set_at(0, 2, 1.0F);
+            using Row = knowhere::sparse::SparseRow<float>;
+            Row rows[] = {Row(), Row(1), Row(1)};
+            rows[1].set_at(0, dim - 1, 1.0F);
+            rows[2].set_at(0, 2, 1.0F);
             auto data = storage::CreateFieldData(type, DataType::NONE, true, 1);
             data->FillFieldData(
                 all_null ? nullptr : rows, valid, logical_rows, 0);
@@ -2250,9 +2249,10 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
         EXPECT_EQ(loaded.GetDim(), all_null ? 0 : dim);
         ASSERT_TRUE(loaded.HasValidData());
         EXPECT_EQ(loaded.GetLogicalCount(), logical_rows);
-        EXPECT_EQ(loaded.GetValidCount(), all_null ? 0 : 2);
+        EXPECT_EQ(loaded.GetValidCount(), all_null ? 0 : 3);
         for (int64_t i = 0; i < logical_rows; ++i) {
-            EXPECT_EQ(loaded.IsRowValid(i), !all_null && (i == 1 || i == 4));
+            EXPECT_EQ(loaded.IsRowValid(i),
+                      !all_null && (i == 0 || i == 1 || i == 4));
         }
         SearchInfo info;
         info.metric_type_ = knowhere::metric::IP;

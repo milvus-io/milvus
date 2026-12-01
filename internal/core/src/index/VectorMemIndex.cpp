@@ -852,8 +852,10 @@ VectorMemIndex<T>::Prepare(const Config& config) {
                 // this does a deep copy of field_data's data.
                 // TODO: avoid copying by enforcing field data to give up
                 // ownership.
-                dim = std::max(dim, static_cast<int64_t>(ptr[i].dim()));
-                vec[offset + i] = ptr[i];
+                const auto& row = ptr[i];
+                dim = std::max(dim, row.dim());
+                vec[offset + i] =
+                    CopyAndWrapSparseRow(row.data(), row.data_byte_size());
             }
             offset += field_data->get_valid_rows();
         }
