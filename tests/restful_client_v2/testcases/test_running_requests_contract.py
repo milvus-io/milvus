@@ -1,7 +1,9 @@
 """List snapshot and optional field contracts for running requests."""
 
 from concurrent.futures import ThreadPoolExecutor
-from time import monotonic, sleep
+import os
+import re
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 import pytest
@@ -22,6 +24,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         return listed["requests"] or []
 
     with ThreadPoolExecutor(max_workers=1) as pool:
+        submitted_ms = time() * 1000
         call = pool.submit(
             rest,
             "entities/search",
@@ -30,7 +33,10 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         )
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            matches = [row for row in records() if row["expr"] == expr and row["elapsedMs"] > 0]
+            first_begin = monotonic()
+            matches = [row for row in records() if row["expr"] == expr and row["state"] == "Running"]
+            first_end = monotonic()
+            first_wall_ms = time() * 1000
             if matches:
                 assert len(matches) == 1, matches
                 first = matches[0]
@@ -48,10 +54,26 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         for field in ("startTimeMs", "queuedMs", "elapsedMs"):
             assert type(first[field]) is int and first[field] >= 0, first
         assert first["startTimeMs"] > 0
+        assert first["clientAddr"] and re.fullmatch(r"[0-9a-f]{32}", first["traceId"]), first
+        task_ids = {int(task) for task in first["taskIds"]}
+        assert task_ids and all(task > 0 for task in task_ids), first
+        skew = float(os.getenv("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))
+        assert 0 <= skew <= 60_000
+        assert submitted_ms - skew <= first["startTimeMs"] <= first_wall_ms + skew, first
+        assert abs(first_wall_ms - first["startTimeMs"] - first["elapsedMs"]) <= (
+            skew + (first_end - first_begin) * 1000 + 100
+        ), first
+        sleep(0.2)
+        next_begin = monotonic()
         matches = records(dbName=first["dbName"], user=first["user"], minElapsedMs=first["elapsedMs"])
+        next_end = monotonic()
         assert len(matches) == 1 and matches[0]["requestId"] == request_id, matches
-        assert matches[0]["startTimeMs"] == first["startTimeMs"]
-        assert matches[0]["elapsedMs"] >= first["elapsedMs"]
+        for field in ("startTimeMs", "clientAddr", "expr", "traceId", "queuedMs"):
+            assert matches[0][field] == first[field], (field, first, matches)
+        assert task_ids <= {int(task) for task in matches[0]["taskIds"]}, matches
+        delta = matches[0]["elapsedMs"] - first["elapsedMs"]
+        assert delta > 0
+        assert (next_begin - first_end) * 1000 - 10 <= delta <= (next_end - first_begin) * 1000 + 10
         assert records(minElapsedMs=120_000) == []
         assert [row["requestId"] for row in records(minElapsedMs=-1)] == [request_id]
         assert records(minElapsedMs=10**9) == []
@@ -62,6 +84,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         reason = "reason-start-" + "取消原因" * 1024 + "-reason-end"
         result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
         assert [row["requestId"] for row in result["canceled"]] == [request_id], result
+        assert result["canceled"][0]["state"] == "Running", result
         assert result["notFound"] == result["undetermined"] == []
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome

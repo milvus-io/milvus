@@ -3,7 +3,9 @@ package testcases
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,8 +81,11 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	defer cancelSearch()
 	searchErr := make(chan error, 1)
+	submitted := time.Now()
+	traceID := client.NewClientRequestID()
+	var firstListStart, firstListEnd time.Time
 	go func() {
-		_, err := mc.Search(searchCtx, client.NewSearchOption(schema.CollectionName, limit, vectors).
+		_, err := mc.Search(client.WithClientRequestID(searchCtx, traceID), client.NewSearchOption(schema.CollectionName, limit, vectors).
 			WithFilter(fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)).
 			WithConsistencyLevel(entity.ClStrong))
 		searchErr <- err
@@ -94,12 +99,22 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 			t.Fatalf("Search finished before List captured it: %v", err)
 		default:
 		}
+		firstListStart = time.Now()
 		list, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
-		common.CheckErr(t, err, true)
-		if len(list.Requests) > 0 {
-			running = list.Requests[0]
-			break
+		firstListEnd = time.Now()
+		require.NoError(t, err)
+		require.NotEmpty(t, list.NodeResults)
+		for _, node := range list.NodeResults {
+			require.NoError(t, node.Err)
+			require.False(t, node.Unimplemented)
 		}
+		for _, row := range list.Requests {
+			if row.TraceID == traceID && row.State == "Running" {
+				running = row
+				break
+			}
+		}
+
 		time.Sleep(10 * time.Millisecond)
 	}
 	require.NotNil(t, running, "the search never showed up in ListRunningRequests")
@@ -111,6 +126,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	require.True(t, running.Cancellable)
 	require.Regexp(t, `^\d+-[0-9a-z]+-[0-9a-z]+$`, running.ID)
 
+	assertRunningSearchSnapshot(t, ctx, mc.Client, running, submitted, firstListStart, firstListEnd)
 	assertRunningSearchFilters(t, ctx, mc.Client, running)
 
 	res, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).WithReason(reason))
@@ -127,6 +143,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	}
 	require.Len(t, res.Canceled, 1)
 	require.Equal(t, running.ID, res.Canceled[0].ID)
+	require.Equal(t, "Running", res.Canceled[0].State)
 	require.Empty(t, res.NotFound)
 	require.Empty(t, res.Undetermined)
 
@@ -195,6 +212,50 @@ func TestCancelRequestsEmptyIDs(t *testing.T) {
 		require.EqualValues(t, 1101, coded.Code())
 	}
 	require.Zero(t, calls.Load(), "Invalid IDs issued a CancelRequests RPC")
+}
+
+func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.Client, first *entity.RunningRequest, submitted, firstBegin, firstEnd time.Time) {
+	t.Helper()
+	skew := 5 * time.Second
+	if configured := os.Getenv("MILVUS_CLOCK_SKEW_MAX_MS"); configured != "" {
+		ms, err := strconv.Atoi(configured)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, ms, 0)
+		require.LessOrEqual(t, ms, 60000)
+		skew = time.Duration(ms) * time.Millisecond
+	}
+	require.Equal(t, "default", first.DBName)
+	require.NotEmpty(t, first.ClientAddr)
+	require.Regexp(t, "^[0-9a-f]{32}$", first.TraceID)
+	require.NotEmpty(t, first.TaskIDs)
+	for _, id := range first.TaskIDs {
+		require.Positive(t, id)
+	}
+	require.False(t, first.StartTime.Before(submitted.Add(-skew)))
+	require.False(t, first.StartTime.After(firstEnd.Add(skew)))
+	require.InDelta(t, firstEnd.Sub(first.StartTime).Milliseconds(), first.Elapsed.Milliseconds(),
+		float64((skew + firstEnd.Sub(firstBegin) + 100*time.Millisecond).Milliseconds()))
+
+	time.Sleep(200 * time.Millisecond)
+	nextBegin := time.Now()
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(first.CollectionName).WithUser(first.User))
+	nextEnd := time.Now()
+	require.NoError(t, err)
+	require.Len(t, listed.Requests, 1)
+	next := listed.Requests[0]
+	require.Equal(t, first.ID, next.ID)
+	require.Equal(t, first.StartTime, next.StartTime)
+	require.Equal(t, first.ProxyID, next.ProxyID)
+	require.Equal(t, first.ClientAddr, next.ClientAddr)
+	require.Equal(t, first.Expr, next.Expr)
+	require.Equal(t, first.TraceID, next.TraceID)
+	require.Equal(t, first.Queued, next.Queued)
+	require.Subset(t, next.TaskIDs, first.TaskIDs)
+	delta := next.Elapsed - first.Elapsed
+	require.Positive(t, delta)
+	require.GreaterOrEqual(t, delta, nextBegin.Sub(firstEnd)-10*time.Millisecond)
+	require.LessOrEqual(t, delta, nextEnd.Sub(firstBegin)+10*time.Millisecond)
 }
 
 // assertRunningSearchFilters checks the live record using the same endpoint as
