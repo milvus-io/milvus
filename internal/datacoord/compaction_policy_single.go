@@ -55,8 +55,14 @@ func (policy *singleCompactionPolicy) Trigger(ctx context.Context) (map[Compacti
 	views := make([]CompactionView, 0)
 	sortViews := make([]CompactionView, 0)
 	for _, collection := range collections {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		collectionViews, collectionSortViews, _, err := policy.triggerOneCollection(ctx, collection.ID, false)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			// not throw this error because no need to fail because of one collection
 			log.Warn("fail to trigger single compaction", zap.Int64("collectionID", collection.ID), zap.Error(err))
 		}
@@ -235,8 +241,14 @@ func (policy *singleCompactionPolicy) triggerOneCollection(ctx context.Context, 
 	}))
 
 	for _, group := range partSegments {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
 		if Params.DataCoordCfg.IndexBasedCompaction.GetAsBool() {
 			group.segments = FilterInIndexedSegments(ctx, policy.handler, policy.meta, false, group.segments...)
+			if err := ctx.Err(); err != nil {
+				return nil, nil, 0, err
+			}
 		}
 
 		for _, segment := range group.segments {

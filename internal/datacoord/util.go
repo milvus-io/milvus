@@ -87,6 +87,9 @@ func FilterInIndexedSegments(ctx context.Context, handler Handler, mt *meta, ski
 
 	ret := make([]*SegmentInfo, 0)
 	for collection, segmentList := range collectionSegments {
+		if ctx.Err() != nil {
+			return ret
+		}
 		// No segments will be filtered if there are no indices in the collection.
 		if skipNoIndexCollection && !mt.indexMeta.HasIndex(collection) {
 			ret = append(ret, segmentList...)
@@ -98,6 +101,9 @@ func FilterInIndexedSegments(ctx context.Context, handler Handler, mt *meta, ski
 		coll, err := handler.GetCollection(timeoutCtx, collection)
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			log.Warn("failed to get collection schema", zap.Error(err))
 			continue
 		}

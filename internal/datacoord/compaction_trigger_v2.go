@@ -31,7 +31,9 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/logutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -116,6 +118,8 @@ type CompactionTriggerManager struct {
 	forceMergePolicy            *forceMergeCompactionPolicy
 	upgradeStorageVersionPolicy *storageVersionUpgradePolicy
 
+	ctxOnce sync.Once
+	ctx     context.Context
 	cancel  context.CancelFunc
 	closeWg sync.WaitGroup
 }
@@ -149,10 +153,16 @@ func (m *CompactionTriggerManager) OnCollectionUpdate(collectionID int64) {
 	m.l0Policy.OnCollectionUpdate(collectionID)
 }
 
+func (m *CompactionTriggerManager) lifecycleCtx() context.Context {
+	m.ctxOnce.Do(func() {
+		m.ctx, m.cancel = context.WithCancel(context.Background())
+	})
+	return m.ctx
+}
+
 func (m *CompactionTriggerManager) Start() {
+	ctx := m.lifecycleCtx()
 	m.closeWg.Add(1)
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
 	go func() {
 		defer m.closeWg.Done()
 		m.loop(ctx)
@@ -160,6 +170,7 @@ func (m *CompactionTriggerManager) Start() {
 }
 
 func (m *CompactionTriggerManager) Stop() {
+	_ = m.lifecycleCtx()
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -199,6 +210,9 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			}
 			if len(events) > 0 {
 				for triggerType, views := range events {
+					if ctx.Err() != nil {
+						return
+					}
 					m.notify(ctx, triggerType, views)
 				}
 			}
@@ -217,6 +231,9 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			}
 			if len(events) > 0 {
 				for triggerType, views := range events {
+					if ctx.Err() != nil {
+						return
+					}
 					m.notify(ctx, triggerType, views)
 				}
 			}
@@ -235,6 +252,9 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			}
 			if len(events) > 0 {
 				for triggerType, views := range events {
+					if ctx.Err() != nil {
+						return
+					}
 					m.notify(ctx, triggerType, views)
 				}
 			}
@@ -253,6 +273,9 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			}
 			if len(events) > 0 {
 				for triggerType, views := range events {
+					if ctx.Err() != nil {
+						return
+					}
 					m.notify(ctx, triggerType, views)
 				}
 			}
@@ -269,6 +292,16 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 }
 
 func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, collectionID int64, isClustering bool, isL0 bool, targetSize int64) (UniqueID, error) {
+	lifecycleCtx := m.lifecycleCtx()
+	if lifecycleCtx.Err() != nil {
+		return 0, merr.WrapErrServiceUnavailable("compaction trigger manager is stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	ctx, cancel := contextutil.MergeContext(ctx, lifecycleCtx)
+	defer cancel()
+
 	log.Ctx(ctx).Info("receive manual trigger",
 		zap.Int64("collectionID", collectionID),
 		zap.Bool("is clustering", isClustering),
@@ -291,12 +324,32 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, collection
 		events[TriggerTypeClustering] = views
 	}
 	if err != nil {
+		if lifecycleCtx.Err() != nil {
+			return 0, merr.WrapErrServiceUnavailable("compaction trigger manager is stopped")
+		}
 		return 0, err
 	}
+	enqueued := false
 	if len(events) > 0 {
 		for triggerType, views := range events {
-			m.notify(ctx, triggerType, views)
+			if m.notify(ctx, triggerType, views) {
+				enqueued = true
+			}
 		}
+	}
+	if enqueued {
+		if lifecycleCtx.Err() != nil || ctx.Err() != nil {
+			log.Warn("manual compaction tasks already enqueued before cancellation; returning triggerID",
+				zap.Int64("triggerID", triggerID),
+				zap.Int64("collectionID", collectionID))
+		}
+		return triggerID, nil
+	}
+	if lifecycleCtx.Err() != nil {
+		return 0, merr.WrapErrServiceUnavailable("compaction trigger manager is stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	return triggerID, nil
 }
@@ -318,12 +371,18 @@ func (m *CompactionTriggerManager) triggerViewForCompaction(ctx context.Context,
 	}
 }
 
-func (m *CompactionTriggerManager) notify(ctx context.Context, eventType CompactionTriggerType, views []CompactionView) {
+func (m *CompactionTriggerManager) notify(ctx context.Context, eventType CompactionTriggerType, views []CompactionView) (enqueued bool) {
 	log := log.Ctx(ctx)
 	log.Debug("Start to trigger compactions", zap.String("eventType", eventType.String()))
 	for _, view := range views {
+		if ctx.Err() != nil {
+			return
+		}
 		outViews, reason := m.triggerViewForCompaction(ctx, eventType, view)
 		for _, outView := range outViews {
+			if ctx.Err() != nil {
+				return
+			}
 			if outView != nil {
 				log.Info("Success to trigger a compaction, try to submit",
 					zap.String("eventType", eventType.String()),
@@ -333,20 +392,29 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType Compact
 
 				switch eventType {
 				case TriggerTypeLevelZeroViewChange, TriggerTypeLevelZeroViewIDLE, TriggerTypeLevelZeroViewManual:
-					m.SubmitL0ViewToScheduler(ctx, outView)
+					if m.SubmitL0ViewToScheduler(ctx, outView) {
+						enqueued = true
+					}
 				case TriggerTypeClustering:
-					m.SubmitClusteringViewToScheduler(ctx, outView)
+					if m.SubmitClusteringViewToScheduler(ctx, outView) {
+						enqueued = true
+					}
 				case TriggerTypeSingle, TriggerTypeSort, TriggerTypeStorageVersionUpgrade:
-					m.SubmitSingleViewToScheduler(ctx, outView, eventType)
+					if m.SubmitSingleViewToScheduler(ctx, outView, eventType) {
+						enqueued = true
+					}
 				case TriggerTypeForceMerge:
-					m.SubmitForceMergeViewToScheduler(ctx, outView)
+					if m.SubmitForceMergeViewToScheduler(ctx, outView) {
+						enqueued = true
+					}
 				}
 			}
 		}
 	}
+	return enqueued
 }
 
-func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, view CompactionView) {
+func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, view CompactionView) (enqueued bool) {
 	log := log.Ctx(ctx).With(zap.String("view", view.String()))
 	taskID, err := m.allocator.AllocID(ctx)
 	if err != nil {
@@ -383,7 +451,10 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 		Schema:        collection.Schema,
 	}
 
-	err = m.inspector.enqueueCompaction(task)
+	if ctx.Err() != nil {
+		return
+	}
+	err = enqueueCompaction(ctx, m.inspector, task)
 	if err != nil {
 		log.Warn("Failed to execute compaction task",
 			zap.Int64("triggerID", task.GetTriggerID()),
@@ -392,17 +463,19 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 			zap.Error(err))
 		return
 	}
+	enqueued = true
 	log.Info("Finish to submit a LevelZeroCompaction plan",
 		zap.Int64("triggerID", task.GetTriggerID()),
 		zap.Int64("planID", task.GetPlanID()),
 		zap.String("type", task.GetType().String()),
 		zap.Int64s("L0 segments", levelZeroSegs),
 	)
+	return enqueued
 }
 
-func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.Context, view CompactionView) {
+func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.Context, view CompactionView) (enqueued bool) {
 	log := log.Ctx(ctx).With(zap.String("view", view.String()))
-	taskID, _, err := m.allocator.AllocN(2)
+	taskID, _, err := allocator.AllocNWithContext(ctx, m.allocator, 2)
 	if err != nil {
 		log.Warn("Failed to submit compaction view to scheduler because allocate id fail", zap.Error(err))
 		return
@@ -422,7 +495,7 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 
 	resultSegmentNum := (totalRows/preferSegmentRows + 1) * 2
 	n := resultSegmentNum * paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt64()
-	start, end, err := m.allocator.AllocN(n)
+	start, end, err := allocator.AllocNWithContext(ctx, m.allocator, n)
 	if err != nil {
 		log.Warn("pre-allocate result segments failed", zap.String("view", view.String()), zap.Error(err))
 		return
@@ -452,28 +525,33 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		},
 		MaxSize: expectedSegmentSize,
 	}
-	err = m.inspector.enqueueCompaction(task)
+	if ctx.Err() != nil {
+		return
+	}
+	err = enqueueCompaction(ctx, m.inspector, task)
 	if err != nil {
 		log.Warn("Failed to execute compaction task",
 			zap.Int64("planID", task.GetPlanID()),
 			zap.Error(err))
 		return
 	}
+	enqueued = true
 	log.Info("Finish to submit a clustering compaction task",
 		zap.Int64("triggerID", task.GetTriggerID()),
 		zap.Int64("planID", task.GetPlanID()),
 		zap.Int64("MaxSegmentRows", task.MaxSegmentRows),
 		zap.Int64("PreferSegmentRows", task.PreferSegmentRows),
 	)
+	return enqueued
 }
 
-func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Context, view CompactionView, triggerType CompactionTriggerType) {
+func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Context, view CompactionView, triggerType CompactionTriggerType) (enqueued bool) {
 	// single view is definitely one-one mapping
 	log := log.Ctx(ctx).With(zap.String("trigger type", triggerType.String()), zap.String("view", view.String()))
 	// TODO[GOOSE], 11 = 1 planID + 10 segmentID, this is a hack need to be removed.
 	// Any plan that output segment number greater than 10 will be marked as invalid plan for now.
 	n := 11 * paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt64()
-	startID, endID, err := m.allocator.AllocN(n)
+	startID, endID, err := allocator.AllocNWithContext(ctx, m.allocator, n)
 	if err != nil {
 		log.Warn("Failed to submit compaction view to scheduler because allocate id fail", zap.Error(err))
 		return
@@ -511,7 +589,10 @@ func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Conte
 			End:   endID,
 		},
 	}
-	err = m.inspector.enqueueCompaction(task)
+	if ctx.Err() != nil {
+		return
+	}
+	err = enqueueCompaction(ctx, m.inspector, task)
 	if err != nil {
 		log.Warn("Failed to execute compaction task",
 			zap.Int64("triggerID", task.GetTriggerID()),
@@ -520,15 +601,17 @@ func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Conte
 			zap.Error(err))
 		return
 	}
+	enqueued = true
 	log.Info("Finish to submit a single compaction task",
 		zap.Int64("triggerID", task.GetTriggerID()),
 		zap.Int64("planID", task.GetPlanID()),
 		zap.String("type", task.GetType().String()),
 		zap.Int64("targetSize", task.GetMaxSize()),
 	)
+	return enqueued
 }
 
-func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.Context, view CompactionView) {
+func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.Context, view CompactionView) (enqueued bool) {
 	log := log.Ctx(ctx).With(zap.String("view", view.String()))
 
 	taskID, err := m.allocator.AllocID(ctx)
@@ -550,7 +633,7 @@ func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.C
 	totalSize := sumSegmentSize(segmentViews)
 	targetCount := estimatedForceMergeOutputCount(totalSize, forceMergeView.GetTargetSegmentSize())
 	n := targetCount * paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt64()
-	startID, endID, err := m.allocator.AllocN(n)
+	startID, endID, err := allocator.AllocNWithContext(ctx, m.allocator, n)
 	if err != nil {
 		log.Warn("Failed to submit compaction view to scheduler because allocate id fail", zap.Error(err))
 		return
@@ -579,18 +662,23 @@ func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.C
 		},
 	}
 
-	err = m.inspector.enqueueCompaction(task)
+	if ctx.Err() != nil {
+		return
+	}
+	err = enqueueCompaction(ctx, m.inspector, task)
 	if err != nil {
 		log.Warn("Failed to enqueue task", zap.Error(err))
 		return
 	}
 
+	enqueued = true
 	log.Info("Finish to submit force merge task",
 		zap.Int64("planID", taskID),
 		zap.Int64("triggerID", task.GetTriggerID()),
 		zap.Int64("collectionID", task.GetCollectionID()),
 		zap.Int64("targetSize", task.GetMaxSize()),
 	)
+	return enqueued
 }
 
 func getExpectedSegmentSize(meta *meta, collectionID int64, schema *schemapb.CollectionSchema) int64 {

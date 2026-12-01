@@ -206,3 +206,9 @@ func (csm *compactionTaskMeta) TaskStatsJSON() string {
 	}
 	return string(ret)
 }
+
+func (csm *compactionTaskMeta) removeTaskStats(planID UniqueID) {
+	csm.Lock()
+	defer csm.Unlock()
+	csm.taskStats.Remove(planID)
+}

@@ -49,7 +49,7 @@ type PrivilegeCache interface {
 
 	GetPrivilegeInfo(ctx context.Context) []string
 	GetUserRole(username string) []string
-	RefreshPolicyInfo(op typeutil.CacheOp) error
+	RefreshPolicyInfo(ctx context.Context, op typeutil.CacheOp) error
 	InitPolicyInfo(info []string, userRoles []string)
 }
 
@@ -182,7 +182,7 @@ func (m *privilegeCache) GetUserRole(user string) []string {
 	return util.StringList(m.userToRoles[user])
 }
 
-func (m *privilegeCache) RefreshPolicyInfo(op typeutil.CacheOp) (err error) {
+func (m *privilegeCache) RefreshPolicyInfo(ctx context.Context, op typeutil.CacheOp) (err error) {
 	defer func() {
 		if err == nil {
 			le := GetEnforcer().LoadPolicy()
@@ -241,8 +241,15 @@ func (m *privilegeCache) RefreshPolicyInfo(op typeutil.CacheOp) (err error) {
 			}
 		}
 	case typeutil.CacheRefresh:
-		resp, err := m.mixCoord.ListPolicy(context.Background(), &internalpb.ListPolicyRequest{})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resp, err := m.mixCoord.ListPolicy(ctx, &internalpb.ListPolicyRequest{})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				log.Ctx(ctx).Warn("fail to refresh policy cache due to context error", zap.Error(err), zap.NamedError("ctxErr", ctxErr))
+				return merr.Wrap(ctxErr, err.Error())
+			}
 			log.Error("fail to init meta cache", zap.Error(err))
 			return err
 		}
