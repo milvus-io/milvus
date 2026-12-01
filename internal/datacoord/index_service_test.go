@@ -3391,6 +3391,44 @@ func TestServer_CreateIndex_IdenticalReplayIsNotASecondIndex(t *testing.T) {
 	})
 }
 
+func TestServer_CreateIndex_ReturnsResolvedIndexNameInExtraInfo(t *testing.T) {
+	s, _ := newMultiIndexPolicyTestServer(t)
+	setMultiScalarIndex(t, "true")
+	ctx := context.Background()
+
+	t.Run("explicit index name returned in ExtraInfo", func(t *testing.T) {
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "custom_scalar_idx", multiIndexIndexType("INVERTED"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "custom_scalar_idx", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("unnamed scalar index returns default field name in ExtraInfo", func(t *testing.T) {
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("STL_SORT"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "scalar", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("unnamed json path index returns default pointer name in ExtraInfo", func(t *testing.T) {
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "", multiIndexJSONParams(`json["a"]["b"]`), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "json/a/b", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("idempotent unnamed replay returns existing custom index name in ExtraInfo", func(t *testing.T) {
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, storedIndex(
+			multiIndexCollID,
+			multiIndexScalarFID,
+			4001,
+			"custom_existing_inverted",
+			multiIndexIndexType("INVERTED")...,
+		)))
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("INVERTED"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "custom_existing_inverted", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+}
+
 // TestServer_DescribeIndexReturnsAscendingIndexID pins a deterministic response
 // order. The store behind DescribeIndex is a map, so before this it changed
 // between calls -- and anything deriving "the field's index" from the list (the

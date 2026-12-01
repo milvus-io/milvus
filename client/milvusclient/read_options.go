@@ -51,7 +51,81 @@ const (
 	spOrderByFields   = `order_by_fields`
 	spTimezone        = `timezone`
 	spGroupByFields   = `group_by_fields`
+	spIndexHints      = `index_hints`
+	spIndexHintStrict = `index_hint_strict`
+	spExplain         = `explain`
+	spExplainFormat   = `explain_format`
 )
+
+func withExplainParams(kvs []*commonpb.KeyValuePair, explain ExplainOption) []*commonpb.KeyValuePair {
+	level := explain.Level
+	if level == "" {
+		level = ExplainSummary
+	}
+	out := make([]*commonpb.KeyValuePair, 0, len(kvs)+2)
+	for _, kv := range kvs {
+		switch kv.GetKey() {
+		case spExplain, spExplainFormat:
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, &commonpb.KeyValuePair{Key: spExplain, Value: string(level)})
+	if explain.Format != "" {
+		out = append(out, &commonpb.KeyValuePair{Key: spExplainFormat, Value: string(explain.Format)})
+	}
+	return out
+}
+
+func explainResultFromPB(pb *milvuspb.ExplainResult) *ExplainResult {
+	if pb == nil {
+		return nil
+	}
+	return &ExplainResult{
+		Format: ExplainFormat(pb.GetFormat()),
+		Text:   pb.GetText(),
+	}
+}
+
+func encodeIndexHints(indexNames []string) string {
+	if indexNames == nil {
+		indexNames = []string{}
+	}
+	bs, _ := json.Marshal(indexNames)
+	return string(bs)
+}
+
+type indexHintParams struct {
+	hints  string
+	strict string
+}
+
+func (p *indexHintParams) setHints(indexNames []string) {
+	p.hints = encodeIndexHints(indexNames)
+}
+
+func (p *indexHintParams) setStrict(strict bool) {
+	p.strict = strconv.FormatBool(strict)
+}
+
+func (p indexHintParams) applyToMap(params map[string]string) {
+	if p.hints != "" {
+		params[spIndexHints] = p.hints
+	}
+	if p.strict != "" {
+		params[spIndexHintStrict] = p.strict
+	}
+}
+
+func (p indexHintParams) appendToKvPairs(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	if p.hints != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHints, Value: p.hints})
+	}
+	if p.strict != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHintStrict, Value: p.strict})
+	}
+	return params
+}
 
 type SearchOption interface {
 	Request() (*milvuspb.SearchRequest, error)
@@ -100,6 +174,7 @@ type AnnRequest struct {
 	topK            int
 	offset          int
 	templateParams  map[string]any
+	indexHints      indexHintParams
 
 	// roundDecimal is the number of decimal places scores are rounded to.
 	// -1 (the default) disables rounding. Unlike timezone and order_by_fields,
@@ -182,6 +257,7 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	if r.strictGroupSize {
 		params[spStrictGroupSize] = "true"
 	}
+	r.indexHints.applyToMap(params)
 	// ann param
 	if r.annParam != nil {
 		bs, _ := json.Marshal(r.annParam.Params())
@@ -420,6 +496,16 @@ func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
 	return r
 }
 
+func (r *AnnRequest) WithIndexHints(indexNames ...string) *AnnRequest {
+	r.indexHints.setHints(indexNames)
+	return r
+}
+
+func (r *AnnRequest) WithIndexHintStrict(strict bool) *AnnRequest {
+	r.indexHints.setStrict(strict)
+	return r
+}
+
 // WithFunctionReranker adds a scoring Function to the request. On a hybrid
 // search the score is attached to this sub-request and applied to this leg on
 // the server (server support for per-sub-request FunctionScore is in flight,
@@ -627,6 +713,16 @@ func (opt *searchOption) WithSearchParam(key, value string) *searchOption {
 	return opt
 }
 
+func (opt *searchOption) WithIndexHints(indexNames ...string) *searchOption {
+	opt.annRequest.WithIndexHints(indexNames...)
+	return opt
+}
+
+func (opt *searchOption) WithIndexHintStrict(strict bool) *searchOption {
+	opt.annRequest.WithIndexHintStrict(strict)
+	return opt
+}
+
 func (opt *searchOption) WithSearchAggregation(agg *SearchAggregation) *searchOption {
 	opt.searchAggregation = agg
 	return opt
@@ -742,6 +838,7 @@ type hybridSearchOption struct {
 	limit          int
 	offset         int
 	reranker       Reranker
+	indexHints     indexHintParams
 	functionScore  *entity.FunctionScore
 	functionChains []*functionchain.FunctionChain
 }
@@ -820,6 +917,16 @@ func (opt *hybridSearchOption) WithOffset(offset int) *hybridSearchOption {
 	return opt
 }
 
+func (opt *hybridSearchOption) WithIndexHints(indexNames ...string) *hybridSearchOption {
+	opt.indexHints.setHints(indexNames)
+	return opt
+}
+
+func (opt *hybridSearchOption) WithIndexHintStrict(strict bool) *hybridSearchOption {
+	opt.indexHints.setStrict(strict)
+	return opt
+}
+
 func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
 	chains, err := buildFunctionChains(opt.functionChains, "hybrid", opt.reranker != nil || opt.functionScore != nil)
 	if err != nil {
@@ -849,12 +956,13 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 
 	var params []*commonpb.KeyValuePair
 	if opt.reranker != nil {
-		params = opt.reranker.GetParams()
+		params = append(params, opt.reranker.GetParams()...)
 	}
 	params = append(params, &commonpb.KeyValuePair{Key: spLimit, Value: strconv.FormatInt(int64(opt.limit), 10)})
 	if opt.offset > 0 {
 		params = append(params, &commonpb.KeyValuePair{Key: spOffset, Value: strconv.FormatInt(int64(opt.offset), 10)})
 	}
+	params = opt.indexHints.appendToKvPairs(params)
 
 	r := &milvuspb.HybridSearchRequest{
 		FunctionChains:        chains,
@@ -1012,6 +1120,16 @@ func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	return opt
 }
 
+func (opt *queryOption) WithIndexHints(indexNames ...string) *queryOption {
+	opt.queryParams[spIndexHints] = encodeIndexHints(indexNames)
+	return opt
+}
+
+func (opt *queryOption) WithIndexHintStrict(strict bool) *queryOption {
+	opt.queryParams[spIndexHintStrict] = strconv.FormatBool(strict)
+	return opt
+}
+
 func (opt *queryOption) WithOutputFields(fieldNames ...string) *queryOption {
 	opt.outputFields = fieldNames
 	return opt
@@ -1123,6 +1241,7 @@ func NewQueryOption(collectionName string) *queryOption {
 		collectionName:             collectionName,
 		useDefaultConsistencyLevel: true,
 		consistencyLevel:           entity.ClBounded,
+		queryParams:                make(map[string]string),
 		templateParams:             make(map[string]any),
 	}
 }
