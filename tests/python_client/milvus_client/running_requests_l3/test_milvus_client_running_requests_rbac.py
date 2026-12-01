@@ -15,18 +15,32 @@ from milvus_client.running_requests_helpers import (
     search_for_management,
     wait_for_requests,
 )
+from milvus_client.running_requests_l3.running_requests_management_transport import management_call
 from pymilvus import MilvusClient, MilvusException
 
 
 @pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize(
-    ("can_list", "can_cancel", "revoke"),
-    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (True, False, True)],
-    ids=["neither", "list-only", "cancel-only", "both", "revoke-cancel"],
+    ("can_list", "can_cancel", "revoke", "transport", "group"),
+    [
+        pytest.param(can_list, can_cancel, revoke, transport, None, id=f"{transport}-{name}")
+        for transport in ("python", "rest", "go")
+        for name, can_list, can_cancel, revoke in (
+            ("neither", False, False, False), ("list-only", True, False, False),
+            ("cancel-only", False, True, False), ("both", True, True, False),
+            ("revoke-cancel", True, False, True),
+        )
+        if not (transport == "go" and revoke)
+    ] + [
+        pytest.param(True, can_cancel, False, transport, group, id=f"{transport}-{group}")
+        for transport in ("go", "rest")
+        for group, can_cancel in (
+            ("ClusterReadOnly", False), ("ClusterReadWrite", True), ("ClusterAdmin", True)
+        )
+    ],
 )
-@pytest.mark.parametrize("transport", ["python", "rest"])
 def test_running_request_permissions_are_independent_on_configured_endpoint(
-    host, port, token, can_list, can_cancel, revoke, transport
+    host, port, token, can_list, can_cancel, revoke, transport, group
 ):
     # Use the existing auth-enabled CI lane and its standard test credentials.
     uri = f"http://{host}:{port}"
@@ -65,15 +79,31 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
             ), data
             return data
 
+        def go_call(action, **kwargs):
+            result = management_call("go", uri, operator_token, action, **kwargs)
+            if result["code"]:
+                raise MilvusException(code=result["code"], message=result["message"])
+            return result
+
         def list_requests(user=""):
             if transport == "python":
                 return management_records(operator, collection_name=collection, user=user)
+            if transport == "go":
+                result = go_call("list", collection=collection, user=user)
+                return [SimpleNamespace(request_id=row["id"]) for row in result["rows"]]
             data = post("list", {"collectionName": collection, "user": user})
             return [SimpleNamespace(request_id=record["requestId"]) for record in data["requests"] or []]
 
         def cancel_requests(ids, user=""):
             if transport == "python":
                 return operator.cancel_requests(ids, user=user, timeout=10)
+            if transport == "go":
+                result = go_call("cancel", ids=ids, user=user)
+                return SimpleNamespace(
+                    canceled=[SimpleNamespace(request_id=row["id"]) for row in result["rows"]],
+                    not_found=result["not_found"],
+                    undetermined=result["undetermined"],
+                )
             data = post("cancel", {"requestIds": ids, "user": user})
             return SimpleNamespace(
                 canceled=[SimpleNamespace(request_id=record["requestId"]) for record in data["canceled"] or []],
@@ -90,6 +120,14 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
             def cancel_admin():
                 return cancel_requests([unknown_id], user=admin_name)
 
+            if group:
+                catalog = {item["privilege_group"]: item["privileges"]
+                           for item in admin.list_privilege_groups(timeout=10)}
+                assert "ListRunningRequests" in catalog[group]
+                assert ("CancelRequests" in catalog[group]) is can_cancel
+                admin.grant_privilege_v2(role, group, "*", "*", timeout=10)
+                resources.callback(admin.revoke_privilege_v2, role, group, "*", "*", timeout=10)
+
             for allowed, privilege, probe in (
                 (can_list, "ListRunningRequests", lambda: list_requests(admin_name)),
                 (can_cancel or revoke, "CancelRequests", cancel_admin),
@@ -99,8 +137,9 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
                         probe()
                     assert denied.value.code == 1401
                     continue
-                admin.grant_privilege_v2(role, privilege, "*", "*", timeout=10)
-                if not (revoke and privilege == "CancelRequests"):
+                if group is None:
+                    admin.grant_privilege_v2(role, privilege, "*", "*", timeout=10)
+                if group is None and not (revoke and privilege == "CancelRequests"):
                     resources.callback(admin.revoke_privilege_v2, role, privilege, "*", "*", timeout=10)
                 deadline = monotonic() + 30
                 while True:
@@ -125,11 +164,18 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
                 list_requests(admin_name)
 
             expr = "id >= 0"
+            baseline = None
+            if not can_cancel:
+                baseline = search_for_management(admin, collection, vectors, expr)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 call = pool.submit(search_for_management, admin, collection, vectors, expr)
                 row = wait_for_requests(admin, collection, {expr: call})[expr]
                 assert row.user == admin_name, row
-                visible = list_requests()
+                if not can_list:
+                    with pytest.raises(MilvusException) as denied:
+                        list_requests(admin_name)
+                    assert denied.value.code == 1401
+                visible = list_requests(admin_name if can_list else "")
                 assert any(record.request_id == row.request_id for record in visible) is can_list, visible
 
                 if can_cancel:
@@ -146,9 +192,153 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
                         cancel_requests([row.request_id], user=admin_name)
                     assert denied.value.code == 1401
                     assert not call.done(), "The admin request must remain active after permission denial"
-                    canceled = admin.cancel_requests([row.request_id], timeout=10)
+                    assert any(record.request_id == row.request_id for record in
+                               management_records(admin, collection_name=collection))
+                    actual = call.result(timeout=90)
+                    assert [[hit["id"] for hit in hits] for hits in actual] == [
+                        [hit["id"] for hit in hits] for hits in baseline
+                    ]
+                    assert not management_records(admin, collection_name=collection)
+                    return
                 assert [record.request_id for record in canceled.canceled] == [row.request_id], canceled
                 assert canceled.not_found == canceled.undetermined == [], canceled
                 with pytest.raises(MilvusException) as error:
                     call.result(timeout=60)
                 assert error.value.code == 3002
+                assert not management_records(admin, collection_name=collection)
+
+
+@pytest.mark.tags(CaseLabel.L3)
+@pytest.mark.parametrize("optional", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"user": ""}, id="empty-user"),
+    pytest.param({"reason": ""}, id="empty-reason"),
+    pytest.param({"user": None}, id="null-user"),
+    pytest.param({"reason": None}, id="null-reason"),
+])
+def test_rest_optional_cancel_fields_are_self_scoped(host, port, token, optional):
+    uri = f"http://{host}:{port}"
+    admin_token = token or "root:Milvus"
+    suffix = uuid4().hex
+    collection, user, role = (f"rr_{key}_{suffix}" for key in ("coll", "user", "role"))
+    password = f"Rr_{suffix[:12]}!"
+    user_token = f"{user}:{password}"
+    with ExitStack() as cleanup:
+        admin = MilvusClient(uri=uri, token=admin_token, dedicated=True)
+        cleanup.callback(admin.close)
+        admin.create_role(role)
+        cleanup.callback(admin.drop_role, role)
+        admin.create_user(user, password)
+        cleanup.callback(admin.drop_user, user)
+        admin.grant_role(user, role)
+        cleanup.callback(admin.revoke_role, user, role)
+        app = MilvusClient(uri=uri, token=user_token, dedicated=True)
+        cleanup.callback(app.close)
+        with search_collection(admin, collection) as vectors:
+            admin.grant_privilege_v2(role, "Search", collection, "default", timeout=10)
+            try:
+                expr = "id >= 0"
+                control_expr = "id >= -1"
+                baseline = search_for_management(admin, collection, vectors, control_expr)
+                deadline = monotonic() + 30
+                while True:
+                    try:
+                        search_for_management(app, collection, vectors[:1], expr)
+                        break
+                    except MilvusException as error:
+                        assert error.code == 1401 and monotonic() < deadline, error
+                        sleep(0.25)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    own = pool.submit(search_for_management, app, collection, vectors, expr)
+                    other = pool.submit(search_for_management, admin, collection, vectors, control_expr)
+                    rows = wait_for_requests(admin, collection, {expr: own, control_expr: other})
+                    own_id, other_id = rows[expr].request_id, rows[control_expr].request_id
+                    assert rows[expr].user == user and rows[control_expr].user != user
+                    response = requests.post(
+                        f"{uri}/v2/vectordb/requests/running/cancel",
+                        headers={"Authorization": f"Bearer {user_token}"},
+                        json={"requestIds": [own_id, other_id], **optional}, timeout=10,
+                    )
+                    response.raise_for_status()
+                    body = response.json()
+                    assert body["code"] == 0, body
+                    data = body["data"]
+                    assert [row["requestId"] for row in data["canceled"]] == [own_id], data
+                    assert data["notFound"] == [other_id] and not data["undetermined"], data
+                    assert data["nodeResults"] and all(
+                        row["code"] == 0 and not row["unimplemented"] for row in data["nodeResults"]
+                    ), data
+                    with pytest.raises(MilvusException) as error:
+                        own.result(timeout=90)
+                    assert error.value.code == 3002 and "request canceled" in error.value.message
+                    actual = other.result(timeout=90)
+                    assert [[hit["id"] for hit in hits] for hits in actual] == [
+                        [hit["id"] for hit in hits] for hits in baseline
+                    ]
+                assert not management_records(admin, collection_name=collection)
+            finally:
+                admin.revoke_privilege_v2(role, "Search", collection, "default", timeout=10)
+
+
+@pytest.mark.tags(CaseLabel.L3)
+@pytest.mark.parametrize("transport", ["go", "rest"])
+def test_list_nondefault_database_permissions(host, port, token, transport):
+    uri = f"http://{host}:{port}"
+    admin_token = token or "root:Milvus"
+    owner = admin_token.split(":", 1)[0]
+    suffix = uuid4().hex
+    database, collection, user, role = (f"rr_{key}_{suffix}" for key in ("db", "coll", "user", "role"))
+    password = f"Rr_{suffix[:12]}!"
+    with ExitStack() as cleanup:
+        admin = MilvusClient(uri=uri, token=admin_token, dedicated=True)
+        cleanup.callback(admin.close)
+        admin.create_database(database)
+        cleanup.callback(admin.drop_database, database)
+        app = MilvusClient(uri=uri, token=admin_token, db_name=database, dedicated=True)
+        cleanup.callback(app.close)
+        admin.create_role(role)
+        cleanup.callback(admin.drop_role, role)
+        admin.create_user(user, password)
+        cleanup.callback(admin.drop_user, user)
+        admin.grant_role(user, role)
+        cleanup.callback(admin.revoke_role, user, role)
+
+        def listed(db):
+            return management_call(
+                transport, uri, f"{user}:{password}", "list",
+                collection=collection, user=owner, db=db,
+            )
+
+        denied = listed(database)
+        assert denied["code"] == 1401 and "PrivilegeListRunningRequests" in denied["message"], denied
+        admin.grant_privilege_v2(role, "ListRunningRequests", "*", "*", timeout=10)
+        cleanup.callback(admin.revoke_privilege_v2, role, "ListRunningRequests", "*", "*", timeout=10)
+        deadline = monotonic() + 30
+        while True:
+            reply = listed(database)
+            if reply["code"] == 0:
+                assert not reply["rows"], reply
+                break
+            assert reply["code"] == 1401 and monotonic() < deadline, reply
+            sleep(0.25)
+
+        with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+            expr = "id >= 0"
+            call = pool.submit(search_for_management, app, collection, vectors, expr)
+            deadline = monotonic() + 30
+            while monotonic() < deadline:
+                result = listed(database)
+                assert result["code"] == 0, result
+                if result["rows"]:
+                    row, = result["rows"]
+                    assert row["kind"] == "Search" and row["user"] == owner and row["expr"] == expr, row
+                    break
+                assert not call.done(), "Search completed before scoped List observed it"
+                sleep(0.02)
+            else:
+                pytest.fail("List did not find the Search in the non-default database")
+            default_result = listed("default")
+            assert default_result["code"] == 0 and not default_result["rows"], default_result
+            assert len(call.result(timeout=90)) == len(vectors)
+            final = listed(database)
+            assert final["code"] == 0 and not final["rows"], final

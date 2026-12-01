@@ -74,7 +74,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	// List and Cancel time to observe the request.
 	const nq = 16384
 	const limit = 10
-	const reason = "go sdk cancel test"
+	reason := "go sdk cancel test-" + strings.Repeat("取消原因", 1024) + "-end"
 	vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	defer cancelSearch()
@@ -170,6 +170,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	t.Run("mixed-batch", func(t *testing.T) {
 		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, running.ID, vectors)
 	})
+	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, running.ProxyID, vectors)
 }
 
 // TestCancelRequestsEmptyIDs rejects empty/nil IDs before any management RPC.
@@ -228,6 +229,8 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		{"collection", client.NewListRunningRequestsOption().WithDBName(running.DBName).WithCollectionName(missing)},
 		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
 		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
+		{"elapsed-large", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1_000_000_000 * time.Millisecond)},
+		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(time.Duration(1<<63 - 1))},
 	} {
 		excluded, err := mc.ListRunningRequests(ctx, test.option)
 		require.NoError(t, err, test.name)
@@ -238,6 +241,14 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		}
 		require.Empty(t, excluded.Requests, test.name)
 	}
+	for _, duration := range []time.Duration{-time.Millisecond, 0} {
+		current, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+			WithCollectionName(running.CollectionName).WithMinElapsed(duration))
+		require.NoError(t, err)
+		require.Len(t, current.Requests, 1, "live target must survive both excluded elapsed checks")
+		require.Equal(t, running.ID, current.Requests[0].ID)
+	}
+
 }
 
 type runningRequestSearchWireCounter struct {
@@ -262,3 +273,29 @@ func (*runningRequestSearchWireCounter) TagConn(ctx context.Context, _ *stats.Co
 }
 
 func (*runningRequestSearchWireCounter) HandleConn(context.Context, stats.ConnStats) {}
+
+func TestCancelRequestsUnknownIDBoundaries(t *testing.T) {
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	mc := hp.CreateDefaultMilvusClient(ctx, t)
+	for _, size := range []int{1, 1024} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			ids := make([]string, size)
+			if size > 1 {
+				prefix := common.GenRandomString("unknown_", 12)
+				for i := range ids {
+					ids[i] = fmt.Sprintf("%s_%d", prefix, i)
+				}
+			}
+			result, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(ids...))
+			require.NoError(t, err)
+			require.NotEmpty(t, result.NodeResults)
+			for _, node := range result.NodeResults {
+				require.NoError(t, node.Err)
+				require.False(t, node.Unimplemented)
+			}
+			require.ElementsMatch(t, ids, result.NotFound)
+			require.Empty(t, result.Canceled)
+			require.Empty(t, result.Undetermined)
+		})
+	}
+}

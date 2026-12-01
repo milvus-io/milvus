@@ -267,22 +267,28 @@ func (s *RunningRequestSuite) TestCancelBucketsWithCompleteAndOldProxyResponses(
 	}
 }
 
-func (s *RunningRequestSuite) TestManagementPermissionDeniedPreservesCode() {
+func (s *RunningRequestSuite) TestManagementErrorPreservesCode() {
 	ctx := context.Background()
-	denied := &commonpb.Status{Code: 1401, Reason: "permission denied"}
-	s.mock.EXPECT().ListRunningRequests(mock.Anything, mock.Anything).
-		Return(&milvuspb.ListRunningRequestsResponse{Status: denied}, nil).Once()
-	list, err := s.client.ListRunningRequests(ctx, NewListRunningRequestsOption())
-	s.Nil(list)
-	s.Require().Error(err)
-	s.EqualValues(1401, merr.Code(err))
+	for _, status := range []*commonpb.Status{
+		{Code: 1401, Reason: "permission denied"},
+		{Code: 3002, Reason: "operator cancellation"},
+	} {
+		s.Run(status.Reason, func() {
+			s.mock.EXPECT().ListRunningRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.ListRunningRequestsResponse{Status: status}, nil).Once()
+			list, err := s.client.ListRunningRequests(ctx, NewListRunningRequestsOption())
+			s.Nil(list)
+			s.Require().Error(err)
+			s.EqualValues(status.Code, merr.Code(err))
 
-	s.mock.EXPECT().CancelRequests(mock.Anything, mock.Anything).
-		Return(&milvuspb.CancelRequestsResponse{Status: denied}, nil).Once()
-	canceled, err := s.client.CancelRequests(ctx, NewCancelRequestsOption("25-to03zu-1"))
-	s.Nil(canceled)
-	s.Require().Error(err)
-	s.EqualValues(1401, merr.Code(err))
+			s.mock.EXPECT().CancelRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.CancelRequestsResponse{Status: status}, nil).Once()
+			canceled, err := s.client.CancelRequests(ctx, NewCancelRequestsOption("25-to03zu-1"))
+			s.Nil(canceled)
+			s.Require().Error(err)
+			s.EqualValues(status.Code, merr.Code(err))
+		})
+	}
 }
 
 func TestRunningRequests(t *testing.T) {

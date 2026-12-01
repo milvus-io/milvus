@@ -21,8 +21,8 @@ func main() {
 
 func run() error {
 	var input struct {
-		URI, Token, Action, Collection, User, Reason string
-		IDs                                          []string
+		URI, Token, Action, Collection, User, Reason, DB string
+		IDs                                              []string
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
 		return err
@@ -38,7 +38,7 @@ func run() error {
 	switch input.Action {
 	case "list":
 		result, err = app.ListRunningRequests(ctx, milvusclient.NewListRunningRequestsOption().
-			WithCollectionName(input.Collection).WithUser(input.User))
+			WithCollectionName(input.Collection).WithUser(input.User).WithDBName(input.DB))
 	case "cancel":
 		result, err = app.CancelRequests(ctx, milvusclient.NewCancelRequestsOption(input.IDs...).
 			WithReason(input.Reason).WithUser(input.User))

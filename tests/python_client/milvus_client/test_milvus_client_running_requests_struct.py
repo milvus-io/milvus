@@ -2,13 +2,16 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from operator import itemgetter
+from time import monotonic, sleep
 from uuid import uuid4
 
 import numpy as np
 import pytest
+import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import management_clients as management_clients
 from milvus_client.running_requests_helpers import management_records, wait_for_requests
+from milvus_client.running_requests_l3.running_requests_management_transport import management_call
 from pymilvus import DataType, MilvusException
 from pymilvus.client.embedding_list import EmbeddingList
 
@@ -52,8 +55,9 @@ def running_request_struct_collection(request, management_clients):
 
 
 @pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("transport", ["python", "rest"])
 @pytest.mark.parametrize("kind", ["Search", "Query"])
-def test_cancel_struct_array_dql(kind, management_clients, running_request_struct_collection):
+def test_cancel_struct_array_dql(kind, management_clients, running_request_struct_collection, transport, host, port, token):
     app, operator = management_clients
     collection = running_request_struct_collection
     expr = "MATCH_ANY(chunks, $[value] == 0)"
@@ -88,9 +92,20 @@ def test_cancel_struct_array_dql(kind, management_clients, running_request_struc
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(invoke, 2048)
         row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
-        canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
-        assert [item.request_id for item in canceled.canceled] == [row.request_id], canceled
-        assert canceled.not_found == canceled.undetermined == [], canceled
+        if transport == "rest":
+            uri = f"http://{host}:{port}"
+            listed = management_call("rest", uri, token, "list", collection=collection)
+            assert listed["code"] == 0, listed
+            matches = [record for record in listed["rows"] if record["id"] == row.request_id]
+            assert len(matches) == 1 and matches[0]["kind"] == kind, listed
+            result = management_call("rest", uri, token, "cancel", ids=[matches[0]["id"]], reason=reason)
+            assert result["code"] == 0, result
+            assert [record["id"] for record in result["rows"]] == [row.request_id], result
+            assert result["not_found"] == result["undetermined"] == [], result
+        else:
+            canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
+            assert [item.request_id for item in canceled.canceled] == [row.request_id], canceled
+            assert canceled.not_found == canceled.undetermined == [], canceled
         with pytest.raises(MilvusException) as error:
             call.result(timeout=90)
         assert error.value.code == 3002 and reason in error.value.message
@@ -103,3 +118,76 @@ def test_cancel_struct_array_dql(kind, management_clients, running_request_struc
     else:
         by_id = itemgetter("id")
         assert sorted(actual, key=by_id) == sorted(baseline, key=by_id)
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("kind", ["Search", "Query"])
+def test_rest_cancel_struct_array_dql(kind, running_request_struct_collection, host, port, token):
+    collection = running_request_struct_collection
+    uri = f"http://{host}:{port}"
+    expr = "MATCH_ANY(chunks, $[value] == 0)"
+    reason = f"rest-struct-cancel-{uuid4().hex}"
+    vector = np.random.default_rng(14).random(DIM).tolist()
+
+    def invoke(control=False):
+        payload = {"collectionName": collection, "filter": expr}
+        if kind == "Search":
+            payload.update(data=[[vector]] * (1 if control else 2048), annsField="chunks[embedding]",
+                           limit=10, searchParams={"params": {"ef": 64}})
+        else:
+            payload.update(outputFields=["id", "chunks"], limit=1 if control else ROWS // 2)
+            if control:
+                payload["filter"] = f"id == 0 and {expr}"
+        response = requests.post(
+            f"{uri}/v2/vectordb/entities/{kind.lower()}",
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+            json=payload, timeout=90,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def records():
+        result = management_call("rest", uri, token, "list", collection=collection)
+        assert result["code"] == 0, result
+        return result["rows"]
+
+    def control_result():
+        body = invoke(control=True)
+        assert body["code"] == 0, body
+        if kind == "Search":
+            assert body["topks"] == [10] and len(body["data"]) == 10, body
+            assert all(int(hit["id"]) % 2 == 0 for hit in body["data"])
+        else:
+            assert len(body["data"]) == 1 and int(body["data"][0]["id"]) == 0, body
+            chunks = body["data"][0]["chunks"]
+            assert len(chunks) == 2 and all(
+                item["value"] == 0 and len(item["embedding"]) == DIM for item in chunks
+            ), chunks
+        return body["data"]
+
+    baseline = control_result()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(invoke)
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            matches = [row for row in records() if row["expr"] == expr and row["kind"] == kind]
+            if matches:
+                assert len(matches) == 1, matches
+                request_id = matches[0]["id"]
+                break
+            assert not call.done(), "REST DQL finished before List captured it"
+            sleep(0.02)
+        else:
+            pytest.fail("REST List did not capture StructArray DQL")
+        canceled = management_call("rest", uri, token, "cancel", ids=[request_id], reason=reason)
+        assert canceled["code"] == 0 and [row["id"] for row in canceled["rows"]] == [request_id], canceled
+        assert canceled["not_found"] == canceled["undetermined"] == [], canceled
+        outcome = call.result(timeout=95)
+        assert outcome["code"] == 3002 and reason in outcome["message"], outcome
+    assert all(row["id"] != request_id for row in records())
+    actual = control_result()
+    if kind == "Search":
+        assert [int(hit["id"]) for hit in actual] == [int(hit["id"]) for hit in baseline]
+        assert [hit["distance"] for hit in actual] == pytest.approx([hit["distance"] for hit in baseline])
+    else:
+        assert actual == baseline

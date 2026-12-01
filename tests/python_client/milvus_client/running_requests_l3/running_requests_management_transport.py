@@ -7,12 +7,12 @@ import pytest
 import requests
 
 
-def management_call(transport, uri, token, action, *, collection="", user="", ids=(), reason=""):
+def management_call(transport, uri, token, action, *, collection="", user="", ids=(), reason="", db=""):
     if transport == "go":
         worker = environ.get("MILVUS_RUNNING_REQUEST_GO_MANAGEMENT")
         if not worker:
             pytest.fail("Build the Go management worker and set MILVUS_RUNNING_REQUEST_GO_MANAGEMENT")
-        payload = dict(URI=uri, Token=token, Action=action, Collection=collection, User=user, IDs=ids, Reason=reason)
+        payload = dict(URI=uri, Token=token, Action=action, Collection=collection, User=user, IDs=ids, Reason=reason, DB=db)
         child = subprocess.run([worker], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
         assert child.returncode == 0, "Go management worker failed"
         reply = json.loads(child.stdout)
@@ -31,6 +31,8 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
 
     payload = ({"collectionName": collection} if action == "list"
                else {"requestIds": list(ids), "reason": reason})
+    if db and action == "list":
+        payload["dbName"] = db
     if user:
         payload["user"] = user
     headers = {"Authorization": f"Bearer {token}"} if token else {}

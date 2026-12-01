@@ -1,14 +1,18 @@
 """Running-request cancellation on Binary, Sparse and BM25 indexes."""
 
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import uuid4
 
 import numpy as np
 import pytest
+import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import ROWS, TOPK, management_records, wait_for_requests
 from milvus_client.running_requests_helpers import management_clients as management_clients
+from milvus_client.running_requests_l3.running_requests_management_transport import management_call
 from pymilvus import DataType, Function, FunctionType, MilvusException
 
 
@@ -27,6 +31,12 @@ def indexed_search(request, management_clients):
 
         def samples(count):
             return [row.tobytes() for row in rng.integers(0, 256, (count, 16), dtype=np.uint8)]
+    elif path == "ivf":
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=128)
+        index, metric = "IVF_FLAT", "L2"
+
+        def samples(count):
+            return rng.random((count, 128), dtype=np.float32).astype("float64").round(6).tolist()
     else:
         schema.add_field("vector", DataType.SPARSE_FLOAT_VECTOR)
         index, metric = "SPARSE_INVERTED_INDEX", "BM25" if path == "bm25" else "IP"
@@ -54,7 +64,7 @@ def indexed_search(request, management_clients):
         target.insert(collection, [{"id": first + i, input_field: value} for i, value in enumerate(data)], timeout=60)
     target.flush(collection, timeout=120)
     indexes = target.prepare_index_params()
-    indexes.add_index("vector", index_type=index, metric_type=metric)
+    indexes.add_index("vector", index_type=index, metric_type=metric, params={"nlist": 64} if path == "ivf" else {})
     target.create_index(collection, indexes, timeout=120)
     target.load_collection(collection, timeout=120)
 
@@ -65,7 +75,7 @@ def indexed_search(request, management_clients):
             anns_field="vector",
             limit=limit,
             filter=filter_expr,
-            search_params={"metric_type": metric},
+            search_params={"metric_type": metric, "params": {"nprobe": 64} if path == "ivf" else {}},
             timeout=90,
         )
 
@@ -137,3 +147,69 @@ def test_cancel_search_on_specialized_index(indexed_search):
 
     remaining = management_records(operator, collection_name=collection)
     assert {target.request_id, control.request_id}.isdisjoint(row.request_id for row in remaining)
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("indexed_search", ["binary", "sparse", "bm25", "ivf"], indirect=True)
+@pytest.mark.parametrize("query_transport", ["python", "rest"])
+def test_rest_manage_indexed_search(indexed_search, query_transport, host, port, token):
+    path, collection, app, _, vectors, search = indexed_search
+    uri = f"http://{host}:{port}"
+    expr = "id >= 0"
+    reason = f"rest-indexed-cancel-{uuid4().hex}"
+
+    def records():
+        result = management_call("rest", uri, token, "list", collection=collection)
+        assert result["code"] == 0, result
+        return result["rows"]
+
+    def rest_search(data):
+        if path == "binary":
+            data = [b64encode(value).decode("ascii") for value in data]
+        response = requests.post(
+            f"{uri}/v2/vectordb/entities/search",
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+            json={
+                "collectionName": collection, "annsField": "vector", "data": data,
+                "filter": expr, "limit": TOPK,
+                "searchParams": {"params": {"nprobe": 64} if path == "ivf" else {}},
+            },
+            timeout=90,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    baseline = search(app, vectors[:1], filter_expr=expr)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = (pool.submit(rest_search, vectors) if query_transport == "rest"
+                else pool.submit(search, app, vectors, filter_expr=expr))
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            rows = [row for row in records() if row["expr"] == expr and row["kind"] == "Search"]
+            if rows:
+                assert len(rows) == 1, rows
+                request_id = rows[0]["id"]
+                break
+            assert not call.done(), "Search finished before REST List captured it"
+            sleep(0.02)
+        else:
+            pytest.fail("REST List did not capture indexed Search")
+        canceled = management_call("rest", uri, token, "cancel", ids=[request_id], reason=reason)
+        assert canceled["code"] == 0, canceled
+        assert [row["id"] for row in canceled["rows"]] == [request_id], canceled
+        assert canceled["not_found"] == canceled["undetermined"] == [], canceled
+        if query_transport == "rest":
+            outcome = call.result(timeout=95)
+            assert outcome["code"] == 3002 and reason in outcome["message"], outcome
+        else:
+            with pytest.raises(MilvusException) as error:
+                call.result(timeout=95)
+            assert error.value.code == 3002 and reason in error.value.message
+    assert all(row["id"] != request_id for row in records())
+    if query_transport == "rest":
+        result = rest_search(vectors[:1])
+        assert result["code"] == 0 and result["topks"] == [TOPK], result
+        actual = [[{"id": int(hit["id"]), "distance": hit["distance"]} for hit in result["data"]]]
+    else:
+        actual = search(app, vectors[:1], filter_expr=expr)
+    assert_ranked_control(actual, baseline, vectors[:1], search, app, descending=path in {"sparse", "bm25"})

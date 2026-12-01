@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 from utils.constant import CaseLabel
@@ -52,10 +53,18 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert matches[0]["startTimeMs"] == first["startTimeMs"]
         assert matches[0]["elapsedMs"] >= first["elapsedMs"]
         assert records(minElapsedMs=120_000) == []
+        assert [row["requestId"] for row in records(minElapsedMs=-1)] == [request_id]
+        assert records(minElapsedMs=10**9) == []
+        assert records(minElapsedMs=2**63 - 1) == []
+        overflow = rest("requests/running/list", {**filters, "minElapsedMs": 2**63})
+        assert overflow["code"] == 1801, overflow
         assert not call.done(), "Search completed during the snapshot checks"
-        result = successful(rest, "requests/running/cancel", {"requestIds": [request_id]})
+        reason = "reason-start-" + "取消原因" * 1024 + "-reason-end"
+        result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
         assert [row["requestId"] for row in result["canceled"]] == [request_id], result
-        assert call.result(timeout=95)["code"] == 3002
+        assert result["notFound"] == result["undetermined"] == []
+        outcome = call.result(timeout=95)
+        assert outcome["code"] == 3002 and reason in outcome["message"], outcome
     assert all(row["requestId"] != request_id for row in records())
 
 
@@ -110,3 +119,12 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
         response = call.result(timeout=95)
         assert response["code"] == 3002 and "request canceled" in response["message"], response
     assert not records(filters)
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_rest_cancel_unknown_id_boundaries(rest):
+    for ids in ([""], [f"missing_{uuid4().hex}_{i}" for i in range(1024)]):
+        result = successful(rest, "requests/running/cancel", {"requestIds": ids})
+        single_node_id(result)
+        assert sorted(result["notFound"]) == sorted(ids)
+        assert result["canceled"] == result["undetermined"] == []

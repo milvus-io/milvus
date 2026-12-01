@@ -8,12 +8,14 @@ import pytest
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import DIM, management_records, search_collection, wait_for_requests
 from milvus_client.running_requests_helpers import management_clients as management_clients
+from milvus_client.running_requests_l3.running_requests_management_transport import management_call
 from pymilvus import MilvusException
 
 
 @pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.parametrize("transport", ["python", "rest"])
 @pytest.mark.parametrize("kind", ["Search", "Query"], ids=["search-iterator", "query-iterator"])
-def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_clients, monkeypatch):
+def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_clients, monkeypatch, transport, host, port, token):
     app, operator = management_clients
     collection = f"running_requests_iterator_{uuid4().hex}"
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
@@ -62,9 +64,20 @@ def test_cancel_iterator_batch_preserves_independent_iterator(kind, management_c
             call = pool.submit(target.next)
             row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
             assert len(attempts) == 1 and row.cancellable and row.collection_name == collection, row
-            canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
-            assert [item.request_id for item in canceled.canceled] == [row.request_id], canceled
-            assert canceled.not_found == canceled.undetermined == [], canceled
+            if transport == "rest":
+                uri = f"http://{host}:{port}"
+                listed = management_call("rest", uri, token, "list", collection=collection)
+                assert listed["code"] == 0, listed
+                matches = [record for record in listed["rows"] if record["id"] == row.request_id]
+                assert len(matches) == 1 and matches[0]["kind"] == kind, listed
+                result = management_call("rest", uri, token, "cancel", ids=[matches[0]["id"]], reason=reason)
+                assert result["code"] == 0, result
+                assert [record["id"] for record in result["rows"]] == [row.request_id], result
+                assert result["not_found"] == result["undetermined"] == [], result
+            else:
+                canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
+                assert [item.request_id for item in canceled.canceled] == [row.request_id], canceled
+                assert canceled.not_found == canceled.undetermined == [], canceled
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=90)
             assert error.value.code == 3002 and reason in error.value.message
