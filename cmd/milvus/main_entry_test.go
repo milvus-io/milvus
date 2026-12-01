@@ -19,7 +19,11 @@ package milvus
 import (
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/milvus-io/milvus/cmd/roles"
 )
 
 // Main must return normally on too few arguments, taking the usage branch
@@ -57,4 +61,26 @@ func TestSubprocessArgsWithoutTheMarker(t *testing.T) {
 	subArgs, ok := subprocessArgs(args)
 	assert.False(t, ok)
 	assert.Equal(t, args, subArgs, "no marker means no strip")
+}
+
+func TestRunMainPropagatesStartupErrorAndEmbeddedIgnoresIt(t *testing.T) {
+	runtimeDir := t.TempDir()
+	dirMock := mockey.Mock(createRuntimeDir).Return(runtimeDir).Build()
+	defer dirMock.UnPatch()
+
+	var runErr error
+	rolesMock := mockey.Mock((*roles.MilvusRoles).Run).To(func(_ *roles.MilvusRoles) error {
+		return runErr
+	}).Build()
+	defer rolesMock.UnPatch()
+
+	runErr = errors.New("synthetic startup failure")
+	assert.Equal(t, 1, runMain([]string{"milvus", "run", "standalone"}))
+	// Embedded entry point must not exit on startup failure.
+	assert.NotPanics(t, func() {
+		RunMilvus([]string{"milvus", "run", "embedded"})
+	})
+
+	runErr = nil
+	assert.Equal(t, 0, runMain([]string{"milvus", "run", "standalone"}))
 }

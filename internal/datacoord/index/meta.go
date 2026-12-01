@@ -18,8 +18,10 @@
 package index
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -77,7 +79,12 @@ type IndexMeta struct {
 	// collectionIndexes records which indexes are on the collection
 	// collID -> indexID -> index
 	fieldIndexLock sync.RWMutex
-	Indexes        map[UniqueID]map[UniqueID]*model.Index
+	// A new cell identifies a new definition snapshot, including an empty one.
+	// Its timestamp is allocated on the first versioned read. Both are protected by fieldIndexLock.
+	definitionVersions map[int64]*uint64
+	segmentLocksOnce   sync.Once
+	segmentLocks       *lock.KeyLock[int64]
+	Indexes            map[UniqueID]map[UniqueID]*model.Index
 
 	// buildID2Meta records building index meta information of the segment
 	SegmentBuildInfo *segmentBuildInfo
@@ -261,6 +268,10 @@ func (m *IndexMeta) ReloadFromKV(collectionIDs []int64) error {
 func (m *IndexMeta) updateCollectionIndex(index *model.Index) {
 	if _, ok := m.Indexes[index.CollectionID]; !ok {
 		m.Indexes[index.CollectionID] = make(map[UniqueID]*model.Index)
+	}
+	previous := m.Indexes[index.CollectionID][index.IndexID]
+	if m.definitionVersions[index.CollectionID] != nil && !proto.Equal(model.MarshalIndexModel(previous), model.MarshalIndexModel(index)) {
+		delete(m.definitionVersions, index.CollectionID)
 	}
 	m.Indexes[index.CollectionID][index.IndexID] = index
 }
@@ -568,8 +579,19 @@ func (m *IndexMeta) addStoredIndexSizeMetric(collID, indexID UniqueID, delta flo
 	}
 }
 
-// AddSegmentIndex adds the index meta corresponding the indexBuildID to meta table.
+// lockSegmentIndexes serializes membership changes with backfill replacement.
+// Acquire it before individual build locks. Ordinary task state transitions
+// only need their build lock.
+func (m *IndexMeta) lockSegmentIndexes(id int64) func() {
+	m.segmentLocksOnce.Do(func() { m.segmentLocks = lock.NewKeyLock[int64]() })
+	m.segmentLocks.Lock(id)
+	return func() { m.segmentLocks.Unlock(id) }
+}
+
+// AddSegmentIndex persists the new build before making it available to the scheduler.
 func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.SegmentIndex) error {
+	unlock := m.lockSegmentIndexes(segIndex.SegmentID)
+	defer unlock()
 	buildID := segIndex.BuildID
 
 	m.KeyLock.Lock(buildID)
@@ -727,6 +749,54 @@ func (m *IndexMeta) GetIndexesForCollection(collID UniqueID, indexName string) [
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 
+	return m.getIndexesForCollectionLocked(collID, indexName)
+}
+
+// GetIndexSnapshot binds a TSO to a committed definition list. Allocating it
+// outside fieldIndexLock keeps unrelated collections and DDL moving. A DDL
+// that replaced the list while allocation was in flight invalidates the cell.
+func (m *IndexMeta) GetIndexSnapshot(ctx context.Context, collID int64, allocate func(context.Context) (uint64, error)) ([]*model.Index, int64, error) {
+	for {
+		m.fieldIndexLock.RLock()
+		cell := m.definitionVersions[collID]
+		if cell != nil && *cell != 0 {
+			indexes, version := m.getIndexesForCollectionLocked(collID, ""), *cell
+			m.fieldIndexLock.RUnlock()
+			slices.SortFunc(indexes, func(a, b *model.Index) int { return cmp.Compare(a.IndexID, b.IndexID) })
+			return indexes, int64(version), nil
+		}
+		m.fieldIndexLock.RUnlock()
+
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions == nil {
+			m.definitionVersions = make(map[int64]*uint64)
+		}
+		cell = m.definitionVersions[collID]
+		if cell == nil {
+			cell = new(uint64)
+			m.definitionVersions[collID] = cell
+		}
+		m.fieldIndexLock.Unlock()
+
+		ts, err := allocate(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ts == 0 {
+			return nil, 0, merr.WrapErrServiceInternal("TSO returned zero for index definition version")
+		}
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions[collID] == cell && *cell == 0 {
+			*cell = ts
+		}
+		m.fieldIndexLock.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func (m *IndexMeta) getIndexesForCollectionLocked(collID UniqueID, indexName string) []*model.Index {
 	indexInfos := make([]*model.Index, 0)
 	for _, index := range m.Indexes[collID] {
 		if index.IsDeleted {
@@ -801,7 +871,7 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 
 	deletedSet := make(map[UniqueID]struct{}, len(indexes))
 	for _, index := range indexes {
-		m.Indexes[index.CollectionID][index.IndexID] = index
+		m.updateCollectionIndex(index)
 		deletedSet[index.IndexID] = struct{}{}
 	}
 
@@ -1183,7 +1253,50 @@ func (m *IndexMeta) GetAllSegIndexes() map[int64]*model.SegmentIndex {
 	return segIndexes
 }
 
+// PublishColumnReplacement keeps matching build records stable until the
+// caller saves their removals and the new manifest pointer in one transaction.
+// A build admitted afterwards will read the replacement manifest.
+func (m *IndexMeta) PublishColumnReplacement(segmentID int64, fields map[int64]struct{}, publish func([]metastore.UpdateAction, func()) error) error {
+	unlock := m.lockSegmentIndexes(segmentID)
+	defer unlock()
+
+	var builds []int64
+	for _, si := range m.GetAllSegmentIndexes(segmentID) {
+		fieldID := m.GetFieldIDByIndexID(si.CollectionID, si.IndexID)
+		if _, replaced := fields[fieldID]; replaced && !si.IsDeleted {
+			builds = append(builds, si.BuildID)
+		}
+	}
+	slices.Sort(builds)
+	var records []*model.SegmentIndex
+	var actions []metastore.UpdateAction
+	for _, id := range builds {
+		m.KeyLock.Lock(id)
+		defer m.KeyLock.Unlock(id)
+		si, exists := m.SegmentBuildInfo.Get(id)
+		if exists && !si.IsDeleted {
+			records = append(records, si)
+			actions = append(actions, metastore.DropSegmentIndex(si))
+		}
+	}
+	// Hold the read lock through the gauge changes to serialize with DropIndex.
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+	return publish(actions, func() {
+		for _, si := range records {
+			m.removeSegmentIndexFromMemory(si)
+		}
+	})
+}
+
 func (m *IndexMeta) RemoveSegmentIndex(ctx context.Context, buildID UniqueID) error {
+	current, exists := m.SegmentBuildInfo.Get(buildID)
+	if !exists {
+		return nil
+	}
+	unlock := m.lockSegmentIndexes(current.SegmentID)
+	defer unlock()
+
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 
@@ -1200,23 +1313,24 @@ func (m *IndexMeta) RemoveSegmentIndex(ctx context.Context, buildID UniqueID) er
 	// Reclaim size only when the index is still alive (segment-drop case);
 	// MarkIndexAsDeleted already subtracted otherwise.
 	m.fieldIndexLock.RLock()
-	m.addStoredIndexSizeMetric(segIdx.CollectionID, segIdx.IndexID,
-		-float64(segIdx.IndexSerializedSize))
-	m.fieldIndexLock.RUnlock()
-
-	segIndexes, ok := m.SegmentIndexes.Get(segIdx.SegmentID)
-	if ok {
-		segIndexes.Remove(segIdx.IndexID)
-		if segIndexes.Len() == 0 {
-			m.SegmentIndexes.Remove(segIdx.SegmentID)
-		} else {
-			m.SegmentIndexes.Insert(segIdx.SegmentID, segIndexes)
-		}
-	}
-
-	m.SegmentBuildInfo.Remove(buildID)
+	defer m.fieldIndexLock.RUnlock()
+	m.removeSegmentIndexFromMemory(segIdx)
 
 	return nil
+}
+
+// Caller holds the segment membership lock, build lock and field index read lock.
+func (m *IndexMeta) removeSegmentIndexFromMemory(si *model.SegmentIndex) {
+	m.addStoredIndexSizeMetric(si.CollectionID, si.IndexID, -float64(si.IndexSerializedSize))
+	if indexes, ok := m.SegmentIndexes.Get(si.SegmentID); ok {
+		if current, ok := indexes.Get(si.IndexID); ok && current.BuildID == si.BuildID {
+			indexes.Remove(si.IndexID)
+			if indexes.Len() == 0 {
+				m.SegmentIndexes.Remove(si.SegmentID)
+			}
+		}
+	}
+	m.SegmentBuildInfo.Remove(si.BuildID)
 }
 
 func (m *IndexMeta) GetDeletedIndexes() []*model.Index {
@@ -1245,6 +1359,9 @@ func (m *IndexMeta) RemoveIndex(ctx context.Context, collID, indexID UniqueID) e
 		return err
 	}
 
+	if idx := m.Indexes[collID][indexID]; idx != nil && !idx.IsDeleted {
+		delete(m.definitionVersions, collID)
+	}
 	delete(m.Indexes[collID], indexID)
 	if len(m.Indexes[collID]) == 0 {
 		delete(m.Indexes, collID)
@@ -1333,23 +1450,26 @@ func (m *IndexMeta) GetUnindexedSegments(collectionID int64, segmentIDs []int64)
 }
 
 func (m *IndexMeta) AllDenseWithDiskIndex(collectionID int64, schema *schemapb.CollectionSchema) bool {
-	indexInfos := m.GetIndexesForCollection(collectionID, "")
-
-	// dense vector fields only, struct vector sub-fields included
-	vectorFields := lo.Filter(typeutil.GetVectorFieldSchemas(schema), func(field *schemapb.FieldSchema, _ int) bool {
-		return !typeutil.IsSparseFloatVectorType(field.GetDataType())
-	})
-	fieldIndexTypes := lo.SliceToMap(indexInfos, func(t *model.Index) (int64, indexparamcheck.IndexType) {
-		return t.FieldID, meta.GetIndexType(t.IndexParams)
-	})
-	vectorFieldsWithDiskIndex := lo.Filter(vectorFields, func(field *schemapb.FieldSchema, _ int) bool {
-		if indexType, ok := fieldIndexTypes[field.FieldID]; ok {
-			return vecindexmgr.GetVecIndexMgrInstance().IsDiskVecIndex(indexType)
+	m.fieldIndexLock.RLock()
+	indexes := m.Indexes[collectionID]
+	fieldIndexTypes := make(map[int64]indexparamcheck.IndexType, len(indexes))
+	for _, index := range indexes {
+		if !index.IsDeleted {
+			fieldIndexTypes[index.FieldID] = meta.GetIndexType(index.IndexParams)
 		}
-		return false
-	})
+	}
+	m.fieldIndexLock.RUnlock()
 
-	return len(vectorFields) == len(vectorFieldsWithDiskIndex)
+	for _, field := range typeutil.GetVectorFieldSchemas(schema) {
+		if typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+			continue
+		}
+		indexType, ok := fieldIndexTypes[field.GetFieldID()]
+		if !ok || !vecindexmgr.GetVecIndexMgrInstance().IsDiskVecIndex(indexType) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *IndexMeta) HasIndex(collectionID int64) bool {

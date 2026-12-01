@@ -1267,6 +1267,12 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 							break
 						}
 					}
+					if segIdx.LegacyRowDomain {
+						indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+							Key:   common.LegacyRowDomainKey,
+							Value: "true",
+						})
+					}
 					indexName := s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID)
 					if segIdx.IndexType != "" && segIdx.IndexType != indexName {
 						indexName = segIdx.IndexType
@@ -1306,22 +1312,22 @@ func (s *Server) ListIndexes(ctx context.Context, req *indexpb.ListIndexesReques
 		}, nil
 	}
 
-	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "")
-
-	indexInfos := lo.Map(indexes, func(idx *model.Index, _ int) *indexpb.IndexInfo {
-		return &indexpb.IndexInfo{
-			CollectionID:    idx.CollectionID,
-			FieldID:         idx.FieldID,
-			IndexName:       idx.IndexName,
-			IndexID:         idx.IndexID,
-			TypeParams:      idx.TypeParams,
-			IndexParams:     idx.IndexParams,
-			IsAutoIndex:     idx.IsAutoIndex,
-			UserIndexParams: idx.UserIndexParams,
+	var indexes []*model.Index
+	var version int64
+	if req.GetWithDefinitionVersion() {
+		var err error
+		indexes, version, err = s.indexMeta.GetIndexSnapshot(ctx, req.GetCollectionID(), s.allocator.AllocTimestamp)
+		if err != nil {
+			return &indexpb.ListIndexesResponse{Status: merr.Status(err)}, nil
 		}
-	})
+	} else {
+		indexes = s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "")
+	}
 	return &indexpb.ListIndexesResponse{
-		Status:     merr.Success(),
-		IndexInfos: indexInfos,
+		Status:            merr.Success(),
+		DefinitionVersion: version,
+		IndexInfos: lo.Map(indexes, func(idx *model.Index, _ int) *indexpb.IndexInfo {
+			return model.MarshalIndexModel(idx).GetIndexInfo()
+		}),
 	}, nil
 }

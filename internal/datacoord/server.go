@@ -154,9 +154,10 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	factory         dependency.Factory
+	flushCh                 chan UniqueID
+	notifyIndexChan         chan UniqueID
+	indexDefinitionsChanged func(int64)
+	factory                 dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -205,6 +206,10 @@ type CollectionNameInfo struct {
 
 // Option utility function signature to set DataCoord server attributes
 type Option func(svr *Server)
+
+func WithIndexDefinitionsChanged(notify func(int64)) Option {
+	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
 	return func(svr *Server) {
@@ -675,13 +680,16 @@ func (s *Server) initSegmentManager() error {
 func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
-
-		s.session.Init(typeutil.DataCoordRole, s.address, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil
