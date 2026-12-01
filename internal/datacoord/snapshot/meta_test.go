@@ -19,12 +19,14 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -34,6 +36,7 @@ import (
 	kv_datacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -4640,4 +4643,101 @@ func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
 	infos, err = sm.ListSnapshots(context.Background(), 100, 0)
 	require.NoError(t, err)
 	assert.Empty(t, infos)
+}
+
+func assertSnapshotCount(t *testing.T, collectionID int64, want float64) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	metrics.RegisterDataCoord(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "milvus_datacoord_snapshot_count" {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			for _, label := range sample.GetLabel() {
+				if label.GetName() == "collection_id" && label.GetValue() == strconv.FormatInt(collectionID, 10) {
+					require.Positive(t, want, "empty collections must have their series removed")
+					require.Equal(t, want, sample.GetGauge().GetValue())
+					return
+				}
+			}
+		}
+	}
+	require.Zero(t, want, "snapshot count metric is missing")
+}
+
+func TestSnapshotCountMetrics_Lifecycle(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47097") })
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	first := createTestSnapshotDataForMeta()
+	first.SnapshotInfo.CollectionId = 47097
+	second := createTestSnapshotDataForMeta()
+	second.SnapshotInfo.CollectionId = 47097
+	second.SnapshotInfo.Id = 2
+	second.SnapshotInfo.Name = "second"
+	cleanup := saveTestSnapshots(t, sm, first, second)
+	defer cleanup()
+	assertSnapshotCount(t, 47097, 2)
+	// Re-applying an existing ID must not increment the count.
+	sm.addToSecondaryIndexes(first.SnapshotInfo)
+	assertSnapshotCount(t, 47097, 2)
+
+	writer := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+	defer writer.UnPatch()
+	catalog := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	defer catalog.UnPatch()
+	require.NoError(t, sm.DropSnapshot(ctx, 47097, first.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47097, 1)
+	require.NoError(t, sm.DropSnapshot(ctx, 47097, second.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47097, 0)
+}
+
+func TestSnapshotCountMetrics_Reload(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47098") })
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	list := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{
+		{Id: 1, CollectionId: 47098, Name: "committed", State: datapb.SnapshotState_SnapshotStateCommitted},
+		{Id: 2, CollectionId: 47098, Name: "legacy"},
+		{Id: 3, CollectionId: 47098, Name: "pending", State: datapb.SnapshotState_SnapshotStatePending},
+		{Id: 4, CollectionId: 47098, Name: "deleting", State: datapb.SnapshotState_SnapshotStateDeleting},
+	}, nil).Build()
+	defer list.UnPatch()
+	require.NoError(t, sm.reload(context.Background()))
+	assertSnapshotCount(t, 47098, 2)
+}
+
+func TestSnapshotCountMetrics_FailedPersistence(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47100") })
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	writer := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Return("snapshots/47100/metadata/1.json", nil).Build()
+	defer writer.UnPatch()
+	failSave := false
+	catalog := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(_ *kv_datacoord.Catalog, _ context.Context, info *datapb.SnapshotInfo) error {
+		if failSave && info.GetState() != datapb.SnapshotState_SnapshotStatePending {
+			return errors.New("catalog write failed")
+		}
+		return nil
+	}).Build()
+	defer catalog.UnPatch()
+	first := createTestSnapshotDataForMeta()
+	first.SnapshotInfo.CollectionId = 47100
+	require.NoError(t, sm.SaveSnapshot(ctx, first))
+	assertSnapshotCount(t, 47100, 1)
+
+	failSave = true
+	second := createTestSnapshotDataForMeta()
+	second.SnapshotInfo.CollectionId = 47100
+	second.SnapshotInfo.Id = 2
+	second.SnapshotInfo.Name = "failed"
+	require.Error(t, sm.SaveSnapshot(ctx, second))
+	assertSnapshotCount(t, 47100, 1)
+	require.Error(t, sm.DropSnapshot(ctx, 47100, first.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47100, 1)
 }

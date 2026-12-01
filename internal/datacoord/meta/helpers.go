@@ -48,13 +48,29 @@ const (
 	NullNodeID = -1
 )
 
-// Return None nil slice
-func GetReadPluginContext(options importutilv2.Options) []*commonpb.KeyValuePair {
-	importEzk, _ := importutilv2.GetEZK(options)
-	return hookutil.GetReadStoragePluginContext(importEzk)
+func GetImportPluginContext(collectionID int64, properties, options []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
+	artifact, _ := importutilv2.GetEZK(options)
+	return hookutil.GetImportStoragePluginContext(artifact, properties, collectionID)
 }
 
 func WrapPluginContext(collectionID int64, properties []*commonpb.KeyValuePair, msg proto.Message) error {
+	switch msg := msg.(type) {
+	case *datapb.ImportRequest:
+		pluginContext, err := GetImportPluginContext(collectionID, properties, msg.GetOptions())
+		if err != nil {
+			return err
+		}
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+		return nil
+	case *datapb.PreImportRequest:
+		pluginContext, err := GetImportPluginContext(collectionID, properties, msg.GetOptions())
+		if err != nil {
+			return err
+		}
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+		return nil
+	}
+
 	pluginContext, err := hookutil.GetStoragePluginContext(properties, collectionID)
 	if err != nil {
 		return err
@@ -65,29 +81,17 @@ func WrapPluginContext(collectionID int64, properties []*commonpb.KeyValuePair, 
 
 	switch msg := msg.(type) {
 	case *datapb.CompactionPlan:
-		plan := msg
-		plan.PluginContext = append(plan.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateJobRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.AnalyzeRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateStatsRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
-	case *datapb.ImportRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
-	case *datapb.PreImportRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.ReshardTaskRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.ImportTaskV3Request:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	default:
 		return nil
 	}
@@ -288,28 +292,44 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			StorageType: Params.CommonCfg.StorageType.GetValue(),
 			// External collections may reference an s3:// source even when the
 			// primary storage is local, so the connection cap still applies.
-			MaxConnections: uint32(Params.MinioCfg.MaxConnections.GetAsInt()),
+			MaxConnections:              uint32(Params.MinioCfg.MaxConnections.GetAsInt()),
+			TalonMode:                   Params.CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          Params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
+			TalonSmallReadThreshold:     Params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
+			TalonCoordinator:            Params.CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              Params.CommonCfg.TalonNamespace(),
+			TalonBlockSize:              Params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
+			TalonMaxIdlePerAddr:         Params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
+			TalonEnableForExternalTable: Params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
 		}
 	} else {
 		storageConfig = &indexpb.StorageConfig{
-			Address:           Params.MinioCfg.Address.GetValue(),
-			AccessKeyID:       Params.MinioCfg.AccessKeyID.GetValue(),
-			SecretAccessKey:   Params.MinioCfg.SecretAccessKey.GetValue(),
-			UseSSL:            Params.MinioCfg.UseSSL.GetAsBool(),
-			SslCACert:         Params.MinioCfg.SslCACert.GetValue(),
-			BucketName:        Params.MinioCfg.BucketName.GetValue(),
-			RootPath:          Params.MinioCfg.RootPath.GetValue(),
-			UseIAM:            Params.MinioCfg.UseIAM.GetAsBool(),
-			IAMEndpoint:       Params.MinioCfg.IAMEndpoint.GetValue(),
-			StorageType:       Params.CommonCfg.StorageType.GetValue(),
-			Region:            Params.MinioCfg.Region.GetValue(),
-			UseVirtualHost:    Params.MinioCfg.UseVirtualHost.GetAsBool(),
-			CloudProvider:     Params.MinioCfg.CloudProvider.GetValue(),
-			RequestTimeoutMs:  Params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
-			MaxConnections:    uint32(Params.MinioCfg.MaxConnections.GetAsInt()),
-			GcpCredentialJSON: Params.MinioCfg.GcpCredentialJSON.GetValue(),
-			SslTlsMinVersion:  Params.MinioCfg.SslTLSMinVersion.GetValue(),
-			UseCrc32CChecksum: Params.MinioCfg.UseCRC32C.GetAsBool(),
+			Address:                     Params.MinioCfg.Address.GetValue(),
+			AccessKeyID:                 Params.MinioCfg.AccessKeyID.GetValue(),
+			SecretAccessKey:             Params.MinioCfg.SecretAccessKey.GetValue(),
+			UseSSL:                      Params.MinioCfg.UseSSL.GetAsBool(),
+			SslCACert:                   Params.MinioCfg.SslCACert.GetValue(),
+			BucketName:                  Params.MinioCfg.BucketName.GetValue(),
+			RootPath:                    Params.MinioCfg.RootPath.GetValue(),
+			UseIAM:                      Params.MinioCfg.UseIAM.GetAsBool(),
+			IAMEndpoint:                 Params.MinioCfg.IAMEndpoint.GetValue(),
+			StorageType:                 Params.CommonCfg.StorageType.GetValue(),
+			Region:                      Params.MinioCfg.Region.GetValue(),
+			UseVirtualHost:              Params.MinioCfg.UseVirtualHost.GetAsBool(),
+			CloudProvider:               Params.MinioCfg.CloudProvider.GetValue(),
+			RequestTimeoutMs:            Params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
+			MaxConnections:              uint32(Params.MinioCfg.MaxConnections.GetAsInt()),
+			GcpCredentialJSON:           Params.MinioCfg.GcpCredentialJSON.GetValue(),
+			SslTlsMinVersion:            Params.MinioCfg.SslTLSMinVersion.GetValue(),
+			UseCrc32CChecksum:           Params.MinioCfg.UseCRC32C.GetAsBool(),
+			TalonMode:                   Params.CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          Params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
+			TalonSmallReadThreshold:     Params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
+			TalonCoordinator:            Params.CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              Params.CommonCfg.TalonNamespace(),
+			TalonBlockSize:              Params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
+			TalonMaxIdlePerAddr:         Params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
+			TalonEnableForExternalTable: Params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
 		}
 	}
 

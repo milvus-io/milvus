@@ -42,9 +42,7 @@
 #include "segcore/column_groups_c.h"
 #include "segcore/packed_writer_c.h"
 #include "storage/KeyRetriever.h"
-#include "storage/PluginLoader.h"
 #include "storage/StorageV2FSCache.h"
-#include "storage/plugin/PluginInterface.h"
 
 CStatus
 NewPackedWriterWithStorageConfig(struct ArrowSchema* schema,
@@ -87,6 +85,18 @@ NewPackedWriterWithStorageConfig(struct ArrowSchema* schema,
             c_storage_config.tls_min_version != nullptr
                 ? std::string(c_storage_config.tls_min_version)
                 : "",
+            c_storage_config.use_crc32c_checksum,
+            c_storage_config.talon_mode,
+            c_storage_config.talon_enabled_stages,
+            c_storage_config.talon_small_read_threshold,
+            c_storage_config.talon_coordinator != nullptr
+                ? c_storage_config.talon_coordinator
+                : "",
+            c_storage_config.talon_block_size,
+            c_storage_config.talon_max_idle_per_addr,
+            c_storage_config.talon_namespace != nullptr
+                ? c_storage_config.talon_namespace
+                : "",
         });
         if (!trueFs) {
             return milvus::FailureCStatus(
@@ -94,27 +104,22 @@ NewPackedWriterWithStorageConfig(struct ArrowSchema* schema,
                 "[StorageV2] Failed to get filesystem");
         }
 
-        auto trueSchema = arrow::ImportSchema(schema).ValueOrDie();
+        auto schema_result = arrow::ImportSchema(schema);
+        if (!schema_result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(schema_result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        auto trueSchema = std::move(schema_result).ValueUnsafe();
 
         auto columnGroups =
             *static_cast<std::vector<std::vector<int>>*>(column_splits);
 
         parquet::WriterProperties::Builder builder;
-        auto plugin_ptr =
-            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
         if (c_plugin_context != nullptr) {
-            AssertInfo(plugin_ptr != nullptr, "failed to get cipher plugin");
-            plugin_ptr->Update(c_plugin_context->ez_id,
-                               c_plugin_context->collection_id,
-                               std::string(c_plugin_context->key));
-            auto got = plugin_ptr->GetEncryptor(
-                c_plugin_context->ez_id, c_plugin_context->collection_id);
+            auto [key, metadata] =
+                milvus::storage::GetWriterEncryptionParams(c_plugin_context);
             parquet::FileEncryptionProperties::Builder file_encryption_builder(
-                got.first->GetKey());
-            auto metadata = milvus::storage::EncodeKeyMetadata(
-                c_plugin_context->ez_id,
-                c_plugin_context->collection_id,
-                got.second);
+                key);
 
             builder.encryption(
                 file_encryption_builder.footer_key_metadata(metadata)
@@ -169,28 +174,22 @@ NewPackedWriter(struct ArrowSchema* schema,
                 "[StorageV2] Failed to get filesystem");
         }
 
-        auto trueSchema = arrow::ImportSchema(schema).ValueOrDie();
+        auto schema_result = arrow::ImportSchema(schema);
+        if (!schema_result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(schema_result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        auto trueSchema = std::move(schema_result).ValueUnsafe();
 
         auto columnGroups =
             *static_cast<std::vector<std::vector<int>>*>(column_splits);
 
         parquet::WriterProperties::Builder builder;
-        auto plugin_ptr =
-            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
         if (c_plugin_context != nullptr) {
-            AssertInfo(plugin_ptr != nullptr, "failed to get cipher plugin");
-            plugin_ptr->Update(c_plugin_context->ez_id,
-                               c_plugin_context->collection_id,
-                               std::string(c_plugin_context->key));
-
-            auto got = plugin_ptr->GetEncryptor(
-                c_plugin_context->ez_id, c_plugin_context->collection_id);
+            auto [key, metadata] =
+                milvus::storage::GetWriterEncryptionParams(c_plugin_context);
             parquet::FileEncryptionProperties::Builder file_encryption_builder(
-                got.first->GetKey());
-            auto metadata = milvus::storage::EncodeKeyMetadata(
-                c_plugin_context->ez_id,
-                c_plugin_context->collection_id,
-                got.second);
+                key);
             builder.encryption(
                 file_encryption_builder.footer_key_metadata(metadata)
                     ->algorithm(parquet::ParquetCipher::AES_GCM_V1)

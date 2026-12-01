@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -193,13 +195,20 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	if err := rejectStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
-		return err
-	}
-	// A restored collection (preserveFieldID) keeps its stored schema, whose
-	// sub-fields may carry enable_match or enable_analyzer from an earlier
-	// version, so only a new schema is checked for them.
-	if !t.preserveFieldID {
+	// A restored collection (preserveFieldID) keeps its stored schema: on 3.0,
+	// RestoreSnapshot calls RootCoord CreateCollection directly (bypassing
+	// proxy) with preserve_field_ids=true, so added struct sub-fields must keep
+	// their origin marker for copied old segments and the sub-field drop rule,
+	// and stored sub-fields may carry enable_match or enable_analyzer from an
+	// earlier version. Client CreateCollection requests are rejected in proxy.
+	if t.preserveFieldID {
+		if err := validateRestoredStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
+			return err
+		}
+	} else {
+		if err := rejectStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
+			return err
+		}
 		if err := schemautil.RejectStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -385,6 +394,9 @@ func (t *createCollectionTask) appendDynamicField(ctx context.Context, schema *s
 				},
 			},
 		})
+		if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+			schema.Fields[len(schema.Fields)-1].ExternalField = MetaFieldName
+		}
 		mlog.Info(ctx, "append dynamic field", mlog.String("collection", schema.Name))
 	}
 }
@@ -467,10 +479,12 @@ func (t *createCollectionTask) handleNamespaceField(ctx context.Context, schema 
 			{Key: common.MaxLengthKey, Value: fmt.Sprintf("%d", paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt())},
 		},
 	})
-	t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
-		Key:   common.PartitionKeyIsolationKey,
-		Value: "true",
-	})
+	if !hasIsolation {
+		t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
+			Key:   common.PartitionKeyIsolationKey,
+			Value: "true",
+		})
+	}
 	mlog.Info(ctx, "added namespace field",
 		mlog.String("collectionName", t.Req.CollectionName),
 		mlog.String("fieldName", common.NamespaceFieldName))
@@ -551,6 +565,22 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 		// contract, which is not part of the milvus-table snapshot contract.
 		return merr.WrapErrParameterInvalidMsg("milvus-table external collection cannot use an external collection snapshot as source")
 	}
+	// The hidden dynamic column is supplied by the source snapshot, not the caller.
+	if schema.GetEnableDynamicField() && sourceSchema.GetEnableDynamicField() {
+		sourceMeta := typeutil.GetDynamicField(sourceSchema)
+		if sourceMeta == nil {
+			return merr.WrapErrDataIntegrityMsg("source snapshot schema %q enables dynamic fields but has no dynamic field, target collection %q",
+				sourceSchema.GetName(), schema.GetName())
+		}
+		if typeutil.GetDynamicField(schema) == nil {
+			mapped := proto.Clone(sourceMeta).(*schemapb.FieldSchema)
+			mapped.ExternalField = sourceMeta.GetName()
+			schema.Fields = append(schema.Fields, mapped)
+		}
+	}
+	if err := typeutil.NormalizeAndValidateExternalCollectionSchema(schema); err != nil {
+		return err
+	}
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
@@ -568,28 +598,44 @@ func createMilvusTableSnapshotStorageConfig() *indexpb.StorageConfig {
 			StorageType: params.CommonCfg.StorageType.GetValue(),
 			// External collections may reference an s3:// source even when the
 			// primary storage is local, so the connection cap still applies.
-			MaxConnections: uint32(params.MinioCfg.MaxConnections.GetAsInt()),
+			MaxConnections:              uint32(params.MinioCfg.MaxConnections.GetAsInt()),
+			TalonMode:                   params.CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
+			TalonSmallReadThreshold:     params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
+			TalonCoordinator:            params.CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              params.CommonCfg.TalonNamespace(),
+			TalonBlockSize:              params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
+			TalonMaxIdlePerAddr:         params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
+			TalonEnableForExternalTable: params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
 		}
 	}
 	return &indexpb.StorageConfig{
-		Address:           params.MinioCfg.Address.GetValue(),
-		AccessKeyID:       params.MinioCfg.AccessKeyID.GetValue(),
-		SecretAccessKey:   params.MinioCfg.SecretAccessKey.GetValue(),
-		UseSSL:            params.MinioCfg.UseSSL.GetAsBool(),
-		SslCACert:         params.MinioCfg.SslCACert.GetValue(),
-		BucketName:        params.MinioCfg.BucketName.GetValue(),
-		RootPath:          params.MinioCfg.RootPath.GetValue(),
-		UseIAM:            params.MinioCfg.UseIAM.GetAsBool(),
-		IAMEndpoint:       params.MinioCfg.IAMEndpoint.GetValue(),
-		StorageType:       params.CommonCfg.StorageType.GetValue(),
-		Region:            params.MinioCfg.Region.GetValue(),
-		UseVirtualHost:    params.MinioCfg.UseVirtualHost.GetAsBool(),
-		CloudProvider:     params.MinioCfg.CloudProvider.GetValue(),
-		RequestTimeoutMs:  params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
-		MaxConnections:    uint32(params.MinioCfg.MaxConnections.GetAsInt()),
-		GcpCredentialJSON: params.MinioCfg.GcpCredentialJSON.GetValue(),
-		SslTlsMinVersion:  params.MinioCfg.SslTLSMinVersion.GetValue(),
-		UseCrc32CChecksum: params.MinioCfg.UseCRC32C.GetAsBool(),
+		Address:                     params.MinioCfg.Address.GetValue(),
+		AccessKeyID:                 params.MinioCfg.AccessKeyID.GetValue(),
+		SecretAccessKey:             params.MinioCfg.SecretAccessKey.GetValue(),
+		UseSSL:                      params.MinioCfg.UseSSL.GetAsBool(),
+		SslCACert:                   params.MinioCfg.SslCACert.GetValue(),
+		BucketName:                  params.MinioCfg.BucketName.GetValue(),
+		RootPath:                    params.MinioCfg.RootPath.GetValue(),
+		UseIAM:                      params.MinioCfg.UseIAM.GetAsBool(),
+		IAMEndpoint:                 params.MinioCfg.IAMEndpoint.GetValue(),
+		StorageType:                 params.CommonCfg.StorageType.GetValue(),
+		Region:                      params.MinioCfg.Region.GetValue(),
+		UseVirtualHost:              params.MinioCfg.UseVirtualHost.GetAsBool(),
+		CloudProvider:               params.MinioCfg.CloudProvider.GetValue(),
+		RequestTimeoutMs:            params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
+		MaxConnections:              uint32(params.MinioCfg.MaxConnections.GetAsInt()),
+		GcpCredentialJSON:           params.MinioCfg.GcpCredentialJSON.GetValue(),
+		SslTlsMinVersion:            params.MinioCfg.SslTLSMinVersion.GetValue(),
+		UseCrc32CChecksum:           params.MinioCfg.UseCRC32C.GetAsBool(),
+		TalonMode:                   params.CommonCfg.StorageTalonMode.GetAsUint32(),
+		TalonEnabledStages:          params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
+		TalonSmallReadThreshold:     params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
+		TalonCoordinator:            params.CommonCfg.StorageTalonCoordinator.GetValue(),
+		TalonNamespace:              params.CommonCfg.TalonNamespace(),
+		TalonBlockSize:              params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
+		TalonMaxIdlePerAddr:         params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
+		TalonEnableForExternalTable: params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
 	}
 }
 
@@ -598,21 +644,37 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 		return err
 	}
 
-	// if schema comes from restore snapshot
+	// if schema comes from restore snapshot or preserve_field_ids=true
 	preservedDynamicFieldID := int64(-1)
+	var preservedMilvusTableDynamicField *schemapb.FieldSchema
 	preservedNamespaceFieldID := int64(-1)
+	if !t.preserveFieldID && typeutil.NewStorageColumnResolver(t.body.CollectionSchema).IsMilvusTable() {
+		fields := make([]*schemapb.FieldSchema, 0, len(t.body.CollectionSchema.Fields))
+		for _, field := range t.body.CollectionSchema.Fields {
+			if field.GetName() == MetaFieldName && field.GetIsDynamic() {
+				preservedMilvusTableDynamicField = field
+				continue
+			}
+			fields = append(fields, field)
+		}
+		t.body.CollectionSchema.Fields = fields
+	}
 	if t.preserveFieldID {
-		mlog.Info(ctx, "preserve field IDs from schema during create collection", mlog.String("collection", t.Req.CollectionName))
+		mlog.Info(ctx, "preserve field IDs from schema during create collection", mlog.FieldCollectionName(t.Req.CollectionName))
+		if err := validatePreservedFieldIDs(t.body.CollectionSchema); err != nil {
+			return err
+		}
+		if err := validatePreservedMaxFieldID(t.Req.GetProperties()); err != nil {
+			return err
+		}
 		fields := make([]*schemapb.FieldSchema, 0)
 		// filter out system fields
 		for _, field := range t.body.CollectionSchema.Fields {
-			if field.Name != RowIDFieldName && field.GetFieldID() == 0 {
-				mlog.Info(context.TODO(), "field id 0 is not allowed when preserve field ids", mlog.String("field", field.Name))
-				return merr.WrapErrParameterInvalidMsg("field id 0 is not allowed when preserve field ids, field: %s", field.Name)
-			}
-
 			if field.GetName() == MetaFieldName {
 				preservedDynamicFieldID = field.GetFieldID()
+				if typeutil.NewStorageColumnResolver(t.body.CollectionSchema).IsMilvusTable() {
+					preservedMilvusTableDynamicField = field
+				}
 				continue
 			}
 			if field.GetName() == NamespaceFieldName {
@@ -635,7 +697,12 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	if err := t.appendNamespaceShardingEnabled(); err != nil {
 		return err
 	}
-	t.appendDynamicField(ctx, t.body.CollectionSchema)
+	if preservedMilvusTableDynamicField != nil && t.body.CollectionSchema.GetEnableDynamicField() {
+		// Refresh compares the full source definition, including field parameters.
+		t.body.CollectionSchema.Fields = append(t.body.CollectionSchema.Fields, preservedMilvusTableDynamicField)
+	} else {
+		t.appendDynamicField(ctx, t.body.CollectionSchema)
+	}
 	if err := common.ValidateNamespaceMode(t.Req.GetProperties()...); err != nil {
 		return err
 	}
@@ -646,14 +713,22 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	if t.preserveFieldID {
 		// cause dynamic field is system field without internal id allocation
 		// we need to restore its field id here
+		namespaceCreated := false
 		for _, field := range t.body.CollectionSchema.Fields {
 			if field.GetName() == MetaFieldName {
 				field.FieldID = preservedDynamicFieldID
 			}
 
 			if field.GetName() == NamespaceFieldName {
+				namespaceCreated = true
 				field.FieldID = preservedNamespaceFieldID
 			}
+		}
+		if err := checkPreservedNamespaceFieldID(namespaceCreated, preservedNamespaceFieldID); err != nil {
+			return err
+		}
+		if err := resolvePreservedFunctionFieldIDs(t.body.CollectionSchema); err != nil {
+			return err
 		}
 	} else {
 		if err := t.assignFieldAndFunctionID(t.body.CollectionSchema); err != nil {
@@ -670,8 +745,10 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("unknown or invalid IANA Time Zone ID: %s", tz)
 	}
 
-	// Set properties for persistent
-	t.body.CollectionSchema.Properties = updateMaxFieldIDProperty(t.Req.GetProperties(), maxAssignedFieldIDFromSchema(t.body.CollectionSchema))
+	// Set persistent collection properties. Request-only directives such as
+	// preserve_field_ids are stripped before entering the WAL message.
+	persistedProperties := stripCreateOnlyProperties(t.Req.GetProperties())
+	t.body.CollectionSchema.Properties = updateMaxFieldIDProperty(persistedProperties, maxAssignedFieldIDFromSchema(t.body.CollectionSchema))
 	t.body.CollectionSchema.Version = 0
 	t.appendSysFields(t.body.CollectionSchema)
 	return nil
@@ -820,7 +897,7 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 			return err
 		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
-		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
+		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesPreUpgradePreservedCollection(existedCollInfo, newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
 		}
 		return errIgnoredCreateCollection
@@ -829,7 +906,8 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 }
 
 func (t *createCollectionTask) matchesExistingMilvusTable(existing, candidate *model.Collection) bool {
-	if !typeutil.NewStorageColumnResolver(t.body.GetCollectionSchema()).IsMilvusTable() ||
+	if t.preserveFieldID ||
+		!typeutil.NewStorageColumnResolver(t.body.GetCollectionSchema()).IsMilvusTable() ||
 		existing.ExternalSource != candidate.ExternalSource ||
 		existing.ExternalSpec != candidate.ExternalSpec ||
 		len(existing.Fields) != len(candidate.Fields) {
@@ -948,8 +1026,9 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.Ana
 // whose runner consumes analyzer_params without enable_analyzer.
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
+	matchEnabled := typeutil.IsTextMatchEnabled(fieldSchema)
 	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
-	active := h.EnableMatch() || bm25
+	active := matchEnabled || bm25
 	if active && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
@@ -958,7 +1037,7 @@ func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schema
 	}
 
 	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
-		if h.EnableMatch() {
+		if matchEnabled {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}
 		if h.HasAnalyzerParams() {

@@ -48,12 +48,6 @@ from pymilvus.exceptions import MilvusException
 from pymilvus.grpc_gen import milvus_pb2, schema_pb2
 from utils.util_log import test_log as log
 
-REFRESH_INDEX_ISSUE = "https://github.com/milvus-io/milvus/issues/54594"
-
-
-class RefreshIndexNotLoaded(AssertionError):
-    """The new child index remains unavailable after a completed refresh."""
-
 
 class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
     @staticmethod
@@ -145,11 +139,11 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("kind", ["element_nullable", "nested"])
-    def test_add_top_level_native_array_rejected(self, kind):
+    def test_add_top_level_native_array(self, kind):
         """
-        target: reject native-list placement at AddCollectionField as well as Create
+        target: allow single-level nullable elements when adding a top-level array
         method: raw schema alteration with a top-level element-nullable or nested array
-        expected: precise placement rejection, unchanged schema/data, ordinary Array control succeeds
+        expected: historical rows read as null and nested placement is rejected
         """
         client = self._client()
         name, schema = self.create_struct_collection(client, nullable_children())
@@ -173,14 +167,12 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             field.element_nullable = True
         raw = Prepare.alter_collection_schema_request(name, field_schema=field)
         status = client._get_connection()._stub.AlterCollectionSchema(raw, timeout=30).alter_status
-        assert status.code == 1100, status
-        reason = "element_nullable is only supported" if kind == "element_nullable" else "nested array can only"
-        assert reason in status.reason, status
-        assert client.describe_collection(name) == before
-        self.assert_rows(client, name, model)
-        client.add_collection_field(
-            name, "new_array", DataType.ARRAY, element_type=DataType.INT64, max_capacity=8, nullable=True
-        )
+        if kind == "nested":
+            assert status.code == 1100 and "nested array can only" in status.reason, status
+            assert client.describe_collection(name) == before
+            self.assert_rows(client, name, model)
+            return
+        assert status.code == 0, status
         for row in model.values():
             row["new_array"] = None
         self.reload_collection(client, name)
@@ -229,10 +221,29 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
                 client.drop_collection(name)
 
     @pytest.mark.tags(CaseLabel.L1)
+    def test_create_top_level_array_with_nullable_elements(self):
+        client = self._client()
+        name = cf.gen_unique_str("nullable_array")
+        request, wire = self._nested_wire(client, name)
+        field = wire.fields.add(
+            name="plain_array", data_type=DataType.ARRAY, element_type=DataType.INT64, element_nullable=True
+        )
+        field.type_params.add(key="max_capacity", value="8")
+        request.schema = wire.SerializeToString()
+        stub = client._get_connection()._stub
+        try:
+            check_status(stub.CreateCollection(request, timeout=30))
+            response = stub.DescribeCollection(milvus_pb2.DescribeCollectionRequest(collection_name=name), timeout=30)
+            check_status(response.status)
+            actual = next(f for f in response.schema.fields if f.name == "plain_array")
+            assert actual.element_nullable and not actual.nullable
+        finally:
+            client.drop_collection(name)
+
+    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
         "violation,reason",
         [
-            ("top_nullable", "element_nullable"),
             ("top_nested", "nested array"),
             ("vector_leaf", "element type floatvector is not supported"),
             ("struct_leaf", "element type struct is not supported"),
@@ -250,12 +261,7 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         good, wire = self._nested_wire(client, name)
         bad = copy.deepcopy(good)
         field = wire.struct_array_fields[0].fields[0]
-        if violation == "top_nullable":
-            top = wire.fields.add(
-                name="plain_array", data_type=DataType.ARRAY, element_type=DataType.INT64, element_nullable=True
-            )
-            top.type_params.add(key="max_capacity", value="8")
-        elif violation == "top_nested":
+        if violation == "top_nested":
             top = wire.fields.add()
             top.CopyFrom(field)
             top.name = "nested_top"
@@ -884,7 +890,6 @@ class TestMilvusClientStructArrayAddSubfield(StructArrayTestBase):
         self.assert_nullable_element_search(client, name, model, index_type)
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.xfail(strict=True, raises=RefreshIndexNotLoaded, reason=REFRESH_INDEX_ISSUE)
     def test_new_vector_child_search_ready_after_refresh(self):
         """
         target: make a newly indexed vector child searchable when refresh reports completion
@@ -913,33 +918,19 @@ class TestMilvusClientStructArrayAddSubfield(StructArrayTestBase):
         indexes.add_index("clips[new_vector]", index_type="FLAT", metric_type="L2")
         self.create_index(client, name, indexes)
         self.refresh_load(client, name)
-        known_error = None
-        try:
-            result = client.search(
-                name,
-                [[7.0, 0.0]],
-                anns_field="clips[new_vector]",
-                limit=10,
-                search_params={"metric_type": "L2"},
-                timeout=30,
-            )
-        except MilvusException as exc:
-            if not (
-                exc.code in (2000, 2027)
-                and "field index of the field: clips[new_vector] is not loaded, please reload the collection"
-                in exc.message
-                and "segcoreCode=2027" in exc.message
-            ):
-                raise
-            known_error = exc
-        else:
-            assert result == [[]]
+        result = client.search(
+            name,
+            [[7.0, 0.0]],
+            anns_field="clips[new_vector]",
+            limit=10,
+            search_params={"metric_type": "L2"},
+            timeout=30,
+        )
+        assert result == [[]]
         for row in model.values():
             for element in row["clips"] or []:
                 element["new_vector"] = None
         self.assert_rows(client, name, model)
-        if known_error is not None:
-            raise RefreshIndexNotLoaded(f"{REFRESH_INDEX_ISSUE}: {known_error}") from known_error
 
 
 class TestMilvusClientStructArrayAddedSubfieldTypes(TypedStructArrayTestBase):

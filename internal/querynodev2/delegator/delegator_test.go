@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -1611,6 +1612,123 @@ func (s *DelegatorSuite) nextSchemaBarrierLoadMeta() *querypb.LoadMetaInfo {
 	return &querypb.LoadMetaInfo{SchemaBarrierTs: uint64(s.nextSchemaVersion())}
 }
 
+func (s *DelegatorSuite) TestSyncIndexMeta() {
+	s.delegator.Start()
+	paramtable.SetNodeID(1)
+	s.initSegments()
+	ctx := context.Background()
+
+	workers := map[int64]*cluster.MockWorker{}
+	s.workerManager.EXPECT().GetWorker(mock.Anything, mock.AnythingOfType("int64")).RunAndReturn(func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+		return workers[nodeID], nil
+	}).Maybe()
+	expectSync := func(nodeID int64, version int64, err error) {
+		worker := cluster.NewMockWorker(s.T())
+		worker.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+			s.Equal(s.collectionID, req.GetCollectionID())
+			s.Equal(version, req.GetIndexInfoVersion())
+			return merr.Status(err), nil
+		}).Once()
+		workers[nodeID] = worker
+	}
+	infos := []*indexpb.IndexInfo{{CollectionID: s.collectionID, FieldID: 101, IndexID: 1}}
+
+	// Node 1 serves the growing segments and node 1 and 2 the sealed ones.
+	expectSync(1, 10, nil)
+	expectSync(2, 10, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 10))
+
+	// An unchanged list, in any order, or an older list sends nothing.
+	workers = map[int64]*cluster.MockWorker{}
+	s.NoError(s.delegator.SyncIndexMeta(ctx, []*indexpb.IndexInfo{proto.Clone(infos[0]).(*indexpb.IndexInfo)}, 10))
+	s.NoError(s.delegator.SyncIndexMeta(ctx, nil, 9))
+
+	// A forwarded load which completes after publication cannot make a stale
+	// worker readable. The same load can publish once it carries the definition.
+	sd := s.delegator.(*shardDelegator)
+	entry := SegmentEntry{NodeID: 2, SegmentID: 99999}
+	s.ErrorIs(sd.addDistributionIfSchemaConsistent(sd.collection.Schema(), 9, entry), merr.ErrServiceNotReady)
+	s.False(sd.distribution.SealedSegmentExistsOnNode(entry.SegmentID, entry.NodeID))
+	s.Require().NoError(sd.addDistributionIfSchemaConsistent(sd.collection.Schema(), 10, entry))
+	s.True(sd.distribution.SealedSegmentExistsOnNode(entry.SegmentID, entry.NodeID))
+
+	// A new index goes to every node; a node that fails gets it on the next sync.
+	infos = append(infos, &indexpb.IndexInfo{CollectionID: s.collectionID, FieldID: 102, IndexID: 2})
+	expectSync(1, 12, nil)
+	expectSync(2, 12, merr.WrapErrServiceUnavailableMsg("mocked"))
+	s.Error(s.delegator.SyncIndexMeta(ctx, infos, 12))
+	expectSync(2, 12, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 12))
+
+	// A load that applied an older list may have recreated the collection on node 2.
+	s.delegator.(*shardDelegator).forgetIndexMetaWorker(2, infos[:1], 5)
+	expectSync(2, 12, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 12))
+
+	// Such a load does not wait for the RPCs of a sync in flight, and the sync
+	// then does not record the nodes it reached, so they get the list again.
+	infos = append(infos, &indexpb.IndexInfo{CollectionID: s.collectionID, FieldID: 103, IndexID: 3})
+	expectSync(1, 15, nil)
+	called, release := make(chan struct{}), make(chan struct{})
+	blocked := cluster.NewMockWorker(s.T())
+	blocked.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+		close(called)
+		<-release
+		return merr.Success(), nil
+	}).Once()
+	workers[2] = blocked
+	done := make(chan error)
+	go func() { done <- s.delegator.SyncIndexMeta(ctx, infos, 15) }()
+	<-called
+	forgotten := make(chan struct{})
+	go func() {
+		s.delegator.(*shardDelegator).forgetIndexMetaWorker(2, infos[:1], 5)
+		close(forgotten)
+	}()
+	select {
+	case <-forgotten:
+	case <-time.After(10 * time.Second):
+		s.Fail("forgetIndexMetaWorker waited for the SyncIndexMeta RPCs")
+	}
+	close(release)
+	s.ErrorIs(<-done, merr.ErrServiceNotReady)
+	expectSync(1, 15, nil)
+	expectSync(2, 15, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 15))
+
+	// A node that is gone, without a session or with its address now serving
+	// another node, does not fail the sync and is not recorded as having the
+	// list. A node that does not answer in time still fails it.
+	expectError := func(nodeID int64, err error) {
+		worker := cluster.NewMockWorker(s.T())
+		worker.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).Return(nil, err).Once()
+		workers[nodeID] = worker
+	}
+	infos = append(infos, &indexpb.IndexInfo{CollectionID: s.collectionID, FieldID: 104, IndexID: 4})
+	expectSync(1, 17, nil)
+	expectError(2, merr.ErrNodeNotFound)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 17))
+	expectError(2, merr.WrapErrNodeNotMatch(2, 3))
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 17))
+	expectError(2, context.DeadlineExceeded)
+	s.Error(s.delegator.SyncIndexMeta(ctx, infos, 17))
+	expectSync(2, 17, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 17))
+
+	// A node of an older version without the RPC does not fail the sync and is
+	// not asked again.
+	infos = append(infos, &indexpb.IndexInfo{CollectionID: s.collectionID, FieldID: 105, IndexID: 5})
+	expectSync(1, 21, nil)
+	old := cluster.NewMockWorker(s.T())
+	old.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything).
+		Return(nil, merr.WrapErrServiceUnimplemented(errors.New("unknown method SyncIndexMeta"))).Once()
+	workers[2] = old
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 21))
+	infos = append(infos, &indexpb.IndexInfo{CollectionID: s.collectionID, FieldID: 106, IndexID: 6})
+	expectSync(1, 22, nil)
+	s.NoError(s.delegator.SyncIndexMeta(ctx, infos, 22))
+}
+
 func (s *DelegatorSuite) nextSchemaVersion() int32 {
 	version := uint64(1)
 	if collection := s.manager.Collection.Get(s.collectionID); collection != nil {
@@ -2700,8 +2818,8 @@ func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T
 	require.NoError(t, sd.UpdateSchema(context.Background(), newSchema, 100))
 	require.Equal(t, uint64(1), sd.collectionVersion.Load())
 	require.Equal(t, uint64(100), sd.schemaBarrierTs)
-	require.ErrorIs(t, sd.addDistributionIfSchemaConsistent(oldSchema), merr.ErrServiceInternal)
-	require.NoError(t, sd.addDistributionIfSchemaConsistent(newSchema))
+	require.ErrorIs(t, sd.addDistributionIfSchemaConsistent(oldSchema, 0), merr.ErrServiceInternal)
+	require.NoError(t, sd.addDistributionIfSchemaConsistent(newSchema, 0))
 	require.NotNil(t, sd.getIDFOracle())
 	ok, err := function.GetManager().RunWithRunner(context.Background(), 1000, key, 102, func(function.FunctionRunner) error {
 		return nil

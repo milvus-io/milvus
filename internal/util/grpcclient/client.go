@@ -59,21 +59,12 @@ type clientConnWrapper[T GrpcComponent] struct {
 	// nodeID is the identity captured by this connection's interceptors.
 	nodeID int64
 	conn   *grpc.ClientConn
-	mut    sync.RWMutex
-}
-
-func (c *clientConnWrapper[T]) Pin() {
-	c.mut.RLock()
-}
-
-func (c *clientConnWrapper[T]) Unpin() {
-	c.mut.RUnlock()
+	calls  sync.WaitGroup // grpcClientMtx protects call registration against retirement.
 }
 
 func (c *clientConnWrapper[T]) Close() error {
 	if c.conn != nil {
-		c.mut.Lock()
-		defer c.mut.Unlock()
+		c.calls.Wait()
 		return c.conn.Close()
 	}
 	return nil
@@ -103,6 +94,17 @@ type failFastOnConnectionErrorKey struct{}
 // reads use this so Proxy can try another replica after a failed dial.
 func WithFailFastOnConnectionError(ctx context.Context) context.Context {
 	return context.WithValue(ctx, failFastOnConnectionErrorKey{}, true)
+}
+
+type failFastOnOverloadKey struct{}
+
+// WithFailFastOnOverload makes a call return the response of a server that
+// refuses the request as overloaded (ErrServiceTooManyRequests) instead of
+// sending the request again. Reads use it: the Proxy ends the request, and
+// work already done for its other parts is not held while this part keeps
+// trying.
+func WithFailFastOnOverload(ctx context.Context) context.Context {
+	return context.WithValue(ctx, failFastOnOverloadKey{}, true)
 }
 
 // connectionAttempt publishes one dial result to all concurrent waiters.
@@ -228,16 +230,19 @@ func (c *ClientBase[T]) SetNewGrpcClientFunc(f func(cc *grpc.ClientConn) T) {
 	c.newGrpcClient = f
 }
 
-// GetGrpcClient returns grpc client
+// GetGrpcClient returns the result of a connection lookup without pinning it.
 func (c *ClientBase[T]) GetGrpcClient(ctx context.Context) (*clientConnWrapper[T], error) {
+	return c.getGrpcClient(ctx, false)
+}
+
+func (c *ClientBase[T]) getGrpcClient(ctx context.Context, pin bool) (*clientConnWrapper[T], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	c.grpcClientMtx.RLock()
 	if !c.closed && c.grpcClient != nil {
-		wrapper := c.grpcClient
-		c.grpcClientMtx.RUnlock()
-		return wrapper, nil
+		defer c.grpcClientMtx.RUnlock()
+		return c.activeClientLocked(pin)
 	}
 	c.grpcClientMtx.RUnlock()
 	c.grpcClientMtx.Lock()
@@ -246,9 +251,8 @@ func (c *ClientBase[T]) GetGrpcClient(ctx context.Context) (*clientConnWrapper[T
 		return nil, grpc.ErrClientConnClosing
 	}
 	if c.grpcClient != nil {
-		wrapper := c.grpcClient
-		c.grpcClientMtx.Unlock()
-		return wrapper, nil
+		defer c.grpcClientMtx.Unlock()
+		return c.activeClientLocked(pin)
 	}
 	if c.closedCh == nil {
 		c.closedCh = make(chan struct{})
@@ -276,13 +280,32 @@ func (c *ClientBase[T]) GetGrpcClient(ctx context.Context) (*clientConnWrapper[T
 			return nil, err
 		}
 		c.grpcClientMtx.RLock()
-		closed := c.closed
-		c.grpcClientMtx.RUnlock()
-		if closed {
+		defer c.grpcClientMtx.RUnlock()
+		if c.closed {
 			return nil, grpc.ErrClientConnClosing
 		}
-		return pending.wrapper, pending.err
+		if pending.err != nil || !pin {
+			return pending.wrapper, pending.err
+		}
+		// A successful dial can be retired or replaced before this waiter wakes.
+		return c.activeClientLocked(true)
 	}
+}
+
+// The caller holds grpcClientMtx. Reset and Close must take its write side
+// before retiring the wrapper and waiting for its registered calls.
+func (c *ClientBase[T]) activeClientLocked(pin bool) (*clientConnWrapper[T], error) {
+	wrapper := c.grpcClient
+	if wrapper == nil {
+		if c.closed {
+			return nil, grpc.ErrClientConnClosing
+		}
+		return nil, merr.WrapErrServiceUnavailableMsg("gRPC connection retired before acquisition")
+	}
+	if pin {
+		wrapper.calls.Add(1)
+	}
+	return wrapper, nil
 }
 
 func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *connectionAttempt[T]) {
@@ -291,13 +314,12 @@ func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *co
 	err := c.connect(ctx)
 	pending.cancel()
 	c.grpcClientMtx.Lock()
-	if err == nil && c.grpcClient == nil {
-		// Close/reset may win after connect publishes but before we return.
-		err = grpc.ErrClientConnClosing
-	}
 	pending.err = err
+	if err == nil {
+		// Reset or Close can win between connect publishing and this lock.
+		pending.wrapper, pending.err = c.activeClientLocked(false)
+	}
 	c.connecting = nil
-	pending.wrapper = c.grpcClient
 	close(pending.done)
 	c.grpcClientMtx.Unlock()
 }
@@ -564,9 +586,11 @@ func (c *ClientBase[T]) checkNodeSessionExist(ctx context.Context) bool {
 func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, error)) (any, error) {
 	log := mlog.With(mlog.String("client_role", c.GetRole()))
 	var ret any
+	dispatched := false
 	var mismatched *clientConnWrapper[T]
 	attempts := retry.MaxAttemptsFromContextOrDefault(ctx, uint(c.MaxAttempts))
 	failFastOnConnectionError, _ := ctx.Value(failFastOnConnectionErrorKey{}).(bool)
+	failFastOnOverload, _ := ctx.Value(failFastOnOverloadKey{}).(bool)
 	// Single-attempt calls skip auxiliary session checks. retry.Handle owns
 	// the attempt limit and skips backoff after the final failure.
 	canRetry := attempts != 1
@@ -575,7 +599,7 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 	err := retry.Handle(ctx, func() (bool, error) {
 		mismatched = nil
 		// Each attempt acquires a connection after any preceding backoff.
-		wrapper, clientErr := c.GetGrpcClient(ctx)
+		wrapper, clientErr := c.getGrpcClient(ctx, true)
 		if clientErr != nil {
 			log.Warn(ctx, "fail to get grpc client", mlog.Err(clientErr))
 			if ctx.Err() != nil || !canRetry || failFastOnConnectionError || IsConnectionClosingErr(clientErr) {
@@ -587,10 +611,14 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 			return true, clientErr
 		}
 
-		wrapper.Pin()
+		if err := ctx.Err(); err != nil {
+			wrapper.calls.Done()
+			return false, err
+		}
 		var err error
+		dispatched = true
 		ret, err = caller(wrapper.client)
-		wrapper.Unpin()
+		wrapper.calls.Done()
 
 		if err != nil {
 			var needRetry, needReset, forceReset bool
@@ -635,6 +663,10 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 		}
 
 		err = merr.Error(status)
+		if failFastOnOverload && errors.Is(err, merr.ErrServiceTooManyRequests) {
+			// The caller gets the response and its status.
+			return false, nil
+		}
 		if err != nil && merr.IsRetryableErr(err) {
 			return canRetry, err
 		}
@@ -668,6 +700,9 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 	// default value list: MaxAttempts 10, InitialBackoff 0.2s, MaxBackoff 10s
 	// and consume 42.6s if all retry failed
 	if err != nil {
+		if !dispatched && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return generic.Zero[T](), &requestNotDispatchedError{cause: err}
+		}
 		// make the error more friendly to user
 		if IsCrossClusterRoutingErr(err) {
 			err = merr.ErrServiceUnavailable
@@ -682,7 +717,7 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 // Call does a grpc call
 func (c *ClientBase[T]) Call(ctx context.Context, caller func(client T) (any, error)) (any, error) {
 	if !funcutil.CheckCtxValid(ctx) {
-		return generic.Zero[T](), ctx.Err()
+		return generic.Zero[T](), &requestNotDispatchedError{cause: ctx.Err()}
 	}
 
 	ret, err := c.call(ctx, caller)
