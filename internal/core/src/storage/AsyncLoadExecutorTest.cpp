@@ -728,5 +728,51 @@ TEST(AsyncLoadExecutorTest,
     }
 }
 
+TEST(AsyncLoadExecutorTest, ReusesMatchingRequestContextAndRebindsOnMismatch) {
+    auto exec_same =
+        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 42);
+    auto exec_diff_seq =
+        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 43);
+    milvus::OpContext ctx_same({}, 42);
+    auto exec_middle = ThreadPools::GetMiddleLoadExecutor(&ctx_same);
+
+    const folly::RequestContext* initial_ctx = nullptr;
+    const folly::RequestContext* reused_ctx = nullptr;
+    const folly::RequestContext* diff_seq_ctx = nullptr;
+    const folly::RequestContext* diff_pool_ctx = nullptr;
+
+    std::promise<void> initial_done, reused_done, diff_seq_done, diff_pool_done;
+    auto initial_future = initial_done.get_future();
+    auto reused_future = reused_done.get_future();
+    auto diff_seq_future = diff_seq_done.get_future();
+    auto diff_pool_future = diff_pool_done.get_future();
+
+    exec_same->add([&] {
+        initial_ctx = folly::RequestContext::try_get();
+        exec_same->add([&] {
+            reused_ctx = folly::RequestContext::try_get();
+            reused_done.set_value();
+        });
+        exec_diff_seq->add([&] {
+            diff_seq_ctx = folly::RequestContext::try_get();
+            diff_seq_done.set_value();
+        });
+        exec_middle->add([&] {
+            diff_pool_ctx = folly::RequestContext::try_get();
+            diff_pool_done.set_value();
+        });
+        initial_done.set_value();
+    });
+    initial_future.get();
+    reused_future.get();
+    diff_seq_future.get();
+    diff_pool_future.get();
+
+    ASSERT_NE(initial_ctx, nullptr);
+    EXPECT_EQ(reused_ctx, initial_ctx);
+    EXPECT_NE(diff_seq_ctx, initial_ctx);
+    EXPECT_NE(diff_pool_ctx, initial_ctx);
+}
+
 }  // namespace
 }  // namespace milvus::storage
