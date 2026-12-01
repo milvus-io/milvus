@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,12 +176,16 @@ func TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed(t *testing.T) {
 	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copyMeta.Jobs[jobID].GetState())
 }
 
+type snapshotPinTestCatalog struct {
+	metastore.DataCoordCatalog
+}
+
 // TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin verifies that if
 // persisting the terminal state fails, UnpinSnapshot is not called.
 func TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(errors.New("etcd write failed")).Once()
+	catalog := &snapshotPinTestCatalog{}
+	mockSave := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).Return(errors.New("etcd write failed")).Build()
+	defer mockSave.UnPatch()
 
 	unpinCalls := 0
 	mockUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
@@ -213,11 +218,12 @@ func TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin(t *testing.T) {
 	err := copyMeta.UpdateJobStateAndReleaseRef(context.TODO(), jobID,
 		copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
 	assert.Error(t, err)
+	assert.Equal(t, 1, mockSave.Times())
 	assert.Equal(t, 0, unpinCalls, "UnpinSnapshot must not be called when terminal state persistence fails")
 	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.Jobs[jobID].GetState())
 }
 
-func newTestSnapshotMetaForPin(t *testing.T, catalog *mocks.DataCoordCatalog, snap *datapb.SnapshotInfo) *SnapshotMeta {
+func newTestSnapshotMetaForPin(t *testing.T, catalog metastore.DataCoordCatalog, snap *datapb.SnapshotInfo) *SnapshotMeta {
 	t.Helper()
 	sm := &SnapshotMeta{
 		catalog:                      catalog,
@@ -268,9 +274,9 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-			catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+			catalog := &snapshotPinTestCatalog{}
+			mockSaveJob := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).Return(nil).Build()
+			defer mockSaveJob.UnPatch()
 
 			snap := &datapb.SnapshotInfo{
 				Id:           500,
@@ -280,21 +286,24 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 			}
 			snapMeta := newTestSnapshotMetaForPin(t, catalog, snap)
 
-			// Allow PinSnapshot to persist.
-			catalog.EXPECT().SaveSnapshot(mock.Anything, mock.Anything).Return(nil).Once()
+			// Allow pin persistence, then block the unpin write until explicitly released.
+			unpinStarted := make(chan struct{})
+			unpinRelease := make(chan struct{})
+			saveCalls := 0
+			mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
+				func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.SnapshotInfo) error {
+					saveCalls++
+					if saveCalls == 2 {
+						close(unpinStarted)
+						<-unpinRelease
+					}
+					return nil
+				}).Build()
+			defer mockSaveSnapshot.UnPatch()
 			pinID, _, err := snapMeta.PinSnapshot(context.TODO(), 10, "snap_barrier", 3600)
 			require.NoError(t, err)
 			require.Positive(t, pinID)
-
-			// Block the UnpinSnapshot SaveSnapshot call using channels.
-			unpinStarted := make(chan struct{})
-			unpinRelease := make(chan struct{})
-			catalog.EXPECT().SaveSnapshot(mock.Anything, mock.Anything).RunAndReturn(
-				func(_ context.Context, _ *datapb.SnapshotInfo) error {
-					close(unpinStarted)
-					<-unpinRelease
-					return nil
-				}).Once()
+			require.Equal(t, 1, saveCalls)
 
 			copyMeta := &copysegment.Meta{
 				Catalog:      catalog,
@@ -369,8 +378,13 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 			assert.False(t, hasPins)
 
 			// DropSnapshot now succeeds without hitting ErrSnapshotPinned.
-			catalog.EXPECT().SaveSnapshot(mock.Anything, mock.Anything).Return(nil).Once()
-			catalog.EXPECT().DropSnapshot(mock.Anything, int64(10), int64(500)).Return(nil).Once()
+			mockDrop := mockey.Mock((*snapshotPinTestCatalog).DropSnapshot).To(
+				func(_ *snapshotPinTestCatalog, _ context.Context, collectionID, snapshotID int64) error {
+					assert.Equal(t, int64(10), collectionID)
+					assert.Equal(t, int64(500), snapshotID)
+					return nil
+				}).Build()
+			defer mockDrop.UnPatch()
 			mockWriterDrop := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 			defer mockWriterDrop.UnPatch()
 			mockRebuild := mockey.Mock((*SnapshotMeta).RebuildAllSegmentProtection).Return().Build()
@@ -378,6 +392,8 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 
 			err = snapMeta.DropSnapshot(context.TODO(), 10, "snap_barrier")
 			assert.NoError(t, err)
+			assert.Equal(t, 3, saveCalls)
+			assert.Equal(t, 1, mockDrop.Times())
 		})
 	}
 }
@@ -387,9 +403,9 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 // terminal state), Checker.Start/checkGC retries the unpin idempotently and
 // subsequent ticks fast-path without writing to catalog.
 func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := &snapshotPinTestCatalog{}
+	mockSaveJob := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).Return(nil).Build()
+	defer mockSaveJob.UnPatch()
 
 	snap := &datapb.SnapshotInfo{
 		Id:            501,
@@ -428,7 +444,15 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 	}
 
 	// First UnpinSnapshot fails; terminal state is persisted, external state stays Executing.
-	catalog.EXPECT().SaveSnapshot(mock.Anything, mock.Anything).Return(errors.New("transient etcd error")).Once()
+	var saveCalls atomic.Int32
+	mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
+		func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.SnapshotInfo) error {
+			if saveCalls.Add(1) == 1 {
+				return errors.New("transient etcd error")
+			}
+			return nil
+		}).Build()
+	defer mockSaveSnapshot.UnPatch()
 	err := copyMeta.UpdateJobStateAndReleaseRef(context.TODO(), jobID,
 		copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
 	require.NoError(t, err)
@@ -440,12 +464,17 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 
 	// Next SaveSnapshot (invoked by checker GC compensation) succeeds; only 1 write
 	// should happen even across multiple checker ticks.
-	catalog.EXPECT().SaveSnapshot(mock.Anything, mock.Anything).Return(nil).Once()
-
 	checker := copysegment.NewCopySegmentChecker(context.TODO(), nil, nil, nil, copyMeta).(*copysegment.Checker)
 	checker.SnapshotSource = snapMeta
-	go checker.Start()
-	defer checker.Close()
+	checkerDone := make(chan struct{})
+	go func() {
+		defer close(checkerDone)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-checkerDone
+	}()
 
 	require.Eventually(t, func() bool {
 		hasPins, checkErr := snapMeta.HasActivePins(context.TODO(), 11, "snap_retry")
@@ -455,4 +484,5 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 	info, err = mgr.GetRestoreState(context.TODO(), jobID)
 	require.NoError(t, err)
 	assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotCompleted, info.GetState())
+	assert.Equal(t, int32(2), saveCalls.Load())
 }
