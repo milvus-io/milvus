@@ -461,6 +461,9 @@ proxy:
     # in the effective config source and drain in-flight requests. Embedded etcd
     # enables immediately when its local version qualifies. Distributed deployments
     # without remote config keep auto off.
+    # Before activation, local false must also apply to MixCoord to prevent the gate from writing true.
+    # Proxy-only YAML/env false can be overridden by the higher-priority config-center value.
+    # Once true is stored in the config center, set false there to disable hedging; local YAML/env cannot override it.
     enabled: auto
     minDelay: 200ms # Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).
   mustUsePartitionKey: false # switch for whether proxy must use partition key for the collection

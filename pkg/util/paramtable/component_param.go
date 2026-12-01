@@ -3245,7 +3245,10 @@ please adjust in embedded Milvus: false`,
 			"Explicit true bypasses the gate. Before QueryNode rollback, disable hedging\n" +
 			"in the effective config source and drain in-flight requests. Embedded etcd\n" +
 			"enables immediately when its local version qualifies. Distributed deployments\n" +
-			"without remote config keep auto off.",
+			"without remote config keep auto off.\n" +
+			"Before activation, local false must also apply to MixCoord to prevent the gate from writing true.\n" +
+			"Proxy-only YAML/env false can be overridden by the higher-priority config-center value.\n" +
+			"Once true is stored in the config center, set false there to disable hedging; local YAML/env cannot override it.",
 		Export: true,
 		VersionGateSwitcher: &VersionGateSwitcher{
 			EnableAutoSwitchValue: "auto",

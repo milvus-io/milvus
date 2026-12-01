@@ -240,18 +240,18 @@ func preferredNodeID(workload CollectionWorkLoad, channel string) int64 {
 }
 
 // try to select the best node from the available nodes
-func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, workload ChannelWorkload, excludeNodes *typeutil.UniqueSet) (NodeInfo, bool, error) {
+func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, workload ChannelWorkload, excludeNodes *typeutil.UniqueSet) (NodeInfo, bool, []NodeInfo, error) {
 	log := mlog.With(
 		mlog.Int64("collectionID", workload.CollectionID),
 		mlog.String("channelName", workload.Channel),
 	)
 	// Select node using specified nodes
-	trySelectNode := func(withCache bool) (NodeInfo, bool, error) {
+	trySelectNode := func(withCache bool) (NodeInfo, bool, []NodeInfo, error) {
 		shardLeaders, err := lb.GetShard(ctx, workload.Db, workload.CollectionName, workload.CollectionID, workload.Channel, withCache)
 		if err != nil {
 			log.Warn(ctx, "failed to get shard delegator",
 				mlog.Err(err))
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 
 		// The resource-group scope is applied to THIS channel's candidates,
@@ -275,7 +275,7 @@ func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, wor
 			// keeps the code it has always used.
 			err = merr.WrapErrCollectionNotFullyLoaded(workload.CollectionID,
 				fmt.Sprintf("no shard leader for channel %s in resource group %s", workload.Channel, workload.ResourceGroup))
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 
 		// if all available delegator has been excluded even after refresh shard leader cache
@@ -323,12 +323,12 @@ func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, wor
 		}
 		if len(candidateNodes) == 0 {
 			err = merr.WrapErrChannelNotAvailable(workload.Channel, "no available shard leaders")
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 
 		if preferredNode, ok := serviceableNodes[workload.PreferredNodeID]; ok {
 			recordPreferredNodeSelection(metrics.PreferredNodeHitLabel)
-			return preferredNode, false, nil
+			return preferredNode, false, shardLeaders, nil
 		} else if workload.PreferredNodeID != 0 {
 			recordPreferredNodeSelection(metrics.PreferredNodeUnavailableLabel)
 		}
@@ -343,30 +343,30 @@ func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, wor
 			targetNodeID, err = balancer.SelectNode(ctx, lo.Keys(candidateNodes), workload.Nq)
 		}
 		if err != nil {
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 
 		if _, ok := candidateNodes[targetNodeID]; !ok {
 			err = merr.WrapErrNodeNotAvailable(targetNodeID)
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 
-		return candidateNodes[targetNodeID], true, nil
+		return candidateNodes[targetNodeID], true, shardLeaders, nil
 	}
 
 	// First attempt with current shard leaders cache
 	withShardLeaderCache := true
-	targetNode, selectedByBalancer, err := trySelectNode(withShardLeaderCache)
+	targetNode, selectedByBalancer, shardLeaders, err := trySelectNode(withShardLeaderCache)
 	if err != nil {
 		// Second attempt with fresh shard leaders
 		withShardLeaderCache = false
-		targetNode, selectedByBalancer, err = trySelectNode(withShardLeaderCache)
+		targetNode, selectedByBalancer, shardLeaders, err = trySelectNode(withShardLeaderCache)
 		if err != nil {
-			return NodeInfo{}, false, err
+			return NodeInfo{}, false, shardLeaders, err
 		}
 	}
 
-	return targetNode, selectedByBalancer, nil
+	return targetNode, selectedByBalancer, shardLeaders, nil
 }
 
 // ExecuteWithRetry will choose a qn to execute the workload, and retry if failed, until reach the max retryTimes.
@@ -389,6 +389,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 	var lastErr error
 	var err error
 	var shardLeaders []NodeInfo
+	var attemptLeaders []NodeInfo
 	requestExcludedNodes := typeutil.NewUniqueSet()
 	var overloadErr error
 	refused := false
@@ -433,13 +434,13 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 		var targetNode NodeInfo
 		var selectedByBalancer bool
 		if overloadErr != nil {
-			targetNode, selectedByBalancer, err = lb.selectAfterOverload(ctx, balancer, nil, workload, shardLeaders, &excludeNodes)
+			targetNode, selectedByBalancer, err = lb.selectAfterOverload(ctx, balancer, nil, workload, attemptLeaders, &excludeNodes)
 			if err != nil {
 				return false, overloadErr
 			}
 			overloadErr = nil
 		} else {
-			targetNode, selectedByBalancer, err = lb.selectNode(ctx, balancer, workload, &excludeNodes)
+			targetNode, selectedByBalancer, attemptLeaders, err = lb.selectNode(ctx, balancer, workload, &excludeNodes)
 		}
 		if err != nil {
 			log.Warn(ctx, "failed to select node for shard",
@@ -479,7 +480,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		start := time.Now()
-		canHedge := len(scopedLeaders) == 0 || hasAlternativeLeader(scopedLeaders, targetNode.NodeID, &excludeNodes)
+		canHedge := hasAlternativeLeader(attemptLeaders, targetNode.NodeID, &excludeNodes)
 		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
 				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
@@ -545,7 +546,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		if workload.Hedgeable && len(scopedLeaders) != 1 {
+		if workload.Hedgeable && len(attemptLeaders) > 1 {
 			lb.hedging.ObserveRequest(hedgeStatsKey(workload), time.Since(start))
 		}
 		return true, nil

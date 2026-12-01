@@ -93,9 +93,20 @@ func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBal
 	return node, selected, leaders, nil
 }
 
-func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
+// hasAvailableUntriedLeader follows selectCandidate's serviceability preference
+// and preferred-node fast path without reserving workload or selecting a node.
+func hasAvailableUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet, lw *LatencyWeightedBalancer, preferred int64) bool {
+	serviceable := false
 	for _, node := range leaders {
-		if !excluded.Contain(node.NodeID) {
+		if !excluded.Contain(node.NodeID) && node.Serviceable {
+			if node.NodeID == preferred {
+				return true
+			}
+			serviceable = true
+		}
+	}
+	for _, node := range leaders {
+		if !excluded.Contain(node.NodeID) && (!serviceable || node.Serviceable) && lw.isNodeAvailable(node.NodeID) {
 			return true
 		}
 	}
@@ -334,7 +345,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 					if isOverloadErr(err) {
 						overloadErr, refused = err, true
 					} else if again {
-						fastFailover = hasUntriedLeader(leaders, &excludeNodes)
+						fastFailover = hasAvailableUntriedLeader(leaders, &excludeNodes, lw, workload.PreferredNodeID)
 					}
 				}
 				return again, err
@@ -362,7 +373,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			if isOverloadErr(err) {
 				overloadErr, refused = lastErr, true
 			} else {
-				fastFailover = hasUntriedLeader(leaders, &excludeNodes)
+				fastFailover = hasAvailableUntriedLeader(leaders, &excludeNodes, lw, workload.PreferredNodeID)
 			}
 			return true, lastErr
 		}

@@ -345,8 +345,15 @@ hedging to `false` in the effective config source, confirm all Proxies observe
 the change, and drain requests dispatched with hedging enabled. A persisted
 config-center value takes precedence over YAML; editing only YAML may not
 disable a previously activated gate. Explicit `true` bypasses the gate and
-requires cancellation isolation on every receiving QueryNode; explicit `false`
-keeps hedging off. Existing explicit configurations are not migrated to `auto`.
+requires cancellation isolation on every receiving QueryNode; explicit `false` in the effective config source keeps hedging off.
+Before activation, and while the config center has no overriding explicit value,
+a local YAML/env opt-out must cover MixCoord (including a replacement coordinator)
+as well as the target Proxies. Proxy-only `false` does not stop a MixCoord still
+using `auto` from publishing `true` to the higher-priority config center.
+Once the config center holds `true`, even cluster-wide YAML/env `false` cannot
+override it: set `false` in the config center and verify every Proxy observes it.
+An explicit config-center `false` prevents automatic activation.
+Existing explicit configurations are not migrated to `auto`.
 
 Embedded-etcd deployments activate immediately when their local version meets
 the threshold, without the stability delay. Without remote config or a usable
