@@ -454,8 +454,9 @@ proxy:
     minShare: 0.001 # Minimum share among eligible replicas for a channel and request class, so that a slow or failing replica keeps being probed. Hedging may cover probes when another replica is eligible.
   hedging:
     # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy.
+    # After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.
     # Sends at most one hedge per channel request across all retry rounds.
-    # auto stays false until all online sessions reach 3.0.7 for 1 minute.
+    # auto stays false until all online sessions reach 3.0.8 for 1 minute.
     # This is a one-time switch persisted in the config center, not a rollback guard.
     # Explicit true bypasses the gate. Before QueryNode rollback, disable hedging
     # in the effective config source and drain in-flight requests. Embedded etcd
@@ -738,9 +739,10 @@ queryNode:
   scheduler:
     unsolvedQueueSize: 1024
     # The share of the time a read task has left when it is queued that it may wait in the queue.
+    # After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.
     # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
     # Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
-    # auto keeps the limit off until all online sessions reach 3.0.7 for one minute, then persists 0.15 in the config center.
+    # auto keeps the limit off until all online sessions reach 3.0.8 for one minute, then persists 0.15 in the config center.
     # Explicit numeric values override auto. Before rolling upgrade or rollback, set 0 in the effective config source and verify refresh.
     # Do not publish auto to configuration shared with old binaries; keep a numeric 0 until all readers support auto.
     # MixCoord must also observe the opt-out. A persisted config-center value overrides local YAML/env.

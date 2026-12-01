@@ -332,7 +332,7 @@ order on the candidate map or change LookAside workload accounting.
 ## One-time hedging activation during upgrades
 
 `proxy.hedging.enabled=auto` resolves to `false` until the MixCoord-driven
-`VersionGateSwitcher` observes online session versions at least `3.0.7`
+`VersionGateSwitcher` observes online session versions at least `3.0.8`
 for one minute. It then writes `true` to the config center; Proxies pick up
 that value through normal config refresh. The release at this threshold must
 include merged-search cancellation isolation on QueryNodes. A build that still
@@ -378,7 +378,7 @@ that previously succeeded after a longer queue wait.
 ## Queue wait activation and mixed-version configuration
 
 `queryNode.scheduler.maxQueueWaitRatio=auto` resolves to `0` until every online
-session reaches `3.0.7` and remains eligible for one minute. MixCoord then
+session reaches `3.0.8` and remains eligible for one minute. MixCoord then
 persists `0.15` in the config center and QueryNodes adopt it through normal
 refresh. This delays new early queue refusals while old Proxies or delegators
 still use their repeated overload retry loops. Explicit numeric values override
@@ -391,7 +391,9 @@ all readers support `auto`; deploy `auto` only to upgraded components or remove
 the explicit override after completing the upgrade. Before upgrading a cluster
 already using explicit or persisted `0.15`, first set the effective config-center
 value to `0` and verify every QueryNode has refreshed it. Once all readers are
-upgraded, opt into `auto` in the effective source to start the stability window.
+upgraded, set `auto` in the effective source and restart MixCoord to register
+the gate and start its stability window. Alternatively, explicitly set `0.15`
+after verifying every component supports the queue-wait behavior.
 
 Activation is one-shot: old nodes rejoining or coordinator restart do not reset
 a persisted `0.15`. Before rollback, explicitly set `0` in the config center,
@@ -423,3 +425,7 @@ Resource-group filtering limits routing candidates, hedges, and latency samples
 used for hedge thresholds. A request scoped to one replica of a multi-replica
 collection still reserves shared balancer in-flight workload and records its
 success latency. The actual one-replica collection shortcut remains unchanged.
+
+### Re-enabling automatic gates
+
+The gates are one-shot. After an explicit `false` (hedging) or `0` (queue wait) has resolved a gate, changing it to `auto` requires a MixCoord restart to register it again. Apply the intended effective configuration to MixCoord as well as the affected workers/Proxies. Alternatively, after verifying that every component supports these behaviors, explicitly set `true` / `0.15` in the configuration center. The gates do not automatically roll back after a downgrade.

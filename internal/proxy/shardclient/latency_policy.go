@@ -243,7 +243,7 @@ func (lb *LBPolicyImpl) executeOverloadAware(
 // retryWithReplicaBackoff uses a short pause when another untried replica can
 // be attempted immediately, and falls back to exponential backoff once a round
 // exhausts all eligible replicas or only one replica exists.
-func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
+func retryWithReplicaBackoff(ctx context.Context, attempts int, routeChanged *bool, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -276,7 +276,7 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 		}
 
 		var invalidated *routeInvalidatedError
-		if !routeRefreshUsed && errors.As(err, &invalidated) {
+		if !routeRefreshUsed && (routeChanged != nil && *routeChanged || errors.As(err, &invalidated)) {
 			routeRefreshUsed = true
 			fastFailover = true
 		}
@@ -324,6 +324,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 	refused := false
 	extraUsed := false
 	fastFailover := false
+	routeChanged := false
 	tryOnce := func() (bool, error) {
 		refused = false
 		fastFailover = false
@@ -357,7 +358,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		multiReplica := len(scopedLeaders) > 1
 		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(scopedLeaders, node.NodeID, &excludeNodes) {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes)
+				again, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes, &routeChanged)
 				if hedged {
 					extraUsed = true
 				}
@@ -380,7 +381,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			return false, ctx.Err()
 		}
 		if err == nil {
-			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
+			err = lb.invalidateMissingChannel(workload, workload.Exec(ctx, node.NodeID, client, workload.Channel))
 		}
 		if selected || len(leaders) > 1 {
 			lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
@@ -413,7 +414,8 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 	// path. Switch to untried replicas after 10ms; use exponential backoff once
 	// all eligible replicas in a round have been tried.
 	attempts := len(initialLeaders) + max(lb.retryOnReplica, 1)
-	return retryWithReplicaBackoff(ctx, attempts, func() (bool, bool, error) {
+	return retryWithReplicaBackoff(ctx, attempts, &routeChanged, func() (bool, bool, error) {
+		routeChanged = false
 		again, err := tryExecute()
 		return again, fastFailover, err
 	})

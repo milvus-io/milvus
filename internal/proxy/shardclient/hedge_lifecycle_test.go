@@ -184,7 +184,7 @@ func TestHedgeLookupDoesNotBlockPrimary(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				excluded := typeutil.NewUniqueSet()
-				_, _, err := lb.executeHedged(ctx, workload, b, b, NodeInfo{NodeID: 1, Serviceable: true}, false, time.Now(), 0, nil, &excluded)
+				_, _, err := lb.executeHedged(ctx, workload, b, b, NodeInfo{NodeID: 1, Serviceable: true}, false, time.Now(), 0, nil, &excluded, nil)
 				done <- err
 			}()
 			select {

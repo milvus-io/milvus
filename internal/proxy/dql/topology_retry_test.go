@@ -65,7 +65,7 @@ func TestTaskTopologyErrorRefreshesWithinDeadline(t *testing.T) {
 	require.NoError(t, pt.Save(pt.ProxyCfg.HedgingEnabled.Key, "false"))
 	t.Cleanup(func() { pt.Reset(pt.ProxyCfg.ReplicaSelectionPolicy.Key); pt.Reset(pt.ProxyCfg.HedgingEnabled.Key) })
 	for _, query := range []bool{false, true} {
-		for _, failure := range []*commonpb.Status{{ErrorCode: commonpb.ErrorCode_NotShardLeader}, merr.Status(merr.WrapErrCollectionNotLoaded(100))} {
+		for _, failure := range []*commonpb.Status{{ErrorCode: commonpb.ErrorCode_NotShardLeader}, merr.Status(merr.WrapErrCollectionNotLoaded(100)), merr.Status(merr.WrapErrChannelNotFound("ch"))} {
 			synctest.Test(t, func(t *testing.T) {
 				mgr := shardclient.NewMockShardClientManager(t)
 				node := int64(1)

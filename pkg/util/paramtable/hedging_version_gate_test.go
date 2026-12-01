@@ -33,7 +33,7 @@ func TestHedgingVersionGate(t *testing.T) {
 	item := &p.ProxyCfg.HedgingEnabled
 	require.Contains(t, p.versionGateItems(), item)
 	require.Equal(t, "auto", item.DefaultValue)
-	require.Equal(t, "3.0.7", item.VersionGateSwitcher.GateVersion)
+	require.Equal(t, "3.0.8", item.VersionGateSwitcher.GateVersion)
 	require.Equal(t, time.Minute, item.VersionGateSwitcher.SwitchDelay)
 	require.False(t, item.GetAsBool())
 	for _, value := range []string{"true", "false", "auto"} {
@@ -74,25 +74,25 @@ func TestHedgingGateConfigRefreshAndRestart(t *testing.T) {
 	require.NoError(t, c.registerGate(item.Key, item.VersionGateSwitcher))
 	gate := c.gates[0]
 	ctx := context.Background()
-	putSession(t, cli, metaRoot, typeutil.ProxyRole, "proxy", "3.0.7")
-	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.6")
+	putSession(t, cli, metaRoot, typeutil.ProxyRole, "proxy", "3.0.8")
+	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.7")
 	_, err = c.reloadSessions(ctx)
 	require.NoError(t, err)
 	require.False(t, c.processGates(ctx))
 	require.True(t, gate.armedAt.IsZero())
 	require.False(t, item.GetAsBool())
 
-	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.7")
+	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.8")
 	_, err = c.reloadSessions(ctx)
 	require.NoError(t, err)
 	require.False(t, c.processGates(ctx), "the stability window must elapse")
 	require.False(t, gate.armedAt.IsZero())
-	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.6")
+	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.7")
 	_, err = c.reloadSessions(ctx)
 	require.NoError(t, err)
 	require.False(t, c.processGates(ctx))
 	require.True(t, gate.armedAt.IsZero(), "an old node resets the window")
-	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.7")
+	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.8")
 	_, err = c.reloadSessions(ctx)
 	require.NoError(t, err)
 	require.False(t, c.processGates(ctx))
@@ -102,7 +102,7 @@ func TestHedgingGateConfigRefreshAndRestart(t *testing.T) {
 	require.True(t, item.GetAsBool(), "Proxy's accessor must observe the config-center flip")
 
 	// The persisted switch is deliberately one-shot, including after restart.
-	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.6")
+	putSession(t, cli, metaRoot, typeutil.QueryNodeRole, "worker", "3.0.7")
 	restarted := newTestConfirmator(t, cli, metaRoot, configRoot)
 	require.NoError(t, restarted.registerGate(item.Key, item.VersionGateSwitcher))
 	require.NoError(t, restarted.start(ctx))

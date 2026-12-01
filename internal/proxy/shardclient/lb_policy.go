@@ -483,7 +483,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 		canHedge := hasAlternativeLeader(attemptLeaders, targetNode.NodeID, &excludeNodes)
 		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
+				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes, nil)
 				if hedged {
 					extraUsed = true
 				}
@@ -516,7 +516,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		err = workload.Exec(ctx, targetNode.NodeID, client, workload.Channel)
+		err = lb.invalidateMissingChannel(workload, workload.Exec(ctx, targetNode.NodeID, client, workload.Channel))
 		if err != nil {
 			log.Warn(ctx, "search/query channel failed",
 				mlog.Int64("nodeID", targetNode.NodeID),

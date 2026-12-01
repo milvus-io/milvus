@@ -44,7 +44,7 @@ func TestReplicaBackoffRetainsExecutionError(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 				defer cancel()
 				calls := 0
-				err := retryWithReplicaBackoff(ctx, tc.attempts, func() (bool, bool, error) {
+				err := retryWithReplicaBackoff(ctx, tc.attempts, nil, func() (bool, bool, error) {
 					calls++
 					if calls == 1 {
 						return true, false, merr.ErrChannelNotAvailable
@@ -60,14 +60,14 @@ func TestReplicaBackoffRetainsExecutionError(t *testing.T) {
 		})
 	}
 	for _, executionErr := range []error{merr.ErrChannelNotAvailable, context.DeadlineExceeded} {
-		err := retryWithReplicaBackoff(t.Context(), 1, func() (bool, bool, error) { return true, false, executionErr })
+		err := retryWithReplicaBackoff(t.Context(), 1, nil, func() (bool, bool, error) { return true, false, executionErr })
 		require.ErrorIs(t, err, executionErr, "one failed attempt must never return nil")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		calls := 0
-		err := retryWithReplicaBackoff(ctx, 2, func() (bool, bool, error) {
+		err := retryWithReplicaBackoff(ctx, 2, nil, func() (bool, bool, error) {
 			calls++
 			go func() { time.Sleep(time.Millisecond); cancel() }()
 			return true, false, merr.ErrChannelNotAvailable
@@ -90,7 +90,7 @@ func TestReplicaBackoffInvalidatedRoute(t *testing.T) {
 			require.Equal(t, merr.Code(cause), merr.Code(marked))
 			require.Equal(t, merr.IsRetryableErr(cause), merr.IsRetryableErr(marked))
 			require.Equal(t, merr.GetErrorType(cause), merr.GetErrorType(marked))
-			err := retryWithReplicaBackoff(ctx, 10, func() (bool, bool, error) {
+			err := retryWithReplicaBackoff(ctx, 10, nil, func() (bool, bool, error) {
 				calls++
 				if recoverRoute && calls == 2 {
 					return false, false, nil
@@ -116,7 +116,7 @@ func TestReplicaBackoffCanceledResultKeepsCause(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					calls := 0
-					err := retryWithReplicaBackoff(ctx, 3, func() (bool, bool, error) {
+					err := retryWithReplicaBackoff(ctx, 3, nil, func() (bool, bool, error) {
 						calls++
 						if havePrevious && calls == 1 {
 							return true, true, merr.ErrChannelNotAvailable
@@ -136,7 +136,7 @@ func TestReplicaBackoffCanceledResultKeepsCause(t *testing.T) {
 	// A local cancellation must not reclassify a concrete InputError or success.
 	for _, outcome := range []error{nil, merr.WrapErrParameterInvalidMsg("bad request")} {
 		ctx, cancel := context.WithCancel(t.Context())
-		err := retryWithReplicaBackoff(ctx, 1, func() (bool, bool, error) { cancel(); return false, false, outcome })
+		err := retryWithReplicaBackoff(ctx, 1, nil, func() (bool, bool, error) { cancel(); return false, false, outcome })
 		require.Equal(t, outcome, err)
 	}
 }
