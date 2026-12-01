@@ -195,7 +195,7 @@ func TestAssignmentTransactionReferencesFollowSessionLifecycle(t *testing.T) {
 				case "expired":
 					txnManager.CleanupTxnUntil(1 << 30)
 				case "abort":
-					txnManager.FailTxnAtVChannel("p_1v0")
+					txnManager.FailTxnAtVChannel("p_1v0", 201)
 				case "shutdown":
 					txnManager.Close()
 				}

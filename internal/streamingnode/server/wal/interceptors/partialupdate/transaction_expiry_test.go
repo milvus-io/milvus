@@ -52,7 +52,7 @@ func TestExpiredAcceptedBodyRetainsWriteSetCleanup(t *testing.T) {
 			require.NotNil(t, pending)
 			require.True(t, pending.cleanupRegistered, "successful append must not recreate an orphaned write set")
 			require.Equal(t, 1, pending.pks.Len())
-			session.AddNewMessageDoneAndKeepalive(2, message.MessageTypeDelete)
+			session.AddNewMessageDoneAndKeepalive(body.WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(2)))
 			manager.CleanupTxnUntil(expiration)
 			require.Nil(t, state.getTxn(session.TxnContext().TxnID))
 			require.NoError(t, manager.GracefulClose(t.Context()))

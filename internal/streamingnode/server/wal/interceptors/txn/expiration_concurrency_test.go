@@ -37,7 +37,7 @@ func TestExpirationWaitsForAcceptedBodies(t *testing.T) {
 			}
 			require.True(t, status.AsStreamingError(s.RequestCommitAndWait(t.Context(), 2, 1)).IsTxnExpired())
 			if succeed {
-				s.AddNewMessageDoneAndKeepalive(2, message.MessageTypeInsert)
+				s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(2, message.MessageTypeInsert, 0))
 			} else {
 				s.AddNewMessageFail()
 			}
@@ -61,7 +61,7 @@ func TestDefiniteRollbackRetriesBeforeAndAfterCleanup(t *testing.T) {
 			s, err := m.BeginNewTxn(t.Context(), newBeginTxnMessage(1, time.Second))
 			require.NoError(t, err)
 			require.NoError(t, s.AddNewMessage(t.Context(), 2))
-			s.AddNewMessageDoneAndKeepalive(2, message.MessageTypeInsert)
+			s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(2, message.MessageTypeInsert, 0))
 			switch reason {
 			case "body mismatch":
 				require.True(t, status.AsStreamingError(s.RequestCommitAndWait(t.Context(), 3, 2)).IsTxnExpired())
@@ -93,7 +93,7 @@ func TestAbortedUnresolvedCommitIsNotRetryableThroughHeldSession(t *testing.T) {
 	s, err := m.BeginNewTxn(t.Context(), newBeginTxnMessage(1, time.Second))
 	require.NoError(t, err)
 	require.NoError(t, s.AddNewMessage(t.Context(), 2))
-	s.AddNewMessageDoneAndKeepalive(2, message.MessageTypeInsert)
+	s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(2, message.MessageTypeInsert, 0))
 	require.NoError(t, s.RequestCommitAndWait(t.Context(), 3, 1))
 	m.FailTxnAtVChannel("v1", 4)
 	for _, ts := range []uint64{4, s.expiredTimeTick()} {
