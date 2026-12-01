@@ -24,6 +24,7 @@
 #include "index/IndexLoader.h"
 #include "index/IndexLoadInput.h"
 #include "index/contracts/IIndex.h"
+#include "knowhere/index/index.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -87,9 +88,11 @@ class VectorDiskLoader final : public IndexLoader {
      * @note Runs inside RunLegacyLoad; use_async controls source I/O only.
      */
     static folly::coro::Task<std::unique_ptr<KnowhereEngine>>
-    LoadEngine(storage::FileSource& source,
-               const storage::LoadOptions& opts,
-               bool use_async);
+    LoadEngine(
+        storage::FileSource& source,
+        const storage::LoadOptions& opts,
+        bool use_async,
+        std::optional<knowhere::IndexCacheOptions> cache_options = std::nullopt);
 };
 
 }  // namespace milvus::index

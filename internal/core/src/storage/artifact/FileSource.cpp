@@ -32,6 +32,8 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/Slice.h"
+#include "filemanager/FileManager.h"
+#include "filemanager/InputStream.h"
 #include "nlohmann/json.hpp"
 #include "pb/common.pb.h"
 #include "storage/DataCodec.h"
@@ -354,7 +356,119 @@ AppendMemory(const uint8_t* data,
     ThrowIfCancelled(cancellation_token, "artifact file materialization");
 }
 
+class FileSourceInputStream final : public milvus::InputStream {
+ public:
+    explicit FileSourceInputStream(std::vector<uint8_t> data)
+        : data_(std::move(data)) {
+    }
+
+    size_t
+    Size() const override {
+        return data_.size();
+    }
+
+    bool
+    Seek(int64_t offset) override {
+        if (offset < 0 || static_cast<size_t>(offset) > data_.size()) {
+            return false;
+        }
+        pos_ = static_cast<size_t>(offset);
+        return true;
+    }
+
+    size_t
+    Tell() const override {
+        return pos_;
+    }
+
+    bool
+    Eof() const override {
+        return pos_ >= data_.size();
+    }
+
+    size_t
+    Read(void* ptr, size_t size) override {
+        const size_t n = ReadAt(ptr, pos_, size);
+        pos_ += n;
+        return n;
+    }
+
+    size_t
+    ReadAt(void* ptr, size_t offset, size_t size) override {
+        if (offset >= data_.size() || size == 0) {
+            return 0;
+        }
+        const size_t avail = data_.size() - offset;
+        const size_t n = std::min(size, avail);
+        std::memcpy(ptr, data_.data() + offset, n);
+        return n;
+    }
+
+    size_t
+    Read(int /*fd*/, size_t /*size*/) override {
+        ThrowInfo(Unsupported,
+                  "FileSourceInputStream::Read(fd) is not supported");
+    }
+
+ private:
+    std::vector<uint8_t> data_;
+    size_t pos_{0};
+};
+
+class FileSourceEntryFileManager final : public milvus::FileManager {
+ public:
+    explicit FileSourceEntryFileManager(FileSource* source) : source_(source) {
+    }
+
+    bool
+    LoadFile(const std::string& /*filename*/) override {
+        return false;
+    }
+
+    bool
+    AddFile(const std::string& /*filename*/) override {
+        return false;
+    }
+
+    bool
+    AddFileMeta(const FileMeta& /*file_meta*/) override {
+        return false;
+    }
+
+    std::optional<bool>
+    IsExisted(const std::string& filename) override {
+        return source_->HasEntry(filename);
+    }
+
+    bool
+    RemoveFile(const std::string& /*filename*/) override {
+        return false;
+    }
+
+    std::shared_ptr<InputStream>
+    OpenInputStream(const std::string& filename) override {
+        return std::make_shared<FileSourceInputStream>(
+            source_->ReadEntry(filename));
+    }
+
+    std::shared_ptr<OutputStream>
+    OpenOutputStream(const std::string& /*filename*/,
+                     OutputStreamOptions /*options*/) override {
+        ThrowInfo(
+            Unsupported,
+            "FileSourceEntryFileManager::OpenOutputStream is not supported");
+    }
+
+ private:
+    FileSource* source_;
+};
+
 }  // namespace
+
+std::shared_ptr<milvus::FileManager>
+FileSource::OpenEntryFileManager() {
+    return std::make_shared<FileSourceEntryFileManager>(this);
+}
 
 std::shared_ptr<DiskEngineFileHandle>
 FileSource::OpenDiskEngineFiles(DiskEngineFileMode,

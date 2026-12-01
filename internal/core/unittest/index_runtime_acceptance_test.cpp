@@ -31,13 +31,20 @@
 #include <utility>
 #include <vector>
 
+#include "common/Consts.h"
+#include "common/OpContext.h"
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "common/ValidityView.h"
+#include "filemanager/FileManager.h"
+#include "filemanager/InputStream.h"
+#include "folly/CancellationToken.h"
 #include "index/Families.h"
+#include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
@@ -46,6 +53,8 @@
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
 #include "index/test_utils/TestArtifactIO.h"
+#include "index/vector/KnowhereEngine.h"
+#include "index/vector/VectorIndexReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/version.h"
 #include "segcore/indexing/GrowingIndexSet.h"
@@ -495,6 +504,285 @@ TEST(GrowingPublicationContractAcceptance,
     EXPECT_FALSE(current_lifetime.expired());
     held = {};
     EXPECT_TRUE(current_lifetime.expired());
+}
+
+TEST(FileSourceEntryFileManagerAcceptance, StreamsAndSeeksEntries) {
+    index::test::TestArtifactData artifact;
+    const std::string payload = "knowhere-io-pushdown-payload";
+    artifact.entries["IVF"] =
+        std::vector<uint8_t>(payload.begin(), payload.end());
+    index::test::TestArtifactSource source(artifact,
+                                           storage::Generation::V1V2);
+
+    auto fm = source.OpenEntryFileManager();
+    ASSERT_NE(fm, nullptr);
+    EXPECT_EQ(fm->IsExisted("IVF"), std::optional<bool>(true));
+    EXPECT_EQ(fm->IsExisted("MISSING"), std::optional<bool>(false));
+
+    auto stream = fm->OpenInputStream("IVF");
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->Size(), payload.size());
+    EXPECT_EQ(stream->Tell(), 0U);
+    EXPECT_FALSE(stream->Eof());
+
+    std::string prefix(8, '\0');
+    EXPECT_EQ(stream->Read(prefix.data(), prefix.size()), 8U);
+    EXPECT_EQ(prefix, "knowhere");
+    EXPECT_EQ(stream->Tell(), 8U);
+
+    EXPECT_TRUE(stream->Seek(9));
+    EXPECT_EQ(stream->Tell(), 9U);
+    std::string middle(2, '\0');
+    EXPECT_EQ(stream->ReadAt(middle.data(), 9, 2), 2U);
+    EXPECT_EQ(middle, "io");
+    EXPECT_EQ(stream->Tell(), 9U);
+
+    std::string tail(payload.size() - 9, '\0');
+    EXPECT_EQ(stream->Read(tail.data(), tail.size()), tail.size());
+    EXPECT_EQ(tail, "io-pushdown-payload");
+    EXPECT_TRUE(stream->Eof());
+}
+
+class CountingFileSource final : public storage::FileSource {
+ public:
+    explicit CountingFileSource(storage::FileSource& inner) : inner_(inner) {
+    }
+
+    storage::Generation
+    Gen() const override {
+        return inner_.Gen();
+    }
+
+    std::vector<std::string>
+    EntryNames() const override {
+        return inner_.EntryNames();
+    }
+
+    bool
+    HasEntry(std::string_view name) const override {
+        return inner_.HasEntry(name);
+    }
+
+    int64_t
+    EntrySize(std::string_view name) const override {
+        return inner_.EntrySize(name);
+    }
+
+    std::vector<uint8_t>
+    ReadEntry(std::string_view name) override {
+        read_entry_calls.emplace_back(name);
+        return inner_.ReadEntry(name);
+    }
+
+    void
+    ReadEntryToLocalFile(std::string_view name,
+                         const std::string& local_path) override {
+        inner_.ReadEntryToLocalFile(name, local_path);
+    }
+
+    void
+    ReadEntriesToLocalFile(const std::vector<std::string>& names,
+                           const std::string& local_path) override {
+        inner_.ReadEntriesToLocalFile(names, local_path);
+    }
+
+    std::vector<std::string>
+    ReadEntriesToLocalDir(const std::vector<std::string>& names,
+                          const std::string& local_dir) override {
+        return inner_.ReadEntriesToLocalDir(names, local_dir);
+    }
+
+    folly::coro::Task<std::vector<uint8_t>>
+    ReadEntryAsync(std::string_view name, bool use_async) override {
+        read_entry_async_calls.emplace_back(name);
+        co_return co_await inner_.ReadEntryAsync(name, use_async);
+    }
+
+    std::shared_ptr<milvus::FileManager>
+    OpenEntryFileManager() override {
+        ++open_entry_fm_calls;
+        return storage::FileSource::OpenEntryFileManager();
+    }
+
+    std::vector<std::string> read_entry_calls;
+    std::vector<std::string> read_entry_async_calls;
+    int open_entry_fm_calls{0};
+
+ private:
+    storage::FileSource& inner_;
+};
+
+TEST(VectorMemLoaderIOPushdownAcceptance,
+     NonMmapPushesEngineReadsToKnowhereSyncAndAsync) {
+    constexpr int64_t kRows = 16;
+    constexpr int64_t kDim = 8;
+    std::vector<float> values(kRows * kDim);
+    for (int64_t i = 0; i < kRows * kDim; ++i) {
+        values[i] = static_cast<float>(i % 13) * 0.125f;
+    }
+
+    for (const std::string& index_type :
+         {knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+          knowhere::IndexEnum::INDEX_FAISS_IVFFLAT}) {
+        Config build_params;
+        build_params[index::INDEX_TYPE] = index_type;
+        build_params[index::METRIC_TYPE] = knowhere::metric::L2;
+        build_params[DIM_KEY] = kDim;
+        if (index_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT) {
+            build_params["nlist"] = 2;
+        }
+        auto adapted = index::AdaptIndexType({
+            .index_type = index_type,
+            .field_type = DataType::VECTOR_FLOAT,
+            .element_type = DataType::NONE,
+            .index_engine_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+            .params = build_params,
+        });
+        ASSERT_EQ(adapted.family, index::families::kVectorMem);
+        adapted.params[INDEX_NUM_ROWS_KEY] = kRows;
+
+        auto builder =
+            index::BuilderRegistry<index::VectorBuildInput<float>>::Instance()
+                .Create(adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        auto artifact = std::move(*builder).Build(index::VectorBuildInput<float>{
+            .physical_values = values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+        });
+        ASSERT_NE(artifact, nullptr);
+
+        index::test::TestArtifactData persisted;
+        index::test::TestArtifactSink sink(persisted,
+                                           storage::Generation::V1V2);
+        artifact->Serialize(sink);
+        static_cast<void>(sink.Finish());
+
+        for (const bool use_async : {false, true}) {
+            index::test::TestArtifactSource raw_source(
+                persisted, storage::Generation::V1V2);
+            CountingFileSource counting_source(raw_source);
+
+            storage::LoadOptions load_opts;
+            load_opts.params = adapted.params;
+            load_opts.enable_mmap = false;
+
+            const auto loader_entry = index::LoaderRegistry::Instance().Lookup(
+                index::families::kVectorMem);
+            ASSERT_TRUE(static_cast<bool>(loader_entry));
+            auto loaded_index = loader_entry.Load(
+                {index::OpenedIndexSource{index::LegacyIndexSource{
+                     std::shared_ptr<storage::FileSource>(&counting_source,
+                                                          [](auto*) {}),
+                     use_async}},
+                 load_opts,
+                 milvus::index::test::TestIndexCacheConfig()});
+            ASSERT_NE(loaded_index, nullptr);
+
+            EXPECT_GE(counting_source.open_entry_fm_calls, 1);
+            EXPECT_TRUE(counting_source.read_entry_async_calls.empty());
+            EXPECT_FALSE(counting_source.read_entry_calls.empty());
+
+            auto base_reader = loaded_index->CreateReader(nullptr);
+            auto* vec_reader =
+                dynamic_cast<const index::IVectorReader*>(base_reader.get());
+            ASSERT_NE(vec_reader, nullptr);
+            EXPECT_EQ(base_reader->Count(), kRows);
+            EXPECT_EQ(vec_reader->Dim(), kDim);
+
+            auto query_ds = knowhere::GenDataSet(1, kDim, values.data());
+            index::VectorSearchParams search_params;
+            search_params.search_params_ = knowhere::Json{{"nprobe", 2}};
+            search_params.metric_type_ = knowhere::metric::L2;
+            search_params.topk_ = 1;
+            SearchResult search_res;
+            vec_reader->Search(query_ds, search_params, {}, search_res);
+            ASSERT_EQ(search_res.seg_offsets_.size(), 1U);
+            EXPECT_EQ(search_res.seg_offsets_[0], 0);
+        }
+    }
+}
+
+TEST(VectorMemLoaderIOPushdownAcceptance,
+     CancelledOpContextAbortsPushdownLoad) {
+    constexpr int64_t kRows = 8;
+    constexpr int64_t kDim = 4;
+    std::vector<float> values(kRows * kDim, 1.0f);
+
+    Config build_params;
+    build_params[index::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IDMAP;
+    build_params[index::METRIC_TYPE] = knowhere::metric::L2;
+    build_params[DIM_KEY] = kDim;
+    auto adapted = index::AdaptIndexType({
+        .index_type = knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+        .field_type = DataType::VECTOR_FLOAT,
+        .element_type = DataType::NONE,
+        .index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+        .params = build_params,
+    });
+    adapted.params[INDEX_NUM_ROWS_KEY] = kRows;
+
+    auto builder =
+        index::BuilderRegistry<index::VectorBuildInput<float>>::Instance()
+            .Create(adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    auto artifact = std::move(*builder).Build(index::VectorBuildInput<float>{
+        .physical_values = values,
+        .logical_rows = kRows,
+        .physical_rows = kRows,
+        .dim = kDim,
+    });
+    index::test::TestArtifactData persisted;
+    index::test::TestArtifactSink sink(persisted, storage::Generation::V1V2);
+    artifact->Serialize(sink);
+    static_cast<void>(sink.Finish());
+
+    index::test::TestArtifactSource raw_source(persisted,
+                                               storage::Generation::V1V2);
+    CountingFileSource counting_source(raw_source);
+
+    folly::CancellationSource cancel_src;
+    cancel_src.requestCancellation();
+    milvus::OpContext op_ctx(cancel_src.getToken());
+
+    storage::LoadOptions load_opts;
+    load_opts.params = adapted.params;
+    load_opts.enable_mmap = false;
+    load_opts.op_ctx = &op_ctx;
+
+    const auto loader_entry =
+        index::LoaderRegistry::Instance().Lookup(index::families::kVectorMem);
+    ASSERT_TRUE(static_cast<bool>(loader_entry));
+    EXPECT_ANY_THROW(loader_entry.Load(
+        {index::OpenedIndexSource{index::LegacyIndexSource{
+             std::shared_ptr<storage::FileSource>(&counting_source,
+                                                  [](auto*) {}),
+             false}},
+         load_opts,
+         milvus::index::test::TestIndexCacheConfig()}));
+}
+
+TEST(VectorDiskLoaderLazyPathAcceptance, DirectKnowhereEngineCancelWarmupSafe) {
+    constexpr int64_t kRows = 4;
+    constexpr int64_t kDim = 4;
+    std::vector<float> values(kRows * kDim, 1.0f);
+    auto engine = std::make_shared<index::KnowhereEngine>(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+        knowhere::metric::L2,
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    auto ds = knowhere::GenDataSet(kRows, kDim, values.data());
+    ASSERT_EQ(engine->native_index.Build(
+                  ds, knowhere::Json{{"metric_type", knowhere::metric::L2},
+                                     {"dim", kDim}}),
+              knowhere::Status::success);
+    engine->SetDim(kDim);
+    auto vec_index = std::make_shared<index::VectorIndex>(engine);
+    EXPECT_NO_THROW(vec_index->CancelWarmup());
 }
 
 }  // namespace

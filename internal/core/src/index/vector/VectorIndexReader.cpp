@@ -256,8 +256,14 @@ VectorIndex::PinEngine(milvus::OpContext* op_ctx) const {
 
 void
 VectorIndex::CancelWarmup() const {
-    if (const auto* cached = std::get_if<CachedEngine>(&engine_))
+    if (const auto* cached = std::get_if<CachedEngine>(&engine_)) {
         cached->slot->CancelWarmup();
+    } else if (const auto* resident =
+                   std::get_if<std::shared_ptr<const KnowhereEngine>>(&engine_)) {
+        if (*resident) {
+            (*resident)->native_index.CancelWarmup();
+        }
+    }
 }
 
 IIndexReaderBasePtr

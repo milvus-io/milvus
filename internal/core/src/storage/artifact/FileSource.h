@@ -33,6 +33,10 @@
 // or local files, hiding transport and slice assembly from loaders. Supports
 // materialized buffers, streamed local files, and file-backed loading without
 // requiring a segment or query context.
+namespace milvus {
+class FileManager;
+}  // namespace milvus
+
 namespace milvus::storage {
 
 struct FileManagerContext;
@@ -122,6 +126,12 @@ class FileSource {
     OpenDiskEngineFiles(
         DiskEngineFileMode mode,
         const std::vector<std::string>& engine_entry_names) const;
+
+    // Opens a read-only FileManager over this source's logical entries.
+    // Callers must keep this FileSource alive while the returned FileManager
+    // is in use.
+    virtual std::shared_ptr<milvus::FileManager>
+    OpenEntryFileManager();
 };
 
 class V1RemoteSource final : public FileSource {

@@ -20,6 +20,7 @@
 #include "index/LegacyIndexLoad.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "cachinglayer/Manager.h"
+#include "folly/coro/BlockingWait.h"
 #include "knowhere/index/index_factory.h"
 #include "index/vector/VectorLoadUtils.h"
 
@@ -337,7 +338,8 @@ OpenEngine(bool use_async,
            const RuntimeParams& params,
            const DiskOpenOptions& open_options,
            const EntryPlan& plan,
-           const storage::LoadOptions& opts) {
+           const storage::LoadOptions& opts,
+           const std::optional<knowhere::IndexCacheOptions>& cache_options) {
     const auto priority =
         opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
             ? proto::common::LoadPriority::LOW
@@ -497,6 +499,8 @@ OpenEngine(bool use_async,
                 input = co_await ReadValidity(
                     use_async, source, plan, params, prefix, validity_bytes);
             }
+            input.cache = cache_options;
+            input.op_context = opts.op_ctx;
         }
         {
             auto local_io = [&] {
@@ -552,21 +556,52 @@ VectorDiskLoader::Load(milvus::OpContext* context,
     AssertInfo(source_.has_value(),
                "cached vector construction consumed this loader");
     const auto params = ParseRuntimeParams(options_.params);
+    const bool is_lazy_load = knowhere::IndexFactory::Instance().FeatureCheck(
+        params.index_type, knowhere::feature::LAZY_LOAD);
 
     auto cache_config = cache;
-    // Native lazy engines still need admission and resident metadata accounting.
-    if (knowhere::IndexFactory::Instance().FeatureCheck(
-            params.index_type, knowhere::feature::LAZY_LOAD)) {
-        cache_config.meta.support_eviction = false;
-    }
-    const auto open_options = ParseOpenOptions(options_.params, params);
+    auto options = options_;
+    const auto open_options = ParseOpenOptions(options.params, params);
     const bool use_async = source_->use_async;
     auto source = std::move(*source_);
     source_.reset();
+    if (is_lazy_load) {
+        knowhere::IndexCacheOptions cache_options{
+            cache_config.key,
+            cache_config.meta.cache_warmup_policy ==
+                    CacheWarmupPolicy::CacheWarmupPolicy_Sync
+                ? "sync"
+                : (cache_config.meta.cache_warmup_policy ==
+                           CacheWarmupPolicy::CacheWarmupPolicy_Disable
+                       ? "disable"
+                       : "async")};
+        // LAZY_LOAD / multi-cell backends (Cardinal tiered, chunked Knowhere) manage their
+        // own evictable CacheSlots internally; load the lightweight skeleton directly
+        // without wrapping it in a non-evictable outer SingleCellIndexStorageTranslator.
+        auto engine = folly::coro::blockingWait(
+            RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
+                source,
+                options,
+                [cache_options = std::move(cache_options)](
+                    storage::FileSource& src,
+                    const storage::LoadOptions& opts,
+                    bool async) mutable {
+                    return LoadEngine(
+                        src, opts, async, std::move(cache_options));
+                },
+                context));
+        return std::make_shared<VectorIndex>(
+            std::shared_ptr<const KnowhereEngine>(std::move(engine)));
+    }
     auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
+                 options = std::move(options)](OpContext* ctx) mutable {
         return RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
-            source, options, &LoadEngine, ctx);
+            source,
+            options,
+            [](storage::FileSource& src,
+               const storage::LoadOptions& opts,
+               bool async) { return LoadEngine(src, opts, async); },
+            ctx);
     };
     auto slot =
         cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
@@ -589,9 +624,11 @@ VectorDiskLoader::DeriveCaps(const Config& index_meta) {
 }
 
 folly::coro::Task<std::unique_ptr<KnowhereEngine>>
-VectorDiskLoader::LoadEngine(storage::FileSource& source,
-                             const storage::LoadOptions& opts,
-                             bool use_async) {
+VectorDiskLoader::LoadEngine(
+    storage::FileSource& source,
+    const storage::LoadOptions& opts,
+    bool use_async,
+    std::optional<knowhere::IndexCacheOptions> cache_options) {
     auto params = ParseDiskLoadMetadata(opts.params);
     const auto open_options = ParseOpenOptions(opts.params, params);
     ParseIdMapMmapMetadata(opts.params, params);
@@ -601,7 +638,7 @@ VectorDiskLoader::LoadEngine(storage::FileSource& source,
     }
     const auto plan = PlanEntries(source, params);
     co_return co_await OpenEngine(
-        use_async, source, params, open_options, plan, opts);
+        use_async, source, params, open_options, plan, opts, cache_options);
 }
 
 std::vector<std::string>

@@ -34,12 +34,14 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
+#include "filemanager/FileManager.h"
 #include "index/Meta.h"
 #include "index/vector/VectorIndexReader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadResource.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/object.h"
 #include "nlohmann/json.hpp"
 #include "storage/artifact/LocalDirectory.h"
 
@@ -257,12 +259,16 @@ ReadValidity(bool use_async,
  * @brief Per-load Knowhere engine owner until transfer into VectorIndexReader.
  */
 struct OpenedMemState {
-    explicit OpenedMemState(const RuntimeParams& params)
+    OpenedMemState(const RuntimeParams& params,
+                   std::shared_ptr<milvus::FileManager> file_manager)
         : engine(params.physical_type,
                  params.elem_type,
                  params.index_type,
                  params.metric_type,
-                 params.version) {
+                 params.version,
+                 file_manager,
+                 knowhere::Pack<std::shared_ptr<milvus::FileManager>>(
+                     file_manager)) {
     }
 
     KnowhereEngine engine;
@@ -433,16 +439,23 @@ PopulateState(bool use_async,
             }
         } else {
             config[ENABLE_MMAP] = false;
-            auto entries =
-                co_await ReadEntries(use_async, source, plan.all_names);
-            const auto input = co_await ReadValidity(
-                use_async, source, plan, params, std::string{}, entries);
-            const auto status =
-                state.engine.native_index.Deserialize(entries, config, input);
-            if (status != knowhere::Status::success) {
-                ThrowDeserializeError(status);
+            knowhere::BinarySet validity_entries;
+            auto input = co_await ReadValidity(
+                use_async, source, plan, params, std::string{}, validity_entries);
+            input.engine_files = plan.engine_names;
+            input.op_context = opts.op_ctx;
+            auto local_io = [&] {
+                const auto status = state.engine.native_index.Deserialize(
+                    knowhere::BinarySet{}, config, input);
+                if (status != knowhere::Status::success) {
+                    ThrowDeserializeError(status);
+                }
+            };
+            if (use_async) {
+                co_await storage::RunLocalFileIOAsync(local_io, priority);
+            } else {
+                local_io();
             }
-            entries.clear();
         }
         auto loaded_dim = state.engine.native_index.Dim();
         if (plan.has_emb_raw) {
@@ -535,7 +548,7 @@ VectorMemLoader::LoadEngine(storage::FileSource& source,
         ThrowInfo(UnexpectedError,
                   "nullable vector mmap mapping requires a staging parent");
     }
-    OpenedMemState state(params);
+    OpenedMemState state(params, source.OpenEntryFileManager());
     co_await PopulateState(use_async, state, source, opts, params, plan);
     co_return std::make_unique<KnowhereEngine>(std::move(state.engine));
 }
