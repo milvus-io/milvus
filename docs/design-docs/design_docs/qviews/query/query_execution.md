@@ -511,10 +511,11 @@ Scheduler non-responsibilities:
 - LocalOptimizer or segment pruning;
 - segment handle acquisition.
 
-SN and QN may use different concrete scheduler adapters because their resource
-handles and execution paths are different. The shared contract is that they
-execute ready Search/Query segment tasks and reduce results locally before
-returning to Proxy.
+In production, SN and QN provide their own pinned segment handles to a shared
+Framework. The RPC goroutine coordinates ready stages through one SQHandle.
+Each worker runs a node-local SQScheduler for segment execution and local
+reduction. See the [SQScheduler design](sq_scheduler.md) for the stage APIs,
+admission limits, FIFO dispatch, batching and cancellation contracts.
 
 ## 10. Release and Failure Cleanup
 
