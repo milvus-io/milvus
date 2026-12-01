@@ -106,7 +106,9 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 // Register register mixcoord at etcd
 func (s *mixCoordImpl) Register() error {
 	log := log.Ctx(s.ctx)
-	s.session.Register()
+	if err := s.session.Register(); err != nil {
+		return err
+	}
 	afterRegister := func() {
 		metrics.NumNodes.WithLabelValues(fmt.Sprint(paramtable.GetNodeID()), typeutil.MixCoordRole).Inc()
 		log.Info("MixCoord Register Finished")
@@ -376,7 +378,9 @@ func (s *mixCoordImpl) initStreamingCoord() {
 
 func (s *mixCoordImpl) initSession() error {
 	s.session = sessionutil.NewSession(s.ctx)
-	s.session.Init(typeutil.MixCoordRole, s.address, true, true)
+	if err := s.session.Init(typeutil.MixCoordRole, s.address, true, true); err != nil {
+		return err
+	}
 	s.session.SetEnableActiveStandBy(true)
 	s.rootcoordServer.SetSession(s.session)
 	s.datacoordServer.SetSession(s.session)

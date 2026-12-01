@@ -251,7 +251,9 @@ func (s *Server) start() (err error) {
 		return errors.Wrap(err, "StreamingNode start gRPC server fail")
 	}
 	// Register current server to etcd.
-	s.session.Register()
+	if err := s.session.Register(); err != nil {
+		return merr.Wrap(err, "StreamingNode register session failed")
+	}
 
 	s.componentState.OnInitialized(s.session.ServerID)
 	return nil
@@ -262,7 +264,9 @@ func (s *Server) initSession() error {
 	if s.session == nil {
 		return merr.WrapErrServiceUnavailable("session is nil, the etcd client connection may have failed")
 	}
-	s.session.Init(typeutil.StreamingNodeRole, s.listener.Address(), false, true)
+	if err := s.session.Init(typeutil.StreamingNodeRole, s.listener.Address(), false, true); err != nil {
+		return merr.Wrap(err, "StreamingNode init session failed")
+	}
 	// Record the session so that the supervisor process (--run-with-subprocess) removes it as soon as
 	// this process exits abnormally. Otherwise the streamingnode session lingers until its lease
 	// expires, and every WAL owned by this node stays unavailable for up to common.session.ttl.

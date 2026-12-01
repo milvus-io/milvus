@@ -25,6 +25,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -162,8 +163,9 @@ type MilvusRoles struct {
 
 	ServerType string
 
-	closed chan struct{}
-	once   sync.Once
+	closed                  chan struct{}
+	once                    sync.Once
+	startupCanceledBySignal atomic.Bool
 }
 
 // NewMilvusRoles creates a new MilvusRoles with private fields initialized.
@@ -235,20 +237,22 @@ func (mr *MilvusRoles) waitForAllComponentsReady(cancel context.CancelFunc, comp
 		}
 	}
 	componentMap := make(map[string]component, len(componentFutureMap))
+	mr.startupCanceledBySignal.Store(false)
 	readyCount := 0
 	for {
 		index, _, _ := reflect.Select(selectCases)
 		if index == 0 {
-			cancel()
+			mr.startupCanceledBySignal.Store(true)
 			log.Warn("components are not ready before closing, wait for the start of components to be canceled...")
+			cancel()
 			return nil, context.Canceled
 		} else {
 			role := roles[index-1]
 			component, err := futures[index-1].Await()
 			readyCount++
 			if err != nil {
-				cancel()
 				log.Warn("component is not ready before closing", zap.String("role", role), zap.Error(err))
+				cancel()
 				return nil, err
 			} else {
 				componentMap[role] = component
@@ -377,7 +381,7 @@ func (mr *MilvusRoles) componentNum() int {
 }
 
 // Run Milvus components.
-func (mr *MilvusRoles) Run() {
+func (mr *MilvusRoles) Run() error {
 	// start signal handler, defer close func
 	closeFn := mr.handleSignals()
 	defer closeFn()
@@ -438,7 +442,7 @@ func (mr *MilvusRoles) Run() {
 			paramtable.Get().MQCfg.Type.Key: func(string) string { return walName.String() },
 		}); err != nil {
 			log.Error("failed to process immutable configs", zap.Error(err))
-			return
+			return err
 		}
 	}
 
@@ -526,8 +530,12 @@ func (mr *MilvusRoles) Run() {
 
 	componentMap, err := mr.waitForAllComponentsReady(cancel, componentFutureMap)
 	if err != nil {
+		if mr.startupCanceledBySignal.Load() {
+			log.Info("Milvus startup canceled due to shutdown signal", zap.Error(err))
+			return nil
+		}
 		log.Warn("Failed to wait for all components ready", zap.Error(err))
-		return
+		return err
 	}
 	log.Info("All components are ready", zap.Strings("roles", lo.Keys(componentMap)))
 
@@ -633,6 +641,7 @@ func (mr *MilvusRoles) Run() {
 	kvfactory.CloseEtcdClient()
 
 	log.Info("Milvus components graceful stop done")
+	return nil
 }
 
 func (mr *MilvusRoles) GetRoles() []string {

@@ -159,7 +159,9 @@ func (node *Proxy) IsDQLQueueFull() bool {
 
 // Register registers proxy at etcd
 func (node *Proxy) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	metrics.NumNodes.WithLabelValues(fmt.Sprint(paramtable.GetNodeID()), typeutil.ProxyRole).Inc()
 	log.Info("Proxy Register Finished")
 	// TODO Reset the logger
@@ -173,7 +175,9 @@ func (node *Proxy) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
-	node.session.Init(typeutil.ProxyRole, node.address, false, true)
+	if err := node.session.Init(typeutil.ProxyRole, node.address, false, true); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.ProxyRole, node.session.ServerID)
 	return nil
 }

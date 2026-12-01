@@ -249,7 +249,9 @@ func (s *Server) initSession() error {
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
 		s.sessionOwned = true
-		s.session.Init(typeutil.QueryCoordRole, s.address, true, true)
+		if err := s.session.Init(typeutil.QueryCoordRole, s.address, true, true); err != nil {
+			return err
+		}
 		s.enableActiveStandBy = Params.QueryCoordCfg.EnableActiveStandby.GetAsBool()
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}

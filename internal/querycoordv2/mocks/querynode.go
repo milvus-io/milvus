@@ -131,9 +131,13 @@ func (node *MockQueryNode) Start() error {
 	}).Maybe()
 
 	// Register
-	node.session.Init(typeutil.QueryNodeRole, node.addr, false, true)
+	if err := node.session.Init(typeutil.QueryNodeRole, node.addr, false, true); err != nil {
+		return err
+	}
 	node.session.ServerID = node.ID
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	log.Ctx(context.TODO()).Debug("mock QueryNode started",
 		zap.Int64("nodeID", node.ID),
 		zap.String("nodeAddr", node.addr))
