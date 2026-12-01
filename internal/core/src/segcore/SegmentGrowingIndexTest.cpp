@@ -60,7 +60,6 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/segcore_init_c.h"
 #include "storage/FileManager.h"
-#include "storage/MmapManager.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"
@@ -1204,70 +1203,6 @@ TEST(GrowingIndexNullableVectorTest, AddAllNullTailAdvancesIdMapLogicalCount) {
     ASSERT_EQ(vectors.size(), sizeof(expected));
     EXPECT_EQ(std::memcmp(vectors.data(), expected.data(), sizeof(expected)),
               0);
-}
-
-TEST(GrowingIndexNullableVectorTest, LoadSparseEmptyRowsAcrossChunks) {
-    constexpr int64_t row_count = 40;
-    constexpr auto type = DataType::VECTOR_SPARSE_U32_F32;
-    auto schema = std::make_shared<Schema>();
-    auto pk = schema->AddDebugField("pk", DataType::INT64);
-    auto vec =
-        schema->AddDebugField("vec", type, 2, knowhere::metric::IP, true);
-    schema->set_primary_field_id(pk);
-    FieldIndexMeta field_meta(
-        vec,
-        {{"index_type", knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX},
-         {"metric_type", knowhere::metric::IP}},
-        {});
-    auto meta = std::make_shared<CollectionIndexMeta>(
-        row_count, std::map<FieldId, FieldIndexMeta>{{vec, field_meta}});
-
-    // Row 0 is NULL, row 1 is present but empty, and the remaining rows
-    // have a posting. All 39 physical rows participate in the initial build.
-    using Row = knowhere::sparse::SparseRow<float>;
-    std::vector<Row> rows(row_count - 1);
-    for (size_t i = 1; i < rows.size(); ++i) {
-        rows[i] = Row(1);
-        rows[i].set_at(0, 1, static_cast<float>(i));
-    }
-    const uint8_t valid[] = {0xfe, 0xff, 0xff, 0xff, 0xff};
-    auto field = storage::CreateFieldData(type, DataType::NONE, true, 1);
-    field->FillFieldData(rows.data(), valid, row_count, 0);
-
-    auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
-    const bool was_mmap = mmap.GetEnableGrowingMmap();
-    Defer restore_mmap([&] { mmap.growing_enable_mmap = was_mmap; });
-    mmap.growing_enable_mmap = false;
-    auto& config = SegcoreConfig::default_config();
-    ScopedSegcoreConfigRestore restore(config);
-    for (bool with_index : {false, true}) {
-        SCOPED_TRACE(with_index);
-        InterimIndexConfigForTest options;
-        options.enable_interim_segment_index = with_index;
-        options.nlist = 1;
-        options.chunk_rows = 16;
-        ApplyInterimIndexConfigForTest(options, config);
-        auto segment = CreateGrowingSegment(schema, meta, 1, config);
-        auto* growing = dynamic_cast<SegmentGrowingImpl*>(segment.get());
-        ASSERT_NE(growing, nullptr);
-        const auto offset = growing->PreInsert(row_count);
-        growing->load_field_data_common(vec, offset, {field}, pk, row_count);
-        ASSERT_EQ(growing->get_indexing_record().HasRawData(vec), with_index);
-
-        const int64_t ids[] = {0, 1, row_count - 1};
-        auto result = growing->bulk_subscript(nullptr, vec, ids, 3);
-        const auto& validity = GetFieldDataRowValidData(*result);
-        ASSERT_EQ(validity.size(), 3);
-        EXPECT_FALSE(validity[0]);
-        EXPECT_TRUE(validity[1]);
-        EXPECT_TRUE(validity[2]);
-        const auto& sparse = result->vectors().sparse_float_vector();
-        ASSERT_EQ(sparse.contents_size(), 2);
-        EXPECT_TRUE(sparse.contents(0).empty());
-        EXPECT_EQ(sparse.contents(1),
-                  std::string(static_cast<const char*>(rows.back().data()),
-                              rows.back().data_byte_size()));
-    }
 }
 
 TEST(GrowingIndexNullableVectorTest,

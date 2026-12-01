@@ -55,8 +55,6 @@ FetchContent_Declare(
         knowhere
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${KNOWHERE_VERSION}
-        # Remove this patch once Knowhere skips the buffer copy for empty sparse rows.
-        PATCH_COMMAND   git apply --3way "${CMAKE_CURRENT_SOURCE_DIR}/empty-sparse-row-copy.patch"
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-build
         DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )
