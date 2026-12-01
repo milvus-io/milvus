@@ -1001,8 +1001,9 @@ TEST(Indexing, HnswEmbListEmptyNullableUsesLogicalIds) {
     // Exercise the prepared binlog build as well as the direct dataset build.
     auto field_data = storage::CreateFieldData(
         DataType::VECTOR_ARRAY, DataType::VECTOR_FLOAT, true, dim);
-    std::vector<VectorArray> values(
-        2, VectorArray(nullptr, 0, dim, DataType::VECTOR_FLOAT));
+    std::vector<milvus::VectorArray> values;
+    values.emplace_back(nullptr, 0, dim, DataType::VECTOR_FLOAT);
+    values.emplace_back(nullptr, 0, dim, DataType::VECTOR_FLOAT);
     const uint8_t bitmap = 0b101;
     field_data->FillFieldData(values.data(), &bitmap, valid_data.size(), 0);
     build_conf[INSERT_FILES_KEY] = std::vector<std::string>{
