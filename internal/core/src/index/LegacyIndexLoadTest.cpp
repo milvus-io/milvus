@@ -1892,8 +1892,9 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
 class LegacyEmptyLists final : public storage::Artifact {
  public:
     explicit LegacyEmptyLists(std::optional<uint8_t> bitmap,
-                              size_t offset_count = 1)
-        : bitmap_(bitmap), offset_count_(offset_count) {
+                              size_t offset_count = 1,
+                              bool disk = false)
+        : bitmap_(bitmap), offset_count_(offset_count), disk_(disk) {
     }
 
     void
@@ -1910,20 +1911,28 @@ class LegacyEmptyLists final : public storage::Artifact {
             EMPTY_EMB_LIST_OFFSETS_KEY, payload.data(), payload.size());
         if (bitmap_) {
             const uint64_t rows = 3;
-            sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows, sizeof(rows));
-            sink.WriteEntry(VALID_DATA_KEY, &*bitmap_, sizeof(uint8_t));
+            if (disk_) {
+                std::array<uint8_t, sizeof(rows) + 1> bytes{};
+                std::memcpy(bytes.data(), &rows, sizeof(rows));
+                bytes.back() = *bitmap_;
+                sink.WriteEntry(VALID_DATA_KEY, bytes.data(), bytes.size());
+            } else {
+                sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows, sizeof(rows));
+                sink.WriteEntry(VALID_DATA_KEY, &*bitmap_, sizeof(uint8_t));
+            }
         }
     }
 
  private:
     std::optional<uint8_t> bitmap_;
     size_t offset_count_;
+    bool disk_;
 };
 
 TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
-    auto load = [&](const std::string& metric, bool mmap) {
+    auto load = [&](const std::string& metric, bool mmap, bool disk = false) {
         auto adapted = AdaptIndexType({
-            .index_type = "FLAT",
+            .index_type = disk ? "DISKANN" : "FLAT",
             .field_type = DataType::VECTOR_ARRAY,
             .element_type = DataType::VECTOR_FLOAT,
             .index_engine_version =
@@ -1932,14 +1941,17 @@ TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
         });
         adapted.params["nullable"] = true;
         adapted.params[INDEX_NUM_ROWS_KEY] = 3;
+        if (disk) {
+            adapted.params[DISK_ANN_LOAD_THREAD_NUM] = "1";
+        }
+        const auto layout = disk ? storage::V1SourceLayout::DiskFiles
+                                 : storage::V1SourceLayout::MemoryEntries;
         return LoaderRegistry::Instance()
             .Lookup(adapted.family)
-            .Load({IndexFiles{context_,
-                              paths_,
-                              LegacyIndexStorageConfig{
-                                  storage::V1SourceLayout::MemoryEntries}},
-                   Options(adapted.params, mmap),
-                   TestIndexCacheConfig()})
+            .Load(
+                {IndexFiles{context_, paths_, LegacyIndexStorageConfig{layout}},
+                 Options(adapted.params, mmap),
+                 TestIndexCacheConfig()})
             ->CreateReader(nullptr);
     };
 
@@ -1970,6 +1982,19 @@ TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
     ASSERT_NE(vectors, nullptr);
     EXPECT_EQ(reader->Count(), 0);
     EXPECT_FALSE(vectors->HasValidData());
+
+    // The disk dataset builder could write the same marker, with a combined
+    // row-count and bitmap entry.
+    Persist(LegacyEmptyLists(0b101, 1, true));
+    const auto disk_reader = load("MAX_SIM_L2", false, true);
+    const auto* disk_vectors =
+        dynamic_cast<const IVectorReader*>(disk_reader.get());
+    ASSERT_NE(disk_vectors, nullptr);
+    EXPECT_EQ(disk_vectors->ValidCount(), 2);
+    EXPECT_FALSE(disk_vectors->IsRowValid(1));
+
+    Persist(LegacyEmptyLists(std::nullopt, 1, true));
+    EXPECT_EQ(load("L2", false, true)->Count(), 0);
 
     // Only the single-zero legacy representation can be recovered.
     Persist(LegacyEmptyLists(0b101, 2));

@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -339,9 +340,9 @@ InspectLoadedValidity(const Engine& engine) {
 
 template <typename Engine>
 void
-ValidateLoadedShape(const NormalizedLoadMetadata& params,
+FinalizeLoadedShape(const NormalizedLoadMetadata& params,
                     ArtifactState state,
-                    const Engine& engine,
+                    Engine& engine,
                     LoadBackend backend) {
     const auto valid = InspectLoadedValidity(engine);
     // An element-level VECTOR_ARRAY index (non-embedding-list metric) keeps
@@ -375,14 +376,17 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                   "validity-only disk vector artifact contains valid rows");
     }
     if (state == ArtifactState::EmptyEmbeddingList) {
-        const auto& offsets = engine.EmptyEmbListOffsets();
-        // A 3.0 element-level memory index uses {0} for zero elements,
-        // regardless of how many parent rows the segment contains.
-        const bool empty_element_marker = backend == LoadBackend::Memory &&
-                                          element_level && offsets.size() == 1;
+        const auto offset_count = engine.EmptyEmbListOffsets().size();
+        // A 3.0 element-level index without validity uses {0} for zero
+        // elements even when its segment has parent rows.
+        const bool empty_element_marker = element_level && offset_count == 1;
         if (valid.enabled) {
-            if (static_cast<uint64_t>(valid.valid_count) + 1 !=
-                offsets.size()) {
+            const auto expected = static_cast<size_t>(valid.valid_count) + 1;
+            // Some 3.0 builders only wrote the initial zero. Every non-null
+            // parent in this artifact is an empty list with the same boundary.
+            if (offset_count == 1 && expected > 1) {
+                engine.SetEmptyEmbListOffsets(std::vector<size_t>(expected, 0));
+            } else if (offset_count != expected) {
                 if (backend == LoadBackend::Memory) {
                     ThrowInfo(
                         DataFormatBroken,
@@ -395,7 +399,7 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
             }
         } else if (params.num_rows.has_value() && !empty_element_marker &&
                    static_cast<uint64_t>(*params.num_rows) + 1 !=
-                       offsets.size()) {
+                       offset_count) {
             if (backend == LoadBackend::Memory) {
                 ThrowInfo(UnexpectedError,
                           "runtime vector row count disagrees with empty "
