@@ -356,11 +356,6 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 			return err
 		}
 
-		lastErr = err
-		if i+1 >= attempts {
-			break
-		}
-
 		wait := backoff
 		if fastFailover {
 			wait = latencyWeightedRetryInterval
@@ -373,6 +368,11 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 				return lastErr
 			}
 			return err
+		}
+
+		lastErr = err
+		if i+1 >= attempts {
+			break
 		}
 
 		timer := time.NewTimer(wait)
@@ -493,10 +493,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			log.Warn("search/query channel failed",
 				zap.Int64("nodeID", targetNode.NodeID),
 				zap.Error(err))
-			// An input error is the request's own fault: re-dispatching it to
-			// other replicas cannot make it succeed. Abort immediately without
-			// retrying or excluding the (healthy) serving node.
-			if merr.GetErrorType(err) == merr.InputError {
+			// Cancellation and local dispatch failures must stop before excluding
+			// a replica or overwriting the previous execution error. Input errors
+			// also cannot be repaired by trying another replica.
+			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(targetNode.NodeID)

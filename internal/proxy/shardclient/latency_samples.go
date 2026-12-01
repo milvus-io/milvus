@@ -35,8 +35,11 @@ const (
 	hedgeQuantileRefreshInterval = 250 * time.Millisecond
 )
 
-// latencySample stores timestamps as Unix nanoseconds to keep the ring slice
-// pointer-free so the Go GC does not scan it.
+// sampleEpoch retains a monotonic reading. All sample, cache, and cleanup
+// timestamps use offsets from this same epoch, keeping the rings pointer-free.
+var sampleEpoch = time.Now()
+
+// latencySample stores monotonic offsets so the Go GC does not scan the ring.
 type latencySample struct {
 	atNs    int64
 	latency time.Duration
@@ -58,7 +61,7 @@ type latencySamples struct {
 }
 
 func (l *latencySamples) add(now time.Time, latency time.Duration) {
-	s := latencySample{atNs: now.UnixNano(), latency: latency}
+	s := latencySample{atNs: now.Sub(sampleEpoch).Nanoseconds(), latency: latency}
 	if len(l.ring) <= hedgeRecentSamples {
 		l.cachedValid = false
 	}
@@ -90,7 +93,7 @@ func (l *latencySamples) lastUsed() time.Time {
 	if len(l.ring) == 0 {
 		return time.Time{}
 	}
-	return time.Unix(0, l.newest(0).atNs)
+	return sampleEpoch.Add(time.Duration(l.newest(0).atNs))
 }
 
 func (l *latencySamples) collectWindow(nowNs int64, dst []time.Duration) []time.Duration {
@@ -112,7 +115,7 @@ func (l *latencySamples) p99(now time.Time, scratch *[]time.Duration) (time.Dura
 	if len(l.ring) == 0 {
 		return 0, false
 	}
-	nowNs := now.UnixNano()
+	nowNs := now.Sub(sampleEpoch).Nanoseconds()
 	if l.cachedValid && nowNs-l.cachedAtNs < hedgeQuantileRefreshInterval.Nanoseconds() {
 		return l.cachedP99, true
 	}
@@ -149,7 +152,7 @@ func (l *latencySamples) snapshot(now time.Time) []time.Duration {
 	if len(l.ring) == 0 {
 		return nil
 	}
-	return l.collectWindow(now.UnixNano(), make([]time.Duration, 0, len(l.ring)))
+	return l.collectWindow(now.Sub(sampleEpoch).Nanoseconds(), make([]time.Duration, 0, len(l.ring)))
 }
 
 func latencyQuantile(picked []time.Duration, q float64) (time.Duration, bool) {

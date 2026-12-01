@@ -144,14 +144,14 @@ func (s *hedgeTrackerShard) keyLocked(key string) *keyStats {
 }
 
 func (t *hedgeTracker) cleanup() {
-	nowNs := t.now().UnixNano()
 	idleNs := statsIdleTimeout.Nanoseconds()
 	for i := range t.shards {
 		shard := &t.shards[i]
 		shard.mu.Lock()
+		nowNs := t.now().Sub(sampleEpoch).Nanoseconds()
 		for k, s := range shard.keys {
-			reqIdle := s.requests.lastUsedNs() == 0 || nowNs-s.requests.lastUsedNs() > idleNs
-			hedgeIdle := s.hedges == nil || s.hedges.lastUsedNs() == 0 || nowNs-s.hedges.lastUsedNs() > idleNs
+			reqIdle := len(s.requests.ring) == 0 || nowNs-s.requests.lastUsedNs() > idleNs
+			hedgeIdle := s.hedges == nil || s.hedges.count == 0 || nowNs-s.hedges.lastUsedNs() > idleNs
 			if reqIdle && hedgeIdle {
 				delete(shard.keys, k)
 			}
@@ -163,9 +163,9 @@ func (t *hedgeTracker) cleanup() {
 // ObserveRequest reports how long a successful channel request of key took
 // until its first result.
 func (t *hedgeTracker) ObserveRequest(key string, latency time.Duration) {
-	now := t.now()
 	shard := t.shardFor(key)
 	shard.mu.Lock()
+	now := t.now()
 	shard.keyLocked(key).requests.add(now, latency)
 	shard.mu.Unlock()
 }
@@ -179,9 +179,9 @@ func (t *hedgeTracker) HedgeDelay(key string) (time.Duration, bool) {
 		return 0, false
 	}
 	delay := cfg.minDelay
-	now := t.now()
 	shard := t.shardFor(key)
 	shard.mu.Lock()
+	now := t.now()
 	if s, ok := shard.keys[key]; ok {
 		if q, ok := s.requests.p99(now, &shard.scratch); ok && q > delay {
 			delay = q
@@ -195,9 +195,9 @@ func (t *hedgeTracker) HedgeDelay(key string) (time.Duration, bool) {
 // fewer than defaultHedgeMinWinRate of its recent hedges won, only
 // hedgeProbeRate of eligible hedges are sent.
 func (t *hedgeTracker) AllowHedge(key string) bool {
-	now := t.now()
 	shard := t.shardFor(key)
 	shard.mu.Lock()
+	now := t.now()
 	defer shard.mu.Unlock()
 	s, ok := shard.keys[key]
 	if !ok || s.hedges == nil {
@@ -212,9 +212,9 @@ func (t *hedgeTracker) AllowHedge(key string) bool {
 
 // ObserveHedge reports whether a sent hedge of key won.
 func (t *hedgeTracker) ObserveHedge(key string, won bool) {
-	now := t.now()
 	shard := t.shardFor(key)
 	shard.mu.Lock()
+	now := t.now()
 	s := shard.keyLocked(key)
 	if s.hedges == nil {
 		s.hedges = &hedgeOutcomes{}

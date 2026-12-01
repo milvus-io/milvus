@@ -7,7 +7,7 @@ Related issue: [#55587](https://github.com/milvus-io/milvus/issues/55587).
 `proxy.replicaSelectionPolicy` (`round_robin`, `look_aside`, or `latency_weighted`;
 default `latency_weighted`) is refreshable (`refreshable: true`): live changes apply to
 new channel requests, while in-flight requests retain the policy and accounting
-captured at entry. `proxy.hedging` (`enabled: true`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
+captured at entry. `proxy.hedging` (`enabled: auto`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
 applies to Search/Query regardless of which selection policy is active, sending
 at most one hedge per channel request across all retry rounds (orthogonal to
 `proxy.retryTimesOnReplica`). No wire protocol, storage format, persistent
@@ -75,7 +75,9 @@ retry-round completion latency until the winning result, not the losing RPC's
 latency or end-to-end latency across retries. Samples come from the latest
 10 seconds, falling back to the latest 100 samples when fewer are recent,
 with a ring capacity of 1024. Without history, the minimum delay applies.
-The sample window is copied under the balancer lock and sorted outside it.
+After warmup, p99 is cached for 250 ms and recomputed using shard-local
+scratch under one of 64 tracker locks. Samples use pointer-free monotonic
+offsets; the hedge-outcome window and idle cleanup use the same clock.
 
 The main result loop never performs a blocking coordinator lookup:
 
@@ -120,7 +122,7 @@ These parameters are refreshable and apply to new channel requests.
 | `proxy.replicaSelectionPolicy` | `latency_weighted` | Selection policy |
 | `proxy.latencyWeighted.decay` | `10s` | Latency and penalty decay time constant |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum candidate share |
-| `proxy.hedging.enabled` | `true` | Enable hedged Search and Query attempts |
+| `proxy.hedging.enabled` | `auto` | Enable hedged Search and Query attempts |
 | `proxy.hedging.minDelay` | `200ms` | Minimum hedge delay |
 | `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
@@ -134,9 +136,9 @@ release, and retry behavior. Weighted reservations are released when the
 attempt completes, including a losing attempt. Look-aside workload is released
 through the exact underlying balancer that reserved it.
 
-Weighted retries start with a 10 millisecond pause and are capped at
-20 milliseconds by the existing retry utility. No generic retry defaults are
-changed.
+Weighted retries pause for 10 ms when an untried replica remains in the
+captured route. With one replica or after exhausting the route, backoff starts
+at 200 ms and doubles up to 3 s. No generic retry defaults are changed.
 
 The counter `milvus_proxy_replica_hedge_total{node_id,decision}` records `sent`,
 `won`, `skipped_low_win_rate`, and `skipped_no_replica`. The node label identifies
@@ -279,8 +281,8 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
 
-Latency-weighted selection, hedged reads, and the queue wait limit are enabled
-by default with `maxQueueWaitRatio=0.15`. Explicit configuration overrides
+Latency-weighted selection and the queue wait limit are enabled by default
+with `maxQueueWaitRatio=0.15`. Hedged reads default to `auto` as described below. Explicit configuration overrides
 continue to apply. Near capacity, the queue limit can return overload refusals
 for requests that could otherwise succeed after a longer wait.
 
@@ -312,3 +314,42 @@ Round-robin hedges use an independent cursor. A hedge selecting the sole
 alternative no longer advances the primary cursor and biases subsequent serial
 requests toward the slow replica. This does not impose deterministic iteration
 order on the candidate map or change LookAside workload accounting.
+
+
+## One-time hedging activation during upgrades
+
+`proxy.hedging.enabled=auto` resolves to `false` until the MixCoord-driven
+`VersionGateSwitcher` observes online session versions at least `2.6.28`
+for one minute. It then writes `true` to the config center; Proxies pick up
+that value through normal config refresh. The release at this threshold must
+include merged-search cancellation isolation on QueryNodes. A build that still
+advertises an earlier version stays off, even if it contains the isolation fix.
+
+This is a one-time activation, not continuous capability enforcement. After
+activation, an older QueryNode rejoining or a rollback does not turn hedging
+off, including after MixCoord restarts. Before rolling back QueryNodes, set
+hedging to `false` in the effective config source, confirm all Proxies observe
+the change, and drain requests dispatched with hedging enabled. A persisted
+config-center value takes precedence over YAML; editing only YAML may not
+disable a previously activated gate. Explicit `true` bypasses the gate and
+requires cancellation isolation on every receiving QueryNode; explicit `false`
+keeps hedging off. Existing explicit configurations are not migrated to `auto`.
+
+Embedded-etcd deployments activate immediately when their local version meets
+the threshold, without the stability delay. Without remote config or a usable
+etcd client, distributed `auto` remains off. Replica selection and the queue
+wait limit are independent of hedging activation.
+
+## Delete-by-expression queue wait
+
+QueryStream tasks labeled `DeleteQueryLabel` are exempt from the new queue-wait
+budget. A different worker may already have streamed primary keys and caused
+DeleteTasks before another worker is refused; this workload therefore remains
+ineligible for overload retry. Queue capacity, cancellation, and deadlines
+still apply. This exemption avoids adding wait-budget refusals to delete; it
+does not make delete atomic or remove existing partial-failure behavior.
+
+Ordinary reads still receive overload refusals when their queue budget is
+exceeded. With only one eligible replica, no overload failover is available and
+the refusal reaches the client. Enabling this protection can reject requests
+that previously succeeded after a longer queue wait.

@@ -190,6 +190,7 @@ func (p *ComponentParam) init(bt *BaseTable) {
 // (a paramtable-level capability) drives all of them together.
 func (p *ComponentParam) versionGateItems() []*ParamItem {
 	return []*ParamItem{
+		&p.ProxyCfg.HedgingEnabled,
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 	}
 }
@@ -2629,9 +2630,16 @@ please adjust in embedded Milvus: false`,
 	p.HedgingEnabled = ParamItem{
 		Key:          "proxy.hedging.enabled",
 		Version:      "2.6.28",
-		DefaultValue: "true",
+		DefaultValue: "auto",
 		Export:       true,
-		Doc:          "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per channel request across all retry rounds.",
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "2.6.28",
+			TargetValue:           "true",
+			SwitchDelay:           time.Minute,
+		},
+		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per channel request across all retry rounds. Auto stays false until online sessions reach 2.6.28 for one minute, then switches once to true. Explicit true bypasses this gate. Before QueryNode rollback, disable hedging through the effective configuration and drain in-flight requests.",
 	}
 	p.HedgingEnabled.Init(base.mgr)
 
@@ -4866,6 +4874,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		DefaultValue: "0.15",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
