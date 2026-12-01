@@ -26,12 +26,17 @@ routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
 When either latency-weighted selection or hedging is enabled, legacy Search and
-Query use Batch execution even if `proxy.queryView.enableReduceStream` is enabled.
-The streaming path does not yet implement adaptive attempt selection, isolated
-result publication, or replica feedback. Batch execution keeps these features
-effective, at the cost of buffering results instead of streaming their reduction.
-With both features disabled, the existing streaming configuration takes effect.
-Requery using retained plans keeps its existing path.
+Query retain batch reduction with isolated attempt results. For supported Query
+requests, `proxy.queryView.enableReduceStream` enables chunked `QueryOnViewStream`
+transport inside each adaptive attempt. All workers must reach EOF before the
+winner publishes its chunks to the batch reducer; failed and losing attempts
+never publish. Chunking avoids a single oversized RPC response, but still buffers
+complete attempt results and does not provide a streaming memory bound. A single
+row larger than the gRPC receive limit can still fail. Losing attempts retain the
+existing completion/cancellation policy.
+Search retains unary adaptive execution. With both features disabled, the
+existing streaming reduction path takes effect. Requery using retained plans
+keeps its existing path.
 
 ## Selection and feedback
 

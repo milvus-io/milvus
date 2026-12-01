@@ -204,11 +204,16 @@ func (r *replicaRoute) replicaCount() int {
 	return len(r.snapshot.Replicas)
 }
 
-func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bool, excludedIDs map[int64]struct{}) bool {
+// hedgeState reads eligibility and its corresponding notification under one lock,
+// so a publication between checking candidates and waiting cannot be missed.
+func (r *replicaRoute) hedgeState(primary int64, tried map[qviews.Replica]bool, excludedIDs map[int64]struct{}) (bool, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || !r.snapshot.Valid {
-		return false
+	if r.closed {
+		return false, nil
+	}
+	if !r.snapshot.Valid {
+		return false, r.changed
 	}
 	for _, candidate := range r.snapshot.Replicas {
 		if candidate.ReplicaID == primary {
@@ -218,10 +223,10 @@ func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bo
 			continue
 		}
 		if _, attempted := tried[candidate]; !attempted {
-			return true
+			return true, r.changed
 		}
 	}
-	return false
+	return false, r.changed
 }
 
 // alternative uses only the subscription's current snapshot. A disconnected

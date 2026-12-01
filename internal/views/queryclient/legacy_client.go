@@ -357,6 +357,10 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return nil, err
 	}
 
+	streamChunkBytes := 0
+	if req.AllowStreaming {
+		streamChunkBytes = req.ReduceStreamChunkBytes
+	}
 	collector := newLegacyQueryCollector()
 	shardPlans := make([]ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
@@ -364,12 +368,13 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		i := i
 		g.Go(func() error {
 			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:    vchannels[i],
-				Req:         req.Req,
-				Schema:      req.Schema,
-				MVCC:        req.MVCC,
-				BarrierMVCC: req.BarrierMVCC,
-				Reducer:     collector,
+				VChannel:         vchannels[i],
+				Req:              req.Req,
+				Schema:           req.Schema,
+				MVCC:             req.MVCC,
+				BarrierMVCC:      req.BarrierMVCC,
+				Reducer:          collector,
+				StreamChunkBytes: streamChunkBytes,
 			})
 			if err != nil {
 				return err

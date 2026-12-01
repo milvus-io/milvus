@@ -186,6 +186,9 @@ type ShardQueryRequest struct {
 	retryErrors    []error
 	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	// StreamChunkBytes enables chunked transport for adaptive attempts when positive.
+	// Chunks remain private until commit; reduction still consumes a complete batch.
+	StreamChunkBytes int
 }
 
 // Search executes Phase 1 + Phase 2 for a single shard's search.

@@ -17,6 +17,7 @@ package queryclient
 
 import (
 	"context"
+	"io"
 	"maps"
 	"sync"
 	"time"
@@ -111,7 +112,20 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.QueryOnViewResponse
-		service := &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
+		collect := func(response *viewpb.QueryOnViewResponse, shard qviews.ShardID) error {
+			if response.GetLegacyResults() == nil {
+				return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shard.String())
+			}
+			if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
+				return err
+			}
+			if !isEmptySuccessfulQueryResponse(response) {
+				mu.Lock()
+				responses = append(responses, response)
+				mu.Unlock()
+			}
+			return nil
+		}
 		return &adaptiveShardAttempt{
 			params: &shardExecParams{
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
@@ -123,27 +137,46 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
 					}
 				},
-				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-					response, err := service.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{
+				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) (err error) {
+					// Observe execution through the last receive, not just stream setup.
+					defer observation.workerStarted(node)()
+					request := &viewpb.QueryOnViewRequest{
 						LegacyReq:        legacyRetrieveRequestForNode(plan, node),
 						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
 						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
-					})
+						StreamChunkBytes: int64(req.StreamChunkBytes),
+					}
+					if req.StreamChunkBytes <= 0 {
+						response, err := s.queryServiceClient.QueryOnView(ctx, node, request)
+						if err != nil {
+							return err
+						}
+						return collect(response, shard)
+					}
+					stream, err := s.queryServiceClient.QueryOnViewStream(ctx, node, request)
 					if err != nil {
 						return err
 					}
-					if response.GetLegacyResults() == nil {
-						return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shard.String())
+					if stream == nil {
+						return merr.WrapErrServiceInternalMsg("QueryOnViewStream returned a nil stream for work node %s", node.String())
 					}
-					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
-						return err
+					defer func() {
+						if closeErr := stream.Close(); err == nil {
+							err = closeErr
+						}
+					}()
+					for {
+						chunk, err := stream.Recv()
+						if errors.Is(err, io.EOF) {
+							return nil
+						}
+						if err != nil {
+							return err
+						}
+						if err := collect(&viewpb.QueryOnViewResponse{LegacyResults: chunk}, shard); err != nil {
+							return err
+						}
 					}
-					if !isEmptySuccessfulQueryResponse(response) {
-						mu.Lock()
-						responses = append(responses, response)
-						mu.Unlock()
-					}
-					return nil
 				},
 			},
 			commit: func(shard qviews.ShardID) error {
@@ -276,9 +309,21 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		hedgeSent := false
 		var hedgeTimer *time.Timer
 		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried, overloadedReplicas) {
-			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
-			hedgeReady = hedgeTimer.C
+		var routeChanged <-chan struct{}
+		armHedge := func() {
+			available, changed := route.hedgeState(primary.ReplicaID, tried, overloadedReplicas)
+			routeChanged = changed
+			if available {
+				multiReplica = true
+				// A late directory publication must not restart the primary's delay.
+				delay := s.selection.hedgeDelay(key, cfg) - time.Since(started)
+				hedgeTimer = time.NewTimer(max(delay, 0))
+				hedgeReady = hedgeTimer.C
+				routeChanged = nil
+			}
+		}
+		if cfg.HedgeEnabled && !extraUsed {
+			armHedge()
 		}
 		stopTimer := func() {
 			if hedgeTimer != nil {
@@ -296,6 +341,8 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				stopTimer()
 				recordCompleted(time.Since(started), false, false)
 				return nil, ctx.Err()
+			case <-routeChanged:
+				armHedge()
 			case <-hedgeReady:
 				hedgeReady = nil
 				if !s.selection.allowHedge(key) {
