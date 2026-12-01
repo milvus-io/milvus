@@ -831,10 +831,9 @@ DiskFileManagerImpl::cache_raw_data_to_disk_common(
         file_created = true;
     }
     if (data_type == milvus::DataType::VECTOR_SPARSE_U32_F32) {
-        dim =
-            (uint32_t)(std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(
-                           field_data)
-                           ->Dim());
+        const auto sparse_data =
+            std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(field_data);
+        dim = std::max(dim, static_cast<uint32_t>(sparse_data->Dim()));
         auto sparse_rows =
             static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
                 field_data->Data());

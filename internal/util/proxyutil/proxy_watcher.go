@@ -146,6 +146,7 @@ func (p *ProxyWatcher) listAndWatch(ctx context.Context) (clientv3.WatchChan, er
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// A snapshot request deadline does not end the watcher's lifetime.
 		if !etcd.IsRequestTimeout(err) && !etcd.IsRetriableWatchErr(err) {
 			return nil, err
 		}
