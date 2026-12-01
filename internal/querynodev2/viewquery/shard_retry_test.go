@@ -21,7 +21,7 @@ import (
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"

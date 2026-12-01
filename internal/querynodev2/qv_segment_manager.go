@@ -7,7 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -25,11 +25,11 @@ func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnvi
 
 type queryViewServices struct {
 	handler   *qnview.QNQueryViewHandler
-	scheduler *segmentscheduler.SQScheduler
+	scheduler *sqscheduler.SQScheduler
 }
 
 // SetQueryViewServices binds the RPC handler and its scheduler to the same shutdown lifecycle.
-func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *segmentscheduler.SQScheduler) {
+func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *sqscheduler.SQScheduler) {
 	node.queryViewServices.Store(&queryViewServices{handler: handler, scheduler: scheduler})
 }
 

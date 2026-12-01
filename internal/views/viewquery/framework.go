@@ -6,26 +6,26 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
-	sq "github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type execution struct {
+type coordinator struct {
 	provider  SegmentHandleProvider
 	optimizer optimizer.LocalOptimizer
 	scheduler *sq.SQScheduler
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	return &Framework{execution: &execution{provider, optimizer, scheduler}}
+	return &Framework{execution: &coordinator{provider, optimizer, scheduler}}
 }
 
-func (f *execution) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
+func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
 	return CountRows(ctx, f.provider, req)
 }
 
@@ -75,7 +75,7 @@ func optimizeAndPin[T any](ctx context.Context, provider SegmentHandleProvider, 
 	return reads, nil, nil
 }
 
-func (f *execution) search(ctx context.Context, req *viewpb.SearchOnViewRequest) (_ *internalpb.SearchResults, err error) {
+func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewRequest) (_ *internalpb.SearchResults, err error) {
 	timer := workerQueryTotal.Begin()
 	defer timer.EndError(&err)
 	input := req.LegacyReq
@@ -92,11 +92,19 @@ func (f *execution) search(ctx context.Context, req *viewpb.SearchOnViewRequest)
 		requests[0] = proto.CloneOf(input)
 	}
 	results := make([]*internalpb.SearchResults, len(requests))
-	scans := make([]*sq.Future[sq.SearchCandidates], len(requests))
 	pruned := make([][]int64, len(requests))
+	inputs := make([]sq.SearchSegmentsInput, 0, len(requests))
+	indices := make([]int, 0, len(requests))
 	var h *sq.SQHandle
 	defer func() {
+		for _, in := range inputs {
+			in.Prepared.Release()
+			in.Reads.Release()
+		}
 		if h != nil {
+			if err != nil {
+				err = h.Fail(err)
+			}
 			h.Close()
 		}
 	}()
@@ -121,38 +129,40 @@ func (f *execution) search(ctx context.Context, req *viewpb.SearchOnViewRequest)
 			results[i] = emptySearchResults(search)
 			continue
 		}
-		// The submit retains the read set before acknowledging admission.
-		scans[i], err = func() (*sq.Future[sq.SearchCandidates], error) {
-			defer reads.Release()
-			if h == nil {
-				begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "search", RequestID: input.ReqID, Username: input.Username}})
-				if err != nil {
-					return nil, err
-				}
-				h = begin.Payload
-			}
-			search.MvccTimestamp = reads.ReadTimestamp
-			plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
-			prepared, err := tasks.PrepareViewSearch(ctx, reads.Collection, plan, f.scheduler.NodeID())
+		if h == nil {
+			begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "search", RequestID: input.ReqID, Username: input.Username}})
 			if err != nil {
+				reads.Release()
 				return nil, err
 			}
-			future, err := h.SubmitSearchSegments(sq.SQInput[sq.SearchSegmentsInput]{Payload: sq.SearchSegmentsInput{Reads: reads, Plan: plan, MVCC: req.Mvcc, Prepared: prepared}})
-			if err != nil {
-				prepared.Release()
-			}
-			return future, err
-		}()
+			h = begin.Payload
+		}
+		search.MvccTimestamp = reads.ReadTimestamp
+		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
+		prepared, err := execution.PrepareViewSearch(ctx, reads.Collection, plan, f.scheduler.NodeID())
+		if err != nil {
+			reads.Release()
+			return nil, err
+		}
+		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, MVCC: req.Mvcc, Prepared: prepared})
+		indices = append(indices, i)
+	}
+	var scans []*sq.Future[sq.SearchCandidates]
+	if len(inputs) > 0 {
+		scans, err = h.SubmitSubSearchSegments(sq.SQInput[[]sq.SearchSegmentsInput]{Payload: inputs})
 		if err != nil {
 			return nil, err
 		}
+		// Submission now owns the plans and holds its own reference to each read set.
+		for _, in := range inputs {
+			in.Reads.Release()
+		}
+		inputs = nil
 	}
 	execute := workerQueryExecute.Begin()
 	defer execute.EndError(&err)
-	for i, scan := range scans {
-		if scan == nil {
-			continue
-		}
+	for slot, scan := range scans {
+		i := indices[slot]
 		results[i], err = finishSearch(h, scan)
 		if err != nil {
 			return nil, err
@@ -182,7 +192,7 @@ func await[T any](f *sq.Future[T], err error) (out sq.SQOutput[T], _ error) {
 	return f.Await()
 }
 
-func (f *execution) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
 	in := req.LegacyReq
 	scope := readScope(req.ShardId, req.Version, req.Mvcc, in.PartitionIDs)
 	scope.SchemaVersion = &in.SchemaVersion
@@ -214,7 +224,10 @@ func (f *execution) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (
 	}
 	if reduced.Payload.NeedsFetch() {
 		_, err := await(h.SubmitFetchFields(sq.SQInput[sq.FieldSelection]{Payload: reduced.Payload}))
-		return reduced.Payload.Result(), err
+		if err != nil {
+			return nil, err
+		}
+		return reduced.Payload.Result(), nil
 	}
 	out, err := await(h.SubmitQueryResult(sq.SQInput[sq.QueryRows]{Payload: reduced.Payload}))
 	return out.Payload, err

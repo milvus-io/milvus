@@ -20,7 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -42,7 +42,7 @@ func (h nativeGrowingHandle) Collection() *segcore.CCollection { return h.collec
 func (h nativeGrowingHandle) Segment() segcore.CSegment        { return h.segment }
 
 func testGrowingScheduler(t *testing.T) *Scheduler {
-	pool := segmentscheduler.NewSQScheduler(715, metrics.StreamingNodeSegmentScheduler)
+	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSegmentScheduler)
 	t.Cleanup(pool.Close)
 	return NewScheduler(NewSegmentTaskExecutor(pool))
 }

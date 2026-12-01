@@ -5,7 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -27,7 +27,7 @@ type SegmentHandleProvider interface {
 // Pin acquires independent read references. Release the scope even when Pin fails.
 type OpenedReadScope struct {
 	Local   optimizer.LocalSegmentScope
-	Pin     func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error)
+	Pin     func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error)
 	Release func()
 }
 

@@ -19,7 +19,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -42,7 +42,7 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 				node := NewQueryNode(context.Background(), nil)
 				node.UpdateStateCode(commonpb.StateCode_Healthy)
 				node.session = &sessionutil.Session{}
-				scheduler := segmentscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+				scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
 				defer scheduler.Close()
 				node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 				mockey.Mock((*sessionutil.Session).GoingStop).Return(nil).Build()
@@ -94,9 +94,9 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 					return nil
 				}).Build()
 				var nativeClosed atomic.Bool
-				var closeScheduler func(*segmentscheduler.SQScheduler)
+				var closeScheduler func(*sqscheduler.SQScheduler)
 				var schedulerClosed atomic.Bool
-				mockey.Mock((*segmentscheduler.SQScheduler).Close).Origin(&closeScheduler).To(func(s *segmentscheduler.SQScheduler) {
+				mockey.Mock((*sqscheduler.SQScheduler).Close).Origin(&closeScheduler).To(func(s *sqscheduler.SQScheduler) {
 					closeScheduler(s)
 					schedulerClosed.Store(true)
 				}).Build()
@@ -166,7 +166,7 @@ func (suite *QueryNodeSuite) TestStopCancelsLookupAfterMixedMigration() {
 			require.NoError(t, suite.params.Save(requestTimeout, "10000"))
 			defer suite.params.Reset(requestTimeout)
 			node := suite.node
-			scheduler := segmentscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+			scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
 			defer scheduler.Close()
 			node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 
@@ -250,7 +250,7 @@ func (suite *QueryNodeSuite) TestStopDrainsReadyViewWithoutPeers() {
 		managerClosed := mockey.Mock((*qnview.SegmentResourceManager).Close).Return().Build()
 		nativeClosed := mockey.Mock((*QueryNode).CloseSegcore).Return().Build()
 		h := qnview.NewQNQueryViewHandler(&qnview.SegmentResourceManager{})
-		scheduler := segmentscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+		scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
 		defer scheduler.Close()
 		node.SetQueryViewServices(h, scheduler)
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{

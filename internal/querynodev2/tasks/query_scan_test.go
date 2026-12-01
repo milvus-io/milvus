@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -95,13 +96,12 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data, MvccTimestamp: typeutil.MaxTimestamp, Limit: queryLimit, OutputFieldsId: []int64{100, textFieldID, 1}}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}
-		task := NewQueryTask(ctx, collection, manager, req)
 		if staged {
 			selected := make([]segments.Segment, len(segmentIDs))
 			for i, id := range segmentIDs {
 				selected[i] = manager.Segment.Get(id)
 			}
-			q, err := task.PrepareViewQuery(selected)
+			q, err := execution.PrepareViewQuery(ctx, collection, req, selected)
 			if err != nil {
 				return nil, err
 			}
@@ -123,6 +123,7 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 			}
 			return q.Finish(ctx)
 		}
+		task := NewQueryTask(ctx, collection, manager, req)
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err

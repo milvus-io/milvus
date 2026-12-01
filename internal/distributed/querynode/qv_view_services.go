@@ -3,7 +3,7 @@ package grpcquerynode
 import (
 	qn "github.com/milvus-io/milvus/internal/querynodev2"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -28,9 +28,9 @@ func (s *Server) registerQueryViewServers() {
 			)
 		},
 	})
-	var scheduler *segmentscheduler.SQScheduler
+	var scheduler *sqscheduler.SQScheduler
 	if node != nil {
-		scheduler = segmentscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSegmentScheduler)
+		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSegmentScheduler)
 		node.SetQueryViewServices(handler, scheduler)
 	}
 	registerQueryViewSyncHandler(s.grpcServer, handler)

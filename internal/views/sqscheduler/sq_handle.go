@@ -1,0 +1,122 @@
+package sqscheduler
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+)
+
+type SQInput[T any] struct{ Payload T }
+
+type SQObservation struct {
+	QueueDuration     time.Duration
+	ExecutionDuration time.Duration
+}
+
+type SQOutput[T any] struct {
+	Payload     T
+	Observation SQObservation
+}
+
+type Future[T any] struct {
+	stage  *sqRequest
+	result func() T
+}
+
+func (f *Future[T]) Done() <-chan struct{} { return f.stage.done }
+func (f *Future[T]) Await() (out SQOutput[T], err error) {
+	<-f.stage.done
+	out.Observation = f.stage.observation
+	if f.stage.err == nil {
+		out.Payload = f.result()
+	}
+	return out, f.stage.err
+}
+
+type SQMeta struct {
+	Operation string
+	RequestID int64
+	Username  string
+}
+
+// A handle owns the input and intermediate resources of one logical RPC.
+type SQHandle struct {
+	scheduler *SQScheduler
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	meta      SQMeta
+	mu        sync.Mutex
+	closed    bool
+	releases  []func()
+}
+
+func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return SQOutput[*SQHandle]{}, viewerror.NewOnShutdownError("QueryView scheduler is closing")
+	}
+	if err := context.Cause(ctx); err != nil {
+		return SQOutput[*SQHandle]{}, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload}
+	s.handles[h] = struct{}{}
+	s.observeHandles()
+	s.wg.Add(1)
+	return SQOutput[*SQHandle]{Payload: h}, nil
+}
+
+// own transfers a reference to the handle. Close and adoption may race.
+func (h *SQHandle) own(release func()) {
+	h.mu.Lock()
+	if !h.closed {
+		h.releases = append(h.releases, release)
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	release()
+}
+
+// Fail aborts the logical RPC and returns the first cause. Call it with a non-nil error.
+// Physical batches keep their independent references until their workers exit.
+func (h *SQHandle) Fail(cause error) error {
+	h.cancel(cause)
+	return context.Cause(h.ctx)
+}
+
+func (h *SQHandle) Close() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	releases := h.releases
+	h.releases = nil
+	h.cancel(context.Canceled)
+	h.mu.Unlock()
+	for i := len(releases) - 1; i >= 0; i-- {
+		releases[i]()
+	}
+	h.scheduler.mu.Lock()
+	delete(h.scheduler.handles, h)
+	h.scheduler.observeHandles()
+	h.scheduler.mu.Unlock()
+	h.scheduler.wg.Done()
+}
+
+// retain acquires a stage reference before Close can release the handle's last one.
+func (h *SQHandle) retain(refs *atomic.Int64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := context.Cause(h.ctx); err != nil {
+		return err
+	}
+	refs.Add(1)
+	return nil
+}
