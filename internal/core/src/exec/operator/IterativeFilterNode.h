@@ -40,7 +40,8 @@ class PhyIterativeFilterNode : public Operator {
     PhyIterativeFilterNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::IterativeFilterNode>& filter);
+        const std::shared_ptr<const ::milvus::plan::IterativeFilterNode>&
+            filter);
 
     bool
     IsFilter() const override {

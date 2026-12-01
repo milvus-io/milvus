@@ -35,7 +35,7 @@ constexpr int64_t kDefaultOutputBatchSize = 1024;
 PhyQueryOrderByNode::PhyQueryOrderByNode(
     int32_t operator_id,
     DriverContext* ctx,
-    const std::shared_ptr<const plan::OrderByNode>& order_by_node)
+    const std::shared_ptr<const ::milvus::plan::OrderByNode>& order_by_node)
     : Operator(ctx,
                order_by_node->output_type(),
                operator_id,

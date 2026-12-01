@@ -24,9 +24,10 @@ class QueryContext;
 
 class PhyProjectNode : public Operator {
  public:
-    PhyProjectNode(int32_t operator_id,
-                   DriverContext* ctx,
-                   const std::shared_ptr<const plan::ProjectNode>& projectNode);
+    PhyProjectNode(
+        int32_t operator_id,
+        DriverContext* ctx,
+        const std::shared_ptr<const ::milvus::plan::ProjectNode>& projectNode);
 
     bool
     IsFilter() const override {

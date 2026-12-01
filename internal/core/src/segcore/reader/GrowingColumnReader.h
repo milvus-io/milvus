@@ -181,14 +181,18 @@ class GrowingColumnReader final : public PointColumnReader {
  public:
     GrowingColumnReader(std::shared_ptr<const ConcurrentVector<T>> column,
                         DataType type,
-                        int64_t readable_rows)
-        : GrowingColumnReader(CheckedColumn(column), type, readable_rows) {
+                        int64_t readable_rows,
+                        bool recursive_array = true)
+        : GrowingColumnReader(
+              CheckedColumn(column), type, readable_rows, recursive_array) {
     }
 
     GrowingColumnReader(const ConcurrentVector<T>& column,
                         DataType type,
-                        int64_t readable_rows)
+                        int64_t readable_rows,
+                        bool recursive_array = true)
         : PointColumnReader(type, readable_rows),
+          recursive_array_(recursive_array),
           handle_(
               std::make_shared<GrowingReadHandle<T>>(column, readable_rows)) {
         AssertInfo(IsPointScalarType<T>(type),
@@ -219,6 +223,31 @@ class GrowingColumnReader final : public PointColumnReader {
             }
             if constexpr (std::is_same_v<T, ArrayValue>) {
                 if (handle_->UsesArrayViews()) {
+                    // Native list storage also backs one-level arrays with
+                    // nullable elements. Keep their execution representation
+                    // compatible with flat array predicates and MATCH inputs.
+                    if (!recursive_array_) {
+                        VectorResultBuilder output(type(), rows.row_count());
+                        rows.ForEachSelected([&](size_t row) {
+                            ctx.Check();
+                            if (!handle_->IsValid(offset(row))) {
+                                output.SetNull(row);
+                                return;
+                            }
+                            const auto& view =
+                                *static_cast<const ArrayValueView*>(
+                                    handle_->AddressAt(offset(row)));
+                            output.Set<Array>(
+                                row,
+                                Array(view.output_data(),
+                                      view.type().array_element().nullable()));
+                            valid.SetSelected(row);
+                        });
+                        ctx.Check();
+                        return {std::move(output).Finish(rows),
+                                OwnedSelection::CopyOf(rows),
+                                std::move(valid)};
+                    }
                     auto owned = std::make_shared<std::vector<ArrayValue>>(
                         rows.row_count());
                     rows.ForEachSelected([&](size_t row) {
@@ -366,6 +395,7 @@ class GrowingColumnReader final : public PointColumnReader {
         return *column;
     }
 
+    const bool recursive_array_;
     std::shared_ptr<const GrowingReadHandle<T>> handle_;
 };
 }  // namespace milvus::segcore::reader

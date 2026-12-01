@@ -38,7 +38,7 @@ class PhyIterativeElementFilterNode : public Operator {
     PhyIterativeElementFilterNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::IterativeElementFilterNode>&
+        const std::shared_ptr<const ::milvus::plan::IterativeElementFilterNode>&
             element_filter_node);
 
     bool

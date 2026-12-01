@@ -111,7 +111,7 @@ MakeElementIndexColumn(const std::vector<int32_t>& element_indices) {
 PhyProjectNode::PhyProjectNode(
     int32_t operator_id,
     milvus::exec::DriverContext* ctx,
-    const std::shared_ptr<const plan::ProjectNode>& projectNode)
+    const std::shared_ptr<const ::milvus::plan::ProjectNode>& projectNode)
     : Operator(ctx,
                projectNode->output_type(),
                operator_id,

@@ -66,9 +66,11 @@ class ResultBuilder {
  public:
     ResultBuilder(DataType type,
                   SelectionView rows,
-                  bool recursive_array = false)
+                  bool recursive_array = false,
+                  bool flatten_array = false)
         : type_(type),
           recursive_array_(recursive_array),
+          flatten_array_(flatten_array),
           rows_(rows),
           valid_(rows.row_count(), false) {
     }
@@ -334,16 +336,26 @@ class ResultBuilder {
                 recursive_values_,
                 rows_,
                 SelectionView::FromBitmap(valid_));
-            return {std::move(values),
-                    OwnedSelection::CopyOf(rows_),
-                    OwnedSelection::OwnBitmap(std::move(valid_))};
-        }
-        if (projection == ReadProjection::ValuesAndValidity)
+        } else if (projection == ReadProjection::ValuesAndValidity)
             values = values_ ? std::move(*values_).Finish(rows_)
                              : (rows_.IsNone()
                                     ? ReadOnlyVectorView::Nulls(type_, rows_)
                                     : ReadOnlyVectorView::Segments(
                                           type_, rows_, parts_));
+        if (values && flatten_array_) {
+            VectorResultBuilder flat(DataType::ARRAY, rows_.row_count());
+            rows_.ForEachSelected([&](size_t row) {
+                if (!values->IsValid(row)) {
+                    flat.SetNull(row);
+                    return;
+                }
+                const auto& value = values->ArrayValueAt(row);
+                flat.Set<Array>(row,
+                                Array(value.output_data(),
+                                      value.type().array_element().nullable()));
+            });
+            values = std::move(flat).Finish(rows_);
+        }
         return {std::move(values),
                 OwnedSelection::CopyOf(rows_),
                 OwnedSelection::OwnBitmap(std::move(valid_))};
@@ -352,6 +364,7 @@ class ResultBuilder {
  private:
     DataType type_;
     bool recursive_array_;
+    bool flatten_array_;
     std::shared_ptr<std::vector<ArrayValue>> recursive_values_;
     SelectionView rows_;
     CustomBitset valid_;
@@ -376,11 +389,13 @@ ColumnReaderAdapter::ColumnReaderAdapter(
     std::shared_ptr<const ChunkedColumnInterface> column,
     DataType type,
     int64_t readable_rows,
-    bool recursive_array)
+    bool recursive_array,
+    bool flatten_array)
     : column_(std::move(column)),
       type_(type),
       readable_rows_(readable_rows),
       recursive_array_(recursive_array),
+      flatten_array_(flatten_array),
       range_session_(std::make_unique<RangeSession>()) {
     AssertInfo(column_ != nullptr && readable_rows >= 0 &&
                    static_cast<uint64_t>(readable_rows) <= column_->NumRows(),
@@ -400,7 +415,7 @@ ColumnReaderAdapter::ReadRange(const RangeRequest& request,
     auto rows = request.eval_rows.view();
     if (!rows.IsNone())
         context.Check();
-    ResultBuilder result(type_, rows, recursive_array_);
+    ResultBuilder result(type_, rows, recursive_array_, flatten_array_);
     if (rows.IsNone())
         return result.Finish(request.projection);
     context.Check();
@@ -485,7 +500,7 @@ ColumnReaderAdapter::Take(const TakeRequest& request,
     auto rows = request.eval_rows.view();
     if (!rows.IsNone())
         context.Check();
-    ResultBuilder result(type_, rows, recursive_array_);
+    ResultBuilder result(type_, rows, recursive_array_, flatten_array_);
     if (rows.IsNone())
         return result.Finish(request.projection);
     context.Check();
@@ -526,7 +541,8 @@ ColumnReaderAdapter::Take(const TakeRequest& request,
         AssertInfo(owned.size == static_cast<int64_t>(offsets.size()),
                    "owned Take shape mismatch");
         auto compact_rows = SelectionView::All(offsets.size());
-        ResultBuilder compact(type_, compact_rows, recursive_array_);
+        ResultBuilder compact(
+            type_, compact_rows, recursive_array_, flatten_array_);
         ScanBatch batch;
         batch.values = owned.values;
         batch.validity = owned.validity;

@@ -313,7 +313,7 @@ VectorValidity(DataType type,
                         dynamic_cast<const index::IVectorReader*>(owner.get());
                     AssertInfo(index, "missing prepared vector index");
                     if (index->HasValidData()) {
-                        AssertInfo(owner->Count() >= static_cast<size_t>(count),
+                        AssertInfo(index->LogicalCount() >= count,
                                    "vector validity does not cover query rows");
                         return [owner = std::move(owner), index](int64_t row,
                                                                  const auto&) {
@@ -447,6 +447,7 @@ MakeElementReaderBinding(BindColumnReader parents,
         raw.type = DataType::ARRAY;
         raw.element_type = dependency.type;
         raw.nullable = field.is_nullable();
+        raw.element_nullable = field.is_element_nullable();
         raw.needs_values = true;
         auto parent = parents(raw);
         if (!parent)
@@ -1232,7 +1233,11 @@ MakeSealedReaderBinding(
             dependency.type,
             active_count,
             dependency.type == DataType::ARRAY &&
-                dependency.element_type == DataType::ARRAY);
+                (dependency.element_type == DataType::ARRAY ||
+                 dependency.element_nullable),
+            dependency.type == DataType::ARRAY &&
+                dependency.element_type != DataType::ARRAY &&
+                dependency.element_nullable);
         if (dependency.type == DataType::GEOMETRY) {
             if (auto cache = snapshot->GetGeometryCache(field))
                 return std::make_shared<CachedGeometryReader>(std::move(reader),
@@ -1301,7 +1306,7 @@ MakeSegmentReaderBinding(
                     dynamic_cast<const index::IVectorReader*>(&pin.Reader());
                 if (vector && vector->HasValidData()) {
                     AssertInfo(
-                        pin.Reader().Count() >= active_count,
+                        vector->LogicalCount() >= active_count,
                         "growing vector validity does not cover query prefix");
                     auto owner =
                         std::make_shared<index::GrowingIndexSnapshotPin>(
@@ -1367,7 +1372,7 @@ MakeGrowingReaderBinding(const segcore::InsertRecordGrowing& record,
                 dynamic_cast<const segcore::ConcurrentVector<T>*>(column);
             AssertInfo(typed, "growing column physical type mismatch");
             return std::make_shared<segcore::reader::GrowingColumnReader<T>>(
-                *typed, dependency.type, active_count);
+                *typed, dependency.type, active_count, meta.is_nested_array());
         };
         switch (dependency.type) {
             case DataType::BOOL:
@@ -1393,7 +1398,7 @@ MakeGrowingReaderBinding(const segcore::InsertRecordGrowing& record,
             case DataType::JSON:
                 return bind.template operator()<Json>();
             case DataType::ARRAY:
-                if (meta.is_nested_array())
+                if (meta.is_native_list_array())
                     return bind.template operator()<ArrayValue>();
                 return bind.template operator()<Array>();
             case DataType::VECTOR_ARRAY:

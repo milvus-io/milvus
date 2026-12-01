@@ -111,6 +111,9 @@ BuildReaderIndex(
             params["nested"] = false;
         params[index::FIELD_ID] = 100;
         params["local_dir"] = TestRemotePath;
+        if (family == index::families::kHybrid &&
+            !params.contains("bitmap_cardinality_limit"))
+            params["bitmap_cardinality_limit"] = 1000;
         auto build_params = params;
         if (wrap)
             build_params["field_type"] = build_params["value_type"];

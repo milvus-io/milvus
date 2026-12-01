@@ -928,6 +928,8 @@ TEST(ScalarMigrationTest, GeometryFusionPreservesOrderNullsAndDistances) {
             0);
         EXPECT_EQ(
             FuseAdjacentGeometryPredicates(op, {near, other, valid}).size(), 3);
+        // This pair omits STIsValid: an empty geometry neither equals nor
+        // lies within the distance of the nonempty origin.
         auto logical = std::make_shared<expr::LogicalBinaryExpr>(
             op == LogicalOp::And ? expr::LogicalBinaryExpr::OpType::And
                                  : expr::LogicalBinaryExpr::OpType::Or,
@@ -954,7 +956,7 @@ TEST(ScalarMigrationTest, GeometryFusionPreservesOrderNullsAndDistances) {
         Expect(
             EvaluateColumn({logical}, column, SelectionView::All(5), true)[0],
             op == LogicalOp::And ? std::vector<int>{1, 0, 0, -1, 0}
-                                 : std::vector<int>{1, 1, 0, -1, 1});
+                                 : std::vector<int>{1, 1, 0, -1, 0});
     }
     auto bad = MakeGeometryPredicate(
         input,
@@ -993,7 +995,7 @@ TEST(ScalarMigrationTest, GeometryFusionPreservesOrderNullsAndDistances) {
     Expect(
         FuseAdjacentGeometryPredicates(LogicalOp::Or, {equal, near})[0]->Eval(
             SelectionView::All(5), ctx),
-        {1, 1, 0, -1, 1});
+        {1, 1, 0, -1, 0});
 }
 
 TEST(ScalarMigrationTest, PatternErrorsKeepCodesAndRespectShortCircuit) {

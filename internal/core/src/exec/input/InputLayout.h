@@ -40,6 +40,7 @@ struct InputDependency {
     bool needs_values = false;
     bool needs_validity = false;
     std::optional<ResultColumnId> result_column;
+    bool element_nullable = false;
 
     bool
     SameSource(const InputDependency& other) const {
@@ -50,14 +51,16 @@ struct InputDependency {
                         path,
                         element_level,
                         upstream_column,
-                        result_column) == std::tie(other.relation,
-                                                   other.field_id,
-                                                   other.type,
-                                                   other.element_type,
-                                                   other.path,
-                                                   other.element_level,
-                                                   other.upstream_column,
-                                                   other.result_column);
+                        result_column,
+                        element_nullable) == std::tie(other.relation,
+                                                      other.field_id,
+                                                      other.type,
+                                                      other.element_type,
+                                                      other.path,
+                                                      other.element_level,
+                                                      other.upstream_column,
+                                                      other.result_column,
+                                                      other.element_nullable);
     }
 };
 

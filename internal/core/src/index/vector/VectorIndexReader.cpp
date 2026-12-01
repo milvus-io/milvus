@@ -549,6 +549,20 @@ VectorIndexReader::HasValidData() const {
 }
 
 int64_t
+VectorIndexReader::LogicalCount() const {
+    if (IsGrowingGeneration())
+        return index_->logical_count_;
+    const auto& engine = *GetEngine();
+    const auto result = engine.native_index.LogicalCount();
+    if (!result.has_value()) {
+        ThrowInfo(KnowhereStatusToErrorCode(result.error()),
+                  "failed to read logical count: {}",
+                  result.what());
+    }
+    return static_cast<int64_t>(result.value());
+}
+
+int64_t
 VectorIndexReader::ValidCount() const {
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;

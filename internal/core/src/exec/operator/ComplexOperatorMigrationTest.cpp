@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include "segcore/reader/ReaderTestUtils.h"
+#include "segcore/reader/NativeArrayTestUtils.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include <chrono>
 #include <filesystem>
@@ -201,12 +202,13 @@ TEST(ComplexOperatorMigrationTest, RTreeCandidatesRefineAndPreserveNulls) {
     context.fieldDataMeta.field_schema.set_fieldid(field.get());
     context.fieldDataMeta.field_id = field.get();
     const bool geometry_valid[] = {true, true, true, true, false, true};
-    auto source = BuildTestScalarIndex<std::string>(
+    auto source = segcore::reader::BuildReaderIndex<std::string>(
         index::families::kRTree,
         wkb.size(),
         wkb.data(),
         geometry_valid,
-        {{"field_type", int(DataType::GEOMETRY)}});
+        {{"field_type", int(DataType::GEOMETRY)},
+         {"value_type", int(DataType::GEOMETRY)}});
     auto resource = source.index;
     segcore::LoadIndexInfo info;
     info.field_id = field.get();
@@ -340,16 +342,25 @@ TEST(ComplexOperatorMigrationTest, RecursiveArrayLengthAndMatch) {
         }
         leaf_type->set_leaf_type(static_cast<proto::schema::DataType>(leaf));
         leaf_type->set_nullable(false);
-        schema->AddField(FieldMeta(FieldName("items[values]"),
-                                   field,
-                                   DataType::ARRAY,
-                                   DataType::ARRAY,
-                                   true,
-                                   true,
-                                   std::nullopt,
-                                   std::string{},
-                                   LOCAL_FORMAT_RAW,
-                                   type));
+        auto make_field = [&] {
+            return FieldMeta(FieldName("items[values]"),
+                             field,
+                             DataType::ARRAY,
+                             DataType::ARRAY,
+                             true,
+                             true,
+                             std::nullopt,
+                             std::string{},
+                             LOCAL_FORMAT_RAW,
+                             type);
+        };
+        if (deeper) {
+            // FieldMeta and native-list storage support at most two ARRAY
+            // levels. An unsupported third level must fail before execution.
+            EXPECT_THROW(make_field(), SegcoreError);
+            continue;
+        }
+        schema->AddField(make_field());
         const std::vector<std::vector<std::vector<int>>> arrays{
             {}, {{1, 2}, {3}}, {{}, {4, 5}}, {{}}, {}, {{1, 2}, {1, 2}}};
         auto* col = data.raw_->add_fields_data();
@@ -363,31 +374,23 @@ TEST(ComplexOperatorMigrationTest, RecursiveArrayLengthAndMatch) {
             auto* row = rows->add_data();
             auto* children = row->mutable_array_data();
             children->set_element_type(
-                deeper ? proto::schema::Array
-                       : static_cast<proto::schema::DataType>(leaf));
+                static_cast<proto::schema::DataType>(leaf));
             for (size_t j = 0; j < arrays[i].size(); ++j) {
                 auto* element = children->add_data();
-                // Recursive ARRAY encodes NULL child arrays as DATA_NOT_SET.
-                if (i == 2 && j == 0)
-                    continue;
-                if (deeper)
-                    element->mutable_array_data()->set_element_type(
-                        static_cast<proto::schema::DataType>(leaf));
-                else if (leaf == DataType::INT64)
+                row->add_valid_data(!(i == 2 && j == 0));
+                // NULL children still carry a typed empty placeholder;
+                // the parent bitmap carries their validity.
+                if (leaf == DataType::INT64)
                     element->mutable_long_data();
                 else
                     element->mutable_string_data();
+                if (i == 2 && j == 0)
+                    continue;
                 for (int value : arrays[i][j]) {
-                    element->add_valid_data(true);
-                    auto* value_row =
-                        deeper ? element->mutable_array_data()->add_data()
-                               : element;
-                    if (deeper)
-                        value_row->add_valid_data(true);
                     if (leaf == DataType::INT64)
-                        value_row->mutable_long_data()->add_data(value);
+                        element->mutable_long_data()->add_data(value);
                     else
-                        value_row->mutable_string_data()->add_data(
+                        element->mutable_string_data()->add_data(
                             std::to_string(value));
                 }
             }
@@ -399,56 +402,7 @@ TEST(ComplexOperatorMigrationTest, RecursiveArrayLengthAndMatch) {
                         data.row_ids_.data(),
                         data.timestamps_.data(),
                         data.SharedRaw());
-        // Recursive ARRAY storage is V2/V3-only. Flush through the real V3
-        // writer instead of feeding it through the legacy V1 test loader.
-        const auto path =
-            (std::filesystem::temp_directory_path() /
-             ("scalar-recursive-array-" +
-              std::to_string(
-                  std::chrono::steady_clock::now().time_since_epoch().count())))
-                .string();
-        auto cleanup =
-            folly::makeGuard([&] { std::filesystem::remove_all(path); });
-        auto& config = segcore::SegcoreConfig::default_config();
-        const auto lazy = config.get_lazy_column_group_enabled();
-        config.set_lazy_column_group_enabled(false);
-        auto restore_lazy = folly::makeGuard(
-            [&] { config.set_lazy_column_group_enabled(lazy); });
-        auto flush_schema = schema->ToProto();
-        for (auto [id, name] : {std::pair{RowFieldID, "RowID"},
-                                std::pair{TimestampFieldID, "Timestamp"}}) {
-            auto* system = flush_schema.add_fields();
-            system->set_fieldid(id.get());
-            system->set_name(name);
-            system->set_data_type(proto::schema::Int64);
-        }
-        const auto schema_blob = flush_schema.SerializeAsString();
-        CFlushConfig flush_config{};
-        flush_config.segment_path = path.c_str();
-        flush_config.read_version = -1;
-        flush_config.retry_limit = 3;
-        flush_config.schema_blob = schema_blob.data();
-        flush_config.schema_length = schema_blob.size();
-        flush_config.schema_based_pattern = "0|1|100,101";
-        CFlushResult flush{};
-        auto free_flush = folly::makeGuard([&] { FreeFlushResult(&flush); });
-        auto status =
-            FlushGrowingSegmentData(growing.get(), 0, 6, &flush_config, &flush);
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
-        proto::segcore::SegmentLoadInfo load;
-        load.set_collectionid(1);
-        load.set_partitionid(2);
-        load.set_segmentid(3);
-        load.set_storageversion(STORAGE_V3);
-        load.set_num_of_rows(6);
-        load.set_manifest_path("{\"base_path\":\"" + path + "\",\"ver\":" +
-                               std::to_string(flush.committed_version) + "}");
-        load.set_insert_channel("scalar-recursive-array-test");
-        auto sealed = segcore::CreateSealedSegment(
-            Schema::ParseFrom(flush_schema), empty_index_meta, 3);
-        sealed->SetLoadInfo(load);
-        milvus::tracer::TraceContext trace;
-        sealed->Load(trace, nullptr);
+        auto sealed = segcore::reader::CreateReaderTestSealed(schema, data);
         expr::ColumnInfo outer(
             field, DataType::ARRAY, DataType::ARRAY, {}, true);
         auto root_length = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
@@ -501,12 +455,11 @@ TEST(ComplexOperatorMigrationTest, RecursiveArrayLengthAndMatch) {
                                "items", proto::plan::MatchExact, 2, length),
                            6,
                            {0, 0, 0, 0, -1, 1});
-            if (!deeper)
-                CheckExecution(segment,
-                               std::make_shared<expr::MatchExpr>(
-                                   "items", proto::plan::MatchAny, 1, contains),
-                               6,
-                               {0, 1, 0, 0, -1, 1});
+            CheckExecution(segment,
+                           std::make_shared<expr::MatchExpr>(
+                               "items", proto::plan::MatchAny, 1, contains),
+                           6,
+                           {0, 1, 0, 0, -1, 1});
         };
         check(*growing);
         check(*sealed);
@@ -1278,13 +1231,14 @@ TEST(ComplexOperatorMigrationTest, JsonBitwiseGrowingAndSealed) {
 
 TEST(ComplexOperatorMigrationTest,
      ElementCandidateAndFilterUseFixedElementDomain) {
-    for (bool sealed_mode : {false, true}) {
+    for (auto [sealed_mode, element_nullable] : {std::pair{false, true},
+                                                 std::pair{true, false},
+                                                 std::pair{true, true}}) {
         auto schema = std::make_shared<Schema>();
         auto pk = schema->AddDebugField("pk", DataType::INT64);
         schema->set_primary_field_id(pk);
-        // The existing sealed ArrayChunk format has no element null bitmap.
         auto field = schema->AddDebugArrayField(
-            "items[a]", DataType::INT64, true, !sealed_mode);
+            "items[a]", DataType::INT64, true, element_nullable);
         auto data = segcore::DataGen(schema, 6);
         const std::vector<std::vector<int64_t>> arrays{
             {}, {1, 5}, {8, 2}, {4}, {}, {7}};
@@ -1301,7 +1255,7 @@ TEST(ComplexOperatorMigrationTest,
                 array->mutable_long_data();
                 for (auto value : arrays[row]) {
                     array->mutable_long_data()->add_data(value);
-                    if (!sealed_mode)
+                    if (element_nullable)
                         array->add_valid_data(value != 8);
                 }
             }
@@ -1315,9 +1269,9 @@ TEST(ComplexOperatorMigrationTest,
                             data.timestamps_.data(),
                             data.SharedRaw());
         }
-        auto sealed = sealed_mode
-                          ? CreateSealedWithFieldDataLoaded(schema, data)
-                          : nullptr;
+        auto sealed =
+            sealed_mode ? segcore::reader::CreateReaderTestSealed(schema, data)
+                        : nullptr;
         auto* segment =
             sealed_mode
                 ? static_cast<segcore::SegmentInternalInterface*>(sealed.get())
@@ -1354,7 +1308,8 @@ TEST(ComplexOperatorMigrationTest,
         }
         FixedVector<int32_t> offsets{5, 1, 0, 5, 2, 4};
         auto matches = filter->Eval(offsets);
-        const bool expected[] = {true, true, false, true, sealed_mode, true};
+        const bool expected[] = {
+            true, true, false, true, !element_nullable, true};
         for (size_t i = 0; i < offsets.size(); ++i)
             EXPECT_EQ(matches[i], expected[i]);
         EXPECT_THROW(filter->Eval(FixedVector<int32_t>{6}), SegcoreError);
@@ -1367,7 +1322,7 @@ TEST(ComplexOperatorMigrationTest,
         ASSERT_TRUE(null_filter);
         auto nulls = null_filter->Eval(offsets);
         for (size_t i = 0; i < offsets.size(); ++i)
-            EXPECT_EQ(nulls[i], !sealed_mode && offsets[i] == 2);
+            EXPECT_EQ(nulls[i], element_nullable && offsets[i] == 2);
 
         auto task = Task::Create(
             "element-test", ::milvus::plan::PlanFragment(), 0, query);
@@ -1401,7 +1356,7 @@ TEST(ComplexOperatorMigrationTest,
         ASSERT_EQ(bits.size(), 6);
         for (int i = 0; i < 6; ++i)
             EXPECT_EQ(bits.ValueAt<bool>(i),
-                      !(i == 1 || i == 5 || (i == 2 && sealed_mode)));
+                      !(i == 1 || i == 5 || (i == 2 && !element_nullable)));
 
         class Candidates final : public VectorIterator {
          public:
@@ -1813,36 +1768,7 @@ TEST(ComplexOperatorMigrationTest, VectorArrayLengthGrowingAndSealed) {
                         data.row_ids_.data(),
                         data.timestamps_.data(),
                         data.SharedRaw());
-        // The current sealed chunk format has no per-element validity. Its
-        // fixture uses full payloads with all-valid elements; growing below
-        // separately verifies compact payloads with NULL elements.
-        for (auto& col : *data.raw_->mutable_fields_data()) {
-            if (col.field_id() != field.get())
-                continue;
-            auto* arrays = col.mutable_vectors()->mutable_vector_array();
-            for (int row = 0; row < arrays->data_size(); ++row) {
-                auto* vector = arrays->mutable_data(row);
-                vector->Clear();
-                vector->set_dim(16);
-                for (int i = 0; i < counts[row]; ++i)
-                    vector->add_valid_data(true);
-                const auto bytes =
-                    counts[row] * vector_bytes_per_element(element, 16);
-                if (element == DataType::VECTOR_FLOAT) {
-                    auto* values = vector->mutable_float_vector();
-                    for (int i = 0; i < counts[row] * 16; ++i)
-                        values->add_data(1.0f);
-                } else if (element == DataType::VECTOR_FLOAT16)
-                    vector->set_float16_vector(std::string(bytes, '\0'));
-                else if (element == DataType::VECTOR_BFLOAT16)
-                    vector->set_bfloat16_vector(std::string(bytes, '\0'));
-                else if (element == DataType::VECTOR_INT8)
-                    vector->set_int8_vector(std::string(bytes, '\0'));
-                else
-                    vector->set_binary_vector(std::string(bytes, '\0'));
-            }
-        }
-        auto sealed = CreateSealedWithFieldDataLoaded(schema, data);
+        auto sealed = segcore::reader::CreateReaderTestSealed(schema, data);
         expr::ColumnInfo column(
             field, DataType::VECTOR_ARRAY, element, {}, true);
         auto length = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
@@ -1886,19 +1812,14 @@ TEST(ComplexOperatorMigrationTest, VectorArrayLengthGrowingAndSealed) {
             reader.reset();
             const auto& array = detached.VectorArrayAt(0);
             EXPECT_EQ(array.length(), 3);
-            EXPECT_EQ(array.physical_length(),
-                      segment->type() == SegmentType::Growing ? 2 : 3);
+            EXPECT_EQ(array.physical_length(), 2);
             EXPECT_EQ(array.dim(), 16);
             EXPECT_EQ(array.get_element_type(), element);
             auto payload = array.output_data();
-            if (segment->type() == SegmentType::Growing) {
-                ASSERT_EQ(payload.valid_data_size(), 3);
-                EXPECT_TRUE(payload.valid_data(0));
-                EXPECT_FALSE(payload.valid_data(1));
-                EXPECT_TRUE(payload.valid_data(2));
-            } else {
-                EXPECT_EQ(payload.valid_data_size(), 0);
-            }
+            ASSERT_EQ(payload.valid_data_size(), 3);
+            EXPECT_TRUE(payload.valid_data(0));
+            EXPECT_FALSE(payload.valid_data(1));
+            EXPECT_TRUE(payload.valid_data(2));
         }
         auto is_null = std::make_shared<expr::NullExpr>(
             column, proto::plan::NullExpr_NullOp_IsNull);
@@ -1926,7 +1847,14 @@ TEST(ComplexOperatorMigrationTest, VectorArrayLengthGrowingAndSealed) {
         EXPECT_EQ(views[2].length(), 2);
         EXPECT_EQ(views[3].length(), 3);
         EXPECT_FALSE(owned.validity[1]);
-        EXPECT_EQ(views[0].output_data().valid_data_size(), 0);
+        for (int i : {0, 2, 3}) {
+            auto payload = views[i].output_data();
+            ASSERT_EQ(payload.valid_data_size(), views[i].length());
+            for (int element = 0; element < payload.valid_data_size();
+                 ++element)
+                EXPECT_EQ(payload.valid_data(element), element != 1);
+            EXPECT_EQ(views[i].physical_length(), views[i].length() - 1);
+        }
 
         InputDependency prefix_dependency;
         prefix_dependency.field_id = field.get();
@@ -1977,6 +1905,7 @@ TEST(ComplexOperatorMigrationTest,
         for (size_t row = 0; row < rows.size(); ++row) {
             col.mutable_scalars()->add_valid_data(row != 4);
             auto* array = arrays->add_data();
+            array->mutable_long_data();
             for (int value : rows[row]) {
                 array->mutable_long_data()->add_data(value);
                 array->add_valid_data(value != 99);
@@ -1987,28 +1916,33 @@ TEST(ComplexOperatorMigrationTest,
     growing->PreInsert(6);
     growing->Insert(
         0, 6, data.row_ids_.data(), data.timestamps_.data(), data.SharedRaw());
-    expr::ColumnInfo field(id, DataType::ARRAY, DataType::INT64, {}, true);
-    auto element = field;
-    element.nested_path_ = {"1"};
-    auto equal = std::make_shared<expr::UnaryRangeFilterExpr>(
-        element, proto::plan::Equal, Int(99));
-    CheckExecution(*growing, equal, 6, {-1, -1, -1, -1, -1, 0});
-    auto contains = std::make_shared<expr::TermFilterExpr>(
-        field, std::vector<proto::plan::GenericValue>{Int(99)}, true);
-    CheckExecution(*growing, contains, 6, {0, 0, 0, 0, -1, 0});
-    auto all = std::make_shared<expr::JsonContainsExpr>(
-        field,
-        proto::plan::JSONContainsExpr_JSONOp_ContainsAll,
-        true,
-        std::vector<proto::plan::GenericValue>{Int(1), Int(99)});
-    CheckExecution(*growing, all, 6, {0, 0, 0, 0, -1, 0});
-    auto length = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
-        field,
-        proto::plan::GreaterEqual,
-        proto::plan::ArrayLength,
-        Int(2),
-        Int(0));
-    CheckExecution(*growing, length, 6, {0, 1, 1, 0, -1, 1});
+    auto sealed = segcore::reader::CreateReaderTestSealed(schema, data);
+    for (auto* segment :
+         {static_cast<segcore::SegmentInternalInterface*>(growing.get()),
+          static_cast<segcore::SegmentInternalInterface*>(sealed.get())}) {
+        expr::ColumnInfo field(id, DataType::ARRAY, DataType::INT64, {}, true);
+        auto element = field;
+        element.nested_path_ = {"1"};
+        auto equal = std::make_shared<expr::UnaryRangeFilterExpr>(
+            element, proto::plan::Equal, Int(99));
+        CheckExecution(*segment, equal, 6, {-1, -1, -1, -1, -1, 0});
+        auto contains = std::make_shared<expr::TermFilterExpr>(
+            field, std::vector<proto::plan::GenericValue>{Int(99)}, true);
+        CheckExecution(*segment, contains, 6, {0, 0, 0, 0, -1, 0});
+        auto all = std::make_shared<expr::JsonContainsExpr>(
+            field,
+            proto::plan::JSONContainsExpr_JSONOp_ContainsAll,
+            true,
+            std::vector<proto::plan::GenericValue>{Int(1), Int(99)});
+        CheckExecution(*segment, all, 6, {0, 0, 0, 0, -1, 0});
+        auto length = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            field,
+            proto::plan::GreaterEqual,
+            proto::plan::ArrayLength,
+            Int(2),
+            Int(0));
+        CheckExecution(*segment, length, 6, {0, 1, 1, 0, -1, 1});
+    }
 }
 
 TEST(ComplexOperatorMigrationTest, JsonArithmeticErrorsStayLazyAndKeepCodes) {
@@ -2563,11 +2497,7 @@ TEST(ComplexOperatorMigrationTest, MatchAllQuantifiersGrowingAndSealed) {
         for (size_t row = 0; row < values.size(); ++row) {
             col.mutable_scalars()->add_valid_data(row != 4);
             auto* array = arrays->add_data();
-            if (row == 4) {
-                // A row-NULL placeholder must not be decoded as a nullable
-                // element array: its element bitmap is intentionally absent.
-                array->mutable_long_data()->add_data(999);
-            }
+            array->mutable_long_data();
             for (size_t i = 0; i < values[row].size(); ++i) {
                 array->mutable_long_data()->add_data(values[row][i]);
                 array->add_valid_data(!(row == 2 || (row == 1 && i == 1)));
@@ -2578,9 +2508,14 @@ TEST(ComplexOperatorMigrationTest, MatchAllQuantifiersGrowingAndSealed) {
     growing->PreInsert(6);
     growing->Insert(
         0, 6, data.row_ids_.data(), data.timestamps_.data(), data.SharedRaw());
-    // The legacy sealed ArrayChunk layout has no element-validity bitmap.
-    // Exercise its supported representation separately; Growing above and the
-    // kernel tests retain the nullable-element cases, including all-NULL rows.
+    // The legacy expression engine rejects element-nullable sealed arrays.
+    // Compare its supported all-valid representation, while the original
+    // growing segment below retains the nullable-element truth table.
+    auto plain_schema = std::make_shared<Schema>();
+    auto plain_pk = plain_schema->AddDebugField("pk", DataType::INT64);
+    plain_schema->set_primary_field_id(plain_pk);
+    plain_schema->AddDebugArrayField("items[anchor]", DataType::INT64, true);
+    plain_schema->AddDebugArrayField("items[value]", DataType::INT64, true);
     for (auto& col : *data.raw_->mutable_fields_data()) {
         if (col.field_id() != field.get() && col.field_id() != anchor.get())
             continue;
@@ -2588,17 +2523,10 @@ TEST(ComplexOperatorMigrationTest, MatchAllQuantifiersGrowingAndSealed) {
              *col.mutable_scalars()->mutable_array_data()->mutable_data())
             row.clear_valid_data();
     }
-    auto sealed = CreateSealedWithFieldDataLoaded(schema, data);
-    for (auto& col : *data.raw_->mutable_fields_data()) {
-        if (col.field_id() != field.get() && col.field_id() != anchor.get())
-            continue;
-        for (auto& row :
-             *col.mutable_scalars()->mutable_array_data()->mutable_data())
-            for (int i = 0; i < row.long_data().data_size(); ++i)
-                row.add_valid_data(true);
-    }
+    data.schema_ = plain_schema;
+    auto sealed = CreateSealedWithFieldDataLoaded(plain_schema, data);
     auto plain_growing =
-        segcore::CreateGrowingSegment(schema, empty_index_meta);
+        segcore::CreateGrowingSegment(plain_schema, empty_index_meta);
     plain_growing->PreInsert(6);
     plain_growing->Insert(
         0, 6, data.row_ids_.data(), data.timestamps_.data(), data.SharedRaw());
@@ -2662,7 +2590,7 @@ TEST(ComplexOperatorMigrationTest, MatchAllQuantifiersGrowingAndSealed) {
         std::make_shared<expr::AlwaysTrueExpr>());
     // Constant children still need the schema anchor for NULL/empty rows.
     auto compiled = plan::CompileExpressions(
-        {constant}, plan::CompileOptions{"", {}, {}, false, schema});
+        {constant}, plan::CompileOptions{"", {}, {}, false, plain_schema});
     ASSERT_TRUE(compiled.supported());
     auto execution = FilterBitsExecution::TryCreate(
         constant,
@@ -2671,7 +2599,7 @@ TEST(ComplexOperatorMigrationTest, MatchAllQuantifiersGrowingAndSealed) {
         6,
         2,
         std::make_shared<segcore::reader::ReadContext>(),
-        schema);
+        plain_schema);
     ASSERT_TRUE(execution);
     auto output = execution->GetOutput();
     auto excluded = ReadOnlyVectorView::CopyOf(output->child(0));
@@ -2759,17 +2687,25 @@ TEST(ComplexOperatorMigrationTest, MmapArrayReaderDetachesNullablePayloads) {
     auto manager = storage::MmapManager::GetInstance().GetMmapChunkManager();
     auto descriptor = manager->Register();
     auto column =
-        std::make_unique<segcore::ConcurrentVector<Array>>(2, descriptor);
+        std::make_unique<segcore::ConcurrentVector<ArrayValue>>(2, descriptor);
     proto::schema::ScalarField proto;
     for (int i = 0; i < 70; ++i) {
         proto.mutable_string_data()->add_data(i == 0 ? "first" : "x");
         proto.add_valid_data(i != 1 && i != 64 && i != 69);
     }
-    std::vector<Array> arrays{Array(proto, true), Array{}, Array(proto, true)};
+    proto::schema::TypeSchema type;
+    type.mutable_array_element()->set_leaf_type(proto::schema::VarChar);
+    type.mutable_array_element()->set_nullable(true);
+    proto::schema::ScalarField empty;
+    empty.mutable_string_data();
+    std::vector<ArrayValue> arrays{ArrayValue(proto, type),
+                                   ArrayValue(empty, type),
+                                   ArrayValue(proto, type)};
     column->set_data_raw(0, arrays.data(), 3);
     arrays.clear();
-    auto reader = std::make_unique<segcore::reader::GrowingColumnReader<Array>>(
-        *column, DataType::ARRAY, 3);
+    auto reader =
+        std::make_unique<segcore::reader::GrowingColumnReader<ArrayValue>>(
+            *column, DataType::ARRAY, 3, false);
     column.reset();
     descriptor.reset();
     auto selected = OwnedSelection::FromIndices(4, {0, 2, 3});

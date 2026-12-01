@@ -50,7 +50,7 @@ EvaluatePredicate(const ReadOnlyVectorView& input,
 
 template <typename Test>
 ExprPtr
-Predicate(ExprPtr input, Test test, bool null_is_false = false) {
+ScalarPredicate(ExprPtr input, Test test, bool null_is_false = false) {
     return MakeCall(DataType::BOOL,
                     {std::move(input)},
                     [test = std::move(test), null_is_false](
@@ -246,7 +246,7 @@ class StringMatchExpr final : public Expr {
 
 template <typename T>
 T
-Value(const ReadOnlyVectorView& values, size_t row) {
+ScalarValueAt(const ReadOnlyVectorView& values, size_t row) {
     if constexpr (std::is_same_v<T, std::string>)
         return std::string(values.StringViewAt(row));
     else
@@ -261,7 +261,7 @@ Term(ExprPtr input, const ReadOnlyVectorView& constants) {
         values.reserve(constants.size());
         for (size_t i = 0; i < constants.size(); ++i) {
             AssertInfo(constants.IsValid(i), "unresolved NULL term constant");
-            const auto value = Value<T>(constants, i);
+            const auto value = ScalarValueAt<T>(constants, i);
             if constexpr (std::is_floating_point_v<T>) {
                 // NaN cannot equal an IN term and cannot participate in sorting.
                 if (std::isnan(value))
@@ -372,7 +372,7 @@ Term(ExprPtr input, const ReadOnlyVectorView& constants) {
     std::unordered_set<T> terms;
     for (size_t i = 0; i < constants.size(); ++i) {
         AssertInfo(constants.IsValid(i), "unresolved NULL term constant");
-        terms.insert(Value<T>(constants, i));
+        terms.insert(ScalarValueAt<T>(constants, i));
     }
     if constexpr (std::is_arithmetic_v<T>) {
         return PrimitivePredicate<T>(std::move(input),
@@ -380,10 +380,10 @@ Term(ExprPtr input, const ReadOnlyVectorView& constants) {
                                          return terms.count(value) != 0;
                                      });
     }
-    return Predicate(
+    return ScalarPredicate(
         std::move(input),
         [terms = std::move(terms)](const auto& values, size_t row) {
-            return terms.count(Value<T>(values, row)) != 0;
+            return terms.count(ScalarValueAt<T>(values, row)) != 0;
         });
 }
 }  // namespace

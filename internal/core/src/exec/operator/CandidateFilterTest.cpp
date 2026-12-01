@@ -33,6 +33,7 @@
 #include "exec/operator/FilterBitsExecution.h"
 #include "exec/plan/ExprCompiler.h"
 #include "segcore/reader/ReaderTestUtils.h"
+#include "segcore/reader/NativeArrayTestUtils.h"
 #include "index/scalar/json/JsonValueProjection.h"
 
 namespace milvus::exec {
@@ -227,6 +228,8 @@ CheckArrayIndex(DataType element,
         else
             rows[row].mutable_int_data();
         for (int v : values[row]) {
+            if (element_nullable)
+                rows[row].add_valid_data(true);
             if (element == DataType::BOOL)
                 rows[row].mutable_bool_data()->add_data(v % 2);
             else if (element == DataType::VARCHAR)
@@ -255,11 +258,11 @@ CheckArrayIndex(DataType element,
             *scalars->mutable_array_data()->add_data() = rows[i];
         }
     }
-    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto segment = CreateReaderTestSealed(schema, data);
     auto field_data =
         storage::CreateFieldData(DataType::ARRAY, DataType::NONE, nullable);
     std::vector<Array> arrays;
-    for (const auto& row : rows) arrays.emplace_back(row);
+    for (const auto& row : rows) arrays.emplace_back(row, element_nullable);
     const uint8_t validity = 0b00110110;
     if (nullable)
         field_data->FillFieldData(arrays.data(), &validity, count, 0);
@@ -299,7 +302,7 @@ CheckArrayIndex(DataType element,
             views.emplace_back(const_cast<char*>(array.data()),
                                array.length(),
                                array.byte_size(),
-                               array.get_element_type(),
+                               element,
                                array.get_offsets_data());
         return BuildReaderIndex(family,
                                 views.size(),
@@ -838,6 +841,7 @@ class JsonCandidateTest : public ::testing::Test {
             valid.data(),
             {{"field_type", int(DataType::JSON)},
              {"value_type", int(cast.ToMilvusDataType())},
+             {"index_type", backend},
              {JSON_PATH, path},
              {JSON_CAST_TYPE, cast_type}},
             [&](storage::ArtifactPtr artifact) {
@@ -1088,8 +1092,8 @@ TEST_F(JsonCandidateTest, BoostCapiStringPathWithoutRawJson) {
         {true, true, true, false, false, false, false, false, true, true});
 }
 
-TEST_F(JsonCandidateTest, SortedBoolPathWithoutRawJson) {
-    LoadPath<bool>("/flag", "BOOL", "STL_SORT");
+TEST_F(JsonCandidateTest, BitmapBoolPathWithoutRawJson) {
+    LoadPath<bool>("/flag", "BOOL", "BITMAP");
     proto::plan::GenericValue lower, upper;
     lower.set_bool_val(false);
     upper.set_bool_val(true);

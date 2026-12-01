@@ -577,6 +577,9 @@ class Compiler {
         dependency.path = column.nested_path_;
         dependency.element_level = column.element_level_;
         dependency.nullable = column.nullable_;
+        if (column.data_type_ == DataType::ARRAY && options_.schema)
+            dependency.element_nullable =
+                (*options_.schema)[column.field_id_].is_element_nullable();
         dependency.needs_values = values;
         dependency.needs_validity = true;
         const auto found = options_.upstream_columns.find(dependency.field_id);

@@ -25,10 +25,11 @@ namespace exec {
 
 class PhyRandomSampleNode : public Operator {
  public:
-    PhyRandomSampleNode(int32_t operator_id,
-                        DriverContext* ctx,
-                        const std::shared_ptr<const plan::RandomSampleNode>&
-                            random_sample_node);
+    PhyRandomSampleNode(
+        int32_t operator_id,
+        DriverContext* ctx,
+        const std::shared_ptr<const ::milvus::plan::RandomSampleNode>&
+            random_sample_node);
 
     bool
     IsFilter() const override {

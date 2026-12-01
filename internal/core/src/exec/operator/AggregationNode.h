@@ -35,7 +35,7 @@ class PhyAggregationNode : public Operator {
     PhyAggregationNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::AggregationNode>& node);
+        const std::shared_ptr<const ::milvus::plan::AggregationNode>& node);
 
     bool
     NeedInput() const override {
@@ -80,7 +80,7 @@ class PhyAggregationNode : public Operator {
  private:
     RowVectorPtr output_;
     std::unique_ptr<GroupingSet> grouping_set_;
-    std::shared_ptr<const plan::AggregationNode> aggregationNode_;
+    std::shared_ptr<const ::milvus::plan::AggregationNode> aggregationNode_;
     const bool isGlobal_;
 
     // Count the number of input rows. It is reset on partial aggregation output

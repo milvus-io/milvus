@@ -52,7 +52,7 @@ const double DOC_HIT_RATIO_THRESHOLD_LOW = 0.002;
 PhyElementFilterBitsNode::PhyElementFilterBitsNode(
     int32_t operator_id,
     DriverContext* driverctx,
-    const std::shared_ptr<const plan::ElementFilterBitsNode>&
+    const std::shared_ptr<const ::milvus::plan::ElementFilterBitsNode>&
         element_filter_bits_node)
     : Operator(driverctx,
                element_filter_bits_node->output_type(),

@@ -35,7 +35,7 @@ class PhyElementFilterBitsNode : public Operator {
     PhyElementFilterBitsNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::ElementFilterBitsNode>&
+        const std::shared_ptr<const ::milvus::plan::ElementFilterBitsNode>&
             element_filter_bits_node);
 
     bool

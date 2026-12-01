@@ -34,7 +34,8 @@ class ColumnReaderAdapter final : public ColumnReader {
     ColumnReaderAdapter(std::shared_ptr<const ChunkedColumnInterface> column,
                         DataType type,
                         int64_t readable_rows,
-                        bool recursive_array = false);
+                        bool recursive_array = false,
+                        bool flatten_array = false);
     ~ColumnReaderAdapter() override;
 
     DataType
@@ -55,6 +56,7 @@ class ColumnReaderAdapter final : public ColumnReader {
     DataType type_;
     int64_t readable_rows_;
     bool recursive_array_;
+    bool flatten_array_;
     struct RangeSession;
     std::unique_ptr<RangeSession> range_session_;
 };

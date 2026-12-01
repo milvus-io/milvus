@@ -44,7 +44,8 @@ class PhyVectorSearchNode : public Operator {
     PhyVectorSearchNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::VectorSearchNode>& search_node);
+        const std::shared_ptr<const ::milvus::plan::VectorSearchNode>&
+            search_node);
 
     bool
     IsFilter() const override {

@@ -46,7 +46,7 @@ namespace exec {
 PhyIterativeElementFilterNode::PhyIterativeElementFilterNode(
     int32_t operator_id,
     DriverContext* driverctx,
-    const std::shared_ptr<const plan::IterativeElementFilterNode>&
+    const std::shared_ptr<const ::milvus::plan::IterativeElementFilterNode>&
         element_filter_node)
     : Operator(driverctx,
                element_filter_node->output_type(),

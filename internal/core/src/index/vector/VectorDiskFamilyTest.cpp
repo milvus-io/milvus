@@ -1334,6 +1334,7 @@ TEST(VectorDiskFamilyTest, NullableRowsPreserveTrailingNullsAfterLoad) {
                     dynamic_cast<const IVectorReader*>(opened.base.get());
                 ASSERT_NE(reader, nullptr);
                 EXPECT_TRUE(reader->HasValidData());
+                EXPECT_EQ(reader->LogicalCount(), rows);
                 EXPECT_EQ(reader->ValidCount(), all_null ? 0 : kRows);
                 for (int64_t row = 0; row < rows; ++row) {
                     EXPECT_EQ(reader->IsRowValid(row), valid[row]);
