@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
+from statistics import median
 from threading import Barrier
+from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
@@ -23,13 +25,19 @@ from pymilvus import AnnSearchRequest, MilvusException, RRFRanker
 
 
 @pytest.mark.tags(CaseLabel.L1)
-@pytest.mark.parametrize("request_type", ["HybridSearch", "Query", "Search"], ids=["hybrid", "query", "ivf-flat"])
-def test_cancel_dql_on_configured_endpoint(management_clients, request_type):
-    # T02 covers HybridSearch and Query. T13 covers the IVF_FLAT Search path.
+@pytest.mark.parametrize(
+    ("request_type", "index_type"),
+    [
+        pytest.param("HybridSearch", "FLAT", id="hybrid"),
+        pytest.param("Query", "FLAT", id="query"),
+        pytest.param("Search", "FLAT", id="flat"),
+        pytest.param("Search", "IVF_FLAT", id="ivf-flat"),
+    ],
+)
+def test_cancel_dql_on_configured_endpoint(management_clients, request_type, index_type):
     app, operator = management_clients
     collection = f"running_requests_dql_{uuid4().hex}"
     fields = ("vector", "vector_b") if request_type == "HybridSearch" else ("vector",)
-    index_type = "IVF_FLAT" if request_type == "Search" else "FLAT"
     query_limit = 12_000
     reason = f"dql-{uuid4().hex}"
     target_expr, control_expr = (f"id < {2 * query_limit} and id % 2 == {parity}" for parity in (0, 1))
@@ -64,7 +72,7 @@ def test_cancel_dql_on_configured_endpoint(management_clients, request_type):
                 anns_field="vector",
                 filter=expr,
                 limit=TOPK,
-                search_params={"metric_type": "L2", "params": {"nprobe": 128}},
+                search_params={"metric_type": "L2", "params": {"nprobe": 128} if index_type == "IVF_FLAT" else {}},
                 timeout=90,
             )
 
@@ -156,3 +164,22 @@ def test_invalid_nq_and_placeholders_do_not_leave_registered_requests(management
             if message:
                 assert message in status.reason.lower(), (name, status)
             assert not management_records(operator, collection_name=collection), (name, status)
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_query_observation_window_calibration(management_clients):
+    app, _ = management_clients
+    collection = f"rr_query_calibrate_{uuid4().hex}"
+    limit = 12_000
+    timings = []
+    with search_collection(app, collection):
+        for _ in range(3):
+            start = perf_counter()
+            rows = app.query(
+                collection, filter=f"id < {2 * limit} and id % 2 == 0",
+                output_fields=["id", "vector"], limit=limit, timeout=90,
+            )
+            timings.append(perf_counter() - start)
+            assert sorted(row["id"] for row in rows) == list(range(0, 2 * limit, 2))
+            assert all(len(row["vector"]) == DIM and all(map(isfinite, row["vector"])) for row in rows)
+    print(f"returned_rows={limit} client_rpc_seconds={timings} median={median(timings):.3f}")
