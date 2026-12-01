@@ -349,6 +349,15 @@ func (s *adaptiveTestService) QueryOnView(ctx context.Context, node qviews.WorkN
 	return s.query(ctx, node, req)
 }
 
+func adaptiveTestColumnRead(payload uint64) *viewpb.PlannedColumnRead {
+	const fieldID int64 = 100
+	return &viewpb.PlannedColumnRead{
+		FieldIds: []int64{fieldID},
+		Nq:       1,
+		Columns:  &viewpb.FieldLogicalBytes{PayloadBytes: map[int64]uint64{fieldID: payload}},
+	}
+}
+
 func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 	for _, empty := range []bool{true, false} {
 		t.Run(map[bool]string{true: "empty", false: "rows"}[empty], func(t *testing.T) {
@@ -370,6 +379,9 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 				response := adaptiveTestPlan(shard)
 				response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
 				response.Plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
+				response.Usage = &viewpb.PlannedQueryUsage{
+					Reads: []*viewpb.PlannedColumnRead{adaptiveTestColumnRead(uint64(shard.ReplicaID) * 10)},
+				}
 				return response, nil
 			}}
 			service := &adaptiveTestService{query: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -389,10 +401,13 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			}}
 			client := adaptiveTestClient(planner, service)
 			collector := newLegacyQueryCollector()
-			plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100}, MVCC: fixed, Reducer: collector})
+			plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: true}, MVCC: fixed, Reducer: collector})
 			require.NoError(t, err)
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 			require.True(t, proto.Equal(fixed, plan.Mvcc))
+			usage, err := queryPlanReadUsage(*plan, nil, false)
+			require.NoError(t, err)
+			require.EqualValues(t, 20, usage.GetDataBytes())
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {
 				client.selection.mu.Lock()
@@ -436,6 +451,11 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 		response := twoStageResponse(shard)
 		response.Plan.WorkNodes = response.Plan.WorkNodes[:1]
 		response.Plan.Mvcc.TransformingTimetick = uint64(shard.ReplicaID * 100)
+		replica := uint64(shard.ReplicaID)
+		response.Usage = &viewpb.PlannedQueryUsage{
+			Reads:      []*viewpb.PlannedColumnRead{adaptiveTestColumnRead(replica * 10)},
+			FilterOnly: adaptiveTestColumnRead(replica * 3),
+		}
 		return response, nil
 	}}
 	service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -461,9 +481,12 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 	defer tune.UnPatch()
 	client := adaptiveTestClient(planner, service)
 	collector := newLegacySearchCollector()
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100, Topk: 5}, Reducer: collector})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100, Topk: 5, CollectSearchReadUsage: true}, Reducer: collector})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.ShardID.ReplicaID)
+	usage, err := searchPlanReadUsage(*plan)
+	require.NoError(t, err)
+	require.EqualValues(t, 26, usage.GetDataBytes())
 	once.Do(func() { close(release) })
 	require.Eventually(t, func() bool {
 		client.selection.mu.Lock()

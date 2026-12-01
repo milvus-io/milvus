@@ -911,8 +911,13 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	shardID := qviews.FromProtoShardID(plan.ShardId)
 	workNodes := workNodesFromPlan(plan)
 	retained := &ShardPlan{
-		ShardID: shardID, Version: plan.Version, Mvcc: plan.GetMvcc(),
-		WorkNodes: workNodes, Selections: plan.GetWorkNodes(), ExecutionSummary: response.GetExecutionSummary(),
+		ShardID:          shardID,
+		Version:          plan.Version,
+		Mvcc:             plan.GetMvcc(),
+		WorkNodes:        workNodes,
+		Selections:       plan.GetWorkNodes(),
+		ExecutionSummary: response.GetExecutionSummary(),
+		Usage:            response.GetUsage(),
 	}
 	if params.beforeDispatch != nil {
 		err = params.beforeDispatch(ctx, response, shardID)
