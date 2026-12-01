@@ -21,7 +21,9 @@ type RecoverySnapshot struct {
 	VChannels          map[string]*streamingpb.VChannelMeta
 	SegmentAssignments map[int64]*streamingpb.SegmentAssignmentMeta
 	Checkpoint         *WALCheckpoint
-	TxnBuffer          *utility.TxnBuffer
+	// TxnTombstones contains bounded successful Commit results observed in startup replay.
+	TxnTombstones *utility.TxnTombstones
+	TxnBuffer     *utility.TxnBuffer
 	// Used during WAL alteration process
 	AlterWALInfo *AlterWALInfo
 	// SalvageCheckpoint captures the replicate checkpoint at force-promote time.
