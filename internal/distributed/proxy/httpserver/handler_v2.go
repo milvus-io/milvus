@@ -4218,10 +4218,17 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 
 func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
-	response, err := h.getImportProgress(ctx, c, &internalpb.GetImportProgressRequest{DbName: dbName, JobID: jobIDGetter.GetJobID()})
+	req := &internalpb.GetImportProgressRequest{DbName: dbName, JobID: jobIDGetter.GetJobID()}
+	c.Set(ContextRequest, req)
+
+	resp, err := h.wrapperProxy(ctx, c, req, false, true, "/milvus.proto.milvus.MilvusService/GetImportProgress", func(reqCtx context.Context, req any) (interface{}, error) {
+		return h.proxy.GetImportProgress(reqCtx, req.(*internalpb.GetImportProgressRequest))
+	})
 	if err != nil {
-		return response, err
+		writeImportJobError(c, err)
+		return nil, err
 	}
+	response := resp.(*internalpb.GetImportProgressResponse)
 
 	returnData := make(map[string]interface{})
 	returnData["jobId"] = jobIDGetter.GetJobID()
@@ -4260,32 +4267,12 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 	return response, nil
 }
 
-func (h *HandlersV2) getImportProgress(ctx context.Context, c *gin.Context, req *internalpb.GetImportProgressRequest) (*internalpb.GetImportProgressResponse, error) {
-	c.Set(ContextRequest, req)
-
-	resp, err := h.wrapperProxy(ctx, c, req, false, true, "/milvus.proto.milvus.MilvusService/GetImportProgress", func(reqCtx context.Context, req any) (interface{}, error) {
-		return h.proxy.GetImportProgress(reqCtx, req.(*internalpb.GetImportProgressRequest))
-	})
-	if err != nil {
-		httpStatus := http.StatusOK
-		if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
-			httpStatus = http.StatusForbidden
-		}
-		HTTPAbortReturn(c, httpStatus, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
+func writeImportJobError(c *gin.Context, err error) {
+	httpStatus := http.StatusOK
+	if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
+		httpStatus = http.StatusForbidden
 	}
-	return resp.(*internalpb.GetImportProgressResponse), nil
-}
-
-func (h *HandlersV2) checkImportJobAuth(ctx context.Context, c *gin.Context, dbName string, jobID string) error {
-	if !h.checkAuth {
-		return nil
-	}
-
-	_, err := h.getImportProgress(ctx, c, &internalpb.GetImportProgressRequest{
-		DbName: dbName, JobID: jobID, RequireLiveCollection: true,
-	})
-	return err
+	HTTPAbortReturn(c, httpStatus, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 }
 
 func (h *HandlersV2) restoreExternalSnapshot(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -4468,7 +4455,7 @@ func (h *HandlersV2) refreshExternalCollection(ctx context.Context, c *gin.Conte
 	return resp, err
 }
 
-func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
+func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq any, _ string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
 	jobID, err := strconv.ParseInt(jobIDGetter.GetJobID(), 10, 64)
 	if err != nil {
@@ -4476,10 +4463,6 @@ func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(paramErr), HTTPReturnMessage: paramErr.Error()})
 		return nil, paramErr
 	}
-	if err := h.checkImportJobAuth(ctx, c, dbName, jobIDGetter.GetJobID()); err != nil {
-		return nil, err
-	}
-	ctx = c.Request.Context()
 	req := &datapb.CommitImportRequest{
 		Base:  commonpbutil.NewMsgBase(),
 		JobId: jobID,
@@ -4487,15 +4470,17 @@ func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq
 	c.Set(ContextRequest, req)
 	// Internal DataCoord-only RPC; not exposed on MilvusService. Use the real
 	// proto package in the trace/metric label so it reflects the actual method.
-	resp, err := h.wrapperProxy(ctx, c, req, false, false,
+	resp, err := h.wrapperProxy(ctx, c, req, false, true,
 		"/milvus.proto.data.DataCoord/CommitImport",
 		func(reqCtx context.Context, req any) (interface{}, error) {
 			return h.proxy.CommitImport(reqCtx, req.(*datapb.CommitImportRequest))
 		})
-	if err == nil {
-		HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	if err != nil {
+		writeImportJobError(c, err)
+		return resp, err
 	}
-	return resp, err
+	HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	return resp, nil
 }
 
 func (h *HandlersV2) getRefreshExternalCollectionProgress(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -4515,7 +4500,7 @@ func (h *HandlersV2) getRefreshExternalCollectionProgress(ctx context.Context, c
 	return resp, err
 }
 
-func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
+func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq any, _ string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
 	jobID, err := strconv.ParseInt(jobIDGetter.GetJobID(), 10, 64)
 	if err != nil {
@@ -4523,25 +4508,23 @@ func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq 
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(paramErr), HTTPReturnMessage: paramErr.Error()})
 		return nil, paramErr
 	}
-	if err := h.checkImportJobAuth(ctx, c, dbName, jobIDGetter.GetJobID()); err != nil {
-		return nil, err
-	}
-	ctx = c.Request.Context()
 	req := &datapb.AbortImportRequest{
 		Base:  commonpbutil.NewMsgBase(),
 		JobId: jobID,
 	}
 	c.Set(ContextRequest, req)
 	// Internal DataCoord-only RPC; not exposed on MilvusService.
-	resp, err := h.wrapperProxy(ctx, c, req, false, false,
+	resp, err := h.wrapperProxy(ctx, c, req, false, true,
 		"/milvus.proto.data.DataCoord/AbortImport",
 		func(reqCtx context.Context, req any) (interface{}, error) {
 			return h.proxy.AbortImport(reqCtx, req.(*datapb.AbortImportRequest))
 		})
-	if err == nil {
-		HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	if err != nil {
+		writeImportJobError(c, err)
+		return resp, err
 	}
-	return resp, err
+	HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	return resp, nil
 }
 
 func (h *HandlersV2) listRefreshExternalCollectionJobs(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
