@@ -77,15 +77,20 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
     }
     auto plugin = PluginLoader::GetInstance().getCipherPlugin();
     AssertInfo(plugin != nullptr, "cipher plugin not found");
+    if (has_keyset_ && context->ez_id != bound_ez_id_) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "file encryption zone {} does not match bound keyset zone {}",
+                  context->ez_id,
+                  bound_ez_id_);
+    }
     auto decryptor =
-        (has_keyset_ && context->ez_id == bound_ez_id_)
-            ? plugin->GetDecryptorForKeyset(context->ez_id,
-                                            context->collection_id,
-                                            bound_keyset_,
-                                            std::string(context->key))
-            : plugin->GetDecryptor(context->ez_id,
-                                   context->collection_id,
-                                   std::string(context->key));
+        has_keyset_ ? plugin->GetDecryptorForKeyset(context->ez_id,
+                                                    context->collection_id,
+                                                    bound_keyset_,
+                                                    std::string(context->key))
+                    : plugin->GetDecryptor(context->ez_id,
+                                           context->collection_id,
+                                           std::string(context->key));
     if (!decryptor) {
         ThrowInfo(ErrorCode::Unsupported,
                   "cipher plugin returned no decryptor");
