@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -198,26 +199,34 @@ func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
 	require.NoError(t, err)
 	opener := adaptImplsToOpener(backend, nil)
 	defer opener.Close()
-	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
-	require.NoError(t, err)
+	opt := &wal.OpenOption{Channel: channel}
+	// A read-only backend can reject Open until the writer creates the log.
+	// The checkpoint must decide whether cold activation is needed before any such call.
+	openBackend := mockey.Mock(mockey.GetMethod(backend, "Open")).Return(nil, context.DeadlineExceeded).Build()
+	defer openBackend.UnPatch()
 	for _, magic := range []int64{0, utility.RecoveryMagicStreamingInitialized, 99, utility.RecoveryMagicRecoveryStorageV2} {
 		if magic != 0 {
 			cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: magic}).IntoProto()
 			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
 		}
-		if magic == utility.RecoveryMagicRecoveryStorageV2 {
-			break
-		}
-		_, err = opener.(*openerAdaptorImpl).openReadReplica(ctx, raw)
-		if magic == 99 {
+		_, err = opener.Open(ctx, opt)
+		switch magic {
+		case utility.RecoveryMagicRecoveryStorageV2:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.False(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
+			require.Equal(t, 1, openBackend.Times())
+		case 99:
 			require.ErrorIs(t, err, merr.ErrDataIntegrity)
-		} else {
+			require.False(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
+			require.Zero(t, openBackend.Times())
+		default:
 			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.True(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
+			require.Zero(t, openBackend.Times())
 		}
-		raw, err = backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
-		require.NoError(t, err)
 	}
-	instance, err := opener.(*openerAdaptorImpl).openReadReplica(ctx, raw)
+	openBackend.UnPatch()
+	instance, err := opener.Open(ctx, opt)
 	require.NoError(t, err)
 	defer instance.Close()
 	ro := instance.(*roWALAdaptorImpl)
