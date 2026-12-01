@@ -13,26 +13,29 @@ type ViewOwner interface {
 // ViewConfig contains dependencies shared by segment views owned by one
 // vchannel module.
 type ViewConfig struct {
-	Lifecycle  Lifecycle
-	PackWriter PackWriter
-	Runtime    moduleapi.Runtime
-	Owner      ViewOwner
+	MaterializedView bool
+	Lifecycle        Lifecycle
+	PackWriter       PackWriter
+	Runtime          moduleapi.Runtime
+	Owner            ViewOwner
 }
 
 type runtimeConfig struct {
-	lifecycle   Lifecycle
-	packWriter  PackWriter
-	runtime     moduleapi.Runtime
-	flushPolicy flushPolicy
-	owner       ViewOwner
+	materializedView bool
+	lifecycle        Lifecycle
+	packWriter       PackWriter
+	runtime          moduleapi.Runtime
+	flushPolicy      flushPolicy
+	owner            ViewOwner
 }
 
 func runtimeConfigFromViewConfig(config ViewConfig) runtimeConfig {
 	return runtimeConfig{
-		lifecycle:  config.Lifecycle,
-		packWriter: config.PackWriter,
-		runtime:    config.Runtime,
-		owner:      config.Owner,
+		lifecycle:        config.Lifecycle,
+		packWriter:       config.PackWriter,
+		runtime:          config.Runtime,
+		owner:            config.Owner,
+		materializedView: config.MaterializedView,
 	}
 }
 

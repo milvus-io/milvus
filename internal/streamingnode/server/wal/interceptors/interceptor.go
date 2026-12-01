@@ -96,8 +96,9 @@ type MessageRowLock interface {
 type InterceptorBuildParam struct {
 	// TimeTickSyncMu orders complete Sync operations before the PChannel append lock.
 	TimeTickSyncMu         sync.Mutex
-	Context                context.Context // WAL-open context for bounded startup recovery; optional in tests.
-	WriterDone             <-chan struct{} // Closed when the writer seals or shuts down.
+	Context                context.Context     // WAL-open context for bounded startup recovery; optional in tests.
+	WriterDone             <-chan struct{}     // Closed when the writer seals or shuts down.
+	MaterializedViewSource func(string) string // Maps a target WAL channel to the source which admits its writes.
 	ChannelInfo            types.PChannelInfo
 	WAL                    *syncutil.Future[wal.WAL]    // The wal final object, can be used after interceptor is ready.
 	LastTimeTickMessage    message.ImmutableMessage     // The last time tick message in wal.
@@ -182,3 +183,8 @@ type InterceptorWithGracefulClose interface {
 	// The interceptor can do some operations before the wal rejects all incoming append operations.
 	GracefulClose()
 }
+
+// WaitForWALResource requests a retry after the inner append guards unwind.
+type WaitForWALResource struct{ Ready <-chan struct{} }
+
+func (*WaitForWALResource) Error() string { return "waiting for WAL resource" }

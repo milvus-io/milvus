@@ -8,6 +8,7 @@ import "data_coord.proto";
 import "internal.proto";
 import "view.proto";
 import "messages.proto";
+import "materialized_view.proto";
 import "common.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -870,6 +871,7 @@ message VChannelMeta {
     uint64 create_collection_time_tick = 7;
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
+    materialized_view.ShardState materialized_view = 9; // Bound materialized view input for this target shard.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.
