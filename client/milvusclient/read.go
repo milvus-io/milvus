@@ -205,11 +205,11 @@ func idDataLen(ids *schemapb.IDs) (int, bool) {
 	if ids == nil {
 		return 0, false
 	}
-	if intIds := ids.GetIntId(); intIds != nil && intIds.GetData() != nil {
-		return len(intIds.GetData()), true
+	if intIDs := ids.GetIntId(); intIDs != nil && intIDs.GetData() != nil {
+		return len(intIDs.GetData()), true
 	}
-	if strIds := ids.GetStrId(); strIds != nil && strIds.GetData() != nil {
-		return len(strIds.GetData()), true
+	if strIDs := ids.GetStrId(); strIDs != nil && strIDs.GetData() != nil {
+		return len(strIDs.GetData()), true
 	}
 	return 0, false
 }
