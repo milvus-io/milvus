@@ -282,6 +282,9 @@ class FileWriter {
     void* aligned_buf_{nullptr};
     size_t capacity_{0};
     size_t offset_{0};
+    // set when a write or truncate failed: the file's contents are no longer
+    // what the caller wrote, so Finish() must not report success
+    bool write_failed_{false};
 
     // for global configuration
     static WriteMode
