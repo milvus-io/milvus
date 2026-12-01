@@ -259,27 +259,41 @@ TEST_F(CPackedImportTest, EncryptedReaderRequiresImportCipher) {
     EXPECT_EQ(reader, nullptr);
 }
 
-TEST_F(CPackedImportTest, DecryptsStatelessWithBoundKeysetAndFallsBack) {
+TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
     auto cipher = std::make_shared<StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
-    CPluginContext source{17, 0, "c291cmNl"};
     auto bound_key = std::make_shared<StrictMock<ParquetFileKey>>();
-    auto fallback_key = std::make_shared<StrictMock<ParquetFileKey>>();
     EXPECT_CALL(*cipher, GetDecryptorForKeyset(17, 23, "c291cmNl", "wrapped"))
-        .WillOnce(Return(bound_key));
-    EXPECT_CALL(*bound_key, GetKey()).WillOnce(Return("bound-file-key"));
-    EXPECT_CALL(*cipher, GetDecryptor(18, 23, "wrapped"))
-        .WillOnce(Return(fallback_key));
-    EXPECT_CALL(*fallback_key, GetKey()).WillOnce(Return("fallback-file-key"));
+        .Times(2)
+        .WillRepeatedly(Return(bound_key));
+    EXPECT_CALL(*bound_key, GetKey())
+        .Times(2)
+        .WillRepeatedly(Return("bound-file-key"));
+    EXPECT_CALL(*cipher, GetDecryptor(testing::_, testing::_, testing::_))
+        .Times(0);
 
-    auto properties = milvus::storage::GetReaderProperties(&source);
-    auto retriever = properties.file_decryption_properties()->key_retriever();
-    EXPECT_EQ(retriever->GetKey(
-                  milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
-              "bound-file-key");
-    EXPECT_EQ(retriever->GetKey(
-                  milvus::storage::EncodeKeyMetadata(18, 23, "wrapped")),
-              "fallback-file-key");
+    // Backup import binds only the source zone (collection 0); snapshot copies
+    // can bind the target collection. Both decrypt using the file's collection 23.
+    for (int64_t reader_collection : {0, 45}) {
+        CPluginContext reader_context{17, reader_collection, "c291cmNl"};
+        auto properties = milvus::storage::GetReaderProperties(&reader_context);
+        auto retriever =
+            properties.file_decryption_properties()->key_retriever();
+        EXPECT_EQ(retriever->GetKey(
+                      milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
+                  "bound-file-key");
+        try {
+            retriever->GetKey(
+                milvus::storage::EncodeKeyMetadata(18, 23, "wrapped"));
+            FAIL() << "bound reader accepted a mismatched encryption zone";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::InvalidParameter);
+            EXPECT_THAT(error.what(),
+                        testing::HasSubstr("file encryption zone 18 does not "
+                                           "match bound keyset zone 17"));
+        }
+    }
 }
 
 TEST_F(CPackedImportTest, EncryptedWriterRequiresCipherAndKeyset) {
@@ -384,6 +398,24 @@ TEST_F(CPackedImportTest, ReadsSourceFooterAndWritesWithTargetKeyset) {
         .WillRepeatedly(Return(source_key));
     ASSERT_NO_FATAL_FAILURE(ReadImport(source_path, &import_source, 11));
 
+    // Same-zone snapshot copies may bind a different collection than the footer.
+    CPluginContext snapshot_reader{17, 45, "c291cmNl"};
+    ASSERT_NO_FATAL_FAILURE(ReadImport(source_path, &snapshot_reader, 11));
+
+    CPluginContext wrong_zone{29, 45, "b3RoZXI="};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+    CPackedReader rejected_reader = nullptr;
+    auto status = NewPackedReader(&source_path,
+                                  1,
+                                  &c_schema,
+                                  buffer_size,
+                                  &rejected_reader,
+                                  &wrong_zone);
+    EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+    EXPECT_FALSE(CheckStatus(status));
+    EXPECT_EQ(rejected_reader, nullptr);
+
+    // Only an unbound reader may use the ordinary decryptor.
     EXPECT_CALL(*cipher, GetDecryptor(17, 23, source_edek))
         .Times(AtLeast(1))
         .WillRepeatedly(Return(source_key));

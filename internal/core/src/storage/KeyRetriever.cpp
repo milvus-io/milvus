@@ -39,14 +39,19 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
     AssertInfo(plugin != nullptr, "cipher plugin not found");
     auto context = DecodeKeyMetadata(key_metadata);
     AssertInfo(context != nullptr, "invalid encryption metadata");
+    if (has_keyset_ && context->ez_id != bound_ez_id_) {
+        ThrowInfo(InvalidParameter,
+                  "file encryption zone {} does not match bound keyset zone {}",
+                  context->ez_id,
+                  bound_ez_id_);
+    }
     auto decryptor =
-        (has_keyset_ && context->ez_id == bound_ez_id_)
-            ? plugin->GetDecryptorForKeyset(context->ez_id,
-                                            context->collection_id,
-                                            bound_keyset_,
-                                            std::string(context->key))
-            : plugin->GetDecryptor(
-                  context->ez_id, context->collection_id, context->key);
+        has_keyset_ ? plugin->GetDecryptorForKeyset(context->ez_id,
+                                                   context->collection_id,
+                                                   bound_keyset_,
+                                                   std::string(context->key))
+                    : plugin->GetDecryptor(
+                          context->ez_id, context->collection_id, context->key);
     AssertInfo(decryptor != nullptr, "cipher plugin returned no decryptor");
     return decryptor->GetKey();
 }

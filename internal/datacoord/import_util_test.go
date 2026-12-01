@@ -1780,36 +1780,124 @@ func TestImportDispatchAssembleErrorHandling(t *testing.T) {
 func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
 	cases := []struct {
 		name          string
-		dataTs        uint64
 		allocErr      error
+		wantErr       error
 		wantRetryable bool
 	}{
-		{"AllocTimestamp untyped error", 0, errors.New("tso rpc failed"), true},
-		{"AllocTimestamp deadline exceeded", 0, context.DeadlineExceeded, true},
-		{"AllocN untyped error", 100, errors.New("alloc id rpc failed"), true},
-		{"AllocN parameter invalid", 100, merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), false},
+		{"untyped error", errors.New("allocator rpc failed"), merr.ErrServiceUnavailable, true},
+		{"canceled", merr.Wrap(context.Canceled, "allocation canceled"), context.Canceled, false},
+		{"deadline exceeded", merr.Wrap(context.DeadlineExceeded, "allocation timed out"), context.DeadlineExceeded, false},
+		{"service internal", merr.WrapErrServiceInternalMsg("allocator invariant failed"), merr.ErrServiceInternal, false},
+		{"parameter invalid", merr.WrapErrParameterInvalidMsg("invalid allocation count"), merr.ErrParameterInvalid, false},
+		{"import system failure", merr.Wrap(merr.ErrImportSysFailed, "allocation failed"), merr.ErrImportSysFailed, false},
+		{"service not ready", merr.Wrap(merr.ErrServiceNotReady, "allocator not ready"), merr.ErrServiceNotReady, true},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			job := &importJob{ImportJob: &datapb.ImportJob{
-				JobID: 1, CollectionID: 7, DataTs: tc.dataTs, Schema: &schemapb.CollectionSchema{},
-			}}
-			im := NewMockImportMeta(t)
-			im.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
-			imp := &importTask{importMeta: im}
-			imp.task.Store(&datapb.ImportTaskV2{JobID: 1, CollectionID: 7})
-			alloc := allocator.NewMockAllocator(t)
-			if tc.dataTs == 0 {
-				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.allocErr).Once()
-			} else {
-				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocErr).Once()
-			}
+	for _, operation := range []string{"AllocTimestamp", "AllocN"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					job := &importJob{ImportJob: &datapb.ImportJob{
+						JobID: 1, CollectionID: 7, DataTs: 100, Schema: &schemapb.CollectionSchema{},
+					}}
+					im := NewMockImportMeta(t)
+					im.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
+					imp := &importTask{importMeta: im}
+					imp.task.Store(&datapb.ImportTaskV2{JobID: 1, CollectionID: 7})
+					alloc := allocator.NewMockAllocator(t)
+					wantContext := "allocate import auto IDs"
+					if operation == "AllocTimestamp" {
+						job.DataTs = 0
+						wantContext = "allocate import timestamp"
+						alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.allocErr).Once()
+					} else {
+						alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocErr).Once()
+					}
 
-			req, err := AssembleImportRequest(imp, job, nil, alloc)
-			require.Nil(t, req)
-			require.ErrorIs(t, err, tc.allocErr)
-			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+					req, err := AssembleImportRequest(imp, job, nil, alloc)
+					require.Error(t, err)
+					require.Nil(t, req)
+					require.ErrorIs(t, err, tc.allocErr)
+					require.ErrorIs(t, err, tc.wantErr)
+					require.Equal(t, merr.Code(tc.wantErr), merr.Code(err))
+					require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+					require.Equal(t, merr.IsCanceledOrTimeout(tc.allocErr), merr.IsCanceledOrTimeout(err))
+					require.Contains(t, err.Error(), wantContext)
+				})
+			}
+		})
+	}
+}
+
+func TestImportDispatchAllocErrorHandling(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		allocErr  error
+		wantRetry bool
+	}{
+		{"service internal", merr.WrapErrServiceInternalMsg("allocator invariant failed"), false},
+		{"parameter invalid", merr.WrapErrParameterInvalidMsg("invalid allocation count"), false},
+		{"import system failure", merr.Wrap(merr.ErrImportSysFailed, "allocation failed"), false},
+		{"canceled", merr.Wrap(context.Canceled, "allocation canceled"), true},
+		{"deadline exceeded", merr.Wrap(context.DeadlineExceeded, "allocation timed out"), true},
+		{"untyped error", errors.New("allocator rpc failed"), true},
+		{"service not ready", merr.Wrap(merr.ErrServiceNotReady, "allocator not ready"), true},
+	}
+	for _, operation := range []string{"AllocTimestamp", "AllocN"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					alloc := allocator.NewMockAllocator(t)
+					dataTs := uint64(100)
+					if operation == "AllocTimestamp" {
+						dataTs = 0
+						alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.allocErr).Once()
+					} else {
+						alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocErr).Once()
+					}
+					task, im, catalog := newDispatchTestTask(t, internalpb.ImportJobState_Importing,
+						&schemapb.CollectionSchema{}, nil, dataTs, alloc)
+					initialNodeID := task.GetNodeID()
+					cluster := session.NewMockCluster(t)
+					if !tc.wantRetry {
+						catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+					}
+
+					task.CreateTaskOnWorker(10, cluster)
+					cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
+					require.Equal(t, initialNodeID, task.GetNodeID())
+					if !tc.wantRetry {
+						job := im.GetJob(ctx, 1)
+						require.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
+						require.Contains(t, job.GetReason(), tc.allocErr.Error())
+						require.Zero(t, task.GetTaskVersion())
+
+						// Later scheduler ticks must not allocate again or dispatch the failed job.
+						task.CreateTaskOnWorker(11, cluster)
+						require.Zero(t, task.GetTaskVersion())
+						require.Equal(t, initialNodeID, task.GetNodeID())
+						cluster.AssertNotCalled(t, "CreateImport", mock.Anything, mock.Anything, mock.Anything)
+						return
+					}
+
+					require.Equal(t, internalpb.ImportJobState_Importing, im.GetJob(ctx, 1).GetState())
+					require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+					require.Equal(t, int64(1), task.GetTaskVersion())
+					catalog.AssertNotCalled(t, "SaveImportJob", mock.Anything, mock.Anything)
+
+					if operation == "AllocTimestamp" {
+						alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Once()
+					}
+					alloc.EXPECT().AllocN(mock.Anything).Return(int64(10000), int64(20000), nil).Once()
+					cluster.EXPECT().CreateImport(int64(11), mock.Anything, mock.Anything).Return(nil).Once()
+					catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
+					task.CreateTaskOnWorker(11, cluster)
+					require.Equal(t, internalpb.ImportJobState_Importing, im.GetJob(ctx, 1).GetState())
+					require.Equal(t, datapb.ImportTaskStateV2_InProgress, task.GetState())
+					require.Equal(t, int64(11), task.GetNodeID())
+				})
+			}
 		})
 	}
 }
