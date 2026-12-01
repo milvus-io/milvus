@@ -36,6 +36,8 @@ For VChannel replica discovery from StreamingNode, see
 For node-side Phase 1 planning and Phase 2 execution, see
 [Query Plan Node-Side Design](query/query_plan.md) and
 [Query Execution Node-Side Design](query/query_execution.md).
+The [SQScheduler design](query/sq_scheduler.md) covers Phase 2 RPC admission,
+segment concurrency, queue budgets, Search batching and pinned-read lifetime on both workers.
 
 1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using the highest Up QueryView matching the request schema:
    - Includes MVCC
