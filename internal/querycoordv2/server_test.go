@@ -44,6 +44,7 @@ import (
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/mocks"
+	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
@@ -175,7 +176,7 @@ func (suite *ServerSuite) SetupTest() {
 		suite.Require().NoError(err)
 		ok := suite.waitNodeUp(suite.nodes[i], 5*time.Second)
 		suite.Require().True(ok)
-		suite.server.meta.HandleNodeUp(suite.ctx, suite.nodes[i].ID)
+		suite.Require().NoError(suite.server.meta.SetNodeSuspended(suite.ctx, suite.nodes[i].ID, false))
 		suite.expectLoadAndReleasePartitions(suite.nodes[i])
 	}
 
@@ -588,8 +589,6 @@ func TestRewatchNodes(t *testing.T) {
 	server.meta = &meta.Meta{
 		ResourceManager: meta.NewResourceManager(nil, nil),
 	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
 
 	// Act: Call rewatchNodes
 	err := server.rewatchNodes(sessions)
@@ -630,8 +629,6 @@ func TestRewatchNodesWithEmptySessions(t *testing.T) {
 	server.meta = &meta.Meta{
 		ResourceManager: meta.NewResourceManager(nil, nil),
 	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
 
 	// Act: Call rewatchNodes with empty sessions
 	err := server.rewatchNodes(nil)
@@ -699,9 +696,6 @@ func TestHandleNodeDownMetricsCleanup(t *testing.T) {
 
 	mockInvalidateSystemInfoMetrics := mockey.Mock((*metricsinfo.MetricsCacheManager).InvalidateSystemInfoMetrics).Return().Build()
 	defer mockInvalidateSystemInfoMetrics.UnPatch()
-
-	mockResourceManagerHandleNodeDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).Return(nil).Build()
-	defer mockResourceManagerHandleNodeDown.UnPatch()
 
 	// Act: Call handleNodeDown which should clean up metrics
 	server.handleNodeDown(nodeID)
@@ -1091,7 +1085,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 			mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
 				events = append(events, fmt.Sprintf("up:%d", node))
 			}).Build()
-			mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
 
 			sessions := map[string]*sessionutil.Session{
 				"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
@@ -1103,7 +1096,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 			err := server.rewatchNodes(sessions)
 			mockDown.UnPatch()
 			mockUp.UnPatch()
-			mockCheckRG.UnPatch()
 
 			assert.NoError(t, err)
 			assert.Nil(t, server.nodeMgr.Get(10))
@@ -1131,8 +1123,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 			upCalled = append(upCalled, node)
 		}).Build()
 		defer mockUp.UnPatch()
-		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-		defer mockCheckRG.UnPatch()
 
 		sessions := map[string]*sessionutil.Session{
 			"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
@@ -1155,8 +1145,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 
 		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
 		defer mockUp.UnPatch()
-		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-		defer mockCheckRG.UnPatch()
 
 		sessions := map[string]*sessionutil.Session{
 			"querynode-10": createTestSession(10, "", false),
@@ -1192,12 +1180,16 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 		qviewsRuntime:       &qviewsRuntime{},
 	}
 
+	observer := observers.NewResourceObserver(rm)
+	observer.Start()
+	t.Cleanup(observer.Stop)
+
 	// Register initial node 10 into rg1.
 	server.handleSessionEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionAddEvent,
 		Session:   createTestSession(10, "10.0.0.1:21123", false),
 	})
-	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(10))
+	require.Eventually(t, func() bool { return rm.GetResourceGroupByNodeID(10) == "rg1" }, 5*time.Second, 10*time.Millisecond)
 
 	// Restarted node 20 comes up at the exact same address before node 10's lease expires.
 	server.handleSessionEvent(&sessionutil.SessionEvent{
@@ -1206,15 +1198,15 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 	})
 	assert.Nil(t, nodeMgr.Get(10))
 	assert.NotNil(t, nodeMgr.Get(20))
-	assert.Empty(t, rm.GetResourceGroupByNodeID(10), "stale node 10 should be unassigned from rg1 immediately")
-	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20), "restarted node 20 should take node 10's slot in rg1 immediately")
+	require.Eventually(t, func() bool { return rm.GetResourceGroupByNodeID(20) == "rg1" }, 5*time.Second, 10*time.Millisecond)
+	assert.Empty(t, rm.GetResourceGroupByNodeID(10))
 
 	// Delayed SessionDelEvent for node 10 must not trigger HandleNodeDown again.
 	downCalls := 0
-	mockRMDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).To(func(_ *meta.ResourceManager, _ context.Context, _ int64) {
+	mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, _ int64) {
 		downCalls++
 	}).Build()
-	defer mockRMDown.UnPatch()
+	defer mockDown.UnPatch()
 
 	server.handleSessionEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionDelEvent,
@@ -1280,6 +1272,7 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 	assert.Nil(t, nodeMgr.Get(10), "stale node 10 should not enter nodeMgr")
 	assert.NotNil(t, nodeMgr.Get(20), "newer node 20 should be added to nodeMgr")
 
+	require.NoError(t, rm.ReconcileNodes(ctx)) // Start-up pass after the session snapshot.
 	rg := rm.GetResourceGroup(ctx, "rg_filtered")
 	assert.NotContains(t, rg.GetAllNodes(), int64(10), "stale node 10 must be evicted from rg_filtered physical nodes")
 	assert.Empty(t, rm.GetResourceGroupByNodeID(10))
@@ -1288,10 +1281,10 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 
 	// Delayed SessionDelEvent for node 10 must be a clean no-op.
 	downCalls := 0
-	mockRMDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).To(func(_ *meta.ResourceManager, _ context.Context, _ int64) {
+	mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, _ int64) {
 		downCalls++
 	}).Build()
-	defer mockRMDown.UnPatch()
+	defer mockDown.UnPatch()
 
 	server.handleSessionEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionDelEvent,

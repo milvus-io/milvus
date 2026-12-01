@@ -25,41 +25,70 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ResourceObserver is used to observe resource group status.
 // Recover resource group into expected configuration.
 type ResourceObserver struct {
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	meta   *meta.Meta
+	ctx      context.Context
+	requests chan membershipRequest
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	manager  *meta.ResourceManager
 
 	startOnce sync.Once
 	stopOnce  sync.Once
 }
 
-func NewResourceObserver(meta *meta.Meta) *ResourceObserver {
+type membershipRequest struct {
+	node    int64
+	suspend bool
+	done    chan error
+}
+
+// SetNodeSuspended waits for the observer to persist this operator's request.
+// Once accepted, the observer finishes the write even if the client disconnects.
+func (ob *ResourceObserver) SetNodeSuspended(ctx context.Context, node int64, suspend bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	request := membershipRequest{node: node, suspend: suspend, done: make(chan error, 1)}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ob.ctx.Done():
+		return merr.WrapErrServiceUnavailableMsg("resource observer stopped")
+	case ob.requests <- request:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-request.done:
+		return err
+	}
+}
+
+func NewResourceObserver(manager *meta.ResourceManager) *ResourceObserver {
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // Stop owns cancellation.
 	return &ResourceObserver{
-		meta: meta,
+		ctx:      ctx,
+		cancel:   cancel,
+		requests: make(chan membershipRequest),
+		manager:  manager,
 	}
 }
 
 func (ob *ResourceObserver) Start() {
 	ob.startOnce.Do(func() {
-		ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // cancel is stored and called in Stop()
-		ob.cancel = cancel
-
 		ob.wg.Add(1)
-		go ob.schedule(ctx)
+		go ob.schedule(ob.ctx)
 	})
 }
 
 func (ob *ResourceObserver) Stop() {
 	ob.stopOnce.Do(func() {
-		if ob.cancel != nil {
-			ob.cancel()
-		}
+		ob.cancel()
 		ob.wg.Wait()
 	})
 }
@@ -68,38 +97,32 @@ func (ob *ResourceObserver) schedule(ctx context.Context) {
 	defer ob.wg.Done()
 	mlog.Info(ctx, "Start check resource group loop")
 
-	listener := ob.meta.ListenResourceGroupChanged(ctx)
+	listener := ob.manager.ListenResourceGroupChanged(ctx)
 	for {
-		ob.waitRGChangedOrTimeout(ctx, listener)
-		// stop if the context is canceled.
-		if ctx.Err() != nil {
-			mlog.Info(ctx, "Close resource group observer")
+		select {
+		case <-ctx.Done():
 			return
+		case req := <-ob.requests:
+			req.done <- ob.manager.SetNodeSuspended(ctx, req.node, req.suspend)
+		case <-listener.WaitChan():
+		case <-time.After(params.Params.QueryCoordCfg.CheckResourceGroupInterval.GetAsDuration(time.Second)):
 		}
-
-		// do check once.
-		ob.checkAndRecoverResourceGroup(ctx)
+		if ctx.Err() == nil {
+			ob.checkAndRecoverResourceGroup(ctx)
+		}
 	}
 }
 
-func (ob *ResourceObserver) waitRGChangedOrTimeout(ctx context.Context, listener *syncutil.VersionedListener) {
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, params.Params.QueryCoordCfg.CheckResourceGroupInterval.GetAsDuration(time.Second))
-	defer cancel()
-	listener.Wait(ctxWithTimeout)
-}
-
 func (ob *ResourceObserver) checkAndRecoverResourceGroup(ctx context.Context) {
-	manager := ob.meta.ResourceManager
+	manager := ob.manager
+	if err := manager.ReconcileNodes(ctx); err != nil {
+		mlog.Warn(ctx, "failed to reconcile resource group membership", mlog.Err(err))
+		return
+	}
 	rgNames := manager.ListResourceGroups(ctx)
 	enableRGAutoRecover := params.Params.QueryCoordCfg.EnableRGAutoRecover.GetAsBool()
 
 	mlog.Debug(ctx, "start to check resource group", mlog.Bool("enableRGAutoRecover", enableRGAutoRecover), mlog.Int("resourceGroupNum", len(rgNames)))
-
-	// Check if there is any incoming node.
-	if manager.CheckIncomingNodeNum(ctx) > 0 {
-		mlog.Info(ctx, "new incoming node is ready to be assigned...", mlog.Int("incomingNodeNum", manager.CheckIncomingNodeNum(ctx)))
-		manager.AssignPendingIncomingNode(ctx)
-	}
 
 	mlog.Debug(ctx, "recover resource groups...")
 	// Recover all resource group into expected configuration.
@@ -108,10 +131,6 @@ func (ob *ResourceObserver) checkAndRecoverResourceGroup(ctx context.Context) {
 	// QN assignment stability during scale-up.
 	sort.Strings(rgNames)
 	for _, rgName := range rgNames {
-		if err := manager.ReconcileNodeRemovals(ctx, rgName); err != nil {
-			mlog.Warn(ctx, "failed to reconcile node removals", mlog.String("rgName", rgName), mlog.Err(err))
-			continue
-		}
 		if err := manager.MeetRequirement(ctx, rgName); err != nil {
 			mlog.Info(ctx, "found resource group need to be recovered",
 				mlog.String("rgName", rgName),

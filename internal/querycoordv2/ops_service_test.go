@@ -197,6 +197,10 @@ func (suite *OpsServiceSuite) TestCheckQueryNodeDistributionDeprecated() {
 }
 
 func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
+	suite.server.resourceObserver = observers.NewResourceObserver(suite.meta.ResourceManager)
+	suite.server.resourceObserver.Start()
+	defer suite.server.resourceObserver.Stop()
+
 	// test server unhealthy
 	suite.server.UpdateStateCode(commonpb.StateCode_Abnormal)
 	ctx := context.Background()
@@ -228,7 +232,7 @@ func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.meta.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.meta.SetNodeSuspended(ctx, 1, false))
 	nodes, err := suite.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
 	suite.NoError(err)
 	suite.Contains(nodes, int64(1))
