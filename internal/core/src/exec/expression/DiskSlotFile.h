@@ -145,7 +145,8 @@ class DiskSlotFile {
         TargetBitmap& out_valid,
         const std::function<bool()>& before_materialize = {});
 
-    // Store raw bitsets into a slot. May evict via Clock if full.
+    // Store raw bitsets for a new exact signature. Existing results are kept.
+    // May evict via Clock if full.
     void
     Put(ExprCacheSignature signature,
         int64_t active_count,

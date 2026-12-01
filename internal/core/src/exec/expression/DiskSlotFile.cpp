@@ -60,7 +60,8 @@ ExprCacheDiskBudget::ExprCacheDiskBudget(size_t capacity)
 bool
 ExprCacheDiskBudget::TryAcquire(size_t bytes) {
     std::lock_guard lock(mutex_);
-    // Preserve the existing zero-as-unlimited disk configuration.
+    // Zero is unlimited for internal callers; the public disk-mode config
+    // validator requires a positive limit.
     if (capacity_ != 0 && (bytes > capacity_ || used_ > capacity_ - bytes)) {
         return false;
     }
@@ -304,14 +305,13 @@ DiskSlotFile::Put(ExprCacheSignature signature,
     if (fd_ < 0) {
         return;
     }
-    auto existing = slot_index_.find(signature);
-    // A replacement must preserve the old slot until publication. With no
-    // spare slot, keep the existing deterministic snapshot result.
-    if (existing != slot_index_.end() && free_slots_.empty() &&
-        next_unused_slot_ >= num_slots_) {
+    // The same exact identity in this sealed snapshot has the same result.
+    // A concurrent miss may have published it before this writer acquired
+    // writer_mutex_; do not allocate or write a duplicate bitmap pair.
+    if (slot_index_.find(signature) != slot_index_.end()) {
         return;
     }
-    free_slots_.reserve(free_slots_.size() + 2);
+    free_slots_.reserve(free_slots_.size() + 1);
     auto meta = std::make_unique<SlotMeta>();
     auto slot_id = AllocateSlot();
     if (slot_id >= num_slots_) {
@@ -353,11 +353,10 @@ DiskSlotFile::Put(ExprCacheSignature signature,
                     });
             };
             auto charged = find_charged();
-            if (charged == free_slots_.end() &&
-                slot_index_.find(signature) == slot_index_.end()) {
+            if (charged == free_slots_.end()) {
                 // Budget exhaustion must not freeze a file with cold entries.
                 // Wait for active reads, unpublish a victim, then reuse its
-                // charged slot. Never evict the result we are replacing.
+                // charged slot.
                 EvictOne();
                 charged = find_charged();
             }
@@ -379,13 +378,7 @@ DiskSlotFile::Put(ExprCacheSignature signature,
         return;
     }
     lock.lock();
-    existing = slot_index_.find(signature);
-    if (existing != slot_index_.end()) {
-        free_slots_.push_back(existing->second->slot_id);
-        existing->second = std::move(meta);
-    } else {
-        slot_index_.emplace(signature, std::move(meta));
-    }
+    slot_index_.emplace(signature, std::move(meta));
     used_count_.store(slot_index_.size(), std::memory_order_relaxed);
     clock_dirty_ = true;
     recycle.dismiss();

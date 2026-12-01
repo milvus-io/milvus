@@ -3289,7 +3289,7 @@ TEST(DiskSlotFileTest, SmallSegmentAllocatesSlotsLazily) {
     }
 }
 
-TEST(DiskSlotFileTest, FailedWriteAndReplacementReuseSlots) {
+TEST(DiskSlotFileTest, FailedWritesReuseSlotsAndDuplicatesKeepPublishedResult) {
     using Access = milvus::exec::DiskSlotFileTestAccess;
     auto tmpdir = std::filesystem::temp_directory_path() /
                   ("disk_slot_reuse_" + std::to_string(getpid()) + "_" +
@@ -3339,7 +3339,7 @@ TEST(DiskSlotFileTest, FailedWriteAndReplacementReuseSlots) {
     milvus::TargetBitmap out_valid;
     for (const auto& signature : {"first", "second", "third"}) {
         ASSERT_TRUE(file.Get(signature, rows, out_result, out_valid));
-        // A full file preserves its old slot when no staging slot is free.
+        // Duplicate puts preserve the published sealed result.
         EXPECT_EQ(out_result.count(), static_cast<size_t>(rows));
         EXPECT_EQ(out_valid.count(), static_cast<size_t>(rows));
     }
@@ -3463,7 +3463,7 @@ TEST(DiskSlotFileTest, ActiveCountStaleness) {
     std::filesystem::remove_all(tmpdir);
 }
 
-TEST(DiskSlotFileTest, SameSignatureReplacementKeepsFixedRowCount) {
+TEST(DiskSlotFileTest, SameSignatureSkipsWriteWithSpareSlots) {
     auto tmpdir = std::filesystem::temp_directory_path() /
                   ("disk_slot_replace_" + std::to_string(getpid()) + "_" +
                    std::to_string(rand()));
@@ -3478,14 +3478,18 @@ TEST(DiskSlotFileTest, SameSignatureReplacementKeepsFixedRowCount) {
     auto new_bits = MakeBits(row_count, true);
     auto valid_bits = MakeBits(row_count, true);
     dsf.Put("expr_replace", row_count, old_bits, valid_bits);
-    dsf.Put("expr_replace", row_count, new_bits, valid_bits);
+    bool wrote_duplicate = false;
+    dsf.Put("expr_replace", row_count, new_bits, valid_bits, [&] {
+        wrote_duplicate = true;
+    });
+    EXPECT_FALSE(wrote_duplicate);
 
     milvus::TargetBitmap out;
     milvus::TargetBitmap out_valid;
     ASSERT_FALSE(dsf.Get("expr_replace", row_count - 1, out, out_valid));
     ASSERT_TRUE(dsf.Get("expr_replace", row_count, out, out_valid));
     for (size_t i = 0; i < static_cast<size_t>(row_count); ++i) {
-        ASSERT_TRUE(out[i]) << "result bit " << i;
+        ASSERT_FALSE(out[i]) << "result bit " << i;
     }
     ASSERT_EQ(dsf.GetUsedCount(), 1u);
 
@@ -4365,20 +4369,37 @@ TEST_F(DiskCacheRegistrationTest, ConcurrentWritersCannotSpendPinnedBytes) {
     ExpectRetryEvictsResident();
 }
 
-TEST_F(DiskCacheRegistrationTest, RecycledStagingSlotsStayCharged) {
+TEST_F(DiskCacheRegistrationTest, FailedWriteSlotsStayChargedAndAreReused) {
+    using Access = milvus::exec::DiskSlotFileTestAccess;
     config.disk_max_bytes = 1024;
     ASSERT_TRUE(manager.SetConfig(config));
     manager.Put(resident, value);
     ASSERT_EQ(manager.GetCurrentBytes(), 345u);
-    manager.Put(resident, value);  // Stage in slot 1, recycle slot 0.
+    manager.Put(resident, value);  // Duplicate must not charge a staging slot.
+    ASSERT_EQ(manager.GetCurrentBytes(), 345u);
+    auto reader =
+        Peer::AcquireReadHandle(manager, resident, value.active_count);
+    ASSERT_TRUE(reader);
+    const milvus::test::ExprCacheKey another{resident.segment_id, "another"};
+    const auto path = milvus::test::CacheFile(directory, resident.segment_id);
+    const int read_only_fd = ::open(path.c_str(), O_RDONLY);
+    ASSERT_GE(read_only_fd, 0);
+    {
+        const int original_fd =
+            Access::SwapFileDescriptor(*reader.disk, read_only_fd);
+        auto restore = folly::makeGuard([&] {
+            Access::SwapFileDescriptor(*reader.disk, original_fd);
+            ::close(read_only_fd);
+        });
+        manager.Put(another, value);  // Charge slot 1, then fail pwrite.
+    }
     ASSERT_EQ(manager.GetEntryCount(), 1u);
     EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
-    manager.Put(resident, value);  // Reuse slot 0 without another charge.
+    manager.Put(another, value);  // Reuse slot 1 without another charge.
+    EXPECT_EQ(manager.GetEntryCount(), 2u);
     EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
     ExpectHit(resident);
-    auto reader = milvus::exec::ExprCacheTestPeer::AcquireReadHandle(
-        manager, resident, value.active_count);
-    ASSERT_TRUE(reader);
+    ExpectHit(another);
     manager.Clear();
     EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
     reader = {};

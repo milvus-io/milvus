@@ -80,7 +80,7 @@ queryNode:
 | `queryNode.exprCache.materialization.maxBytes` | `268435456` | yes | Maximum heap bytes retained by decoded cache-hit bitmap pairs and RawData miss-capture pairs across both storage modes. |
 | `queryNode.exprCache.memory.maxBytes` | `268435456` | yes | Maximum memory budget for memory mode. |
 | `queryNode.exprCache.memory.compressionEnabled` | `true` | yes | Enable adaptive bitmap compression in memory mode. |
-| `queryNode.exprCache.disk.maxBytes` | `10737418240` | yes | Maximum reserved header/allocated-slot bytes, including reader-held detached files. |
+| `queryNode.exprCache.disk.maxBytes` | `10737418240` | yes | Maximum reserved header/allocated-slot bytes, including reader-held detached files. Must be positive in disk mode; zero or negative values disable expression caching. |
 | `queryNode.exprCache.disk.maxFileSizeBytes` | `268435456` | yes | Maximum cache file size per sealed segment in disk mode. |
 
 ### C API
@@ -351,7 +351,7 @@ If the same segment later appears with a different row count, the fixed slot fil
 Disk mode has two size limits:
 
 - `queryNode.exprCache.disk.maxFileSizeBytes` limits one sealed segment file and determines how many fixed slots the segment file can hold.
-- `queryNode.exprCache.disk.maxBytes` limits reserved header/allocated-slot bytes across live disk cache files, including detached files. Each file retains `FileHeader + charged_slots * slot_size` until destruction, including staging/recycled slots that may retain disk blocks. Sparse preallocated capacity and filesystem block rounding are not included. Zero preserves the unlimited-budget configuration.
+- `queryNode.exprCache.disk.maxBytes` limits reserved header/allocated-slot bytes across live disk cache files, including detached files. Each file retains `FileHeader + charged_slots * slot_size` until destruction, including staging/recycled slots that may retain disk blocks. Sparse preallocated capacity and filesystem block rounding are not included. In disk mode, the public configuration validator requires a positive value; zero or negative values disable expression caching rather than remove the limit.
 
 Within one `DiskSlotFile`, slot eviction uses Clock. Across segment files, `Get`
 hits and `Put` writes touch a segment-level Clock usage counter. Before writing a
@@ -362,13 +362,14 @@ are skipped and keep their reservations. Each victim search visits at most
 `min(6 * file_count, 256)` candidates, including skipped files, while holding the
 directory and Clock locks. Exhausting this scan budget fails the reservation;
 the Clock position and decremented usage credits survive for later attempts.
-If growth still fails, the writing file
-reuses a free charged slot, or evicts a local Clock victim for a new expression.
+If growth still fails, the writing file reuses a free charged slot, or evicts a
+local Clock victim for a new expression.
 This reuse neither grows nor releases the reservation. The file's exclusive lock
 waits for active reads before unpublishing a victim; its slot is overwritten only
-afterward. An update to an existing expression is skipped if no charged staging
-slot is available, preserving its old result. Partial/failed writes keep their
-slot reservation until file destruction and return the slot for reuse.
+afterward. A put whose exact signature already exists returns under the writer
+lock without allocating a slot buffer, reserving capacity, or writing another
+bitmap pair: the sealed snapshot result is unchanged. Partial/failed writes keep
+their slot reservation until file destruction and return the slot for reuse.
 The shared budget survives Clear, retirement and backend/configuration rebuilds.
 Shrinking below retained usage blocks growth until enough owners release it.
 
@@ -376,8 +377,9 @@ Global manager locks cover metadata only. A file is created outside those locks
 and registered after its config epoch and generation are rechecked. Readers
 retain shared file ownership and release manager locks before taking a file lock.
 Writers serialize per file, reserve an unpublished slot, release the file index
-lock for pwrite, then publish under that lock. Replacement retains its old slot
-until success and is skipped when no staging slot exists. New empty/failed files
+lock for pwrite, then publish under that lock. The writer lock covers the initial
+duplicate check through publication, so concurrent puts of the same key write
+only the first published result while it remains cached. New empty/failed files
 are detached; delayed writes cannot republish a retired generation or modify a
 replacement backend. Detachment/eviction releases the last owner outside locks.
 

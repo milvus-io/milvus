@@ -427,10 +427,11 @@ TEST_P(ExprCacheFollowupsTest, HashCollisionsCannotAliasResultsOrDerivedKeys) {
         EXPECT_EQ(manager_.GetEntryCount(), 2);
         expect_value(left_key, true, true);
         expect_value(right_key, false, false);
-        // Replacing one colliding key must not overwrite the other slot/entry.
+        // An exact duplicate must not alias a different colliding key. Disk
+        // keeps its first published result; the pool still supports replacement.
         manager_.Put(left_key, make_value(false, true));
         EXPECT_EQ(manager_.GetEntryCount(), 2);
-        expect_value(left_key, false, true);
+        expect_value(left_key, GetParam() == CacheMode::Disk, true);
         expect_value(right_key, false, false);
     }
 }
@@ -565,49 +566,55 @@ TEST(ExprCacheFollowupClockTest, LargeAdmissionCannotScanTheWholePool) {
     EXPECT_NE(pool.Lookup({9001, 1}, "small", rows), nullptr);
 }
 
-TEST(ExprCacheFollowupDiskTest, ReadersSeeOldSlotUntilReplacementPublishes) {
+TEST(ExprCacheFollowupDiskTest, ConcurrentDuplicatePutsWriteOnce) {
     const auto path = std::filesystem::temp_directory_path() /
                       ("expr_staged_" + std::to_string(::getpid()) + ".cache");
     auto file = std::make_shared<DiskSlotFile>(1, path.string(), 128, 4096);
-    file->Put("same", 128, TargetBitmap(128, true), TargetBitmap(128, true));
-    std::promise<void> entered, resume;
+    std::promise<void> entered, resume, second_started;
     auto entered_future = entered.get_future();
+    auto second_ready = second_started.get_future();
     auto proceed = resume.get_future().share();
-    std::future<void> writer;
+    std::atomic<int> writes{0};
+    std::future<void> writer, duplicate;
     auto release = folly::makeGuard([&] { resume.set_value(); });
     writer = std::async(std::launch::async, [&] {
-        file->Put("same",
-                  128,
-                  TargetBitmap(128, false),
-                  TargetBitmap(128, true),
-                  [&] {
-                      entered.set_value();
-                      proceed.wait();
-                  });
+        file->Put(
+            "same", 128, TargetBitmap(128, true), TargetBitmap(128, true), [&] {
+                ++writes;
+                entered.set_value();
+                proceed.wait();
+            });
     });
     ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
-    auto reader = std::async(std::launch::async, [&] {
-        TargetBitmap result, valid;
-        return file->Get("same", 128, result, valid) && result.all();
+    duplicate = std::async(std::launch::async, [&] {
+        second_started.set_value();
+        file->Put(
+            "same", 128, TargetBitmap(128, true), TargetBitmap(128, true), [&] {
+                ++writes;
+            });
     });
-    EXPECT_EQ(reader.wait_for(std::chrono::seconds(5)),
+    ASSERT_EQ(second_ready.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
+    EXPECT_EQ(duplicate.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    TargetBitmap result, valid;
+    EXPECT_FALSE(file->Get("same", 128, result, valid));
     resume.set_value();
     release.dismiss();
-    EXPECT_TRUE(reader.get());
     writer.get();
-    TargetBitmap result, valid;
+    duplicate.get();
+    EXPECT_EQ(writes.load(), 1);
+    EXPECT_EQ(file->GetUsedCount(), 1u);
     ASSERT_TRUE(file->Get("same", 128, result, valid));
-    EXPECT_TRUE(result.none());
-    EXPECT_THROW(file->Put("same",
-                           128,
-                           TargetBitmap(128, true),
-                           TargetBitmap(128, true),
-                           [] { throw std::bad_alloc(); }),
-                 std::bad_alloc);
+    EXPECT_TRUE(result.all());
+    EXPECT_TRUE(valid.all());
+    EXPECT_NO_THROW(file->Put(
+        "same", 128, TargetBitmap(128, true), TargetBitmap(128, true), [] {
+            throw std::bad_alloc();
+        }));
     ASSERT_TRUE(file->Get("same", 128, result, valid));
-    EXPECT_TRUE(result.none());
+    EXPECT_TRUE(result.all());
     file.reset();
     EXPECT_FALSE(std::filesystem::exists(path));
 }
