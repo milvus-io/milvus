@@ -4661,6 +4661,54 @@ func snapshotSummaryNames(infos []*datapb.SnapshotSummary) []string {
 	return names
 }
 
+func TestSnapshotMeta_CleanupPendingSnapshot_MissingCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		snapshots []*datapb.SnapshotInfo
+	}{
+		{name: "empty_catalog"},
+		{
+			name: "other_snapshot",
+			snapshots: []*datapb.SnapshotInfo{{
+				Id: 5001, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending,
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			catalog := &kv_datacoord.Catalog{}
+			list := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return(tc.snapshots, nil).Build()
+			defer list.UnPatch()
+			sm := &SnapshotMeta{catalog: catalog, chunkManager: cm}
+			candidate := &datapb.SnapshotInfo{
+				Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending,
+			}
+			lock := sm.getPinLock(candidate.GetId())
+			var retainedFiles []string
+			for _, info := range tc.snapshots {
+				manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), info.GetCollectionId(), info.GetId())
+				for _, file := range []string{snapshotstorage.GetSegmentManifestPath(manifestDir, 1000), metadataPath} {
+					require.NoError(t, cm.Write(ctx, file, []byte("another snapshot")))
+					retainedFiles = append(retainedFiles, file)
+				}
+			}
+
+			cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+
+			require.NoError(t, err)
+			require.False(t, cleaned, "an already removed candidate is a no-op")
+			_, retained := sm.pinLocks.Get(candidate.GetId())
+			require.False(t, retained, "an absent snapshot must not retain its lock entry")
+			require.True(t, lock.TryLock(), "cleanup must release the removed lock")
+			lock.Unlock()
+			for _, file := range retainedFiles {
+				require.FileExists(t, file, "a different snapshot must retain its objects")
+			}
+		})
+	}
+}
+
 func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
 	sm := CreateTestSnapshotMetaLoaded(t)
 	sm.reader = nil
