@@ -313,7 +313,7 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 	if err != nil {
 		return err
 	}
-	view, err := buildReplicaView(meta, vc, segments, tail, q.through)
+	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {
 		return err
 	}
@@ -436,7 +436,7 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 	return nil
 }
 
-func buildReplicaView(meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
+func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
 	var empty walview.VChannelWALView
 	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
 	inserts := make(map[int64][]message.ImmutableMessage)
@@ -483,9 +483,9 @@ func buildReplicaView(meta *viewpb.QueryViewMeta, vc *VChannelView, segments map
 			if id := create.Header().GetSegmentId(); segments[id] == nil {
 				segments[id] = segment.NewSegmentAssignmentMetaFromCreateSegmentMessage(create)
 			}
-		case message.MessageTypeInsert, message.MessageTypeTxn:
+		case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
 			seen := make(map[int64]bool)
-			err := walview.ForEachSegmentInsertMessage(msg, 0, func(i walview.SegmentInsertMessage) error {
+			err := walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(i walview.SegmentInsertMessage) error {
 				id := i.Assignment.GetSegmentAssignment().GetSegmentId()
 				if s := segments[id]; s != nil && i.TimeTick > s.CheckpointTimeTick && !seen[id] {
 					inserts[id] = append(inserts[id], msg)

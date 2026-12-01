@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -42,7 +43,7 @@ func TestReplicaViewFirstSealedVersion(t *testing.T) {
 	v := NewVChannelViewFromMeta(restoreSchemaTestMeta())
 	for _, ver := range []int64{1, 2, 3} {
 		meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: ver}}}
-		s, err := buildReplicaView(meta, v, segments, nil, 40)
+		s, err := buildReplicaView(t.Context(), meta, v, segments, nil, 40)
 		require.NoError(t, err)
 		require.EqualValues(t, 40, s.SegmentSnapshot.BaseGrowingTimeTick)
 		if ver < 2 {
@@ -55,9 +56,37 @@ func TestReplicaViewFirstSealedVersion(t *testing.T) {
 			require.EqualValues(t, 101, s.SegmentSnapshot.FlushedSegments[0].SegmentID)
 			require.EqualValues(t, 40, s.DeleteReplayStartAfterTimeTick)
 		}
-		_, err = buildReplicaView(meta, nil, segments, nil, 40)
+		_, err = buildReplicaView(t.Context(), meta, nil, segments, nil, 40)
 		require.Error(t, err)
 	}
+}
+
+func TestReplicaViewReplaysUpsertRowsAfterSegmentCheckpoint(t *testing.T) {
+	const segmentID = 101
+	meta := &viewpb.QueryViewMeta{
+		CollectionId: 1, Vchannel: "v1", SchemaVersion: 1,
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
+	}
+	segments := map[int64]*streamingpb.SegmentAssignmentMeta{segmentID: {
+		CollectionId: 1, Vchannel: "v1", PartitionId: 10, SegmentId: segmentID,
+		State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, CheckpointTimeTick: 30,
+	}}
+	upsert := func(tick uint64) message.ImmutableMessage {
+		keys := &schemapb.LongArray{Data: []int64{42}}
+		return message.NewUpsertMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: []*message.PartitionSegmentAssignment{
+				{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: segmentID}},
+			}}).
+			WithBody(&message.UpsertMessageBody{Rows: &messagespb.InsertRows{
+				RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: keys},
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: keys}},
+			}}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+	}
+	tail := []message.ImmutableMessage{upsert(30), upsert(40)}
+	view, err := buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 40)
+	require.NoError(t, err)
+	require.Len(t, view.SegmentSnapshot.Segments, 1)
+	require.Equal(t, tail[1:], view.SegmentSnapshot.Segments[0].Data.InsertMessages)
 }
 
 func TestReplicaQueryPrefixIsMonotonic(t *testing.T) {
@@ -324,7 +353,7 @@ func TestReplicaViewReplaysRestoreSnapshot(t *testing.T) {
 		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			view, err := buildReplicaView(meta, tc.base, segments, tail, 30)
+			view, err := buildReplicaView(t.Context(), meta, tc.base, segments, tail, 30)
 			require.NoError(t, err)
 			require.Equal(t, "restored", view.Schema.GetName())
 			require.Equal(t, "restored", view.WriteSchema.GetName())
@@ -335,7 +364,7 @@ func TestReplicaViewReplaysRestoreSnapshot(t *testing.T) {
 		})
 	}
 	t.Run("creation belongs to another shard", func(t *testing.T) {
-		_, err := buildReplicaView(meta, nil, segments, []message.ImmutableMessage{restore("v2", creation)}, 30)
+		_, err := buildReplicaView(t.Context(), meta, nil, segments, []message.ImmutableMessage{restore("v2", creation)}, 30)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	})
 	for _, tc := range []struct {
@@ -348,7 +377,7 @@ func TestReplicaViewReplaysRestoreSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// The newer catalog baseline has a different schema and partition membership.
 			baseline := restoreSchemaTestMeta()
-			view, err := buildReplicaView(meta, NewVChannelViewFromMeta(baseline), segments, []message.ImmutableMessage{restore(meta.Vchannel, tc.body)}, 30)
+			view, err := buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(baseline), segments, []message.ImmutableMessage{restore(meta.Vchannel, tc.body)}, 30)
 			require.NoError(t, err)
 			require.Equal(t, baseline.CollectionInfo.Schemas[1].Schema.Fields, view.Schema.Fields)
 			require.Len(t, view.SegmentSnapshot.Segments, 1)
@@ -377,7 +406,7 @@ func TestReplicaViewReplaysPartitionLifecycle(t *testing.T) {
 		102: {PartitionId: 10, SegmentId: 102, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
 	}
 	meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 2}}}
-	got, err := buildReplicaView(meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 34)
+	got, err := buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 34)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, got.WriteSchema.GetVersion())
 	require.Empty(t, got.SegmentSnapshot.FlushedSegments)
@@ -542,7 +571,7 @@ func TestReplicaSnapshotKeepsUnpublishedFlush(t *testing.T) {
 		5: {PartitionId: 99, SegmentId: 5},
 	}
 	vc := NewVChannelViewFromMeta(restoreSchemaTestMeta())
-	view, err := buildReplicaView(meta, vc, segments, nil, 40)
+	view, err := buildReplicaView(t.Context(), meta, vc, segments, nil, 40)
 	require.NoError(t, err)
 	var growing []int64
 	for _, s := range view.SegmentSnapshot.Segments {
@@ -552,7 +581,7 @@ func TestReplicaSnapshotKeepsUnpublishedFlush(t *testing.T) {
 	require.Len(t, view.SegmentSnapshot.FlushedSegments, 1)
 	require.EqualValues(t, 3, view.SegmentSnapshot.FlushedSegments[0].SegmentID)
 	meta.SchemaVersion = 999
-	_, err = buildReplicaView(meta, vc, segments, nil, 40)
+	_, err = buildReplicaView(t.Context(), meta, vc, segments, nil, 40)
 	require.Error(t, err)
 }
 
@@ -603,7 +632,7 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	query := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: version}}
 	check := func(tail []message.ImmutableMessage) {
 		t.Helper()
-		view, err := buildReplicaView(query, NewVChannelViewFromMeta(vc), assignments, tail, 150)
+		view, err := buildReplicaView(t.Context(), query, NewVChannelViewFromMeta(vc), assignments, tail, 150)
 		require.NoError(t, err)
 		for _, s := range view.SegmentSnapshot.Segments {
 			require.NotNil(t, s.SealedAtDataVersion, "replayed Create must not revive sealed segment 101")

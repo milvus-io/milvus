@@ -87,6 +87,16 @@ RW 在当前 PChannel 上串行处理参与集合、收票和提交。通过确�
 
 三次 RPC 按调用方 SN 注册身份、本地阶段、PChannel 和目标任期校验，同任期成功效果可重试。已经发起 Seal 后，A 负责把旧任排空并完成公告更新，B 重试未决的 Seal 或核实其效果。即使旧 RW 公告尚未撤下，也不能要求 A 重新写入近期 TimeTick 才允许这项收尾。A 仍存活而应答丢失时 B 向同一源重试；临时无 RW 路由不足以判定 A 已排空。A 已失去原 session 时改走故障接管。B 未获得写权就只继续读。A 在该副本内按目标 term 复用第一次成功写入的 TimeTick。Preparing 应答丢失或 B 等待超时时，同一交接重试得到同一追近点。WAL 确认前缀尚未推进时，A 返回可重试错误。新任期的独占写入依赖底层 WAL fence；各后端的 fence 实现和验证在本 PR 范围之外。Checkpoint 不承担交接切点或选主凭证的职责。
 
+B 在本机为每次写授权保存 A 的 NodeID 和原注册 lease、已确认的 TimeTick、Catchup 和 Seal。三个 RPC 在该注册有效期间对同一阶段退避重试。B 的本地追近也监听该注册。共享的 SN Session resolver 通知注册变更，B 再读 etcd 核实原 lease 已消失；RPC 超时、公告变为 RO 或发现流断开均不足以判定 Session 丢失。如果前一位接任者已发起 Seal，A 可能仍存活且已完成退役。收到 A 的 ChannelNotExist 后，B 再核实同一 lease 已撤下该 WAL 的写公告，两者同时成立时按已退役继续。目标被撤销或节点关闭会取消本次操作并释放监听。
+
+| B 持有的确认 | A 的原注册消失后 B 的恢复行为 |
+| --- | --- |
+| 未确认 Catchup | 结束协作追近，固定本地日志、读取 etcd/S3、预构造 writer 侧 RecoveryStorage。保留原始恢复输入和日志游标。取得写权后核对 checkpoint、VChannel、SegmentAssignment 和含已发现尾块的 Summary manifest。一致时采用已回放状态，变化时从最新持久基线和仍被固定的日志恢复。 |
+| 已确认 Catchup，未确认 Seal | 继续使用已排空的持久化基线和已完成的预回放。 |
+| 已确认 Seal | 按正常交接激活，无需等待。 |
+
+未确认 Seal 时，B 从确认原 lease 消失起计算一次 `streaming.walBalancer.nodeLostGracePeriod`。等待只放在打开写后端和领取 checkpoint term 之前。预恢复超过宽限期即可直接进入授权复核和写侧激活。没有合法格式 2 checkpoint 时，初始化或迁移仍须取得写权后执行。冷接任者若从未识别过旧主注册，首次任期直接打开，后续任期从首次确认当前没有 RW 公告开始保守计时。两条路径都在激活前复核当前写授权和可见 writer。宽限期为零时仍执行该复核。
+
 ### AlterWAL 与升主并发
 
 RO 从持久 checkpoint 的物理位置打开逻辑 scanner。读到旧后端的 AlterWAL 记录时，scanner 从记录携带的目标起点继续消费，并在本地保留最近一次切换的 TimeTick 和目标 MessageID。即使 checkpoint 已推进并释放这条消息的 Buffer 引用，这个起点仍可用于选择候选 writer。副本间的 Watch 无需增加后端切换消息。

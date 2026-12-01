@@ -29,6 +29,11 @@ func (c *WALReplicaClient) Discover(ctx context.Context) (resolver.VersionedStat
 	return c.resolver.Resolver().GetLatestState(ctx)
 }
 
+// WatchSessions shares the client's SN resolver across concurrent handoffs.
+func (c *WALReplicaClient) WatchSessions(ctx context.Context, changed func(resolver.VersionedState) error) error {
+	return c.resolver.Resolver().Watch(ctx, changed)
+}
+
 func WriterFor(state resolver.VersionedState, pchannel string) (*types.PChannelInfoAssigned, error) {
 	var writer *types.PChannelInfoAssigned
 	for node, session := range state.Sessions() {

@@ -2,16 +2,28 @@ package walmanager
 
 import (
 	"context"
+	"path"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/milvus-io/milvus/internal/json"
 	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type handoffTestWAL struct {
@@ -94,20 +106,43 @@ func TestHandoffSourceCompletesSealAfterCallerDisconnects(t *testing.T) {
 	})
 }
 
+// The successor owns replica 20 on node 2 under the term 8 grant.
+func newTestSuccessor(t *testing.T) *ReplicaControl {
+	t.Helper()
+	c := newReplicaControl(2, nil, nil)
+	t.Cleanup(c.Close)
+	c.peers = &clientmanager.WALReplicaClient{}
+	c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
+		return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: 8}, nil
+	}
+	return c
+}
+
+func watchTestSessions(changed <-chan struct{}) {
+	mockey.Mock((*clientmanager.WALReplicaClient).WatchSessions).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, cb func(resolver.VersionedState) error) error {
+		if err := cb(resolver.VersionedState{}); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+			return cb(resolver.VersionedState{})
+		}
+	}).Build()
+}
+
 func TestHandoffSuccessorRetriesSealWithoutNewTimeTick(t *testing.T) {
 	mockey.PatchConvey("a lost seal response does not restart tail confirmation", t, func() {
 		target := replicaTarget{channel: types.PChannelInfo{Name: "p", WALReplicaID: 20, AccessMode: types.AccessModeRW, Term: 8}}
-		control := newReplicaControl(2, nil, nil)
-		defer control.Close()
-		control.peers = &clientmanager.WALReplicaClient{}
-		control.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
-			return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: 8}, nil
-		}
+		control := newTestSuccessor(t)
 		control.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
-			member := &sessionutil.Session{}
-			member.ServerID = 2
-			return map[string]*sessionutil.Session{"B": member}, 1, nil
+			return map[string]*sessionutil.Session{
+				"A": {SessionRaw: sessionutil.SessionRaw{ServerID: 1}},
+				"B": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}},
+			}, 1, nil
 		}
+		watchTestSessions(nil)
 		reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
 		var calls []string
 		seals := 0
@@ -136,23 +171,21 @@ func TestHandoffSuccessorRetriesSealWithoutNewTimeTick(t *testing.T) {
 			return nil
 		}).Build()
 		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
-			require.Equal(t, seals == 0, cooperative)
+			require.True(t, cooperative)
 			if err := activate(ctx); err != nil {
 				return nil, err
 			}
 			return writer, nil
 		}).Build()
-		r := &localReplica{}
-		for range 3 {
-			w, err := control.prepareSuccessor(context.Background(), r, reader, target, 1)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Same(t, reader, w)
-		}
-		w, err := control.prepareSuccessor(context.Background(), r, reader, target, 1)
+		h := &writerHandoff{control: control, target: target.channel, source: writerRegistration{node: 1}}
+		w, err := h.promote(t.Context(), reader)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Same(t, reader, w)
+		w, err = h.promote(t.Context(), reader)
 		require.NoError(t, err)
 		require.Same(t, writer, w)
-		require.Equal(t, []string{"prepare", "observe", "prepare", "observe", "catchup", "seal", "seal", "seal"}, calls)
-		require.Equal(t, 3, seals)
+		require.Equal(t, []string{"prepare", "observe", "observe", "catchup", "seal", "seal", "seal"}, calls)
+		require.True(t, h.sealed)
 	})
 }
 
@@ -238,35 +271,280 @@ func TestFailoverWaitsForUnreachableWriterSession(t *testing.T) {
 		writer := &replicaTestWAL{channel: target.channel}
 		r := &localReplica{id: 20, opened: true, instance: reader, target: target}
 		var writerTerms []int64
-		c := newReplicaControl(2, nil, func(_ context.Context, _ string, ad *streamingpb.WALAdvertisement) error {
+		c := newTestSuccessor(t)
+		c.advertise = func(_ context.Context, _ string, ad *streamingpb.WALAdvertisement) error {
 			writerTerms = append(writerTerms, ad.GetWriterTerm())
 			return nil
-		})
-		defer c.Close()
-		c.peers = &clientmanager.WALReplicaClient{}
-		c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
-			return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: 8}, nil
 		}
-		oldTerm := int64(7)
-		sessions := map[string]*sessionutil.Session{
-			"old": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &oldTerm}}}},
-			"new": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}},
+		disappeared := make(chan struct{})
+		watchTestSessions(disappeared)
+		var live atomic.Bool
+		live.Store(true)
+		c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+			sessions := map[string]*sessionutil.Session{"new": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}}}
+			if live.Load() {
+				oldTerm := int64(7)
+				sessions["old"] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &oldTerm}}}}
+			}
+			return sessions, 1, nil
 		}
-		c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) { return sessions, 1, nil }
-		mockey.Mock((*clientmanager.WALReplicaClient).Prepare).Return(uint64(0), context.DeadlineExceeded).Build()
+		mockey.Mock((*clientmanager.WALReplicaClient).Prepare).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _, _ int64, _ *streamingpb.WALHandoffRequest) (uint64, error) {
+			live.Store(false)
+			close(disappeared)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}).Build()
 		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
 			require.False(t, cooperative)
-			return writer, activate(ctx)
+			require.True(t, time.Now().Before(*r.handoff.deadline.Load()))
+			err := activate(ctx)
+			require.False(t, time.Now().Before(*r.handoff.deadline.Load()))
+			return writer, err
 		}).Build()
 		got, err := c.reconcile(t.Context(), "p", r, reader, target)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Same(t, reader, got)
-		require.Empty(t, writerTerms)
-
-		delete(sessions, "old")
-		got, err = c.reconcile(t.Context(), "p", r, reader, target)
 		require.NoError(t, err)
 		require.Same(t, writer, got)
 		require.Equal(t, []int64{8}, writerTerms)
 	})
+}
+
+// A cold successor can miss the old advertisement entirely. Advance virtual
+// time between the two authoritative reads to exercise that restart path.
+func TestWriterTakeoverGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		term                               int64
+		grace, prepare                     time.Duration
+		cancel, supersede, writerReappears bool
+	}{
+		{name: "cold takeover", term: 2, grace: 5 * time.Second},
+		{name: "local recovery uses three seconds of grace", term: 2, grace: 5 * time.Second, prepare: 3 * time.Second},
+		{name: "local recovery outlasts grace", term: 2, grace: 5 * time.Second, prepare: 8 * time.Second},
+		{name: "first writer", term: 1, grace: 5 * time.Second},
+		{name: "grace disabled", term: 2},
+		{name: "canceled wait", term: 2, grace: 5 * time.Second, cancel: true},
+		{name: "superseded grant", term: 2, grace: 5 * time.Second, supersede: true},
+		{name: "live writer after grace", term: 2, grace: 5 * time.Second, writerReappears: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grace := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+			old := grace.SwapTempValue(tc.grace.String())
+			t.Cleanup(func() { grace.SwapTempValue(old) })
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c := newReplicaControl(2, nil, nil)
+				defer c.Close()
+				want := types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: tc.term, AccessMode: types.AccessModeRW}
+				start := time.Now()
+				c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
+					term := tc.term
+					if tc.supersede && time.Now().After(start) {
+						term++
+					}
+					return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: term}, nil
+				}
+				c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+					sessions := map[string]*sessionutil.Session{"new": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}}}
+					if tc.writerReappears && time.Now().After(start) {
+						term := tc.term - 1
+						sessions["old"] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &term}}}}
+					}
+					return sessions, 1, nil
+				}
+				r := &localReplica{}
+				if tc.cancel {
+					time.AfterFunc(time.Second, cancel)
+				}
+
+				h, err := c.writerHandoff(ctx, r, want)
+				require.NoError(t, err)
+				require.Equal(t, start, time.Now()) // read-side recovery may start immediately
+				time.Sleep(tc.prepare)
+				err = h.activate(ctx)
+				if tc.cancel {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, time.Second, time.Since(start))
+					return
+				}
+				if tc.term > 1 {
+					require.Equal(t, max(tc.grace, tc.prepare), time.Since(start))
+				} else {
+					require.Equal(t, start, time.Now())
+				}
+				if tc.supersede || tc.writerReappears {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				start = time.Now()
+				h, err = c.writerHandoff(ctx, r, want)
+				require.NoError(t, err)
+				require.NoError(t, h.activate(ctx))
+				require.Equal(t, start, time.Now())
+			})
+		})
+	}
+}
+
+// All three stages share the source registration. A missing advertisement does
+// not cancel WaitThrough or an RPC. Replacing the lease on the same node does.
+func TestHandoffLeaseReplaced(t *testing.T) {
+	for _, stage := range []string{"observe", "catchup", "seal", "caller canceled"} {
+		t.Run(stage, func(t *testing.T) {
+			mockey.PatchConvey("loss interrupts only the peer operation", t, func() {
+				g := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+				old := g.SwapTempValue("20ms")
+				defer g.SwapTempValue(old)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				want := types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: 8, AccessMode: types.AccessModeRW}
+				control := newTestSuccessor(t)
+				var replaced atomic.Bool
+				control.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+					lease := clientv3.LeaseID(7)
+					if replaced.Load() {
+						lease++
+					}
+					return map[string]*sessionutil.Session{
+						"A": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, LeaseID: &lease}},
+						"B": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}},
+					}, 1, nil
+				}
+				loss := make(chan struct{})
+				watchTestSessions(loss)
+				interrupt := func(peer context.Context) error {
+					if stage == "caller canceled" {
+						cancel()
+					} else {
+						replaced.Store(true)
+						close(loss)
+					}
+					<-peer.Done()
+					return peer.Err()
+				}
+				mockey.Mock((*clientmanager.WALReplicaClient).Prepare).Return(uint64(100), nil).Build()
+				mockey.Mock((*handoffTestWAL).WaitThrough).To(func(_ *handoffTestWAL, ctx context.Context, tick uint64) error {
+					require.EqualValues(t, 100, tick)
+					if stage == "observe" || stage == "caller canceled" {
+						return interrupt(ctx)
+					}
+					return nil
+				}).Build()
+				mockey.Mock((*clientmanager.WALReplicaClient).Catchup).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _, _ int64, _ *streamingpb.WALHandoffRequest) error {
+					if stage == "catchup" {
+						return interrupt(ctx)
+					}
+					return nil
+				}).Build()
+				mockey.Mock((*clientmanager.WALReplicaClient).Seal).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _, _ int64, _ *streamingpb.WALHandoffRequest) error {
+					require.Equal(t, "seal", stage)
+					return interrupt(ctx)
+				}).Build()
+				h := &writerHandoff{control: control, target: want, source: writerRegistration{node: 1, lease: 7}}
+				reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
+				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, drained bool, activate func(context.Context) error) (wal.WAL, error) {
+					require.Equal(t, stage == "seal", drained)
+					require.NoError(t, activate(ctx))
+					require.False(t, time.Now().Before(*h.deadline.Load()))
+					return writer, nil
+				}).Build()
+				actual, err := h.promote(ctx, reader)
+				if stage == "caller canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Same(t, reader, actual)
+					require.Nil(t, h.deadline.Load())
+					return
+				}
+				require.NoError(t, err)
+				require.Same(t, writer, actual)
+				require.False(t, h.sealed)
+			})
+		})
+	}
+}
+
+func TestHandoffTracksEtcdRegistration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	etcd, root := kvfactory.GetEtcdAndPath()
+	root = path.Join(root, t.Name(), uuid.NewString())
+	prefix := path.Join(root, sessionutil.DefaultServiceRoot, typeutil.StreamingNodeRole)
+	patch := mockey.Mock(sessionutil.GetSessionPrefixByRole).Return(prefix).Build()
+	defer patch.UnPatch()
+	client := clientmanager.NewWALReplicaClient(etcd)
+	defer client.Close()
+	registry := sessionutil.NewSessionWithEtcd(ctx, root, etcd)
+	c := newTestSuccessor(t)
+	want := types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: 8, AccessMode: types.AccessModeRW}
+	c.peers, c.sessions = client, registry.GetSessions
+	lease, err := etcd.Grant(ctx, 30)
+	require.NoError(t, err)
+	defer func() { _, _ = etcd.Revoke(context.Background(), lease.ID) }()
+	put := func(node int64, key string, ads ...*streamingpb.WALAdvertisement) {
+		session := &sessionutil.SessionRaw{ServerID: node, Address: "127.0.0.1:1", Version: "3.0.0", LeaseID: &lease.ID, WALReplicas: ads}
+		data, err := json.Marshal(session)
+		require.NoError(t, err)
+		_, err = etcd.Put(ctx, prefix+key, string(data), clientv3.WithLease(lease.ID))
+		require.NoError(t, err)
+	}
+	old := int64(7)
+	put(1, "-A", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 10, WriterTerm: &old})
+	put(2, "-B")
+	r := &localReplica{}
+	h, err := c.writerHandoff(ctx, r, want)
+	require.NoError(t, err)
+	require.EqualValues(t, lease.ID, h.source.lease)
+	peer, stop := h.watchSource(ctx)
+	defer stop()
+	put(1, "-A", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 10})
+	again, err := c.writerHandoff(ctx, r, want)
+	require.NoError(t, err)
+	require.Same(t, h, again)
+	require.Nil(t, h.deadline.Load())
+	require.NoError(t, peer.Err())
+
+	// A vanished channel plus its withdrawal on the same live lease proves
+	// retirement, even if a different successor requested the original Seal.
+	confirmed, err := h.call(peer, func(context.Context, int64, int64, *streamingpb.WALHandoffRequest) error {
+		return status.NewChannelNotExist("p")
+	})
+	require.NoError(t, err)
+	require.False(t, confirmed)
+	require.True(t, h.sealed)
+	_, err = etcd.Revoke(ctx, lease.ID)
+	require.NoError(t, err)
+	select {
+	case <-peer.Done():
+	case <-ctx.Done():
+		t.Fatal("lost registration was not observed")
+	}
+	require.NotNil(t, h.deadline.Load())
+}
+
+func TestHandoffDiscoveryFailures(t *testing.T) {
+	want := types.PChannelInfo{Name: "p", Term: 8, WALReplicaID: 20}
+	c := newTestSuccessor(t)
+	var readErr error
+	sessions := map[string]*sessionutil.Session{"B": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}}}
+	c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+		return sessions, 1, readErr
+	}
+	h := &writerHandoff{control: c, target: want, source: writerRegistration{node: 1}}
+	r := &localReplica{handoff: h}
+	ctx := t.Context()
+	readErr = context.DeadlineExceeded
+	_, err := c.writerHandoff(ctx, r, want)
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, h.deadline.Load())
+	readErr = nil
+	_, err = c.writerHandoff(ctx, r, want)
+	require.NoError(t, err)
+	require.NotNil(t, h.deadline.Load())
+	delete(sessions, "B")
+	_, err = c.writerHandoff(ctx, r, want)
+	require.Error(t, err)
+	c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) { return nil, context.Canceled }
+	_, err = c.writerHandoff(ctx, r, want)
+	require.ErrorIs(t, err, context.Canceled)
 }

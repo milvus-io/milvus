@@ -53,6 +53,7 @@ type InterceptorBuildParam struct {
 	// TimeTickSyncMu orders complete Sync operations before the PChannel append lock.
 	TimeTickSyncMu         sync.Mutex
 	Context                context.Context // WAL-open context for bounded startup recovery; optional in tests.
+	WriterDone             <-chan struct{} // Closed when the writer seals or shuts down.
 	ChannelInfo            types.PChannelInfo
 	WAL                    *syncutil.Future[wal.WAL]    // The wal final object, can be used after interceptor is ready.
 	LastTimeTickMessage    message.ImmutableMessage     // The last time tick message in wal.

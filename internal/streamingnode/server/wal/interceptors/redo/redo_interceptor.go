@@ -14,16 +14,15 @@ import (
 )
 
 var (
-	_       interceptors.Interceptor                  = (*redoAppendInterceptor)(nil)
-	_       interceptors.InterceptorWithGracefulClose = (*redoAppendInterceptor)(nil)
-	ErrRedo                                           = errors.New("redo")
+	_       interceptors.Interceptor = (*redoAppendInterceptor)(nil)
+	ErrRedo                          = errors.New("redo")
 )
 
 // redoAppendInterceptor is an append interceptor to retry the append operation if needed.
 // It's useful when the append operation want to refresh the append context (such as timetick belong to the message)
 type redoAppendInterceptor struct {
 	shardManager shards.ShardManager
-	gracefulStop chan struct{}
+	writerDone   <-chan struct{}
 }
 
 func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
@@ -126,18 +125,14 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 				return ctx.Err()
 			case <-ready:
 				return nil
-			case <-r.gracefulStop:
-				return status.NewOnShutdownError("redo interceptor is on shutdown")
+			case <-r.writerDone:
+				return status.NewOnShutdownError("WAL writer stopped while waiting for a growing segment")
 			}
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (r *redoAppendInterceptor) GracefulClose() {
-	close(r.gracefulStop)
 }
 
 func (r *redoAppendInterceptor) Close() {}

@@ -73,9 +73,13 @@ func adaptImplsToRWWAL(
 	if roWAL.Channel().AccessMode != types.AccessModeRW {
 		panic("wal should be read-write")
 	}
-	// build append interceptor for a wal.
+	// End writer-only waits on Seal while the WAL context continues draining accepted writes.
+	writerCtx, cancelWriter := context.WithCancel(roWAL.availableCtx)
+	interceptorParam.WriterDone = writerCtx.Done()
 	wal := &walAdaptorImpl{
 		roWALAdaptorImpl: roWAL,
+		writerCtx:        writerCtx,
+		cancelWriter:     cancelWriter,
 		rwWALImpls:       roWAL.roWALImpls.(walimpls.WALImpls),
 		// TODO: remove the pool, use a queue instead.
 		appendExecutionPool:    conc.NewPool[struct{}](0),
@@ -85,7 +89,6 @@ func adaptImplsToRWWAL(
 		isFenced:               atomic.NewBool(false),
 		appendRateCounter:      utility.NewAverageRateCounter(10 * time.Second), // 10 second sliding window
 	}
-	wal.writerCtx, wal.cancelWriter = context.WithCancel(roWAL.availableCtx)
 	wal.writeMetrics.SetLogger(wal.Logger())
 	interceptorParam.WAL.Set(wal)
 	wal.RegisterMemoryObserver()

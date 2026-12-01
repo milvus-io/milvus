@@ -58,14 +58,14 @@ type localReplica struct {
 	handoffTickTerm           int64
 	handoffTick               uint64
 	prepared, sealing, sealed int64
-	// Retain an unconfirmed outbound Seal across retries of this promotion.
-	successorSealTerm, successorSealSource int64
-	target                                 replicaTarget
-	instance                               wal.WAL
-	id                                     int64
-	running                                bool
-	state                                  streamingpb.LocalWALReplica_State
-	cancel                                 context.CancelFunc
+	// Progress for the current outbound handoff, owned by operations.
+	handoff  *writerHandoff
+	target   replicaTarget
+	instance wal.WAL
+	id       int64
+	running  bool
+	state    streamingpb.LocalWALReplica_State
+	cancel   context.CancelFunc
 }
 
 func newReplicaControl(nodeID int64, opener wal.Opener, advertise func(context.Context, string, *streamingpb.WALAdvertisement) error) *ReplicaControl {
@@ -332,20 +332,25 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 	}
 
 	if want.AccessMode == types.AccessModeRW && (current == nil || current.Channel() != want) {
-		source, err := c.writerSource(ctx, want)
+		h, err := c.writerHandoff(ctx, r, want)
 		if err != nil {
 			return current, err
 		}
-		if source != 0 && current == nil {
+		if current == nil && (h.source.node != 0 || want.Term > 1) {
 			read := want
 			read.Term, read.AccessMode = 0, types.AccessModeRO
 			current, err = c.opener.Open(ctx, &wal.OpenOption{Channel: read})
-			if err != nil {
+			// Only the authorized writer can initialize or migrate a checkpoint.
+			if err != nil && (!errors.Is(err, wal.ErrReplicaCheckpointNotReady) || h.source.node != 0 && h.deadline.Load() == nil) {
 				return c.openFailure(ctx, name, r, nil, err)
 			}
 		}
-		if current != nil {
-			writer, err := c.prepareSuccessor(ctx, r, current, target, source)
+		if current == nil {
+			if err := h.activate(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			writer, err := h.promote(ctx, current)
 			if err != nil {
 				return c.openFailure(ctx, name, r, current, err)
 			}
@@ -397,31 +402,21 @@ func (c *ReplicaControl) openFailure(ctx context.Context, name string, r *localR
 	return reader, nil
 }
 
-func (c *ReplicaControl) checkWriter(ctx context.Context, want types.PChannelInfo) error {
-	source, err := c.writerSource(ctx, want)
-	if err != nil {
-		return err
-	}
-	if source != 0 {
-		return status.NewIgnoreOperation("waiting for writer on node %d to seal %s", source, want.Name)
-	}
-	return nil
-}
-
-func (c *ReplicaControl) writerSource(ctx context.Context, want types.PChannelInfo) (int64, error) {
+// writerSource reads the grant and the advertised predecessor registration.
+func (c *ReplicaControl) writerSource(ctx context.Context, want types.PChannelInfo) (writerRegistration, map[string]*sessionutil.Session, error) {
 	t, err := c.authority(ctx, want.Name)
 	if err != nil {
-		return 0, err
+		return writerRegistration{}, nil, err
 	}
 	if t.WriterReplicaId != want.WALReplicaID || t.WriterTerm != want.Term {
-		return 0, status.NewUnmatchedChannelTerm(want.Name, want.Term, t.WriterTerm)
+		return writerRegistration{}, nil, status.NewUnmatchedChannelTerm(want.Name, want.Term, t.WriterTerm)
 	}
 	sessions, _, err := c.sessions(ctx, typeutil.StreamingNodeRole)
 	if err != nil {
-		return 0, err
+		return writerRegistration{}, nil, err
 	}
 	registered := false
-	var source int64
+	var source writerRegistration
 	for _, session := range sessions {
 		if session.ServerID == c.nodeID {
 			registered = !session.Stopping
@@ -430,17 +425,17 @@ func (c *ReplicaControl) writerSource(ctx context.Context, want types.PChannelIn
 		// still be draining. Only a sealed route or lease loss permits takeover.
 		for _, ad := range session.WALReplicas {
 			if ad.Pchannel == want.Name && ad.WriterTerm != nil && (ad.WalReplicaId != want.WALReplicaID || ad.GetWriterTerm() != want.Term) {
-				if source != 0 && source != session.ServerID {
-					return 0, status.NewIgnoreOperation("multiple writers draining WAL %s", want.Name)
+				if source.node != 0 && source.node != session.ServerID {
+					return writerRegistration{}, nil, status.NewIgnoreOperation("multiple writers draining WAL %s", want.Name)
 				}
-				source = session.ServerID
+				source = registrationOf(&session.SessionRaw)
 			}
 		}
 	}
 	if !registered {
-		return 0, status.NewOnShutdownError("target writer session is no longer active")
+		return writerRegistration{}, nil, status.NewOnShutdownError("target writer session is no longer active")
 	}
-	return source, nil
+	return source, sessions, nil
 }
 
 func (c *ReplicaControl) instances() []wal.WAL {
