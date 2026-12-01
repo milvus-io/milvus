@@ -38,7 +38,6 @@ const (
 	compactionTargetWriteEpoch          = MetaPrefix + "/compaction-target-create-epoch"
 	compactionTargetCreateFencePrefix   = MetaPrefix + "/compaction-target-create-fence"
 	activeOptimizeTargetPrefix          = MetaPrefix + "/active-optimize-target"
-	AnalyzeTaskPrefix                   = MetaPrefix + "/analyze-task"
 	PartitionStatsInfoPrefix            = MetaPrefix + "/partition-stats"
 	PartitionStatsCurrentVersionPrefix  = MetaPrefix + "/current-partition-stats-version"
 	StatsTaskPrefix                     = MetaPrefix + "/stats-task"
@@ -46,7 +45,6 @@ const (
 	ExternalCollectionRefreshTaskPrefix = MetaPrefix + "/external-collection-refresh-task"
 	SnapshotPrefix                      = MetaPrefix + "/snapshot"
 	ExportSnapshotJobPrefix             = MetaPrefix + "/export-snapshot-job"
-	SegmentChangeGroupPrefix            = MetaPrefix + "/segment-change-group"
 	DataViewPrefix                      = "coord/dv"
 
 	NonRemoveFlagTomestone = "non-removed"

@@ -190,15 +190,17 @@ func (m *catalogCompactionTargetMemoryKV) MultiSaveAndRemove(ctx context.Context
 	defer m.writes.Unlock()
 	for _, pred := range preds {
 		value, err := m.Load(ctx, pred.Key())
-		switch pred.Type() {
-		case predicates.PredTypeNotExist:
+		switch pred.Target() {
+		case predicates.PredTargetKeyNotExist:
 			if err == nil {
 				return merr.ErrCompactionPlanConflict
 			}
-		case predicates.PredTypeEqual:
+		case predicates.PredTargetValueEqual:
 			if err != nil || !pred.IsTrue(value) {
 				return merr.ErrCompactionPlanConflict
 			}
+		default:
+			panic("unexpected compaction target predicate")
 		}
 	}
 	return m.MemoryKV.MultiSaveAndRemove(ctx, saves, removals)
