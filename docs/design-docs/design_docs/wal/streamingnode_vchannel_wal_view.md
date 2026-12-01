@@ -251,7 +251,7 @@ classifier.
 For Preparing, a writer's `OnUnrecoverable` reports the failure to Coord. A WAL
 reader retries its current version after a local loading failure and reports
 Ready to the writer once its own preparation succeeds.
-[WAL replica preparation](wal-replica-protocol.md#4-up-和-down-的多副本确认)
+[WAL replica preparation](wal-replica-protocol.md#4-confirming-up-and-down)
 
 SN recovery retains the existing UpRecovering exception: a local recovery failure preserves the Up
 record and does not directly report Unrecoverable; the query error path is

@@ -244,7 +244,7 @@ Each Up version has its own recovery record. With WAL replicas, Coord sends
 ViewSync commands to the RW, which replicates the target to the ROs. All use
 the same local state machine. The RW owns the recovery records and the
 acknowledgements to Coord. Each RO reports its local transitions to the RW.
-[WAL replica protocol](../wal/wal-replica-protocol.md#4-up-和-down-的多副本确认)
+[WAL replica protocol](../wal/wal-replica-protocol.md#4-confirming-up-and-down)
 
 StreamingNode resource acquisition exposes both successful and unrecoverable
 callbacks. The handler wires them to `OnReady` and `OnUnrecoverable`, including

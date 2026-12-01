@@ -11,9 +11,9 @@ service owns only connection/subscription lifetimes. QN does not implement Watch
 
 StreamingClient obtains the current writer for each PChannel from StreamingNode sessions. The Proxy subscribes to that writer's local directory and sends all WAL-side query plans, including Bounded, to the writer. At Seal, the directory stream ends. The resumable client invalidates its cached candidates, reconnects to the next writer, and requests a fresh snapshot. RO replicas continue to consume the WAL and prepare the same logical Views.
 
-TODO: Add RO query routing with directory subscriptions scoped to the selected WAL replica. [WAL session discovery protocol](../../wal/wal-replica-protocol.md#2-sn-session-发布-wal-路由)
+TODO: Add RO query routing with directory subscriptions scoped to the selected WAL replica. [WAL session discovery protocol](../../wal/wal-replica-protocol.md#2-wal-routes-in-sn-sessions)
 
-A Ready report for a logical View is scoped to the WAL replica on its active watch. The RW matches the shard and QueryView version; the RO keeps prepared resources for promotion and serves queries once it becomes the writer. On process restart, a persisted Up resumes as UpRecovering without an inherited serving lease. [WAL replica confirmations](../../wal/wal-replica-protocol.md#4-up-和-down-的多副本确认)
+A Ready report for a logical View is scoped to the WAL replica on its active watch. The RW matches the shard and QueryView version; the RO keeps prepared resources for promotion and serves queries once it becomes the writer. On process restart, a persisted Up resumes as UpRecovering without an inherited serving lease. [WAL replica confirmations](../../wal/wal-replica-protocol.md#4-confirming-up-and-down)
 
 ## Integration with the query client
 

@@ -1,45 +1,45 @@
-# WAL 多副本工作流
+# WAL replica workflows
 
-同一 PChannel 的各副本独立读取共享 WAL。RW 负责 Append、WAL 侧查询和完整 RecoveryStorage 的持久化；RO 持有本地 WAL Buffer、scanner 及按需加载的 QueryRuntime。RW 仅把已发布的 WALCheckpoint 和 QueryView 信号发给 RO。两端共享恢复所需的 etcd、对象存储及 WAL。[副本状态机与 Coord 收敛](wal-replica-state-machine.md) · [协议与时序](wal-replica-protocol.md) · [截断与加载的正确性条件](wal-replica-commit.md)
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, WAL queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint and QueryView signals. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
 
-| 流程 | 输入和完成条件 |
+| Workflow | Inputs and completion conditions |
 | --- | --- |
-| 分配 | Coord 按 SN 资源组为每组放置一个副本，writer 优先放在 streaming.primaryResourceGroup。持久化 desired topology 后向所有存活 SN 广播，重启或未收敛时重发。SN 独立发布自己的可服务路由。 |
-| 冷启动 RO | 等待 RW 发布格式 2 的 checkpoint，再从 etcd 读取该 PChannel 已持久化的 Up View，从安全 MessageID 开 scanner，重建 Buffer；按 View 版本读取查询元数据和对象、补齐尾部。已持久 Up 走 UpRecovering，满足本地资源、追赶和租约条件后才服务。首次装入以持久状态为入口；有 RW 时再对齐当前 QueryView 目标和 checkpoint。 |
-| 稳态 | RO 观察到的有序 WAL 进入 Buffer，同时分发给已注册的读者。RW 成功持久化的 checkpoint 推进 Buffer 的释放边界。准备新 View 时才读取它需要的 Schema、Segment 元数据、数据文件和历史 Transform。 |
-| 冷启动 RW / 故障接管 | 持有目标 writer term 的实例先隔离旧发布者。首次初始化或从格式 1 迁移时，先提交格式 2 的 checkpoint，再从该物理位置创建本地 scanner 和 Buffer。从 etcd 恢复 writer 状态、从 S3 恢复 Summary，按组件边界补齐共享 WAL。完成后端 fencing 并观察本任 RecoveryBarrier 后开放写入并公告。普通 RO 无权自行接管。 |
-| 协作交接 | B 请求 A 强制同步一个持久 TimeTick，等原 scanner 观察到该点后，请 A 暂停并排尽持久化。在 A 仍可 Append 时，B 构建 writer 的内存状态并追尾。最后 A 停写、撤下 RW 公告，B 领取新 term、fence 后端并观察本任屏障，随后开放写入并公告。 |
+| Placement | Coord places one replica in each StreamingNode (SN) resource group and prefers `streaming.primaryResourceGroup` for the writer. It persists the desired topology, broadcasts it to all live SNs, and resends it after restart or while convergence is pending. Each SN publishes the routes it can serve. |
+| Cold RO startup | Wait for the writer's format-2 checkpoint, read the PChannel's persisted Up views from etcd and rebuild the buffer with a scanner opened at the safe MessageID. Load query metadata and objects for each view version and replay its missing tail. A persisted Up enters UpRecovering until local resources, catch-up and lease requirements are satisfied. Once a writer is available, reconcile the checkpoint and QueryView targets with it. |
+| Steady state | The RO buffers ordered WAL input and dispatches it to registered readers. The checkpoint persisted by the RW advances the buffer's release boundary. A new view loads the schemas, segment metadata, files and historical transforms it needs. |
+| Cold RW startup or failover | The instance granted the target writer term fences the old publisher. For initialization or format-1 migration, publish the format-2 checkpoint before creating the local scanner and buffer at its physical position. Recover writer metadata from etcd and the summary from S3, then replay the shared WAL from each component's boundary. Open and advertise write admission after backend fencing and observation of this term's RecoveryBarrier. Promotion requires a writer grant. |
+| Cooperative handoff | B asks A to sync a durable TimeTick. When its existing scanner observes that point, B asks A to pause and drain persistence. B rebuilds writer state and catches up while A still accepts appends. A then stops writes and withdraws its RW advertisement. B claims the new term, fences the backend, observes its own barrier, opens write admission and advertises. |
 
-接任者在交接中退出时，Coord 根据 SN session 重新选主，持久化更高任期的目标拓扑并广播 Sync。各 SN 按最新目标收敛。底层旧 writer 的隔离由 WAL fence 提供，本 PR 直接使用这一前置条件。[接任者退出时序](wal-replica-protocol.md#接任者在交接中退出)
+If the successor exits mid-handoff, Coord uses SN sessions to select a writer, persists a higher-term topology and broadcasts Sync. Each SN converges on the latest target. The protocol relies on the underlying WAL fence to isolate the previous writer. [Successor failure](wal-replica-protocol.md#successor-exit-during-handoff)
 
-全频道显式关闭后若立即收到重新开放的意图，Coord 先确认所有存活 SN 已接受包含空拓扑的全量 Sync，且本频道在途实例均已排空，再分配新 ID 与更高任期。其他 PChannel 可继续收敛。[关闭与重新开放](wal-replica-state-machine.md)
+If a reopen follows an explicit channel close, Coord first confirms that all live SNs have accepted the full Sync containing the empty topology and drained all instances and pending opens for that channel. It then allocates fresh IDs and a higher term. Other PChannels can converge independently. [Close and reopen](wal-replica-state-machine.md)
 
-## 重构外层 WALLifetime
+## The outer WAL lifetime
 
-现有 walLifetime 按 (term, available) 排序，一旦更换 term 就关闭整个 WAL 再 Open。多副本模式须改造外层 WALManager 的状态收敛与请求准入。一个本机 PChannel + WALReplicaID 持有同一个读侧实例。跨节点迁移创建新 ID；同一实例的角色切换由本地 WALLifetime 串行推进。拓扑修订去除陈旧目标；同一目标的 Sync 或交接重试复用已完成的动作。[当前生命周期](../../../../internal/streamingnode/server/walmanager/wal_lifetime.go) · [当前请求准入](../../../../internal/streamingnode/server/walmanager/manager_impl.go)
+The original `walLifetime` orders assignments by term and availability and closes and reopens the entire WAL on a term change. Replica-aware WALManager reconciliation and admission preserve one read side per local PChannel and WALReplicaID. Moving to another node creates a new ID. The local lifetime serializes role changes on the same instance. Topology revisions discard stale targets. A repeated Sync or handoff for the same target reuses completed work. [WAL lifetime](../../../../internal/streamingnode/server/walmanager/wal_lifetime.go) · [Request admission](../../../../internal/streamingnode/server/walmanager/manager_impl.go)
 
-| 转换 | 实例持有的资源和动作 |
+| Transition | Resource ownership and actions |
 | --- | --- |
-| 新分配的 ID → RO / RW | 创建 scanner、事务组装器、Buffer 和查询资源管理器，按上表相应的冷启动流程初始化。 |
-| RO → RW | 保留读侧实例、QueryRuntime 和在途查询。在 Catchup 成功后从稳定基线**新建 writer 侧 RecoveryStorage**，对它单独重放尚未覆盖的 Buffer 尾部。写侧恢复重放只投递给 writer，既有查询只继续接收原 scanner 的一次实时分发。 |
-| RW → RO | 在 Catchup 排尽持久化，Seal 时关闭 Append 和 Strong 准入并排尽在途写。仍属目标成员时将同一条 session 公告改为 RO；交还写权后释放专属 writer 状态。实例的 Buffer 在 RW 期间也持续维护，已有 scanner、QueryRuntime 和查询引用继续工作。 |
-| RO / RW → Closed | 退出或被新 ID 替换时停止准入，撤下路由并履行旧主的交接或隔离义务。取消订阅、停止后台任务、排空引用，再关闭实例。目标仍含旧 ID 时重报 Closed，目标移除该 ID 且本地排空后移出清单。 |
+| New ID → RO or RW | Create the scanner, transaction assembler, buffer and query resource manager. Follow the corresponding cold-start sequence above. |
+| RO → RW | Keep the reader, QueryRuntime and in-flight queries. After Catchup, build writer-side RecoveryStorage from the stable baseline and replay the uncovered buffer tail only to the writer. Existing views receive each live event once from the original scanner. |
+| RW → RO | Catchup drains persistence. Seal closes Append and Strong admission and drains in-flight writes. If the replica remains a member, update its session entry to RO. Release writer-only state after relinquishing write ownership. The buffer has stayed active throughout the RW term, so the scanner, QueryRuntime and query references continue to work. |
+| RO or RW → Closed | On removal or replacement by a new ID, stop admission, withdraw the route and complete the old writer's handoff or fencing obligations. Cancel subscriptions, stop background work, drain references and close the instance. Report Closed while the target still names the ID. Omit it from the inventory once removed and drained. |
 
-所有查询均向当前 RW 取 MVCC，RO 持续追赶 WAL 和准备 QueryView。RO 查询路由留待后续接入。查询的 WAL 部分在提供 MVCC 的同一实例执行，按主键回查也沿用此实例。Append 和 Strong 另行检查写准入和 writer term；从 A Seal 到 B 完成本任屏障且被客户端发现，两者会有等待窗口。角色切换本身不触发已 Up View 的重建。[查询发现](../qviews/query/replica_discovery.md)
+All queries obtain their MVCC point from the current RW. ROs follow the WAL and prepare QueryViews. Routing queries to ROs is future work. The WAL portion of a query, including primary-key lookups, executes on the instance that supplied the MVCC point. Append and Strong also check writer admission and term. They can wait from A's Seal until B completes its barrier and clients discover it. Changing roles preserves an existing Up view. [Query discovery](../qviews/query/replica_discovery.md)
 
-副本读侧的 `ReplicaQueries` 按 VChannel 管理 QueryView 引用。Preparing 登记引用时就开始保护该版本，Dropped 释放引用。冷启动 RW 和 RO 升主都在启动后台清理前把 writer 接到同一组引用。RecoveryStorage 清理 segment 时读取本机最老的在用 DataVersion，清理已删除的 VChannel 时确认本机引用已释放。新引用的准入与版本下界推进在同一个 VChannel 锁内完成，下界持久化后才能删除 segment 元数据。降主解除 writer 的关联，既有引用和 QueryRuntime 继续随读侧运行。
+On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Preparing protects the version as soon as its reference is registered. Dropped releases it. Both a cold writer and a promoted RO bind the writer to these references before starting background cleanup. RecoveryStorage consults the oldest local DataVersion in use before deleting segment metadata and checks for outstanding references before removing a dropped VChannel. The VChannel lock serializes reference admission and advancement of the version floor. Segment metadata deletion requires that floor to be durable. Demotion detaches the writer while the reader retains its references and QueryRuntime.
 
-## QueryView 多副本确认
+## QueryView confirmation across replicas
 
-QueryView 的逻辑身份为 ShardID + QueryViewVersion。RW 从当前 Watch 取得报告者的 WALReplicaID，以 ShardID + QueryViewVersion 匹配本地状态；重复回报幂等。RW 协调当前参与集合的 Ready 和 Down；RO 使用同一查询状态机准备和排空本地资源，回报本地状态。RW 在收到 Coord 的 Up 目标且参与者均已 Ready 后，先持久发布 Up，再同步该版本的 Up 状态并上报 Coord。Down 时先分发排空意图，各参与者遵守已有租约及操作引用；收齐 Down 或安全退出证明后，RW 才删除持久 Up 并上报。Dropped 继续走原释放流程。重连或换主后从新流收集本地状态；成员变化时按新集合判断，新增成员单独确认。[QueryView 状态机](../qviews/query_view_state_machine.md) · [成员确认规则](wal-replica-protocol.md)
+A logical view is identified by ShardID and QueryViewVersion. The RW obtains the reporting WALReplicaID from the current watch and matches the report to that view. Duplicate reports are idempotent. The RW coordinates Ready and Down across the current participants. ROs use the same state machine to prepare and drain local resources and report their state. When Coord requests Up and all participants are Ready, the RW persists Up, synchronizes it to the replicas and reports it to Coord. For Down, the RW first distributes the drain request. Each participant honors existing leases and operation references. After all have reported Down or safely exited, the RW deletes the durable Up and reports Down. Dropped follows the existing release path. After reconnect or writer change, the RW collects state on the new streams. Changes in membership use the new participant set, with each new member confirming independently. [QueryView state machine](../qviews/query_view_state_machine.md) · [Membership confirmation](wal-replica-protocol.md)
 
-## 运行代价
+## Runtime costs
 
-稳态 RO 无需镜像每个 Segment 或维护可发布的 Summary。View 加载和升主时承担相应的元数据读取、对象读取和尾部重放。长时间停滞的 checkpoint 或加载消费者会保留更多本地消息引用。协作时大部分恢复能在旧主仍可写时完成；故障接管时这段工作计入写服务的恢复时间。
+In steady state an RO needs neither a mirror of every segment nor a publishable summary. View loading and promotion incur metadata reads, object reads and tail replay. A stalled checkpoint or slow loader retains more local message references. A cooperative handoff can do most recovery work while the old writer is still available. During failover this work contributes to write recovery time.
 
-## 需要在实现中闭合的边界
+## Recovery boundaries
 
-| 场景 | 当前依据与待验证条件 |
+| Scenario | Requirement |
 | --- | --- |
-| RO 加载早于 Buffer 下界的历史 | 进程内消息引用只保护内存。历史 Delete 或 Segment 版本若已从对象存储移除，重新读取同一份元数据也无法恢复。沿用权威版本及现有保留范围，缺失时保持未就绪并上报；跨节点 Summary GC 继续作为独立议题。[Summary 保留边界](summary.md) |
-| 长时间无 checkpoint 通知或没有新数据 | 可在断流、重连或 Buffer 压力下重读已持久 checkpoint 以区别漏通知和发布停滞。真正停滞时仍要有内存预算和背压。B 在启动交接前也需要获得近期持久写入的追近证据；空闲 WAL 上不能无限等待“下一条消息”。A 即使在空闲时也强制写入 TimeTick，并按目标 term 复用该点供 B 重试。 |
+| A view needs history earlier than the RO buffer floor | In-process references protect memory. Once historical deletes or segment versions have been removed from object storage, rereading metadata cannot recover them. Use the authoritative version and its existing retention window. Report the view as unready if the history is missing. Cross-node summary GC is a separate issue. [Summary retention](summary.md) |
+| Checkpoint notifications or new WAL input stop | After disconnect, on reconnect or under buffer pressure, reread the persisted checkpoint to distinguish a missed notification from a stalled publication. A genuine stall still requires memory budgeting and backpressure. B needs evidence of a recent durable write to start handoff. A forces a TimeTick even on an idle WAL and reuses it for retries in the same target term. |
