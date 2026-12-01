@@ -34,7 +34,7 @@
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "query/CachedSearchIterator.h"
 #include "query/SearchBruteForce.h"
 #include "query/SearchOnSealed.h"
@@ -163,7 +163,7 @@ SearchOnSealedIndex(const FieldMeta& field,
 
 void
 SearchOnSealedColumn(const FieldMeta& field,
-                     ChunkedColumnInterface* column,
+                     ChunkStorage* column,
                      const SearchInfo& search_info,
                      const std::map<std::string, std::string>& index_info,
                      const void* query_data,

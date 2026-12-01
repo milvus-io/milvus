@@ -23,7 +23,7 @@
 #include "common/Schema.h"
 #include "common/protobuf_utils.h"
 #include "index/contracts/query/IVectorReader.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 
 namespace milvus::query {
 
@@ -39,7 +39,7 @@ SearchOnSealedIndex(const FieldMeta& field,
 
 void
 SearchOnSealedColumn(const FieldMeta& field,
-                     ChunkedColumnInterface* column,
+                     ChunkStorage* column,
                      const SearchInfo& search_info,
                      const std::map<std::string, std::string>& index_info,
                      const void* query_data,
@@ -65,7 +65,7 @@ SearchOnSealedIndex(const Schema& schema,
 
 inline void
 SearchOnSealedColumn(const Schema& schema,
-                     ChunkedColumnInterface* column,
+                     ChunkStorage* column,
                      const SearchInfo& info,
                      const std::map<std::string, std::string>& index_info,
                      const void* data,

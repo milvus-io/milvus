@@ -28,25 +28,23 @@
 #include "exec/expression/UnaryExpr.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "mmap/ChunkedColumn.h"
-#include "segcore/SegcoreConfig.h"
 #include "test_utils/cachinglayer_test_utils.h"
 
 class JsonStatsScanTestAccessor {
  public:
     static void
     SetColumn(milvus::index::JsonKeyStats& stats,
-              std::shared_ptr<milvus::ChunkedColumnInterface> column) {
+              std::shared_ptr<milvus::ColumnInterface> column) {
         stats.num_rows_ = column->NumRows();
         stats.shredding_columns_["test_path"] = std::move(column);
     }
 
     static void
-    AddProjection(
-        milvus::index::JsonKeyStats& stats,
-        const std::string& pointer,
-        milvus::index::JSONType type,
-        const std::string& field,
-        const std::shared_ptr<milvus::ChunkedColumnInterface>& column) {
+    AddProjection(milvus::index::JsonKeyStats& stats,
+                  const std::string& pointer,
+                  milvus::index::JSONType type,
+                  const std::string& field,
+                  const std::shared_ptr<milvus::ColumnInterface>& column) {
         stats.key_field_map_[pointer].insert(field);
         stats.shred_field_data_type_map_[field] = type;
         stats.shredding_columns_[field] = column;
@@ -55,25 +53,6 @@ class JsonStatsScanTestAccessor {
 
 namespace milvus::index {
 namespace {
-
-class JsonKeyStatsScanTest : public ::testing::TestWithParam<bool> {
- protected:
-    void
-    SetUp() override {
-        auto& config = segcore::SegcoreConfig::default_config();
-        previous_cursor_owns_pin_ = config.get_scan_cursor_owns_pin();
-        config.set_scan_cursor_owns_pin(GetParam());
-    }
-
-    void
-    TearDown() override {
-        segcore::SegcoreConfig::default_config().set_scan_cursor_owns_pin(
-            previous_cursor_owns_pin_);
-    }
-
- private:
-    bool previous_cursor_owns_pin_ = false;
-};
 
 struct ScanTrace {
     std::atomic<size_t> prefetch_calls{0};
@@ -198,7 +177,7 @@ struct ScanFixture {
     // The column borrows these backing bytes; destroy it before the buffers.
     std::vector<std::vector<char>> buffers;
     std::shared_ptr<ScanTrace> trace = std::make_shared<ScanTrace>();
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ColumnInterface> column;
 };
 
 bool
@@ -280,7 +259,7 @@ MakeColumn(const std::vector<int64_t>& chunk_rows,
 }
 
 std::unique_ptr<JsonKeyStats>
-MakeStats(const std::shared_ptr<ChunkedColumnInterface>& column) {
+MakeStats(const std::shared_ptr<ColumnInterface>& column) {
     storage::FileManagerContext ctx;
     ctx.fieldDataMeta = {1, 2, 3, 101, {}};
     ctx.fieldDataMeta.field_schema.set_data_type(proto::schema::DataType::JSON);
@@ -319,7 +298,7 @@ TEST(JsonStatsPrefetchTest, RepeatedStringPathSharesPhysicalReads) {
     // A demand read of the same projected cells reuses the warmed slot.
     const std::vector<std::string> expected{"commit", "issue", "commit"};
     for (int64_t i = 0; i < expected.size(); ++i) {
-        auto value = reader->Get(nullptr, i);
+        auto value = reader->Get(i);
         ASSERT_TRUE(value.has_value());
         EXPECT_EQ(std::get<std::string>(*value), expected[i]);
     }
@@ -400,7 +379,7 @@ TEST(JsonStatsPrefetchTest, ExistsMatchesPathComponentsAndHonorsCancellation) {
     EXPECT_EQ(other.trace->loaded_cells.load(), 0);
 }
 
-TEST_P(JsonKeyStatsScanTest, StringWindowsBorrowViewsAndHonorPinPolicy) {
+TEST(JsonKeyStatsScanTest, StringWindowsBorrowViewsAndUseResultOwnedPins) {
     const int64_t rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE * 3 + 17;
     std::vector<std::string> values(rows);
     for (int64_t i = 0; i < rows; ++i) {
@@ -436,19 +415,16 @@ TEST_P(JsonKeyStatsScanTest, StringWindowsBorrowViewsAndHonorPinPolicy) {
     EXPECT_EQ(fixture.trace->returned_rows, rows);
     EXPECT_LE(fixture.trace->largest_batch, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
     EXPECT_EQ(fixture.trace->legacy_string_views, 0);
-    EXPECT_EQ(
-        fixture.trace->pin_policy,
-        GetParam() ? ScanPinPolicy::CursorOwned : ScanPinPolicy::ResultOwned);
+    EXPECT_EQ(fixture.trace->pin_policy, ScanPinPolicy::ResultOwned);
     EXPECT_EQ(fixture.trace->pinned_chunks,
-              GetParam() ? (std::vector<int64_t>{0, 1})
-                         : (std::vector<int64_t>{0, 0, 0, 0, 1}));
+              (std::vector<int64_t>{0, 0, 0, 0, 1}));
     for (int64_t i = 0; i < rows; ++i) {
         EXPECT_EQ(valid[i], ValidRow(i));
         EXPECT_EQ(result[i], ValidRow(i) && i % 3 == 0);
     }
 }
 
-TEST_P(JsonKeyStatsScanTest, BinaryStringValuesKeepEmptyAndEmbeddedNulBytes) {
+TEST(JsonKeyStatsScanTest, BinaryStringValuesKeepEmptyAndEmbeddedNulBytes) {
     // Shredded ARRAY columns use STRING storage for BSON bytes. Reading must
     // not apply string terminators or reinterpret them as schema ARRAY views.
     const std::vector<std::string> values{
@@ -481,7 +457,7 @@ TEST_P(JsonKeyStatsScanTest, BinaryStringValuesKeepEmptyAndEmbeddedNulBytes) {
     EXPECT_EQ(result.count(), 4);
 }
 
-TEST_P(JsonKeyStatsScanTest, SkipUsesPhysicalCellOnceAndPreservesIncomingBits) {
+TEST(JsonKeyStatsScanTest, SkipUsesPhysicalCellOnceAndPreservesIncomingBits) {
     for (bool nullable : {false, true}) {
         SCOPED_TRACE(nullable);
         const int64_t first_rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 3;
@@ -524,8 +500,7 @@ TEST_P(JsonKeyStatsScanTest, SkipUsesPhysicalCellOnceAndPreservesIncomingBits) {
         EXPECT_EQ(skip_calls, (std::vector<int>{0, 1}));
         EXPECT_EQ(evaluated_rows, 5);
         EXPECT_EQ(fixture.trace->pinned_chunks,
-                  nullable ? (GetParam() ? (std::vector<int64_t>{0, 1})
-                                         : (std::vector<int64_t>{0, 0, 1}))
+                  nullable ? (std::vector<int64_t>{0, 0, 1})
                            : (std::vector<int64_t>{1}));
         for (int64_t i = 0; i < rows; ++i) {
             const bool is_valid = !nullable || ValidRow(i);
@@ -535,7 +510,7 @@ TEST_P(JsonKeyStatsScanTest, SkipUsesPhysicalCellOnceAndPreservesIncomingBits) {
     }
 }
 
-TEST_P(JsonKeyStatsScanTest, ResolvedCellsNeverPinPayloadOrValidity) {
+TEST(JsonKeyStatsScanTest, ResolvedCellsNeverPinPayloadOrValidity) {
     const int64_t first_rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 3;
     const int64_t rows = first_rows + 5 + 7;
     for (bool nullable : {false, true}) {
@@ -652,14 +627,14 @@ CheckFixedWidth(DataType type,
               *std::max_element(chunk_rows.begin(), chunk_rows.end()));
 }
 
-TEST_P(JsonKeyStatsScanTest, FixedWidthKeepsTypesAndDenseRowPositions) {
+TEST(JsonKeyStatsScanTest, FixedWidthKeepsTypesAndDenseRowPositions) {
     CheckFixedWidth<int64_t>(
         DataType::INT64, {9007199254740993LL, 0, -9007199254740993LL, 7, -3});
     CheckFixedWidth<double>(DataType::DOUBLE, {0.5, 0, -1.25, 1e100, -1e100});
     CheckFixedWidth<bool>(DataType::BOOL, {true, false, false, true, false});
 }
 
-TEST_P(JsonKeyStatsScanTest, LargeFixedWidthChunksPinOncePerChunk) {
+TEST(JsonKeyStatsScanTest, LargeFixedWidthChunksPinOncePerChunk) {
     const int64_t first_rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE * 16 + 3;
     const int64_t rows = first_rows + 5;
     std::vector<int64_t> integers(rows);
@@ -675,8 +650,7 @@ TEST_P(JsonKeyStatsScanTest, LargeFixedWidthChunksPinOncePerChunk) {
     CheckFixedWidth(DataType::BOOL, booleans, {first_rows, 5});
 }
 
-TEST_P(JsonKeyStatsScanTest,
-       PatternPredicatesKeepResultsAcrossWindowsAndChunks) {
+TEST(JsonKeyStatsScanTest, PatternPredicatesKeepResultsAcrossWindowsAndChunks) {
     const int64_t first_rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE * 3 + 3;
     const int64_t rows = first_rows + 5;
     const std::vector<std::string> samples{"ab猫-tail",
@@ -721,7 +695,7 @@ TEST_P(JsonKeyStatsScanTest,
     EXPECT_LE(fixture.trace->largest_batch, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
 }
 
-TEST_P(JsonKeyStatsScanTest, SkippedPatternDoesNotCompileInvalidRegex) {
+TEST(JsonKeyStatsScanTest, SkippedPatternDoesNotCompileInvalidRegex) {
     auto fixture = MakeColumn<std::string>(
         {DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 1},
         std::vector<std::string>(DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 1,
@@ -758,7 +732,7 @@ TEST_P(JsonKeyStatsScanTest, SkippedPatternDoesNotCompileInvalidRegex) {
     }
 }
 
-TEST_P(JsonKeyStatsScanTest, MissingPathDoesNotScanAndPinFailurePropagates) {
+TEST(JsonKeyStatsScanTest, MissingPathDoesNotScanAndPinFailurePropagates) {
     auto fixture =
         MakeColumn<std::string>({2}, {"a", "b"}, DataType::STRING, false);
     auto stats = MakeStats(fixture.column);
@@ -788,13 +762,6 @@ TEST_P(JsonKeyStatsScanTest, MissingPathDoesNotScanAndPinFailurePropagates) {
                      TargetBitmapView(valid)),
                  std::runtime_error);
 }
-
-INSTANTIATE_TEST_SUITE_P(ScanPinPolicy,
-                         JsonKeyStatsScanTest,
-                         ::testing::Values(false, true),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                             return info.param ? "CursorOwned" : "ResultOwned";
-                         });
 
 }  // namespace
 }  // namespace milvus::index

@@ -231,7 +231,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                                                     valid_res,
                                                     pointer);
     } else {
-        processed_size = ProcessDataChunks<Json>(
+        processed_size = ProcessDataByScan<Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer);
     }
     AssertInfo(processed_size == real_batch_size,

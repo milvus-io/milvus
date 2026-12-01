@@ -89,12 +89,12 @@ using namespace milvus::index;
 
 class JsonStatsProjectionTestAccessor {
  public:
-    static std::shared_ptr<ChunkedColumnInterface>&
+    static std::shared_ptr<ColumnInterface>&
     ShreddingColumn(JsonKeyStats& stats, const std::string& field_name) {
         return stats.shredding_columns_.at(field_name);
     }
 
-    static std::shared_ptr<ChunkedColumnInterface>&
+    static std::shared_ptr<ColumnInterface>&
     SharedColumn(JsonKeyStats& stats) {
         return stats.shared_column_;
     }
@@ -130,7 +130,7 @@ class CountingExistsColumn : public ChunkedVariableColumn<std::string> {
  public:
     CountingExistsColumn(std::shared_ptr<cachinglayer::CacheSlot<Chunk>> slot,
                          const FieldMeta& meta,
-                         std::shared_ptr<ChunkedColumnInterface> source)
+                         std::shared_ptr<ColumnInterface> source)
         : ChunkedVariableColumn<std::string>(std::move(slot), meta),
           source_(std::move(source)) {
     }
@@ -141,21 +141,17 @@ class CountingExistsColumn : public ChunkedVariableColumn<std::string> {
         return source_->Scan(ctx, options);
     }
 
-    void
-    BulkRawBsonAt(OpContext* ctx,
-                  std::function<void(BsonView, uint32_t, uint32_t)> fn,
-                  const uint32_t* rows,
-                  const uint32_t* offsets,
-                  int64_t count) const override {
+    TakeResultPtr
+    Take(OpContext* ctx, TakeOptions options) const override {
         ++shared_reads;
-        source_->BulkRawBsonAt(ctx, std::move(fn), rows, offsets, count);
+        return source_->Take(ctx, std::move(options));
     }
 
     mutable int64_t array_scans = 0;
     mutable int64_t shared_reads = 0;
 
  private:
-    std::shared_ptr<ChunkedColumnInterface> source_;
+    std::shared_ptr<ColumnInterface> source_;
 };
 
 // Use the production scan cursor and record every payload/validity pin.
@@ -845,18 +841,19 @@ enum class StatsLoadFailure { None, Transient, Persistent };
 
 class GatedPrefetchColumn : public TestMetricsColumn {
  public:
-    GatedPrefetchColumn(std::shared_ptr<ChunkedColumnInterface> column,
+    GatedPrefetchColumn(std::shared_ptr<ChunkStorage> column,
                         std::shared_future<void> release)
         : TestMetricsColumn(std::move(column), {}),
           release_(std::move(release)) {
     }
 
     void
-    PrefetchChunks(OpContext* ctx,
-                   const std::vector<int64_t>& cells) const override {
+    PrefetchFrom(OpContext* ctx,
+                 int64_t start,
+                 const milvus::detail::ColumnFilterPtr& filter) const override {
         started.set_value();
         release_.wait();
-        TestMetricsColumn::PrefetchChunks(ctx, cells);
+        TestMetricsColumn::PrefetchFrom(ctx, start, filter);
     }
 
     mutable std::promise<void> started;
@@ -1171,9 +1168,11 @@ TEST(JsonStatsLazyInitializationTest, FilterEvaluatesWhileProjectionIsLoading) {
     const auto kind = stats->GetShreddingField("/kind", JSONType::STRING);
     auto& column =
         JsonStatsProjectionTestAccessor::ShreddingColumn(*stats, kind);
+    auto raw = std::dynamic_pointer_cast<ChunkStorage>(column);
+    ASSERT_NE(raw, nullptr);
     std::promise<void> release;
     auto gated = std::make_shared<GatedPrefetchColumn>(
-        column, release.get_future().share());
+        std::move(raw), release.get_future().share());
     column = gated;
 
     // No row has operation "delete", so this AND can finish while /kind is cold.
@@ -2054,7 +2053,7 @@ class ShreddedOnlyGroupBySegment : public segcore::ChunkedSegmentSealedImpl {
     ShreddedOnlyGroupBySegment(SchemaPtr schema,
                                std::shared_ptr<JsonKeyStats> stats,
                                FieldId field,
-                               std::shared_ptr<ChunkedColumnInterface> column)
+                               std::shared_ptr<ChunkStorage> column)
         : ChunkedSegmentSealedImpl(schema,
                                    empty_index_meta,
                                    segcore::SegcoreConfig::default_config(),
@@ -2079,15 +2078,15 @@ class ShreddedOnlyGroupBySegment : public segcore::ChunkedSegmentSealedImpl {
         return stats_;
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field) const override {
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field) const override {
         return field == field_ ? column_ : nullptr;
     }
 
  private:
     std::shared_ptr<JsonKeyStats> stats_;
     FieldId field_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
 };
 }  // namespace
 
@@ -2176,11 +2175,11 @@ TEST(JsonContainsByStatsTest, GroupByReaderRetainsEmptyStringRawFallback) {
                                           1);
     auto reader = stats->CreateShreddingReader("/s", JSONType::STRING, 4);
     ASSERT_NE(reader, nullptr);
-    EXPECT_FALSE(reader->Get(nullptr, 0).has_value());
-    ASSERT_TRUE(reader->Get(nullptr, 1).has_value());
-    EXPECT_EQ(std::get<std::string>(*reader->Get(nullptr, 1)), "value");
-    EXPECT_FALSE(reader->Get(nullptr, 2).has_value());
-    EXPECT_FALSE(reader->Get(nullptr, 3).has_value());
+    EXPECT_FALSE(reader->Get(0).has_value());
+    ASSERT_TRUE(reader->Get(1).has_value());
+    EXPECT_EQ(std::get<std::string>(*reader->Get(1)), "value");
+    EXPECT_FALSE(reader->Get(2).has_value());
+    EXPECT_FALSE(reader->Get(3).has_value());
     Json raw{simdjson::padded_string(documents[0])};
     EXPECT_EQ(raw.at<std::string_view>("/s").value(), "");
 }
@@ -2627,7 +2626,7 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
                 fmt::format("exists_short_circuit_{}", id),
                 std::move(chunks)),
             nullptr);
-        auto wrap = [&](std::shared_ptr<ChunkedColumnInterface>& column) {
+        auto wrap = [&](std::shared_ptr<ColumnInterface>& column) {
             auto counted = std::make_shared<CountingExistsColumn>(
                 slot, (*schema)[fid], column);
             column = counted;
