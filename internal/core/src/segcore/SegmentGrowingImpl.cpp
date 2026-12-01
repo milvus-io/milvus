@@ -35,6 +35,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -50,6 +51,7 @@
 #include "boost/iterator/iterator_facade.hpp"
 #include "cachinglayer/CacheSlot.h"
 #include "common/Array.h"
+#include "common/ArrayValue.h"
 #include "common/StructElementOffsets.h"
 #include "common/ArrowDataWrapper.h"
 #include "common/Channel.h"
@@ -508,6 +510,62 @@ MeasureInsertField(const DataArray& data,
     return size;
 }
 
+template <typename IsValid, typename StringLength>
+void
+AddLoadedArrayLeafSize(CFieldLogicalSize& size,
+                       DataType element_type,
+                       bool nullable,
+                       size_t length,
+                       IsValid is_valid,
+                       StringLength string_length) {
+    if (nullable) {
+        size.validity_bits += length;
+    }
+
+    if (IsStringDataType(element_type)) {
+        for (size_t i = 0; i < length; ++i) {
+            if (is_valid(i)) {
+                size.payload_bytes += string_length(i);
+            }
+        }
+        return;
+    }
+
+    size_t present = 0;
+    for (size_t i = 0; i < length; ++i) {
+        present += is_valid(i);
+    }
+    size.payload_bytes += present * GetDataTypeSize(element_type);
+}
+
+void
+AddLoadedArraySize(CFieldLogicalSize& size, const ArrayValueView& array) {
+    const auto& element = array.type().array_element();
+    const auto element_type = array.element_type();
+    const auto length = array.size();
+    if (element_type != DataType::ARRAY) {
+        AddLoadedArrayLeafSize(
+            size,
+            element_type,
+            element.nullable(),
+            length,
+            [&array](size_t i) { return array.is_valid(i); },
+            [&array](size_t i) {
+                return array.get_data_unchecked<std::string_view>(i).size();
+            });
+        return;
+    }
+
+    if (element.nullable()) {
+        size.validity_bits += length;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if (array.is_valid(i)) {
+            AddLoadedArraySize(size, array.array_at(i));
+        }
+    }
+}
+
 std::optional<CFieldLogicalSize>
 MeasureLoadedField(const std::vector<FieldDataPtr>& batches,
                    const FieldMeta& field,
@@ -542,11 +600,20 @@ MeasureLoadedField(const std::vector<FieldDataPtr>& batches,
                 if (field.is_native_list_array()) {
                     const auto& value =
                         static_cast<const ArrayValue*>(data->Data())[row];
-                    AddScalarArraySize(size, value.output_data(), field);
+                    AddLoadedArraySize(size, value.View());
                 } else {
                     const auto& value =
                         static_cast<const Array*>(data->Data())[row];
-                    AddScalarArraySize(size, value.output_data(), field);
+                    AddLoadedArrayLeafSize(
+                        size,
+                        field.get_element_type(),
+                        field.is_element_nullable(),
+                        value.length(),
+                        [&value](int i) { return value.is_element_valid(i); },
+                        [&value](int i) {
+                            return value.get_data_unchecked<std::string_view>(i)
+                                .size();
+                        });
                 }
             } else if (type == DataType::VECTOR_ARRAY) {
                 // Nullable vector-array FieldData compacts the present rows.

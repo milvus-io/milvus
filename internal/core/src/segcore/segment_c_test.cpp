@@ -1160,6 +1160,7 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
     auto nullable = schema->AddDebugField("nullable", DataType::INT64, true);
     auto sparse = schema->AddDebugField(
         "sparse", DataType::VECTOR_SPARSE_U32_F32, 0, knowhere::metric::IP);
+    auto array = schema->AddDebugArrayField("array", DataType::INT16, true);
 
     constexpr int64_t rows = 3;
     auto dataset = DataGen(schema, rows);
@@ -1172,6 +1173,19 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
             validity->Set(1, true);
             validity->Set(2, false);
             data.mutable_scalars()->mutable_long_data()->set_data(1, 0);
+        } else if (data.field_id() == array.get()) {
+            auto* valid = data.mutable_valid_data();
+            valid->Resize(rows, false);
+            valid->Set(0, true);
+            valid->Set(1, true);
+            valid->Set(2, false);
+            auto* values = data.mutable_scalars()->mutable_array_data();
+            values->clear_data();
+            auto* first = values->add_data();
+            first->mutable_int_data()->add_data(7);
+            first->mutable_int_data()->add_data(99);
+            values->add_data()->mutable_int_data();
+            values->add_data()->mutable_int_data();
         } else if (data.field_id() == sparse.get()) {
             for (const auto& payload :
                  data.vectors().sparse_float_vector().contents()) {
@@ -1189,13 +1203,15 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
                     dataset.timestamps_.data(),
                     dataset.SharedRaw());
 
-    const int64_t fields[] = {nullable.get(), sparse.get()};
-    CFieldLogicalSize sizes[2] = {};
-    ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), fields, 2, sizes), 2);
+    const int64_t fields[] = {nullable.get(), sparse.get(), array.get()};
+    CFieldLogicalSize sizes[3] = {};
+    ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), fields, 3, sizes), 3);
     EXPECT_EQ(sizes[0].payload_bytes, sizeof(int64_t));
     EXPECT_EQ(sizes[0].validity_bits, rows);
     EXPECT_EQ(sizes[1].payload_bytes, sparse_bytes);
     EXPECT_EQ(sizes[1].validity_bits, 0);
+    EXPECT_EQ(sizes[2].payload_bytes, 2 * sizeof(int16_t));
+    EXPECT_EQ(sizes[2].validity_bits, rows);
 
     auto manager =
         storage::CreateChunkManager(get_default_local_storage_config());
@@ -1203,11 +1219,11 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
     auto recovered = CreateGrowingSegment(schema, empty_index_meta, 100);
     const auto status = LoadFieldData(recovered.get(), &load_info);
     ASSERT_EQ(status.error_code, Success);
-    CFieldLogicalSize recovered_sizes[2] = {};
+    CFieldLogicalSize recovered_sizes[3] = {};
     ASSERT_EQ(GetGrowingFieldLogicalSizes(
-                  recovered.get(), fields, 2, recovered_sizes),
-              2);
-    for (size_t i = 0; i < 2; ++i) {
+                  recovered.get(), fields, 3, recovered_sizes),
+              3);
+    for (size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(recovered_sizes[i].payload_bytes, sizes[i].payload_bytes);
         EXPECT_EQ(recovered_sizes[i].validity_bits, sizes[i].validity_bits);
     }

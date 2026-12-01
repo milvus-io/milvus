@@ -50,6 +50,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/segment_c.h"
 #include "segcore/Utils.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapManager.h"
@@ -423,6 +424,15 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
         segment->SetLoadInfo(load_info);
         milvus::tracer::TraceContext trace_ctx;
         ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
+        const int64_t field = nested_field.get();
+        CFieldLogicalSize size{};
+        ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), &field, 1, &size),
+                  1);
+        const auto& large_value =
+            rows[0].array_data().data(0).string_data().data(0);
+        EXPECT_EQ(size.payload_bytes, large_value.size() + 6);
+        EXPECT_EQ(size.validity_bits, 6);
+
         const auto arrow_projection = ArrowListToScalarFieldProto(
             *std::static_pointer_cast<arrow::ListArray>(nested_array),
             (*schema)[nested_field].get_array_type_schema());
