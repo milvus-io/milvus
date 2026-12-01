@@ -375,10 +375,11 @@ Shrinking below retained usage blocks growth until enough owners release it.
 
 Global manager locks cover metadata only. Before reserving a new file's header,
 a put marks its segment/generation as being created under the directory lock.
-If another put finds no published file but sees that mark, it skips caching
-without waiting or reserving capacity. The creator removes its mark on every
-exit, after releasing its file owners; Clear and configuration rebuild leave
-in-flight marks intact. A file is created outside manager locks and registered
+Other puts seeing that mark skip caching without waiting or reserving capacity,
+even if the file is already published. This keeps them out until the first put
+and its failure cleanup finish; cache reads remain allowed. The creator removes
+its mark on every exit, after releasing its file owners; Clear and configuration
+rebuild leave in-flight marks intact. A file is created outside manager locks and registered
 after its config epoch and generation are rechecked. Readers
 retain shared file ownership and release manager locks before taking a file lock.
 Writers serialize per file, reserve an unpublished slot, release the file index

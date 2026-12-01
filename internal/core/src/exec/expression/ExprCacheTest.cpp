@@ -4044,6 +4044,84 @@ TEST_F(DiskCacheRegistrationTest,
     EXPECT_EQ(manager.GetCurrentBytes(), 337u);
 }
 
+class DiskCacheFirstWriteTest
+    : public DiskCacheRegistrationTest,
+      public ::testing::WithParamInterface<
+          milvus::exec::ExprCacheTestPeer::DiskPutStage> {};
+
+TEST_P(DiskCacheFirstWriteTest,
+       PublishedFileSkipsCompetingPutUntilFirstWriteCleanupFinishes) {
+    config.disk_max_bytes = 1024;
+    ASSERT_TRUE(manager.SetConfig(config));
+    const auto pause_stage = GetParam();
+    const milvus::test::ExprCacheKey other{resident.segment_id, "other"};
+    std::promise<void> entered, resume;
+    auto ready = entered.get_future();
+    auto resumed = resume.get_future().share();
+    std::atomic<int> competing_stages{0};
+    std::future<bool> creator, contender;
+    auto release = folly::makeGuard([&] { resume.set_value(); });
+    creator = std::async(std::launch::async, [&] {
+        return Peer::Put(manager, resident, value, [&](Stage stage) {
+            if (stage == pause_stage) {
+                entered.set_value();
+                resumed.wait();
+                if (stage == Stage::SlotWrite) {
+                    const auto path =
+                        milvus::test::CacheFile(directory, resident.segment_id);
+                    const int read_only_fd = ::open(path.c_str(), O_RDONLY);
+                    ASSERT_GE(read_only_fd, 0);
+                    const int original_fd = milvus::exec::
+                        DiskSlotFileTestAccess::SwapFileDescriptor(
+                            Peer::DiskFileDuringPut(manager,
+                                                    resident.segment_id),
+                            read_only_fd);
+                    ::close(original_fd);
+                    return;  // pwrite fails; completed=true but used_count=0.
+                }
+                throw std::bad_alloc();
+            }
+        });
+    });
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    ASSERT_TRUE(Peer::IsDiskSegmentRegistered(manager, resident.segment_id));
+    // Reads still work once the slot has been published, before first-put
+    // cleanup. Before publication, the registered empty file is a cache miss.
+    ExprResCacheManager::Value got;
+    got.active_count = value.active_count;
+    EXPECT_EQ(manager.Get(resident, got), pause_stage == Stage::SlotWritten);
+    contender = std::async(std::launch::async, [&] {
+        return Peer::Put(
+            manager, other, value, [&](Stage) { ++competing_stages; });
+    });
+    ASSERT_EQ(contender.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(contender.get());
+    EXPECT_EQ(competing_stages.load(), 0);
+    resume.set_value();
+    release.dismiss();
+    EXPECT_EQ(creator.get(), pause_stage == Stage::SlotWrite);
+    Peer::AssertDiskState(manager, 0);
+    EXPECT_EQ(manager.GetCurrentBytes(), 0u);
+
+    // Failure removes the mark and file. Retry can create a fresh file, and
+    // subsequent writes to that initialized file are no longer skipped.
+    manager.Put(other, value);
+    manager.Put(resident, value);
+    ExpectHit(other);
+    ExpectHit(resident);
+    EXPECT_EQ(manager.GetEntryCount(), 2u);
+    Peer::AssertDiskState(manager, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FirstWriteStages,
+    DiskCacheFirstWriteTest,
+    ::testing::Values(
+        milvus::exec::ExprCacheTestPeer::DiskPutStage::SlotWrite,
+        milvus::exec::ExprCacheTestPeer::DiskPutStage::SlotWritten));
+
 TEST_F(DiskCacheRegistrationTest, ExistingFileSurvivesFailedPut) {
     manager.Put(resident, value);
     const milvus::test::ExprCacheKey another{resident.segment_id, "another"};

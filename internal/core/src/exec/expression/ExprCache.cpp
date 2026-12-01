@@ -725,6 +725,11 @@ ExprResCacheManager::PutInternal(const Key& key,
         const auto max_file_size = config_.disk_max_file_size;
         {
             std::shared_lock files_lock(disk_files_mutex_);
+            // A published file may still be in its first put. Let that put
+            // finish (including failure cleanup) before another writer joins.
+            if (disk_creating_segments_.count(key.SegmentKey())) {
+                return;
+            }
             const auto it = disk_files_.find(key.SegmentKey());
             if (it != disk_files_.end()) {
                 file = it->second;
@@ -733,13 +738,14 @@ ExprResCacheManager::PutInternal(const Key& key,
         if (!file) {
             std::unique_lock files_lock(disk_files_mutex_);
             // Recheck after upgrading from the shared directory lookup.
+            if (disk_creating_segments_.count(key.SegmentKey())) {
+                return;
+            }
             const auto it = disk_files_.find(key.SegmentKey());
             if (it != disk_files_.end()) {
                 file = it->second;
             } else {
-                if (!disk_creating_segments_.insert(key.SegmentKey()).second) {
-                    return;  // Another put is creating it; caching is optional.
-                }
+                disk_creating_segments_.insert(key.SegmentKey());
                 creating_file = true;
             }
         }
