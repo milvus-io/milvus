@@ -263,7 +263,8 @@ SealedIndexLoader::SealedIndexLoader(
         const bool is_compatible_nested =
             *file_manager_context_.use_async_load
                 ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                      storage::ResolveAsyncLoadExecutor({}, priority),
+                      storage::ResolveAsyncLoadExecutor(
+                          {}, &metadata_ctx.ctx, priority),
                       folly::coro::co_withCancellation(token,
                                                        std::move(check))))
                 : folly::coro::blockingWait(std::move(check));
