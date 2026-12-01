@@ -1779,8 +1779,11 @@ TEST(Indexing, DiskAnnEmbListBuildWithDataset) {
     auto empty_index = index::IndexFactory::GetInstance().CreateIndex(
         create_index_info, file_manager_context);
     ASSERT_NO_THROW(empty_index->BuildWithDataset(empty_dataset, build_conf));
-    auto empty_stats = empty_index->Upload();
+    auto empty_files = empty_index->Upload()->GetIndexFiles();
+    empty_index.reset();
     storage::DiskFileManagerImpl file_manager(file_manager_context);
+    file_manager.CacheIndexToDisk(empty_files,
+                                  milvus::proto::common::LoadPriority::HIGH);
     auto local_manager =
         storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
     const auto marker_path =
@@ -1791,8 +1794,6 @@ TEST(Indexing, DiskAnnEmbListBuildWithDataset) {
     BinarySet disk_marker;
     disk_marker.Append("empty_emb_list_offsets", marker_bytes, bytes);
     ExpectEmptyEmbListOffsetCount(std::move(disk_marker), 3);
-    auto empty_files = empty_stats->GetIndexFiles();
-    empty_index.reset();
 
     for (bool legacy : {false, true}) {
         if (legacy) {
@@ -1829,14 +1830,10 @@ TEST(Indexing, DiskAnnEmbListBuildWithDataset) {
         }
     }
     // A modern L2 zero-element marker without a bitmap stays empty.
-    empty_files.erase(
-        std::remove_if(empty_files.begin(),
-                       empty_files.end(),
-                       [](const auto& file) {
-                           return index::GetIndexFileName(file).starts_with(
-                               "valid_data_");
-                       }),
-        empty_files.end());
+    empty_files.erase(std::remove_if(empty_files.begin(),
+                                     empty_files.end(),
+                                     index::IsValidDataDiskFileSlice),
+                      empty_files.end());
     auto no_bitmap = index::IndexFactory::GetInstance().CreateIndex(
         create_index_info, file_manager_context);
     auto empty_load = generate_load_conf(index_type, knowhere::metric::L2, 0);
