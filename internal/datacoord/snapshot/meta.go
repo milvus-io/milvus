@@ -1167,7 +1167,7 @@ func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, candidate *d
 		if err := sm.chunkManager.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 			return false, merr.Wrap(err, "failed to remove pending snapshot manifests")
 		}
-		if err := sm.chunkManager.Remove(ctx, metadataPath); err != nil {
+		if err := sm.chunkManager.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 			return false, merr.Wrap(err, "failed to remove pending snapshot metadata")
 		}
 		if err := sm.catalog.DropSnapshot(ctx, current.GetCollectionId(), current.GetId()); err != nil {

@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kv_datacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -4707,6 +4709,41 @@ func TestSnapshotMeta_CleanupPendingSnapshot_MissingCandidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnapshotMeta_CleanupPendingSnapshot_MissingMetadataObject(t *testing.T) {
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	catalog := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	candidate := &datapb.SnapshotInfo{
+		Id:               5000,
+		CollectionId:     100,
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: 12345,
+	}
+	require.NoError(t, catalog.SaveSnapshot(ctx, candidate))
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), candidate.GetCollectionId(), candidate.GetId())
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	require.NoError(t, cm.Write(ctx, manifestPath, []byte("partial manifest")))
+
+	var remove func(*storage.LocalChunkManager, context.Context, string) error
+	patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+			if file == metadataPath {
+				return merr.WrapErrIoKeyNotFound(file)
+			}
+			return remove(cm, ctx, file)
+		}).Build()
+	defer patch.UnPatch()
+
+	sm := &SnapshotMeta{catalog: catalog, chunkManager: cm}
+	cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+	require.NoError(t, err)
+	require.True(t, cleaned, "missing metadata object must not block pending snapshot cleanup")
+	assert.NoFileExists(t, manifestPath)
+	rows, err := catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 }
 
 func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
