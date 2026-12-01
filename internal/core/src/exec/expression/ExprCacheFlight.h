@@ -114,11 +114,6 @@ class ExprCacheFlightCoordinator {
         std::chrono::steady_clock::time_point deadline_;
     };
 
-    enum class WaitStatus { Ready, Bypass, Cancelled };
-    struct WaitResult {
-        WaitStatus status{WaitStatus::Bypass};
-        std::shared_ptr<const Bitmaps> bitmaps;
-    };
     struct Stats {
         size_t flights;
         size_t waiters;
@@ -158,7 +153,9 @@ class ExprCacheFlightCoordinator {
                    const ExprResCacheManager::AdmissionTicket& ticket);
     ExprResCacheManager::AdmissionTicket
     TakeAdmission(const Handle& handle);
-    WaitResult
+    // Returns no result on cancellation, timeout, or cache invalidation.
+    // Callers must check their cancellation token before falling back.
+    std::shared_ptr<const Bitmaps>
     Wait(const Handle& handle,
          const folly::CancellationToken* cancel,
          const std::function<bool()>& cache_current);

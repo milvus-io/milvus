@@ -161,15 +161,15 @@ TEST_P(ExprCacheFlightTest, ReadyBeforeWaitAndReaderOutlivesMapEntry) {
     // Map entry is gone, but the follower still owns the old Flight.
     EXPECT_FALSE(flights.TryJoin(key));
     auto ready = flights.Wait(follower, nullptr, [] { return true; });
-    ASSERT_EQ(ready.status, Coordinator::WaitStatus::Ready);
-    EXPECT_EQ(ready.bitmaps->result.count(), rows);
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(ready->result.count(), rows);
     follower.Reset();
     EXPECT_EQ(flights.GetStats().flights, 0);
     auto next = flights.TryJoin(key);
     EXPECT_TRUE(next.IsLeader());
     EXPECT_EQ(flights.GetStats().flights, 1);
     EXPECT_GT(manager.GetMaterializationBytes(), 0);
-    ready.bitmaps.reset();
+    ready.reset();
     EXPECT_EQ(manager.GetMaterializationBytes(), 0);
 }
 
@@ -177,10 +177,10 @@ TEST_P(ExprCacheFlightTest, LeaderScopeExitWakesFollowers) {
     auto leader = flights.TryJoin(Key());
     auto follower = flights.TryJoin(Key());
     auto waiting = std::async(std::launch::async, [&] {
-        return flights.Wait(follower, nullptr, [] { return true; }).status;
+        return flights.Wait(follower, nullptr, [] { return true; });
     });
     leader.Reset();
-    EXPECT_EQ(waiting.get(), Coordinator::WaitStatus::Bypass);
+    EXPECT_FALSE(waiting.get());
 }
 
 TEST_P(ExprCacheFlightTest, JoiningAfterNoWaitersCheckFallsBack) {
@@ -193,8 +193,7 @@ TEST_P(ExprCacheFlightTest, JoiningAfterNoWaitersCheckFallsBack) {
     EXPECT_TRUE(flights.HasWaiters(leader));
     flights.Abort(leader);
     auto waited = flights.Wait(follower, nullptr, [] { return true; });
-    EXPECT_EQ(waited.status, Coordinator::WaitStatus::Bypass);
-    EXPECT_FALSE(waited.bitmaps);
+    EXPECT_FALSE(waited);
     follower.Reset();
     EXPECT_FALSE(flights.HasWaiters(leader));
 }
@@ -203,8 +202,7 @@ TEST_P(ExprCacheFlightTest, IncompleteResultsAreNotPublished) {
     auto leader = flights.TryJoin(Key());
     auto follower = flights.TryJoin(Key());
     flights.Complete(leader, Bits(rows - 1));
-    EXPECT_EQ(flights.Wait(follower, nullptr, [] { return true; }).status,
-              Coordinator::WaitStatus::Bypass);
+    EXPECT_FALSE(flights.Wait(follower, nullptr, [] { return true; }));
 }
 
 TEST_P(ExprCacheFlightTest, TimeoutDoesNotRemoveOrCancelLeader) {
@@ -213,15 +211,13 @@ TEST_P(ExprCacheFlightTest, TimeoutDoesNotRemoveOrCancelLeader) {
     auto leader = flights.TryJoin(Key());
     auto follower = flights.TryJoin(Key());
     auto start = std::chrono::steady_clock::now();
-    EXPECT_EQ(flights.Wait(follower, nullptr, [] { return true; }).status,
-              Coordinator::WaitStatus::Bypass);
+    EXPECT_FALSE(flights.Wait(follower, nullptr, [] { return true; }));
     EXPECT_GE(std::chrono::steady_clock::now() - start, 20ms);
     follower.Reset();
     auto another = flights.TryJoin(Key());
     EXPECT_FALSE(another.IsLeader());
     flights.Complete(leader, Bits());
-    EXPECT_EQ(flights.Wait(another, nullptr, [] { return true; }).status,
-              Coordinator::WaitStatus::Ready);
+    EXPECT_TRUE(flights.Wait(another, nullptr, [] { return true; }));
 }
 
 TEST_P(ExprCacheFlightTest, CancelAndHotDisableExitWithoutLeaderNotification) {
@@ -230,14 +226,13 @@ TEST_P(ExprCacheFlightTest, CancelAndHotDisableExitWithoutLeaderNotification) {
     folly::CancellationSource source;
     auto token = source.getToken();
     auto waiting = std::async(std::launch::async, [&] {
-        return flights.Wait(follower, &token, [] { return true; }).status;
+        return flights.Wait(follower, &token, [] { return true; });
     });
     source.requestCancellation();
-    EXPECT_EQ(waiting.get(), Coordinator::WaitStatus::Cancelled);
+    EXPECT_FALSE(waiting.get());
     flight_config.enabled = false;
     flights.Configure(flight_config);
-    EXPECT_EQ(flights.Wait(follower, nullptr, [] { return true; }).status,
-              Coordinator::WaitStatus::Bypass);
+    EXPECT_FALSE(flights.Wait(follower, nullptr, [] { return true; }));
     EXPECT_FALSE(flights.TryJoin(Key("other")));
     EXPECT_EQ(flights.GetStats().flights, 1);
 }
@@ -671,8 +666,7 @@ TEST_P(ExprCacheFlightTest, NoConsumersSkipSharedCopyAndPreserveAdmission) {
             release.dismiss();
             auto completed =
                 flights.Wait(observer, nullptr, [] { return true; });
-            EXPECT_EQ(completed.status, Coordinator::WaitStatus::Bypass);
-            EXPECT_FALSE(completed.bitmaps);
+            EXPECT_FALSE(completed);
             EXPECT_EQ(manager.GetMaterializationBytes(), 0);
             EXPECT_EQ(leader.wait_for(0ms), std::future_status::timeout);
 
@@ -681,9 +675,7 @@ TEST_P(ExprCacheFlightTest, NoConsumersSkipSharedCopyAndPreserveAdmission) {
             EXPECT_TRUE(late);
             if (late) {
                 EXPECT_FALSE(late.IsLeader());
-                EXPECT_EQ(
-                    flights.Wait(late, nullptr, [] { return true; }).status,
-                    Coordinator::WaitStatus::Bypass);
+                EXPECT_FALSE(flights.Wait(late, nullptr, [] { return true; }));
                 late.Reset();
             }
             backend_lock.unlock();
@@ -943,8 +935,7 @@ TEST_P(ExprCacheFlightTest,
     ASSERT_TRUE(flights.Configure(flight_config));
     EXPECT_EQ(manager.ConfigEpoch(), epoch);
     EXPECT_EQ(manager.GetEntryCount(), 1);
-    EXPECT_EQ(flights.Wait(follower, nullptr, [] { return true; }).status,
-              Coordinator::WaitStatus::Bypass);
+    EXPECT_FALSE(flights.Wait(follower, nullptr, [] { return true; }));
     EXPECT_FALSE(flights.TryJoin(key));
     follower.Reset();
     producer.Reset();

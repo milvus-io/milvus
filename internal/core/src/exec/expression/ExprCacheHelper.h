@@ -266,24 +266,22 @@ class ExprCacheHelper {
             coordinator.OfferAdmission(handle, ticket);
 
         if (handle && !handle.IsLeader()) {
-            Coordinator::WaitResult waited;
+            std::shared_ptr<const Coordinator::Bitmaps> waited;
             RunExprCacheBestEffort([&] {
                 waited = coordinator.Wait(handle, options.cancel, current);
             });
             CheckFlightCancellation(options);
             std::shared_ptr<Coordinator::Bitmaps> copy;
-            if (waited.bitmaps && current()) {
+            if (waited && current()) {
                 RunExprCacheBestEffort([&] {
                     auto lease =
                         manager.TryAcquireMaterialization(active_count);
                     if (lease)
                         copy = std::make_shared<Coordinator::Bitmaps>(
-                            std::move(*lease),
-                            waited.bitmaps->result,
-                            waited.bitmaps->valid);
+                            std::move(*lease), waited->result, waited->valid);
                 });
             }
-            waited.bitmaps.reset();
+            waited.reset();
             handle.Reset();
             CheckFlightCancellation(options);
             if (copy && current()) {

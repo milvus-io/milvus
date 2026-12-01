@@ -205,14 +205,14 @@ ExprCacheFlightCoordinator::TakeAdmission(const Handle& handle) {
     return handle.flight_->admission;
 }
 
-ExprCacheFlightCoordinator::WaitResult
+std::shared_ptr<const ExprCacheFlightCoordinator::Bitmaps>
 ExprCacheFlightCoordinator::Wait(const Handle& handle,
                                  const folly::CancellationToken* cancel,
                                  const std::function<bool()>& cache_current) {
     const auto& flight = handle.flight_;
     for (;;) {
         if (cancel && cancel->isCancellationRequested())
-            return {WaitStatus::Cancelled, {}};
+            return {};
         if (!IsEnabled() ||
             policy_epoch_.load(std::memory_order_acquire) !=
                 flight->policy_epoch ||
@@ -220,7 +220,7 @@ ExprCacheFlightCoordinator::Wait(const Handle& handle,
             return {};
         std::unique_lock lock(flight->mutex);
         if (flight->state == Flight::State::Ready)
-            return {WaitStatus::Ready, flight->bitmaps};
+            return flight->bitmaps;
         if (flight->state == Flight::State::Aborted)
             return {};
         const auto now = std::chrono::steady_clock::now();
