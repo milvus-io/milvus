@@ -118,6 +118,9 @@ func TestFieldLogicalSizesDowngradeRecovery(t *testing.T) {
 	ctx := context.Background()
 	mt, err := NewMemoryMeta(t)
 	require.NoError(t, err)
+	// Remote catalog loads do not apply local manifest path normalization.
+	// Exercise stamp invalidation even for a remote path with no Loon revision.
+	mt.ChunkManager = struct{ storage.ChunkManager }{mt.ChunkManager}
 	const base = "/test/storage/insert_log/2/3/4"
 	original := &datapb.SegmentInfo{
 		ID: 4, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 10, StorageVersion: storage.StorageV3,
@@ -147,7 +150,8 @@ func TestFieldLogicalSizesDowngradeRecovery(t *testing.T) {
 			record := proto.CloneOf(original)
 			record.ManifestPath, record.FieldLogicalSizesManifest, record.NumOfRows = tc.path, tc.stamp, tc.rows
 			require.NoError(t, mt.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{record}))
-			loaded := BootMetaWithLoader(t, mt.Catalog, 2, withoutDomainMetas).GetSegment(ctx, 4)
+			require.NoError(t, mt.ReloadFromKV(ctx, []int64{2}))
+			loaded := mt.GetSegment(ctx, 4)
 			require.Empty(t, loaded.GetBinlogs())
 			require.EqualValues(t, 100, loaded.GetStats().GetInsertBinlogSize())
 			if tc.known {
