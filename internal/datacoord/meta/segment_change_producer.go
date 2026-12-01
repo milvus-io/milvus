@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -233,14 +234,14 @@ func (m *Meta) RetireStreamingFlush(ctx context.Context, sourceID int64) error {
 			segments = append(segments, segment)
 		}
 	}
-	_, err := m.dropStreamingFlushGroupsLocked(ctx, segments)
+	_, err := m.dropStreamingFlushGroupsLocked(ctx, segments, false)
 	return err
 }
 
 // The caller holds the selected segment writer locks. Persist source/current
 // outputs together with the terminal group, so recovery never mistakes a
 // partially persisted DDL drop for corruption of accepted WAL rows.
-func (m *Meta) dropStreamingFlushGroupsLocked(ctx context.Context, segments []*SegmentInfo) (bool, error) {
+func (m *Meta) dropStreamingFlushGroupsLocked(ctx context.Context, segments []*SegmentInfo, needsVersion bool) (bool, error) {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	selected := make(map[int64]bool, len(segments))
@@ -260,6 +261,7 @@ func (m *Meta) dropStreamingFlushGroupsLocked(ctx context.Context, segments []*S
 		next := g.Clone()
 		next.State = model.SegmentChangeStateAborted
 		next.StreamingDataRetired = true
+		next.StreamingRetirementNeedsVersion = needsVersion
 		next.FailReason = "source rows retired by DDL"
 		// Keep the final commit set bounded independently of the partition's
 		// number of pending flushes. DDL retries already-retired groups safely.
@@ -282,4 +284,39 @@ func (m *Meta) dropStreamingFlushGroupsLocked(ctx context.Context, segments []*S
 		}
 		return true
 	})
+}
+
+// FenceRetiredStreamingFlush binds a Truncate retirement to a durable DataView.
+// A sealed-only recompute can be a no-op when the source never published.
+// The version gives SN a real end boundary for retained growing QueryViews.
+func (m *Meta) FenceRetiredStreamingFlush(ctx context.Context, groupID int64) error {
+	if m.DataViewManager == nil {
+		return nil
+	}
+	g := m.GetSegmentChangeGroup(ctx, 0, groupID)
+	if g == nil || g.Source != model.SegmentChangeSourceStreamingFlush || !g.StreamingDataRetired || !g.StreamingRetirementNeedsVersion || g.StreamingDataVersion != nil {
+		return nil
+	}
+	view, commit, abort, err := m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
+		CollectionID: g.CollectionID, StreamingRetirement: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer abort()
+	if view == nil {
+		// Collection drop ended the serving obligation.
+		return nil
+	}
+	// The DataView lock serializes concurrent fences. Recheck after acquiring it.
+	g = m.GetSegmentChangeGroup(ctx, 0, groupID)
+	if g == nil || g.Source != model.SegmentChangeSourceStreamingFlush || !g.StreamingDataRetired || !g.StreamingRetirementNeedsVersion || g.StreamingDataVersion != nil {
+		return nil
+	}
+	g.StreamingDataVersion = view.GetDataVersion()
+	if err := m.UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx, view, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(g)}); err != nil {
+		return err
+	}
+	commit()
+	return nil
 }

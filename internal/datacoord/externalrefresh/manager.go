@@ -573,6 +573,11 @@ func (m *Manager) publishRefreshJob(ctx context.Context, job *datapb.ExternalCol
 	if !m.checker.refreshedSchemaVisible(job) {
 		return merr.WrapErrServiceNotReadyMsg("external refresh schema is not published")
 	}
+	if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, job.GetJobId(), ""); g != nil {
+		if err := m.mt.RequirePublishedChange(ctx, g); err != nil {
+			return err
+		}
+	}
 	r := resource.Resource()
 	if r == nil {
 		return merr.WrapErrServiceNotReadyMsg("QueryView coordinator is not initialized")

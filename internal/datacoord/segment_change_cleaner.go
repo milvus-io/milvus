@@ -116,7 +116,7 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.SegmentChangeGroup, tasks map[int64]*datapb.CompactionTask) bool {
 	switch g.Source {
 	case model.SegmentChangeSourceStreamingFlush:
-		if !g.StreamingHandoffAcknowledged && !g.StreamingDataRetired {
+		if !g.StreamingHandoffAcknowledged && (!g.StreamingDataRetired || g.StreamingRetirementNeedsVersion) {
 			return false
 		}
 		if len(g.SortJobs) > 0 && c.compactionMeta == nil {

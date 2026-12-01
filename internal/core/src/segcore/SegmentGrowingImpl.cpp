@@ -2530,8 +2530,50 @@ SegmentGrowingImpl::chunk_string_view_impl(
     FieldId field_id,
     int64_t chunk_id,
     std::optional<std::pair<int64_t, int64_t>> offset_len) const {
-    ThrowInfo(ErrorCode::NotImplemented,
-              "chunk string view impl not implement for growing segment");
+    (void)op_ctx;
+    auto schema = get_schema_snapshot();
+    const auto& meta = (*schema)[field_id];
+    AssertInfo(IsStringDataType(meta.get_data_type()),
+               "string views require a string field");
+    const auto* values = insert_record_.get_data<std::string>(field_id);
+    const auto chunk_rows = values->get_size_per_chunk();
+    const auto active_count = insert_record_.ack_responder_.GetAck();
+    AssertInfo(chunk_id >= 0 && chunk_id <= active_count / chunk_rows,
+               "invalid growing string chunk");
+    const auto start = offset_len ? offset_len->first : 0;
+    AssertInfo(start >= 0 && start <= chunk_rows,
+               "invalid growing string view offset");
+    const auto logical_start = chunk_id * chunk_rows + start;
+    AssertInfo(logical_start <= active_count,
+               "growing string view exceeds acknowledged rows");
+    const auto len = offset_len
+                         ? offset_len->second
+                         : std::min(chunk_rows, active_count - logical_start);
+    AssertInfo(len >= 0 && len <= chunk_rows - start &&
+                   len <= active_count - logical_start,
+               "invalid growing string view length");
+
+    std::shared_ptr<FixedVector<bool>> validity;
+    if (meta.is_nullable()) {
+        validity = std::make_shared<FixedVector<bool>>(len);
+        std::vector<int64_t> offsets(len);
+        std::iota(offsets.begin(), offsets.end(), logical_start);
+        insert_record_.get_valid_data(field_id)->bulk_is_valid(
+            offsets.data(), len, validity->data());
+    }
+    std::vector<std::string_view> views;
+    views.reserve(len);
+    for (int64_t i = 0; i < len; ++i) {
+        // view_element handles both heap and mmap-backed string chunks.
+        views.push_back(!validity || (*validity)[i]
+                            ? values->view_element(logical_start + i)
+                            : std::string_view{});
+    }
+    auto valid = validity ? ValidityView::FromExpanded(validity->data())
+                          : ValidityView{};
+    return cachinglayer::PinWrapper<
+        std::pair<std::vector<std::string_view>, ValidityView>>(
+        std::move(validity), std::make_pair(std::move(views), valid));
 }
 
 cachinglayer::PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>

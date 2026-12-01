@@ -1572,12 +1572,13 @@ class TestMilvusClientEntityTTLValid(TestMilvusClientV2Base):
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
         nb = 200
-        ttl_seconds = 8
+        ttl_seconds = 60
 
         self._create_ttl_collection(client, collection_name)
 
         # Insert data with short TTL
-        future_ttl = (datetime.now(UTC) + timedelta(seconds=ttl_seconds)).isoformat()
+        expiry = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+        future_ttl = expiry.isoformat()
         vectors = cf.gen_vectors(nb, dim=default_dim)
         rows = [
             {default_primary_key_field_name: i, "ttl": future_ttl, default_vector_field_name: list(vectors[i])}
@@ -1585,6 +1586,9 @@ class TestMilvusClientEntityTTLValid(TestMilvusClientV2Base):
         ]
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
+        self.wait_for_compaction_eligible_segments(
+            client, collection_name, 1, timeout=30, index_name=default_vector_field_name
+        )
 
         # Record row_count before expiry
         stats_before = self.get_collection_stats(client, collection_name)[0]
@@ -1592,16 +1596,24 @@ class TestMilvusClientEntityTTLValid(TestMilvusClientV2Base):
         log.info(f"Row count before expiry: {row_count_before}")
 
         # Wait for TTL to expire
-        time.sleep(ttl_seconds)
+        time.sleep(max(0, (expiry - datetime.now(UTC)).total_seconds()))
         self._wait_until_count(client, collection_name, expected_count=0)
 
         # Trigger compaction and wait for it to complete
-        self.compact(client, collection_name)
-        time.sleep(10)
+        compact_id = self.compact(client, collection_name)[0]
+        self.wait_for_compaction_ready(client, compact_id, timeout=180)
 
-        # Verify row_count decreases after compaction
-        stats_after = self.get_collection_stats(client, collection_name)[0]
-        row_count_after = stats_after.get("row_count", 0)
+        # Task completion precedes the output group's publication.
+        deadline = time.monotonic() + 180
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "TTL compaction did not publish reclaimed rows"
+            stats_after = self.get_collection_stats(client, collection_name, timeout=remaining)[0]
+            row_count_after = stats_after.get("row_count", 0)
+            assert time.monotonic() < deadline, stats_after
+            if row_count_after < row_count_before:
+                break
+            time.sleep(max(0, min(0.5, deadline - time.monotonic())))
         log.info(f"Row count after compaction: {row_count_after}")
         assert row_count_after < row_count_before, (
             f"Expected row_count to decrease after compaction, before={row_count_before}, after={row_count_after}"

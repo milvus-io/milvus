@@ -246,6 +246,7 @@ class TestSearchIteratorIndependent(TestMilvusClientV2Base):
         idx.add_index(field_name=ct.default_float_vec_field_name, metric_type=metric_type)
         self.create_index(client, collection_name, index_params=idx)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_vector = cf.gen_vectors(1, dim, vector_data_type)
         search_params = {"metric_type": metric_type}

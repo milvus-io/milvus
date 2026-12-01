@@ -180,8 +180,9 @@ compact_version)`.
 | Create | first snapshot `(1,0)` |
 | Bootstrap | first snapshot `(1,0)` for a Collection that predates DataView management (upgrade migration) |
 | Flush (PrepareFlush commit) | `(S,C) -> (S+1,0)` |
+| Truncate retirement of a pending streaming flush group | `(S,C) -> (S+1,0)` even if its private outputs never entered sealed membership |
 | Compaction, index Manifest publication, import, copy, external refresh, drop partition, truncate, L0 manifest advance (Recompute) | `(S,C) -> (S,C+1)` when the rebuilt snapshot differs |
-| No membership or Manifest-version change | return the current version without persisting |
+| No membership or Manifest-version change, and no pending growing retirement | return the current version without persisting |
 | Drop collection | delete all persisted snapshots; no new snapshot |
 
 CompactVersion counts changes within one StreamingVersion epoch. Final Flush

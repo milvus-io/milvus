@@ -2399,6 +2399,15 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 			return err
 		}
 	}
+	for _, group := range s.meta.GetSegmentChangeGroupsByCollection(ctx, collectionID) {
+		if group.Source == model.SegmentChangeSourceStreamingFlush && group.StreamingDataRetired && group.StreamingRetirementNeedsVersion && group.StreamingDataVersion == nil {
+			if _, truncated := flushTsList[group.VChannel]; truncated {
+				if err := s.meta.FenceRetiredStreamingFlush(ctx, group.GroupID); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
 	s.meta.RecomputeDataView(ctx, collectionID)

@@ -12,6 +12,7 @@ from common.compaction_utils import (
     get_compaction_state_info,
     wait_for_compaction_completed,
     wait_for_compaction_eligible_segments,
+    wait_for_sealed_rows,
 )
 from utils.api_request import api_request
 from utils.util_log import test_log as log
@@ -888,6 +889,12 @@ class TestMilvusClientV2Base(Base):
             **kwargs,
         ).run()
         return res, check_result
+
+    def wait_for_sealed_rows(self, client, collection_name, expected_rows, timeout=TIMEOUT):
+        return wait_for_sealed_rows(
+            client._get_connection(), collection_name, expected_rows,
+            timeout=timeout, context=client._generate_call_context(),
+        )
 
     def wait_for_index_ready(self, client, collection_name, index_name, timeout=None, **kwargs):
         timeout = TIMEOUT if timeout is None else timeout

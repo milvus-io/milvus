@@ -41,7 +41,10 @@ type ChangeGroupDataViewEvent struct {
 	SupersededSegmentIDs []int64
 	// StreamingFlush publishes the first sealed representation of growing
 	// data, using the streaming version axis even when sort changed its IDs.
-	StreamingFlush         bool
+	StreamingFlush bool
+	// StreamingRetirement fences nonempty growing data removed by Truncate,
+	// even when none of its private members ever entered the sealed snapshot.
+	StreamingRetirement    bool
 	GrowingTransformStarts map[string]uint64
 }
 
@@ -56,17 +59,18 @@ type ChangeGroupDataViewEvent struct {
 // dropped, PublishChange returns nil with no-op callbacks), the caller may skip
 // both callbacks. All callbacks are idempotent.
 //
-// Unlike PrepareFlush (streaming_version +1, add-only), PublishChange advances
-// only compact_version and applies membership both ways: NewSegments are added
+// PublishChange normally advances compact_version and applies membership both
+// ways: NewSegments are added
 // and SupersededSegmentIDs removed in the same snapshot. An idempotent replay
 // of an already-published batch (e.g. the READY-replay probe after recovery)
 // that leaves both the membership AND the Manifest versions unchanged returns
 // the current snapshot without burning a version; a replay carrying a higher
 // Manifest version is new information (addSegments advances the stored version
-// monotonically) and therefore advances compact_version too. A publish that
-// adds and removes nothing over an empty base produces an empty snapshot (no
-// shards), which the caller must not compose into the catalog txn — same
-// degenerate-publish contract as PrepareFlush.
+// monotonically) and therefore advances compact_version too. StreamingFlush
+// and StreamingRetirement instead advance streaming_version. Retirement must
+// advance even with unchanged sealed membership: it ends a pending growing
+// source's lifetime. Its caller persists the version in the retirement receipt
+// and skips replay once that receipt has a version.
 func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDataViewEvent) (*viewpb.DataViewOfCollection, func(), func(), error) {
 	state, unlock := m.lockStateForMutation(event.CollectionID)
 	if state == nil {
@@ -100,7 +104,7 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		return nil, nil, nil, err
 	}
 	canonicalizeDataView(next)
-	if dataViewMembershipEqual(base, next) {
+	if dataViewMembershipEqual(base, next) && !event.StreamingRetirement {
 		// Idempotent replay of an already-published batch: no new snapshot to
 		// persist, return the current one.
 		view := base
@@ -113,7 +117,7 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		return view, commit, abort, nil
 	}
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
-	if event.StreamingFlush {
+	if event.StreamingFlush || event.StreamingRetirement {
 		next.DataVersion = nextDataVersion(base, dataViewAdvanceStreaming)
 	}
 

@@ -815,6 +815,17 @@ records and terminal group in the final atomic transaction, one group at a
 failures preserve the source and retry. The feature flag controls admission;
 existing groups finish even if it is subsequently disabled.
 
+Truncate additionally persists `streamingRetirementNeedsVersion`. A group whose
+private outputs never entered a sealed DataView still needs a real growing end
+boundary: a sealed-only recompute would otherwise return the same version.
+The callback advances `streaming_version` and atomically binds that snapshot to
+the retired group's `streamingDataVersion`, then joins the normal QueryView
+refresh fence. A crash before this binding leaves polling retriable; callback
+replay completes it. A crash after binding reuses the stored version. SN persists
+and acknowledges this version through the same handshake as normal publication.
+GC protects the original source until that acknowledgment and all older retained
+DataViews are gone; the receipt itself remains until physical source cleanup.
+
 An owning WAL DropCollection/DropPartition additionally authorizes SN's pending
 publication task to request `SaveBinlogPaths(Flushed, Dropped)` with
 `flush_group_retire=1`. An ordinary empty-flush retry grants no such permission.
@@ -1007,6 +1018,10 @@ lower version and the group returns to STAGED and re-reads.
   unpublished new outputs. Atomic mixed content/membership publication is a
   separate protocol extension. Index-build nudges wait until the refreshed
   source/spec is visible in DataCoord collection metadata.
+  Both fenced jobs and recovered legacy jobs join group publication. Source/spec
+  publication runs first so stats/index work can proceed; the serving Refresh
+  runs only after the group commits. Refreshing the old empty DataView and then
+  checking group completion would not establish this serving fence.
 - CDC-replicated import: `SOURCE_CDC_REPLICATED`; commit_ts comes from the CDC
   source; the publish txn uses `max(source commit_ts, existing invariant)`.
 

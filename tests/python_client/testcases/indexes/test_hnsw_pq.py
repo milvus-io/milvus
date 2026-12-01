@@ -232,6 +232,7 @@ class TestHnswPQSearchParams(TestMilvusClientV2Base):
         self.create_index(client, self.collection_name, index_params=index_params)
         self.wait_for_index_ready(client, self.collection_name, index_name=self.float_vector_field_name)
         self.load_collection(client, self.collection_name)
+        self.wait_for_sealed_rows(client, self.collection_name, len(self.primary_keys))
 
         def teardown():
             self.drop_collection(self._client(), self.collection_name)

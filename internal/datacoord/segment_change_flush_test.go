@@ -414,9 +414,10 @@ func TestStreamingFlushRetiredByDDL(t *testing.T) {
 			},
 				&datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{SegmentID: 2, NumOfRows: 2000, IsSorted: true, InsertLogs: req.Field2BinlogPaths}}})
 			require.NoError(t, err)
-			if kind == "partition" {
+			switch kind {
+			case "partition":
 				require.NoError(t, s.NotifyDropPartition(ctx, req.Channel, 1, []int64{1}))
-			} else if kind == "writer_drop" {
+			case "writer_drop":
 				drop := proto.CloneOf(req)
 				drop.Dropped = true
 				status, err = s.SaveBinlogPaths(ctx, drop)
@@ -434,12 +435,26 @@ func TestStreamingFlushRetiredByDDL(t *testing.T) {
 				require.Equal(t, commonpb.SegmentState_Flushed, s.meta.GetSegment(ctx, 1).GetState())
 				status, err = s.SaveBinlogPaths(ctx, drop)
 				require.NoError(t, merr.CheckRPCCall(status, err))
-			} else {
+			default:
 				// A private physical rewrite's checkpoint must not evade the
 				// source's logical truncate boundary.
 				output := s.meta.GetSegment(ctx, 2).Clone()
 				output.DmlPosition = &msgpb.MsgPosition{ChannelName: req.Channel, Timestamp: 1000}
 				s.meta.Segments.SetSegment(2, output)
+				require.NoError(t, s.meta.TruncateChannelByTime(ctx, req.Channel, 200))
+				waiting := s.meta.GetSegmentChangeGroup(ctx, 1, 1)
+				require.True(t, waiting.StreamingRetirementNeedsVersion)
+				require.Nil(t, waiting.StreamingDataVersion)
+				status, err = s.SaveBinlogPaths(ctx, proto.CloneOf(req))
+				require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrServiceUnavailable, "a lost retirement-version write cannot tombstone SN without a boundary")
+				failure := mockey.Mock((*kvcatalog.Catalog).Update).Return(context.DeadlineExceeded).Build()
+				t.Cleanup(func() { failure.UnPatch() })
+				failedCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+				err = s.meta.FenceRetiredStreamingFlush(failedCtx, 1)
+				cancel()
+				failure.UnPatch()
+				require.Error(t, err)
+				require.Nil(t, s.meta.GetSegmentChangeGroup(ctx, 1, 1).StreamingDataVersion)
 				require.NoError(t, s.DropSegmentsByTime(ctx, 1, map[string]uint64{req.Channel: 200}))
 			}
 			g := s.meta.GetSegmentChangeGroup(ctx, 1, 1)
@@ -454,7 +469,18 @@ func TestStreamingFlushRetiredByDDL(t *testing.T) {
 			version, pending, err := dataview.ParseStagedFlushResult(status)
 			require.NoError(t, err)
 			require.False(t, pending)
-			require.Nil(t, version)
+			if kind == "truncate" {
+				require.NotNil(t, version, "nonempty Truncate retirement needs a growing QueryView boundary")
+				require.True(t, proto.Equal(g.StreamingDataVersion, version))
+				require.NoError(t, s.DropSegmentsByTime(ctx, 1, map[string]uint64{req.Channel: 200}))
+				require.True(t, proto.Equal(version, s.meta.GetSegmentChangeGroup(ctx, 1, 1).StreamingDataVersion), "retry must keep the original retirement version")
+				req.Base.Properties[dataview.FlushHandoffAck] = dataview.FlushHandoffToken(version)
+				status, err = s.SaveBinlogPaths(ctx, proto.CloneOf(req))
+				require.NoError(t, merr.CheckRPCCall(status, err))
+				require.True(t, s.meta.GetSegmentChangeGroup(ctx, 1, 1).StreamingHandoffAcknowledged)
+			} else {
+				require.Nil(t, version)
+			}
 			s.meta.DataViewManager = nil
 			require.NoError(t, s.meta.ReconcileSegmentChangeGroups(ctx, nil, func(context.Context, int64) (bool, error) { return true, nil }))
 		})

@@ -308,3 +308,19 @@ func TestManagerPublishChangePublishErrorKeepsState(t *testing.T) {
 	require.Equal(t, before, catalog.saveCall)
 	require.NotNil(t, commit)
 }
+
+func TestManagerPublishGrowingRetirementWithoutSealedMembership(t *testing.T) {
+	ctx := t.Context()
+	manager, _ := newTestManager()
+	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	v := publishAndCommit(t, manager, ChangeGroupDataViewEvent{CollectionID: 1, StreamingRetirement: true})
+	requireVersion(t, v, 2, 0)
+	ref, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	require.Empty(t, ref.DataView().GetShards()[0].GetPartitions())
+	// Ordinary no-op reconciliation still does not consume another version.
+	v = publishAndCommit(t, manager, ChangeGroupDataViewEvent{CollectionID: 1})
+	requireVersion(t, v, 2, 0)
+}

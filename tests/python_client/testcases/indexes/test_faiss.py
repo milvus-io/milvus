@@ -212,6 +212,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params=build_params)
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
         if params.get("expected", None) != success:
             nq = ct.default_nq
             search_vectors = cf.gen_vectors(nq, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
@@ -243,6 +244,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params=build_params)
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         nq = ct.default_nq
         search_vectors = cf.gen_vectors(nq, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
@@ -277,6 +279,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params=build_params)
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_params = _default_search_params_for_faiss_factory(build_params["faiss_index_name"])
         search_vectors = cf.gen_vectors(1, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
@@ -305,6 +308,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params={"faiss_index_name": "Flat"})
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_vectors = cf.gen_vectors(1, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
         range_params = {"radius": 100000.0, "range_filter": 0.0}
@@ -336,6 +340,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="HAMMING", params={"faiss_index_name": "BFlat"})
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_vectors = cf.gen_vectors(1, dim=dim, vector_data_type=DataType.BINARY_VECTOR)
         self.search(
@@ -362,6 +367,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params={"faiss_index_name": "PQ8x4"})
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_vectors = cf.gen_vectors(1, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
         self.search(
@@ -389,6 +395,7 @@ class TestFaissSearchParams(TestFaissBase):
         self._create_faiss_index(client, collection_name, metric_type="L2", params={"faiss_index_name": "Flat"})
         self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         search_vectors = cf.gen_vectors(1, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
         self.search_iterator(

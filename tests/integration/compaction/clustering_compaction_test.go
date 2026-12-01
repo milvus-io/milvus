@@ -150,6 +150,7 @@ func (s *ClusteringCompactionSuite) TestClusteringCompaction() {
 	s.Equal(commonpb.ErrorCode_Success, createIndexStatus.GetErrorCode())
 
 	s.WaitForIndexBuilt(ctx, collectionName, fVecColumn.FieldName)
+	s.WaitForPublishedSegments(ctx, dbName, collectionName)
 
 	// load
 	loadStatus, err := c.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
@@ -183,6 +184,7 @@ func (s *ClusteringCompactionSuite) TestClusteringCompaction() {
 	for !compacted() {
 		time.Sleep(3 * time.Second)
 	}
+	s.WaitForPublishedSegments(ctx, dbName, collectionName)
 	desCollResp, err := c.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
 		CollectionName: collectionName,
 		CollectionID:   0,

@@ -78,7 +78,20 @@ func (s *Server) streamingFlushResult(ctx context.Context, req *datapb.SaveBinlo
 		return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d retry changed its producer identity", segmentID)), true
 	}
 	if g.StreamingDataRetired || s.meta.GetCollection(g.CollectionID) == nil {
-		return dataview.FlushResultStatus(nil), true
+		if g.StreamingRetirementNeedsVersion && g.StreamingDataVersion == nil && s.meta.GetCollection(g.CollectionID) != nil {
+			return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush %d is waiting for its Truncate retirement version", segmentID)), true
+		}
+		if g.StreamingDataVersion != nil {
+			if token := req.GetBase().GetProperties()[dataview.FlushHandoffAck]; token != "" {
+				if token != dataview.FlushHandoffToken(g.StreamingDataVersion) {
+					return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d retirement acknowledgment has the wrong version", segmentID)), true
+				}
+				if err := s.meta.AcknowledgeStreamingFlush(ctx, g.GroupID, g.StreamingDataVersion); err != nil {
+					return merr.Status(err), true
+				}
+			}
+		}
+		return dataview.FlushResultStatus(g.StreamingDataVersion), true
 	}
 	if !g.IsTerminal() {
 		source := s.meta.GetSegment(ctx, g.StreamingSegmentID)

@@ -192,6 +192,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
             self.flush(client, name)
             self.release_collection(client, name)
             self.load_collection(client, name)
+            self.wait_for_sealed_rows(client, name, len(rows))
 
         # The first document has enough elements to fill a page but fails Grep.
         # The last matches Grep but has no selected elements.
@@ -389,6 +390,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
             self.flush(client, name)
             self.release_collection(client, name)
             self.load_collection(client, name)
+            self.wait_for_sealed_rows(client, name, len(rows))
         for flags, ids in [
             ("-w -x", [1, 6]),
             ("-x -w", [1, 2, 5, 6]),
@@ -554,6 +556,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
             self.flush(client, name)
             self.release_collection(client, name)
             self.load_collection(client, name)
+            self.wait_for_sealed_rows(client, name, 1)
         for arguments in [
             '-m 0 -e "["',
             '--max-count=+0 -e "["',
@@ -641,6 +644,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
                     assert time.monotonic() < deadline, info
                     time.sleep(0.5)
             self.load_collection(client, name, timeout=180)
+            self.wait_for_sealed_rows(client, name, len(rows))
         historical = client.query(
             name,
             filter="id >= 0",

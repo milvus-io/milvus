@@ -1217,7 +1217,7 @@ func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]in
 	}
 	protected := gc.Meta.DataViewManager.ReferencedSegments()
 	for _, group := range gc.Meta.GetSegmentChangeGroupsByCollection(gc.ctx, 0) {
-		if group.Source != model.SegmentChangeSourceStreamingFlush || group.StreamingSegmentID == 0 || group.StreamingDataRetired {
+		if group.Source != model.SegmentChangeSourceStreamingFlush || group.StreamingSegmentID == 0 || (group.StreamingDataRetired && !group.StreamingRetirementNeedsVersion) {
 			continue
 		}
 		retain := !group.StreamingHandoffAcknowledged || group.StreamingDataVersion == nil

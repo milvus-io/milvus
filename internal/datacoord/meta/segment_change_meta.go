@@ -377,7 +377,7 @@ func (m *Meta) UpdateSegmentChangeGroup(ctx context.Context, group *model.Segmen
 // immutable record-owned fields) is preserved from current.
 func mergeTransitionOntoRecord(current, group *model.SegmentChangeGroup) *model.SegmentChangeGroup {
 	updated := current.Clone()
-	if current.Source == model.SegmentChangeSourceStreamingFlush && group.State == model.SegmentChangeStateCommitted {
+	if current.Source == model.SegmentChangeSourceStreamingFlush && (group.State == model.SegmentChangeStateCommitted || group.StreamingDataRetired) {
 		if group.StreamingDataVersion != nil {
 			updated.StreamingDataVersion = proto.CloneOf(group.StreamingDataVersion)
 		}
@@ -385,6 +385,7 @@ func mergeTransitionOntoRecord(current, group *model.SegmentChangeGroup) *model.
 	}
 	if current.Source == model.SegmentChangeSourceStreamingFlush && (group.State == model.SegmentChangeStateAborted || group.State == model.SegmentChangeStateFailed) {
 		updated.StreamingDataRetired = current.StreamingDataRetired || group.StreamingDataRetired
+		updated.StreamingRetirementNeedsVersion = current.StreamingRetirementNeedsVersion || group.StreamingRetirementNeedsVersion
 	}
 	updated.State = group.State
 	updated.ReadyTS = group.ReadyTS
@@ -412,7 +413,7 @@ func (m *Meta) AcknowledgeStreamingFlush(ctx context.Context, groupID int64, ver
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	g := m.segmentChangeGroups[groupID]
-	if g == nil || g.Source != model.SegmentChangeSourceStreamingFlush || g.State != model.SegmentChangeStateCommitted || !proto.Equal(g.StreamingDataVersion, version) {
+	if g == nil || g.Source != model.SegmentChangeSourceStreamingFlush || (g.State != model.SegmentChangeStateCommitted && !g.StreamingDataRetired) || g.StreamingDataVersion == nil || !proto.Equal(g.StreamingDataVersion, version) {
 		return merr.WrapErrDataIntegrityMsg("streaming flush %d acknowledgment does not match a committed publication", groupID)
 	}
 	if g.StreamingHandoffAcknowledged {

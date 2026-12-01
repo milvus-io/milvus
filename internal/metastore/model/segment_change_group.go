@@ -155,11 +155,13 @@ type SegmentChangeGroup struct {
 	PreviousGroupID  int64 `json:"previousGroupID,omitempty"`
 	// StreamingSegmentID is the growing query source handed off by this
 	// group's first sealed publication. It can equal an output (sort disabled).
-	StreamingSegmentID                 int64               `json:"streamingSegmentID,omitempty"`
-	StreamingDataVersion               *viewpb.DataVersion `json:"streamingDataVersion,omitempty"`
-	StreamingDataRetired               bool                `json:"streamingDataRetired,omitempty"`
-	StreamingHandoffAcknowledged       bool                `json:"streamingHandoffAcknowledged,omitempty"`
-	GrowingTransformStartAfterTimetick uint64              `json:"growingTransformStartAfterTimetick,omitempty"`
+	StreamingSegmentID   int64               `json:"streamingSegmentID,omitempty"`
+	StreamingDataVersion *viewpb.DataVersion `json:"streamingDataVersion,omitempty"`
+	// Truncate keeps the source live until a durable retirement version exists.
+	StreamingRetirementNeedsVersion    bool   `json:"streamingRetirementNeedsVersion,omitempty"`
+	StreamingDataRetired               bool   `json:"streamingDataRetired,omitempty"`
+	StreamingHandoffAcknowledged       bool   `json:"streamingHandoffAcknowledged,omitempty"`
+	GrowingTransformStartAfterTimetick uint64 `json:"growingTransformStartAfterTimetick,omitempty"`
 	// SupersededSegmentIDs are the parents retired (marked Dropped) at publish.
 	SupersededSegmentIDs []int64 `json:"supersededSegmentIds"`
 	// SupersededL0SegmentIDs are the superseded parents that were exempted from

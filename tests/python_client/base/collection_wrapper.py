@@ -10,6 +10,7 @@ from common.compaction_utils import (
     get_compaction_state_info,
     wait_for_compaction_completed,
     wait_for_compaction_eligible_segments,
+    wait_for_sealed_rows,
 )
 from pymilvus.orm.types import CONSISTENCY_STRONG
 from utils.api_request import api_request
@@ -511,7 +512,11 @@ class ApiCollectionWrapper:
         assert res is True, f"compaction did not complete within {timeout} seconds: {res}"
         return res
 
-    def wait_for_compaction_eligible_segments(self, minimum_segment_count, timeout=30, poll_interval=2):
+    def wait_for_sealed_rows(self, expected_rows, timeout=TIMEOUT):
+        handler, context = self.collection._get_connection()
+        return wait_for_sealed_rows(handler, self.collection.name, expected_rows, timeout=timeout, context=context)
+
+    def wait_for_compaction_eligible_segments(self, minimum_segment_count, timeout=30, poll_interval=2, index_name=None):
         handler, context = self.collection._get_connection()
         return wait_for_compaction_eligible_segments(
             handler,
@@ -520,6 +525,7 @@ class ApiCollectionWrapper:
             timeout=timeout,
             poll_interval=poll_interval,
             context=context,
+            index_name=index_name,
         )
 
     def get_detailed_compaction_state(self, timeout=None, **kwargs):

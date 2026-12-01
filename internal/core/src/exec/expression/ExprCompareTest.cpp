@@ -72,86 +72,120 @@ TEST_P(ExprTest, TestCall) {
         milvus::exec::expression::FunctionFactory::Instance();
     factory.Initialize();
 
-    auto schema = std::make_shared<Schema>();
-    schema->AddDebugField("fakevec", data_type, 16, metric_type);
-    auto varchar_fid = schema->AddDebugField("address", DataType::VARCHAR);
-    schema->set_primary_field_id(varchar_fid);
+    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const bool previous_mmap = mmap_config.GetEnableGrowingMmap();
+    auto restore_mmap = std::shared_ptr<void>(nullptr, [&](void*) {
+        mmap_config.growing_enable_mmap = previous_mmap;
+    });
+    for (bool enable_mmap : {false, true}) {
+        mmap_config.growing_enable_mmap = enable_mmap;
 
-    auto seg = CreateGrowingSegment(schema, empty_index_meta);
-    int N = 1000;
-    std::vector<std::string> address_col;
-    int num_iters = 1;
-    for (int iter = 0; iter < num_iters; ++iter) {
-        auto raw_data = DataGen(schema, N, iter);
-        auto new_address_col = raw_data.get_col<std::string>(varchar_fid);
-        address_col.insert(
-            address_col.end(), new_address_col.begin(), new_address_col.end());
-        seg->PreInsert(N);
-        seg->Insert(iter * N,
+        for (bool nullable : {false, true}) {
+            auto schema = std::make_shared<Schema>();
+            schema->AddDebugField("fakevec", data_type, 16, metric_type);
+            auto varchar_fid =
+                schema->AddDebugField("address", DataType::VARCHAR, nullable);
+            auto pk = schema->AddDebugField("pk", DataType::INT64);
+            schema->set_primary_field_id(pk);
+
+            auto config = SegcoreConfig::default_config();
+            config.set_chunk_rows(128);
+            auto seg =
+                CreateGrowingSegment(schema, empty_index_meta, 1, config);
+            int N = 1000;
+            std::vector<std::string> address_col;
+            std::vector<bool> address_valid;
+            int num_iters = 1;
+            for (int iter = 0; iter < num_iters; ++iter) {
+                auto raw_data = DataGen(schema, N, iter);
+                auto new_address_col =
+                    raw_data.get_col<std::string>(varchar_fid);
+                auto valid = nullable ? raw_data.get_col_valid(varchar_fid)
+                                      : FixedVector<bool>(N, true);
+                for (int i = 0; i < N; ++i) {
+                    address_valid.push_back(valid[i]);
+                }
+
+                address_col.insert(address_col.end(),
+                                   new_address_col.begin(),
+                                   new_address_col.end());
+                seg->PreInsert(N);
+                seg->Insert(
+                    iter * N,
                     N,
                     raw_data.row_ids_.data(),
                     raw_data.timestamps_.data(),
                     std::make_shared<InsertRecordProto>(*raw_data.raw_));
-    }
+            }
 
-    auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
-    SetSchema(schema);
+            auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
+            SetSchema(schema);
 
-    std::tuple<std::string, std::function<bool(std::string&)>> test_cases[] = {
-        {"empty(address)", [](std::string& v) { return v.empty(); }},
-        {"starts_with(address, address)", [](std::string&) { return true; }}};
+            std::tuple<std::string, std::function<bool(std::string&)>>
+                test_cases[] = {{"empty(address)",
+                                 [](std::string& v) { return v.empty(); }},
+                                {"starts_with(address, address)",
+                                 [](std::string&) { return true; }}};
 
-    for (auto& [expr_str, ref_func] : test_cases) {
-        auto plan_str = create_search_plan_from_expr(expr_str);
-        auto plan =
-            CreateSearchPlanByExpr(schema, plan_str.data(), plan_str.size());
-        BitsetType final;
-        final = ExecuteQueryExpr(
-            plan->plan_node_->plannodes_->sources()[0]->sources()[0],
-            seg_promote,
-            N * num_iters,
-            MAX_TIMESTAMP);
-        EXPECT_EQ(final.size(), N * num_iters);
+            for (auto& [expr_str, ref_func] : test_cases) {
+                auto plan_str = create_search_plan_from_expr(expr_str);
+                auto plan = CreateSearchPlanByExpr(
+                    schema, plan_str.data(), plan_str.size());
+                BitsetType final;
+                final = ExecuteQueryExpr(
+                    plan->plan_node_->plannodes_->sources()[0]->sources()[0],
+                    seg_promote,
+                    N * num_iters,
+                    MAX_TIMESTAMP);
+                EXPECT_EQ(final.size(), N * num_iters);
 
-        // specify some offsets and do scalar filtering on these offsets
-        milvus::exec::OffsetVector offsets;
-        offsets.reserve(N * num_iters / 2);
-        for (auto i = 0; i < N * num_iters; ++i) {
-            if (i % 2 == 0) {
-                offsets.emplace_back(i);
+                // specify some offsets and do scalar filtering on these offsets
+                milvus::exec::OffsetVector offsets;
+                offsets.reserve(N * num_iters / 2);
+                for (auto i = 0; i < N * num_iters; ++i) {
+                    if (i % 2 == 0) {
+                        offsets.emplace_back(i);
+                    }
+                }
+                auto col_vec = milvus::test::gen_filter_res(
+                    plan->plan_node_->plannodes_->sources()[0]
+                        ->sources()[0]
+                        .get(),
+                    seg_promote,
+                    N * num_iters,
+                    MAX_TIMESTAMP,
+                    &offsets);
+                BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+                EXPECT_EQ(view.size(), N * num_iters / 2);
+
+                for (int i = 0; i < N * num_iters; ++i) {
+                    auto ans = final[i];
+
+                    ASSERT_EQ(ans,
+                              (address_valid[i] && ref_func(address_col[i])))
+                        << "@" << i << "!!" << address_col[i];
+                    if (i % 2 == 0) {
+                        ASSERT_EQ(
+                            view[int(i / 2)],
+                            (address_valid[i] && ref_func(address_col[i])))
+                            << "@" << i << "!!" << address_col[i];
+                    }
+                }
+            }
+
+            // Test incorrect function calls (wrong number of arguments)
+            std::string incorrect_test_cases[] = {
+                "empty(address, address)",  // empty() takes 1 arg, not 2
+                "starts_with(address)"      // starts_with() takes 2 args, not 1
+            };
+            for (auto& expr_str : incorrect_test_cases) {
+                EXPECT_ANY_THROW({
+                    auto plan_str = create_search_plan_from_expr(expr_str);
+                    CreateSearchPlanByExpr(
+                        schema, plan_str.data(), plan_str.size());
+                });
             }
         }
-        auto col_vec = milvus::test::gen_filter_res(
-            plan->plan_node_->plannodes_->sources()[0]->sources()[0].get(),
-            seg_promote,
-            N * num_iters,
-            MAX_TIMESTAMP,
-            &offsets);
-        BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
-        EXPECT_EQ(view.size(), N * num_iters / 2);
-
-        for (int i = 0; i < N * num_iters; ++i) {
-            auto ans = final[i];
-
-            ASSERT_EQ(ans, ref_func(address_col[i]))
-                << "@" << i << "!!" << address_col[i];
-            if (i % 2 == 0) {
-                ASSERT_EQ(view[int(i / 2)], ref_func(address_col[i]))
-                    << "@" << i << "!!" << address_col[i];
-            }
-        }
-    }
-
-    // Test incorrect function calls (wrong number of arguments)
-    std::string incorrect_test_cases[] = {
-        "empty(address, address)",  // empty() takes 1 arg, not 2
-        "starts_with(address)"      // starts_with() takes 2 args, not 1
-    };
-    for (auto& expr_str : incorrect_test_cases) {
-        EXPECT_ANY_THROW({
-            auto plan_str = create_search_plan_from_expr(expr_str);
-            CreateSearchPlanByExpr(schema, plan_str.data(), plan_str.size());
-        });
     }
 }
 

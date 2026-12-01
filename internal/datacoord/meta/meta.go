@@ -3758,7 +3758,7 @@ func (m *Meta) DropSegmentsOfPartition(ctx context.Context, partitionIDs []int64
 		}
 	}
 
-	if handled, err := m.dropStreamingFlushGroupsLocked(ctx, modSegments); handled {
+	if handled, err := m.dropStreamingFlushGroupsLocked(ctx, modSegments, false); handled {
 		return err
 	}
 
@@ -3822,7 +3822,7 @@ func (m *Meta) TruncateChannelByTime(ctx context.Context, vChannel string, flush
 		return nil
 	}
 
-	if handled, err := m.dropStreamingFlushGroupsLocked(ctx, segmentsToDrop); handled {
+	if handled, err := m.dropStreamingFlushGroupsLocked(ctx, segmentsToDrop, true); handled {
 		return err
 	}
 

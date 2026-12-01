@@ -352,6 +352,11 @@ func (m *Meta) validateSegmentChangeGroupDeletionLocked(g *model.SegmentChangeGr
 	if g == nil {
 		return nil
 	}
+	// The retirement receipt must remain replayable until SN has persisted it
+	// and GC has released the source after every older QueryView is gone.
+	if g.StreamingRetirementNeedsVersion && (!g.StreamingHandoffAcknowledged || m.Segments.GetSegment(g.StreamingSegmentID) != nil) {
+		return merr.WrapErrDataIntegrityMsg("streaming flush %d retirement is still retained by its source", g.GroupID)
+	}
 	if successors := m.segmentChangeSuccessors[g.GroupID]; successors != 0 {
 		return merr.WrapErrDataIntegrityMsg("segment change group %d cannot be deleted while %d successor groups still reference it", g.GroupID, successors)
 	}

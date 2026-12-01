@@ -408,6 +408,7 @@ class TestCompactionParams(TestcaseBase):
             assert collection_w.num_entities == tmp_nb * (i + 1)
 
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         sleep(10)  # modified by nico, debug compaction time from 60s to 10s
 
@@ -578,8 +579,10 @@ class TestCompactionOperation(TestcaseBase):
         log.debug(collection_w.index())
 
         # compact
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)
 
         # search
@@ -878,8 +881,10 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
 
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)
 
         # the two segments being merged into one is already asserted by check_merge_compact above
@@ -997,8 +1002,10 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
 
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
 
         c_plans = collection_w.get_compaction_plans(
             check_task=CheckTasks.check_merge_compact, check_items={"segment_num": num_of_segment}
@@ -1128,8 +1135,10 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
         # compact and complete
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)
 
         # delete and query
@@ -1166,8 +1175,10 @@ class TestCompactionOperation(TestcaseBase):
         log.debug(collection_w.index())
 
         # compact
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
         c_plans = collection_w.get_compaction_plans()[0]
 
         # Actually no merged
@@ -1230,8 +1241,10 @@ class TestCompactionOperation(TestcaseBase):
         log.debug(collection_w.index())
 
         # compact
+        collection_w.wait_for_compaction_eligible_segments(2, timeout=180, index_name=ct.default_float_vec_field_name)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
+        collection_w.wait_for_compaction_eligible_segments(1, timeout=180, index_name=ct.default_float_vec_field_name)
         c_plans = collection_w.get_compaction_plans()[0]
 
         # since manual compaction, segment should be compacted any way

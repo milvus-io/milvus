@@ -2243,37 +2243,48 @@ func TestExternalCollectionRefreshChecker_WaitsForSegmentChangePublication(t *te
 	paramtable.Init()
 	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("true")
 	defer Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous)
-	mockey.PatchConvey("staged refresh remains active", t, func() {
-		ctx := context.Background()
-		catalog := &StubCatalog{}
-		mockey.Mock((*StubCatalog).ListExternalCollectionRefreshJobs).Return([]*datapb.ExternalCollectionRefreshJob{{
-			JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateInProgress, TaskIds: []int64{1001},
-		}}, nil).Build()
-		mockey.Mock((*StubCatalog).ListExternalCollectionRefreshTasks).Return([]*datapb.ExternalCollectionRefreshTask{{
-			TaskId: 1001, JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateFinished, Progress: 100,
-		}}, nil).Build()
-		refreshMeta, err := NewExternalCollectionRefreshMeta(ctx, catalog)
-		require.NoError(t, err)
-		mt := &meta.Meta{}
-		group := &model.SegmentChangeGroup{GroupID: 1, Source: model.SegmentChangeSourceExternalRefresh, SourceJobID: 1, CollectionID: 100, State: model.SegmentChangeStateStaged}
-		mockey.Mock((*meta.Meta).ProducerChangeGroup).To(func(*meta.Meta, model.SegmentChangeSource, int64, string) *model.SegmentChangeGroup {
-			return group.Clone()
-		}).Build()
-		applies := 0
-		checker := NewRefreshChecker(ctx, mt, nil, refreshMeta, make(chan struct{}), nil,
-			func(context.Context, *datapb.ExternalCollectionRefreshJob) error { applies++; return nil }, nil, nil, nil)
-		checker.AggregateJobState(refreshMeta.GetJob(1))
-		held := refreshMeta.GetJob(1)
-		require.Equal(t, indexpb.JobState_JobStateInProgress, held.GetState())
-		require.NotZero(t, held.GetIndexWaitStartedTime())
-		require.Equal(t, 1, applies)
-		checker.AggregateJobState(held)
-		require.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(1).GetState())
-		group.State = model.SegmentChangeStateCommitted
-		checker.AggregateJobState(refreshMeta.GetJob(1))
-		require.Equal(t, indexpb.JobState_JobStateFinished, refreshMeta.GetJob(1).GetState())
-		require.Equal(t, 1, applies)
-	})
+	for _, fenced := range []bool{false, true} {
+		mockey.PatchConvey("staged refresh remains active fenced="+strconv.FormatBool(fenced), t, func() {
+			ctx := context.Background()
+			catalog := &StubCatalog{}
+			fences := map[string]uint64(nil)
+			if fenced {
+				fences = map[string]uint64{"v1": 500}
+			}
+			mockey.Mock((*StubCatalog).ListExternalCollectionRefreshJobs).Return([]*datapb.ExternalCollectionRefreshJob{{
+				JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateInProgress, TaskIds: []int64{1001}, TransformStartAfterTimeticks: fences,
+			}}, nil).Build()
+			mockey.Mock((*StubCatalog).ListExternalCollectionRefreshTasks).Return([]*datapb.ExternalCollectionRefreshTask{{
+				TaskId: 1001, JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateFinished, Progress: 100,
+			}}, nil).Build()
+			refreshMeta, err := NewExternalCollectionRefreshMeta(ctx, catalog)
+			require.NoError(t, err)
+			mt := &meta.Meta{}
+			group := &model.SegmentChangeGroup{GroupID: 1, Source: model.SegmentChangeSourceExternalRefresh, SourceJobID: 1, CollectionID: 100, State: model.SegmentChangeStateStaged}
+			mockey.Mock((*meta.Meta).ProducerChangeGroup).To(func(*meta.Meta, model.SegmentChangeSource, int64, string) *model.SegmentChangeGroup {
+				return group.Clone()
+			}).Build()
+			applies := 0
+			checker := NewRefreshChecker(ctx, mt, nil, refreshMeta, make(chan struct{}), nil,
+				func(context.Context, *datapb.ExternalCollectionRefreshJob) error { applies++; return nil }, nil, nil, nil)
+			checker.publishJobInfo = func(context.Context, *datapb.ExternalCollectionRefreshJob) error { return nil }
+			checker.AggregateJobState(refreshMeta.GetJob(1))
+			held := refreshMeta.GetJob(1)
+			require.Equal(t, indexpb.JobState_JobStateInProgress, held.GetState())
+			if fenced {
+				require.True(t, held.GetSegmentsApplied())
+			} else {
+				require.NotZero(t, held.GetIndexWaitStartedTime())
+			}
+			require.Equal(t, 1, applies)
+			checker.AggregateJobState(held)
+			require.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(1).GetState())
+			group.State = model.SegmentChangeStateCommitted
+			checker.AggregateJobState(refreshMeta.GetJob(1))
+			require.Equal(t, indexpb.JobState_JobStateFinished, refreshMeta.GetJob(1).GetState())
+			require.Equal(t, 1, applies)
+		})
+	}
 }
 
 func TestExternalCollectionRefreshChecker_MissingColumnDoesNotPublishSibling(t *testing.T) {
