@@ -492,6 +492,11 @@ func CopySegmentAndIndexFiles(
 			return nil, copiedFiles, merr.Wrap(err, "failed to transform manifest path")
 		}
 		result.ManifestPath = targetManifestPath
+		// The copy retains every insert row in the source manifest.
+		if sizes := source.GetFieldLogicalSizes(); !source.GetIsExternalCollection() &&
+			storage.FieldLogicalSizesCover(sizes, source.GetNumOfRows()) && result.GetImportedRows() == source.GetNumOfRows() {
+			result.FieldLogicalSizes = proto.Clone(sizes).(*datapb.FieldLogicalSizes)
+		}
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
 		if !ok {

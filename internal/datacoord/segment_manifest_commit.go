@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -54,10 +55,11 @@ type SegmentManifestCommit struct {
 }
 
 type preparedBackfillManifest struct {
-	segmentID     int64
-	base          string
-	next          string
-	droppedFields map[int64]struct{}
+	segmentID       int64
+	base            string
+	next            string
+	droppedFields   map[int64]struct{}
+	rewrittenFields map[int64]struct{}
 }
 
 func staleSegmentManifestError(id int64, expected, actual string) error {
@@ -105,6 +107,20 @@ func (s *Server) prepareBackfillManifest(ctx context.Context, c SegmentManifestC
 				return p, nil
 			}
 		}
+		p.rewrittenFields = make(map[int64]struct{})
+		for _, group := range updates.ColumnGroups {
+			for _, column := range group.Columns {
+				id, err := strconv.ParseInt(column, 10, 64)
+				if err != nil {
+					p.rewrittenFields = nil
+					break
+				}
+				p.rewrittenFields[id] = struct{}{}
+			}
+			if p.rewrittenFields == nil {
+				break
+			}
+		}
 		for _, col := range updates.DropColumns {
 			fid, err := strconv.ParseInt(col, 10, 64)
 			if err != nil {
@@ -114,6 +130,9 @@ func (s *Server) prepareBackfillManifest(ctx context.Context, c SegmentManifestC
 				p.droppedFields = make(map[int64]struct{})
 			}
 			p.droppedFields[fid] = struct{}{}
+			if p.rewrittenFields != nil {
+				p.rewrittenFields[fid] = struct{}{}
+			}
 		}
 		p.next, err = packed.CommitManifestUpdates(base, ver, c.StorageConfig, updates)
 		if err != nil {
@@ -154,7 +173,13 @@ func (s *Server) publishBackfillManifests(ctx context.Context, prepared []prepar
 			continue
 		}
 		seg := latest.Clone()
-		seg.ManifestPath = p.next
+		var schema *schemapb.CollectionSchema
+		if seg.GetStats().GetFieldLogicalSizes() != nil && s.meta.Collections != nil {
+			if collection := s.meta.GetCollection(seg.GetCollectionID()); collection != nil {
+				schema = collection.Schema
+			}
+		}
+		meta.ApplyBackfillFieldSizes(seg.SegmentInfo, p.next, p.rewrittenFields, schema)
 		for id := range p.droppedFields {
 			delete(seg.TextStatsLogs, id)
 			delete(seg.JsonKeyStats, id)

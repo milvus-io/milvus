@@ -318,6 +318,7 @@ func buildBumpFixture(t *testing.T, opts ...fixtureOpt) *bumpFixture {
 		if spec.fill != nil {
 			spec.fill(i, ts, values)
 		}
+		pk = values[bumpFxPKField]
 		var pkValue storage.PrimaryKey
 		if spec.varCharPK {
 			pkValue = storage.NewVarCharPrimaryKey(pk.(string))
@@ -340,14 +341,15 @@ func buildBumpFixture(t *testing.T, opts ...fixtureOpt) *bumpFixture {
 	written := segments[0]
 
 	segment := &datapb.CompactionSegmentBinlogs{
-		CollectionID:    CollectionID,
-		PartitionID:     PartitionID,
-		SegmentID:       written.GetSegmentID(),
-		FieldBinlogs:    written.GetInsertLogs(),
-		InsertChannel:   "bump_ut_channel",
-		StorageVersion:  written.GetStorageVersion(),
-		Manifest:        written.GetManifest(),
-		CommitTimestamp: spec.commitTs,
+		CollectionID:      CollectionID,
+		PartitionID:       PartitionID,
+		SegmentID:         written.GetSegmentID(),
+		FieldBinlogs:      written.GetInsertLogs(),
+		InsertChannel:     "bump_ut_channel",
+		StorageVersion:    written.GetStorageVersion(),
+		Manifest:          written.GetManifest(),
+		CommitTimestamp:   spec.commitTs,
+		FieldLogicalSizes: written.GetStats().GetFieldLogicalSizes(),
 	}
 
 	// Real V3 deltalog: production recipe from BulkPackWriterV3.writeDelta.
@@ -1414,6 +1416,7 @@ func TestBumpUTFullRewriteAllRowsDeleted(t *testing.T) {
 	seg := runCompact(t, fix)
 	require.EqualValues(t, 0, seg.GetNumOfRows())
 	require.Empty(t, seg.GetManifest())
+	require.Nil(t, seg.GetStats().GetFieldLogicalSizes())
 	require.Zero(t, textIndexCalls, "text index must not run for an empty rewrite")
 }
 
@@ -2237,9 +2240,12 @@ func TestBumpUTFullRewriteTextLOBRewritesAcrossPartitionNamespaces(t *testing.T)
 
 	gotPayloads := readLOBPayloads(t, fix, segment.GetManifest(), textID)
 	require.Len(t, gotPayloads, rows)
+	var payloadBytes int
 	for i := 0; i < rows; i++ {
 		require.Equal(t, bumpFxLobText(i), gotPayloads[i])
+		payloadBytes += len(gotPayloads[i])
 	}
+	require.EqualValues(t, payloadBytes, segment.GetStats().GetFieldLogicalSizes().GetFields()[textID].GetPayloadBytes())
 	for _, lobFile := range mustManifestLobFiles(t, fix, segment.GetManifest()) {
 		if lobFile.FieldID == textID {
 			require.NotContains(t, lobFile.Path, "/files/insert_log/")

@@ -28,6 +28,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -3233,6 +3234,9 @@ func TestCopySegmentAndIndexFiles_WithManifest_NoPbBinlogs(t *testing.T) {
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   manifestPath,
 		InsertBinlogs:  []*datapb.FieldBinlog{},
+		NumOfRows:      3,
+		FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3,
+			Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 24}, 101: {}}},
 	}
 
 	target := &datapb.CopySegmentTarget{
@@ -3257,9 +3261,11 @@ func TestCopySegmentAndIndexFiles_WithManifest_NoPbBinlogs(t *testing.T) {
 		nil,
 	)
 
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, int64(0), result.ImportedRows)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.EqualValues(t, 3, result.GetImportedRows())
+	assert.True(t, proto.Equal(source.GetFieldLogicalSizes(), result.GetFieldLogicalSizes()))
+	assert.NotSame(t, source.GetFieldLogicalSizes().GetFields()[100], result.GetFieldLogicalSizes().GetFields()[100])
 	assert.Len(t, copiedFiles, 1)
 	assert.NotEmpty(t, result.ManifestPath)
 }

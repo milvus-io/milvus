@@ -313,6 +313,11 @@ func (m *Meta) ReloadFromKV(ctx context.Context, collectionIDs []int64) error {
 	for _, segments := range collectionSegments {
 		numSegments += len(segments)
 		for _, segment := range segments {
+			if sizes := segment.GetStats().GetFieldLogicalSizes(); sizes.GetVersion() == storage.FieldLogicalSizeVersion &&
+				((m.Collections != nil && m.GetCollection(segment.GetCollectionID()).IsExternal()) || SegmentFieldLogicalSizes(segment) == nil) {
+				segment = proto.Clone(segment).(*datapb.SegmentInfo)
+				ClearFieldLogicalSizes(segment)
+			}
 			if localStorage && segment.GetStorageVersion() == storage.StorageV3 {
 				manifestPath, err := NormalizeLocalManifestPath(segment.GetManifestPath(), local.RootPath(),
 					Params.MinioCfg.RootPath.GetValue(), segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID())
@@ -323,7 +328,7 @@ func (m *Meta) ReloadFromKV(ctx context.Context, collectionIDs []int64) error {
 					// Resolve only the loaded view. Startup does not write the
 					// catalog; a later ordinary update can persist the new path.
 					segment = proto.Clone(segment).(*datapb.SegmentInfo)
-					segment.ManifestPath = manifestPath
+					moveFieldLogicalSizes(segment, manifestPath)
 				}
 			}
 			// segments from catalog.ListSegments will not have logPath
@@ -1122,6 +1127,7 @@ func AddBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25logs
 		// to a transient array-derived value for reads, but the persisted
 		// proto stays nil until a future write reaches UpdateSegmentStats.
 		segment.Stats = nil
+		segment.FieldLogicalSizesManifest = ""
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 			UpdateMask: metastore.BinlogsUpdateMask{
@@ -1218,7 +1224,7 @@ func updateManifestPathIfNewer(segment *SegmentInfo, manifestPath string) error 
 		return merr.WrapErrServiceInternalMsg("manifest base path mismatch for segment %d: current %s, incoming %s", segment.GetID(), currentBase, incomingBase)
 	}
 	if incomingVersion > currentVersion {
-		segment.ManifestPath = manifestPath
+		moveFieldLogicalSizes(segment.SegmentInfo, manifestPath)
 	}
 	return nil
 }
@@ -1411,6 +1417,7 @@ func UpdateBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25l
 		// writer-reported V3 stats override, and the segment is being
 		// (re)initialized with the supplied arrays.
 		segment.Stats = storage.BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs)
+		segment.FieldLogicalSizesManifest = ""
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1434,9 +1441,12 @@ func UpdateSegmentStats(segmentID int64, requestStats *datapb.Statistics) Update
 			return false
 		}
 		if requestStats != nil {
-			segment.Stats = requestStats
+			if err := modPack.Meta.installReportedStats(segment.SegmentInfo, requestStats); err != nil {
+				return modPack.Fail(err)
+			}
 		} else {
 			segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), segment.GetStatslogs(), segment.GetBm25Statslogs(), segment.GetDeltalogs())
+			segment.FieldLogicalSizesManifest = ""
 		}
 		return true
 	}
@@ -1459,6 +1469,7 @@ func UpdateBinlogsFromSaveBinlogPathsOperator(segmentID int64, binlogs, statslog
 		// Stats invalidated; UpdateSegmentStats is chained next under the
 		// same write lock to repopulate from the replaced arrays.
 		segment.Stats = nil
+		segment.FieldLogicalSizesManifest = ""
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1607,9 +1618,9 @@ func UpdateCheckPointOperator(segmentID int64, checkpoints []*datapb.CheckPoint,
 
 		// Set segment dml position
 		for _, cp := range checkpoints {
-			if cp.SegmentID != segmentID {
+			if cp.GetSegmentID() != segmentID {
 				// Don't think this is gonna to happen, ignore for now.
-				mlog.Warn(context.TODO(), "checkpoint in segment is not same as flush segment to update, igreo", mlog.Int64("current", segmentID), mlog.Int64("checkpoint segment", cp.SegmentID))
+				mlog.Warn(context.TODO(), "checkpoint in segment is not same as flush segment to update, igreo", mlog.Int64("current", segmentID), mlog.Int64("checkpoint segment", cp.GetSegmentID()))
 				continue
 			}
 
@@ -1673,6 +1684,7 @@ func UpdateManifest(segmentID int64, manifestPath string) UpdateOperator {
 			return false
 		}
 		segment.ManifestPath = manifestPath
+		ClearFieldLogicalSizes(segment.SegmentInfo)
 		return true
 	}
 }
@@ -1711,6 +1723,7 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 			return false
 		}
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)
+		ClearFieldLogicalSizes(segment.SegmentInfo)
 		return true
 	}
 }
@@ -1722,6 +1735,9 @@ func UpdateImportedRows(segmentID int64, rows int64) UpdateOperator {
 			mlog.Warn(context.TODO(), "meta update: update NumOfRows failed - segment not found",
 				mlog.Int64("segmentID", segmentID))
 			return false
+		}
+		if segment.GetNumOfRows() != rows {
+			ClearFieldLogicalSizes(segment.SegmentInfo)
 		}
 		segment.NumOfRows = rows
 		segment.MaxRowNum = rows
@@ -1750,6 +1766,7 @@ func ResetImportingSegmentRows(segmentIDs ...int64) UpdateOperator {
 					mlog.String("state", segment.GetState().String()))
 				continue
 			}
+			ClearFieldLogicalSizes(segment.SegmentInfo)
 			segment.NumOfRows = 0
 			segment.MaxRowNum = 0
 			anyReset = true
@@ -1909,6 +1926,9 @@ func (m *Meta) UpdateSegmentsInfo(ctx context.Context, operators ...UpdateOperat
 	m.SegMu.Lock()
 	defer m.SegMu.Unlock()
 	updatePack := m.prepareSegmentUpdates(operators)
+	if errors.Is(updatePack.Err, errIgnoredSegmentMetaOperation) {
+		return nil
+	}
 	if updatePack.Err != nil {
 		return updatePack.Err
 	}
@@ -2504,7 +2524,9 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 		// CompactionSegment. V3 outputs whose stats live in the manifest
 		// are populated correctly there (the compactor sees the stats
 		// blob size); the receiver does not recompute.
-		segmentInfo.Stats = seg.GetStats()
+		if err := m.installReportedStats(segmentInfo, seg.GetStats()); err != nil {
+			return nil, nil, err
+		}
 		segment := NewSegmentInfo(segmentInfo)
 		compactToSegInfos = append(compactToSegInfos, segment)
 		metricMutation.AddNewSeg(segment.GetState(), segment.GetLevel(), segment.GetIsSorted(), segment.GetStorageVersion(), SegmentMetricFormatLabel(segment), segment.GetNumOfRows())
@@ -2613,7 +2635,9 @@ func (m *Meta) completeMixCompactionMutation(
 		// Statistics is computed at the compactor and shipped on the
 		// CompactionSegment. V3 outputs whose stats live in the manifest
 		// are populated correctly there; the receiver does not recompute.
-		compactToProto.Stats = compactToSegment.GetStats()
+		if err := m.installReportedStats(compactToProto, compactToSegment.GetStats()); err != nil {
+			return nil, nil, err
+		}
 		compactToSegmentInfo := NewSegmentInfo(compactToProto)
 
 		if compactToSegmentInfo.GetNumOfRows() == 0 {
@@ -2732,6 +2756,9 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, *SegMetricMutation, error) {
 	m.SegMu.Lock()
 	defer m.SegMu.Unlock()
+	if outputs, err := m.replayV3Compaction(t, result); err != nil || len(outputs) != 0 {
+		return outputs, &SegMetricMutation{StateChange: make(segmentMetricStateChange)}, err
+	}
 	switch t.GetType() {
 	case datapb.CompactionType_MixCompaction:
 		return m.completeMixCompactionMutation(t, result)
@@ -3187,7 +3214,9 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// Statistics is computed at the compactor and shipped on the
 	// CompactionSegment. V3 outputs whose stats live in the manifest are
 	// populated correctly there; the receiver does not recompute.
-	segmentInfo.Stats = resultSegment.GetStats()
+	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {
+		return nil, nil, err
+	}
 
 	segment := NewSegmentInfo(segmentInfo)
 	if segment.GetNumOfRows() > 0 {
@@ -3341,7 +3370,6 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	}
 
 	cloned.StorageVersion = resultSegment.GetStorageVersion()
-	cloned.ManifestPath = resultManifest
 	// Statistics semantics depend on the adoption path: this branch updates an
 	// existing SegmentInfo, so a non-nil result Stats is an INCREMENT to add
 	// onto the segment's current value. See CompactionSegment.stats.
@@ -3353,8 +3381,10 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if resultManifest != currentManifest {
+		cloned.Stats = addStatsDelta(m.Ctx, oldSegment, resultSegment, t.GetSchema())
+		cloned.ManifestPath = resultManifest
+		bindFieldLogicalSizes(cloned.SegmentInfo)
 		if delta := resultSegment.GetStats(); delta != nil {
-			cloned.Stats = addStatsDelta(m.Ctx, segmentID, cloned.GetStats(), delta)
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),
 				mlog.String("baseManifest", baseManifest),
@@ -3365,6 +3395,11 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 				mlog.Int64("insertBinlogSize", cloned.GetStats().GetInsertBinlogSize()),
 				mlog.Int64("insertBinlogCount", cloned.GetStats().GetInsertBinlogCount()),
 				mlog.Int64("statsBinlogSize", cloned.GetStats().GetStatsBinlogSize()))
+		}
+	}
+	if resultManifest == currentManifest {
+		if err := CheckMaterializationFieldSizeReplay(oldSegment.SegmentInfo, resultSegment); err != nil {
+			return nil, nil, err
 		}
 	}
 	if !proto.Equal(oldSegment.SegmentInfo, cloned.SegmentInfo) {
@@ -3412,7 +3447,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	UpdateSegStateAndPrepareMetrics(dropped, commonpb.SegmentState_Dropped, metricMutation)
 
 	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())
-	newSegment := NewSegmentInfo(&datapb.SegmentInfo{
+	segmentInfo := &datapb.SegmentInfo{
 		ID:                        resultSegment.GetSegmentID(),
 		CollectionID:              oldSegment.GetCollectionID(),
 		PartitionID:               oldSegment.GetPartitionID(),
@@ -3442,10 +3477,11 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		ExpirQuantiles:            resultSegment.GetExpirQuantiles(),
 		IsSortedByNamespace:       oldSegment.GetIsSortedByNamespace(),
 		SchemaVersion:             schemaVersion,
-		// Statistics is computed at the compactor and shipped on the
-		// CompactionSegment; the receiver copies it verbatim.
-		Stats: resultSegment.GetStats(),
-	})
+	}
+	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {
+		return nil, nil, err
+	}
+	newSegment := NewSegmentInfo(segmentInfo)
 	if newSegment.GetNumOfRows() > 0 {
 		metricMutation.AddNewSeg(newSegment.GetState(), newSegment.GetLevel(), newSegment.GetIsSorted(), newSegment.GetStorageVersion(), SegmentMetricFormatLabel(newSegment), newSegment.GetNumOfRows())
 	} else {

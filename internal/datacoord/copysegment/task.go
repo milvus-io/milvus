@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -662,6 +666,14 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		sourceSchema = snapshotData.Collection.GetSchema()
 	}
 	isExternalCollection := typeutil.IsExternalCollection(sourceSchema)
+	var identityFields map[int64]bool
+	if !isExternalCollection && t.Meta != nil && slices.ContainsFunc(snapshotData.Segments, func(seg *datapb.SegmentDescription) bool {
+		return seg.GetFieldLogicalSizes() != nil
+	}) {
+		if target := t.Meta.GetCollection(job.GetCollectionId()); target != nil && !target.IsExternal() {
+			identityFields = copyFieldIdentity(sourceSchema, target.Schema)
+		}
+	}
 
 	for _, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
@@ -692,6 +704,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 			IsExternalCollection: isExternalCollection,
 			SourceRootPath:       sourceRootPath,
 			NumOfRows:            sourceSegDesc.GetNumOfRows(),
+			FieldLogicalSizes:    copySourceFieldSizes(sourceSegDesc, identityFields),
 		}
 		sources = append(sources, source)
 
@@ -760,6 +773,58 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		TaskSlot:      task.GetTaskSlot(),
 		ExternalSpec:  job.GetExternalSpec(),
 	}, nil
+}
+
+// copyFieldIdentity includes only source columns whose schema definition and ID
+// are retained by the destination. For StructArray, also match the parent:
+// its shared row validity is part of the logical representation of its leaves.
+func copyFieldIdentity(source, target *schemapb.CollectionSchema) map[int64]bool {
+	ids := make(map[int64]bool)
+	matchFields := func(src, dst []*schemapb.FieldSchema) bool {
+		fields := make(map[int64]*schemapb.FieldSchema, len(dst))
+		for _, f := range dst {
+			fields[f.GetFieldID()] = f
+		}
+		matched := false
+		for _, f := range src {
+			if other := fields[f.GetFieldID()]; f != nil && other != nil && model.UnmarshalFieldModel(f).Equal(*model.UnmarshalFieldModel(other)) {
+				ids[f.GetFieldID()] = true
+				matched = true
+			}
+		}
+		return matched
+	}
+	matchFields(source.GetFields(), target.GetFields())
+	parents := make(map[int64]*schemapb.StructArrayFieldSchema, len(target.GetStructArrayFields()))
+	for _, f := range target.GetStructArrayFields() {
+		parents[f.GetFieldID()] = f
+	}
+	for _, f := range source.GetStructArrayFields() {
+		other := parents[f.GetFieldID()]
+		if f != nil && other != nil && f.GetName() == other.GetName() && f.GetNullable() == other.GetNullable() &&
+			common.KeyValuePairs(f.GetTypeParams()).Equal(other.GetTypeParams()) && matchFields(f.GetFields(), other.GetFields()) {
+			ids[f.GetFieldID()] = true
+		}
+	}
+	return ids
+}
+
+func copySourceFieldSizes(source *datapb.SegmentDescription, identity map[int64]bool) *datapb.FieldLogicalSizes {
+	sizes := source.GetFieldLogicalSizes()
+	if sizes.GetVersion() != storage.FieldLogicalSizeVersion || len(identity) == 0 || source.GetStorageVersion() != storage.StorageV3 ||
+		source.GetSegmentLevel() == datapb.SegmentLevel_L0 || meta.CheckFieldLogicalSizes(sizes, source.GetNumOfRows(), source.GetManifestPath()) != nil {
+		return nil
+	}
+	out := &datapb.FieldLogicalSizes{Version: sizes.Version, RowCount: sizes.RowCount, Fields: make(map[int64]*datapb.FieldLogicalSize)}
+	for id, size := range sizes.GetFields() {
+		if identity[id] && size != nil {
+			out.Fields[id] = proto.Clone(size).(*datapb.FieldLogicalSize)
+		}
+	}
+	if len(out.Fields) == 0 {
+		return nil
+	}
+	return out
 }
 
 func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.SnapshotLayout) (string, error) {
@@ -837,19 +902,12 @@ func SyncCopySegmentTask(task CopySegmentTask, resp *datapb.QueryCopySegmentResp
 	case datapb.CopySegmentTaskState_CopySegmentTaskCompleted:
 		// Update binlog information for all segments
 		for _, result := range resp.GetSegmentResults() {
-			// Update binlog info and segment state to Flushed
-			// For StorageV3+ segments, also update manifest_path
-			var err error
-			op1 := meta.UpdateBinlogsOperator(result.GetSegmentId(), result.GetBinlogs(),
-				result.GetStatslogs(), result.GetDeltalogs(), result.GetBm25Logs())
-			op2 := meta.UpdateStatusOperator(result.GetSegmentId(), commonpb.SegmentState_Flushed)
-			op3 := meta.UpdateIsImporting(result.GetSegmentId(), false)
-			operators := []meta.UpdateOperator{op1, op2, op3}
-			if manifestPath := result.GetManifestPath(); manifestPath != "" {
-				operators = append(operators, meta.UpdateManifest(result.GetSegmentId(), manifestPath))
-			}
-			err = mt.UpdateSegmentsInfo(ctx, operators...)
+			err := mt.UpdateSegmentsInfo(ctx, applyCopiedSegment(task, result))
 			if err != nil {
+				var replayErr *copyFieldSizeReplayError
+				if errors.As(err, &replayErr) {
+					return err
+				}
 				// On error, mark task and job as failed
 				updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
 					UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
@@ -916,6 +974,50 @@ func SyncCopySegmentTask(task CopySegmentTask, resp *datapb.QueryCopySegmentResp
 			UpdateCopyTaskReason(resp.GetReason()))
 	}
 	return nil
+}
+
+type copyFieldSizeReplayError struct{ error }
+
+func (e *copyFieldSizeReplayError) Unwrap() error { return e.error }
+
+func copyTaskOwnsTarget(task CopySegmentTask, segment *meta.SegmentInfo) bool {
+	return segment != nil && segment.GetCollectionID() == task.GetCollectionId() && slices.ContainsFunc(task.GetIdMappings(), func(mapping *datapb.CopySegmentIDMapping) bool {
+		return mapping.GetTargetSegmentId() == segment.GetID() && mapping.GetPartitionId() == segment.GetPartitionID()
+	})
+}
+
+func applyCopiedSegment(task CopySegmentTask, result *datapb.CopySegmentResult) meta.UpdateOperator {
+	return func(pack *meta.UpdateSegmentPack) bool {
+		id := result.GetSegmentId()
+		current := pack.Meta.Segments.GetSegment(id)
+		sizes, manifest := result.GetFieldLogicalSizes(), result.GetManifestPath()
+		if copyTaskOwnsTarget(task, current) && !current.GetIsImporting() &&
+			(sizes != nil || meta.SegmentFieldLogicalSizes(current.SegmentInfo) != nil) {
+			if cmp, err := packed.CompareManifestPath(manifest, current.GetManifestPath()); err == nil && cmp <= 0 {
+				if err := meta.CheckFieldLogicalSizesReplay(current.SegmentInfo, manifest, result.GetImportedRows(), sizes); err != nil {
+					return pack.Fail(&copyFieldSizeReplayError{err})
+				}
+				// The segment was already finalized. Index registration may still
+				// need to complete after a restart.
+				return false
+			}
+		}
+
+		meta.UpdateBinlogsOperator(id, result.GetBinlogs(), result.GetStatslogs(), result.GetDeltalogs(), result.GetBm25Logs())(pack)
+		meta.UpdateStatusOperator(id, commonpb.SegmentState_Flushed)(pack)
+		meta.UpdateIsImporting(id, false)(pack)
+		if manifest != "" {
+			meta.UpdateManifest(id, manifest)(pack)
+		}
+		target := pack.Get(id)
+		if sizes != nil && copyTaskOwnsTarget(task, target) && target.GetLevel() != datapb.SegmentLevel_L0 &&
+			target.GetStorageVersion() == storage.StorageV3 && manifest != "" &&
+			target.GetNumOfRows() == result.GetImportedRows() && storage.FieldLogicalSizesCover(sizes, target.GetNumOfRows()) {
+			target.Stats.FieldLogicalSizes = sizes
+			return meta.UpdateSegmentStats(id, target.Stats)(pack)
+		}
+		return target != nil
+	}
 }
 
 // syncVectorScalarIndexes synchronizes vector and scalar index metadata to indexMeta.

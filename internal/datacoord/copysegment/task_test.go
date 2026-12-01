@@ -1304,6 +1304,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ManifestUpdateAndClearImp
 	mt.Segments.SetSegment(segmentID, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             segmentID,
 		CollectionID:   collectionID,
+		NumOfRows:      3,
 		PartitionID:    10,
 		InsertChannel:  "ch1",
 		State:          commonpb.SegmentState_Importing,
@@ -1321,8 +1322,10 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ManifestUpdateAndClearImp
 	result := &datapb.QueryCopySegmentResponse{
 		State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
 		SegmentResults: []*datapb.CopySegmentResult{{
-			SegmentId:    segmentID,
-			ManifestPath: manifestPath,
+			SegmentId:         segmentID,
+			ManifestPath:      manifestPath,
+			ImportedRows:      3,
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{100: {}}},
 			Binlogs: []*datapb.FieldBinlog{{
 				FieldID: 100,
 				Binlogs: []*datapb.Binlog{{LogID: 3, LogPath: "files/binlog/3"}},
@@ -1338,6 +1341,12 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ManifestUpdateAndClearImp
 	s.Equal(commonpb.SegmentState_Flushed, updated.GetState())
 	s.False(updated.GetIsImporting())
 	s.Equal(manifestPath, updated.GetManifestPath())
+	s.Require().NotNil(meta.SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()[100])
+	s.NoError(SyncCopySegmentTask(task, result, copyMeta, mt, nil))
+
+	result.SegmentResults[0].FieldLogicalSizes.Fields[100].PayloadBytes = 9
+	s.ErrorIs(SyncCopySegmentTask(task, result, copyMeta, mt, nil), merr.ErrDataIntegrity)
+	s.Zero(meta.SegmentFieldLogicalSizes(mt.GetSegment(context.Background(), segmentID).SegmentInfo).GetFields()[100].GetPayloadBytes())
 }
 
 func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_PreservesImportingFlagOnFailure() {
