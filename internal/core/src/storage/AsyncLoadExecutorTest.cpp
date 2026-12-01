@@ -633,21 +633,21 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
 
     std::vector<int> order;
     std::vector<folly::SemiFuture<folly::Unit>> work;
-    auto run_io = [](std::vector<int>* out,
-                     int id,
-                     proto::common::LoadPriority fallback)
-        -> folly::coro::Task<void> {
-        co_await RunLocalFileIOAsync(
-            [out, id] { out->push_back(id); }, fallback);
+    auto run_io =
+        [](std::vector<int>* out,
+           int id,
+           proto::common::LoadPriority fallback) -> folly::coro::Task<void> {
+        co_await RunLocalFileIOAsync([out, id] { out->push_back(id); },
+                                     fallback);
     };
     auto submit = [&](AsyncLoadPriority priority,
                       uint64_t seq,
                       proto::common::LoadPriority fallback,
                       int id) {
         auto source = ResolveAsyncLoadExecutor({}, priority, seq);
-        work.push_back(
-            folly::coro::co_withExecutor(source.copy(), run_io(&order, id, fallback))
-                .start());
+        work.push_back(folly::coro::co_withExecutor(
+                           source.copy(), run_io(&order, id, fallback))
+                           .start());
     };
     submit(AsyncLoadPriority::Low, 5, proto::common::LoadPriority::LOW, 50);
     submit(AsyncLoadPriority::High, 0, proto::common::LoadPriority::HIGH, 40);
@@ -659,7 +659,8 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
 
     // Wait for all 6 submissions to be queued behind the blocker.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    auto* cpu_pool = dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
+    auto* cpu_pool =
+        dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
     ASSERT_NE(cpu_pool, nullptr);
     while (cpu_pool->getPendingTaskCount() < 6 &&
            std::chrono::steady_clock::now() < deadline) {
@@ -674,7 +675,8 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
     EXPECT_EQ(order, (std::vector<int>{10, 20, 21, 30, 40, 50}));
 }
 
-TEST(AsyncLoadExecutorTest, LocalFileIOPoolUsesIndependentWeightedRoundsAndUpdates) {
+TEST(AsyncLoadExecutorTest,
+     LocalFileIOPoolUsesIndependentWeightedRoundsAndUpdates) {
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
     auto restore = folly::makeGuard([&] {
