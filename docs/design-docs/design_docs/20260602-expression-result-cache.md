@@ -379,14 +379,15 @@ Other puts seeing that mark skip caching without waiting or reserving capacity,
 even if the file is already published. This keeps them out until the first put
 and its failure cleanup finish; cache reads remain allowed. The creator removes
 its mark on every exit, after releasing its file owners; Clear and configuration
-rebuild leave in-flight marks intact. A file is created outside manager locks and registered
-after its config epoch and generation are rechecked. Readers
+rebuild leave in-flight marks intact. A file is created outside manager locks
+and registered after its config epoch and generation are rechecked. Readers
 retain shared file ownership and release manager locks before taking a file lock.
 Writers serialize per file, reserve an unpublished slot, release the file index
 lock for pwrite, then publish under that lock. The writer lock covers the initial
 duplicate check through publication, so concurrent puts of the same key write
-only the first published result while it remains cached. New empty/failed files
-are detached; delayed writes cannot republish a retired generation or modify a
+only the first published result while it remains cached. First-put cleanup
+detaches only empty files; successfully published slots survive a later exception.
+Delayed writes cannot republish a retired generation or modify a
 replacement backend. Detachment/eviction releases the last owner outside locks.
 
 ### 4.1 Full-Bitmap Materialization Budget

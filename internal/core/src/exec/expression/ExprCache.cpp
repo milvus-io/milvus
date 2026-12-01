@@ -807,7 +807,6 @@ ExprResCacheManager::PutInternal(const Key& key,
             }
         }
         state_lock.unlock();
-        bool completed = false;
         auto finish = [&] {
             // A detached/reconfigured file can finish its I/O, but cannot
             // republish itself into the replacement backend. Its reservation
@@ -819,7 +818,8 @@ ExprResCacheManager::PutInternal(const Key& key,
                 it == disk_files_.end() || it->second != file) {
                 return;
             }
-            if (registered && (!completed || file->GetUsedCount() == 0)) {
+            // A later exception must not discard successfully published slots.
+            if (registered && file->GetUsedCount() == 0) {
                 RemoveDiskSegmentFile(key.SegmentKey(), detached);
             }
         };
@@ -836,7 +836,6 @@ ExprResCacheManager::PutInternal(const Key& key,
             if (hook) {
                 hook(DiskPutStage::SlotWritten);
             }
-            completed = true;
         } catch (...) {
             finish();
             throw;

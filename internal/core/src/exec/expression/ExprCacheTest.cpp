@@ -3914,7 +3914,8 @@ class DiskCacheRegistrationFailureTest
       public ::testing::WithParamInterface<
           milvus::exec::ExprCacheTestPeer::DiskPutStage> {};
 
-TEST_P(DiskCacheRegistrationFailureTest, FailureLeavesNoFileAndRetryCanEvict) {
+TEST_P(DiskCacheRegistrationFailureTest,
+       FailureKeepsPublishedResultsAndAllowsRetry) {
     manager.Put(resident, value);
     const auto bytes_before = manager.GetCurrentBytes();
     ASSERT_EQ(bytes_before, 337u);
@@ -3930,15 +3931,17 @@ TEST_P(DiskCacheRegistrationFailureTest, FailureLeavesNoFileAndRetryCanEvict) {
         }
     }));
     ASSERT_EQ(injected, 1);
-    EXPECT_FALSE(
-        std::filesystem::exists(milvus::test::CacheFile(directory, 531)));
-    // Reserving before pwrite may already reclaim the resident. A failure
-    // after writing cannot restore that file, but must release the new one.
-    const bool reclaimed = GetParam() == Stage::SlotWritten;
-    EXPECT_EQ(manager.GetCurrentBytes(), reclaimed ? 0u : bytes_before);
-    EXPECT_EQ(manager.GetEntryCount(), reclaimed ? 0u : 1u);
-    Peer::AssertDiskState(manager, reclaimed ? 0 : 1);
-    if (!reclaimed) {
+    const bool published = GetParam() == Stage::SlotWritten;
+    EXPECT_EQ(std::filesystem::exists(milvus::test::CacheFile(directory, 531)),
+              published);
+    // Before publication, rollback keeps the resident. After publication,
+    // capacity reclamation removed it, but the candidate's valid slot survives.
+    EXPECT_EQ(manager.GetCurrentBytes(), bytes_before);
+    EXPECT_EQ(manager.GetEntryCount(), 1u);
+    Peer::AssertDiskState(manager, 1);
+    if (published) {
+        ExpectHit(candidate);
+    } else {
         ExpectHit(resident);
     }
     ExpectRetryEvictsResident();
@@ -4077,7 +4080,7 @@ TEST_P(DiskCacheFirstWriteTest,
                                                     resident.segment_id),
                             read_only_fd);
                     ::close(original_fd);
-                    return;  // pwrite fails; completed=true but used_count=0.
+                    return;  // pwrite fails without publishing a slot.
                 }
                 throw std::bad_alloc();
             }
@@ -4102,11 +4105,15 @@ TEST_P(DiskCacheFirstWriteTest,
     resume.set_value();
     release.dismiss();
     EXPECT_EQ(creator.get(), pause_stage == Stage::SlotWrite);
-    Peer::AssertDiskState(manager, 0);
-    EXPECT_EQ(manager.GetCurrentBytes(), 0u);
+    const bool published = pause_stage == Stage::SlotWritten;
+    Peer::AssertDiskState(manager, published ? 1 : 0);
+    EXPECT_EQ(manager.GetCurrentBytes(), published ? 337u : 0u);
+    if (published) {
+        ExpectHit(resident);
+    }
 
-    // Failure removes the mark and file. Retry can create a fresh file, and
-    // subsequent writes to that initialized file are no longer skipped.
+    // Both exits remove the mark. Retry can create a fresh file after pwrite
+    // failure or reuse the retained file after a post-publication exception.
     manager.Put(other, value);
     manager.Put(resident, value);
     ExpectHit(other);
