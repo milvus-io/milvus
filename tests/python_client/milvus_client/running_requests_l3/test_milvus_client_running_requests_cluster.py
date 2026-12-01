@@ -1,10 +1,11 @@
 """Cross-Proxy running-request coverage."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from os import environ
 from threading import Barrier
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 import numpy as np
@@ -183,3 +184,66 @@ def test_batch_cancel_targets_on_both_proxies(running_request_proxy_clients, ent
 
         remaining = management_records(operator, collection_name=name)
         assert {row.request_id for row in rows.values()}.isdisjoint(row.request_id for row in remaining)
+
+
+@pytest.mark.tags(CaseLabel.L3)
+def test_cross_proxy_running_snapshot_timing(running_request_proxy_clients):
+    app, _, operator = running_request_proxy_clients
+    collection = f"rr_snapshot_{uuid4().hex}"
+    reason = f"snapshot-{uuid4().hex}"
+    skew = float(environ.get("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))
+    assert 0 <= skew <= 60_000
+
+    def records(client=operator):
+        result = client.list_running_requests(collection_name=collection, timeout=10)
+        assert result.complete and len(result.node_results) == 2, result
+        return result.requests
+
+    with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+        submitted = time() * 1000
+        call = pool.submit(search_for_management, app, collection, vectors, "")
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            first_start = monotonic()
+            running = [row for row in records() if row.state == "Running" and row.task_ids]
+            first_end = monotonic()
+            observed = time() * 1000
+            if running:
+                first, = running
+                break
+            assert not call.done(), "Search ended before the Running snapshot"
+            sleep(0.02)
+        else:
+            pytest.fail("List did not capture a Running Search")
+        assert first.type == "Search" and first.cancellable and first.db_name == "default", first
+        assert first.collection_name == collection and first.nq == len(vectors) and first.topk == TOPK, first
+        assert first.client_addr and first.expr == "" and re.fullmatch(r"[0-9a-f]{32}", first.trace_id), first
+        assert all(type(task) is int and task > 0 for task in first.task_ids), first
+        assert first.start_time_ms > 0 and first.elapsed_ms >= 0 and first.queued_ms >= 0, first
+        assert submitted - skew <= first.start_time_ms <= observed + skew, first
+        assert abs(observed - first.start_time_ms - first.elapsed_ms) <= skew + (first_end - first_start) * 1000 + 100
+
+        sleep(0.2)
+        later_start = monotonic()
+        later, = records()
+        later_end = monotonic()
+        for field in ("request_id", "proxy_id", "user", "start_time_ms", "client_addr", "expr", "trace_id", "queued_ms"):
+            assert getattr(later, field) == getattr(first, field), field
+        assert set(first.task_ids) <= set(later.task_ids), later
+        delta = later.elapsed_ms - first.elapsed_ms
+        assert delta > 0
+        assert (later_start - first_end) * 1000 - 10 <= delta <= (later_end - first_start) * 1000 + 10
+
+        result = operator.cancel_requests([first.request_id], reason=reason, timeout=10)
+        assert len(result.node_results) == 2 and all(
+            node.answered and not node.unimplemented for node in result.node_results
+        ), result
+        canceled, = result.canceled
+        assert canceled.request_id == first.request_id and canceled.state == "Running", result
+        assert not result.not_found and not result.undetermined, result
+        with pytest.raises(MilvusException) as error:
+            call.result(timeout=90)
+        assert error.value.code == 3002 and reason in error.value.message
+        assert not records()
+        repeat = operator.cancel_requests([first.request_id], timeout=10)
+        assert repeat.not_found == [first.request_id] and not repeat.canceled and not repeat.undetermined, repeat
