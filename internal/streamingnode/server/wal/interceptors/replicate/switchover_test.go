@@ -62,7 +62,8 @@ func TestReplicatedSwitchoverReplay(t *testing.T) {
 			ClusterID: "A", VChannel: funcutil.GetControlChannel("a0"), MessageID: id, LastConfirmedMessageID: id, TimeTick: 100,
 		})
 	}
-	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) {
+	appendOK := func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		msg.WithTimeTick(101)
 		return walimplstest.NewTestMessageID(47), nil
 	}
 	startSecondary := func(t *testing.T) *replicateInterceptor {
