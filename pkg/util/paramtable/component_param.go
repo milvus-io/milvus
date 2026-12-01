@@ -2639,7 +2639,14 @@ please adjust in embedded Milvus: false`,
 			TargetValue:           "true",
 			SwitchDelay:           time.Minute,
 		},
-		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per channel request across all retry rounds. Auto stays false until online sessions reach 2.6.28 for one minute, then switches once to true. Explicit true bypasses this gate. Before QueryNode rollback, disable hedging through the effective configuration and drain in-flight requests.",
+		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy.\n" +
+			"Sends at most one hedge per channel request across all retry rounds.\n" +
+			"auto stays false until all online sessions reach 2.6.28 for 1 minute.\n" +
+			"This is a one-time switch persisted in the config center, not a rollback guard.\n" +
+			"Explicit true bypasses the gate. Before QueryNode rollback, disable hedging\n" +
+			"in the effective config source and drain in-flight requests. Embedded etcd\n" +
+			"enables immediately when its local version qualifies. Distributed deployments\n" +
+			"without remote config keep auto off.",
 	}
 	p.HedgingEnabled.Init(base.mgr)
 
