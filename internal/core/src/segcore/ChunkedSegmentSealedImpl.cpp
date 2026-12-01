@@ -7800,9 +7800,9 @@ ChunkedSegmentSealedImpl::BuildInterimIndexesAsync(
             AssertInfo(it != committer.runtime()->fields.end(),
                        "planned interim index field {} is not loaded",
                        field.get());
-            // A lazy manifest proxy is intentionally not materialized during
-            // Load/Reopen. An interim build can pin the whole column.
-            if (!IsLazyColumn(it->second)) {
+            // Nullable interim builds scan valid rows and materialize lazy
+            // columns; non-nullable builds can retain the lazy proxy.
+            if (!IsLazyColumn(it->second) || !(*layout)[field].is_nullable()) {
                 columns.emplace_back(field, it->second);
             }
         }
@@ -8848,8 +8848,8 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
     // A replaced column invalidates a retained interim index, whose
     // translator binds the old column. Retire it here; an interim rebuild
     // planned for the replace group re-registers a fresh index afterwards.
-    // For lazy replacements no rebuild runs, and queries fall back to
-    // scanning the new column.
+    // A lazy nullable replacement skips the rebuild; queries then fall back
+    // to scanning the new column.
     std::unordered_set<FieldId> replaced_fields;
     for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
         replaced_fields.insert(field_ids.begin(), field_ids.end());
@@ -10481,8 +10481,9 @@ ChunkedSegmentSealedImpl::LoadBatchFieldDataAsync(
 
         std::string aggregated_warmup_policy;
         for (const auto& child_field_id : fields_to_load) {
-            auto& field_meta = schema_snapshot->operator[](child_field_id);
-            if (IsVectorDataType(field_meta.get_data_type())) {
+            if (schema_snapshot->has_field(child_field_id) &&
+                IsVectorDataType(
+                    (*schema_snapshot)[child_field_id].get_data_type())) {
                 is_vector = true;
             }
 
