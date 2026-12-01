@@ -1915,15 +1915,28 @@ func (sm *Manager) getDBCollectionIDs(dbID int64) map[int64]struct{} {
 // buildRestoreInfo constructs a RestoreSnapshotInfo from a CopySegmentJob.
 // This centralizes the conversion logic to eliminate code duplication.
 func (sm *Manager) buildRestoreInfo(job copysegment.CopySegmentJob) *datapb.RestoreSnapshotInfo {
+	state := sm.convertJobState(job.GetState())
+	timeCost := sm.calculateTimeCost(job)
+	reason := job.GetReason()
+	// Hide terminal restore state from external callers until the source
+	// snapshot pin is released (or expires), so an immediate DropSnapshot
+	// after observing Completed/Failed never hits ErrSnapshotPinned.
+	if (state == datapb.RestoreSnapshotState_RestoreSnapshotCompleted ||
+		state == datapb.RestoreSnapshotState_RestoreSnapshotFailed) &&
+		job.GetPinId() > 0 && sm.snapshotMeta != nil && sm.snapshotMeta.IsPinActive(job.GetPinId()) {
+		state = datapb.RestoreSnapshotState_RestoreSnapshotExecuting
+		timeCost = 0
+		reason = ""
+	}
 	return &datapb.RestoreSnapshotInfo{
 		JobId:        job.GetJobId(),
 		SnapshotName: job.GetSnapshotName(),
 		CollectionId: job.GetCollectionId(),
 		DbId:         job.GetDbId(),
-		State:        sm.convertJobState(job.GetState()),
+		State:        state,
 		Progress:     sm.calculateProgress(job),
-		Reason:       job.GetReason(),
-		TimeCost:     sm.calculateTimeCost(job),
+		Reason:       reason,
+		TimeCost:     timeCost,
 		StartTime:    job.GetStartTs() / 1e6, // Convert nanoseconds to milliseconds
 	}
 }

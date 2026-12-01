@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -674,6 +675,102 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
 
 	removedTask := s.copyMeta.GetTask(context.TODO(), 1001)
 	s.Nil(removedTask)
+}
+
+func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsCopied() {
+	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
+	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
+
+	unpinCalls := 0
+	src := &restoreSnapshotSource{}
+	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
+		func(_ *restoreSnapshotSource, _ context.Context, _ int64) (int64, string, int, error) {
+			unpinCalls++
+			return 0, "", 0, nil
+		}).Build()
+	defer mockUnpin.UnPatch()
+
+	s.copyMeta.(*Meta).SnapshotMeta = src
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:              s.jobID,
+			CollectionId:       s.collectionID,
+			SourceCollectionId: 10,
+			SnapshotName:       "snap_race",
+			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			TimeoutTs:          CopyJobTimeoutTs(-time.Minute),
+			PinId:              42,
+			CreatesCollection:  true,
+			IdMappings: []*datapb.CopySegmentIDMapping{
+				{SourceSegmentId: 1, TargetSegmentId: 2},
+			},
+		},
+		Tr: timerecord.NewTimeRecorder("test job"),
+	}
+	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
+
+	task := &Task{
+		CopyMeta: s.copyMeta,
+		Tr:       timerecord.NewTimeRecorder("task"),
+		Times:    taskcommon.NewTimes(),
+	}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       1001,
+		JobId:        s.jobID,
+		CollectionId: s.collectionID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+		IdMappings: []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 1, TargetSegmentId: 2},
+		},
+	})
+	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
+
+	s.checker.tryTimeoutJob(job)
+
+	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())
+	s.Equal(0, unpinCalls, "completed restore segments must not be timed out or unpinned")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinsTerminalJob() {
+	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
+
+	unpinCalls := 0
+	var gotPinID int64
+	src := &restoreSnapshotSource{}
+	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
+		func(_ *restoreSnapshotSource, _ context.Context, pinID int64) (int64, string, int, error) {
+			unpinCalls++
+			gotPinID = pinID
+			if unpinCalls == 1 {
+				return 0, "", 0, errors.New("transient etcd error")
+			}
+			return 10, "snap_gc", 0, nil
+		}).Build()
+	defer mockUnpin.UnPatch()
+
+	s.checker.SnapshotSource = src
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:              s.jobID,
+			CollectionId:       s.collectionID,
+			SourceCollectionId: 10,
+			SnapshotName:       "snap_gc",
+			State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
+			PinId:              88,
+			CleanupTs:          tsoutil.ComposeTSByTime(time.Now().Add(time.Hour)),
+		},
+		Tr: timerecord.NewTimeRecorder("test job"),
+	}
+	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
+
+	// First tick: unpin error is logged and tolerated.
+	s.checker.checkGC(job)
+	// Second tick: unpin succeeds.
+	s.checker.checkGC(job)
+
+	s.Equal(2, unpinCalls)
+	s.Equal(int64(88), gotPinID)
 }
 
 func (s *CopySegmentCheckerSuite) TestLogJobStats() {

@@ -879,6 +879,28 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
+	// Retry releasing any lingering snapshot pin if the initial unpin failed
+	// or DataCoord restarted after persisting the terminal state. Already-released
+	// pins fast-path out in memory without writing to catalog.
+	if job.GetPinId() > 0 && c.SnapshotSource != nil {
+		if unpinCollID, unpinName, remaining, err := c.SnapshotSource.UnpinSnapshot(c.Ctx, job.GetPinId()); err != nil {
+			mlog.Warn(c.Ctx, "failed to unpin source snapshot for terminal job, will retry on next tick",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Err(err))
+			return
+		} else if unpinName != "" {
+			SetSnapshotActivePinsGauge(unpinCollID, unpinName, remaining)
+			mlog.Info(c.Ctx, "unpinned source snapshot for terminal job on checker retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Int("remainingPins", remaining))
+		}
+	}
 	if job.(*Job).GetCreatesCollection() {
 		for _, mapping := range job.GetIdMappings() {
 			segment := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())
