@@ -364,7 +364,7 @@ func (s *Server) initMeta() error {
 
 func (s *Server) initObserver() {
 	mlog.Info(s.ctx, "init observers")
-	s.resourceObserver = observers.NewResourceObserver(s.meta)
+	s.resourceObserver = observers.NewResourceObserver(s.meta.ResourceManager)
 
 	if s.fileResourceObserver != nil {
 		s.fileResourceObserver.InitQueryCoord(s.nodeMgr, s.cluster)
@@ -393,6 +393,10 @@ func (s *Server) startQueryCoord() error {
 		return err
 	}
 
+	if err := s.reconcileInitialNodes(); err != nil {
+		mlog.Warn(s.ctx, "resource observer will retry initial membership reconciliation", mlog.Err(err))
+	}
+
 	s.wg.Add(1)
 	go s.watchNodes(revision)
 
@@ -400,6 +404,15 @@ func (s *Server) startQueryCoord() error {
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, s.session.GetServerID())
 	return nil
+}
+
+// At startup the RG catalog can be the only record of a departed worker.
+// Invalidate its QueryView liveness before publishing the new RG membership.
+func (s *Server) reconcileInitialNodes() error {
+	for _, node := range s.meta.OfflineNodeIDs() {
+		s.publishQueryNodeDown(node)
+	}
+	return s.meta.ReconcileNodes(s.ctx)
 }
 
 func (s *Server) startServerLoop() {
@@ -579,8 +592,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 					mlog.Int64("newNodeID", nodeID),
 					mlog.String("nodeAddr", addr),
 				)
-				s.nodeMgr.Remove(old.ID())
-				s.handleNodeDown(old.ID())
+				s.removeQueryNode(old.ID())
 			}
 		}
 		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
@@ -611,8 +623,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 			return
 		}
 		log.Info(s.ctx, "a node down, remove it")
-		s.nodeMgr.Remove(nodeID)
-		s.handleNodeDown(nodeID)
+		s.removeQueryNode(nodeID)
 	}
 }
 
@@ -676,8 +687,7 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 		nodeSession, ok := sessionMap[node.ID()]
 		if !ok {
 			// node in node manager but session not exist, means it's offline
-			s.nodeMgr.Remove(node.ID())
-			s.handleNodeDown(node.ID())
+			s.removeQueryNode(node.ID())
 		} else {
 			if nodeSession.Stopping && !node.IsStoppingState() {
 				// node in node manager but session is stopping, means it's stopping
@@ -693,13 +703,17 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 	for _, nodeSession := range sessionMap {
 		nodeInfo := s.nodeMgr.Get(nodeSession.ServerID)
 		if nodeInfo == nil {
-			s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			nodeInfo = session.NewNodeInfo(session.ImmutableNodeInfo{
 				NodeID:   nodeSession.GetServerID(),
 				Address:  nodeSession.GetAddress(),
 				Hostname: nodeSession.HostName,
 				Version:  nodeSession.Version,
 				Labels:   nodeSession.GetServerLabel(),
-			}))
+			})
+			if nodeSession.Stopping {
+				nodeInfo.SetState(session.NodeStateStopping)
+			}
+			s.nodeMgr.Add(nodeInfo)
 
 			// call handleNodeUp no matter what state new querynode is in
 			// all component need this op so that stopping balance could work correctly
@@ -707,16 +721,13 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 
 			if nodeSession.Stopping {
 				mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(nodeSession.ServerID)
 				s.handleNodeStopping(nodeSession.ServerID)
 			}
 		}
 	}
 
-	// Note: Node manager doesn't persist node list, so after query coord restart, we cannot
-	// update all node statuses in resource manager based on session and node manager's node list.
-	// Therefore, manual status checking of all nodes in resource manager is needed.
-	s.meta.CheckNodesInResourceGroup(s.ctx, s.publishQueryNodeDown)
+	// A fresh snapshot can also reveal stale persisted members without a delete event.
+	s.meta.NotifyNodeChange()
 
 	return nil
 }
@@ -728,13 +739,19 @@ func (s *Server) handleNodeUp(node int64) {
 		return
 	}
 
-	s.meta.HandleNodeUp(s.ctx, node)
+	s.meta.NotifyNodeChange()
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
 }
 
-func (s *Server) handleNodeDown(node int64) {
+func (s *Server) removeQueryNode(node int64) {
+	// An observer can reconcile as soon as NodeManager exposes the removal.
 	s.publishQueryNodeDown(node)
-	_ = s.meta.HandleNodeDown(s.ctx, node) // The resource observer retries failed removals.
+	s.nodeMgr.Remove(node)
+	s.handleNodeDown(node)
+}
+
+func (s *Server) handleNodeDown(node int64) {
+	s.meta.NotifyNodeChange()
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(node))
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
 }
@@ -749,8 +766,7 @@ func (s *Server) handleNodeStopping(node int64) {
 	// mark node as stopping in node manager
 	s.nodeMgr.Stopping(node)
 
-	// mark node as stopping in resource manager
-	s.meta.HandleNodeStopping(s.ctx, node)
+	s.meta.NotifyNodeChange()
 }
 
 func (s *Server) watchLoadConfigChanges() {
