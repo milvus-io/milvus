@@ -4702,7 +4702,7 @@ func assertSnapshotCount(t *testing.T, collectionID int64, want float64) {
 	families, err := registry.Gather()
 	require.NoError(t, err)
 	for _, family := range families {
-		if family.GetName() != "milvus_snapshot_total" {
+		if family.GetName() != "milvus_datacoord_snapshot_count" {
 			continue
 		}
 		for _, sample := range family.GetMetric() {
@@ -4719,7 +4719,7 @@ func assertSnapshotCount(t *testing.T, collectionID int64, want float64) {
 }
 
 func TestSnapshotCountMetrics_Lifecycle(t *testing.T) {
-	t.Cleanup(func() { metrics.DataCoordSnapshotTotal.DeleteLabelValues("47097") })
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47097") })
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
 	defer sm.Close()
@@ -4747,7 +4747,7 @@ func TestSnapshotCountMetrics_Lifecycle(t *testing.T) {
 }
 
 func TestSnapshotCountMetrics_Reload(t *testing.T) {
-	t.Cleanup(func() { metrics.DataCoordSnapshotTotal.DeleteLabelValues("47098") })
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47098") })
 	sm := CreateTestSnapshotMeta(t)
 	defer sm.Close()
 	list := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{
@@ -4762,7 +4762,7 @@ func TestSnapshotCountMetrics_Reload(t *testing.T) {
 }
 
 func TestSnapshotCountMetrics_FailedPersistence(t *testing.T) {
-	t.Cleanup(func() { metrics.DataCoordSnapshotTotal.DeleteLabelValues("47100") })
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47100") })
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
 	defer sm.Close()
@@ -4790,4 +4790,69 @@ func TestSnapshotCountMetrics_FailedPersistence(t *testing.T) {
 	assertSnapshotCount(t, 47100, 1)
 	require.Error(t, sm.DropSnapshot(ctx, 47100, first.SnapshotInfo.GetName()))
 	assertSnapshotCount(t, 47100, 1)
+}
+
+func assertAggregateSnapshotCount(t *testing.T, want float64) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.DataCoordSnapshotCount)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "milvus_datacoord_snapshot_count", families[0].GetName())
+	require.Len(t, families[0].GetMetric(), 1)
+	sample := families[0].GetMetric()[0]
+	require.Len(t, sample.GetLabel(), 1)
+	require.Equal(t, "collection_id", sample.GetLabel()[0].GetName())
+	require.Equal(t, metrics.AllLabel, sample.GetLabel()[0].GetValue())
+	require.Equal(t, want, sample.GetGauge().GetValue())
+}
+
+func TestSnapshotCountMetrics_AggregateMode(t *testing.T) {
+	previousMode := metrics.CollectionLevelMetricsMode()
+	metrics.SetCollectionLevelMetricsMode(metrics.CollectionLevelMetricsModeAggregate)
+	metrics.DataCoordSnapshotCount.Reset()
+	t.Cleanup(func() {
+		metrics.DataCoordSnapshotCount.Reset()
+		metrics.SetCollectionLevelMetricsMode(previousMode)
+	})
+
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+
+	// Reload with no committed snapshots publishes 0 under collection_id="all".
+	emptyList := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{
+		{Id: 10, CollectionId: 47101, Name: "pending", State: datapb.SnapshotState_SnapshotStatePending},
+	}, nil).Build()
+	require.NoError(t, sm.reload(ctx))
+	emptyList.UnPatch()
+	assertAggregateSnapshotCount(t, 0)
+
+	// Reload across multiple collections sums all visible snapshots.
+	reloadList := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{
+		{Id: 1, CollectionId: 47101, Name: "c1_s1", State: datapb.SnapshotState_SnapshotStateCommitted},
+		{Id: 2, CollectionId: 47102, Name: "c2_s1", State: datapb.SnapshotState_SnapshotStateCommitted},
+		{Id: 3, CollectionId: 47102, Name: "c2_deleting", State: datapb.SnapshotState_SnapshotStateDeleting},
+	}, nil).Build()
+	require.NoError(t, sm.reload(ctx))
+	reloadList.UnPatch()
+	assertAggregateSnapshotCount(t, 2)
+
+	// Re-applying an existing snapshot ID must not double-count.
+	sm.addToSecondaryIndexes(&datapb.SnapshotInfo{Id: 1, CollectionId: 47101, Name: "c1_s1"})
+	assertAggregateSnapshotCount(t, 2)
+
+	// Dropping snapshots decrements the shared total down to 0.
+	saveCatalog := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	defer saveCatalog.UnPatch()
+	dropWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+	defer dropWriter.UnPatch()
+	dropCatalog := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	defer dropCatalog.UnPatch()
+
+	require.NoError(t, sm.DropSnapshot(ctx, 47101, "c1_s1"))
+	assertAggregateSnapshotCount(t, 1)
+	require.NoError(t, sm.DropSnapshot(ctx, 47102, "c2_s1"))
+	assertAggregateSnapshotCount(t, 0)
 }

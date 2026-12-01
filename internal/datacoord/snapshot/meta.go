@@ -195,9 +195,10 @@ type SnapshotMeta struct {
 	// collectionID2Snapshots: collection ID -> set of snapshot IDs for fast collection-based listing
 	CollectionID2Snapshots *typeutil.ConcurrentMap[UniqueID, typeutil.UniqueSet]
 	// collectionIndexMu protects read-modify-write operations on collectionID2Snapshots
-	// since UniqueSet (map) is not thread-safe for concurrent modifications.
+	// and totalSnapshots since UniqueSet (map) is not thread-safe for concurrent modifications.
 	// Uses RWMutex to allow concurrent reads (ListSnapshots) while blocking writes.
 	collectionIndexMu sync.RWMutex
+	totalSnapshots    int
 
 	// Protection state, maintained by rebuildAllSegmentProtection under segmentProtectionMu.
 	//
@@ -416,6 +417,12 @@ func (sm *SnapshotMeta) reload(ctx context.Context) error {
 		mlog.Info(context.TODO(), "loaded snapshot metadata from catalog",
 			mlog.String("name", snapshot.GetName()),
 			mlog.Int64("id", snapshot.GetId()))
+	}
+
+	if metrics.IsCollectionLevelMetricsAggregateMode() {
+		sm.collectionIndexMu.RLock()
+		metrics.DataCoordSnapshotCount.WithLabelValues(metrics.AllLabel).Set(float64(sm.totalSnapshots))
+		sm.collectionIndexMu.RUnlock()
 	}
 
 	return nil
@@ -1194,9 +1201,12 @@ func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo)
 	if !ok {
 		snapshotIDs = typeutil.NewUniqueSet()
 	}
-	snapshotIDs.Insert(snapshotInfo.GetId())
+	if !snapshotIDs.Contain(snapshotInfo.GetId()) {
+		snapshotIDs.Insert(snapshotInfo.GetId())
+		sm.totalSnapshots++
+	}
 	sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
-	metrics.DataCoordSnapshotTotal.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(snapshotIDs.Len()))
+	sm.updateSnapshotCountMetricLocked(collectionID, snapshotIDs.Len())
 }
 
 // removeFromSecondaryIndexes removes a snapshot from the secondary indexes (name and collection).
@@ -1218,15 +1228,31 @@ func (sm *SnapshotMeta) removeFromSecondaryIndexes(snapshotInfo *datapb.Snapshot
 	if !ok {
 		return
 	}
-	snapshotIDs.Remove(snapshotInfo.GetId())
+	if snapshotIDs.Contain(snapshotInfo.GetId()) {
+		snapshotIDs.Remove(snapshotInfo.GetId())
+		if sm.totalSnapshots > 0 {
+			sm.totalSnapshots--
+		}
+	}
 	// Clean up empty collection entry or update the map
 	if snapshotIDs.Len() == 0 {
 		sm.CollectionID2Snapshots.Remove(collectionID)
-		metrics.DataCoordSnapshotTotal.DeleteLabelValues(strconv.FormatInt(collectionID, 10))
 	} else {
 		sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
-		metrics.DataCoordSnapshotTotal.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(snapshotIDs.Len()))
 	}
+	sm.updateSnapshotCountMetricLocked(collectionID, snapshotIDs.Len())
+}
+
+func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, collectionCount int) {
+	if metrics.IsCollectionLevelMetricsAggregateMode() {
+		metrics.DataCoordSnapshotCount.WithLabelValues(metrics.AllLabel).Set(float64(sm.totalSnapshots))
+		return
+	}
+	if collectionCount == 0 {
+		metrics.DataCoordSnapshotCount.DeleteLabelValues(strconv.FormatInt(collectionID, 10))
+		return
+	}
+	metrics.DataCoordSnapshotCount.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(collectionCount))
 }
 
 // IsCollectionCompactionBlocked checks if compaction is blocked for a collection.

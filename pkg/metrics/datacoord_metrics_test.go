@@ -132,7 +132,7 @@ func TestCleanupDataCoordSnapshotCreateDuration(t *testing.T) {
 			t.Cleanup(DataCoordSnapshotCreateDuration.Reset)
 			registry := prometheus.NewRegistry()
 			registry.MustRegister(DataCoordSnapshotCreateDuration)
-			for _, status := range []string{SuccessLabel, "failed"} {
+			for _, status := range []string{SuccessLabel, FailLabel} {
 				DataCoordSnapshotCreateDuration.WithLabelValues("47097", status).Observe(1)
 				DataCoordSnapshotCreateDuration.WithLabelValues("47098", status).Observe(2)
 			}
@@ -142,6 +142,7 @@ func TestCleanupDataCoordSnapshotCreateDuration(t *testing.T) {
 			families, err := registry.Gather()
 			require.NoError(t, err)
 			require.Len(t, families, 1)
+			require.Equal(t, "milvus_datacoord_snapshot_create_duration_seconds", families[0].GetName())
 			require.Len(t, families[0].Metric, 2)
 			for _, sample := range families[0].Metric {
 				for _, label := range sample.GetLabel() {

@@ -506,20 +506,20 @@ var (
 			Help:      "number of tasks in global scheduler",
 		}, []string{TaskTypeLabel, TaskStateLabel})
 
-	DataCoordSnapshotTotal = newCollectionGaugeVec(
+	DataCoordSnapshotCount = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
-			Subsystem: "snapshot",
-			Name:      "total",
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_count",
 			Help:      "number of snapshots visible to ListSnapshots",
-		}, []string{collectionIDLabelName}, collectionGaugeAggregateDisabled)
+		}, []string{collectionIDLabelName}, collectionGaugeAggregateSum)
 
 	DataCoordSnapshotCreateDuration = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
-			Subsystem: "snapshot",
-			Name:      "create_duration_seconds",
-			Help:      "duration of DataCoord CreateSnapshot requests in seconds",
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_create_duration_seconds",
+			Help:      "duration of DataCoord CreateSnapshot requests for valid collections, in seconds",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 22),
 		}, []string{collectionIDLabelName, statusLabelName})
 
@@ -651,7 +651,7 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(IndexStatsTaskNum)
 	registry.MustRegister(TaskVersion)
 	registry.MustRegister(TaskNumInGlobalScheduler)
-	registry.MustRegister(DataCoordSnapshotTotal)
+	registry.MustRegister(DataCoordSnapshotCount)
 	registry.MustRegister(DataCoordSnapshotCreateDuration)
 	registry.MustRegister(DataCoordSnapshotActivePins)
 	registry.MustRegister(DataCoordSnapshotExportActiveJobs)
