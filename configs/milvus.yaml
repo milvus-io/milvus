@@ -821,6 +821,7 @@ queryNode:
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
+      # Legacy policy. QueryView on QueryNode and StreamingNode schedules pinned segments in FIFO order.
       # fifo: A FIFO queue support the schedule.
       # user-task-polling:
       # 	The user's tasks will be polled one by one and scheduled.
@@ -828,7 +829,7 @@ queryNode:
       # 	The policy is based on the username for authentication.
       # 	And an empty username is considered the same user.
       # 	When there are no multi-users, the policy decay into FIFO.
-      name: fifo # Legacy policy. QueryView on QueryNode and StreamingNode schedules pinned segments in FIFO order.
+      name: fifo
       taskQueueExpire: 60 # Control how long (many seconds) that queue retains since queue is empty
       taskDeadlineAdvance: 50ms # Advance duration for cleaning queued query node read tasks before their context deadline. It supports duration strings such as 50ms and 1s. A bare number is interpreted as milliseconds for compatibility.
       enableCrossUserGrouping: false # Enable Cross user grouping when using user-task-polling policy. (Disable it if user's task can not merge each other)

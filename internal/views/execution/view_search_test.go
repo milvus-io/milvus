@@ -41,6 +41,43 @@ func TestViewSearchAssembleNullableVectors(t *testing.T) {
 	require.Equal(t, []float32{10, 11, 20, 21, 40, 41}, got.GetVectors().GetFloatVector().GetData())
 }
 
+func TestViewSearchEmptyMemberOutputFields(t *testing.T) {
+	const jsonFieldID int64 = 106
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 2, TopK: 1, OutputFieldIDs: []int64{jsonFieldID}})
+	defer ts.Cleanup()
+	ctx := t.Context()
+	task := &Search{ctx: ctx, originTopks: []int64{1, 1}}
+	hits := &ViewSearchHits{
+		parts:   []*ViewSearchPart{{PreparedViewSearch: &PreparedViewSearch{search: task, request: ts.SearchReq}, result: ts.SearchResults[0]}},
+		outputs: make([]*schemapb.SearchResultData, 2),
+		rows:    make([][]viewHit, 1),
+		fields:  make([][]*schemapb.FieldData, 1),
+	}
+
+	empty, err := chain.FromSearchResultData(&schemapb.SearchResultData{Topks: []int64{0}}, memory.DefaultAllocator, nil)
+	require.NoError(t, err)
+	require.NoError(t, hits.storeOutput(0, &mergeResult{DF: empty}))
+	require.Zero(t, hits.FetchCount())
+
+	nonempty, err := chain.FromSearchResultData(&schemapb.SearchResultData{
+		Ids:   &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		Topks: []int64{1}, Scores: []float32{1},
+	}, memory.DefaultAllocator, nil)
+	require.NoError(t, err)
+	require.NoError(t, hits.storeOutput(1, &mergeResult{DF: nonempty, Sources: [][]segmentSource{{{InputIdx: 0, SegOffset: 0}}}}))
+	require.Equal(t, 1, hits.FetchCount())
+	require.NoError(t, hits.Fetch(ctx, 0))
+	require.NoError(t, hits.AssembleFields(ctx))
+	for member, rows := range []int{0, 1} {
+		fields := hits.Fields(member)
+		require.Len(t, fields, 1)
+		require.Equal(t, jsonFieldID, fields[0].GetFieldId())
+		require.Equal(t, schemapb.DataType_JSON, fields[0].GetType())
+		require.NotNil(t, fields[0].GetScalars().GetJsonData())
+		require.Len(t, fields[0].GetScalars().GetJsonData().GetData(), rows)
+	}
+}
+
 // Clear returned Arrow buffers so a string that still borrows one changes deterministically.
 type clearOnFreeAllocator struct{ memory.Allocator }
 
