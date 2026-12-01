@@ -1,0 +1,168 @@
+--- a/internal/querycoordv2/collection_readiness.go
++++ b/internal/querycoordv2/collection_readiness.go
+@@ -62,0 +63 @@
++	gate := runningRequestAutoLoadGate(collectionID)
+@@ -68,0 +70,3 @@
++		if err := holdRunningRequestAutoLoad(loadCtx, gate); err != nil {
++			return nil, err
++		}
+@@ -84,0 +89,8 @@
++	if gate != "" {
++		if err := writeRunningRequestAutoLoadEvent(gate, "waiting", false); err != nil {
++			return err
++		}
++		defer func() {
++			_ = writeRunningRequestAutoLoadEvent(gate, "exit", ctx.Err() != nil)
++		}()
++	}
+--- /dev/null
++++ b/internal/querycoordv2/running_request_autoload_checkpoint.go
+@@ -0,0 +1,68 @@
++// Licensed to the LF AI & Data foundation under one
++// or more contributor license agreements. See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership. The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package querycoordv2
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"time"
++)
++
++// Installed only in the dedicated E2E checkpoint image.
++func runningRequestAutoLoadGate(collectionID int64) string {
++	gate := fmt.Sprintf("/tmp/milvus-go-rr-autoload-%d", collectionID)
++	if _, err := os.Stat(gate + "/armed"); err != nil {
++		return ""
++	}
++	return gate
++}
++
++func holdRunningRequestAutoLoad(ctx context.Context, gate string) error {
++	if gate == "" {
++		return nil
++	}
++	ticker := time.NewTicker(20 * time.Millisecond)
++	defer ticker.Stop()
++	timer := time.NewTimer(40 * time.Second)
++	defer timer.Stop()
++	for {
++		if _, err := os.Stat(gate + "/release"); err == nil {
++			return nil
++		}
++		if _, err := os.Stat(gate + "/armed"); os.IsNotExist(err) {
++			return context.Canceled
++		}
++		select {
++		case <-ctx.Done():
++			return context.Cause(ctx)
++		case <-timer.C:
++			return context.DeadlineExceeded
++		case <-ticker.C:
++		}
++	}
++}
++
++func writeRunningRequestAutoLoadEvent(gate, event string, canceled bool) error {
++	f, err := os.OpenFile(gate+"/events", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	return json.NewEncoder(f).Encode(map[string]any{"event": event, "canceled": canceled})
++}
+--- /dev/null
++++ b/internal/views/viewquery/running_request_hybrid_checkpoint.go
+@@ -0,0 +1,71 @@
++// Licensed to the LF AI & Data foundation under one
++// or more contributor license agreements. See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership. The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package viewquery
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"os"
++	"time"
++
++	"go.opentelemetry.io/otel/trace"
++)
++
++// Installed only in the dedicated E2E checkpoint image.
++func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, plan []byte) error {
++	gate := fmt.Sprintf("/tmp/milvus-go-rr-hybrid-%d", collectionID)
++	if _, err := os.Stat(gate + "/armed"); os.IsNotExist(err) {
++		return nil
++	} else if err != nil {
++		return err
++	}
++
++	span := trace.SpanFromContext(ctx).SpanContext()
++	taskID := fmt.Sprintf("%x", sha256.Sum256(plan))
++	write := func(event string, canceled bool) error {
++		data, err := json.Marshal(map[string]any{
++			"event": event, "trace": span.TraceID().String(), "task_id": taskID, "canceled": canceled,
++		})
++		if err != nil {
++			return err
++		}
++		f, err := os.OpenFile(gate+"/events", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
++		if err != nil {
++			return err
++		}
++		defer f.Close()
++		_, err = f.Write(append(data, '\n'))
++		return err
++	}
++	if err := write("start", false); err != nil {
++		return err
++	}
++	timer := time.NewTimer(40 * time.Second)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		if err := write("exit", true); err != nil {
++			return err
++		}
++		return context.Cause(ctx)
++	case <-timer.C:
++		_ = write("exit", false)
++		return context.DeadlineExceeded
++	}
++}
+--- a/internal/views/viewquery/server.go
++++ b/internal/views/viewquery/server.go
+@@ -151,0 +152,3 @@
++	if err := holdRunningRequestHybridStream(stream.Context(), legacyRequest.GetCollectionID(), legacyRequest.GetSerializedExprPlan()); err != nil {
++		return err
++	}

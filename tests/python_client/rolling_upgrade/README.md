@@ -124,3 +124,26 @@ Rolling Upgrade Process:
        └────────────────────┴────────────────────┘
                     Continuous Operations
 ```
+
+## Running-request management upgrade coverage
+
+The running-request tests use CaseLabel.L3, matching the other upgrade suites.
+
+| File | Coverage | Required environment |
+|------|----------|----------------------|
+| test_running_requests_old_server.py | T07 SDK and REST compatibility with a pinned pre-feature server | MILVUS_RUNNING_REQUEST_OLD_SERVER_URI, MILVUS_RUNNING_REQUEST_OLD_SERVER_VERSION, and the selected legacy SDK executables |
+| test_running_requests_mixed_proxy.py | T11 visibility and cancellation with old and new Proxies | MILVUS_RUNNING_REQUEST_MIXED_PROXY_URIS, new URI first |
+| test_running_requests_rollout.py | T11 forward upgrade, data checks, mixed versions and Proxy restart | MILVUS_RUNNING_REQUEST_UPGRADE_PLAN |
+
+Run the selected tests from tests/python_client against their dedicated environments.
+
+    pytest --tags L3 -- rolling_upgrade/test_running_requests_old_server.py rolling_upgrade/test_running_requests_mixed_proxy.py rolling_upgrade/test_running_requests_rollout.py
+
+Supply authentication through the standard --token option. Compatibility tests
+use MILVUS_RUNNING_REQUEST_OLD_PYTHON, MILVUS_RUNNING_REQUEST_OLD_GO and
+MILVUS_RUNNING_REQUEST_OLD_NODE for the selected legacy clients. Their workers
+remain under milvus_client alongside the existing compatibility helpers.
+
+The native Go SDK compatibility case stays in
+ tests/go_client/testcases/running_request_old_server_test.go with the
+running_requests_l3 build constraint used by the Go special suites.

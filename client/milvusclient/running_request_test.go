@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
@@ -190,6 +191,104 @@ func (s *RunningRequestSuite) TestCancelRequests() {
 		_, err := s.client.CancelRequests(ctx, NewCancelRequestsOption("25-to03zu-1"))
 		s.Error(err)
 	})
+}
+
+// Each public DQL entry point must propagate the terminal status after one RPC.
+func (s *ReadSuite) TestOperatorCancellationIsNotRetried() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	response := &commonpb.Status{Code: 3002, Reason: "operator requested cancellation"}
+
+	for _, kind := range []string{"Search", "HybridSearch", "Query"} {
+		s.Run(kind, func() {
+			name := "cancel_" + kind
+			s.setupCache(name, s.schema)
+			var err error
+			vector := entity.FloatVector(make([]float32, 128))
+			switch kind {
+			case "Search":
+				s.mock.EXPECT().Search(mock.Anything, mock.Anything).
+					Return(&milvuspb.SearchResults{Status: response}, nil).Once()
+				_, err = s.client.Search(ctx, NewSearchOption(name, 1, []entity.Vector{vector}))
+			case "HybridSearch":
+				s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).
+					Return(&milvuspb.SearchResults{Status: response}, nil).Once()
+				ann := NewAnnRequest("Vector", 1, vector)
+				_, err = s.client.HybridSearch(ctx, NewHybridSearchOption(name, 1, ann, ann).WithReranker(NewRRFReranker()))
+			case "Query":
+				s.mock.EXPECT().Query(mock.Anything, mock.Anything).
+					Return(&milvuspb.QueryResults{Status: response}, nil).Once()
+				_, err = s.client.Query(ctx, NewQueryOption(name).WithFilter("ID > 0"))
+			}
+			s.Require().Error(err)
+			s.EqualValues(3002, merr.Code(err))
+			s.ErrorContains(err, response.GetReason())
+		})
+	}
+}
+
+func (s *RunningRequestSuite) TestCancelBucketsWithCompleteAndOldProxyResponses() {
+	const canceledID = "25-to03zu-1"
+	const missingID = "25-to03zu-2"
+	for _, legacy := range []bool{false, true} {
+		name := "complete"
+		node := &milvuspb.RunningRequestNodeResult{NodeId: 8, Status: merr.Success()}
+		if legacy {
+			name = "old_proxy"
+			node.Status = &commonpb.Status{Code: 1, Reason: "unimplemented"}
+			node.Unimplemented = true
+		}
+		s.Run(name, func() {
+			s.mock.EXPECT().CancelRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.CancelRequestsResponse{
+					Status:   merr.Success(),
+					Canceled: []*milvuspb.RunningRequestInfo{runningRequestInfo(canceledID, "Running")},
+					NotFound: []string{missingID},
+					NodeResults: []*milvuspb.RunningRequestNodeResult{
+						{NodeId: 7, Status: merr.Success()}, node,
+					},
+				}, nil).Once()
+
+			result, err := s.client.CancelRequests(context.Background(), NewCancelRequestsOption(canceledID, missingID))
+			s.Require().NoError(err)
+			s.Require().Len(result.Canceled, 1)
+			s.Equal(canceledID, result.Canceled[0].ID)
+			s.Equal([]string{missingID}, result.NotFound)
+			s.Empty(result.Undetermined)
+			s.Require().Len(result.NodeResults, 2)
+			s.NoError(result.NodeResults[0].Err)
+			s.Equal(legacy, result.NodeResults[1].Unimplemented)
+			if legacy {
+				s.Error(result.NodeResults[1].Err)
+			} else {
+				s.NoError(result.NodeResults[1].Err)
+			}
+		})
+	}
+}
+
+func (s *RunningRequestSuite) TestManagementErrorPreservesCode() {
+	ctx := context.Background()
+	for _, status := range []*commonpb.Status{
+		{Code: 1401, Reason: "permission denied"},
+		{Code: 3002, Reason: "operator cancellation"},
+	} {
+		s.Run(status.Reason, func() {
+			s.mock.EXPECT().ListRunningRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.ListRunningRequestsResponse{Status: status}, nil).Once()
+			list, err := s.client.ListRunningRequests(ctx, NewListRunningRequestsOption())
+			s.Nil(list)
+			s.Require().Error(err)
+			s.EqualValues(status.Code, merr.Code(err))
+
+			s.mock.EXPECT().CancelRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.CancelRequestsResponse{Status: status}, nil).Once()
+			canceled, err := s.client.CancelRequests(ctx, NewCancelRequestsOption("25-to03zu-1"))
+			s.Nil(canceled)
+			s.Require().Error(err)
+			s.EqualValues(status.Code, merr.Code(err))
+		})
+	}
 }
 
 func TestRunningRequests(t *testing.T) {

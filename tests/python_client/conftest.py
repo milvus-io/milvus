@@ -216,11 +216,15 @@ def pytest_addoption(parser):
 
 
 def pytest_ignore_collect(collection_path, config):
-    """Keep Spark Backfill tests completely out of regular PR/E2E collection."""
+    """Keep opt-in suites out of regular PR/E2E collection."""
     from spark_backfill.config import is_spark_backfill_path
 
     if is_spark_backfill_path(collection_path) and not config.getoption("--run-spark-backfill"):
         return True
+    path = collection_path if collection_path.is_dir() else collection_path.parent
+    if path.name == "running_requests_l3" and path.parent.name == "milvus_client":
+        if "L3" not in (config.getoption("--tags", default=[]) or []):
+            return True
     return None
 
 
