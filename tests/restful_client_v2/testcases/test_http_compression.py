@@ -33,17 +33,23 @@ def post(endpoint, token):
 
 
 @pytest.fixture
-def collection(endpoint, token):
+def collection(request, endpoint, token):
     client = CollectionClient(endpoint, token)
     name = f"test_rest_compression_{uuid4().hex}"
+
+    def drop_if_created():
+        result = client.collection_has(collection_name=name)
+        assert result["code"] == 0, result
+        if result["data"]["has"]:
+            result = client.collection_drop({"collectionName": name})
+            assert result["code"] == 0, result
+
+    # Quick creation can fail during indexing or loading after the collection exists.
+    request.addfinalizer(drop_if_created)
     result = client.collection_create({"collectionName": name, "dimension": 4, "metricType": "L2"})
     assert result["code"] == 0, result
-    try:
-        client.wait_load_completed(name)
-        yield name
-    finally:
-        result = client.collection_drop({"collectionName": name})
-        assert result["code"] == 0, result
+    client.wait_load_completed(name)
+    return name
 
 
 def success_data(response, body, *, encoding=None):
@@ -83,7 +89,10 @@ class TestHTTPCompression:
         if status == 415:
             assert {"gzip", "zstd"} <= header_tokens(response, "Accept-Encoding")
 
-    @pytest.mark.parametrize(("accept", "status"), [("gzip;q=0, identity", 200), (REQUIRE_BR, 406)])
+    @pytest.mark.parametrize(
+        ("accept", "status"),
+        [("gzip;q=0, identity", 200), ("gzip;q=0, identity;q=0", 406), (REQUIRE_BR, 406)],
+    )
     def test_response_negotiation(self, post, accept, status):
         """The mandatory gzip branch of negotiation is covered by test_gzip_response."""
         response, body = post(LIST, json.dumps(DEFAULT_DB), accept=accept)
