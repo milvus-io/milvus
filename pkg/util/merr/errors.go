@@ -72,6 +72,9 @@ var (
 	ErrServiceUnimplemented        = newMilvusError("service unimplemented", 10, false)
 	ErrServiceTimeTickLongDelay    = newMilvusError("time tick long delay", 11, false)
 	ErrServiceResourceInsufficient = newMilvusError("service resource insufficient", 12, true)
+	// Missing transaction history cannot establish whether a write committed.
+	// Keep this a non-retriable system error: replay can duplicate the write.
+	ErrServiceWriteOutcomeUnknown = newMilvusError("write result is unknown because the transaction outcome could not be determined; the write may have succeeded, and retrying may result in duplicate data", 13, false)
 
 	// Collection related
 	ErrCollectionNotFound                      = newMilvusError("collection not found", 100, false) // SystemError by default: internal retry.Do paths (datacoord handler/recovery) must keep retrying through a transient not-found; the proxy boundary stamps it InputError for users via WrapErrAsInputErrorWhen.
@@ -89,6 +92,9 @@ var (
 	// ErrCollectionPartialUpdateConflict prevents clients from automatically
 	// replaying non-idempotent relative updates after a CAS rejection.
 	ErrCollectionPartialUpdateConflict = newMilvusError("partial update conflict", 111, false)
+
+	// ErrCollectionConditionalUpsertExecution means the request may have partially committed.
+	ErrCollectionConditionalUpsertExecution = newMilvusError("conditional upsert execution failed", 112, false)
 
 	// Partition related
 	ErrPartitionNotFound       = newMilvusError("partition not found", 200, false) // SystemError by default; the proxy GetPartitionInfo name chokepoint stamps InputError for user-supplied partition names, while id-based lookups stay system.

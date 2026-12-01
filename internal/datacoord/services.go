@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -485,6 +486,16 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 			Status: merr.Status(err),
 		}, nil
 	}
+	collectionID := req.GetIndexResourceCollectionId()
+	projectIndexes := collectionID != 0 && s.indexMeta.UsesSegmentSummaries()
+	var indexes []*model.Index
+	var tasks map[int64]map[int64]*model.SegmentIndex
+	if projectIndexes {
+		// A build can publish a summary and retire its task while the response
+		// is assembled. Read tasks first so the later segment snapshot sees
+		// the summary whenever the task has already retired.
+		indexes, tasks = s.indexMeta.GetQueryViewIndexSnapshot(collectionID, req.GetSegmentIDs())
+	}
 	infos := make([]*datapb.SegmentInfo, 0, len(req.GetSegmentIDs()))
 	channelCPs := make(map[string]*msgpb.MsgPosition)
 
@@ -528,6 +539,13 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 	}
 	resp.Infos = infos
 	resp.ChannelCheckpoint = channelCPs
+	if projectIndexes {
+		var err error
+		resp.IndexResourceInfo, err = projectIndexResourceInfo(collectionID, infos, indexes, tasks)
+		if err != nil {
+			resp.Status = merr.Status(err)
+		}
+	}
 	return resp, nil
 }
 
@@ -628,6 +646,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		}
 
 		if req.GetFlushed() && seg.GetSealedAtDataVersion() != nil {
+			if err := meta.CheckSealedFieldSizeReplay(seg.SegmentInfo, req); err != nil {
+				return merr.Status(err), nil
+			}
 			return dataview.FlushResultStatus(seg.GetSealedAtDataVersion()), nil
 		}
 		if seg.State == commonpb.SegmentState_Dropped {
@@ -685,12 +706,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		meta.UpdateManifest(req.GetSegmentID(), req.GetManifestPath()),
 		meta.UpdateStartPosition(req.GetStartPositions()),
 		meta.UpdateAsDroppedIfEmptyWhenFlushing(req.GetSegmentID()),
-		// The request ships the complete cumulative Statistics published
-		// from the growing-segment collector; the receiver stores it
-		// wholesale. Only nil-stats flushes (storage V1 / pre-Statistics
-		// datanodes during rolling upgrade) fall back to deriving from
-		// the binlog arrays. See UpdateSegmentStats for the full contract.
-		meta.UpdateSegmentStats(req.GetSegmentID(), req.GetStats()),
+		// Install cumulative statistics against the checkpoint row count and
+		// manifest from this same mutation, not the pre-lock segment view.
+		meta.UpdateSaveBinlogStats(req),
 	)
 
 	// Update segment info in memory and meta. Stale updates (segment already
@@ -794,6 +812,11 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			if current.GetState() == commonpb.SegmentState_Dropped || current.GetSealedAtDataVersion() != nil {
 				abortView()
+				if current.GetState() != commonpb.SegmentState_Dropped {
+					if err := meta.CheckSealedFieldSizeReplay(current.SegmentInfo, req); err != nil {
+						return merr.Status(err), nil
+					}
+				}
 				return dataview.FlushResultStatus(current.GetSealedAtDataVersion()), nil
 			}
 			flushedVersion = flushView.GetDataVersion()
@@ -810,18 +833,20 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				mlog.Error(ctx, "save binlog, checkpoints and DataView failed", mlog.Err(err))
 				return merr.Status(err), nil
 			}
-			if committed {
-				commitView()
+			if !committed {
+				abortView()
+				current = s.meta.GetSegment(ctx, req.GetSegmentID())
+				if flushView == nil || current == nil || current.GetState() == commonpb.SegmentState_Dropped {
+					return dataview.FlushResultStatus(nil), nil
+				}
+				if version := current.GetSealedAtDataVersion(); version != nil {
+					return dataview.FlushResultStatus(version), nil
+				}
+				// The WAL interprets an empty version as retirement. A stale
+				// seal of a live segment has no durable publication to acknowledge.
+				return merr.Status(merr.WrapErrServiceUnavailableMsg("stale flush checkpoint or manifest for segment %d", req.GetSegmentID())), nil
 			}
-			// !committed: no SegmentMeta mutation pending AND no DataView
-			// snapshot to publish (the Collection's DataViews were dropped
-			// while this flush was in flight). Nothing was persisted, so
-			// there is nothing to commit in memory either - this is success,
-			// not an error: the flush path deliberately does no recompute
-			// here, and the in-function retry already guarantees a durable
-			// streaming_version whenever a snapshot did need publishing.
-			// PrepareFlush returned no-op callbacks for this case, so no
-			// abort is needed.
+			commitView()
 		} else {
 			if err := s.meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 				mlog.Error(ctx, "save binlog and checkpoints failed", mlog.Err(err))
@@ -2136,7 +2161,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 
 	// Persist malformed durable input as a Failed job rather than retrying the
 	// same ACK forever. This validation is pure: source reads belong to Pending.
-	sourceErr := importutilv2.ValidateSnapshotImportPlan(files, options, nil)
+	sourceErr := importutilv2.ValidateImportPlan(files, options, nil)
 	timeoutTs, err := importutilv2.GetTimeoutTs(options)
 	if err != nil {
 		if sourceErr == nil && !importutilv2.IsSnapshotSource(options) {
@@ -2485,6 +2510,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 }
 
 func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdateManifestRequest) (*commonpb.Status, error) {
+	if Params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
+		return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest version adoption is unsupported in segment index summary mode; use structured backfill")), nil
+	}
+
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
@@ -3216,11 +3245,39 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 	if len(vchannels) == 0 {
 		return merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID())
 	}
+	isNotCreated := broadcaster.IsBroadcastTaskNotCreated
 	broadcaster, err := s.ddl.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
+	if err := s.prepareImportPublication(ctx, job); err != nil {
+		return err
+	}
+	markedByAttempt := false
+	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() ||
+		(s.meta != nil && len(s.meta.ProducerChangeGroups(model.SegmentChangeSourceImportJob, job.GetJobID(), "")) > 0) {
+		// Preparation may have registered groups long before they became READY.
+		// Persist the point of no return immediately before starting the WAL
+		// broadcast. Timeout and other failure updates share importMeta's lock
+		// with this action and cannot reclaim a possibly durable commit.
+		if err := s.importMeta.UpdateJob(ctx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			markedByAttempt = current.GetState() == internalpb.ImportJobState_Uncommitted && !current.GetCommitBroadcastStarted()
+			bulkimport.UpdateJobCommitBroadcastStarted(current)
+		}); err != nil {
+			return err
+		}
+		current := s.importMeta.GetJob(ctx, job.GetJobID())
+		if current == nil {
+			return merr.WrapErrServiceUnavailableMsg("import job %d disappeared before commit broadcast", job.GetJobID())
+		}
+		if current.GetState() == internalpb.ImportJobState_Committing || current.GetState() == internalpb.ImportJobState_Completed {
+			return nil
+		}
+		if current.GetState() != internalpb.ImportJobState_Uncommitted || !current.GetCommitBroadcastStarted() {
+			return merr.WrapErrServiceUnavailableMsg("import job %d became %s before commit broadcast", job.GetJobID(), current.GetState())
+		}
+	}
 
 	var opts []message.OptBuildBroadcast
 	if job.GetCommitByCoordinator() {
@@ -3240,6 +3297,20 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 		MustBuildBroadcast()
 
 	_, err = broadcaster.Broadcast(ctx, msg)
+	if err != nil && markedByAttempt && isNotCreated(err) {
+		// Only the broadcaster's explicit pre-registration result proves that
+		// this attempt cannot have reached the WAL. A prior attempt or an
+		// ambiguous error must keep the fence for recovery.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if clearErr := s.importMeta.UpdateJob(cleanupCtx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			if current.GetState() == internalpb.ImportJobState_Uncommitted {
+				current.(*bulkimport.Job).CommitBroadcastStarted = false
+			}
+		}); clearErr != nil {
+			mlog.Warn(ctx, "failed to clear import broadcast marker after rejected task", mlog.FieldJobID(job.GetJobID()), mlog.Err(clearErr))
+		}
+	}
 	return err
 }
 
@@ -3408,6 +3479,10 @@ func (s *Server) AbortImport(ctx context.Context, req *datapb.AbortImportRequest
 			if state == internalpb.ImportJobState_Failed && job.GetReason() == bulkimport.ImportJobReasonAbortedByUser {
 				return merr.Success()
 			}
+			if job.GetCommitBroadcastStarted() {
+				return merr.Status(merr.WrapErrImportFailed(
+					fmt.Sprintf("job %d commit broadcast may have started, abort not allowed", req.GetJobId())))
+			}
 			// Committed states are truly terminal and cannot be rolled back.
 			if bulkimport.UnfailableJobStates.Contain(state) {
 				return merr.Status(merr.WrapErrImportFailed(
@@ -3447,6 +3522,11 @@ func (s *Server) HandleCommitVchannel(ctx context.Context, req *datapb.HandleCom
 	// reenter importMeta while updating segment visibility.
 	ids := bulkimport.GetImportSegmentIDsByVchannel(ctx, s.importMeta, s.meta, req.GetJobId(), req.GetVchannel())
 	err := s.importMeta.HandleCommitVchannel(ctx, req.GetJobId(), req.GetVchannel(), func() error {
+		if job != nil {
+			if staged, err := s.stageImportChange(ctx, job, req.GetVchannel(), ids, req.GetCommitTimestamp()); staged {
+				return err
+			}
+		}
 		ops := make([]meta.UpdateOperator, 0, len(ids)*2)
 		for _, id := range ids {
 			ops = append(ops, meta.UpdateCommitTimestamp(id, req.GetCommitTimestamp()), meta.UpdateIsImporting(id, false))

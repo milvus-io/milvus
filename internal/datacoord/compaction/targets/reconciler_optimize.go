@@ -132,6 +132,7 @@ func (r *CompactionTargetReconciler) mixViews(
 			input.ResidualSize = opt.residual
 		}
 		if sizeEligible {
+			input.SegmentSize = sizeInput.segment.GetSegmentSize()
 			input.ResidualSize = sizeInput.residual
 		}
 		key := poolKey{group: *input.Label, optimize: inOptimize}
@@ -142,6 +143,7 @@ func (r *CompactionTargetReconciler) mixViews(
 				RewriteInputs: view.RewriteInputs{Group: input.Label, TTL: facts.ttl, Schema: facts.schema, ExpectedSize: facts.expectedSize},
 				OptimizeSize:  opt.expected,
 				MaxFragments:  size.MaxFragments,
+				MaxSegmentRows: size.MaxRows,
 			}
 			groups[key] = pool
 			views = append(views, pool)

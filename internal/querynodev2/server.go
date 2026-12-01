@@ -74,6 +74,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -182,7 +183,9 @@ func (node *QueryNode) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("session is nil, the etcd client connection may have failed")
 	}
-	node.session.Init(typeutil.QueryNodeRole, node.address, false)
+	if err := node.session.Init(typeutil.QueryNodeRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.QueryNodeRole, node.session.ServerID)
 	paramtable.SetNodeID(node.session.ServerID)
 	node.serverID = node.session.ServerID
@@ -192,7 +195,9 @@ func (node *QueryNode) initSession() error {
 
 // Register register query node at etcd
 func (node *QueryNode) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	// start liveness check
 	metrics.NumNodes.WithLabelValues(fmt.Sprint(node.GetNodeID()), typeutil.QueryNodeRole).Inc()
 	return nil
@@ -280,14 +285,14 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.diskWriteRateLimiter.middlePriorityRatio", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.Key,
 		config.NewHandler("common.diskWriteRateLimiter.lowPriorityRatio", node.ReconfigDiskFileWriterParams))
-	pt.Watch(pt.QueryNodeCfg.StorageV2CellTargetSizeBytes.Key,
-		config.NewHandler("queryNode.segcore.storageV2.cellTargetSizeBytes", func(evt *config.Event) {
+	pt.Watch(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key,
+		config.NewHandler("queryNode.segcore.load.fieldData.cellTargetSizeBytes", func(evt *config.Event) {
 			if !evt.HasUpdated {
 				return
 			}
-			newBytes := paramtable.Get().QueryNodeCfg.StorageV2CellTargetSizeBytes.GetAsInt64()
-			initcore.UpdateStorageV2CellTargetSizeBytes(newBytes)
-			mlog.Info(node.ctx, "queryNode.segcore.storageV2.cellTargetSizeBytes updated",
+			newBytes := paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64()
+			initcore.UpdateLoadFieldDataCellTargetSizeBytes(newBytes)
+			mlog.Info(node.ctx, "queryNode.segcore.load.fieldData.cellTargetSizeBytes updated",
 				mlog.Int64("bytes", newBytes))
 		}))
 	initcore.RegisterArrowReaderConfigWatchers(pt, "querynode")
@@ -312,6 +317,14 @@ func (node *QueryNode) registerMetricsRequest() {
 	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SystemInfoMetrics,
 		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
 			return getSystemInfoMetrics(ctx, req, node)
+		})
+
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.NodeMemoryMetrics,
+		func(context.Context, *milvuspb.GetMetricsRequest, gjson.Result) (string, error) {
+			return metricsinfo.MarshalComponentInfos(metricsinfo.NodeMemory{
+				Memory:      hardware.GetMemoryCount(),
+				MemoryUsage: hardware.GetUsedMemoryCount(),
+			})
 		})
 
 	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SegmentKey,

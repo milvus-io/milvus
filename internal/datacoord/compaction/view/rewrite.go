@@ -74,6 +74,7 @@ type MixView struct {
 	RewriteRequired map[int64]struct{}
 	SizeExpected    int64
 	MaxFragments    int64
+	MaxSegmentRows int64
 	SizeInputs      []*SegmentView
 }
 
@@ -86,7 +87,7 @@ func (v *MixView) Plan() ([]*datapb.CompactionTask, error) {
 			if !v.shouldOptimizeGroup(group) {
 				continue
 			}
-			plan, err := v.planMix(group, v.OptimizeSize, v.OptimizeSize, false)
+			plan, err := v.planMix(group, v.OptimizeSize, v.OptimizeSize, 0, false)
 			if err != nil {
 				return nil, err
 			}
@@ -100,7 +101,7 @@ func (v *MixView) Plan() ([]*datapb.CompactionTask, error) {
 		// The packer sorts its own copy. A second Plan uses the same View.
 		groups := GroupTwoTier(slices.Clone(v.SizeInputs), &CompactTime{CollectionTTL: v.TTL}, v.SizeExpected, v.MaxFragments, false)
 		for _, group := range groups {
-			plan, err := v.planMix(group.Inputs, group.MaxSize, v.SizeExpected, true)
+			plan, err := v.planMix(group.Inputs, group.MaxSize, v.SizeExpected, PlanMaxSegmentRows(group.MaxSize, v.SizeExpected, v.MaxSegmentRows), true)
 			if err != nil {
 				return nil, err
 			}
@@ -115,7 +116,7 @@ func (v *MixView) Plan() ([]*datapb.CompactionTask, error) {
 		if _, required := v.RewriteRequired[input.ID]; !required || covered[input.ID] {
 			continue
 		}
-		plan, err := v.planMix([]*SegmentView{input}, v.ExpectedSize, v.ExpectedSize, false)
+		plan, err := v.planMix([]*SegmentView{input}, v.ExpectedSize, v.ExpectedSize, v.MaxSegmentRows, false)
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +138,7 @@ func (v *MixView) shouldOptimizeGroup(group []*SegmentView) bool {
 	return false
 }
 
-func (v *MixView) planMix(group []*SegmentView, maxSize, preferredSize int64, fullInputSize bool) (*datapb.CompactionTask, error) {
+func (v *MixView) planMix(group []*SegmentView, maxSize, preferredSize, maxRows int64, fullInputSize bool) (*datapb.CompactionTask, error) {
 	var rows int64
 	var size float64
 	ids := make([]int64, 0, len(group))
@@ -154,10 +155,14 @@ func (v *MixView) planMix(group []*SegmentView, maxSize, preferredSize int64, fu
 		}
 		ids = append(ids, input.ID)
 	}
+	count := EstimateResultSegmentCount(size, float64(preferredSize))
+	if maxRows > 0 && rows > 0 {
+		count = max(count, 1+(rows-1)/maxRows)
+	}
 	return &datapb.CompactionTask{
 		Type: datapb.CompactionType_MixCompaction, CollectionID: v.Group.CollectionID, PartitionID: v.Group.PartitionID, Channel: v.Group.Channel,
 		InputSegments: ids, TotalRows: rows, MaxSize: maxSize, CollectionTtl: v.TTL.Nanoseconds(), Schema: v.Schema,
-		OutputSegmentCountHint: EstimateResultSegmentCount(size, float64(preferredSize)),
+		MaxSegmentRows: maxRows, OutputSegmentCountHint: count,
 	}, nil
 }
 
@@ -188,4 +193,18 @@ func EstimateResultSegmentCount(totalSize, preferredSize float64) int64 {
 		return math.MaxInt64
 	}
 	return max(int64(count), 1)
+}
+
+// PlanMaxSegmentRows is the row count a compaction writer cuts an output
+// segment at for a plan whose byte target is planMaxSize: the row cap scaled
+// by planMaxSize / expectedSize, so that the writer and the planner agree on
+// which outputs are full. 0 means the writer cuts on bytes only.
+func PlanMaxSegmentRows(planMaxSize, expectedSize, maxRows int64) int64 {
+	if planMaxSize <= 0 || expectedSize <= 0 || maxRows <= 0 {
+		return 0
+	}
+	if planMaxSize >= expectedSize {
+		return maxRows
+	}
+	return max(int64(float64(maxRows)*float64(planMaxSize)/float64(expectedSize)), 1)
 }

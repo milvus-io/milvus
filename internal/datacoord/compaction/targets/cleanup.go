@@ -98,7 +98,7 @@ func (observation *cleanupObservation) collection(mt *meta.Meta, id int64) clean
 	collection := mt.GetCollection(id)
 	if collection.IsCreated() && !collection.IsExternal() {
 		facts.info = collection
-		facts.ttl, facts.ttlErr = common.GetCollectionTTLFromMap(collection.Properties)
+		facts.ttl, facts.ttlErr = common.GetCollectionTTL(collection.Properties)
 		if facts.ttl > 0 {
 			horizon := observation.now.Add(-facts.ttl)
 			if horizon.UnixMilli() > 0 {

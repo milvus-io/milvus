@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"time"
 
@@ -31,7 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
+	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -296,20 +297,29 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	})
 	// Recovery info only carries compact segment metadata, while resource
 	// estimation needs the complete binlog and statistics payload.
-	segments, err = s.broker.GetSegmentInfo(ctx, segmentIDs...)
+	segments, indexes, err := s.broker.GetSegmentInfoForResourceEstimation(ctx, collectionID, segmentIDs...)
 	if err != nil {
 		return nil, err
 	}
 
-	indexes, err := getIndexInfoBySegments(ctx, s.broker, collectionID, segmentIDs)
+	legacyIDs := lo.Filter(segmentIDs, func(id int64, _ int) bool {
+		_, projected := indexes[id]
+		return !projected
+	})
+	legacy, err := getIndexInfoBySegments(ctx, s.broker, collectionID, legacyIDs)
 	if err != nil {
 		return nil, err
+	}
+	if indexes == nil {
+		indexes = legacy
+	} else {
+		maps.Copy(indexes, legacy)
 	}
 
 	expectedUsage, err := estimateLoadResourceForLoadConfig(
 		ctx,
 		req.CollectionInfo.Schema,
-		req.CollectionInfo.PropertyPairs,
+		req.CollectionInfo.Properties,
 		segments,
 		indexes,
 		req.Expected.ExpectedLoadFields,
@@ -333,7 +343,7 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 				// cached on meta.Collection at load time, which was both a
 				// duplicate of DC's copy and staler than this one.
 				req.CollectionInfo.Schema,
-				req.CollectionInfo.PropertyPairs,
+				req.CollectionInfo.Properties,
 				currentSegments,
 				indexes,
 				req.Current.GetLoadFields(),
@@ -350,7 +360,7 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 
 func estimateLoadResourceForLoadConfig(ctx context.Context, schema *schemapb.CollectionSchema, collectionProperties []*commonpb.KeyValuePair, segments []*datapb.SegmentInfo, indexes map[int64][]*querypb.FieldIndexInfo, loadFields []int64) (autoscaleResourceUsage, error) {
 	if schema != nil {
-		schema = task.ApplyCollectionMmapSetting(typeutil.Clone(schema), collectionProperties)
+		schema = utils.ApplyCollectionMmapSetting(typeutil.Clone(schema), collectionProperties)
 	}
 	usage, err := autoscale.EstimateSegmentsLoadResourceForLoadConfig(ctx, schema, segments, indexes, loadFields, autoscale.DefaultEstimateOptions())
 	if err != nil {

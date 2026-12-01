@@ -129,7 +129,7 @@ func (m *CompactionTriggerManager) submitTargetViews(ctx context.Context, views 
 // its original estimate, schema, TTL and size parameters.
 func (m *CompactionTriggerManager) SubmitTBC(ctx context.Context, plan *datapb.CompactionTask) error {
 	const metadataIDs = 2 // PlanID and TriggerID
-	block, err := createCompactionIDBlock(m.allocator, plan.GetOutputSegmentCountHint(), metadataIDs)
+	block, err := createCompactionIDBlock(ctx, m.allocator, plan.GetOutputSegmentCountHint(), metadataIDs)
 	if err != nil {
 		return err
 	}

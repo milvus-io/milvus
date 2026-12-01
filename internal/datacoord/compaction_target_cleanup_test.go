@@ -163,10 +163,8 @@ func TestStandingCleanupMatchSurvivesSelectionBlockers(t *testing.T) {
 		s, _ := newTargetRPCServer(t, catalog, meta.NewMockAllocator(t))
 		s.indexMeta = index.NewSegmentIndexMeta(catalog)
 		for _, collection := range []*meta.CollectionInfo{
-			{ID: 1, Schema: &schemapb.CollectionSchema{}, Properties: map[string]string{common.CollectionTTLConfigKey: "3600"}},
-			{ID: 2, Schema: &schemapb.CollectionSchema{}, Properties: map[string]string{
-				common.CollectionTTLConfigKey: "3600", common.CollectionAutoCompactionKey: "false",
-			}},
+			{ID: 1, Schema: &schemapb.CollectionSchema{}, Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "3600"}}},
+			{ID: 2, Schema: &schemapb.CollectionSchema{}, Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "3600"}, {Key: common.CollectionAutoCompactionKey, Value: "false"}}},
 			{ID: 3, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "remote"}}}},
 			{ID: 4, Schema: &schemapb.CollectionSchema{}},
 		} {
@@ -327,7 +325,7 @@ func TestStandingCleanupKeepsConfirmedConditionOnSaveFailure(t *testing.T) {
 	s, _ := newTargetRPCServer(t, catalog, meta.NewMockAllocator(t))
 	s.meta.AddCollection(&meta.CollectionInfo{
 		ID: 1, Schema: &schemapb.CollectionSchema{},
-		Properties: map[string]string{common.CollectionTTLConfigKey: "3600"},
+		Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "3600"}},
 	})
 	now := time.Now()
 	for _, input := range []*datapb.SegmentInfo{

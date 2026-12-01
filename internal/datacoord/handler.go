@@ -142,11 +142,11 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 	// cannot use GetSegmentsByChannel since dropped segments are needed here
 	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
 
-	// R10: staged (invisible) members of ALIVE groups are excluded from the
+	// R10: staged (invisible) members of uncommitted groups are excluded from the
 	// query view by construction. They must not fall into growingIDs — a staged
 	// import/copy segment has CreatedByCompaction=false, so the
 	// `IsInvisible && CreatedByCompaction` skip below would miss it.
-	aliveStaged := h.s.meta.AliveStagedMembers(h.s.ctx, channel.GetCollectionID())
+	unpublished := h.s.meta.UnpublishedSegmentMembers(h.s.ctx, channel.GetCollectionID())
 
 	validSegmentInfos := make(map[int64]*meta.SegmentInfo)
 	indexedSegments := index.FilterInIndexedSegments(context.Background(), h, h.s.indexMeta, false, segments...)
@@ -155,7 +155,7 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 		if filterWithPartition && !validPartitionsMap[s.GetPartitionID()] {
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if unpublished.Contain(s.GetID()) {
 			continue
 		}
 		recoverable, err := isQueryRecoverableSegment(s)
@@ -281,10 +281,10 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 	// cannot use GetSegmentsByChannel since dropped segments are needed here
 	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
 
-	// R10: staged (invisible) members of ALIVE groups are excluded from the
+	// R10: staged (invisible) members of uncommitted groups are excluded from the
 	// segments view — they are unpublished by construction and must not leak
 	// into growingIDs.
-	aliveStaged := h.s.meta.AliveStagedMembers(ctx, channel.GetCollectionID())
+	unpublished := h.s.meta.UnpublishedSegmentMembers(ctx, channel.GetCollectionID())
 
 	validSegmentInfos := make(map[int64]*meta.SegmentInfo)
 	for _, s := range segments {
@@ -305,7 +305,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if unpublished.Contain(s.GetID()) {
 			continue
 		}
 
@@ -368,10 +368,10 @@ func (h *ServerHandler) getEarliestSegmentDMLPos(channel string, partitionIDs ..
 
 	// R10: a staged (invisible) segment's DML position must not pollute the
 	// channel-seek fallback — the seek would otherwise start before data the
-	// queries never see. Filter members of ALIVE groups, not all IsInvisible
+	// queries never see. Filter unpublished group members, not all IsInvisible
 	// segments: sort-enabled flush segments use IsInvisible=true as the
 	// awaiting-sort marker and legitimately contribute their DML position.
-	aliveStaged := h.s.meta.AliveStagedMembers(context.TODO(), firstCollectionIDOfSegments(segments))
+	unpublished := h.s.meta.UnpublishedSegmentMembers(context.TODO(), firstCollectionIDOfSegments(segments))
 
 	validPartitions := lo.Filter(partitionIDs, func(partitionID int64, _ int) bool { return partitionID > allPartitionID })
 	partitionSet := typeutil.NewUniqueSet(validPartitions...)
@@ -384,7 +384,7 @@ func (h *ServerHandler) getEarliestSegmentDMLPos(channel string, partitionIDs ..
 			// Skip bulk insert segments.
 			continue
 		}
-		if aliveStaged.Contain(s.GetID()) {
+		if unpublished.Contain(s.GetID()) {
 			continue
 		}
 		if s.GetState() == commonpb.SegmentState_Dropped {
@@ -606,9 +606,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	})
 
 	// get segment info
-	candidateSegments := h.s.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return info.GetState() != commonpb.SegmentState_Dropped && !info.GetIsImporting()
-	}))
+	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
 	segments := make([]*meta.SegmentInfo, 0, len(candidateSegments))
 	for _, info := range candidateSegments {
 		segmentHasData := len(info.GetBinlogs()) > 0 || len(info.GetDeltalogs()) > 0
@@ -666,15 +664,34 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
 	})
 
+	summaryMode := h.s.indexMeta.UsesSegmentSummaries()
+	var indexDefinitions map[int64]*indexpb.IndexInfo
+	if summaryMode {
+		indexDefinitions = lo.SliceToMap(indexInfos, func(info *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
+			return info.GetIndexID(), info
+		})
+	}
+	var manifestBuildIDs []int64
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
 	for _, segInfo := range segmentInfos {
-		indexesFiles, err := uncompressIndexFiles(h, segInfo)
+		var indexFiles []*indexpb.IndexFilePathInfo
+		if summaryMode {
+			var buildIDs []int64
+			indexFiles, buildIDs, err = collectSnapshotIndexSummaries(segInfo, indexDefinitions)
+			manifestBuildIDs = append(manifestBuildIDs, buildIDs...)
+		} else {
+			indexFiles, err = uncompressIndexFiles(h, segInfo)
+		}
 		if err != nil {
 			return nil, err
 		}
 		uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
 		for id, jsonStats := range segInfo.GetJsonKeyStats() {
 			uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
+		}
+		var fieldSizes *datapb.FieldLogicalSizes
+		if !collInfo.IsExternal() {
+			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
 		}
 		segDescList = append(segDescList, &datapb.SegmentDescription{
 			SegmentId:         segInfo.GetID(),
@@ -691,11 +708,12 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			Deltalogs:         segInfo.GetDeltalogs(),
 			Statslogs:         segInfo.GetStatslogs(),
 			Bm25Statslogs:     segInfo.GetBm25Statslogs(),
-			IndexFiles:        indexesFiles,
+			IndexFiles:        indexFiles,
 			JsonKeyIndexFiles: uncompressedJSONStats,
 			TextIndexFiles:    segInfo.GetTextStatsLogs(),
 			ManifestPath:      segInfo.GetManifestPath(),
 			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
+			FieldLogicalSizes: fieldSizes,
 		})
 	}
 
@@ -719,13 +737,37 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			NumShards:           int64(collInfo.ShardsNum),
 			NumPartitions:       int64(len(partitionIDs)),
 			ConsistencyLevel:    collInfo.ConsistencyLevel,
-			Properties:          common.CloneKeyValuePairs(collInfo.PropertyPairs),
+			Properties:          common.CloneKeyValuePairs(collInfo.Properties),
 			Partitions:          partitionMapping,
 			VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
 		},
-		Indexes:  indexInfos,
-		Segments: segDescList,
+		Indexes:                indexInfos,
+		Segments:               segDescList,
+		BuildIDs:               manifestBuildIDs,
+		IndexFilesFromManifest: summaryMode,
 	}, nil
+}
+
+func collectSnapshotIndexSummaries(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo) ([]*indexpb.IndexFilePathInfo, []int64, error) {
+	records, artifacts, err := meta.MergeSegmentIndexSummaries(segment, nil, func(id int64) bool { return definitions[id] != nil })
+	if err != nil {
+		return nil, nil, err
+	}
+	var emptyCompletions []*indexpb.IndexFilePathInfo
+	buildIDs := make([]int64, 0, len(artifacts))
+	for id, record := range records {
+		if _, hasArtifact := artifacts[id]; hasArtifact {
+			buildIDs = append(buildIDs, record.BuildID)
+			continue
+		}
+		definition := definitions[id]
+		params := common.CloneKeyValuePairs(definition.GetIndexParams())
+		params = append(params, common.CloneKeyValuePairs(definition.GetTypeParams())...)
+		info := indexFilePathInfo(segment.GetID(), record, definition, params)
+		info.IndexName = definition.GetIndexName()
+		emptyCompletions = append(emptyCompletions, info)
+	}
+	return emptyCompletions, buildIDs, nil
 }
 
 func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStats *datapb.JsonKeyStats) *datapb.JsonKeyStats {
@@ -736,7 +778,7 @@ func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStat
 }
 
 func uncompressIndexFiles(h *ServerHandler, segment *datapb.SegmentInfo) ([]*indexpb.IndexFilePathInfo, error) {
-	segIdxes := h.s.indexMeta.GetSegmentIndexesUnsafe(segment.GetCollectionID(), segment.GetID())
+	segIdxes := h.s.indexMeta.GetSegmentIndexTasks(segment.GetCollectionID(), segment.GetID())
 	indexesFiles := make([]*indexpb.IndexFilePathInfo, 0)
 	for _, segIdx := range segIdxes {
 		if segIdx.IndexState == commonpb.IndexState_Finished {
@@ -753,6 +795,12 @@ func uncompressIndexFiles(h *ServerHandler, segment *datapb.SegmentInfo) ([]*ind
 			indexParams = append(indexParams, h.s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
 			if segIdx.IndexType != "" {
 				setIndexParam(indexParams, common.IndexTypeKey, segIdx.IndexType)
+			}
+			if segIdx.LegacyRowDomain {
+				indexParams = append(indexParams[:len(indexParams):len(indexParams)], &commonpb.KeyValuePair{
+					Key:   common.LegacyRowDomainKey,
+					Value: "true",
+				})
 			}
 
 			indexesFiles = append(indexesFiles, &indexpb.IndexFilePathInfo{

@@ -188,7 +188,7 @@ func (r *CompactionTargetReconciler) selectableIndexRewrites(ctx context.Context
 				policy.IsCollectionAutoCompactionEnabled(r.meta.GetCollection(id))
 			autoCollections[id] = enabled
 		}
-		if enabled && !segment.GetIsImporting() && policy.IsSharedCompactionSelectable(r.meta, segment) {
+		if enabled && !segment.GetIsImporting() && !r.meta.HasReferencedSegment(ctx, segment.GetCollectionID(), segment.GetID()) && policy.IsSharedCompactionSelectable(r.meta, segment) {
 			candidates = append(candidates, segment)
 		}
 	}

@@ -33,6 +33,7 @@ type SizeCondition struct {
 	Enabled      bool
 	MaxSize      int64
 	DiskMaxSize  int64
+	MaxRows int64
 	MaxFragments int64
 }
 
@@ -42,7 +43,7 @@ func ReadSizeCondition() (SizeCondition, error) {
 
 func readSizeCondition(auto bool) (SizeCondition, error) {
 	cfg := &Params.DataCoordCfg
-	condition := SizeCondition{Enabled: auto, MaxFragments: -1}
+	condition := SizeCondition{Enabled: auto, MaxRows: policy.GetSegmentMaxRows(), MaxFragments: -1}
 	var invalid []string
 	for _, setting := range []struct {
 		key, value string
@@ -142,6 +143,9 @@ func visitSizeMatches(
 		}
 		if expected <= 0 {
 			continue
+		}
+		if minRowSize := policy.MinRowSize(expected, condition.MaxRows); minRowSize > 0 {
+			segment = segment.ShadowClone(meta.WithMinRowSize(minRowSize))
 		}
 		size := segment.GetResidualSegmentSize()
 		if segment.GetNumOfRows() < 0 || size < 0 {

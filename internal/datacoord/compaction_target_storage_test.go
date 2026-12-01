@@ -66,7 +66,7 @@ func TestStorageStandingConditionsSurviveFailuresAndRestart(t *testing.T) {
 	saved := func(id int64, intent datapb.TargetIntent, key, value string) *datapb.CompactionTarget {
 		return &datapb.CompactionTarget{
 			TargetID: id, Intent: intent, TailLimit: -1, ActivatedAtTS: 50, Enabled: proto.Bool(true), ConditionRevision: 1,
-			Properties: map[string]string{key: value},
+			Properties: []*commonpb.KeyValuePair{{Key: key, Value: value}},
 		}
 	}
 	version := saved(versionID, datapb.TargetIntent_INTENT_STORAGE_VERSION, "storage_version", "2")

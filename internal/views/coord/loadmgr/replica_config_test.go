@@ -34,8 +34,8 @@ func TestUpdateReplicaConfig(t *testing.T) {
 		{name: "unchanged", replicas: 0, wantGroups: []string{"a", "a"}, wantIDs: []int64{10, 11}},
 		{name: "grow retaining groups", replicas: 3, wantGroups: []string{"a", "a", "a"}, wantIDs: []int64{10, 11, 12}},
 		{name: "shrink", replicas: 1, wantGroups: []string{"a"}, wantIDs: []int64{10}},
-		{name: "move reuses IDs", replicas: 2, groups: []string{"b"}, wantGroups: []string{"b", "b"}, wantIDs: []int64{10, 11}},
-		{name: "change only groups", groups: []string{"a", "b"}, wantGroups: []string{"a", "b"}, wantIDs: []int64{10, 11}},
+		{name: "move allocates new IDs", replicas: 2, groups: []string{"b"}, wantGroups: []string{"b", "b"}, wantIDs: []int64{12, 13}},
+		{name: "change only groups", groups: []string{"a", "b"}, wantGroups: []string{"a", "b"}, wantIDs: []int64{10, 12}},
 		{name: "unloaded", replicas: 3, groups: []string{"a"}, unloaded: true},
 		{name: "invalid count", replicas: -1, wantErr: merr.ErrParameterInvalid},
 		{name: "invalid groups", replicas: 3, groups: []string{"a", "b"}, wantErr: merr.ErrParameterInvalid},
@@ -50,7 +50,7 @@ func TestUpdateReplicaConfig(t *testing.T) {
 			} {
 				t.Cleanup(func() { p.UnPatch() })
 			}
-			original := &LoadConfig{CollectionID: 1, PartitionIDs: []int64{100}, Replicas: []*ReplicaAssignment{{ReplicaID: 10, ResourceGroup: "a"}, {ReplicaID: 11, ResourceGroup: "a"}}}
+			original := &LoadConfig{CollectionID: 1, AutoLoad: true, PartitionIDs: []int64{100}, Replicas: []*ReplicaAssignment{{ReplicaID: 10, ResourceGroup: "a"}, {ReplicaID: 11, ResourceGroup: "a"}}}
 			if !tc.unloaded {
 				require.NoError(t, store.Put(t.Context(), original))
 			}
@@ -72,6 +72,7 @@ func TestUpdateReplicaConfig(t *testing.T) {
 				groups = append(groups, replica.ResourceGroup)
 				ids = append(ids, replica.ReplicaID)
 			}
+			require.True(t, store.GetConfig(1).AutoLoad, "replica placement updates preserve the loading source")
 			require.Equal(t, tc.wantGroups, groups)
 			require.Equal(t, tc.wantIDs, ids)
 			require.Equal(t, "a", original.Replicas[0].ResourceGroup, "published snapshots are immutable")

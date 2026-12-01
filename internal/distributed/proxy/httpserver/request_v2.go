@@ -25,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -494,7 +495,44 @@ type CollectionFilterReq struct {
 func (req *CollectionFilterReq) GetDbName() string         { return req.DbName }
 func (req *CollectionFilterReq) GetCollectionName() string { return req.CollectionName }
 
+type WriteConditionReq struct {
+	Field     string `json:"field"`
+	Op        string `json:"op"`
+	OnMissing string `json:"onMissing"`
+}
+
+func (condition *WriteConditionReq) toProto() (*milvuspb.WriteCondition, error) {
+	if condition == nil {
+		return nil, nil
+	}
+	op, ok := milvuspb.WriteCondition_Op_value[strings.ToUpper(condition.Op)]
+	if !ok || op == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("writeCondition.op must be gt or gte")
+	}
+	missing := strings.ToUpper(condition.OnMissing)
+	if missing == "" {
+		missing = "INSERT"
+	}
+	policy, ok := milvuspb.WriteCondition_MissingRowPolicy_value[missing+"_IF_MISSING"]
+	if !ok {
+		return nil, merr.WrapErrParameterInvalidMsg("writeCondition.onMissing must be insert, skip or error")
+	}
+	return &milvuspb.WriteCondition{Field: condition.Field, Op: milvuspb.WriteCondition_Op(op), OnMissing: milvuspb.WriteCondition_MissingRowPolicy(policy)}, nil
+}
+
+func conditionalUpsertData(condition *milvuspb.WriteCondition, data gin.H, result *milvuspb.MutationResult) gin.H {
+	if condition != nil {
+		indexes := result.GetSuccIndex()
+		if indexes == nil {
+			indexes = []uint32{}
+		}
+		data["succIndex"] = indexes
+	}
+	return data
+}
+
 type CollectionDataReq struct {
+	WriteCondition *WriteConditionReq        `json:"writeCondition,omitempty"`
 	DbName         string                    `json:"dbName"`
 	CollectionName string                    `json:"collectionName" binding:"required"`
 	PartitionName  string                    `json:"partitionName"`
@@ -588,7 +626,7 @@ type SearchReqV2 struct {
 	GroupByField      string                     `json:"groupingField"`
 	GroupSize         *int32                     `json:"groupSize"`
 	StrictGroupSize   *bool                      `json:"strictGroupSize"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	OutputFields      []string                   `json:"outputFields"`
 	SearchParams      map[string]interface{}     `json:"searchParams"`
@@ -648,7 +686,7 @@ type SubSearchReq struct {
 	Filter            string                     `json:"filter"`
 	GroupByField      string                     `json:"groupingField"`
 	MetricType        string                     `json:"metricType"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	SearchParams      map[string]interface{}     `json:"params"`
 	ExprParams        map[string]json.RawMessage `json:"exprParams"`
@@ -662,7 +700,7 @@ type HybridSearchReq struct {
 	PartitionNames    []string              `json:"partitionNames"`
 	Search            []SubSearchReq        `json:"search"`
 	Rerank            Rand                  `json:"rerank"`
-	Limit             int32                 `json:"limit"`
+	Limit             *int32                `json:"limit"`
 	Offset            int32                 `json:"offset"`
 	GroupByField      string                `json:"groupingField"`
 	GroupSize         *int32                `json:"groupSize"`
@@ -1005,11 +1043,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 		typeParams[key] = param
 	}
 	return (&StructArrayFieldSchema{
-		FieldName:   field.FieldName,
-		Description: field.Description,
-		Fields:      field.Fields,
-		TypeParams:  typeParams,
-		Nullable:    field.Nullable,
+		FieldName:     field.FieldName,
+		Description:   field.Description,
+		ExternalField: field.ExternalField,
+		Fields:        field.Fields,
+		TypeParams:    typeParams,
+		Nullable:      field.Nullable,
 	}).GetProto(ctx)
 }
 
@@ -1019,11 +1058,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 // An Array<Array<T>> sub-field is an Array with elementDataType Array and a
 // typeSchema.
 type StructArrayFieldSchema struct {
-	FieldName   string                 `json:"fieldName" binding:"required"`
-	Description string                 `json:"description"`
-	Fields      []FieldSchema          `json:"fields" binding:"required"`
-	TypeParams  map[string]interface{} `json:"typeParams"`
-	Nullable    bool                   `json:"nullable"`
+	FieldName     string                 `json:"fieldName" binding:"required"`
+	Description   string                 `json:"description"`
+	ExternalField string                 `json:"externalField"`
+	Fields        []FieldSchema          `json:"fields" binding:"required"`
+	TypeParams    map[string]interface{} `json:"typeParams"`
+	Nullable      bool                   `json:"nullable"`
 }
 
 // GetProto converts the RESTful StructArrayFieldSchema to its proto counterpart.
@@ -1033,10 +1073,11 @@ func (sf *StructArrayFieldSchema) GetProto(ctx context.Context) (*schemapb.Struc
 		return nil, merr.WrapErrParameterInvalidMsg("struct field %s must contain at least one sub-field", sf.FieldName)
 	}
 	proto := &schemapb.StructArrayFieldSchema{
-		Name:        sf.FieldName,
-		Description: sf.Description,
-		TypeParams:  []*commonpb.KeyValuePair{},
-		Nullable:    sf.Nullable,
+		Name:          sf.FieldName,
+		Description:   sf.Description,
+		TypeParams:    []*commonpb.KeyValuePair{},
+		Nullable:      sf.Nullable,
+		ExternalField: sf.ExternalField,
 	}
 	parentTypeParams := make(map[string]string, len(sf.TypeParams))
 	for key, param := range sf.TypeParams {

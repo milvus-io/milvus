@@ -23,11 +23,13 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
 	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	snhandler "github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
@@ -38,19 +40,18 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/internal/views/coord/readiness"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 type qviewsBalancer interface {
 	Start(ctx context.Context)
 	Stop()
 	Trigger(scopes ...balancer.TriggerScope)
-	TriggerWithCompletion(scopes ...balancer.TriggerScope) *syncutil.Future[error]
 }
 
 type qviewsRuntime struct {
@@ -64,6 +65,7 @@ type qviewsRuntime struct {
 	readyChanges      *readiness.Notifications
 	refreshVersions   sync.Map // collection ID -> qviews.DataVersion, max requested refresh fence
 	syncer            syncer.ReliableSyncer
+	viewFeedback      *viewfeedback.ReplicaFeedbackStore
 	balancer          qviewsBalancer
 	balanceCache      *cache.Cache
 	nodePublisher     *nodeview.QueryNodePublisher
@@ -80,6 +82,7 @@ type qviewsRuntimeDependencies struct {
 	vchannels              func(context.Context, int64) ([]string, error)
 	queryViewCatalog       queryview.QueryViewCatalog
 
+	pchannels            []string
 	viewSyncClient       syncer.ViewSyncClient
 	queryNodeClient      nodeview.QueryNodeStatePublisher
 	resourceGroupManager nodeview.ResourceGroupStatePublisher
@@ -90,9 +93,42 @@ type qviewsRuntimeDependencies struct {
 	streamingNodeHandler        snhandler.HandlerClient
 	streamingNodeViewSyncClient snhandler.QueryViewSyncClient
 
-	schemaVersion          balancer.SchemaVersionProvider
-	publishedSchemaVersion balancer.SchemaVersionProvider
-	balancerFactory        func(*cache.Cache) qviewsBalancer
+	getCollectionInfo func(int64) (*metacache.CollectionInfo, error)
+	balancerFactory   func(*cache.Cache) qviewsBalancer
+}
+
+func reconcileSchemaVersionProvider(
+	balances *cache.Cache,
+	getCollectionInfo func(int64) (*metacache.CollectionInfo, error),
+	publishSchema func(int64, int32, func() bool),
+) balancer.SchemaVersionProvider {
+	return func(ctx context.Context, id int64) (int32, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		// Capture the load before either metadata read so a release and reload
+		// cannot inherit a published schema from the previous load.
+		load := balances.GetCollection(id)
+		// An ALTER publishes its schema before retiring its pending target.
+		// Read the target first so a retired target is covered by the published read.
+		target, targetErr := broadcast.GetPendingSchemaTarget(id)
+		collection, err := getCollectionInfo(id)
+		if err != nil {
+			return 0, err
+		}
+		published := collection.Schema.GetVersion()
+		publishSchema(id, published, func() bool {
+			live := balances.GetCollection(id)
+			return load != nil && load.LoadConfig() != nil && live != nil && live.ConfigVersion() == load.ConfigVersion()
+		})
+		if targetErr != nil {
+			return 0, targetErr
+		}
+		if target == nil {
+			return published, nil
+		}
+		return max(published, target.Schema.GetVersion()), nil
+	}
 }
 
 func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qviewsRuntime, error) {
@@ -137,30 +173,23 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	if err != nil {
 		return nil, err
 	}
-	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient)
+	feedback := viewfeedback.New(loadConfigStore, deps.dataViewProvider)
+	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient, feedback, deps.pchannels)
 	shardViewRegistry, err := coordview.RecoverShardViewRegistryWithDataViews(ctx, deps.queryViewCatalog, reliableSyncer, deps.dataViewProvider, loadConfigStore)
 	if err != nil {
 		nodePublisher.Close()
 		_ = reliableSyncer.Close()
+		feedback.Close()
 		return nil, err
 	}
 
 	loadConfigStore.EnableGC()
 	balanceCache := cache.NewFromSources(balancer.DefaultBalanceConfig(), loadConfigStore, deps.dataViewProvider, shardViewRegistry, nodePublisher)
-	schemaVersion := deps.schemaVersion
-	if deps.publishedSchemaVersion != nil {
-		schemaVersion = func(ctx context.Context, id int64) (int32, error) {
-			published, err := deps.publishedSchemaVersion(ctx, id)
-			if err != nil {
-				return 0, err
-			}
-			// Recovery retains both generations until durable public metadata is
-			// available. Never infer this fence from the pending target.
-			shardViewRegistry.PublishCollectionSchema(id, published)
-			return deps.schemaVersion(ctx, id)
-		}
+	var schemaVersion balancer.SchemaVersionProvider
+	if deps.getCollectionInfo != nil {
+		schemaVersion = reconcileSchemaVersionProvider(balanceCache, deps.getCollectionInfo, shardViewRegistry.PublishCollectionSchemaIf)
 	}
-	balancerController := qviewsBalancer(balancer.NewDefaultBalancer(balanceCache, shardViewRegistry, nil, schemaVersion))
+	balancerController := qviewsBalancer(balancer.NewDefaultBalancer(balanceCache, shardViewRegistry, balancer.NewDefaultBalancePolicy(balancer.WithViewFeedbackReader(feedback)), schemaVersion))
 	if deps.balancerFactory != nil {
 		balancerController = deps.balancerFactory(balanceCache)
 	}
@@ -178,6 +207,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		shardViewRegistry:    shardViewRegistry,
 		readyChanges:         newCollectionReadiness(loadConfigStore, shardViewRegistry),
 		syncer:               reliableSyncer,
+		viewFeedback:         feedback,
 		balancer:             balancerController,
 		balanceCache:         balanceCache,
 		nodePublisher:        nodePublisher,
@@ -185,7 +215,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		streamingCoordClient: deps.streamingCoordClient,
 		streamingNodeHandler: deps.streamingNodeHandler,
 	}
-	runtime.resources = &qvresource.Resources{DataViews: deps.dataViewProvider, Balancer: balancerController, BalanceCache: balanceCache, LoadConfigs: loadConfigStore, LoadManager: loadManager, ShardViews: shardViewRegistry, Readiness: runtime.readyChanges, Reconciler: deps.dataViewReconciler, VChannels: deps.vchannels, RefreshVersions: &runtime.refreshVersions}
+	runtime.resources = &qvresource.Resources{ViewFeedback: feedback, DataViews: deps.dataViewProvider, Balancer: balancerController, BalanceCache: balanceCache, LoadConfigs: loadConfigStore, LoadManager: loadManager, ShardViews: shardViewRegistry, Readiness: runtime.readyChanges, Reconciler: deps.dataViewReconciler, VChannels: deps.vchannels, RefreshVersions: &runtime.refreshVersions}
 	loadConfigStore.RegisterObserver(func(collectionID int64, released bool) {
 		if released {
 			runtime.refreshVersions.Delete(collectionID)
@@ -236,6 +266,7 @@ func (r *qviewsRuntime) stop() {
 			r.shardViewRegistry.Close()
 		}
 		_ = r.syncer.Close()
+		r.viewFeedback.Close()
 		if r.queryNodeManager != nil {
 			r.queryNodeManager.Close()
 		}
@@ -269,6 +300,7 @@ func newDefaultQViewsRuntimeDependencies(
 		reconciler = source.QueryViewDataReconciler()
 	}
 	deps := qviewsRuntimeDependencies{
+		pchannels: channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication()).Channels,
 		loadConfigDependencies: loadmgr.LoadConfigStoreDependencies{
 			Catalog: queryview.NewCollectionLoadInfoCatalog(metaKV),
 			AllocateVersion: func(ctx context.Context) (uint64, error) {
@@ -294,26 +326,6 @@ func newDefaultQViewsRuntimeDependencies(
 				return nil, err
 			}
 			return coll.GetVirtualChannelNames(), nil
-		},
-		publishedSchemaVersion: func(ctx context.Context, id int64) (int32, error) {
-			collection, err := broker.DescribeCollection(ctx, id)
-			if err != nil {
-				return 0, err
-			}
-			return collection.GetSchema().GetVersion(), nil
-		},
-		schemaVersion: func(ctx context.Context, id int64) (int32, error) {
-			schema, err := qvresource.PreparationSchema(ctx, id, func(ctx context.Context, id int64) (*schemapb.CollectionSchema, error) {
-				collection, err := broker.DescribeCollection(ctx, id)
-				if err != nil {
-					return nil, err
-				}
-				return collection.GetSchema(), nil
-			})
-			if err != nil {
-				return 0, err
-			}
-			return schema.GetVersion(), nil
 		},
 		queryViewCatalog:            queryview.NewQueryViewCatalog(metaKV, "coord"),
 		queryNodeClient:             queryNodeManager,

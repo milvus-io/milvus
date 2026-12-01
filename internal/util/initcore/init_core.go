@@ -83,7 +83,7 @@ func InitTraceConfig(params *paramtable.ComponentParam) {
 		otlpEndpoint:   endpoint,
 		otlpMethod:     otlpMethod,
 		otlpHeaders:    otlpHeaders,
-		oltpSecure:     (C.bool)(otlpSecure),
+		oltpSecure:     C.bool(otlpSecure),
 		nodeID:         nodeID,
 	}
 	// oltp grpc may hangs forever, add timeout logic at go side
@@ -117,7 +117,7 @@ func ResetTraceConfig(params *paramtable.ComponentParam) {
 		otlpEndpoint:   endpoint,
 		otlpMethod:     otlpMethod,
 		otlpHeaders:    otlpHeaders,
-		oltpSecure:     (C.bool)(otlpSecure),
+		oltpSecure:     C.bool(otlpSecure),
 		nodeID:         nodeID,
 	}
 
@@ -153,6 +153,8 @@ func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
 }
 
+// InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
+// reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
 	if err := InitCredentialBrokerPolicy(params); err != nil {
 		return err
@@ -182,14 +184,18 @@ func initLocalArrowFileSystem(path string, params *paramtable.ComponentParam) er
 	cStorageType := C.CString("local")
 	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
 	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cRootPath))
 	defer C.free(unsafe.Pointer(cStorageType))
 	storageConfig := C.CStorageConfig{
 		root_path:                       cRootPath,
 		storage_type:                    cStorageType,
 		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
 		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
 		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
@@ -215,6 +221,8 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 	cTLSMinVersion := C.CString(tlsMinVersionForStorage(params.MinioCfg.SslTLSMinVersion.GetValue()))
 	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
 	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cAddress))
 	defer C.free(unsafe.Pointer(cBucketName))
 	defer C.free(unsafe.Pointer(cAccessKey))
@@ -250,8 +258,10 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 		tls_min_version:                 cTLSMinVersion,
 		use_crc32c_checksum:             C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
 		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
 		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
 		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
@@ -262,14 +272,7 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitArrowFileSystem failed")
 }
 
-// SetArrowFSChunkManagerEnabled selects the segcore remote chunk manager
-// backend for this process: milvus-storage Arrow FileSystem vs the legacy
-// AWS-SDK based implementations. Must run during component init, before any
-// remote chunk manager is created (segment load, index build/load).
-func SetArrowFSChunkManagerEnabled(params *paramtable.ComponentParam) {
-	C.SetArrowFileSystemChunkManagerEnabled(C.bool(params.CommonCfg.UseArrowFSChunkManager.GetAsBool()))
-}
-
+// InitRemoteChunkManager initializes the singleton used for ordinary QueryNode IO.
 func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 	cAddress := C.CString(params.MinioCfg.Address.GetValue())
 	cBucketName := C.CString(params.MinioCfg.BucketName.GetValue())
@@ -291,6 +294,8 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 	cTLSMinVersion := C.CString(tlsMinVersionForStorage(params.MinioCfg.SslTLSMinVersion.GetValue()))
 	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
 	defer C.free(unsafe.Pointer(cTalonCoordinator))
+	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
+	defer C.free(unsafe.Pointer(cTalonNamespace))
 	defer C.free(unsafe.Pointer(cAddress))
 	defer C.free(unsafe.Pointer(cBucketName))
 	defer C.free(unsafe.Pointer(cAccessKey))
@@ -325,8 +330,10 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 		tls_min_version:                 cTLSMinVersion,
 		use_crc32c_checksum:             C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
 		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
+		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
 		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
 		talon_coordinator:               cTalonCoordinator,
+		talon_namespace:                 cTalonNamespace,
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
@@ -460,8 +467,6 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 	rejectRemoteVectorOutput := C.bool(params.QueryNodeCfg.TieredRejectRemoteVectorOutput.GetAsBool())
 	overloadedMemoryThresholdPercentage := C.float(memoryMaxRatio)
 	maxDiskUsagePercentage := C.float(diskMaxRatio)
-	diskPath := C.CString(params.LocalStorageCfg.Path.GetValue())
-	defer C.free(unsafe.Pointer(diskPath))
 
 	prefetchPoolThreads := C.uint32_t(hardware.GetCPUNum() * params.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt())
 
@@ -475,7 +480,7 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 		storageUsageTrackingEnabled,
 		evictionEnabled, cacheTouchWindowMs,
 		backgroundEvictionEnabled, evictionIntervalMs, cacheCellUnaccessedSurvivalTime,
-		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage, diskPath,
+		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage,
 		loadingTimeoutMs, warmupLoadingTimeoutMs, rejectRemoteVectorOutput, prefetchPoolThreads)
 
 	tieredEvictableMemoryCacheRatio := params.QueryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat()
@@ -701,7 +706,7 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		registerStorageV2AsyncLoadReadWindowConfig(paramtable.Get())
+		registerLoadFieldDataReadWindowConfig(paramtable.Get())
 
 		paramtable.Get().QueryNodeCfg.KnowhereThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 			factor, err := strconv.ParseFloat(newValue, 64)

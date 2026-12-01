@@ -109,6 +109,9 @@ func (reconciler *CompactionTargetReconciler) Reconcile(ctx context.Context) (ma
 			continue
 		}
 		observation, err := ObserveRewrite(ctx, reconciler.meta, record, false)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil && len(observation.Match) == 0 {
 			err = reconciler.finishRewrite(ctx, record, &observation)
 		}
@@ -193,14 +196,14 @@ func (reconciler *CompactionTargetReconciler) selectable(
 	if !checked {
 		collection := reconciler.meta.GetCollection(id)
 		if collection.IsCreated() && !collection.IsExternal() {
-			ttl, err := common.GetCollectionTTLFromMap(collection.Properties)
+			ttl, err := common.GetCollectionTTL(collection.Properties)
 			facts = reconciler.collectionFacts(ctx, id, collection, ttl, err)
 		} else {
 			facts.blocked = true
 		}
 		collections[id] = facts
 	}
-	return !facts.blocked && segment.GetNumOfRows() >= 0 && policy.IsSharedCompactionSelectable(reconciler.meta, segment)
+	return !facts.blocked && segment.GetNumOfRows() >= 0 && !reconciler.meta.HasReferencedSegment(ctx, id, segment.GetID()) && policy.IsSharedCompactionSelectable(reconciler.meta, segment)
 }
 
 // collectionFacts uses the same collection snapshot and TTL for matching

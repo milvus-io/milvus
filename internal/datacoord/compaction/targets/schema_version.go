@@ -54,7 +54,7 @@ func (r *CompactionTargetReconciler) selectableSchemaUpdates(ctx context.Context
 			return nil
 		}
 		if segment.GetIsImporting() || segment.GetIsInvisible() || segment.GetNumOfRows() < 0 ||
-			!policy.IsSharedCompactionSelectable(r.meta, segment) {
+			r.meta.HasReferencedSegment(ctx, segment.GetCollectionID(), segment.GetID()) || !policy.IsSharedCompactionSelectable(r.meta, segment) {
 			return nil
 		}
 		facts, checked := collections[collection.ID]
@@ -82,7 +82,7 @@ func (r *CompactionTargetReconciler) schemaPlanningFacts(ctx context.Context, co
 	if r.meta.IsCollectionCompactionBlocked(collection.ID) {
 		return collectionPlanningFacts{blocked: true}
 	}
-	ttl, err := common.GetCollectionTTLFromMap(collection.Properties)
+	ttl, err := common.GetCollectionTTL(collection.Properties)
 	if err != nil {
 		mlog.RatedWarn(ctx, 1, "could not determine collection TTL for Schema Version compaction target",
 			mlog.FieldCollectionID(collection.ID), mlog.Err(err))

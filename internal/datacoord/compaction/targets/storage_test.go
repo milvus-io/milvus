@@ -17,6 +17,7 @@
 package targets
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,7 +60,7 @@ func TestStorageStandingPlansLegacyL2WithStorageEligibility(t *testing.T) {
 	fixture := newCompactionTargetReconcilerTestMeta(t, targetMeta, segment)
 	fixture.AddCollection(&meta.CollectionInfo{
 		ID: 1, Schema: &schemapb.CollectionSchema{},
-		Properties: map[string]string{common.CollectionAutoCompactionKey: "false"},
+		Properties: []*commonpb.KeyValuePair{{Key: common.CollectionAutoCompactionKey, Value: "false"}},
 	})
 	reconciler := newCompactionTargetReconcilerForTest(fixture)
 	reconciler.SetIndexVersionManager(newStorageTargetVersionManager(t, "2.6.9"))

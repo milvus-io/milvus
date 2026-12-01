@@ -158,7 +158,7 @@ func TestStandingSchemaVersionPlansEffectiveSchema(t *testing.T) {
 	t.Cleanup(func() { patch.UnPatch() })
 	for _, id := range []int64{1, 2, 3} {
 		s.meta.AddCollection(&meta.CollectionInfo{
-			ID: id, Schema: &schemapb.CollectionSchema{Version: 1}, Properties: map[string]string{common.CollectionTTLConfigKey: "10"},
+			ID: id, Schema: &schemapb.CollectionSchema{Version: 1}, Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "10"}},
 		})
 	}
 	addSegment := func(id, collectionID int64, version int32) {

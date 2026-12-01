@@ -107,7 +107,7 @@ func TestStandingCleanupPublishesMixRows(t *testing.T) {
 				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: ttlFieldID, Name: "expires_at", DataType: schemapb.DataType_Timestamptz})
 				schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "expires_at"}}
 			}
-			properties := map[string]string{common.CollectionTTLConfigKey: strconv.Itoa(tc.ttlSeconds)}
+			properties := []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: strconv.Itoa(tc.ttlSeconds)}}
 			mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: schema, Properties: properties})
 
 			now := time.Now()
@@ -174,7 +174,7 @@ func TestStandingCleanupPublishesMixRows(t *testing.T) {
 			// A collection TTL update after planning must not change the
 			// already selected task's row filter.
 			mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: schema,
-				Properties: map[string]string{common.CollectionTTLConfigKey: "86400"}})
+				Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "86400"}}})
 			task.PlanID = 3000
 			task.PreAllocatedSegmentIDs = &datapb.IDRange{Begin: 5000, End: 5010}
 			taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)

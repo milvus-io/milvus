@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -50,6 +51,7 @@ type BumpSchemaVersionTask struct {
 	compactionTaskMeta *CompactionTaskMeta
 	ievm               index.IndexEngineVersionManager
 	times              *taskcommon.Times
+	resource           taskresource.Cache
 }
 
 func NewBumpSchemaVersionTask(t *datapb.CompactionTask, allocator allocator.Allocator, mt meta.CompactionMeta, compactionTaskMeta *CompactionTaskMeta, ievm index.IndexEngineVersionManager) *BumpSchemaVersionTask {
@@ -78,6 +80,19 @@ func (t *BumpSchemaVersionTask) GetTaskState() taskcommon.State {
 
 func (t *BumpSchemaVersionTask) GetTaskProto() *datapb.CompactionTask {
 	return t.taskProto.Load().(*datapb.CompactionTask)
+}
+
+// GetTaskResource: a schema bump streams one segment through the mix
+// compaction writer, so it is priced like a mix compaction of that segment.
+func (t *BumpSchemaVersionTask) GetTaskResource() taskcommon.Resource {
+	return t.resource.Get(func() (taskcommon.Resource, bool) {
+		// The bump rewrites its one segment with that segment's delete map.
+		inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.meta, t.GetTaskProto())
+		if !ok {
+			return taskresource.Default(), false
+		}
+		return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+	})
 }
 
 func (t *BumpSchemaVersionTask) GetTaskSlot() int64 {
@@ -139,6 +154,7 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			StorageVersion:      segInfo.GetStorageVersion(),
 			Manifest:            segInfo.GetManifestPath(),
+			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
@@ -197,6 +213,16 @@ func (t *BumpSchemaVersionTask) Clean() bool {
 }
 
 func (t *BumpSchemaVersionTask) doClean() error {
+	{
+		m := t.meta
+		g, err := m.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return err
+		}
+		if err := m.AbortProducerChange(m.CompactionContext(), g, "schema bump task cleaned before publication"); err != nil {
+			return err
+		}
+	}
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
 		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
@@ -220,7 +246,7 @@ func (t *BumpSchemaVersionTask) ProcessFailed() bool {
 	return true
 }
 
-func (t *BumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *BumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
 		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()),
@@ -235,8 +261,7 @@ func (t *BumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session
 		}
 		return
 	}
-
-	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID())
+	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID(), resource)
 	if err != nil {
 		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to notify compaction tasks to DataNode",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
@@ -259,6 +284,19 @@ func (t *BumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session
 }
 
 func (t *BumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
+	{
+		m := t.meta
+		g, err := m.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return
+		}
+		if g != nil {
+			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setResultSegments(meta.CompactionGroupResultIDs(g, t.GetTaskProto()))); err == nil {
+				t.processMetaSaved()
+			}
+			return
+		}
+	}
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
 		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
@@ -403,8 +441,17 @@ func (t *BumpSchemaVersionTask) SaveSegmentMeta(result *datapb.CompactionPlanRes
 	// The SegmentMeta mutation is committed (schema bump rewrites manifests);
 	// schedule an asynchronous DataView snapshot reconciliation so consumers
 	// observe the new manifest versions.
-	if mt, ok := t.meta.(*meta.Meta); ok {
-		mt.RecomputeDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+	{
+		mt := t.meta
+		g, err := mt.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return err
+		}
+		if g == nil {
+			mt.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+		} else {
+			newSegmentIDs = meta.CompactionGroupResultIDs(g, t.GetTaskProto())
+		}
 	}
 
 	err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setResultSegments(newSegmentIDs))
@@ -484,6 +531,9 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 	// This replaces the resultManifest==currentManifest replay check the pre-baked
 	// adoption path used, and unlike an in-memory Binlogs diff it survives restart.
 	if current.GetSchemaVersion() == newSchemaVersion {
+		if err := meta.CheckMaterializationFieldSizeReplay(current.SegmentInfo, resultSegment); err != nil {
+			return nil, err
+		}
 		mlog.Info(ctx, "schema bump materialization already applied; skipping manifest commit",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 			mlog.Int64("segmentID", segmentID),
@@ -526,7 +576,7 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 		},
 		CatalogMutation: meta.SegmentCatalogMutation{
 			Operators: []meta.UpdateOperator{
-				meta.UpdateBumpSchemaVersionMaterializationOperator(segmentID, newSchemaVersion, resultSegment.GetInsertLogs(), resultSegment.GetStats()),
+				meta.UpdateBumpSchemaVersionMaterializationOperator(segmentID, t.GetTaskProto().GetSchema(), resultSegment),
 			},
 		},
 	}); err != nil {
@@ -536,6 +586,17 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 }
 
 func (t *BumpSchemaVersionTask) processMetaSaved() bool {
+	{
+		m := t.meta
+		if g, err := m.GetCompactionChangeGroup(t.GetTaskProto()); err != nil {
+			return false
+		} else if g != nil {
+			mt := NewMixCompactionTask(t.GetTaskProto(), t.allocator, t.meta, t.compactionTaskMeta, t.ievm)
+			finished := mt.processMetaSaved()
+			t.SetTask(mt.GetTaskProto())
+			return finished
+		}
+	}
 	err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed))
 	if err != nil {
 		mlog.Warn(context.TODO(), "bumpSchemaVersionTask unable to processMetaSaved",

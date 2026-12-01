@@ -60,6 +60,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -77,6 +78,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// CommitSegmentChangeGroupForTest exercises the final metadata boundary.
+func (m *Meta) CommitSegmentChangeGroupForTest(ctx context.Context, g *model.SegmentChangeGroup, ts uint64) error {
+	return m.commitSegmentChangeGroup(ctx, g, ts, nil)
+}
+
+func (m *Meta) ApplySegmentCatalogMutationForTest(segmentID int64, mutation SegmentCatalogMutation) error {
+	defer m.LockSegments(segmentID)()
+	_, err := m.applySegmentCatalogMutation(m.Segments.GetSegment(segmentID), mutation)
+	return err
+}
+
+// SegmentChangeGroupLockedForTest reads a group while the caller holds groupMu.
+func (m *Meta) SegmentChangeGroupLockedForTest(id int64) *model.SegmentChangeGroup {
+	return m.segmentChangeGroups[id].Clone()
+}
 
 func GetFieldBinlogIDs(fieldID int64, logIDs ...int64) *datapb.FieldBinlog {
 	l := &datapb.FieldBinlog{
@@ -1744,7 +1761,7 @@ func NewTestGroup() *model.SegmentChangeGroup {
 	}
 }
 
-func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64, componenttypes.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	panic("patch GetQueryViewSegmentLoadInfos with mockey")
 }
 
