@@ -1,116 +1,116 @@
-# WAL 副本状态机与 Coord 收敛
+# WAL replica state machine and Coord reconciliation
 
-一个 WALReplicaID 标识一个 PChannel 在一个 StreamingNode 上的一次生命周期。Coord 创建或移除这个身份，为某个成员授予 writer term。SN 持有实际资源，向 Coord 回报这次操作执行到了哪里。客户端经 SN session 发现已经开放的端点。清单的 `PREPARING` 表示操作尚未结束，`RO`、`RW` 和 `CLOSED` 表示操作完成后的实际状态。只有 `RW` 携带本地生效的 writer term。[生产协议](../../../../pkg/proto/streaming.proto) · [WAL 多副本工作流](wal-replicas.md)
+A WALReplicaID identifies one lifetime of a PChannel on one StreamingNode (SN). Coord creates and removes IDs and grants one member the writer term. Each SN owns its resources and reports the outcome of the requested operation. Clients discover endpoints through SN sessions. In the inventory, `PREPARING` means an operation is in progress. `RO`, `RW` and `CLOSED` describe completed outcomes. Only `RW` carries the writer term in effect locally. [Protocol definitions](../../../../pkg/proto/streaming.proto) · [Replica workflows](wal-replicas.md)
 
-## 一、先看一个 ID 的一生
+## 1. Lifetime of one replica ID
 
-这张图画一个固定的 `(PChannel, NodeID, WALReplicaID)`。箭头上的操作可以耗时；操作执行中统一报 Preparing。图中的 Opening、Closing 是本地资源阶段。RO、RW(t)、Closed 是可以向 Coord 回报的确定结果。
+The diagram follows a fixed (PChannel, NodeID, WALReplicaID). An operation on an edge may take time, during which the SN reports Preparing. Opening and Closing describe local resource ownership. RO, RW(t) and Closed are outcomes the SN can report to Coord.
 
 ```mermaid
 stateDiagram-v2
-    state "Opening（首次打开）" as Opening
+    state "Opening (first open)" as Opening
     state "RO" as Reader
     state "RW(t)" as Writer
-    state "Closing（排空整实例）" as Closing
-    state "Closed（此 ID 终结）" as Closed
-    [*] --> Opening : Coord 分配新 ID
-    Opening --> Reader : 首次 RO 打开成功
-    Opening --> Writer : 首次 RW 打开成功
-    Opening --> Closing : 冷 Open 最终失败或目标移除
-    Reader --> Writer : 升主成功
-    Reader --> Reader : 升主最终失败，保留原 reader
-    Writer --> Reader : Seal 并交还写侧，保留原 reader
-    Reader --> Closing : 移除或整实例故障
-    Writer --> Closing : 移除或整实例故障
-    Closing --> Closed : 停止准入、排空并撤下公告
+    state "Closing (draining the instance)" as Closing
+    state "Closed (end of this ID)" as Closed
+    [*] --> Opening : Coord allocates a new ID
+    Opening --> Reader : Initial RO open succeeds
+    Opening --> Writer : Initial RW open succeeds
+    Opening --> Closing : Cold open abandoned or target removed
+    Reader --> Writer : Promotion succeeds
+    Reader --> Reader : Promotion abandoned with reader intact
+    Writer --> Reader : Seal and release writer resources
+    Reader --> Closing : Removal or instance failure
+    Writer --> Closing : Removal or instance failure
+    Closing --> Closed : Stop admission, drain and withdraw route
     Closed --> [*]
 ```
 
-**每条边的判据是资源归属。** 打开一个新 ID 时，Open 拥有它创建的所有资源；它可以创建临时 reader。一个已经建立的 RO 拥有独立的 scanner、Buffer 和 QueryRuntime，Promote 只拥有本次新建的写侧。因此同是写侧初始化失败，首次冷 Open 清理完整实例后得到 Closed，已有 RO 升主失败则得到原 ID 的 RO。角色切换只给新建的 writer 重放其缺少的日志，已有 QueryRuntime 继续从原 scanner 接收输入。[打开与原地提升](../../../../internal/streamingnode/server/wal/adaptor/opener.go) · [恢复基线与 Buffer](wal-replica-commit.md)
+Resource ownership determines the outcome of a failure. A cold Open owns everything it creates, including any temporary reader. An established RO already owns its scanner, buffer and QueryRuntime. Promote owns only the new write side. Consequently a terminal writer initialization failure can close a new ID, while an existing healthy reader reports RO under its original ID. During a role change the new writer alone receives the recovery replay it needs. Existing QueryRuntime instances continue receiving input from their original scanner. [Open and in-place promotion](../../../../internal/streamingnode/server/wal/adaptor/opener.go) · [Recovery baseline and buffer](wal-replica-commit.md)
 
-| 操作 | 开始条件和执行顺序 | 完成、重试和边界 |
+| Operation | Preconditions and actions | Completion and retry |
 | --- | --- | --- |
-| 首次打开 RO | 当前注册首次获分配此 ID，读取 etcd checkpoint 和持久 View，从安全位置读共享 WAL，建立读侧并发布 RO 公告。 | 读侧可用即报 RO。每个 View 单独恢复。临时读取失败仍在 Opening，最终放弃且清理完毕才报 Closed。 |
-| 首次打开 RW(t) | 核对当前授权。有旧主时用临时读侧追近并协作；无旧主时从持久基线恢复。隔离旧 writer，用本任 RecoveryBarrier 完成恢复，开放写准入，发布 RW(t)。 | 成功报 RW(t)。冷 Open 最终放弃，排尽写侧、关闭临时 reader、撤下可能发布的公告后报 Closed。若已先作为独立 RO 完成安装和公告，随后的写授权应走下一行。 |
-| RO 升为 RW(t) | 保留已建立的 reader，固定恢复游标，构建写侧 RecoveryStorage，完成交接或故障接管，再开放本任写入。 | 成功报 RW(t)。最终失败时停止本次 writer 的外部副作用、释放临时资源并确认 RO 公告，报 RO。即使 term 已用过，原 reader 仍属于同一 ID。 |
-| RW(t) 降为 RO | 接受降级目标后维持旧写服务，等接任者追近。Catchup 关闭持久化准入并排尽在途提交；Seal 关闭 Append 和 Strong、排尽写，更新公告并交还 writer 专属资源。 | 完成报 RO。调用超时、排空尚未完成、公告结果未知都报 Preparing。已关闭的准入只能向前排空。正常交接中旧主与接任者的动作顺序见下节。 |
-| 移除或关闭 | 移除某个 ID、关闭整个 PChannel，或独立的本地故障使整个实例无法继续。Closing 获得整实例的清理责任，停止新操作，排空 writer 和查询引用，停止后台任务并撤下公告。 | 执行中清单仍列旧 ID 为 Preparing。清理完成进入 Closed。Coord 再次选择同一 Node 也须创建新 ID。 |
-| 沿用目标 | ID、实际角色与 writer term 都匹配。成员集合变化时更新 QueryView 参与者，CChannel 标记变化时更新公告。 | 无须重建 WAL。单纯的公告 I/O 失败只重试发布；更新成功后报告既有角色。 |
+| First RO open | The current registration receives the new ID. Read the etcd checkpoint and durable views, open the shared WAL at the safe position, establish the reader and advertise RO. | Report RO when the reader is usable. Views recover individually. Transient read failures leave the instance Opening. Report Closed only after abandoning and cleaning up the attempt. |
+| First RW(t) open | Verify the grant. With a predecessor, use a temporary reader to catch up and cooperate. Otherwise recover from durable state. Fence the old writer, finish recovery through the term's RecoveryBarrier, open write admission and advertise RW(t). | Report RW(t) on success. On terminal cold-open failure, drain the write side, close the temporary reader and withdraw any possibly published route before reporting Closed. A previously installed and advertised RO follows the promotion rule below. |
+| Promote RO to RW(t) | Keep the established reader, pin a recovery cursor, build writer-side RecoveryStorage and complete handoff or failover before enabling writes. | Report RW(t) on success. On terminal failure stop the new writer's external effects, release temporary resources, confirm the RO advertisement and report RO. The reader retains its ID even if the attempt consumed the term. |
+| Demote RW(t) to RO | After accepting the target, continue serving until the successor catches up. Catchup stops new persistence and drains in-flight commits. Seal stops Append and Strong admission, drains writes, updates the route and releases writer resources. | Report RO when complete. Report Preparing while an RPC has timed out, the drain is incomplete or the advertisement outcome is unknown. Once admission closes, draining must run to completion. |
+| Remove or close | Removing the ID, closing the whole PChannel or an independent instance-wide failure transfers cleanup to Closing. Stop admission, drain writer and query references, stop background work and withdraw the route. | Keep the old ID in the inventory as Preparing during cleanup, then enter Closed. Future placement on the same node requires a new ID. |
+| Retain the target | The ID, actual role and writer term match. Update QueryView participants after membership changes and the advertisement after CChannel changes. | Reuse the WAL. Retry an advertisement I/O failure independently and report the existing role after publication. |
 
-有两个独立事件可以打断图上的操作。**整实例故障**发生时，例如共享的本地 scanner 以致命错误退出，生命周期管理器可以从任何打开阶段接管并走 Closing；迟到的 Promote 成功或失败回调都不能覆盖关闭结果。若故障仅损坏 writer，且能证明旧任已隔离、读侧完整可用，则可沿“交还写侧”这条边保留 RO。**进程宕机**时本地状态机随之消失，Coord 依据原注册退出进行故障规划；收不到最终的 Closed 是正常情况。仅有 Sync 或主备订阅断流时，原注册和本地实例仍可存活。
+Two events can interrupt any operation. An **instance-wide failure**, such as a fatal error in the shared local scanner, transfers cleanup to Closing from any open phase. A late promotion callback cannot overwrite that result. If only the writer failed, the instance can retain RO once the old term is fenced and the reader is demonstrably healthy. A **process crash** destroys the local state machine. Coord replans on registration loss without requiring a final Closed report. Losing only the Sync stream or replica subscription can leave both registration and instance alive.
 
-## 二、再把两个 ID 放进同一次交接
+## 2. Two IDs in a writer handoff
 
-设 A 正在服务 RW(7)，B 已是 RO。Coord 持久化新拓扑，指定 B 为 RW(8)，保留 A 为 RO。SN 接受拓扑即可回报 Preparing。在准备阶段，“A 已经接受降级目标”和“A 仍能接受写入”可以同时成立。
+Suppose A serves RW(7) and B is RO. Coord persists a topology targeting B as RW(8) and retaining A as RO. Each SN can report Preparing upon accepting that topology. A can continue serving writes after accepting the demotion target.
 
 ```mermaid
 sequenceDiagram
     participant C as Coord
-    participant A as A 旧主
-    participant B as B 接任者
-    C->>A: Sync 目标 RO
-    C->>B: Sync 目标 RW(8)
+    participant A as A (old writer)
+    participant B as B (successor)
+    C->>A: Sync target RO
+    C->>B: Sync target RW(8)
     B->>A: PreparingWALHandoff(8)
-    A-->>B: 返回本任期交接已写入 WAL 的 TimeTick T
-    B->>B: 等待原 scanner 观察到 T
+    A-->>B: Return durable handoff TimeTick T
+    B->>B: Observe T on the existing scanner
     B->>A: WALHandoffCatchup(8)
-    A-->>B: 持久化已冻结并排空，仍可写
-    B->>B: 从冻结基线预恢复写侧，接上日志尾部
+    A-->>B: Persistence drained, appends still open
+    B->>B: Stage writer from frozen baseline and follow tail
     B->>A: SealWALHandoff(8)
-    A-->>B: 旧任写已排空，旧 RW 公告已撤
-    A-->>C: RO，保留原 ID
-    B->>B: 核验授权、隔离旧任、观察本任屏障
-    B-->>C: 已发布 RW(8)，保留原 ID
+    A-->>B: Writes drained and old RW route withdrawn
+    A-->>C: RO under original ID
+    B->>B: Verify grant, fence old writer and observe own barrier
+    B-->>C: RW(8) advertised under original ID
 ```
 
-图中两个发给 Coord 的终态回报可按任意顺序到达。B 的接管前提是写授权、旧 writer 隔离和恢复屏障；无需等待 Coord 转发 A 的 RO。A 在 Catchup 后仍可 Append 和 Strong，新的持久化与 View 提交已冻结。从 A 启动 Seal 到客户端发现 B/8，会有一个写服务等待窗口。当前客户端的 WAL 查询也经 RW。保留本地 QueryRuntime 能避免角色切换引起的全量重建。[交接 RPC 及恢复屏障](wal-replica-protocol.md#5-协作交接的时序) · [写准入的单向排空](../../../../internal/streamingnode/server/wal/replica/admission.go)
+Coord can receive the final reports in either order. B requires a writer grant, fencing and the recovery barrier. It can proceed independently of A's RO report to Coord. After Catchup, A still admits Append and Strong while new persistence and view commits are frozen. Writes can wait from the start of Seal until clients discover B/8. WAL queries currently use the RW too. Retaining QueryRuntime avoids rebuilding views on role changes. [Handoff RPCs and barrier](wal-replica-protocol.md#5-cooperative-handoff) · [Write admission drain](../../../../internal/streamingnode/server/wal/replica/admission.go)
 
-| 交接停在哪里 | A 还拥有什么能力 | B 与 Coord 如何继续 |
+| Interruption | What A can still do | How B and Coord proceed |
 | --- | --- | --- |
-| Preparing 或等待追近 | 完整的 RW(7)。 | B 请求 A 将 TimeTick 写入 WAL，等待原 scanner 观察到相同位置。应答丢失或等待超时时，A 在同一目标任期返回同一位置。若 A 注册消失，B 重新核验授权后走故障接管。 |
-| Catchup 已开始，尚未 Seal | 持久化入口已关闭，可能仍在排空；Append 仍可用。 | Catchup 的结果未知时直接确认或重试同一个动作。若 B 最终放弃升主则报 RO；Coord 发更高 term 给下一次尝试。A 可服务新授权的接任者或在自己再次当选时本地换任。 |
-| Seal 已开始，应答丢失或 RO 公告未确认 | 新写入口已经关闭。在途写及公告更新可能尚未结束。 | A 继续完成已开始的排空与公告更新。B 重试或核实未决的 Seal；此处不得回到“等 A 再写一个 TimeTick”。若新接任者 C 已开始等待追近，应在发现 A 公告变更或等待超时后重新解析写源。过期任期的 RPC 无权重新开放或关闭新任准入。 |
-| A 已 Seal，B 的激活尚未发布 | A 只能作为 reader。 | B 继续完成本任恢复。若 writer 已建立、仅 session PUT 结果未知，先读回本注册公告并重试发布，保持 Preparing。若本任 writer 最终放弃，B 清理写侧后报 RO，Coord 才授予更高 term。 |
-| A 或 B 中途宕机 | 注册退出的一方不能再报告。存活的 A 保留已到达的排空阶段。 | A 退出时，已获授权的 B 从 etcd、对象存储和共享 WAL 接管。B 退出时，Coord 按当前 RG 放置选择接任者并提高 term。新接任者与仍可写的 A 协作；若 A 已 Seal，则按持久基线恢复。两者均退出时，重新分配新 ID 冷启动。 |
+| Preparing or waiting for the TimeTick | A retains full RW(7) capability. | B asks A to persist a TimeTick and waits for its scanner to observe it. A returns the same point on a retry for that term. If A's registration disappears, B verifies its grant and takes the failover path. |
+| Catchup started, before Seal | Persistence admission is closed and work may still be draining. Appends remain open. | Confirm or retry the same Catchup if its outcome is unknown. If B abandons promotion it reports RO. Coord grants a higher term for the next attempt. A can hand off to that successor or change term locally if reselected. |
+| Seal started, reply lost or RO advertisement unconfirmed | Write admission is closed. Outstanding writes and route publication may still be in flight. | A finishes draining and updating the route. B retries Seal or verifies its effect without requiring A to produce another TimeTick. A replacement successor C waiting to catch up must resolve the writer again when A's route changes or the wait times out. Stale RPCs cannot change admission for a newer term. |
+| A sealed, B's activation unpublished | A can operate only as a reader. | B completes recovery. If the writer exists but the session PUT outcome is unknown, read back that registration, retry publication and report Preparing. If B ultimately abandons the writer, it releases write-side state and reports RO, allowing Coord to grant a higher term. |
+| A or B crashes | The lost registration cannot report. A surviving A retains its current drain stage. | If A exits, authorized B takes over from etcd, object storage and the WAL. If B exits, Coord selects a successor using current resource-group placement and raises the term. It cooperates with A if A can still write, or recovers from durable state if A has sealed. If both exit, cold-start newly allocated IDs. |
 
-**旧主再次当选。** A 以 ID1 提供 RW(7)。Coord 已持久化目标 B/8，B 在请求 A 执行 Seal 前退出注册。若放置策略重新选中 A，此时持久目标从 B/8 变为 A/9，A 的本地实例却仍可能是 RW(7)。A 使用原 ID 在本机完成旧任的持久化排空、Seal、降为 RO，再升为 RW(9)。如果 A 已在上一轮完成 Seal，就直接从 RO 升主。此例组合了图上已有的降级和升主两条边。稳定的 A 保持目标 writer 时，仅增删 RO、重发 Sync 或提高拓扑 revision 都保持原 writer term。[Coord 对未公告 writer 的改派条件](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [SN 本地旧任排空](../../../../internal/streamingnode/server/walmanager/replica_sync.go)
+**Reselecting the old writer.** A serves RW(7) as ID1. Coord has persisted B/8, but B loses its registration before asking A to Seal. If placement selects A again, the durable target changes from B/8 to A/9 while A may still serve RW(7). Under its original ID, A drains persistence, seals the old term, demotes to RO and promotes to RW(9). If already sealed, it can promote directly from RO. With a stable writer target, changing RO membership, repeating Sync or advancing the topology revision preserves the writer term. [Reassignment before first advertisement](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [Local term drain](../../../../internal/streamingnode/server/walmanager/replica_sync.go)
 
-一个需要单独验证的活性边界是**接任者在 Seal 途中被替换**。即使 B 已退出，A 已开始的 Seal 也须自行收尾，或由对最新授权的幂等操作驱动至完成。若 A 一直保留旧 RW 公告且等待 B 重来，C 又依赖 A 产生新 TimeTick 才能开始交接，三方会卡住。A 的排空责任属于旧 writer 的生命周期，可以用本地在途工作完成，无需在 etcd 记录 handoff 阶段。注册或存储持续不可用时，协议只能保证旧任不会重新开放写入。[当前的追近与重试入口](../../../../internal/streamingnode/server/walmanager/replica_sync.go) · [持久化与写入排空实现](../../../../internal/streamingnode/server/wal/adaptor/wal_adaptor.go)
+**Replacing the successor during Seal.** Once A accepts Seal, it must finish even if B exits. Local in-flight work or idempotent operations under the latest grant can drive completion. If A kept advertising RW while waiting for B, and C required another TimeTick from A, progress would stop. The old writer's lifetime owns the drain. There is no durable handoff phase in etcd. A prolonged registration or storage outage can delay completion, but cannot reopen the old writer. [Catch-up and retry](../../../../internal/streamingnode/server/walmanager/replica_sync.go) · [Persistence and write drains](../../../../internal/streamingnode/server/wal/adaptor/wal_adaptor.go)
 
-## 三、Coord 如何从全量清单做决策
+## 3. Coord decisions from a full inventory
 
-Coord 为每个 PChannel 持久化一份 desired topology。成员、writer 或写任期变化时，分配新的单调 revision，用前一份拓扑做 CAS，成功后广播。SN 取所有 PChannel 的最大 revision 作为本批 `observed_revision`。每个清单项含 PChannel、WALReplicaID 和操作结果；仅 RW 带实际生效的 writer term。NodeID 来自当前注册的控制连接。例如 P 的 revision 为 2、Q 的为 11，节点回报的外层版本为 11，P 上 ID1 尝试的 term 仍从 P 的拓扑读取。[版本与持久化](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [拓扑 CAS](../../../../internal/metastore/kv/streamingcoord/replica_topology.go)
+Coord persists one desired topology per PChannel. On a membership, writer or term change, it allocates a new monotonic revision, uses the previous topology for CAS and broadcasts on success. The SN reports the maximum revision across all PChannels in the batch as `observed_revision`. Each inventory entry contains the PChannel, WALReplicaID and operation result. Only RW reports its actual term. The current registration's control stream supplies the NodeID. For example, if P has revision 2 and Q has revision 11, the outer report carries 11. The term attempted for ID1 on P comes from P's topology. [Revision allocation](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [Topology CAS](../../../../internal/metastore/kv/streamingcoord/replica_topology.go)
 
-| 当前目标 | 当前注册、当前控制流、当前全集版本的报告 | Coord 下一步 |
+| Target | Report on the current registration, stream and full-set revision | Coord action |
 | --- | --- | --- |
-| RO 或 RW(t) | Preparing，或期望中的 ID 暂时缺项 | 等待并重发当前目标。首次 RW 正在恢复尚未公告、注册仍有效时暂缓改派。控制流断开清除该流报告，再收全量。 |
-| RO 或 RW(t) | 相应的 RO 或 RW(t) | 该成员达到目标。同一报告重复到达无需写 etcd。 |
-| RW(t) | RO | 原 reader 仍存活。继续选择它时保留 ID、提高 term 和 revision；若策略改选其他成员，也给新接任者更高 term。确定的 RO 结果可解除首次公告等待。 |
-| RO 或 RW(t) | Closed | 该 ID 已终结。仍需部署则分配新 ID 和新 revision。同一节点也适用。替换目标 writer 同时提高 term，仅替换 reader 则保留 writer term。 |
-| 移出旧 ID | 同版本的完整清单仍列出旧实例 | 等待它排空。旧 ID 已从清单消失，或确认注册已退出后才完成移除。尚在目标内的 Closed 只保留身份和结果，目标移除后可删除这份内存记录。 |
-| 降级或换任 | 收到终态 RW 但角色或 term 与本次目标矛盾 | 核对完整清单、写授权与 session，重新对账；持续矛盾按实现错误处理。等待对端的旧主应报 Preparing，此时仍有旧 writer 公告是合法的。 |
+| RO or RW(t) | Preparing, or expected ID temporarily absent | Wait and resend the same target. Defer moving an unadvertised writer while its initial recovery is in progress and its registration remains live. Drop reports when the control stream disconnects and obtain a fresh inventory. |
+| RO or RW(t) | Matching RO or RW(t) | The member has reached its target. Repeated reports require no etcd write. |
+| RW(t) | RO | The reader survived. If reselected, retain its ID and advance term and revision. A different successor also gets a higher term. A final RO report ends the wait for a first writer advertisement. |
+| RO or RW(t) | Closed | This ID has ended. If placement is still required, allocate a new ID and revision, even on the same node. Replacing the target writer raises its term. Replacing only a reader preserves it. |
+| Remove old ID | The full inventory for this revision still contains it | Wait for drain. Removal completes when the old ID disappears from the inventory or its registration is confirmed gone. A Closed ID still in the target needs only its identity and result in memory until removal. |
+| Demote or change term | Final RW with a role or term that contradicts the target | Reconcile the inventory, grant and session. A persistent contradiction indicates an implementation error. An old writer awaiting its peer reports Preparing and may still advertise RW. |
 
-对同一个写目标 `B/ID1, revision=2, term=8`，B 报 RW(8) 时 Coord 保持原拓扑，B 报 RO 时再次选择 B 会产生 `ID1, term=9`，B 报 Closed 时再次选择 B 则产生 `ID2, term=9`。后两者均分配新 revision。Coord 重启从持久目标重新全量 Sync，无须保存上一次报告。
+For target `B/ID1, revision=2, term=8`, a report of RW(8) leaves the topology unchanged. If B reports RO, selecting B again yields ID1 at term 9. If B reports Closed, selecting B again yields ID2 at term 9. Both retries allocate a fresh revision. After restart, Coord sends a full Sync from the durable target without recovering previous reports.
 
-**避免重复执行。** 同一注册内重连、其他 PChannel 推高全集版本、或本 PChannel 只改了别的成员，都不能重启已经结束的同 ID、同 term 的升主。新目标确实取代在途操作时，按当前有效的副本、角色、写授权串行交接本地资源，复核并隔离迟到回调与公告写入。已发生的冻结、Seal 或整实例关闭仍须收尾；Closing 不能回到打开阶段。Closed 记录在期望仍引用该 ID 时必须可重报，因此丢掉第一次 Closed 应答也不会重新 Open 旧 ID。Coord 的 CAS 结果未知时重读最新拓扑，避免重复升任或重复分配。
+**Idempotence.** Reconnecting within one registration, advancing the full-set revision on another channel or changing other members on this channel must preserve the outcome of an already completed promotion for the same ID and term. When a new target supersedes work, serialize local resource ownership by the effective replica, role and grant. Recheck late callbacks and advertisement writes. A freeze, Seal or close already in progress still needs to finish. Closing cannot return to Opening. Keep reporting Closed while the target names the ID so losing its first report cannot reopen it. On an ambiguous topology CAS result, Coord rereads the target before issuing another term or ID.
 
-**服务发现、迁出、成员确认各有一个完成点。** 新 writer 可服务时自行发布带 term 的 session 公告。跨节点搬迁遵循 `A/B → A/B/C → A/C`，替代成员达到目标后，Coord 才移出原成员。全频道显式关闭写入空拓扑，保留已分配的 term 上界，所有存活节点排空该频道。若关闭尚未完成就收到重新开放意图，应先用当前空拓扑的完整清单确认旧实例和在途 Open 均已退出，或确认原注册已消失，再用新 ID、更高 writer term 打开。这样即使快速关开，两次操作也不会合并成一次覆盖旧实例的授权。代价是一个控制流失联但注册仍存活的 SN 会延迟本频道重开。QueryView 的 `confirmed_query_memberships` 仍须覆盖所有存活 SN 的同版本清单，且无仍在排空的非成员。View 自身的 Ready、Up、Down 单独确认。[成员规划](../../../../internal/streamingcoord/server/balancer/topology/topology.go) · [QueryView 确认规则](wal-replica-protocol.md#4-up-和-down-的多副本确认)
+**Discovery, relocation and membership confirmation.** A serving writer publishes its own term in its session. A move proceeds through `A/B → A/B/C → A/C`. Coord removes the original member after its replacement reaches the target. An explicit channel close persists an empty topology and retains the highest allocated term. All live SNs drain the channel. Before a rapid reopen, require a complete inventory for the empty topology confirming old instances and pending opens have exited, or confirm loss of their registrations. Reopen with fresh IDs and a higher term. This prevents overlapping grants across close and reopen. A live registration with a disconnected control stream can delay reopening that channel. QueryView's `confirmed_query_memberships` requires same-revision inventories from all live SNs and no draining nonmember. Ready, Up and Down have their own confirmations. [Placement](../../../../internal/streamingcoord/server/balancer/topology/topology.go) · [QueryView confirmations](wal-replica-protocol.md#4-confirming-up-and-down)
 
-## 四、合理性、前提与验证
+## 4. Invariants and validation
 
-对单个 ID，打开过程可创建完整实例，升主只增加写侧，降级只移交写侧，关闭才销毁读侧。这使一个终态报告足以指导 Coord 选择保 ID 或换 ID。对整个 PChannel，交接允许暂时没有 writer；任意时刻最多一个任期可成功写入，仍然依赖底层 WAL fence。把 Preparing 作为执行进度，能如实表达“旧主在排空，也仍在服务”，并使中间阶段无需持久化。它也意味着只从一条 Preparing 无法判断预计恢复时间。
+For one ID, Open may create a whole instance, promotion adds a writer, demotion releases it and close destroys the reader. The final report therefore tells Coord whether it can reuse the ID. A handoff can leave a PChannel temporarily without a writer. Exclusive writes still rely on backend fencing. Preparing covers intermediate states such as a draining writer that still serves requests. These phases need no durable records, and a Preparing report alone gives no estimate of recovery time.
 
-| 要验证的反例 | 注入点与应观察到的结果 |
+| Failure or race to exercise | Injection and expected observation |
 | --- | --- |
-| 冷 Open 与 Promote 在同一写侧初始化步骤失败 | 分别用新 ID 和已公告的 RO 执行；前者清理后报 Closed，后者保留同一 scanner、Buffer、QueryRuntime 并报 RO。复发相同目标时 writer 初始化次数不增加。 |
-| 目标在首次打开、升主或排空时变化 | 目标仍保留该 ID 时，复用已安装的健康读侧；目标移除时排尽在途 Open。尤其检查已经开始的公告 PUT 和新 ID 的公告，迟到请求不得覆盖新实例。 |
-| Preparing、Catchup、Seal 和首次公告的应答分别丢失 | 分别观察持久化、Append 和客户端发现的生效点。让 B 在 A 的写入口已关闭而公告更新暂时失败时退出，恢复 etcd 后用 C 验证可收敛；A 不需要再生成一个 TimeTick。 |
-| writer 或整个 reader 独立失效 | writer 清理且 reader 健康时可报 RO；reader 致命失败则整实例关闭。延迟旧任务完成，使其回调晚于 Closed。已关闭 ID 的实际服务与公告均不能复活。 |
-| Closed 回报丢失，Coord 在更改拓扑的 CAS 前后重启 | 同一 SN 注册重报完整清单；CAS 前由旧目标继续推进，CAS 后以新目标过滤旧报告。新的 writer term 和新 ID 各只分配一次有效授权。 |
-| 同节点替换、移除后立即重新开放 | 在旧查询保有引用时触发关闭，保持旧 ID 出现在排空清单中。确认旧实例排空或注册消失后，以新 ID 启动。重复 Sync 不得触发二次 Close 或同 ID 重开。 |
-| SN 重新注册，同时 Coord 重启 | 普通独立 SN 重启获得新 NodeID，可据此重新放置。若支持不同注册复用同一 NodeID，须验证 Coord 能跨重启识别注册代际；仅靠数字 NodeID 和新进程的空清单无法安全继承旧生命周期。[注册实现](../../../../internal/util/sessionutil/session_util.go) |
-| 失败持续或全集版本频繁变化 | 可恢复错误在同一操作中退避；反复终结的尝试需限制重规划速率。仍在续租但永久阻塞的节点、始终变化的全集或长期不可用的存储都会延长收敛。一次超时不足以判定旧 writer 已停止。 |
+| Cold Open and Promote fail at the same writer initialization step | A fresh ID cleans up and reports Closed. An advertised RO keeps its scanner, buffer and QueryRuntime and reports RO. Repeating the same target does not initialize the writer again. |
+| Target changes during initial open, promotion or drain | Reuse an installed healthy reader if the ID remains a member. Drain the pending Open if removed. Delay an old advertisement PUT and verify it cannot overwrite the new ID's advertisement. |
+| Replies to Preparing, Catchup, Seal or initial publication are lost | Observe persistence, Append and discovery separately. Make B exit after A closes write admission but before its advertisement update succeeds. Restore etcd and verify C can take over without a fresh TimeTick from A. |
+| Writer-only or reader-wide failure | After writer cleanup, a healthy reader can report RO. A fatal reader error closes the whole instance. Deliver a stale completion after Closed and verify it cannot restore service or its advertisement. |
+| Closed report lost and Coord restarts around topology CAS | The same SN registration reports its full inventory again. Before CAS, the old target drives reconciliation. After CAS, the new target filters stale reports. Each new ID and term receives only one effective grant. |
+| Replacement on the same node or immediate reopen after removal | Hold an old query reference through close. Keep the old ID in the draining inventory. Start a new ID after drain or registration loss. Repeated Sync cannot close twice or reopen the old ID. |
+| SN re-registers while Coord restarts | A standalone SN restart normally gets a new NodeID. If registrations can reuse a NodeID, verify Coord can distinguish their generations across restart. A numeric NodeID and the new process's empty inventory cannot establish continuity of the old lifetime. [Registration](../../../../internal/util/sessionutil/session_util.go) |
+| Persistent failure or frequent full-set revision changes | Back off recoverable errors within one operation and rate-limit replanning after repeated terminal outcomes. A live but blocked node, constantly changing targets or unavailable storage can delay convergence. A timeout alone cannot prove an old writer stopped. |
 
-SN 将已经接受的 Seal 交由本节点生命周期收尾。公告写入暂时失败时，在下一次 Sync 继续收尾。接任者在发出 Seal 前记住源节点和目标 term，丢失响应后可以对同一源直接重发。两端只保留本机在途操作所需的内存状态。进程退出后，存活方按照最新的写授权和 session 恢复。[交接实现](../../../../internal/streamingnode/server/walmanager/replica_handoff.go) · [应答丢失测试](../../../../internal/streamingnode/server/walmanager/replica_handoff_test.go)
+The SN finishes an accepted Seal under its own lifetime. If advertisement publication fails transiently, it resumes on the next Sync. The successor remembers the source and target term before sending Seal so it can retry the same source after a lost reply. Both endpoints keep only local in-flight progress in memory. After process loss the survivor uses the current grant and sessions. [Handoff implementation](../../../../internal/streamingnode/server/walmanager/replica_handoff.go) · [Lost-reply tests](../../../../internal/streamingnode/server/walmanager/replica_handoff_test.go)
 
-Coord 根据当前控制流的完整清单重新规划。稳定的 RO 或 RW 保留副本 ID，Closed 的副本需要新 ID。终态失败的连续重规划受现有 WAL balancer 退避配置限速。等待同一 revision 收敛时，Coord 按 `streaming.walBalancer.backoffMaxInterval` 重发全量 Sync，进度回报不会推迟已经安排的重发。所有角色、任期和移除结果对齐后取消这项重发。空拓扑的重开检查位于规划层，须等存活注册确认排空。[本地状态收敛](../../../../internal/streamingnode/server/walmanager/replica_sync.go) · [Coord 决策](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [重规划测试](../../../../internal/streamingcoord/server/balancer/topology/controller_test.go)
+Coord replans from the complete inventory on the current control stream. Stable RO and RW instances retain their IDs. Closed instances require new ones. The WAL balancer's backoff limits repeated terminal replanning. While waiting for one revision to converge, Coord resends full Sync at `streaming.walBalancer.backoffMaxInterval`. Progress reports cannot postpone an already scheduled resend. Cancel resends once roles, terms and removals match. The planner checks that live registrations have confirmed drain before reopening an empty topology. [SN reconciliation](../../../../internal/streamingnode/server/walmanager/replica_sync.go) · [Coord decisions](../../../../internal/streamingcoord/server/balancer/topology/controller.go) · [Replanning tests](../../../../internal/streamingcoord/server/balancer/topology/controller_test.go)
