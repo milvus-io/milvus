@@ -37,6 +37,7 @@
 #include <vector>
 #include <roaring/roaring.h>
 
+#include "common/LazyBitmap.h"
 #include "bitset/bitset.h"
 #include "cachinglayer/Metrics.h"
 #include "common/Schema.h"
@@ -5935,10 +5936,7 @@ TEST_P(ExprCacheGenerationTest, NullBackfillRecomputesRawAndWholeFilter) {
             auto fragment = plan::PlanFragment(plan);
             auto result =
                 query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
-            auto column =
-                std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
-            return TargetBitmapView(column->GetRawData(), column->size())
-                .count();
+            return GetLazyBitmapVector(result)->bitmap().count();
         };
         // Verify the fixture without expression caching before testing the
         // cache transition from all-null to all-valid data.
@@ -6060,9 +6058,8 @@ TEST_P(ExprCacheGenerationTest,
             auto fragment = plan::PlanFragment(plan);
             auto result =
                 query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
-            auto column =
-                std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
-            auto view = TargetBitmapView(column->GetRawData(), column->size());
+            // The bits are read row by row below, so take the storage.
+            auto view = GetLazyBitmapVector(result)->bitmap().Materialize();
             EXPECT_EQ(view.size(), 65);
             std::vector<bool> filtered;
             for (size_t i = 0; i < view.size(); ++i) {
