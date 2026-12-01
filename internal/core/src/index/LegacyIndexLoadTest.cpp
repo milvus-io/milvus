@@ -47,6 +47,7 @@
 #include "index/vector/VectorMemBuilder.h"
 #include "index/vector/VectorDiskLoader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadUtils.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
 #include "index/Meta.h"
 #include "index/contracts/build/VectorBuildInput.h"
@@ -1893,8 +1894,12 @@ class LegacyEmptyLists final : public storage::Artifact {
  public:
     explicit LegacyEmptyLists(std::optional<uint8_t> bitmap,
                               size_t offset_count = 1,
-                              bool disk = false)
-        : bitmap_(bitmap), offset_count_(offset_count), disk_(disk) {
+                              bool disk = false,
+                              uint64_t rows = 3)
+        : bitmap_(bitmap),
+          offset_count_(offset_count),
+          disk_(disk),
+          rows_(rows) {
     }
 
     void
@@ -1910,14 +1915,13 @@ class LegacyEmptyLists final : public storage::Artifact {
         sink.WriteEntry(
             EMPTY_EMB_LIST_OFFSETS_KEY, payload.data(), payload.size());
         if (bitmap_) {
-            const uint64_t rows = 3;
             if (disk_) {
-                std::array<uint8_t, sizeof(rows) + 1> bytes{};
-                std::memcpy(bytes.data(), &rows, sizeof(rows));
+                std::array<uint8_t, sizeof(rows_) + 1> bytes{};
+                std::memcpy(bytes.data(), &rows_, sizeof(rows_));
                 bytes.back() = *bitmap_;
                 sink.WriteEntry(VALID_DATA_KEY, bytes.data(), bytes.size());
             } else {
-                sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows, sizeof(rows));
+                sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows_, sizeof(rows_));
                 sink.WriteEntry(VALID_DATA_KEY, &*bitmap_, sizeof(uint8_t));
             }
         }
@@ -1927,10 +1931,46 @@ class LegacyEmptyLists final : public storage::Artifact {
     std::optional<uint8_t> bitmap_;
     size_t offset_count_;
     bool disk_;
+    uint64_t rows_;
 };
 
+TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsetsStayCompact) {
+    namespace load = vector_load_params;
+    KnowhereEngine engine(
+        DataType::VECTOR_FLOAT,
+        DataType::VECTOR_FLOAT,
+        "FLAT",
+        "MAX_SIM_L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    engine.SetEmptyEmbListOffsets(std::vector<size_t>{0});
+    const uint8_t bitmap = 0b101;
+    const auto input = MakeNullableLoadInput({true, 3, &bitmap});
+    ASSERT_EQ(engine.native_index.ImportValidity(*input.validity, input.mmap),
+              knowhere::Status::success);
+    const auto* offsets = engine.EmptyEmbListOffsets().data();
+    load::NormalizedLoadMetadata params;
+    params.elem_type = DataType::VECTOR_FLOAT;
+    params.num_rows = 3;
+    params.nullable = true;
+    for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
+        params.metric_type = metric;
+        for (const auto backend :
+             {load::LoadBackend::Memory, load::LoadBackend::Disk}) {
+            load::ValidateLoadedShape(params,
+                                      load::ArtifactState::EmptyEmbeddingList,
+                                      engine,
+                                      backend);
+            EXPECT_EQ(engine.EmptyEmbListOffsets().size(), 1);
+            EXPECT_EQ(engine.EmptyEmbListOffsets().data(), offsets);
+        }
+    }
+}
+
 TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
-    auto load = [&](const std::string& metric, bool mmap, bool disk = false) {
+    auto load = [&](const std::string& metric,
+                    bool mmap,
+                    bool disk,
+                    std::optional<int64_t> rows = 3) {
         auto adapted = AdaptIndexType({
             .index_type = disk ? "DISKANN" : "FLAT",
             .field_type = DataType::VECTOR_ARRAY,
@@ -1940,7 +1980,11 @@ TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
             .params = {{METRIC_TYPE, metric}, {DIM_KEY, 4}},
         });
         adapted.params["nullable"] = true;
-        adapted.params[INDEX_NUM_ROWS_KEY] = 3;
+        adapted.params[ENABLE_MMAP_I2O_MAP] = mmap;
+        adapted.params[ENABLE_MMAP_O2I_MAP] = mmap;
+        if (rows.has_value()) {
+            adapted.params[INDEX_NUM_ROWS_KEY] = *rows;
+        }
         if (disk) {
             adapted.params[DISK_ANN_LOAD_THREAD_NUM] = "1";
         }
@@ -1955,50 +1999,65 @@ TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
             ->CreateReader(nullptr);
     };
 
-    for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
-        for (bool mmap : {false, true}) {
+    for (const auto& [disk, mmap] : {std::pair{false, false},
+                                     std::pair{false, true},
+                                     std::pair{true, false}}) {
+        SCOPED_TRACE(disk);
+        SCOPED_TRACE(mmap);
+
+        Persist(LegacyEmptyLists(0b101, 1, disk));
+        for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
             SCOPED_TRACE(metric);
-            SCOPED_TRACE(mmap);
-            for (uint8_t bitmap : {0b101, 0}) {
-                Persist(LegacyEmptyLists(bitmap));
-                const auto reader = load(metric, mmap);
-                const auto* vectors =
-                    dynamic_cast<const IVectorReader*>(reader.get());
-                ASSERT_NE(vectors, nullptr);
-                EXPECT_EQ(reader->Count(), 0);
-                EXPECT_EQ(vectors->ValidCount(), bitmap ? 2 : 0);
-                for (int row = 0; row < 3; ++row) {
-                    EXPECT_EQ(vectors->IsRowValid(row),
-                              bool(bitmap & (1 << row)));
+            const auto reader = load(metric, mmap, disk);
+            const auto* vectors =
+                dynamic_cast<const IVectorReader*>(reader.get());
+            ASSERT_NE(vectors, nullptr);
+            EXPECT_EQ(reader->Count(), 0);
+            EXPECT_EQ(vectors->ValidCount(), 2);
+            EXPECT_TRUE(vectors->IsRowValid(0));
+            EXPECT_FALSE(vectors->IsRowValid(1));
+            EXPECT_TRUE(vectors->IsRowValid(2));
+            if (metric == "MAX_SIM_L2") {
+                int64_t ids[] = {0, 2};
+                const auto [bytes, offsets] =
+                    vectors->GetEmbListByIds(GenIdsDataset(2, ids), metric);
+                EXPECT_TRUE(bytes.empty());
+                EXPECT_EQ(offsets, (std::vector<size_t>{0, 0, 0}));
+                for (int64_t invalid : {1, 3}) {
+                    ExpectError(ConfigInvalid, [&] {
+                        vectors->GetEmbListByIds(GenIdsDataset(1, &invalid),
+                                                 metric);
+                    });
                 }
             }
         }
+
+        // The historical L2 bitmap covers parents. Both encodings below
+        // describe two valid parents, but the segment has three rows.
+        for (size_t offset_count : {1, 3}) {
+            Persist(LegacyEmptyLists(0b11, offset_count, disk, 2));
+            ExpectError(UnexpectedError, [&] { load("L2", mmap, disk); });
+            EXPECT_NO_THROW(load("L2", mmap, disk, std::nullopt));
+        }
+
+        Persist(LegacyEmptyLists(0, 1, disk));
+        const auto all_null = load("MAX_SIM_L2", mmap, disk);
+        const auto* vectors =
+            dynamic_cast<const IVectorReader*>(all_null.get());
+        ASSERT_NE(vectors, nullptr);
+        EXPECT_EQ(vectors->ValidCount(), 0);
+
+        // A newer element-level index has no parent bitmap for zero elements.
+        Persist(LegacyEmptyLists(std::nullopt, 1, disk));
+        const auto empty = load("L2", mmap, disk);
+        const auto* elements = dynamic_cast<const IVectorReader*>(empty.get());
+        ASSERT_NE(elements, nullptr);
+        EXPECT_EQ(empty->Count(), 0);
+        EXPECT_FALSE(elements->HasValidData());
+
+        Persist(LegacyEmptyLists(0b101, 2, disk));
+        ExpectError(DataFormatBroken, [&] { load("MAX_SIM_L2", mmap, disk); });
     }
-
-    // A newer 3.0 element-level index uses {0} with no bitmap for zero elements.
-    Persist(LegacyEmptyLists(std::nullopt));
-    const auto reader = load("L2", false);
-    const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
-    ASSERT_NE(vectors, nullptr);
-    EXPECT_EQ(reader->Count(), 0);
-    EXPECT_FALSE(vectors->HasValidData());
-
-    // The disk dataset builder could write the same marker, with a combined
-    // row-count and bitmap entry.
-    Persist(LegacyEmptyLists(0b101, 1, true));
-    const auto disk_reader = load("MAX_SIM_L2", false, true);
-    const auto* disk_vectors =
-        dynamic_cast<const IVectorReader*>(disk_reader.get());
-    ASSERT_NE(disk_vectors, nullptr);
-    EXPECT_EQ(disk_vectors->ValidCount(), 2);
-    EXPECT_FALSE(disk_vectors->IsRowValid(1));
-
-    Persist(LegacyEmptyLists(std::nullopt, 1, true));
-    EXPECT_EQ(load("L2", false, true)->Count(), 0);
-
-    // Only the single-zero legacy representation can be recovered.
-    Persist(LegacyEmptyLists(0b101, 2));
-    ExpectError(DataFormatBroken, [&] { load("MAX_SIM_L2", false); });
 }
 
 // Before element-level metrics became ordinary vector input, a VECTOR_ARRAY

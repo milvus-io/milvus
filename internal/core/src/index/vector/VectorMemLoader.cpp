@@ -48,13 +48,13 @@ namespace {
 
 using vector_load_params::ArtifactState;
 using vector_load_params::DimensionSource;
-using vector_load_params::FinalizeLoadedShape;
 using vector_load_params::LoadBackend;
 using vector_load_params::NormalizedLoadMetadata;
 using vector_load_params::ParseIdMapMmapMetadata;
 using vector_load_params::ParseNormalizedLoadMetadata;
 using vector_load_params::ParseVectorShapeMetadata;
 using vector_load_params::ValidateLoadedDimension;
+using vector_load_params::ValidateLoadedShape;
 
 using RuntimeParams = NormalizedLoadMetadata;
 
@@ -467,7 +467,7 @@ PopulateState(bool use_async,
                                 LoadBackend::Memory);
     }
 
-    FinalizeLoadedShape(params, plan.state, state.engine, LoadBackend::Memory);
+    ValidateLoadedShape(params, plan.state, state.engine, LoadBackend::Memory);
 }
 
 }  // namespace

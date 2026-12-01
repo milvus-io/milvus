@@ -55,13 +55,13 @@ namespace {
 
 using vector_load_params::ArtifactState;
 using vector_load_params::DimensionSource;
-using vector_load_params::FinalizeLoadedShape;
 using vector_load_params::LoadBackend;
 using vector_load_params::NormalizedLoadMetadata;
 using vector_load_params::ParseIdMapMmapMetadata;
 using vector_load_params::ParseNormalizedLoadMetadata;
 using vector_load_params::ParseVectorShapeMetadata;
 using vector_load_params::ValidateLoadedDimension;
+using vector_load_params::ValidateLoadedShape;
 
 constexpr const char* kEnableDiskMmap = "enable_disk_mmap";
 constexpr uint32_t kDefaultBeamwidth = 8;
@@ -525,7 +525,7 @@ OpenEngine(bool use_async,
                                 LoadBackend::Disk);
     }
 
-    FinalizeLoadedShape(params, plan.state, engine, LoadBackend::Disk);
+    ValidateLoadedShape(params, plan.state, engine, LoadBackend::Disk);
     co_return std::make_unique<KnowhereEngine>(std::move(engine));
 }
 
