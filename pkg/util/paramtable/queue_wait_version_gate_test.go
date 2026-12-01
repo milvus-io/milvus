@@ -127,3 +127,44 @@ func TestQueueWaitGateConfigRefreshAndRestart(t *testing.T) {
 	require.NoError(t, source.RefreshConfigurationsLinearizable())
 	require.Zero(t, item.GetAsFloat())
 }
+
+func TestReadGatesExplicitToAutoRequiresRestart(t *testing.T) {
+	cli, _ := setupEmbedEtcd(t)
+	metaRoot, configRoot := testRoots(t)
+	p := &ComponentParam{}
+	bt := NewBaseTable(SkipRemote(true))
+	p.Init(bt)
+	source, err := config.NewEtcdSource(cli, &config.EtcdInfo{KeyPrefix: configRoot, RefreshInterval: time.Hour})
+	require.NoError(t, err)
+	defer source.Close()
+	require.NoError(t, bt.mgr.AddSource(source))
+	oldBase := params.baseTable
+	params.baseTable = bt
+	defer func() { params.baseTable = oldBase }()
+	for _, item := range []*ParamItem{&p.ProxyCfg.HedgingEnabled, &p.QueryNodeCfg.MaxQueueWaitRatio} {
+		putConfig(t, cli, configRoot, item.Key, item.VersionGateSwitcher.PreSwitchValue)
+		require.NoError(t, source.RefreshConfigurationsLinearizable())
+		c := newTestConfirmator(t, cli, metaRoot, configRoot)
+		require.NoError(t, c.registerGate(item.Key, item.VersionGateSwitcher))
+		require.NoError(t, c.start(context.Background()))
+		require.True(t, c.gates[0].resolved)
+		putConfig(t, cli, configRoot, item.Key, "auto")
+		require.NoError(t, source.RefreshConfigurationsLinearizable())
+		putSession(t, cli, metaRoot, typeutil.ProxyRole, "proxy", item.VersionGateSwitcher.GateVersion)
+		_, err = c.reloadSessions(context.Background())
+		require.NoError(t, err)
+		require.True(t, c.processGates(context.Background()))
+		require.Equal(t, item.VersionGateSwitcher.PreSwitchValue, item.GetValue())
+		c.close()
+		restarted := newTestConfirmator(t, cli, metaRoot, configRoot)
+		require.NoError(t, restarted.registerGate(item.Key, item.VersionGateSwitcher))
+		_, err = restarted.reloadSessions(context.Background())
+		require.NoError(t, err)
+		require.False(t, restarted.processGates(context.Background()))
+		restarted.gates[0].armedAt = time.Now().Add(-item.VersionGateSwitcher.SwitchDelay)
+		require.True(t, restarted.processGates(context.Background()))
+		require.NoError(t, source.RefreshConfigurationsLinearizable())
+		require.Equal(t, item.VersionGateSwitcher.TargetValue, item.GetValue())
+		restarted.close()
+	}
+}

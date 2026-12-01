@@ -348,7 +348,7 @@ func hasAlternativeLeader(leaders []NodeInfo, primary int64, excluded *typeutil.
 // retryWithReplicaBackoff uses a short pause when another untried replica can
 // be attempted immediately, and falls back to exponential backoff once a round
 // exhausts all eligible replicas or only one replica exists.
-func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
+func retryWithReplicaBackoff(ctx context.Context, attempts int, routeChanged *bool, fn func() (shouldRetry bool, fastFailover bool, err error)) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -381,7 +381,7 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 		}
 
 		var invalidated *routeInvalidatedError
-		if !routeRefreshUsed && errors.As(err, &invalidated) {
+		if !routeRefreshUsed && (routeChanged != nil && *routeChanged || errors.As(err, &invalidated)) {
 			routeRefreshUsed = true
 			fastFailover = true
 		}
@@ -440,6 +440,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 	// ChannelWorkload.Hedgeable.
 	extraUsed := false
 	fastFailover := false
+	routeChanged := false
 	tryOnce := func() (bool, error) {
 		refused = false
 		fastFailover = false
@@ -470,7 +471,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 		multiReplica := len(shardLeaders) > 1
 		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(shardLeaders, targetNode.NodeID, &excludeNodes) {
 			if delay, ok := lb.hedging.HedgeDelay(statsKey(workload)); ok {
-				shouldRetry, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, targetNode, selectedByBalancer, attemptStart, delay, &excludeNodes)
+				shouldRetry, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, targetNode, selectedByBalancer, attemptStart, delay, &excludeNodes, &routeChanged)
 				if hedged {
 					extraUsed = true
 				}
@@ -516,7 +517,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		err = workload.Exec(ctx, targetNode.NodeID, client, workload.Channel)
+		err = lb.invalidateMissingChannel(workload, workload.Exec(ctx, targetNode.NodeID, client, workload.Channel))
 		observe(err)
 		if err != nil {
 			log.Warn("search/query channel failed",
@@ -573,7 +574,8 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 	// Sweep all shard leaders once, then allow configured request-level retries after every leader has been tried.
 	retryTimes := len(shardLeaders) + max(lb.retryOnReplica, 1)
 	if lw != nil {
-		err = retryWithReplicaBackoff(ctx, retryTimes, func() (bool, bool, error) {
+		err = retryWithReplicaBackoff(ctx, retryTimes, &routeChanged, func() (bool, bool, error) {
+			routeChanged = false
 			again, err := tryExecute()
 			return again, fastFailover, err
 		})

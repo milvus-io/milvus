@@ -2641,6 +2641,7 @@ please adjust in embedded Milvus: false`,
 			SwitchDelay:           time.Minute,
 		},
 		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy.\n" +
+			"After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.\n" +
 			"Sends at most one hedge per channel request across all retry rounds.\n" +
 			"auto stays false until all online sessions reach 2.6.28 for 1 minute.\n" +
 			"This is a one-time switch persisted in the config center, not a rollback guard.\n" +
@@ -4884,6 +4885,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Version:      "2.6.28",
 		DefaultValue: "auto",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
+After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
 Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
 auto keeps the limit off until all online sessions reach 2.6.28 for one minute, then persists 0.15 in the config center.
