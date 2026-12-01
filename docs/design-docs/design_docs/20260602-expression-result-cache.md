@@ -373,8 +373,13 @@ their slot reservation until file destruction and return the slot for reuse.
 The shared budget survives Clear, retirement and backend/configuration rebuilds.
 Shrinking below retained usage blocks growth until enough owners release it.
 
-Global manager locks cover metadata only. A file is created outside those locks
-and registered after its config epoch and generation are rechecked. Readers
+Global manager locks cover metadata only. Before reserving a new file's header,
+a put marks its segment/generation as being created under the directory lock.
+If another put finds no published file but sees that mark, it skips caching
+without waiting or reserving capacity. The creator removes its mark on every
+exit, after releasing its file owners; Clear and configuration rebuild leave
+in-flight marks intact. A file is created outside manager locks and registered
+after its config epoch and generation are rechecked. Readers
 retain shared file ownership and release manager locks before taking a file lock.
 Writers serialize per file, reserve an unpublished slot, release the file index
 lock for pwrite, then publish under that lock. The writer lock covers the initial

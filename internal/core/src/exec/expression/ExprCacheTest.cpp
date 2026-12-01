@@ -3956,6 +3956,94 @@ INSTANTIATE_TEST_SUITE_P(
         milvus::exec::ExprCacheTestPeer::DiskPutStage::SlotWrite,
         milvus::exec::ExprCacheTestPeer::DiskPutStage::SlotWritten));
 
+TEST_F(DiskCacheRegistrationTest,
+       ConcurrentFirstPutsSkipCreationAndPreserveOtherFiles) {
+    config.disk_max_bytes = 2 * 345;
+    ASSERT_TRUE(manager.SetConfig(config));
+    manager.Put(resident, value);
+    std::promise<void> entered, resume;
+    auto ready = entered.get_future();
+    auto resumed = resume.get_future().share();
+    std::atomic<int> creates{0};
+    std::future<bool> creator, contender;
+    auto release = folly::makeGuard([&] { resume.set_value(); });
+    creator = std::async(std::launch::async, [&] {
+        return Peer::Put(manager, candidate, value, [&](Stage stage) {
+            if (stage == Stage::FileCreate) {
+                ++creates;
+                entered.set_value();
+                resumed.wait();
+            }
+        });
+    });
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    contender = std::async(std::launch::async, [&] {
+        return Peer::Put(manager, candidate, value, [&](Stage stage) {
+            if (stage == Stage::FileCreate) {
+                ++creates;
+            }
+        });
+    });
+    // The contender must finish without waiting for the creator, charging a
+    // header, or performing filesystem work. The directory remains readable.
+    ASSERT_EQ(contender.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(contender.get());
+    EXPECT_EQ(creates.load(), 1);
+    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    Peer::AssertDiskState(manager, 1);
+    ExpectHit(resident);
+    resume.set_value();
+    release.dismiss();
+    EXPECT_TRUE(creator.get());
+    // Two real files fit exactly. A speculative duplicate header would have
+    // evicted the unrelated resident before being discarded.
+    EXPECT_EQ(creates.load(), 1);
+    EXPECT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes);
+    Peer::AssertDiskState(manager, 2);
+    ExpectHit(resident);
+    ExpectHit(candidate);
+}
+
+TEST_F(DiskCacheRegistrationTest,
+       RebuildKeepsCreationMarkUntilObsoleteCreatorExits) {
+    std::promise<void> entered, resume;
+    auto ready = entered.get_future();
+    auto resumed = resume.get_future().share();
+    std::future<bool> creator, contender;
+    auto release = folly::makeGuard([&] { resume.set_value(); });
+    creator = std::async(std::launch::async, [&] {
+        return Peer::Put(manager, candidate, value, [&](Stage stage) {
+            if (stage == Stage::FileCreate) {
+                entered.set_value();
+                resumed.wait();
+            }
+        });
+    });
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    manager.Clear();
+    ASSERT_TRUE(manager.SetConfig(config));
+    contender = std::async(std::launch::async, [&] {
+        return Peer::Put(manager, candidate, value, [&](Stage stage) {
+            EXPECT_NE(stage, Stage::FileCreate);
+        });
+    });
+    ASSERT_EQ(contender.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(contender.get());
+    EXPECT_EQ(manager.GetCurrentBytes(), 0u);
+    resume.set_value();
+    release.dismiss();
+    EXPECT_TRUE(creator.get());
+    Peer::AssertDiskState(manager, 0);
+    // The old epoch cannot publish, but its marker must be removed for retry.
+    manager.Put(candidate, value);
+    ExpectHit(candidate);
+    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+}
+
 TEST_F(DiskCacheRegistrationTest, ExistingFileSurvivesFailedPut) {
     manager.Put(resident, value);
     const milvus::test::ExprCacheKey another{resident.segment_id, "another"};

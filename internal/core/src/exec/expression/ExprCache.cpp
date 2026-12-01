@@ -647,6 +647,14 @@ ExprResCacheManager::PutInternal(const Key& key,
         return;
     }
 
+    bool creating_file = false;
+    auto release_creation = folly::makeGuard([&] {
+        if (creating_file) {
+            std::unique_lock files_lock(disk_files_mutex_);
+            disk_creating_segments_.erase(key.SegmentKey());
+        }
+    });
+    // Release files (and their reservations) before clearing the creation mark.
     // Declared before locks: dropping the last file reference may close/unlink.
     std::vector<std::shared_ptr<DiskSlotFile>> detached;
     std::shared_ptr<DiskSlotFile> file;
@@ -723,6 +731,19 @@ ExprResCacheManager::PutInternal(const Key& key,
             const auto it = disk_files_.find(key.SegmentKey());
             if (it != disk_files_.end()) {
                 file = it->second;
+            }
+        }
+        if (!file) {
+            std::unique_lock files_lock(disk_files_mutex_);
+            // Recheck after upgrading from the shared directory lookup.
+            const auto it = disk_files_.find(key.SegmentKey());
+            if (it != disk_files_.end()) {
+                file = it->second;
+            } else {
+                if (!disk_creating_segments_.insert(key.SegmentKey()).second) {
+                    return;  // Another put is creating it; caching is optional.
+                }
+                creating_file = true;
             }
         }
         state_lock.unlock();

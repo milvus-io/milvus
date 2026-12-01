@@ -405,6 +405,10 @@ class ExprResCacheManager {
                        std::shared_ptr<DiskSlotFile>,
                        ExprCacheSegmentKeyHasher>
         disk_files_;
+    // Protected by disk_files_mutex_. Only the creating Put removes its key;
+    // keep markers across Clear/SetConfig until those in-flight puts finish.
+    std::unordered_set<ExprCacheSegmentKey, ExprCacheSegmentKeyHasher>
+        disk_creating_segments_;
     std::unordered_set<ExprCacheSegmentKey, ExprCacheSegmentKeyHasher>
         disk_ineligible_segments_;
     mutable std::mutex disk_clock_mutex_;
