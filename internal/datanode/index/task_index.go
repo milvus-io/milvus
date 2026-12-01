@@ -58,9 +58,10 @@ type indexBuildTask struct {
 	newTypeParams  map[string]string
 	newIndexParams map[string]string
 	tr             *timerecord.TimeRecorder
-	queueDur       time.Duration
+	queuedAt       time.Time
 	prepareDur     time.Duration // Preparation and input loading, excluding waits between stages.
 	manager        *TaskManager
+	info           *IndexTaskInfo
 	resource       taskcommon.Resource
 
 	now           func() time.Time // Injectable clock; defaults to time.Now, tests override it.
@@ -72,6 +73,7 @@ func NewIndexBuildTask(ctx context.Context,
 	req *workerpb.CreateJobRequest,
 	cm storage.ChunkManager,
 	manager *TaskManager,
+	info *IndexTaskInfo,
 	pluginContext *indexcgopb.StoragePluginContext,
 	resource taskcommon.Resource,
 ) *indexBuildTask {
@@ -84,6 +86,7 @@ func NewIndexBuildTask(ctx context.Context,
 		tr:            timerecord.NewTimeRecorder(fmt.Sprintf("IndexBuildID: %d, ClusterID: %s", req.GetBuildID(), req.GetClusterID())),
 		manager:       manager,
 		now:           time.Now,
+		info:          info,
 		pluginContext: pluginContext,
 		resource:      resource,
 	}
@@ -125,8 +128,7 @@ func (it *indexBuildTask) Name() string {
 }
 
 func (it *indexBuildTask) SetState(state indexpb.JobState, failReason string) {
-	it.manager.StoreIndexTaskState(it.req.GetClusterID(), it.req.GetBuildID(), commonpb.IndexState(state), failReason)
-	it.observeStateMetrics(state)
+	it.manager.StoreIndexTaskState(it.req.GetClusterID(), it.req.GetBuildID(), it.info, commonpb.IndexState(state), failReason)
 }
 
 // SetStateWithCost stores the final state/failReason together with the
@@ -134,15 +136,7 @@ func (it *indexBuildTask) SetState(state indexpb.JobState, failReason string) {
 // concurrent QueryTask can never observe a final cost paired with a stale
 // in-progress state.
 func (it *indexBuildTask) SetStateWithCost(state indexpb.JobState, failReason string, endMs, costTimeMs int64) {
-	it.manager.StoreIndexTaskExecutionEndWithState(it.req.GetClusterID(), it.req.GetBuildID(), endMs, costTimeMs, commonpb.IndexState(state), failReason)
-	it.observeStateMetrics(state)
-}
-
-func (it *indexBuildTask) observeStateMetrics(state indexpb.JobState) {
-	if state == indexpb.JobState_JobStateFinished {
-		metrics.DataNodeBuildIndexLatency.WithLabelValues(paramtable.GetStringNodeID()).Observe(it.tr.ElapseSpan().Seconds())
-		metrics.DataNodeIndexTaskLatencyInQueue.WithLabelValues(paramtable.GetStringNodeID()).Observe(float64(it.queueDur.Milliseconds()))
-	}
+	it.manager.StoreIndexTaskExecutionEndWithState(it.req.GetClusterID(), it.req.GetBuildID(), it.info, endMs, costTimeMs, commonpb.IndexState(state), failReason)
 }
 
 func (it *indexBuildTask) GetState() indexpb.JobState {
@@ -151,7 +145,6 @@ func (it *indexBuildTask) GetState() indexpb.JobState {
 
 // OnEnqueue enqueues indexing tasks.
 func (it *indexBuildTask) OnEnqueue(ctx context.Context) error {
-	it.queueDur = 0
 	it.prepareDur = 0
 	it.tr.RecordSpan()
 	mlog.Info(ctx, "IndexBuilderTask Enqueue", mlog.FieldBuildID(it.req.GetBuildID()),
@@ -174,7 +167,7 @@ func (it *indexBuildTask) IsVectorIndex() bool {
 
 func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 	started := it.now()
-	it.queueDur = it.tr.RecordSpan()
+	it.tr.RecordSpan()
 	mlog.Info(ctx, "Begin to prepare indexBuildTask", mlog.FieldBuildID(it.req.GetBuildID()),
 		mlog.Int64("Collection", it.req.GetCollectionID()), mlog.Int64("SegmentID", it.req.GetSegmentID()))
 
@@ -465,6 +458,7 @@ func (it *indexBuildTask) PostExecute(ctx context.Context) error {
 	it.manager.StoreIndexFilesAndStatistic(
 		it.req.GetClusterID(),
 		it.req.GetBuildID(),
+		it.info,
 		saveFileKeys,
 		serializedSize,
 		uint64(indexStats.MemSize),

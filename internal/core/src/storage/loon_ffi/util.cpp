@@ -1267,7 +1267,8 @@ InjectExternalSpecProperties(
 
     // Target impersonation and Broker tokens have the same endpoint contract
     // in Go admission and native readers, including persisted specs. Plain IAM
-    // retains GcpCredentialRegistry's operator-trusted endpoint delivery policy.
+    // keeps milvus-storage's Bearer delivery policy: HTTPS *.googleapis.com,
+    // or an endpoint the operator's primary GCP filesystem trusts.
     if (spec_cloud_provider == "gcp" &&
         (has_target || !broker_endpoint.empty())) {
         arrow::util::Uri endpoint;
@@ -1283,9 +1284,7 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    // External Tables share the filesystem tuning, with an independently
-    // configured mode. Local external filesystems never use Talon.
-    const bool external_is_local = value("storage_type") == "local";
+    const bool origin_only = value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,
@@ -1298,20 +1297,14 @@ InjectExternalSpecProperties(
                                      : key;
         const auto value = PropertyValueAsString(properties, source_key);
         const auto extfs_key = ExternalFsPropertyKey(extfs_prefix, key);
-        // Keep Broker credential acquisition and refresh on the origin filesystem.
-        if (!broker_endpoint.empty()) {
-            properties.erase(extfs_key);
-            if (std::string_view(key) == PROPERTY_FS_TALON_MODE) {
-                properties[extfs_key] = std::string("0");
-            }
-        } else if (external_is_local) {
+        if (origin_only) {
             properties.erase(extfs_key);
         } else if (value.has_value()) {
             properties[extfs_key] = *value;
         }
     }
     // Format-layer: emit per-format properties derived from spec.format.
-    // Lance, Iceberg, and Paimon use reader.exttable.snapshot_id.
+    // Lance, Iceberg, Paimon, and Delta Lake use reader.exttable.snapshot_id.
     if (external_spec.empty()) {
         return arrow::Status::OK();
     }
@@ -1324,7 +1317,7 @@ InjectExternalSpecProperties(
             simdjson::SUCCESS) {
             std::string format{format_view};
             if (format == "lance-table" || format == "iceberg-table" ||
-                format == "paimon-table") {
+                format == "paimon-table" || format == "deltalake-table") {
                 // JSON fields may appear before or after "format".
                 auto snapshot_field = doc.find_field_unordered("snapshot_id");
                 int64_t snapshot_id = 0;
