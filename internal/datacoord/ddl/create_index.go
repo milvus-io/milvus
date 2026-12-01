@@ -32,5 +32,6 @@ func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message
 	case c.NotifyIndexChan <- index.IndexInfo.CollectionID:
 	default:
 	}
+	c.notifyIndexDefinitionsChanged(index.GetIndexInfo().GetCollectionID())
 	return nil
 }

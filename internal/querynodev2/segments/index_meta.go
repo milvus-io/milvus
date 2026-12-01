@@ -35,6 +35,7 @@ func ComposeIndexMeta(ctx context.Context, indexInfos []*indexpb.IndexInfo, sche
 			CollectionID:    info.GetCollectionID(),
 			FieldID:         info.GetFieldID(),
 			IndexName:       info.GetIndexName(),
+			IndexId:         info.GetIndexID(),
 			TypeParams:      info.GetTypeParams(),
 			IndexParams:     info.GetIndexParams(),
 			IsAutoIndex:     info.GetIsAutoIndex(),

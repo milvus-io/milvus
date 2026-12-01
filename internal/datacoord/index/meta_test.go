@@ -46,6 +46,60 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestIndexSnapshotInvalidatesInFlightAllocation(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	m := &IndexMeta{
+		Catalog: catalog, Indexes: make(map[int64]map[int64]*model.Index),
+		SegmentIndexes: typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *model.SegmentIndex]](),
+	}
+	def := &model.Index{CollectionID: 1, IndexID: 10, IndexName: "new"}
+	catalog.EXPECT().CreateIndex(ctx, def).Return(nil).Twice()
+	catalog.EXPECT().AlterIndexes(ctx, mock.Anything).Return(nil).Once()
+
+	// The old read reserves its timestamp before CreateIndex but resumes only
+	// after another reader has published the new definition.
+	started, release := make(chan struct{}), make(chan struct{})
+	type result struct {
+		indexes []*model.Index
+		version int64
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		indexes, version, err := m.GetIndexSnapshot(ctx, 1, func(context.Context) (uint64, error) {
+			close(started)
+			<-release
+			return 10, nil
+		})
+		done <- result{indexes, version, err}
+	}()
+	<-started
+	require.NoError(t, m.CreateIndex(ctx, def))
+	indexes, version, err := m.GetIndexSnapshot(ctx, 1, func(context.Context) (uint64, error) { return 20, nil })
+	close(release)
+	require.NoError(t, err)
+	require.Len(t, indexes, 1)
+	require.EqualValues(t, 20, version)
+	old := <-done
+	require.NoError(t, old.err)
+	require.Equal(t, indexes, old.indexes)
+	require.Equal(t, version, old.version)
+
+	require.NoError(t, m.CreateIndex(ctx, def))
+	_, version, err = m.GetIndexSnapshot(ctx, 1, nil) // replay retains the cached version
+	require.NoError(t, err)
+	require.EqualValues(t, 20, version)
+	require.NoError(t, m.MarkIndexAsDeleted(ctx, 1, []int64{10}))
+	allocErr := errors.New("TSO unavailable")
+	_, _, err = m.GetIndexSnapshot(ctx, 1, func(context.Context) (uint64, error) { return 0, allocErr })
+	require.ErrorIs(t, err, allocErr)
+	indexes, version, err = m.GetIndexSnapshot(ctx, 1, func(context.Context) (uint64, error) { return 30, nil })
+	require.NoError(t, err)
+	require.Empty(t, indexes)
+	require.EqualValues(t, 30, version)
+}
+
 func TestReloadFromKV(t *testing.T) {
 	t.Run("ListIndexes_fail", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)

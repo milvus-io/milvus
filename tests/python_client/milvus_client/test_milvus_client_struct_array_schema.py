@@ -48,13 +48,6 @@ from pymilvus.exceptions import MilvusException
 from pymilvus.grpc_gen import milvus_pb2, schema_pb2
 from utils.util_log import test_log as log
 
-REFRESH_INDEX_ISSUE = "https://github.com/milvus-io/milvus/issues/54594"
-
-
-class RefreshIndexNotLoaded(AssertionError):
-    """The new child index remains unavailable after a completed refresh."""
-
-
 class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
     @staticmethod
     def _nested_wire(client, name):
@@ -884,7 +877,6 @@ class TestMilvusClientStructArrayAddSubfield(StructArrayTestBase):
         self.assert_nullable_element_search(client, name, model, index_type)
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.xfail(strict=True, raises=RefreshIndexNotLoaded, reason=REFRESH_INDEX_ISSUE)
     def test_new_vector_child_search_ready_after_refresh(self):
         """
         target: make a newly indexed vector child searchable when refresh reports completion
@@ -913,33 +905,19 @@ class TestMilvusClientStructArrayAddSubfield(StructArrayTestBase):
         indexes.add_index("clips[new_vector]", index_type="FLAT", metric_type="L2")
         self.create_index(client, name, indexes)
         self.refresh_load(client, name)
-        known_error = None
-        try:
-            result = client.search(
-                name,
-                [[7.0, 0.0]],
-                anns_field="clips[new_vector]",
-                limit=10,
-                search_params={"metric_type": "L2"},
-                timeout=30,
-            )
-        except MilvusException as exc:
-            if not (
-                exc.code in (2000, 2027)
-                and "field index of the field: clips[new_vector] is not loaded, please reload the collection"
-                in exc.message
-                and "segcoreCode=2027" in exc.message
-            ):
-                raise
-            known_error = exc
-        else:
-            assert result == [[]]
+        result = client.search(
+            name,
+            [[7.0, 0.0]],
+            anns_field="clips[new_vector]",
+            limit=10,
+            search_params={"metric_type": "L2"},
+            timeout=30,
+        )
+        assert result == [[]]
         for row in model.values():
             for element in row["clips"] or []:
                 element["new_vector"] = None
         self.assert_rows(client, name, model)
-        if known_error is not None:
-            raise RefreshIndexNotLoaded(f"{REFRESH_INDEX_ISSUE}: {known_error}") from known_error
 
 
 class TestMilvusClientStructArrayAddedSubfieldTypes(TypedStructArrayTestBase):

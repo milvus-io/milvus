@@ -19,6 +19,7 @@ package delegator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -31,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -51,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -89,6 +92,7 @@ type ShardDelegator interface {
 	QueryStream(ctx context.Context, req *querypb.QueryRequest, srv streamrpc.QueryStreamServer) error
 	GetStatistics(ctx context.Context, req *querypb.GetStatisticsRequest) ([]*internalpb.GetStatisticsResponse, error)
 	UpdateSchema(ctx context.Context, sch *schemapb.CollectionSchema, schemaBarrierTs uint64) error
+	SyncIndexMeta(ctx context.Context, indexInfos []*indexpb.IndexInfo, version int64) error
 
 	// data
 	ProcessInsert(insertRecords map[int64]*InsertData)
@@ -126,6 +130,16 @@ var _ ShardDelegator = (*shardDelegator)(nil)
 
 // ShardDelegatorOption customizes shard delegator creation.
 type ShardDelegatorOption func(*shardDelegator)
+
+// WithInitialIndexMeta seeds the shard requirement from the successful local
+// collection load in WatchDmChannels, before its first worker route is visible.
+func WithInitialIndexMeta(infos []*indexpb.IndexInfo, version int64) ShardDelegatorOption {
+	return func(sd *shardDelegator) {
+		if version > 0 {
+			sd.indexMeta = publishedIndexMeta{infos: infos, version: version, workers: typeutil.NewUniqueSet(paramtable.GetNodeID())}
+		}
+	}
+}
 
 // WithLeaderViewUpdatedCallback registers a callback for leader view changes.
 func WithLeaderViewUpdatedCallback(callback func(channel string)) ShardDelegatorOption {
@@ -166,7 +180,7 @@ type shardDelegator struct {
 	deleteMut    sync.RWMutex
 	deleteBuffer deletebuffer.DeleteBuffer[*deletebuffer.Item]
 
-	sf          conc.Singleflight[struct{}]
+	sf          conc.Singleflight[int64]
 	loader      segments.Loader
 	tsCond      *syncutil.ContextCond
 	latestTsafe *atomic.Uint64
@@ -193,6 +207,10 @@ type shardDelegator struct {
 	collectionVersion atomic.Uint64
 	// bm25Functions is the BM25 function set applied to the channel-local IDF runtime.
 	bm25Functions bm25FunctionSet
+
+	// indexMeta is the collection index list last published to the workers.
+	indexMetaMu sync.Mutex
+	indexMeta   publishedIndexMeta
 
 	// limits delegator-side post-load work after worker LoadSegments returns.
 	postLoadSem           *syncutil.Semaphore
@@ -1454,6 +1472,197 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 		mlog.Int("bm25FunctionNum", len(newBM25FunctionSet(schema))),
 	)
 	return nil
+}
+
+type publishedIndexMeta struct {
+	infos   []*indexpb.IndexInfo
+	version int64
+	// workers holds the nodes known to have applied infos.
+	workers typeutil.UniqueSet
+	// epoch changes when infos changes, when nodes leave workers and when a
+	// load may have given a node an older list. SyncIndexMeta sends its RPCs
+	// without holding indexMetaMu, so it adds the nodes it reached to workers
+	// only if epoch did not change meanwhile.
+	epoch uint64
+	// unsupported holds the nodes whose QueryNode has no SyncIndexMeta RPC: an
+	// older version during a rolling upgrade.
+	unsupported typeutil.UniqueSet
+}
+
+// SyncIndexMeta publishes a collection index list to every node that serves
+// this shard: the nodes of the online sealed segments and the delegator node,
+// which serves the growing ones. A node that already has the same list is
+// skipped, so a target sync with an unchanged list sends no RPC.
+//
+// A node of an older version that has no SyncIndexMeta RPC does not fail the
+// sync. It keeps the index lists that come with its loads, as before this RPC
+// existed, and is not asked again: the call failed with Unimplemented, which
+// makes the client reset its connection to the node, and an upgraded node
+// comes back as a new process with a new node ID.
+//
+// A node that is gone does not fail the sync either: it has no session any
+// more, or its address now serves another node. Its process has exited or
+// exits once it sees that its session is lost, and node IDs are not reused,
+// so it serves nothing with any list. Its segments stay in this shard until
+// QueryCoord loads them elsewhere or the target drops them, and QueryCoord
+// does not load the ones that only the current target has: failing the sync
+// would keep both the target and those segments where they are. The node is
+// not recorded as having the list. A node that does not answer in time still
+// fails the sync, as it may be alive and serve the new target.
+func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*indexpb.IndexInfo, version int64) error {
+	if version <= 0 {
+		return merr.WrapErrServiceInternal("index publication requires a positive definition version")
+	}
+	log := sd.getLogger(ctx).With(mlog.Int64("indexInfoVersion", version))
+	if err := sd.lifetime.Add(sd.NotStopped); err != nil {
+		return err
+	}
+	defer sd.lifetime.Done()
+
+	req := &querypb.SyncIndexMetaRequest{
+		Base:             commonpbutil.NewMsgBase(commonpbutil.WithSourceID(paramtable.GetNodeID())),
+		CollectionID:     sd.collectionID,
+		IndexInfoList:    indexInfos,
+		IndexInfoVersion: version,
+	}
+	targets, epoch := sd.indexMetaSyncTargets(req)
+	if len(targets) == 0 {
+		return nil
+	}
+
+	synced := make([]bool, len(targets))
+	unsupported := make([]bool, len(targets))
+	gone := make([]bool, len(targets))
+	group, gctx := errgroup.WithContext(ctx)
+	for i, nodeID := range targets {
+		group.Go(func() error {
+			worker, err := sd.workerManager.GetWorker(gctx, nodeID)
+			if err != nil {
+				return err
+			}
+			nodeReq := typeutil.Clone(req)
+			nodeReq.GetBase().TargetID = nodeID
+			if err := merr.CheckRPCCall(worker.SyncIndexMeta(gctx, nodeReq)); err != nil {
+				switch {
+				case errors.Is(err, merr.ErrServiceUnimplemented):
+					unsupported[i] = true
+					return nil
+				case errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err):
+					gone[i] = true
+					return nil
+				}
+				return merr.Wrapf(err, "failed to sync index meta to node %d", nodeID)
+			}
+			synced[i] = true
+			return nil
+		})
+	}
+	err := group.Wait()
+
+	var syncedNodes, unsupportedNodes, goneNodes []int64
+	sd.indexMetaMu.Lock()
+	for i, nodeID := range targets {
+		if gone[i] {
+			goneNodes = append(goneNodes, nodeID)
+		}
+		if unsupported[i] {
+			sd.indexMeta.unsupported.Insert(nodeID)
+			unsupportedNodes = append(unsupportedNodes, nodeID)
+		}
+		if synced[i] {
+			if sd.indexMeta.epoch == epoch {
+				sd.indexMeta.workers.Insert(nodeID)
+			}
+			syncedNodes = append(syncedNodes, nodeID)
+		}
+	}
+	changed := epoch != sd.indexMeta.epoch
+	sd.indexMetaMu.Unlock()
+
+	if len(unsupportedNodes) > 0 {
+		log.Warn(ctx, "nodes do not support SyncIndexMeta, they keep the index meta of their loads until they are upgraded",
+			mlog.Int64s("nodes", unsupportedNodes))
+	}
+	if len(goneNodes) > 0 {
+		log.Warn(ctx, "nodes are gone, skip syncing index meta to them", mlog.Int64s("nodes", goneNodes))
+	}
+	if err != nil {
+		log.Warn(ctx, "failed to sync index meta", mlog.Int64s("nodes", targets), mlog.Err(err))
+		return err
+	}
+	if changed {
+		return merr.WrapErrServiceNotReadyMsg("index definitions or worker membership changed during publication")
+	}
+	log.Info(ctx, "synced index meta", mlog.Int64s("nodes", syncedNodes), mlog.Int("indexNum", len(indexInfos)))
+	return nil
+}
+
+// indexMetaSyncTargets records indexInfos as the published list and returns
+// the nodes that serve this shard but are not known to have it, together with
+// the epoch to check before they are recorded as having it.
+func (sd *shardDelegator) indexMetaSyncTargets(req *querypb.SyncIndexMetaRequest) ([]int64, uint64) {
+	sd.indexMetaMu.Lock()
+	defer sd.indexMetaMu.Unlock()
+
+	if req.GetIndexInfoVersion() < sd.indexMeta.version {
+		req.IndexInfoVersion = sd.indexMeta.version
+		req.IndexInfoList = sd.indexMeta.infos
+	}
+	if sd.indexMeta.unsupported == nil {
+		sd.indexMeta.unsupported = typeutil.NewUniqueSet()
+	}
+	if sd.indexMeta.workers == nil || sd.indexMeta.version < req.GetIndexInfoVersion() {
+		sd.indexMeta.infos = req.GetIndexInfoList()
+		sd.indexMeta.workers = typeutil.NewUniqueSet()
+		sd.indexMeta.epoch++
+	}
+	sd.indexMeta.version = req.GetIndexInfoVersion()
+
+	sealed, _, distVersion := sd.distribution.PinOnlineSegments()
+	sd.distribution.Unpin(distVersion)
+	nodes := typeutil.NewUniqueSet(paramtable.GetNodeID())
+	for _, item := range sealed {
+		if len(item.Segments) > 0 {
+			nodes.Insert(item.NodeID)
+		}
+	}
+	// Forget the nodes that left the shard. A node that left may release the
+	// collection, and WatchDmChannels can then create it there again with an
+	// older list (see QueryNode.WatchDmChannels), so the node gets the list
+	// again when it comes back.
+	if workers := sd.indexMeta.workers.Intersection(nodes); workers.Len() < sd.indexMeta.workers.Len() {
+		sd.indexMeta.workers = workers
+		sd.indexMeta.epoch++
+	}
+	targets := nodes.Complement(sd.indexMeta.workers).Complement(sd.indexMeta.unsupported).Collect()
+	return targets, sd.indexMeta.epoch
+}
+
+// forgetIndexMetaWorker drops a node from the published set after it applied
+// an index list older than the published one through a load: if the load
+// created the collection on that node, the node does not have the published
+// list, so the next SyncIndexMeta sends it again.
+func (sd *shardDelegator) forgetIndexMetaWorker(nodeID int64, indexInfos []*indexpb.IndexInfo, version int64) {
+	sd.indexMetaMu.Lock()
+	defer sd.indexMetaMu.Unlock()
+	if sd.indexMeta.workers != nil && version < sd.indexMeta.version && !sameIndexInfos(sd.indexMeta.infos, indexInfos) {
+		sd.indexMeta.workers.Remove(nodeID)
+		// A SyncIndexMeta in flight may have reached the node before this load.
+		sd.indexMeta.epoch++
+	}
+}
+
+func sameIndexInfos(a, b []*indexpb.IndexInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byID := lo.SliceToMap(a, func(info *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
+		return info.GetIndexID(), info
+	})
+	return lo.EveryBy(b, func(info *indexpb.IndexInfo) bool {
+		other, ok := byID[info.GetIndexID()]
+		return ok && proto.Equal(info, other)
+	})
 }
 
 type StatusWrapper commonpb.Status
