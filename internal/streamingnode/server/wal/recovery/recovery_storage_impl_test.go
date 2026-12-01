@@ -1118,6 +1118,8 @@ func TestMigrateLegacyRecoveryInfoWithoutActiveVChannels(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1197,6 +1199,8 @@ func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsOnlyDroppedLegacyVChannels(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
