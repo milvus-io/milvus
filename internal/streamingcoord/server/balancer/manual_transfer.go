@@ -97,6 +97,8 @@ func (b *balancerImpl) requestChannelTransfer(ctx context.Context, req TransferC
 	}
 	b.Logger().Info(ctx, "transfer WAL channels", mlog.Int64("source", req.SourceNodeID),
 		mlog.Int64("target", req.TargetNodeID), mlog.String("channel", req.ChannelName), mlog.Int("pchannelCount", len(assignments)))
+	// TODO: Only wait for targets accepted by the durable topology. An ongoing
+	// writer handoff can defer a conflicting manual transfer.
 	_, err = b.balanceWithTargets(ctx, assignments)
 	return assignments, err
 }

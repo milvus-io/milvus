@@ -180,9 +180,11 @@ publish results; session cleanup and scoped abort do not remove committed result
 Either limit at zero disables retention. Duplicate requests do not renew the age.
 Tombstones retain neither transaction bodies nor active-session references and do
 not pin LCMID. Startup recovery reconstructs native Commit results from complete
-transactions in its replay range, preserving their original age. Records before
-the checkpoint are not restored: this is best-effort retention, not a durable
-exactly-once window. CDC keeps its source-checkpoint deduplication.
+transactions read from the physical restart anchor, even when the logical checkpoint
+already covers their data effects. The replica scanner retains these results before
+buffer truncation and hands the new writer a copy at its startup barrier. The
+original Commit TimeTick governs expiry across promotion and restart. CDC keeps
+its source-checkpoint deduplication.
 
 ### Definite pre-commit outcome retention
 

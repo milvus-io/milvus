@@ -297,7 +297,6 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	opts := []recovery.RecoveryStorageOption{
 		recovery.WithWriterPersistence(roWAL.writerPersistence),
 		recovery.WithQueryRetention(retention),
-		recovery.WithObservedWriterBarrier(cursor != nil),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
 		recovery.WithConsumedThrough(func(tt uint64) {
 			// Bounded recovery precedes WAB construction. Live input starts only

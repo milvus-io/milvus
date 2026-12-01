@@ -108,12 +108,6 @@ func WithQueryRetention(retention vchannel.QueryRetention) RecoveryStorageOption
 	return func(r *recoveryStorageImpl) { r.queryRetention = retention }
 }
 
-// WithObservedWriterBarrier selects a logical source that already proved the
-// writer barrier on its linked stream. Physical replay still traverses each leg.
-func WithObservedWriterBarrier(observed bool) RecoveryStorageOption {
-	return func(r *recoveryStorageImpl) { r.writerBarrierObserved = observed }
-}
-
 // WithRecoveryComplete installs the live WAL only after bounded replay succeeds,
 // before starting persistence, truncation or live consumption.
 func WithRecoveryComplete(complete func(*RecoverySnapshot)) RecoveryStorageOption {
@@ -224,7 +218,6 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
 // It will consume the message from the wal, consume the message in wal, and update the checkpoint for it.
 type recoveryStorageImpl struct {
-	writerBarrierObserved   bool
 	frozen                  *FrozenSnapshot
 	persistence             *replica.Admission
 	queryRetention          vchannel.QueryRetention
