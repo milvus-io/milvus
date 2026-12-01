@@ -79,9 +79,10 @@ retaining their existing thread factories, metrics and resize/drain lifecycles.
 Sealed segment field, column-group, index and JSON-stats submissions to
 `MIDDLE` copy the operation's `sequence_id` and resolved priority (preserving
 `kUrgentRuntimeLoadPriority` for Search demand loads) via
-`ThreadPools::GetMiddleLoadExecutor`; `RunLocalFileIOAsync` and
-`AsyncLoadPipeline` forward the bound priority and sequence into
-`LocalFileIOPool`.
+`ThreadPools::GetMiddleLoadExecutor`. Growing segment field and column-group
+loads use the same binding, creating an operation context when callers have
+none. `RunLocalFileIOAsync` and `AsyncLoadPipeline` forward the bound priority
+and sequence into `LocalFileIOPool`.
 
 ## Configuration
 
