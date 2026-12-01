@@ -182,7 +182,11 @@ func buildGrowingInsertData(schema *schemapb.CollectionSchema, pack *flushPack) 
 			}
 			// MustBody panics on unmarshal failure, so request is never nil
 			// here.
-			request := storage.CopyInsertRequestMetadata(insert.Message.MustBody())
+			body := insert.Message.MustBody()
+			if body.GetNumRows() == 0 {
+				return nil
+			}
+			request := storage.CopyInsertRequestMetadata(body)
 			request.ShardName = pack.VChannel
 			request.CollectionID = pack.CollectionID
 			request.PartitionID = insert.Assignment.GetPartitionId()

@@ -615,6 +615,26 @@
                 "MessageType": "MessageTypeDropRLSMetadata",
                 "Version": 2
             }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.CreateMaterializedViewMessageHeader",
+                "BodyType": "messagespb.CreateMaterializedViewMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeCreateMaterializedView",
+                "Version": 1
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.DropMaterializedViewMessageHeader",
+                "BodyType": "messagespb.DropMaterializedViewMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeDropMaterializedView",
+                "Version": 1
+            }
         }
     ]
 }

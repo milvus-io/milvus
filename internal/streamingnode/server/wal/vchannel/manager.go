@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
@@ -50,6 +51,9 @@ type PChannelManagerConfig struct {
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
 type PChannelRecoveryManager struct {
+	pendingTargets          map[pendingTarget]int
+	bindingMu               sync.RWMutex
+	inputs                  map[string][]boundInput
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
 
@@ -89,6 +93,29 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 			return nil, err
 		}
 		manager.modules.Insert(vchannel, module)
+		meta := config.VChannelMetas[vchannel]
+		if state := meta.GetMaterializedView(); state != nil {
+			source, err := messageutil.MaterializedViewChannel(vchannel, state.SourceCollectionId)
+			if err != nil {
+				manager.Close()
+				return nil, err
+			}
+			if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+				// Closing targets still retain source deletes until their module is cleaned up.
+				if config.SummaryManager != nil {
+					config.SummaryManager.BindMaterializedView(source, vchannel, meta.GetCreateCollectionTimeTick())
+				}
+				continue
+			}
+			_, schema := module.vchannelView.GetSchema(^uint64(0))
+			input, err := materializedview.NewInput(vchannel, meta.GetCollectionInfo().GetCollectionId(), state, schema)
+			if err != nil {
+				manager.Close()
+				return nil, err
+			}
+			input.DurableDeleteThrough = meta.GetTransformMaterializedTimeTick()
+			manager.addInput(source, boundInput{input: input, start: meta.GetCreateCollectionTimeTick(), restoredDDLThrough: meta.GetCheckpointTimeTick(), module: module})
+		}
 	}
 	if config.SummaryManager != nil {
 		config.SummaryManager.RestoreTransformGCTimeTicks(config.VChannelMetas)
@@ -145,6 +172,7 @@ func (m *PChannelRecoveryManager) ObserveMessage(
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
 		return
 	}
+	m.observeBoundDDL(ctx, retained)
 	if m.shouldBroadcast(msg) {
 		m.observeBroadcastMessage(ctx, retained)
 		return
@@ -237,6 +265,9 @@ func (m *PChannelRecoveryManager) RequestPersistThroughUnderPressure(vchannel st
 func (m *PChannelRecoveryManager) requestPersistThrough(vchannel string, targetTimeTick uint64, underPressure bool) {
 	if m == nil || vchannel == "" {
 		return
+	}
+	for target := range m.pendingMaterializedTargets(vchannel, targetTimeTick) {
+		target.requestPersistThrough(targetTimeTick, underPressure)
 	}
 	module := m.Module(vchannel)
 	if module == nil {
@@ -380,6 +411,7 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 	// Remove the lifetime's retention entry and query barriers from Summary.
 	if m.config.SummaryManager != nil {
 		m.config.SummaryManager.AdvanceGCTimeTick(module.vchannel, walsummary.DroppedVChannelTimeTick)
+		m.config.SummaryManager.ReleaseMaterializedView(module.vchannel)
 	}
 }
 

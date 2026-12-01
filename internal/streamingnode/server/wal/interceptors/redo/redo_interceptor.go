@@ -40,6 +40,22 @@ func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 		if errors.Is(err, ErrRedo) {
 			continue
 		}
+		var pending *interceptors.WaitForWALResource
+		if errors.As(err, &pending) {
+			if err := interceptors.WaitOutsideAppend(ctx, func() error {
+				select {
+				case <-pending.Ready:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-r.gracefulStop:
+					return status.NewOnShutdownError("redo interceptor is on shutdown")
+				}
+			}); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		var preparation *function.PreparationRequiredError
 		if errors.As(err, &preparation) {
 			// The inner chain has released its locks, TimeTick acker and

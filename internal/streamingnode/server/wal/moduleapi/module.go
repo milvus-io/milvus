@@ -4,6 +4,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -34,11 +35,12 @@ type WritePathRecoveryModuleSnapshot struct {
 // Schema is shared with recovery history; it and its nested values must remain
 // immutable. Schema changes must use a new snapshot.
 type VChannelWritePathRecoveryState struct {
-	VChannel       string
-	CollectionID   int64
-	PartitionIDs   []int64
-	Schema         *schemapb.CollectionSchema
-	SchemaTimeTick uint64
+	MaterializedView *materializedviewpb.ShardState
+	VChannel         string
+	CollectionID     int64
+	PartitionIDs     []int64
+	Schema           *schemapb.CollectionSchema
+	SchemaTimeTick   uint64
 }
 
 type SegmentWritePathRecoveryState struct {

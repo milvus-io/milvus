@@ -19,6 +19,7 @@ type segmentInsertMessage struct {
 // single segment. The vchannel layer builds batches once and each SegmentView
 // consumes exactly one batch.
 type InsertBatch struct {
+	inputRows   uint64
 	timeTick    uint64
 	assignments []*messagespb.PartitionSegmentAssignment
 	rows        uint64
@@ -96,4 +97,20 @@ func forEachSegmentInsertMessageFromInsert(
 		}
 	}
 	return nil
+}
+
+// ApplyMaterializedInputBudget restores the source allocation metrics after row projection.
+func ApplyMaterializedInputBudget(batches map[int64]InsertBatch, src message.ImmutableMessage, collectionID int64) error {
+	return forEachSegmentInsertMessage(src, 0, func(insert segmentInsertMessage) error {
+		for _, a := range insert.Assignment.GetMaterializedViewAssignments() {
+			if a.GetMaterializedViewId() != collectionID {
+				continue
+			}
+			id := a.GetSegmentAssignment().GetSegmentId()
+			batch := batches[id]
+			batch.inputRows += insert.Assignment.GetRows()
+			batches[id] = batch
+		}
+		return nil
+	})
 }

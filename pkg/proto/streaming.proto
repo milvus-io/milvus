@@ -7,6 +7,7 @@ option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/streamingpb";
 import "data_coord.proto";
 import "view.proto";
 import "messages.proto";
+import "materialized_view.proto";
 import "common.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -866,6 +867,7 @@ message VChannelMeta {
     view.DataVersion segment_data_version_summary = 6;
     // Immutable per-VChannel collection creation TimeTick.
     uint64 create_collection_time_tick = 7;
+  materialized_view.ShardState materialized_view = 8; // 目标 VChannel 独有的在线维护与恢复信息。普通 Collection 的 VChannel 留空。
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.

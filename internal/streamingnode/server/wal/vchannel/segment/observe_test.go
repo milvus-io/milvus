@@ -253,3 +253,29 @@ func newObserveTestInsert(
 		WithLastConfirmed(rmq.NewRmqID(int64(timetick))).
 		IntoImmutableMessage(rmq.NewRmqID(int64(timetick + 1)))
 }
+
+func TestMaterializedViewEmptyPackRetiresInputBudget(t *testing.T) {
+	source := newObserveTestAssignment(7, 30, 120)
+	source.MaterializedViewAssignments = []*messagespb.MaterializedViewInsertAssignment{{MaterializedViewId: 42, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 1}}}
+	input := newObserveTestInsert(t, 10, []*messagespb.PartitionSegmentAssignment{source})
+	target := newObserveTestInsert(t, 10, []*messagespb.PartitionSegmentAssignment{newObserveTestAssignment(1, 0, 120)})
+	batches, err := BuildInsertBatches(target)
+	require.NoError(t, err)
+	require.NoError(t, ApplyMaterializedInputBudget(batches, input, 42))
+	view := newObserveTestSegment(5)
+	view.materializedView = true
+	var completed bool
+	owner := message.NewOwnedImmutableMessage(target, func() { completed = true })
+	retained := owner.Clone()
+	require.True(t, view.ObserveInsert(t.Context(), retained, batches[1]))
+	retained.Release()
+	owner.Release()
+	require.False(t, completed)
+	require.NoError(t, view.FlushInsertChunk(t.Context(), 10))
+	require.True(t, completed)
+	snapshot := view.ConsumeDirtyAndGetSnapshot()
+	require.EqualValues(t, 30, snapshot.GetStat().GetModifiedRows())
+	require.EqualValues(t, 0, persistedOutputRows(snapshot))
+	require.EqualValues(t, 10, snapshot.GetCheckpointTimeTick())
+	require.False(t, view.shouldObserveInsertLocked(10))
+}

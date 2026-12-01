@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -55,8 +56,10 @@ const DroppedVChannelTimeTick = math.MaxUint64
 // completed point before publishing a checkpoint.
 // mu guards in-memory state; publishMu serializes manifest writes.
 type Manager struct {
-	chunkIndex        *chunkIndex
-	dataViewRetention map[string]uint64 // per-VChannel exclusive starts; unknown channels stay at zero
+	materializedSources map[string]string // target VChannel to source Transform section
+	materializedStarts  map[string]uint64
+	chunkIndex          *chunkIndex
+	dataViewRetention   map[string]uint64 // per-VChannel exclusive starts; unknown channels stay at zero
 
 	mu sync.Mutex
 	// Orphan scans require a globally drained reader snapshot. Prefix truncation
@@ -145,6 +148,10 @@ func NewManager(config ManagerConfig) *Manager {
 // asynchronous writes.
 // DDL messages preserve the history of previously committed requests.
 func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessage) {
+	m.ObserveMessageWithTargets(ctx, msg, nil)
+}
+
+func (m *Manager) ObserveMessageWithTargets(ctx context.Context, msg message.ImmutableMessage, targets map[string]*schemapb.IDs) {
 	if msg == nil {
 		return
 	}
@@ -164,6 +171,14 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
 	if msg.VChannel() != "" && !funcutil.IsControlChannel(msg.VChannel()) && (idempotency != nil || entry != nil) && msg.TimeTick() > m.restoredTimeTick && msg.TimeTick() > m.durableFrontiers[msg.VChannel()] {
 		m.stageRecordLocked(msg, idempotency, insert, entry)
+	}
+	for channel, ids := range targets {
+		if msg.TimeTick() <= m.restoredTimeTick || msg.TimeTick() <= m.durableFrontiers[channel] {
+			continue
+		}
+		rec := stagedRecord{vchannel: channel, timeTick: msg.TimeTick(), insert: &streamingpb.VChannelSummaryInsertRecord{SourceMessageId: messageIDProto(msg.MessageID()), SourceTimetick: msg.TimeTick(), LastConfirmedMessageId: messageIDProto(msg.LastConfirmedMessageID()), Ids: ids}}
+		m.pending = append(m.pending, rec)
+		m.pendingBytes += stagedRecordSize(msg, &rec)
 	}
 	if msg.TimeTick() > m.readableThrough {
 		m.advanceReadableLocked(msg.TimeTick())
@@ -407,7 +422,9 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 			}
 			if record.insert != nil {
 				cs.Inserts = append(cs.Inserts, record.insert)
-				cs.Idempotency = append(cs.Idempotency, record.idempotency)
+				if record.idempotency != nil {
+					cs.Idempotency = append(cs.Idempotency, record.idempotency)
+				}
 			}
 		}
 		sections[vchannel] = cs

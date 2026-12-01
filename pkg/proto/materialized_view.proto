@@ -1,0 +1,37 @@
+syntax = "proto3";
+package milvus.proto.materialized_view;
+option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb";
+
+import "plan.proto";
+
+message QueryDefinition {
+  string filter = 1; // 原始过滤表达式，保留源字段名，空串表示全选。
+  repeated string output_fields = 2; // 按声明顺序保存原始输出表达式，首版每项为源顶层字段名。
+}
+
+message SourceBinding {
+  int64 source_collection_id = 1; // RootCoord 在 DDL 锁内解析出的源表身份。
+  map<string, int64> source_field_ids = 2; // 单源词法作用域内，每个被引用的源字段标识符对应的 FieldID，包含只出现在表达式内的输入。
+}
+
+message MaterializedViewPartitioning {
+  oneof strategy { // 创建和恢复时必须识别所选策略，首版仅支持继承源分区。
+    InheritedPartitions inherit_source = 1; // 在目标中为每个源分区维护一个对应分区。
+  }
+}
+
+message InheritedPartitions {
+  repeated InheritedPartitionPair pairs = 1; // 当前生效的源、目标分区对。两侧 ID 各自唯一，列表顺序没有路由语义。
+}
+
+message InheritedPartitionPair {
+  int64 source_partition_id = 1; // 源表中该分区的 ID。
+  int64 target_partition_id = 2; // 继承策略下与该源分区对应的目标分区 ID。
+}
+
+message ShardState {
+  int64 source_collection_id = 1; // 本通道绑定的源表 ID，结合外层 VChannelMeta.vchannel 的 PChannel 和 offset 还原来源通道。
+  plan.Expr predicate = 2; // 消费和重放时逐行过滤使用的已绑定谓词，缺省表示全选。
+  repeated int64 projected_source_field_ids = 3; // 按目标用户列顺序取数的源 FieldID，供恢复已编译投影。
+  MaterializedViewPartitioning partitioning = 4; // 本通道 checkpoint 处生效的分区策略与路由参数。
+}

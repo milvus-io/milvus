@@ -4,6 +4,7 @@ package milvus.proto.messages;
 
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/messagespb";
 
+import "etcd_meta.proto";
 import "common.proto";
 import "schema.proto";
 import "data_coord.proto"; // for SegmentLevel, but it's a basic type should not be in datacoord.proto.
@@ -115,6 +116,8 @@ enum MessageType {
     // transaction. the txn properties is consist of the begin txn message and
     // commit txn message.
     Txn = 999;
+  CreateMaterializedView = 52; // 在相关通道建立目标绑定的创建日志类型。
+  DropMaterializedView = 53; // 按目标 ID 停止在线派生并解除绑定的删除日志类型。
 }
 
 ///
@@ -237,6 +240,7 @@ message PartitionSegmentAssignment {
     uint64 rows                          = 2;
     uint64 binary_size                   = 3;
     SegmentAssignment segment_assignment = 4;
+  repeated MaterializedViewInsertAssignment materialized_view_assignments = 5; // 该源分区在本条 Insert 生效时，每个活跃物化视图各一项。没有绑定时为空。
 }
 
 // SegmentAssignment is the assignment of a segment.
@@ -292,6 +296,7 @@ message DropCollectionMessageHeader {
 message CreatePartitionMessageHeader {
     int64 collection_id = 1;
     int64 partition_id  = 2;
+  repeated MaterializedViewPartitionCreation materialized_view_partitions = 3; // 本次随源分区一起创建的目标分区，每个继承源分区的目标一项，无参与目标时为空。
 }
 
 // DropPartitionMessageHeader is the header of drop partition message.
@@ -1034,4 +1039,33 @@ message RemoveFileResourceMessageHeader {}
 message RemoveFileResourceMessageBody {
     int64 resource_id = 1;
     string name = 2;
+}
+
+message CreateMaterializedViewMessageHeader {
+  int64 db_id = 1; // 本次创建所属的数据库 ID。
+  int64 materialized_view_id = 2; // 本次登记并启用的目标 CollectionID，各通道的创建记录共用此 ID。
+}
+
+message CreateMaterializedViewMessageBody {
+  etcd.MaterializedViewInfo materialized_view_info = 1; // 创建时完整的目标对象记录，含 Schema、生成逻辑和 Meta，实际 DDL TimeTick 在追加后由广播结果补齐。
+}
+
+message DropMaterializedViewMessageHeader {
+  int64 db_id = 1; // 待删除目标所属的数据库 ID。
+  int64 materialized_view_id = 2; // 本条删除日志作用的目标 CollectionID，回放时按此区分同名对象。
+}
+
+message DropMaterializedViewMessageBody {
+  // 广播目的通道和 header 中的目标 ID 已能定位要移除的本地路由。
+}
+
+message MaterializedViewPartitionCreation {
+  int64 materialized_view_id = 1; // 此次创建目标分区的物化视图 CollectionID。
+  int64 target_partition_id = 2; // RootCoord 为该目标单独分配的 PartitionID，所有 Shard 及重试复用此 ID。
+}
+
+message MaterializedViewInsertAssignment {
+  int64 materialized_view_id = 1; // 消费该批输入的目标 CollectionID。
+  int64 partition_id = 2; // 按当前继承映射确定的目标 PartitionID。
+  SegmentAssignment segment_assignment = 3; // 复用普通分配结果，其 segment_id 是本批命中行的唯一目标段，append 前必须填入。
 }

@@ -27,6 +27,19 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 		defer r.buildParam.TimeTickSyncMu.Unlock()
 	}
 	unlock := r.acquireLockGuard(msg)
+	if msg.MessageType() == message.MessageTypeManualFlush && r.buildParam != nil && r.buildParam.MaterializedViewSource != nil {
+		if source := r.buildParam.MaterializedViewSource(msg.VChannel()); source != "" {
+			// Source DML takes the shared side of this lock through append. Wait
+			// outside all append guards when an older transaction still owns a target segment.
+			r.vchannelLocker.Lock(source)
+			if done := r.txnManager.PendingCompletion(source); done != nil {
+				r.vchannelLocker.Unlock(source)
+				unlock()
+				return nil, &interceptors.WaitForWALResource{Ready: done}
+			}
+			defer r.vchannelLocker.Unlock(source)
+		}
+	}
 	defer unlock()
 
 	// Row locks are taken under the shard lifecycle lock and before TimeTick

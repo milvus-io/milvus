@@ -169,6 +169,9 @@ func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
 			return err
 		}
 		meta := segment.AssignmentMeta()
+		if segment.materializedView {
+			meta.Stat.ModifiedRows = persistedOutputRows(meta)
+		}
 		var version *viewpb.DataVersion
 		var err error
 		if committer, ok := segment.lifecycle.(TransformFrontierCommitter); ok {

@@ -225,3 +225,27 @@ func (m *TxnManager) GracefulClose(ctx context.Context) error {
 		return nil
 	}
 }
+
+// PendingCompletion returns a notification for an unfinished source transaction.
+// The caller holds the source lifecycle lock while checking and releases it
+// before waiting, so the transaction can commit or expire normally.
+func (m *TxnManager) PendingCompletion(vchannel string) <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, session := range m.sessions {
+		if session.VChannel() != vchannel {
+			continue
+		}
+		session.mu.Lock()
+		if session.hasInsert && session.state != message.TxnStateCommitted && session.state != message.TxnStateRollbacked {
+			if session.completion == nil {
+				session.completion = make(chan struct{})
+			}
+			ch := session.completion
+			session.mu.Unlock()
+			return ch
+		}
+		session.mu.Unlock()
+	}
+	return nil
+}

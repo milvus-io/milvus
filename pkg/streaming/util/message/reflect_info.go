@@ -83,6 +83,8 @@ const (
 	MessageTypeRefreshExternalCollection MessageType = MessageType(messagespb.MessageType_RefreshExternalCollection)
 	MessageTypeAlterRLSMetadata          MessageType = MessageType(messagespb.MessageType_AlterRLSMetadata)
 	MessageTypeDropRLSMetadata           MessageType = MessageType(messagespb.MessageType_DropRLSMetadata)
+	MessageTypeCreateMaterializedView    MessageType = MessageType(messagespb.MessageType_CreateMaterializedView)
+	MessageTypeDropMaterializedView      MessageType = MessageType(messagespb.MessageType_DropMaterializedView)
 )
 
 // Export extra message type
@@ -219,6 +221,10 @@ type (
 	AlterRLSMetadataMessageBody            = messagespb.AlterRLSMetadataMessageBody
 	DropRLSMetadataMessageHeader           = messagespb.DropRLSMetadataMessageHeader
 	DropRLSMetadataMessageBody             = messagespb.DropRLSMetadataMessageBody
+	CreateMaterializedViewMessageHeader    = messagespb.CreateMaterializedViewMessageHeader
+	CreateMaterializedViewMessageBody      = messagespb.CreateMaterializedViewMessageBody
+	DropMaterializedViewMessageHeader      = messagespb.DropMaterializedViewMessageHeader
+	DropMaterializedViewMessageBody        = messagespb.DropMaterializedViewMessageBody
 )
 
 // Type aliases for AddFileResourceMessageV2
@@ -3144,6 +3150,106 @@ var MustAsBroadcastDropRLSMetadataMessageV2 = MustAsSpecializedBroadcastMessage[
 // NewDropRLSMetadataMessageBuilderV2 creates a new message builder for DropRLSMetadataMessageV2
 var NewDropRLSMetadataMessageBuilderV2 = newMutableMessageBuilder[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
 
+// Type aliases for CreateMaterializedViewMessageV1
+type (
+	MutableCreateMaterializedViewMessageV1           = specializedMutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	ImmutableCreateMaterializedViewMessageV1         = SpecializedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	OwnedImmutableCreateMaterializedViewMessageV1    = SpecializedOwnedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	RetainedImmutableCreateMaterializedViewMessageV1 = SpecializedRetainedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	BroadcastCreateMaterializedViewMessageV1         = SpecializedBroadcastMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	BroadcastResultCreateMaterializedViewMessageV1   = BroadcastResult[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+	AckResultCreateMaterializedViewMessageV1         = AckResult[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+)
+
+// MessageTypeWithVersion for CreateMaterializedViewMessageV1
+var MessageTypeCreateMaterializedViewV1 = MessageTypeWithVersion{
+	MessageType: MessageTypeCreateMaterializedView,
+	Version:     VersionV1,
+}
+
+// MessageSpecializedType for CreateMaterializedViewMessageV1
+var SpecializedTypeCreateMaterializedViewV1 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*CreateMaterializedViewMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*CreateMaterializedViewMessageHeader)(nil)),
+}
+
+// AsMutableCreateMaterializedViewMessageV1 converts a BasicMessage to MutableCreateMaterializedViewMessageV1
+var AsMutableCreateMaterializedViewMessageV1 = asSpecializedMutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// MustAsMutableCreateMaterializedViewMessageV1 converts a BasicMessage to MutableCreateMaterializedViewMessageV1, panics on error
+var MustAsMutableCreateMaterializedViewMessageV1 = mustAsSpecializedMutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// AsImmutableCreateMaterializedViewMessageV1 converts an ImmutableMessage to ImmutableCreateMaterializedViewMessageV1
+var AsImmutableCreateMaterializedViewMessageV1 = asSpecializedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// MustAsImmutableCreateMaterializedViewMessageV1 converts an ImmutableMessage to ImmutableCreateMaterializedViewMessageV1, panics on error
+var MustAsImmutableCreateMaterializedViewMessageV1 = MustAsSpecializedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// MustAsOwnedImmutableCreateMaterializedViewMessageV1 converts an OwnedImmutableMessage to OwnedImmutableCreateMaterializedViewMessageV1, panics on error
+var MustAsOwnedImmutableCreateMaterializedViewMessageV1 = MustAsSpecializedOwnedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// MustAsRetainedImmutableCreateMaterializedViewMessageV1 converts a RetainedImmutableMessage to RetainedImmutableCreateMaterializedViewMessageV1, panics on error
+var MustAsRetainedImmutableCreateMaterializedViewMessageV1 = MustAsSpecializedRetainedImmutableMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// AsBroadcastCreateMaterializedViewMessageV1 converts a BasicMessage to BroadcastCreateMaterializedViewMessageV1
+var AsBroadcastCreateMaterializedViewMessageV1 = asSpecializedBroadcastMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// MustAsBroadcastCreateMaterializedViewMessageV1 converts a BasicMessage to BroadcastCreateMaterializedViewMessageV1, panics on error
+var MustAsBroadcastCreateMaterializedViewMessageV1 = MustAsSpecializedBroadcastMessage[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// NewCreateMaterializedViewMessageBuilderV1 creates a new message builder for CreateMaterializedViewMessageV1
+var NewCreateMaterializedViewMessageBuilderV1 = newMutableMessageBuilder[*CreateMaterializedViewMessageHeader, *CreateMaterializedViewMessageBody]
+
+// Type aliases for DropMaterializedViewMessageV1
+type (
+	MutableDropMaterializedViewMessageV1           = specializedMutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	ImmutableDropMaterializedViewMessageV1         = SpecializedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	OwnedImmutableDropMaterializedViewMessageV1    = SpecializedOwnedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	RetainedImmutableDropMaterializedViewMessageV1 = SpecializedRetainedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	BroadcastDropMaterializedViewMessageV1         = SpecializedBroadcastMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	BroadcastResultDropMaterializedViewMessageV1   = BroadcastResult[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+	AckResultDropMaterializedViewMessageV1         = AckResult[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+)
+
+// MessageTypeWithVersion for DropMaterializedViewMessageV1
+var MessageTypeDropMaterializedViewV1 = MessageTypeWithVersion{
+	MessageType: MessageTypeDropMaterializedView,
+	Version:     VersionV1,
+}
+
+// MessageSpecializedType for DropMaterializedViewMessageV1
+var SpecializedTypeDropMaterializedViewV1 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*DropMaterializedViewMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*DropMaterializedViewMessageHeader)(nil)),
+}
+
+// AsMutableDropMaterializedViewMessageV1 converts a BasicMessage to MutableDropMaterializedViewMessageV1
+var AsMutableDropMaterializedViewMessageV1 = asSpecializedMutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// MustAsMutableDropMaterializedViewMessageV1 converts a BasicMessage to MutableDropMaterializedViewMessageV1, panics on error
+var MustAsMutableDropMaterializedViewMessageV1 = mustAsSpecializedMutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// AsImmutableDropMaterializedViewMessageV1 converts an ImmutableMessage to ImmutableDropMaterializedViewMessageV1
+var AsImmutableDropMaterializedViewMessageV1 = asSpecializedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// MustAsImmutableDropMaterializedViewMessageV1 converts an ImmutableMessage to ImmutableDropMaterializedViewMessageV1, panics on error
+var MustAsImmutableDropMaterializedViewMessageV1 = MustAsSpecializedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// MustAsOwnedImmutableDropMaterializedViewMessageV1 converts an OwnedImmutableMessage to OwnedImmutableDropMaterializedViewMessageV1, panics on error
+var MustAsOwnedImmutableDropMaterializedViewMessageV1 = MustAsSpecializedOwnedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// MustAsRetainedImmutableDropMaterializedViewMessageV1 converts a RetainedImmutableMessage to RetainedImmutableDropMaterializedViewMessageV1, panics on error
+var MustAsRetainedImmutableDropMaterializedViewMessageV1 = MustAsSpecializedRetainedImmutableMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// AsBroadcastDropMaterializedViewMessageV1 converts a BasicMessage to BroadcastDropMaterializedViewMessageV1
+var AsBroadcastDropMaterializedViewMessageV1 = asSpecializedBroadcastMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// MustAsBroadcastDropMaterializedViewMessageV1 converts a BasicMessage to BroadcastDropMaterializedViewMessageV1, panics on error
+var MustAsBroadcastDropMaterializedViewMessageV1 = MustAsSpecializedBroadcastMessage[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
+// NewDropMaterializedViewMessageBuilderV1 creates a new message builder for DropMaterializedViewMessageV1
+var NewDropMaterializedViewMessageBuilderV1 = newMutableMessageBuilder[*DropMaterializedViewMessageHeader, *DropMaterializedViewMessageBody]
+
 // messageTypeMap make the contriants that one header type can only be used for one message type.
 var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.AddFileResourceMessageHeader{}):           MessageTypeAddFileResource,
@@ -3168,6 +3274,7 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.CreateCollectionMessageHeader{}):          MessageTypeCreateCollection,
 	reflect.TypeOf(&messagespb.CreateDatabaseMessageHeader{}):            MessageTypeCreateDatabase,
 	reflect.TypeOf(&messagespb.CreateIndexMessageHeader{}):               MessageTypeCreateIndex,
+	reflect.TypeOf(&messagespb.CreateMaterializedViewMessageHeader{}):    MessageTypeCreateMaterializedView,
 	reflect.TypeOf(&messagespb.CreatePartitionMessageHeader{}):           MessageTypeCreatePartition,
 	reflect.TypeOf(&messagespb.CreateSegmentMessageHeader{}):             MessageTypeCreateSegment,
 	reflect.TypeOf(&messagespb.CreateSnapshotMessageHeader{}):            MessageTypeCreateSnapshot,
@@ -3177,6 +3284,7 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.DropDatabaseMessageHeader{}):              MessageTypeDropDatabase,
 	reflect.TypeOf(&messagespb.DropIndexMessageHeader{}):                 MessageTypeDropIndex,
 	reflect.TypeOf(&messagespb.DropLoadConfigMessageHeader{}):            MessageTypeDropLoadConfig,
+	reflect.TypeOf(&messagespb.DropMaterializedViewMessageHeader{}):      MessageTypeDropMaterializedView,
 	reflect.TypeOf(&messagespb.DropPartitionMessageHeader{}):             MessageTypeDropPartition,
 	reflect.TypeOf(&messagespb.DropPrivilegeGroupMessageHeader{}):        MessageTypeDropPrivilegeGroup,
 	reflect.TypeOf(&messagespb.DropPrivilegeMessageHeader{}):             MessageTypeDropPrivilege,
@@ -3247,6 +3355,7 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeCreateCollectionV1:          SpecializedTypeCreateCollectionV1,
 	MessageTypeCreateDatabaseV2:            SpecializedTypeCreateDatabaseV2,
 	MessageTypeCreateIndexV2:               SpecializedTypeCreateIndexV2,
+	MessageTypeCreateMaterializedViewV1:    SpecializedTypeCreateMaterializedViewV1,
 	MessageTypeCreatePartitionV1:           SpecializedTypeCreatePartitionV1,
 	MessageTypeCreateSegmentV2:             SpecializedTypeCreateSegmentV2,
 	MessageTypeCreateSnapshotV2:            SpecializedTypeCreateSnapshotV2,
@@ -3256,6 +3365,7 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeDropDatabaseV2:              SpecializedTypeDropDatabaseV2,
 	MessageTypeDropIndexV2:                 SpecializedTypeDropIndexV2,
 	MessageTypeDropLoadConfigV2:            SpecializedTypeDropLoadConfigV2,
+	MessageTypeDropMaterializedViewV1:      SpecializedTypeDropMaterializedViewV1,
 	MessageTypeDropPartitionV1:             SpecializedTypeDropPartitionV1,
 	MessageTypeDropPrivilegeGroupV2:        SpecializedTypeDropPrivilegeGroupV2,
 	MessageTypeDropPrivilegeV2:             SpecializedTypeDropPrivilegeV2,
@@ -3310,6 +3420,7 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeCreateCollectionV1:          MessageTypeCreateCollectionV1,
 	SpecializedTypeCreateDatabaseV2:            MessageTypeCreateDatabaseV2,
 	SpecializedTypeCreateIndexV2:               MessageTypeCreateIndexV2,
+	SpecializedTypeCreateMaterializedViewV1:    MessageTypeCreateMaterializedViewV1,
 	SpecializedTypeCreatePartitionV1:           MessageTypeCreatePartitionV1,
 	SpecializedTypeCreateSegmentV2:             MessageTypeCreateSegmentV2,
 	SpecializedTypeCreateSnapshotV2:            MessageTypeCreateSnapshotV2,
@@ -3319,6 +3430,7 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeDropDatabaseV2:              MessageTypeDropDatabaseV2,
 	SpecializedTypeDropIndexV2:                 MessageTypeDropIndexV2,
 	SpecializedTypeDropLoadConfigV2:            MessageTypeDropLoadConfigV2,
+	SpecializedTypeDropMaterializedViewV1:      MessageTypeDropMaterializedViewV1,
 	SpecializedTypeDropPartitionV1:             MessageTypeDropPartitionV1,
 	SpecializedTypeDropPrivilegeGroupV2:        MessageTypeDropPrivilegeGroupV2,
 	SpecializedTypeDropPrivilegeV2:             MessageTypeDropPrivilegeV2,

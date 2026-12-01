@@ -126,9 +126,10 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
-		VChannel:     info.meta.GetVchannel(),
-		CollectionID: collection.GetCollectionId(),
-		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
+		MaterializedView: proto.CloneOf(info.meta.GetMaterializedView()),
+		VChannel:         info.meta.GetVchannel(),
+		CollectionID:     collection.GetCollectionId(),
+		PartitionIDs:     make([]int64, 0, len(collection.GetPartitions())),
 	}
 	for _, partition := range collection.GetPartitions() {
 		if isPartitionNormal(partition.GetState()) && !info.closingLocked(partition.GetPartitionId()) {
