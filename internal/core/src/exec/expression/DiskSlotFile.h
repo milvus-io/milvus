@@ -60,7 +60,7 @@ class ExprCacheDiskBudget {
 };
 
 // Disk-backed expression cache for one sealed segment.
-// Fixed-size slots, pread/pwrite IO, Clock eviction.
+// Fixed-size slots, pread/pwritev IO, Clock eviction.
 // No compression — stores raw bitset directly.
 // Growing segments are intentionally not supported: slot size is derived from
 // the segment row_count at file creation time.
@@ -146,6 +146,8 @@ class DiskSlotFile {
 
     // Store raw bitsets for a new exact signature. Existing results are kept.
     // May evict via Clock if full.
+    // Synchronously writes the input buffers; they must stay valid and
+    // unmodified until this call returns.
     void
     Put(ExprCacheSignature signature,
         int64_t active_count,

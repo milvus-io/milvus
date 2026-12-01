@@ -14,7 +14,7 @@ Expression Result Cache is a QueryNode-local cache for scalar filter expression 
 The cache is implemented in segcore through `ExprResCacheManager`, with two storage modes:
 
 - **Memory mode:** heap memory, adaptive bitmap compression, frequency and latency admission, and Clock eviction.
-- **Disk mode:** one fixed-slot cache file per sealed segment generation, direct `pread`/`pwrite`, frequency and latency admission, per-segment Clock eviction, and global segment-file eviction.
+- **Disk mode:** one fixed-slot cache file per sealed segment generation, direct `pread`/`pwritev` for slots, frequency and latency admission, per-segment Clock eviction, and global segment-file eviction.
 
 The feature is controlled by refreshable `queryNode.exprCache` parameters. It is disabled by default and does not change query semantics when disabled.
 
@@ -173,7 +173,7 @@ ExprResCacheManager
   |
   +-- Disk mode -> DiskSlotFile per sealed segment
           +-- fixed-size raw bitmap slots
-          +-- pread / pwrite
+          +-- pread / pwritev
           +-- per-file Clock eviction
           +-- global segment-file Clock eviction
 ```
@@ -367,7 +367,7 @@ local Clock victim for a new expression.
 This reuse neither grows nor releases the reservation. The file's exclusive lock
 waits for active reads before unpublishing a victim; its slot is overwritten only
 afterward. A put whose exact signature already exists returns under the writer
-lock without allocating a slot buffer, reserving capacity, or writing another
+lock without allocating a slot, reserving capacity, or writing another
 bitmap pair: the sealed snapshot result is unchanged. Partial/failed writes keep
 their slot reservation until file destruction and return the slot for reuse.
 The shared budget survives Clear, retirement and backend/configuration rebuilds.
@@ -383,12 +383,17 @@ rebuild leave in-flight marks intact. A file is created outside manager locks
 and registered after its config epoch and generation are rechecked. Readers
 retain shared file ownership and release manager locks before taking a file lock.
 Writers serialize per file, reserve an unpublished slot, release the file index
-lock for pwrite, then publish under that lock. The writer lock covers the initial
+lock for pwritev, then publish under that lock. The writer lock covers the initial
 duplicate check through publication, so concurrent puts of the same key write
 only the first published result while it remains cached. First-put cleanup
 detaches only empty files; successfully published slots survive a later exception.
 Delayed writes cannot republish a retired generation or modify a
 replacement backend. Detachment/eviction releases the last owner outside locks.
+
+Slot writes pass a stack-allocated header and the existing result/validity bitmap
+buffers to `pwritev`; they do not allocate or copy a complete slot buffer. Inputs
+remain valid and unmodified through the synchronous put. Short or failed writes
+do not publish the slot and return its ID for reuse while retaining its charge.
 
 ### 4.1 Full-Bitmap Materialization Budget
 

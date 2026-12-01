@@ -4080,7 +4080,7 @@ TEST_P(DiskCacheFirstWriteTest,
                                                     resident.segment_id),
                             read_only_fd);
                     ::close(original_fd);
-                    return;  // pwrite fails without publishing a slot.
+                    return;  // The slot write fails without publishing a result.
                 }
                 throw std::bad_alloc();
             }
@@ -4112,7 +4112,7 @@ TEST_P(DiskCacheFirstWriteTest,
         ExpectHit(resident);
     }
 
-    // Both exits remove the mark. Retry can create a fresh file after pwrite
+    // Both exits remove the mark. Retry can create a fresh file after a write
     // failure or reuse the retained file after a post-publication exception.
     manager.Put(other, value);
     manager.Put(resident, value);
@@ -4179,7 +4179,7 @@ TEST_F(DiskCacheRegistrationTest, WriteFailureRemovesNewFileAndRegistration) {
     ASSERT_EQ(injected, 1);
     EXPECT_FALSE(
         std::filesystem::exists(milvus::test::CacheFile(directory, 531)));
-    // Capacity was reclaimed before the failed pwrite. The failed new file
+    // Capacity was reclaimed before the failed slot write. The failed new file
     // must also return its reservation; no published file remains.
     EXPECT_EQ(manager.GetEntryCount(), 0u);
     EXPECT_EQ(manager.GetCurrentBytes(), 0u);
@@ -4564,7 +4564,8 @@ TEST_F(DiskCacheRegistrationTest, FailedWriteSlotsStayChargedAndAreReused) {
             Access::SwapFileDescriptor(*reader.disk, original_fd);
             ::close(read_only_fd);
         });
-        manager.Put(another, value);  // Charge slot 1, then fail pwrite.
+        manager.Put(another,
+                    value);  // Charge slot 1, then fail the slot write.
     }
     ASSERT_EQ(manager.GetEntryCount(), 1u);
     EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 273u);
@@ -5220,7 +5221,7 @@ TEST(ExprResCacheV2PerfTest, EndToEndBothModes) {
     for (int mode_idx = 0; mode_idx < 3; ++mode_idx) {
         const char* mode_name = mode_idx == 0   ? "Memory (compressed)"
                                 : mode_idx == 1 ? "Memory (raw, no compression)"
-                                                : "Disk (raw, pread/pwrite)";
+                                                : "Disk (raw, pread/pwritev)";
         bool is_memory = (mode_idx <= 1);
         bool compress = (mode_idx == 0);
 

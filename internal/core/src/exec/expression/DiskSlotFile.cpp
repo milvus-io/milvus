@@ -18,6 +18,7 @@
 
 #include <folly/ScopeGuard.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -328,13 +329,6 @@ DiskSlotFile::Put(ExprCacheSignature signature,
     // Readers can continue using every published slot while this writer
     // prepares and writes an unpublished slot.
     lock.unlock();
-    std::vector<char> buffer(slot_size_, 0);
-    const SlotHeader header{signature.hash, active_count, 0};
-    std::memcpy(buffer.data(), &header, sizeof(header));
-    std::memcpy(buffer.data() + kSlotHeaderSize, result.data(), bitset_bytes_);
-    std::memcpy(buffer.data() + kSlotHeaderSize + bitset_bytes_,
-                valid.data(),
-                bitset_bytes_);
     if (before_write) {
         before_write();
     }
@@ -371,8 +365,17 @@ DiskSlotFile::Put(ExprCacheSignature signature,
     }
     const off_t offset =
         kFileHeaderSize + static_cast<off_t>(slot_id) * slot_size_;
-    if (::pwrite(fd_, buffer.data(), buffer.size(), offset) !=
-        static_cast<ssize_t>(buffer.size())) {
+    SlotHeader header{signature.hash, active_count, 0};
+    // Borrow the input bitmaps for this synchronous write instead of copying
+    // a complete slot. pwritev only reads iov_base despite its mutable type.
+    const iovec buffers[] = {
+        {&header, sizeof(header)},
+        {const_cast<void*>(static_cast<const void*>(result.data())),
+         bitset_bytes_},
+        {const_cast<void*>(static_cast<const void*>(valid.data())),
+         bitset_bytes_}};
+    if (::pwritev(fd_, buffers, 3, offset) !=
+        static_cast<ssize_t>(slot_size_)) {
         return;
     }
     lock.lock();
