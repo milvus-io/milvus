@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from os import environ
 from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
@@ -215,16 +216,24 @@ def test_running_request_permissions_are_independent_on_configured_endpoint(
     pytest.param({"reason": ""}, id="empty-reason"),
     pytest.param({"user": None}, id="null-user"),
     pytest.param({"reason": None}, id="null-reason"),
+    pytest.param(None, id="t03-list-default-and-null"),
 ])
 def test_rest_optional_cancel_fields_are_self_scoped(host, port, token, optional):
     uri = f"http://{host}:{port}"
+    app_uri = uri
+    if optional is None:
+        uris = environ.get("MILVUS_RUNNING_REQUEST_PROXY_URIS", "").split()
+        if not uris:
+            pytest.skip("Requires two direct authenticated Proxy URIs")
+        assert len(uris) == len(set(uris)) == 2, uris
+        app_uri, uri = uris
     admin_token = token or "root:Milvus"
     suffix = uuid4().hex
     collection, user, role = (f"rr_{key}_{suffix}" for key in ("coll", "user", "role"))
     password = f"Rr_{suffix[:12]}!"
     user_token = f"{user}:{password}"
     with ExitStack() as cleanup:
-        admin = MilvusClient(uri=uri, token=admin_token, dedicated=True)
+        admin = MilvusClient(uri=app_uri, token=admin_token, dedicated=True)
         cleanup.callback(admin.close)
         admin.create_role(role)
         cleanup.callback(admin.drop_role, role)
@@ -232,7 +241,7 @@ def test_rest_optional_cancel_fields_are_self_scoped(host, port, token, optional
         cleanup.callback(admin.drop_user, user)
         admin.grant_role(user, role)
         cleanup.callback(admin.revoke_role, user, role)
-        app = MilvusClient(uri=uri, token=user_token, dedicated=True)
+        app = MilvusClient(uri=app_uri, token=user_token, dedicated=True)
         cleanup.callback(app.close)
         with search_collection(admin, collection) as vectors:
             admin.grant_privilege_v2(role, "Search", collection, "default", timeout=10)
@@ -254,10 +263,32 @@ def test_rest_optional_cancel_fields_are_self_scoped(host, port, token, optional
                     rows = wait_for_requests(admin, collection, {expr: own, control_expr: other})
                     own_id, other_id = rows[expr].request_id, rows[control_expr].request_id
                     assert rows[expr].user == user and rows[control_expr].user != user
+                    if optional is None:
+                        filters = {"dbName": "default", "collectionName": collection, "user": user, "minElapsedMs": 0}
+                        for field in filters:
+                            for variant in ("omitted", None, 0 if field == "minElapsedMs" else ""):
+                                payload = dict(filters)
+                                if variant == "omitted":
+                                    del payload[field]
+                                else:
+                                    payload[field] = variant
+                                listed = requests.post(
+                                    f"{uri}/v2/vectordb/requests/running/list",
+                                    headers={"Authorization": f"Bearer {user_token}"}, json=payload, timeout=10,
+                                )
+                                listed.raise_for_status()
+                                body = listed.json()
+                                assert body["code"] == 0, body
+                                data = body["data"]
+                                assert len(data["nodeResults"]) == 2 and all(
+                                    node["code"] == 0 and not node["unimplemented"] for node in data["nodeResults"]
+                                ), data
+                                assert [row["requestId"] for row in data["requests"]] == [own_id], (field, variant, data)
+                                assert not own.done() and not other.done()
                     response = requests.post(
                         f"{uri}/v2/vectordb/requests/running/cancel",
                         headers={"Authorization": f"Bearer {user_token}"},
-                        json={"requestIds": [own_id, other_id], **optional}, timeout=10,
+                        json={"requestIds": [own_id, other_id], **(optional or {})}, timeout=10,
                     )
                     response.raise_for_status()
                     body = response.json()
@@ -283,9 +314,13 @@ def test_rest_optional_cancel_fields_are_self_scoped(host, port, token, optional
 @pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("transport", ["go", "rest"])
 def test_list_nondefault_database_permissions(host, port, token, transport):
-    uri = f"http://{host}:{port}"
+    uris = environ.get("MILVUS_RUNNING_REQUEST_PROXY_URIS", "").split()
+    if not uris:
+        pytest.skip("Requires two direct authenticated Proxy URIs")
+    assert len(uris) == len(set(uris)) == 2, uris
+    app_uri, uri = uris
     admin_token = token or "root:Milvus"
-    owner = admin_token.split(":", 1)[0]
+
     suffix = uuid4().hex
     database, collection, user, role = (f"rr_{key}_{suffix}" for key in ("db", "coll", "user", "role"))
     password = f"Rr_{suffix[:12]}!"
@@ -294,7 +329,17 @@ def test_list_nondefault_database_permissions(host, port, token, transport):
         cleanup.callback(admin.close)
         admin.create_database(database)
         cleanup.callback(admin.drop_database, database)
-        app = MilvusClient(uri=uri, token=admin_token, db_name=database, dedicated=True)
+        setup = MilvusClient(uri=app_uri, token=admin_token, db_name=database, dedicated=True)
+        cleanup.callback(setup.close)
+        owner, owner_role = f"rr_owner_{suffix}", f"rr_owner_role_{suffix}"
+        admin.create_role(owner_role)
+        cleanup.callback(admin.drop_role, owner_role)
+        admin.create_user(owner, password)
+        cleanup.callback(admin.drop_user, owner)
+        admin.grant_role(owner, owner_role)
+        cleanup.callback(admin.revoke_role, owner, owner_role)
+        owner_token = f"{owner}:{password}"
+        app = MilvusClient(uri=app_uri, token=owner_token, db_name=database, dedicated=True)
         cleanup.callback(app.close)
         admin.create_role(role)
         cleanup.callback(admin.drop_role, role)
@@ -322,8 +367,26 @@ def test_list_nondefault_database_permissions(host, port, token, transport):
             assert reply["code"] == 1401 and monotonic() < deadline, reply
             sleep(0.25)
 
-        with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+        with search_collection(setup, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+            if transport == "rest":
+                wrong_db = requests.post(
+                    f"{app_uri}/v2/vectordb/entities/search",
+                    headers={"Authorization": f"Bearer {owner_token}"},
+                    json={"dbName": "default", "collectionName": collection, "annsField": "vector",
+                          "data": vectors[:1].tolist(), "limit": 1},
+                    timeout=10,
+                )
+                assert wrong_db.status_code == 403 and "PrivilegeSearch" in wrong_db.json()["message"]
+            admin.grant_privilege_v2(owner_role, "Search", collection, database, timeout=10)
             expr = "id >= 0"
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    search_for_management(app, collection, vectors[:1], expr)
+                    break
+                except MilvusException as error:
+                    assert error.code == 1401 and monotonic() < deadline, error
+                    sleep(0.25)
             call = pool.submit(search_for_management, app, collection, vectors, expr)
             deadline = monotonic() + 30
             while monotonic() < deadline:
@@ -337,6 +400,8 @@ def test_list_nondefault_database_permissions(host, port, token, transport):
                 sleep(0.02)
             else:
                 pytest.fail("List did not find the Search in the non-default database")
+            own = management_call(transport, uri, owner_token, "list", collection=collection, db=database)
+            assert own["code"] == 0 and [item["id"] for item in own["rows"]] == [row["id"]], own
             default_result = listed("default")
             assert default_result["code"] == 0 and not default_result["rows"], default_result
             assert len(call.result(timeout=90)) == len(vectors)

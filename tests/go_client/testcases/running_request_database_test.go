@@ -1,7 +1,11 @@
+//go:build running_requests_l3
+
 package testcases
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,12 +22,29 @@ import (
 
 func TestGoRunningRequestsForSameNameCollections(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	admin := hp.CreateDefaultMilvusClient(ctx, t)
+	addresses := strings.Fields(os.Getenv("MILVUS_RUNNING_REQUEST_PROXY_URIS"))
+	if len(addresses) == 0 {
+		t.Skip("requires two direct Proxy URIs")
+	}
+	require.Len(t, addresses, 2)
+	require.NotEqual(t, addresses[0], addresses[1])
+	config := hp.GetDefaultClientConfig()
+	config.Address = addresses[0]
+	admin := hp.CreateMilvusClient(ctx, t, config)
+	listConfig := hp.GetDefaultClientConfig()
+	listConfig.Address = addresses[1]
+	operator := hp.CreateMilvusClient(ctx, t, listConfig)
+	checkNodes := func(nodes []entity.RequestNodeResult) {
+		require.Len(t, nodes, 2)
+		for _, node := range nodes {
+			require.NoError(t, node.Err)
+			require.False(t, node.Unimplemented)
+		}
+	}
 	database := common.GenRandomString("rr_database", 10)
 	name := common.GenRandomString("rr_same_name", 10)
 	require.NoError(t, admin.CreateDatabase(ctx, client.NewCreateDatabaseOption(database)))
 	t.Cleanup(func() { require.NoError(t, admin.DropDatabase(ctx, client.NewDropDatabaseOption(database))) })
-	config := hp.GetDefaultClientConfig()
 	config.DBName = database
 	other := hp.CreateMilvusClient(ctx, t, config)
 	vectors := hp.GenSearchVectors(16384, common.DefaultDim, entity.FieldTypeFloatVector)
@@ -47,14 +68,23 @@ func TestGoRunningRequestsForSameNameCollections(t *testing.T) {
 		go search()
 	}
 	ids := make(map[string]string)
+	var ownerProxy int64
 	for deadline := time.Now().Add(30 * time.Second); len(ids) < 2 && time.Now().Before(deadline); {
-		result, err := admin.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name))
+		result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name))
 		require.NoError(t, err)
+		checkNodes(result.NodeResults)
 		clear(ids)
+		ownerProxy = 0
 		for _, row := range result.Requests {
 			require.Contains(t, calls, row.DBName)
 			require.NotContains(t, ids, row.DBName)
 			require.Equal(t, "Search", row.Type)
+			require.True(t, row.Cancellable)
+			require.Positive(t, row.ProxyID)
+			if ownerProxy == 0 {
+				ownerProxy = row.ProxyID
+			}
+			require.Equal(t, ownerProxy, row.ProxyID)
 			ids[row.DBName] = row.ID
 		}
 		if len(ids) < 2 {
@@ -71,14 +101,16 @@ func TestGoRunningRequestsForSameNameCollections(t *testing.T) {
 	require.Len(t, ids, 2)
 	require.NotEqual(t, ids["default"], ids[database])
 	for db, id := range ids {
-		result, err := admin.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name).WithDBName(db))
+		result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name).WithDBName(db))
 		require.NoError(t, err)
+		checkNodes(result.NodeResults)
 		require.Len(t, result.Requests, 1)
 		require.Equal(t, id, result.Requests[0].ID)
 	}
 	reason := fmt.Sprintf("database scope %s", database)
-	result, err := admin.CancelRequests(ctx, client.NewCancelRequestsOption(ids["default"], ids[database]).WithReason(reason))
+	result, err := operator.CancelRequests(ctx, client.NewCancelRequestsOption(ids["default"], ids[database]).WithReason(reason))
 	require.NoError(t, err)
+	checkNodes(result.NodeResults)
 	require.Empty(t, result.NotFound)
 	require.Empty(t, result.Undetermined)
 	require.Len(t, result.Canceled, 2)
@@ -94,7 +126,8 @@ func TestGoRunningRequestsForSameNameCollections(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	remaining, err := admin.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name))
+	remaining, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(name))
 	require.NoError(t, err)
+	checkNodes(remaining.NodeResults)
 	require.Empty(t, remaining.Requests)
 }
