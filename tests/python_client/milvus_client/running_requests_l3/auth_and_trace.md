@@ -46,3 +46,7 @@ List the two Proxies in the same order. Use direct endpoints and an
 isolated deployment, because the socket and counter assertions depend
 on observing only the test's connections and cancellations. An admin
 token is required for the restricted-user counter case.
+
+To verify T05's first successful Prometheus scrape after the local increment,
+add `prometheus` to the plan with `url`, `job`, `instances` (Proxy node ID to
+Prometheus instance), and `window_seconds`.

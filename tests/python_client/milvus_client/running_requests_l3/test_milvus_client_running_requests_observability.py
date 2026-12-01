@@ -1,16 +1,18 @@
 """Verify the socket peer and per-Proxy counter independently of List/Cancel."""
 import ipaddress
 import json
+import math
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from os import environ
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 import pytest
+import requests
 from common.common_type import CaseLabel
 from milvus_client.running_requests_helpers import TOPK, search_collection, search_for_management
 from milvus_client.running_requests_l3.running_requests_management_transport import management_call
@@ -60,6 +62,37 @@ def counters(plan):
     return values
 
 
+def verify_first_scrape(config, observed_at, expected_deltas, before):
+    window = float(config["window_seconds"])
+    assert window > 0
+    url = config["url"].rstrip("/") + "/api/v1/query"
+    deadline = observed_at + window
+
+    def series(selector, lookback):
+        response = requests.get(url, params={"query": f"{selector}[{lookback}s]"}, timeout=5)
+        response.raise_for_status()
+        result = response.json()
+        assert result["status"] == "success", result
+        entries = result["data"]["result"]
+        assert len(entries) <= 1, f"Ambiguous Prometheus selector {selector}"
+        return {float(ts): float(value) for ts, value in entries[0]["values"]} if entries else {}
+
+    for (node, kind), increment in expected_deltas.items():
+        instance = json.dumps(config["instances"][str(node)])
+        job = json.dumps(config["job"])
+        labels = f"job={job},instance={instance}"
+        counter = f'milvus_proxy_request_canceled_total{{{labels},node_id="{node}",query_type={json.dumps(kind)}}}'
+        while True:
+            lookback = max(10, math.ceil(time() - observed_at + window + 15))
+            up = series(f"up{{{labels}}}", lookback)
+            first = min((ts for ts, value in up.items() if observed_at < ts <= deadline and value == 1), default=None)
+            if first is not None:
+                assert series(counter, lookback).get(first) == before.get((node, kind), 0) + increment
+                break
+            assert time() < deadline, f"No successful Prometheus scrape for node {node} in {window}s"
+            sleep(0.5)
+
+
 @pytest.mark.tags(CaseLabel.L3)
 @pytest.mark.parametrize("transport", ["python", "go", "rest"])
 @pytest.mark.parametrize("kind", ["peer", "HybridSearch", "Query", "batch"])
@@ -106,10 +139,13 @@ def test_running_request_transport_observability(kind, transport, observability_
                 if restricted is not None:
                     sdk.close()
 
-        def expect_delta(expected):
+        def expect_delta(expected, *, first_scrape=False):
             after = counters(plan)
+            observed_at = time()
             actual = {key: after.get(key, 0) - before.get(key, 0) for key in before.keys() | after.keys()}
             assert {key: value for key, value in actual.items() if value} == expected
+            if first_scrape and plan.get("prometheus"):
+                verify_first_scrape(plan["prometheus"], observed_at, expected, before)
 
         if kind == "peer":
             deadline = monotonic() + 5
@@ -179,7 +215,7 @@ def test_running_request_transport_observability(kind, transport, observability_
                     assert caught.value.code == 3002 and reason in caught.value.message
                 if kind != "peer":
                     expected = {(rows[0]["proxy"], expected_kind): len(ids)}
-                    expect_delta(expected)
+                    expect_delta(expected, first_scrape=True)
                 if kind == "batch":
                     assert sorted(manage("cancel", ids)["not_found"]) == sorted(ids)
                     expect_delta(expected)
