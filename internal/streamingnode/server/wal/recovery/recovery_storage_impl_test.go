@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -1104,6 +1105,133 @@ func TestMigrateLegacyRecoveryInfoWithoutActiveVChannels(t *testing.T) {
 	assert.Zero(t, storage.checkpoint.TimeTick)
 }
 
+func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
+		MessageID: walimplstest.NewTestMessageID(100),
+		TimeTick:  100,
+		Magic:     utility.RecoveryMagicStreamingInitialized,
+	})
+	defer storage.metrics.Close()
+	defer storage.taskScheduler.Close()
+	storage.SetLogger(mlog.With())
+	vchannels := map[string]*streamingpb.VChannelMeta{
+		"v1": newLegacyRecoveryTestVChannel("v1", 1, 10),
+		"v2": newLegacyRecoveryTestVChannel("v2", 2, 20),
+	}
+	segments := map[int64]*streamingpb.SegmentAssignmentMeta{
+		3: {
+			CollectionId: 1, PartitionId: 10, SegmentId: 3, Vchannel: "v1",
+			State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+			Stat: &streamingpb.SegmentAssignmentStat{
+				CreateSegmentTimeTick: 10,
+			},
+			CheckpointTimeTick: 30,
+			PersistedStorage:   &streamingpb.L1SegmentPersistedStorage{},
+		},
+	}
+	checkpoints := map[string]*utility.WALCheckpoint{
+		"v2": {MessageID: walimplstest.NewTestMessageID(50), TimeTick: 50},
+	}
+	getCheckpointMock := mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).To(func(
+		_ *recoveryStorageImpl,
+		_ context.Context,
+		vchannel string,
+	) (*utility.WALCheckpoint, []int64, error) {
+		if vchannel == "v1" {
+			// DataCoord reports the dropped sentinel for a collection whose
+			// legacy catalog entry never recorded the close.
+			return nil, nil, errors.Wrapf(errLegacyVChannelDropped, "active legacy vchannel %s is dropped in DataCoord", vchannel)
+		}
+		return checkpoints[vchannel].Clone(), nil, nil
+	}).Build()
+	defer getCheckpointMock.UnPatch()
+	var persistedV1State streamingpb.VChannelState
+	var persistedV2State streamingpb.VChannelState
+	var persistedRemovedSegmentIDs []int64
+	persistedSeg3 := true
+	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
+		_ *recoveryStorageImpl,
+		_ context.Context,
+		migration *legacyRecoveryMigration,
+	) error {
+		// Capture facts by value: mockey reuses the argument frame after the
+		// call returns, so keeping the migration pointer would observe
+		// corrupted memory (bad pointer in Go heap / index out of range).
+		persistedV1State = migration.vchannels["v1"].GetState()
+		persistedV2State = migration.vchannels["v2"].GetState()
+		persistedRemovedSegmentIDs = append([]int64(nil), migration.removedSegmentIDs...)
+		_, persistedSeg3 = migration.segments[3]
+		return nil
+	}).Build()
+	defer persistMock.UnPatch()
+
+	migrated, err := storage.migrateLegacyRecoveryInfo(context.Background(), vchannels, segments)
+
+	require.NoError(t, err)
+	require.True(t, migrated)
+	// The vchannel dropped in DataCoord is reconciled as DROPPED instead of
+	// failing the whole pchannel recovery.
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_DROPPED, vchannels["v1"].GetState())
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, vchannels["v2"].GetState())
+	// Its allocations leave the view and are scheduled for catalog removal.
+	assert.NotContains(t, segments, int64(3))
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_DROPPED, persistedV1State)
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, persistedV2State)
+	assert.Contains(t, persistedRemovedSegmentIDs, int64(3))
+	assert.False(t, persistedSeg3)
+	// The remaining vchannel still drives the migrated checkpoint.
+	assert.True(t, walimplstest.NewTestMessageID(50).EQ(storage.checkpoint.MessageID))
+	assert.Equal(t, utility.RecoveryMagicRecoveryStorageV2, storage.checkpoint.Magic)
+}
+
+func TestMigrateLegacyRecoveryInfoSkipsOnlyDroppedLegacyVChannels(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
+		MessageID: walimplstest.NewTestMessageID(100),
+		TimeTick:  100,
+		Magic:     utility.RecoveryMagicStreamingInitialized,
+	})
+	defer storage.metrics.Close()
+	defer storage.taskScheduler.Close()
+	storage.SetLogger(mlog.With())
+	vchannels := map[string]*streamingpb.VChannelMeta{
+		"v1": newLegacyRecoveryTestVChannel("v1", 1, 10),
+	}
+	getCheckpointMock := mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).To(func(
+		_ *recoveryStorageImpl,
+		_ context.Context,
+		vchannel string,
+	) (*utility.WALCheckpoint, []int64, error) {
+		if vchannel == "v1" {
+			return nil, nil, errLegacyVChannelDropped
+		}
+		t.Fatalf("unexpected vchannel %s", vchannel)
+		return nil, nil, nil
+	}).Build()
+	defer getCheckpointMock.UnPatch()
+	var persistedV1State streamingpb.VChannelState
+	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
+		_ *recoveryStorageImpl,
+		_ context.Context,
+		migration *legacyRecoveryMigration,
+	) error {
+		// Capture by value: mockey reuses the argument frame after return.
+		persistedV1State = migration.vchannels["v1"].GetState()
+		return nil
+	}).Build()
+	defer persistMock.UnPatch()
+
+	migrated, err := storage.migrateLegacyRecoveryInfo(context.Background(), vchannels, nil)
+
+	require.NoError(t, err)
+	require.True(t, migrated)
+	// With every legacy vchannel dropped in DataCoord, the migration commits
+	// them as DROPPED and keeps the safe pchannel checkpoint.
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_DROPPED, vchannels["v1"].GetState())
+	assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_DROPPED, persistedV1State)
+	assert.True(t, walimplstest.NewTestMessageID(100).EQ(storage.checkpoint.MessageID))
+	assert.Zero(t, storage.checkpoint.TimeTick)
+}
+
 func TestLegacyCheckpointFromPosition(t *testing.T) {
 	messageID := rmq.NewRmqID(42)
 	mqMessageID := messageadaptor.MustGetMQWrapperIDFromMessage(messageID)
@@ -1126,6 +1254,14 @@ func TestLegacyCheckpointFromPosition(t *testing.T) {
 
 	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{}, message.WALNameRocksmq)
 	require.Error(t, err)
+
+	// The DataCoord dropped sentinel (empty MsgID, MaxUint64 timestamp)
+	// surfaces the dropped signal instead of a data integrity failure.
+	_, err = legacyCheckpointFromPosition("v1", &msgpb.MsgPosition{
+		MsgID:     nil,
+		Timestamp: math.MaxUint64,
+	}, message.WALNameRocksmq)
+	require.True(t, errors.Is(err, errLegacyVChannelDropped))
 }
 
 func newLegacyRecoveryTestVChannel(vchannel string, collectionID, partitionID int64) *streamingpb.VChannelMeta {
