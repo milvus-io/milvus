@@ -269,6 +269,10 @@ func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 				row++
 			}
 		}
+		if row == 0 {
+			// No fetch task will visit this member. Use the plan to emit its typed empty columns.
+			return lateMaterializeOutputFields(t.ctx, []*segments.SearchResult{p.result}, p.request.Plan(), nil, out)
+		}
 	}
 	return nil
 }
