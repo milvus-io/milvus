@@ -14,7 +14,7 @@ apply to new channel requests, while an in-flight channel request retains the
 policy and accounting owner captured at entry to `ExecuteWithRetry`.
 
 Hedged reads are configured orthogonally under `proxy.hedging` (default
-`enabled: true`) and apply to Search and Query (including Search requery and
+`enabled: auto`) and apply to Search and Query (including Search requery and
 query iterator reads) regardless of which `proxy.replicaSelectionPolicy` is
 active. Each channel request sends at most one hedge across all retry rounds,
 keeping speculative hedging orthogonal to `proxy.retryTimesOnReplica` error
@@ -28,7 +28,7 @@ clusters.
 | `proxy.replicaSelectionPolicy` | `latency_weighted` | Replica selection policy (`round_robin`, `look_aside`, `latency_weighted`); refreshable |
 | `proxy.latencyWeighted.decay` | `10s` | Time constant for successful latency samples and penalties |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection probability among eligible replicas |
-| `proxy.hedging.enabled` | `true` | Enable hedged Search/Query attempts across replicas, independent of `proxy.replicaSelectionPolicy` |
+| `proxy.hedging.enabled` | `auto` | Enable hedged Search/Query attempts across replicas, independent of `proxy.replicaSelectionPolicy` |
 | `proxy.hedging.minDelay` | `200ms` | Minimum wait before looking for a hedge target |
 | `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
@@ -75,8 +75,8 @@ consumed inside shardclient rather than returned as a wire error.
 The weighted retry path uses request-local exclusions and decaying penalties.
 It neither reads nor writes the legacy channel blacklist, so that blacklist
 does not suppress recovery probes. Existing `look_aside` and `round_robin`
-requests preserve the existing blacklist logic. Retrying starts after 10ms;
-the shared retry options cap subsequent pauses at 20ms. The unscoped leader
+requests preserve the existing blacklist logic. Retrying pauses for 10 ms when an untried replica remains in the captured
+route; otherwise backoff starts at 200 ms and doubles up to 3 s. The unscoped leader
 count remains the retry budget, preserving 3.0's bounded polling behavior for
 a resource group whose replicas are still becoming ready.
 
@@ -105,8 +105,9 @@ The delay is the greater of the minimum delay and the recent p99 of the first
 successful result in an attempt round. This is neither full client latency
 nor the duration of slow losing attempts. The bounded sample ring holds up
 to 1024 observations. It uses observations within ten seconds, retaining at
-least the latest 100 when traffic is sparse. Samples are copied while holding
-the balancer mutex and sorted after releasing it.
+least the latest 100 when traffic is sparse. After warmup, p99 is cached for 250 ms and recomputed using shard-local
+scratch under one of 64 tracker locks. Samples use pointer-free monotonic
+offsets; the hedge-outcome window and idle cleanup use the same clock.
 
 When the delay expires, the main result loop starts an asynchronous candidate
 lookup. The lookup may use the cache or wait for coordinator refresh, but it
@@ -297,8 +298,8 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
 
-Latency-weighted selection, hedged reads, and the queue wait limit are enabled
-by default with `maxQueueWaitRatio=0.15`. Explicit configuration overrides
+Latency-weighted selection and the queue wait limit are enabled by default
+with `maxQueueWaitRatio=0.15`. Hedged reads default to `auto` as described below. Explicit configuration overrides
 continue to apply. Near capacity, the queue limit can return overload refusals
 for requests that could otherwise succeed after a longer wait.
 
@@ -326,3 +327,42 @@ Round-robin hedges use an independent cursor. A hedge selecting the sole
 alternative no longer advances the primary cursor and biases subsequent serial
 requests toward the slow replica. This does not impose deterministic iteration
 order on the candidate map or change LookAside workload accounting.
+
+
+## One-time hedging activation during upgrades
+
+`proxy.hedging.enabled=auto` resolves to `false` until the MixCoord-driven
+`VersionGateSwitcher` observes online session versions at least `3.0.7`
+for one minute. It then writes `true` to the config center; Proxies pick up
+that value through normal config refresh. The release at this threshold must
+include merged-search cancellation isolation on QueryNodes. A build that still
+advertises an earlier version stays off, even if it contains the isolation fix.
+
+This is a one-time activation, not continuous capability enforcement. After
+activation, an older QueryNode rejoining or a rollback does not turn hedging
+off, including after MixCoord restarts. Before rolling back QueryNodes, set
+hedging to `false` in the effective config source, confirm all Proxies observe
+the change, and drain requests dispatched with hedging enabled. A persisted
+config-center value takes precedence over YAML; editing only YAML may not
+disable a previously activated gate. Explicit `true` bypasses the gate and
+requires cancellation isolation on every receiving QueryNode; explicit `false`
+keeps hedging off. Existing explicit configurations are not migrated to `auto`.
+
+Embedded-etcd deployments activate immediately when their local version meets
+the threshold, without the stability delay. Without remote config or a usable
+etcd client, distributed `auto` remains off. Replica selection and the queue
+wait limit are independent of hedging activation.
+
+## Delete-by-expression queue wait
+
+QueryStream tasks labeled `DeleteQueryLabel` are exempt from the new queue-wait
+budget. A different worker may already have streamed primary keys and caused
+DeleteTasks before another worker is refused; this workload therefore remains
+ineligible for overload retry. Queue capacity, cancellation, and deadlines
+still apply. This exemption avoids adding wait-budget refusals to delete; it
+does not make delete atomic or remove existing partial-failure behavior.
+
+Ordinary reads still receive overload refusals when their queue budget is
+exceeded. With only one eligible replica, no overload failover is available and
+the refusal reaches the client. Enabling this protection can reject requests
+that previously succeeded after a longer queue wait.

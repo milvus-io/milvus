@@ -25,6 +25,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -248,11 +249,6 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 			return err
 		}
 
-		lastErr = err
-		if i+1 >= attempts {
-			break
-		}
-
 		wait := backoff
 		if fastFailover {
 			wait = latencyWeightedRetryInterval
@@ -265,6 +261,11 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 				return lastErr
 			}
 			return err
+		}
+
+		lastErr = err
+		if i+1 >= attempts {
+			break
 		}
 
 		timer := time.NewTimer(wait)
@@ -353,7 +354,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
 		}
 		if err != nil {
-			if errors.Is(ctx.Err(), context.Canceled) || merr.GetErrorType(err) == merr.InputError {
+			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(node.NodeID)

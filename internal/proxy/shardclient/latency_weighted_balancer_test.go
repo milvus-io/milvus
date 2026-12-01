@@ -412,7 +412,7 @@ func TestLatencyWeightedConfigDefaults(t *testing.T) {
 		minShare: 0.001,
 	}, loadLatencyConfig())
 	assert.Equal(t, hedgeConfig{
-		enabled:  true,
+		enabled:  false,
 		minDelay: 200 * time.Millisecond,
 	}, loadHedgeConfig())
 }
