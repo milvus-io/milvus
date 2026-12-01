@@ -695,6 +695,39 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillFieldData(
     const uint8_t* valid_data,
     ssize_t total_element_count,
     ssize_t offset) {
+    auto copy_rows = [](const Type* src, size_t count, Type* dest) {
+        if constexpr (std::is_trivially_copyable_v<Type>) {
+            milvus::fastmem::FastMemcpy(dest, src, count * sizeof(Type));
+        } else {
+            std::copy_n(src, count, dest);
+        }
+    };
+    FillNullableFieldData(
+        field_data, valid_data, total_element_count, offset, copy_rows);
+}
+
+void
+FieldDataSparseVectorImpl::FillFieldData(const void* field_data,
+                                         const uint8_t* valid_data,
+                                         ssize_t element_count,
+                                         ssize_t offset) {
+    auto copy_rows = [this](
+                         const SparseRow* src, size_t count, SparseRow* dest) {
+        CopyRowsAndUpdateDim(src, count, dest);
+    };
+    FillNullableFieldData(
+        field_data, valid_data, element_count, offset, copy_rows);
+}
+
+template <typename Type, bool is_type_entire_row>
+template <typename CopyRows>
+void
+FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
+    const void* field_data,
+    const uint8_t* valid_data,
+    ssize_t total_element_count,
+    ssize_t offset,
+    CopyRows copy_rows) {
     AssertInfo(this->nullable_, "requires nullable to be true");
     if (total_element_count == 0) {
         return;
@@ -765,12 +798,7 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillFieldData(
         auto source_data = static_cast<const Type*>(field_data);
         auto target_data = this->data_.data() + this->valid_count_ * this->dim_;
         auto count = valid_count * this->dim_;
-        if constexpr (std::is_trivially_copyable_v<Type>) {
-            milvus::fastmem::FastMemcpy(
-                target_data, source_data, count * sizeof(Type));
-        } else {
-            std::copy_n(source_data, count, target_data);
-        }
+        copy_rows(source_data, count, target_data);
         this->valid_count_ += valid_count;
     }
 
