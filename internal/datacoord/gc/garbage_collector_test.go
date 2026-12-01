@@ -5043,7 +5043,9 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		require.NoError(t, catalog.SaveSnapshot(ctx, info))
 		manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
-		for _, file := range []string{manifestPath, metadataPath} {
+		neighborManifestDir, neighborMetadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
+		neighborManifestPath := snapshotstorage.GetSegmentManifestPath(neighborManifestDir, 1000)
+		for _, file := range []string{manifestPath, metadataPath, neighborManifestPath, neighborMetadataPath} {
 			require.NoError(t, cm.Write(ctx, file, []byte("data")))
 		}
 		failedFile := metadataPath
@@ -5071,6 +5073,8 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		assert.Empty(t, rows, "remove the marker only after all objects have been deleted")
 		assert.NoFileExists(t, manifestPath)
 		assert.NoFileExists(t, metadataPath)
+		assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive")
+		assert.FileExists(t, neighborMetadataPath)
 		gc.Close()
 		sm.Close()
 	}
