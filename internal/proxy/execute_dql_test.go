@@ -235,12 +235,16 @@ func TestExecuteDQLBatchSizeLimit(t *testing.T) {
 	}
 }
 
-func setExecuteDQLResultLimit(t *testing.T, limit int) {
+func setExecuteDQLParam(t *testing.T, key, value string) {
 	t.Helper()
 	params := paramtable.Get()
-	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
-	require.NoError(t, params.Save(key, strconv.Itoa(limit)))
+	require.NoError(t, params.Save(key, value))
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+}
+
+func setExecuteDQLResultLimit(t *testing.T, limit int) {
+	t.Helper()
+	setExecuteDQLParam(t, paramtable.Get().QuotaConfig.MaxOutputSize.Key, strconv.Itoa(limit))
 }
 
 func executeDQLTestSearchResult(search *milvuspb.SearchResults) *milvuspb.DQLResult {
@@ -287,7 +291,7 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 			require.False(t, merr.Status(err).GetRetriable())
 			require.ErrorContains(t, err, "at least "+strconv.Itoa(len(encoded))+" bytes")
-			require.ErrorContains(t, err, "proxy.grpc.serverMaxSendSize ("+strconv.Itoa(limit)+" bytes)")
+			require.ErrorContains(t, err, "quotaAndLimits.limits.maxOutputSize ("+strconv.Itoa(limit)+" bytes)")
 			require.Empty(t, results)
 			if tc.singleItem {
 				require.ErrorContains(t, err, "Reduce nq, topK, or outputFields")
@@ -1332,28 +1336,87 @@ func TestCheckExecuteDQLBatchSizeInheritsProxyLimit(t *testing.T) {
 	}
 }
 
-func TestRunExecuteDQLResultLimitPositiveFallback(t *testing.T) {
-	for _, value := range []int{0, -1} {
-		t.Run(strconv.Itoa(value), func(t *testing.T) {
-			setExecuteDQLResultLimit(t, value)
-			// Observe the admitted batch's limit instead of allocating a 512 MiB result.
-			seen := make(chan uint64, 1)
-			var original func(*ExecuteDQLTask, context.Context) error
-			patch := mockey.Mock((*ExecuteDQLTask).PreExecute).Origin(&original).To(func(b *ExecuteDQLTask, ctx context.Context) error {
-				seen <- b.maxResultBytes
-				return original(b, ctx)
-			}).Build()
-			t.Cleanup(func() { patch.UnPatch() })
-			p := NewExecuteDQLTestProxy(t, 1, 1)
-			results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{}, []ExecuteDQLPrepare{executeDQLTestPrepare("ready")},
-				func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
-					return &milvuspb.SearchResults{Status: merr.Success()}, nil
-				})
-			require.NoError(t, err)
-			require.Len(t, results, 1)
-			require.EqualValues(t, paramtable.DefaultServerMaxSendSize, <-seen)
+func TestRunExecuteDQLResultLimitPositiveFallbackAndClamping(t *testing.T) {
+	params := paramtable.Get()
+	outputKey := params.QuotaConfig.MaxOutputSize.Key
+	sendKey := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
+	observeLimit := func(t *testing.T) (uint64, string) {
+		t.Helper()
+		// Observe the admitted batch's limit instead of allocating a 512 MiB result.
+		type observedLimit struct {
+			bytes uint64
+			key   string
+		}
+		seen := make(chan observedLimit, 1)
+		var original func(*ExecuteDQLTask, context.Context) error
+		patch := mockey.Mock((*ExecuteDQLTask).PreExecute).Origin(&original).To(func(b *ExecuteDQLTask, ctx context.Context) error {
+			seen <- observedLimit{bytes: b.maxResultBytes, key: b.maxResultLimitKey}
+			return original(b, ctx)
+		}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+		p := NewExecuteDQLTestProxy(t, 1, 1)
+		results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{}, []ExecuteDQLPrepare{executeDQLTestPrepare("ready")},
+			func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+				return &milvuspb.SearchResults{Status: merr.Success()}, nil
+			})
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		got := <-seen
+		return got.bytes, got.key
+	}
+
+	for _, tc := range []struct {
+		name      string
+		output    string
+		send      string
+		wantBytes uint64
+		wantKey   string
+	}{
+		{name: "maxOutputSize zero fallback", output: "0", wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "maxOutputSize negative fallback", output: "-1", wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "maxOutputSize invalid fallback", output: "invalid", wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "serverMaxSendSize zero with default maxOutputSize", send: "0", wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "serverMaxSendSize negative with default maxOutputSize", send: "-1", wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "serverMaxSendSize zero fallback when maxOutputSize higher", output: strconv.Itoa(600 * 1024 * 1024), send: "0", wantBytes: paramtable.DefaultServerMaxSendSize, wantKey: sendKey},
+		{name: "serverMaxSendSize negative fallback when maxOutputSize higher", output: strconv.Itoa(600 * 1024 * 1024), send: "-1", wantBytes: paramtable.DefaultServerMaxSendSize, wantKey: sendKey},
+		{name: "serverMaxSendSize clamps higher maxOutputSize", output: "8192", send: "4096", wantBytes: 4096, wantKey: sendKey},
+		{name: "maxOutputSize clamps higher serverMaxSendSize", output: "4096", send: "8192", wantBytes: 4096, wantKey: outputKey},
+		{name: "default maxOutputSize below serverMaxSendSize", send: strconv.Itoa(200 * 1024 * 1024), wantBytes: defaultExecuteDQLMaxOutputSize, wantKey: outputKey},
+		{name: "serverMaxSendSize below default maxOutputSize", send: strconv.Itoa(50 * 1024 * 1024), wantBytes: 50 * 1024 * 1024, wantKey: sendKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.output != "" {
+				setExecuteDQLParam(t, outputKey, tc.output)
+			}
+			if tc.send != "" {
+				setExecuteDQLParam(t, sendKey, tc.send)
+			}
+			gotBytes, gotKey := observeLimit(t)
+			require.EqualValues(t, tc.wantBytes, gotBytes)
+			require.Equal(t, tc.wantKey, gotKey)
 		})
 	}
+
+	t.Run("serverMaxSendSize lower than maxOutputSize enforcement", func(t *testing.T) {
+		ready := &milvuspb.SearchResults{Status: merr.Success(), CollectionName: strings.Repeat("x", 128)}
+		expected := &milvuspb.ExecuteDQLResponse{
+			Status:  merr.Success(),
+			Results: []*milvuspb.DQLResult{executeDQLTestSearchResult(ready)},
+		}
+		encoded, err := proto.Marshal(expected)
+		require.NoError(t, err)
+		limit := len(encoded) - 1
+		setExecuteDQLParam(t, sendKey, strconv.Itoa(limit))
+		p := NewExecuteDQLTestProxy(t, 1, 1)
+		results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{MaxConcurrency: 1}, []ExecuteDQLPrepare{executeDQLTestPrepare("ready")},
+			func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+				return ready, nil
+			})
+		require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+		require.False(t, merr.Status(err).GetRetriable())
+		require.ErrorContains(t, err, sendKey+" ("+strconv.Itoa(limit)+" bytes)")
+		require.Empty(t, results)
+	})
 }
 
 func TestExecuteDQLErrorStatusPreservesClassification(t *testing.T) {

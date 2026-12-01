@@ -50,7 +50,7 @@ func TestClient(t *testing.T) {
 func (s *ClientSuite) TestExecuteDQLDoesNotRetryParameterTooLarge() {
 	const parameterTooLarge = 1102
 	s.mock.EXPECT().ExecuteDQL(mock.Anything, mock.Anything).Return(&milvuspb.ExecuteDQLResponse{
-		Status: &commonpb.Status{Code: parameterTooLarge, Reason: "ExecuteDQL response exceeds proxy.grpc.serverMaxSendSize"},
+		Status: &commonpb.Status{Code: parameterTooLarge, Reason: "ExecuteDQL response exceeds quotaAndLimits.limits.maxOutputSize"},
 	}, nil).Once()
 	response, err := s.client.GetService().ExecuteDQL(s.T().Context(), &milvuspb.ExecuteDQLRequest{})
 	s.Require().NoError(err)

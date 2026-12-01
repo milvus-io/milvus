@@ -208,12 +208,20 @@ func TestExecuteDQLRESTRejectsBatchLimits(t *testing.T) {
 	size := proto.Size(&milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: []*milvuspb.DQLResult{
 		{Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: result}},
 	}})
-	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
-	require.NoError(t, params.Save(key, strconv.Itoa(size-1)))
-	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
-	post(`{"requests":[`+readySearch+`]}`, "proxy.grpc.serverMaxSendSize")
+	outputKey := params.QuotaConfig.MaxOutputSize.Key
+	require.NoError(t, params.Save(outputKey, strconv.Itoa(size-1)))
+	t.Cleanup(func() { require.NoError(t, params.Reset(outputKey)) })
+	post(`{"requests":[`+readySearch+`]}`, outputKey)
 	require.Equal(t, 1, prepared)
 	require.Equal(t, 1, executed)
+
+	require.NoError(t, params.Reset(outputKey))
+	sendKey := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
+	require.NoError(t, params.Save(sendKey, strconv.Itoa(size-1)))
+	t.Cleanup(func() { require.NoError(t, params.Reset(sendKey)) })
+	post(`{"requests":[`+readySearch+`]}`, sendKey)
+	require.Equal(t, 2, prepared)
+	require.Equal(t, 2, executed)
 }
 
 func TestExecuteDQLRESTPromotesSearchRenderingErrorsAndPanics(t *testing.T) {

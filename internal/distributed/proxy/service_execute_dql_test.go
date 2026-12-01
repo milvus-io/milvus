@@ -281,11 +281,18 @@ func TestExecuteDQLGRPCRejectsBatchLimits(t *testing.T) {
 	size := proto.Size(&milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: []*milvuspb.DQLResult{
 		{Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: result}},
 	}})
-	key := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
-	require.NoError(t, params.Save(key, strconv.Itoa(size-1)))
-	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
-	checkLimit(requests[:1], "proxy.grpc.serverMaxSendSize")
+	outputKey := params.QuotaConfig.MaxOutputSize.Key
+	require.NoError(t, params.Save(outputKey, strconv.Itoa(size-1)))
+	t.Cleanup(func() { require.NoError(t, params.Reset(outputKey)) })
+	checkLimit(requests[:1], outputKey)
 	require.EqualValues(t, 1, component.searchCalls.Load())
+
+	require.NoError(t, params.Reset(outputKey))
+	sendKey := params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
+	require.NoError(t, params.Save(sendKey, strconv.Itoa(size-1)))
+	t.Cleanup(func() { require.NoError(t, params.Reset(sendKey)) })
+	checkLimit(requests[:1], sendKey)
+	require.EqualValues(t, 2, component.searchCalls.Load())
 }
 
 func TestExecuteDQLGRPCRejectsInvalidIdentity(t *testing.T) {

@@ -45,9 +45,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-const defaultExecuteDQLConcurrency = 4
+const (
+	defaultExecuteDQLConcurrency   = 4
+	defaultExecuteDQLMaxOutputSize = 100 * 1024 * 1024
+)
 
 var executeDQLSuccessStatusBytes = uint64(proto.Size(&milvuspb.ExecuteDQLResponse{Status: merr.Success()}))
+
+func executeDQLMaxResultBytes() (uint64, string) {
+	params := paramtable.Get()
+	outputLimit := params.QuotaConfig.MaxOutputSize.GetAsInt64()
+	if outputLimit <= 0 {
+		outputLimit = defaultExecuteDQLMaxOutputSize
+	}
+	sendLimit := params.ProxyGrpcServerCfg.ServerMaxSendSize.GetAsInt64()
+	if sendLimit <= 0 {
+		sendLimit = paramtable.DefaultServerMaxSendSize
+	}
+	if outputLimit <= sendLimit {
+		return uint64(outputLimit), params.QuotaConfig.MaxOutputSize.Key
+	}
+	return uint64(sendLimit), params.ProxyGrpcServerCfg.ServerMaxSendSize.Key
+}
 
 // ExecuteDQLOptions applies to the entire admitted batch. A zero deadline
 // leaves execution bounded only by the parent call and scheduler lifetime.
@@ -122,13 +141,9 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 	if s == nil || execute == nil {
 		return nil, merr.WrapErrServiceInternalMsg("ExecuteDQL scheduler or Search entry is unavailable")
 	}
-	limit := paramtable.Get().ProxyGrpcServerCfg.ServerMaxSendSize.GetAsInt64()
-	if limit <= 0 {
-		limit = paramtable.DefaultServerMaxSendSize
-	}
-	maxResultBytes := uint64(limit)
+	maxResultBytes, maxResultLimitKey := executeDQLMaxResultBytes()
 	if executeDQLSuccessStatusBytes > maxResultBytes {
-		return nil, executeDQLResultLimitError(maxResultBytes, executeDQLSuccessStatusBytes, false)
+		return nil, executeDQLResultLimitError(maxResultLimitKey, maxResultBytes, executeDQLSuccessStatusBytes, false)
 	}
 	// Register once for both transports, before queueing or preparing any item.
 	// A batch has no single database, collection, NQ, topk or expression.
@@ -159,17 +174,18 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 		defer cancelExecution()
 	}
 	batch := &ExecuteDQLTask{
-		BaseTask:       taskmodel.BaseTask{MetaCache: node.GetMetaCache()},
-		TaskCondition:  taskmodel.NewTaskCondition(executionCtx),
-		nodeID:         nodeID,
-		startedAt:      startedAt,
-		items:          items,
-		execute:        execute,
-		maxConcurrency: options.MaxConcurrency,
-		cancel:         cancel,
-		maxResultBytes: maxResultBytes,
-		resultBytes:    executeDQLSuccessStatusBytes,
-		results:        make([]*milvuspb.DQLResult, len(items)),
+		BaseTask:          taskmodel.BaseTask{MetaCache: node.GetMetaCache()},
+		TaskCondition:     taskmodel.NewTaskCondition(executionCtx),
+		nodeID:            nodeID,
+		startedAt:         startedAt,
+		items:             items,
+		execute:           execute,
+		maxConcurrency:    options.MaxConcurrency,
+		cancel:            cancel,
+		maxResultBytes:    maxResultBytes,
+		maxResultLimitKey: maxResultLimitKey,
+		resultBytes:       executeDQLSuccessStatusBytes,
+		results:           make([]*milvuspb.DQLResult, len(items)),
 	}
 	err = s.ExecuteDQLQueue.Enqueue(batch)
 	if err != nil && !errors.Is(err, executionCtx.Err()) {
@@ -206,16 +222,17 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 type ExecuteDQLTask struct {
 	taskmodel.BaseTask
 	*taskmodel.TaskCondition
-	id             taskmodel.UniqueID
-	ts             taskmodel.Timestamp
-	items          []ExecuteDQLPrepare
-	execute        ExecuteDQLExecute
-	maxConcurrency uint32
-	concurrency    int
-	nodeID         string
-	startedAt      time.Time
-	cancel         context.CancelFunc
-	maxResultBytes uint64
+	id                taskmodel.UniqueID
+	ts                taskmodel.Timestamp
+	items             []ExecuteDQLPrepare
+	execute           ExecuteDQLExecute
+	maxConcurrency    uint32
+	concurrency       int
+	nodeID            string
+	startedAt         time.Time
+	cancel            context.CancelFunc
+	maxResultBytes    uint64
+	maxResultLimitKey string
 
 	mu             sync.Mutex
 	results        []*milvuspb.DQLResult
@@ -293,12 +310,12 @@ func executeDQLResultSize(result *milvuspb.DQLResult) uint64 {
 	return uint64(protowire.SizeTag(resultsField)+protowire.SizeVarint(size)) + size
 }
 
-func executeDQLResultLimitError(limit, observed uint64, singleItem bool) error {
-	message := "ExecuteDQL response has at least %d bytes, exceeding proxy.grpc.serverMaxSendSize (%d bytes)"
+func executeDQLResultLimitError(limitKey string, limit, observed uint64, singleItem bool) error {
+	message := "ExecuteDQL response has at least %d bytes, exceeding %s (%d bytes)"
 	if singleItem {
 		message += ". One Search result exceeds the batch limit. Reduce nq, topK, or outputFields"
 	}
-	return merr.Wrapf(merr.ErrParameterTooLarge, message, observed, limit)
+	return merr.Wrapf(merr.ErrParameterTooLarge, message, observed, limitKey, limit)
 }
 
 func (b *ExecuteDQLTask) complete(ctx context.Context, i int, result *milvuspb.DQLResult) {
@@ -315,7 +332,7 @@ func (b *ExecuteDQLTask) complete(ctx context.Context, i int, result *milvuspb.D
 	if b.resultBytes > b.maxResultBytes {
 		// Publish the limit error before canceling execution and waking the
 		// caller. Late completions cannot replace the error or retain results.
-		b.resultLimitErr = executeDQLResultLimitError(b.maxResultBytes, b.resultBytes, executeDQLSuccessStatusBytes+size > b.maxResultBytes)
+		b.resultLimitErr = executeDQLResultLimitError(b.maxResultLimitKey, b.maxResultBytes, b.resultBytes, executeDQLSuccessStatusBytes+size > b.maxResultBytes)
 		b.results = nil
 		b.cancel()
 		b.mu.Unlock()
@@ -362,7 +379,7 @@ func (b *ExecuteDQLTask) finish(ctx context.Context, unfinished error) ([]*milvu
 		}
 		resultBytes += unfinishedBytes
 		if resultBytes > b.maxResultBytes {
-			return nil, executeDQLResultLimitError(b.maxResultBytes, resultBytes, false)
+			return nil, executeDQLResultLimitError(b.maxResultLimitKey, b.maxResultBytes, resultBytes, false)
 		}
 	}
 	for i, result := range results {
