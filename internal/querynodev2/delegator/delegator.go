@@ -155,6 +155,9 @@ type shardDelegator struct {
 
 	workerManager cluster.Manager
 
+	probationMut     sync.Mutex
+	workerProbations map[int64]*workerProbation
+
 	lifetime lifetime.Lifetime[lifetime.State]
 
 	distribution *distribution
@@ -467,6 +470,11 @@ func (sd *shardDelegator) executeSearchSubTasks(
 	growing []SegmentEntry,
 	sealedRowCount map[int64]int64,
 ) ([]*internalpb.SearchResults, error) {
+	ctx, requiredRatio := withSearchRatio(ctx)
+	partial := requiredRatio < 1.0
+	if partial {
+		sealed = sd.splitOfflineSearchSegments(sealed)
+	}
 	log := sd.getLogger(ctx)
 	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifySearchRequest)
 	if err != nil {
@@ -474,15 +482,32 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		return nil, err
 	}
 
-	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount),
+	if partial {
+		// Coverage and the final evaluator must use the same post-pruning scope,
+		// including unloaded segments, rather than the channel-wide row counts.
+		effectiveRows := make(map[int64]int64)
+		for i := range tasks {
+			task := &tasks[i]
+			if !task.localGrowing {
+				for _, id := range task.req.GetSegmentIDs() {
+					effectiveRows[id] = sealedRowCount[id]
+					task.rowCount += sealedRowCount[id]
+				}
+			}
+			sd.preparePartialSearchTask(ctx, task)
+		}
+		sealedRowCount = effectiveRows
+	}
+
+	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount, requiredRatio),
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
+			if !partial && grpcclient.IsServerIDMismatchErr(err) {
 				sd.markSegmentOffline(req.GetSegmentIDs()...)
 			}
 			return resp, err
-		}, "Search", log)
+		}, "Search", log, requiredRatio)
 	if err != nil {
 		mlog.Warn(ctx, "Delegator search failed", mlog.Err(err))
 		return nil, err
@@ -494,6 +519,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 
 // Search preforms search operation on shard.
 func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64) ([]*internalpb.SearchResults, error) {
+	ctx, _ = withSearchRatio(ctx)
 	log := sd.getLogger(ctx)
 	if req.Req.IgnoreGrowing {
 		growing = []SegmentEntry{}
@@ -603,7 +629,7 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 		req.Req.GetIsIterator(),
 	)
 
-	partialResultRequiredDataRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+	ctx, partialResultRequiredDataRatio := withSearchRatio(ctx)
 	// Resolve the MVCC timestamp used by this search.
 	waitTr := timerecord.NewTimeRecorder("wait tSafe")
 	var tSafe uint64
@@ -689,7 +715,10 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 					searchReq.GetReq().MvccTimestamp = tSafe
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
-				results, err := sd.search(ctx, searchReq, sealed, growing, sealedRowCount)
+				// Pruning is independent of partial mode and updates SnapshotItem
+				// entries in place. Every sub-search needs its own slice.
+				searchSealed := slices.Clone(sealed)
+				results, err := sd.search(ctx, searchReq, searchSealed, growing, sealedRowCount)
 				if err != nil {
 					return nil, err
 				}
@@ -1007,6 +1036,11 @@ type subTask[T any] struct {
 	req      T
 	targetID int64
 	worker   cluster.Worker
+	// Used only by partial Search. Other operations retain their original path.
+	setupErr     error
+	rowCount     int64
+	localGrowing bool
+	onComplete   func(context.Context, error)
 }
 
 func organizeSubTask[T any](ctx context.Context,
@@ -1041,9 +1075,11 @@ func organizeSubTask[T any](ctx context.Context,
 		}
 
 		result = append(result, subTask[T]{
-			req:      req,
-			targetID: workerID,
-			worker:   worker,
+			req:          req,
+			targetID:     workerID,
+			worker:       worker,
+			setupErr:     err,
+			localGrowing: workerID == paramtable.GetNodeID() && scope == querypb.DataScope_Streaming,
 		})
 		return nil
 	}
@@ -1062,7 +1098,7 @@ func organizeSubTask[T any](ctx context.Context,
 
 func executeSubTasks[T any, R interface {
 	GetStatus() *commonpb.Status
-}](ctx context.Context, tasks []subTask[T], evaluator PartialResultEvaluator, execute func(context.Context, T, cluster.Worker) (R, error), taskType string, log *mlog.Logger,
+}](ctx context.Context, tasks []subTask[T], evaluator PartialResultEvaluator, execute func(context.Context, T, cluster.Worker) (R, error), taskType string, log *mlog.Logger, searchRatio ...float64,
 ) ([]R, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1070,8 +1106,17 @@ func executeSubTasks[T any, R interface {
 	var partialResultRequiredDataRatio float64
 	if taskType == "Search" {
 		partialResultRequiredDataRatio = paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+		// Search preparation, fanout and evaluation must agree even when the
+		// refreshable ratio changes while an RPC is in flight.
+		if len(searchRatio) > 0 {
+			partialResultRequiredDataRatio = searchRatio[0]
+		}
 	} else {
 		partialResultRequiredDataRatio = 1.0
+	}
+
+	if taskType == "Search" && partialResultRequiredDataRatio < 1.0 {
+		return executePartialSearchSubTasks(ctx, tasks, evaluator, execute, partialResultRequiredDataRatio, log)
 	}
 
 	wg, ctx := errgroup.WithContext(ctx)
@@ -1712,11 +1757,14 @@ func (sd *shardDelegator) RunAnalyzer(ctx context.Context, req *querypb.RunAnaly
 type PartialResultEvaluator func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64)
 
 // NewRowCountBasedEvaluator creates a PartialResultEvaluator based on row count
-func NewRowCountBasedEvaluator(sealedRowCount map[int64]int64) PartialResultEvaluator {
+func NewRowCountBasedEvaluator(sealedRowCount map[int64]int64, searchRatio ...float64) PartialResultEvaluator {
 	return func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64) {
 		var partialResultRequiredDataRatio float64
 		if taskType == "Search" {
 			partialResultRequiredDataRatio = paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+			if len(searchRatio) > 0 {
+				partialResultRequiredDataRatio = searchRatio[0]
+			}
 		} else {
 			partialResultRequiredDataRatio = 1.0
 		}

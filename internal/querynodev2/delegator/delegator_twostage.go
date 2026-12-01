@@ -94,6 +94,7 @@ func (sd *shardDelegator) twoStageSearch(
 	growing []SegmentEntry,
 	sealedRowCount map[int64]int64,
 ) ([]*internalpb.SearchResults, bool, error) {
+	ctx, requiredRatio := withSearchRatio(ctx)
 	log := sd.getLogger(ctx)
 
 	// ==================== STAGE 1: Filter Only (get statistics) ====================
@@ -101,10 +102,23 @@ func (sd *shardDelegator) twoStageSearch(
 	collectionID := fmt.Sprint(sd.collectionID)
 
 	stage1Start := time.Now()
-	validCounts, err := sd.executeFilterStage(ctx, req, sealed, sealedRowCount)
+	partial := requiredRatio < 1.0
+	filterCtx := ctx
+	if deadline, ok := ctx.Deadline(); partial && ok && time.Until(deadline) > 100*time.Millisecond {
+		// A reduction reserve alone is insufficient: fallback still has to
+		// execute vector search. Leave half of the caller's remaining budget.
+		var cancel context.CancelFunc
+		filterCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	validCounts, err := sd.executeFilterStage(filterCtx, req, sealed, sealedRowCount)
 	stage1Dur := float64(time.Since(stage1Start).Milliseconds())
 	metrics.QueryNodeTwoStageFilterLatency.WithLabelValues(nodeID, collectionID).Observe(stage1Dur)
 	if err != nil {
+		if partial && ctx.Err() == nil && merr.GetErrorType(err) != merr.InputError {
+			log.Warn(ctx, "Two-stage search: filter stage failed, falling back to normal search", mlog.Err(err))
+			return nil, true, nil
+		}
 		return nil, false, err
 	}
 
