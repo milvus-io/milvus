@@ -38,8 +38,6 @@ from pymilvus import DataType, Function, FunctionType
 from shapely import wkt
 from utils.util_log import test_log as log
 
-# Snapshot physical readers; independent of the Import Reshard test suite.
-
 
 def object_bytes(storage, bucket, key):
     response = storage.get_object(bucket, key)
@@ -57,87 +55,6 @@ def _data_key(base, path):
     # minio.rootPath. Do not guess another root or enumerate unreferenced files.
     assert path and "/" not in path and path not in (".", ".."), f"unexpected data filename: {path}"
     return base + "/_data/" + path
-
-
-def _read_table(storage, bucket, key, format_name, tmp_path):
-    data = object_bytes(storage, bucket, key)
-    if format_name == "parquet":
-        return pq.read_table(pa.BufferReader(data))
-    if format_name == "vortex":
-        # Unique local files live under pytest's own temporary directory.
-        import tempfile
-
-        import vortex.io
-
-        with tempfile.NamedTemporaryFile(dir=tmp_path, suffix=".vortex") as stream:
-            stream.write(data)
-            stream.flush()
-            return vortex.io.read_url("file:" + stream.name).to_arrow_table()
-    raise AssertionError(f"unsupported column-group format: {format_name}")
-
-
-def _float_vector_values(column, dim):
-    dtype = column.type
-    values = column.to_pylist()
-    assert all(value is not None for value in values), "unexpected NULL FloatVector"
-    if pa.types.is_fixed_size_binary(dtype):
-        assert dtype.byte_width == dim * 4, f"invalid physical FloatVector width: {dtype}"
-    elif pa.types.is_fixed_size_list(dtype):
-        if dtype.value_type == pa.float32():
-            assert dtype.list_size == dim, f"invalid physical FloatVector width: {dtype}"
-            assert all(None not in value for value in values), "unexpected NULL FloatVector element"
-            return values
-        assert dtype.value_type == pa.uint8() and dtype.list_size == dim * 4, (
-            f"invalid physical FloatVector byte list: {dtype}"
-        )
-    else:
-        raise AssertionError(f"invalid physical FloatVector type: {dtype}")
-    return [list(struct.unpack(f"<{dim}f", bytes(value))) for value in values]
-
-
-def read_segment_rows(storage, bucket, manifest_path, field_ids, row_count, vector_dim, tmp_path):
-    """Reassemble column groups by position; preserve manifest/file/row-group order."""
-    import fastavro
-
-    location = json.loads(manifest_path)
-    base, version = location["base_path"], location["ver"]
-    assert isinstance(base, str) and base and not base.startswith("/") and "://" not in base
-    assert isinstance(version, int) and not isinstance(version, bool) and version > 0
-    key = base + f"/_metadata/manifest-{version}.avro"
-    manifest_data = object_bytes(storage, bucket, key)
-    assert manifest_data.startswith(b"Obj\x01"), "expected an Avro container manifest"
-    records = list(fastavro.reader(io.BytesIO(manifest_data)))
-    assert len(records) == 1, "expected one manifest record"
-    manifest = records[0]
-    assert not manifest.get("delta_logs"), "fresh Import output must not contain delete logs"
-    names = {str(field_id): name for name, field_id in field_ids.items()}
-    assert len(names) == len(field_ids), "duplicate field IDs"
-    columns = {}
-    for group in manifest["column_groups"]:
-        selected = [column for column in group["columns"] if column in names]
-        if not selected:
-            continue
-        assert len(set(selected)) == len(selected) and not set(selected) & columns.keys(), "duplicate column group"
-        assert group["format"] in ("parquet", "vortex"), f"unsupported column-group format: {group['format']}"
-        values = {column: [] for column in selected}
-        for file in group["files"]:
-            table = _read_table(storage, bucket, _data_key(base, file["path"]), group["format"], tmp_path)
-            start, end = file["start_index"], file["end_index"]
-            assert isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= table.num_rows, (
-                "invalid manifest row range"
-            )
-            assert set(selected) <= set(table.column_names), "missing physical column"
-            part = table.slice(start, end - start)
-            for column in selected:
-                physical = part[column]
-                if names[column] == "vector":
-                    values[column].extend(_float_vector_values(physical, vector_dim))
-                else:
-                    values[column].extend(physical.to_pylist())
-        assert all(len(column) == row_count for column in values.values()), "column-group row count differs"
-        columns.update(values)
-    assert set(columns) == set(names), "manifest is missing a requested field"
-    return [{names[column]: values[i] for column, values in columns.items()} for i in range(row_count)]
 
 
 def _export_request(url, action, payload, db_name, api_key):
@@ -417,34 +334,6 @@ def read_snapshot_partition_inventory(store, bucket, metadata_uri, layout="refer
     return metadata, data, deletes, objects
 
 
-def read_snapshot_partition_rows(
-    store, bucket, metadata_uri, field_ids, tmp_path, layout="referenced", case_id="SI-FN-07"
-):
-    """Read exact captured manifests and return physical rows with their source partition IDs."""
-
-    metadata, data, deletes, objects = read_snapshot_partition_inventory(
-        store, bucket, metadata_uri, layout, case_id=case_id
-    )
-    assert not deletes, f"{case_id} requires a snapshot without L0"
-    _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
-    manifests = snapshot_manifest_versions(metadata)
-    rows = []
-    for segment in data:
-        base, version = manifests[segment["segment_id"]]
-        base = _snapshot_read_path(base, metadata, metadata_key, bucket, layout)
-        physical = read_segment_rows(
-            store,
-            bucket,
-            json.dumps({"base_path": base, "ver": version}),
-            field_ids,
-            segment["num_of_rows"],
-            32,
-            tmp_path,
-        )
-        rows.extend({**row, "partition_id": segment["partition_id"]} for row in physical)
-    return metadata, rows, objects
-
-
 def read_snapshot_commit_timestamps(store, bucket, metadata_uri, layout="referenced"):
     """Require nonzero captured commit timestamps in the no-L0 FN-04 fixture."""
     _, segments, objects, deleted = read_snapshot_inventory(store, bucket, metadata_uri, layout)
@@ -704,10 +593,11 @@ class BatchContext:
         )
         response.raise_for_status()
         result = response.json()
-        job = result.get("data", {}).get("jobId")
-        if result.get("code") == 0:
-            assert job, self.redact(result)
+        job = (result.get("data") or {}).get("jobId")
+        if job:
             self.jobs.add(str(job))
+        if result["code"] == 0:
+            assert job, self.redact(result)
         self.uncertain = False
         log.info(f"SNAPSHOT_BATCH node={self.node}, label={label}, job_id={job}, code={result.get('code')}")
         self.record("request", label=label, target=target, response=result)
@@ -729,6 +619,7 @@ class BatchContext:
             result = response.json()
             assert result["code"] == 0, self.redact(result)
             data = result["data"]
+            assert str(data.get("jobId")) == str(job), (job, self.redact(data))
             if data["state"] in ("Completed", "Failed"):
                 self.jobs.discard(str(job))
                 self.record("terminal", job_id=str(job), progress=data)
@@ -1113,8 +1004,6 @@ def assert_external_snapshot_search(results, queries, expected):
 # Stored function-output codecs for SI-FN-14.
 
 FUNCTION_CASES = [
-    ("bm25", DataType.VARCHAR),
-    ("bm25", DataType.TEXT),
     ("minhash", DataType.VARCHAR),
     ("embedding_float", DataType.VARCHAR),
     ("embedding_float", DataType.TEXT),
@@ -1124,10 +1013,7 @@ FUNCTION_CASE_IDS = [f"{family}_{dtype.name.lower()}" for family, dtype in FUNCT
 
 def function_spec(family, tei_endpoint):
     """Output type, field options, function, and compatible index/search parameters."""
-    if family == "bm25":
-        dtype, field, kind, params = DataType.SPARSE_FLOAT_VECTOR, {}, FunctionType.BM25, {}
-        index_type, metric, index_params = "SPARSE_INVERTED_INDEX", "BM25", {}
-    elif family == "minhash":
+    if family == "minhash":
         dtype, field, kind = DataType.BINARY_VECTOR, {"dim": 512}, FunctionType.MINHASH
         params = {"num_hashes": 16, "shingle_size": 3}
         index_type, metric, index_params = "MINHASH_LSH", "MHJACCARD", {"mh_lsh_band": 8}
@@ -1162,12 +1048,6 @@ def function_rows(ids=range(32)):
 def normalize_output(family, value):
     """Normalize storage/API representations without regenerating any output."""
     assert value is not None
-    if family == "bm25":
-        assert isinstance(value, bytes) and value and len(value) % 8 == 0
-        pairs = list(struct.iter_unpack("<If", value))
-        result = dict(pairs)
-        assert len(result) == len(pairs) and all(math.isfinite(weight) for weight in result.values())
-        return result
     if family == "minhash":
         if isinstance(value, list) and len(value) == 1 and isinstance(value[0], bytes):
             value = value[0]
@@ -1732,12 +1612,12 @@ def owned_bundle_fingerprints(store, bucket, prefix, timeout=60):
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
-def assert_hnsw_definition(definitions, index_name, m, ef_construction, mmap):
+def assert_owned_index_definition(definitions, index_name, index_type, index_params, mmap):
     assert str(definitions["collection"]["properties"]["mmap.enabled"]).lower() == str(mmap).lower()
     assert set(definitions["indexes"]) == {index_name}
     index = definitions["indexes"][index_name]
-    assert index["field_name"] == "vec" and index["index_type"] == "HNSW" and index["metric_type"] == "L2"
-    assert int(index["M"]) == m and int(index["efConstruction"]) == ef_construction
+    assert index["field_name"] == "vec" and index["index_type"] == index_type and index["metric_type"] == "L2"
+    assert {key: int(index[key]) for key in index_params} == index_params
 
 
 def _index_objects(base, entry, segment, root, collection_id, layout, bundle_root, direct_paths=None):
@@ -1782,12 +1662,13 @@ def inspect_snapshot_ownership(
     collection_id,
     vector_field_id,
     index_name,
-    m,
-    ef_construction,
+    index_type,
+    index_params,
+    *,
     minimum_rows,
     layout="referenced",
 ):
-    """Require V3 data/LOB ownership and at least one real, nonempty HNSW artifact."""
+    """Require V3 data/LOB ownership and at least one real, nonempty index artifact."""
     metadata, segments, deletes, captured = read_snapshot_partition_inventory(
         store, bucket, uri, layout=layout, case_id="SI-FN-17"
     )
@@ -1798,8 +1679,8 @@ def inspect_snapshot_ownership(
     )
     definition = definitions[0]
     params = {item["key"]: item["value"] for item in definition["index_params"]}
-    assert params["index_type"].upper() == "HNSW" and params["metric_type"].upper() == "L2"
-    assert int(params["M"]) == m and int(params["efConstruction"]) == ef_construction
+    assert params["index_type"].upper() == index_type and params["metric_type"].upper() == "L2"
+    assert {key: int(params[key]) for key in index_params} == index_params
     uri_bucket, metadata_key = unquote(urlsplit(uri).path.lstrip("/")).split("/", 1)
     assert uri_bucket == bucket
     anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
@@ -1807,6 +1688,7 @@ def inspect_snapshot_ownership(
     root = anchor[1] or ""
     versions = snapshot_manifest_versions(metadata)
     found = {
+        "index_id": int(definition["indexID"]),
         "segment_ids": [],
         "metadata_files": set(captured),
         "data_files": set(),
@@ -1860,7 +1742,7 @@ def inspect_snapshot_ownership(
             if int(entry["field_id"]) != vector_field_id:
                 continue
             assert entry["index_name"] == index_name, entry
-            assert int(entry["index_id"]) == int(definition["indexID"])
+            assert int(entry["index_id"]) == found["index_id"]
             assert int(entry["num_rows"]) == segment["num_of_rows"]
             paths = entry["index_file_keys"] if direct_paths is None else direct_paths
             if not paths and int(entry["serialized_size"]) == 0:
@@ -1871,10 +1753,10 @@ def inspect_snapshot_ownership(
             keys = _index_objects(base, entry, segment, root, collection_id, layout, root, direct_paths)
             found["index_files"].update(keys)
             if segment["num_of_rows"] >= minimum_rows:
-                assert entry["index_type"].upper() == "HNSW", entry
+                assert entry["index_type"].upper() == index_type, entry
                 indexed.append(segment["segment_id"])
     if not indexed:
-        raise IndexEvidencePending("FN-17 real HNSW build NotCovered: no eligible segment with registered artifact")
+        raise IndexEvidencePending(f"FN-17 no eligible segment with a registered {index_type} artifact")
     assert found["data_files"] and found["lob_files"] and found["index_files"]
     for kind in ("metadata_files", "data_files", "lob_files", "index_files"):
         for key in found[kind]:
@@ -1885,8 +1767,8 @@ def inspect_snapshot_ownership(
     return found
 
 
-def assert_owned_hnsw_search(results, queries, rows):
-    """Check HNSW hits against an exact L2 oracle with a per-query recall floor."""
+def assert_owned_index_search(results, queries, rows, required_hits):
+    """Check indexed hits against an exact L2 oracle with a per-query recall floor."""
     expected = {row["id"]: row for row in rows}
     ids = list(expected)
     vectors = np.asarray([expected[pk]["vec"] for pk in ids], dtype=np.float64)
@@ -1898,7 +1780,7 @@ def assert_owned_hnsw_search(results, queries, rows):
         top = np.argsort(exact_distances, kind="stable")[:6]
         assert exact_distances[top[4]] < exact_distances[top[5]], "ambiguous exact top-5 boundary"
         nearest = {ids[i] for i in top[:5]}
-        assert len(hit_ids & nearest) >= 4, (hit_ids, nearest)
+        assert len(hit_ids & nearest) >= required_hits, (hit_ids, nearest)
         for hit in hits:
             assert hit["id"] in expected
             row = expected[hit["id"]]
@@ -2012,7 +1894,10 @@ def scalar_rows(fields):
             if field.nullable and (pk + index // 2) % 4 == 0:
                 row[field.name] = None
                 continue
+            # Use different same-PK payloads so a field swap cannot pass readback.
             case = pk // 4
+            if field.nullable:
+                case = (case + 1) % 8
             if field.dtype == DataType.ARRAY:
                 # Include empty, single, repeated, unordered and full-capacity lists.
                 indices = [[], [0], [5, 4, 5], list(range(8)), [2, 3], [1, 1], [7, 6, 0], [4, 0]][case]
@@ -2020,6 +1905,11 @@ def scalar_rows(fields):
             else:
                 row[field.name] = _scalar_value(field.dtype, case, pk)
         rows.append(row)
+    for required, optional in zip(fields[::2], fields[1::2], strict=True):
+        assert any(row[optional.name] is not None and row[required.name] != row[optional.name] for row in rows), (
+            required.name,
+            optional.name,
+        )
     random.shuffle(rows)
     return rows
 

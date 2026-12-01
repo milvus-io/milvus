@@ -3,7 +3,7 @@
 Each test method has one level shared by all its parameterized instances.
 PR CI runs L0/L1; the daily regression runs L2.
 SI-FN-07, SI-FN-15, SI-FN-24 and SI-FN-25 run in the Agentic Snapshot Import
-L3 regression (agentic-milvus-test #351).
+L3 regression (agentic-milvus-test #351), along with the BM25 variants of SI-FN-14.
 """
 
 import base64
@@ -35,8 +35,8 @@ from common.snapshot_import_common import (
     _snapshot_read_path,
     assert_external_credentials_rejected,
     assert_external_snapshot_search,
-    assert_hnsw_definition,
-    assert_owned_hnsw_search,
+    assert_owned_index_definition,
+    assert_owned_index_search,
     assert_scalar_rows,
     assert_snapshot_objects_unchanged,
     assert_source_readonly,
@@ -63,7 +63,6 @@ from common.snapshot_import_common import (
     read_snapshot_inventory,
     read_snapshot_objects,
     read_snapshot_partition_inventory,
-    read_snapshot_partition_rows,
     relocate_snapshot_bundle,
     remove_snapshot_export,
     scalar_fields,
@@ -79,6 +78,7 @@ from minio.minioadmin import MinioAdmin
 from pymilvus import DataType
 from pymilvus.bulk_writer import abort_import, bulk_import, commit_import, get_import_progress
 from pymilvus.exceptions import MilvusException
+from sklearn.utils import murmurhash3_32
 from utils.util_log import test_log as log
 
 FIELDS = ["id", "source_uid", "score", "flag", "tag", "vec"]
@@ -838,7 +838,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         """
         target: SI-FN-06, import every source partition into the default or named destination without mapping
         method: snapshot A/B/C plus empty partitions; import twice under default/fewer/more target shards
-        expected: exactly 96 unique rows in the selected partition; other partitions empty; no source partitions created
+        expected: 96 exact imported rows in the destination; PK-routed DML on three shards leaves 93 exact rows
         """
         client, source, targets, snapshot, store, bucket, export_prefix = snapshot_routing_resources
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
@@ -947,6 +947,39 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     self._assert_rows(client, target, partition_rows, partition_names=[partition])
                 self._assert_rows(client, target, expected)
             assert self.describe_collection(client, target)[0]["num_shards"] == actual_shards
+
+            # Step 6: Exercise PK-routed writes on all three shards, using PKs that changed shard.
+            if target_shards == 3:
+                candidates = [[] for _ in range(actual_shards)]
+                for pk in sorted(expected):
+                    digest = murmurhash3_32(pk.to_bytes(8, "little", signed=True), positive=True) & 0x7FFFFFFF
+                    shard = digest % actual_shards
+                    if shard != digest % source_info["num_shards"]:
+                        candidates[shard].append(pk)
+                assert all(len(pks) >= 2 for pks in candidates), candidates
+
+                deleted = [pks[0] for pks in candidates]
+                updates = [deepcopy(expected[pks[1]]) for pks in candidates]
+                for row in updates:
+                    row["score"] = -row["score"] - 1
+                    row["vec"] = [value + 4.0 for value in row["vec"]]
+                result = self.delete(client, target, ids=deleted, partition_name=destination)[0]
+                assert result["delete_count"] == len(deleted)
+                result = self.upsert(client, target, deepcopy(updates), partition_name=destination)[0]
+                assert result["upsert_count"] == len(updates)
+                self.flush(client, target)
+
+                after_dml = {pk: row for pk, row in expected.items() if pk not in deleted}
+                after_dml.update({row["id"]: row for row in updates})
+                self._assert_rows(client, target, after_dml)
+                self.release_collection(client, target)
+                self.load_collection(client, target)
+                self._assert_rows(client, target, after_dml, partition_names=[destination])
+                self._assert_rows(client, target, after_dml)
+                log.info(
+                    f"SI-FN-06 verified routed DML: layout={layout}, destination={destination}, "
+                    f"job_id={job_id}, deleted_by_shard={deleted}, upserted_by_shard={[row['id'] for row in updates]}"
+                )
         for objects in captured_objects:
             assert_snapshot_objects_unchanged(store, bucket, objects)
 
@@ -2047,13 +2080,12 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self,
         snapshot_resources,
         tei_endpoint,
-        snapshot_function_reader,
         family,
         input_type,
         db_name,
     ):
         """
-        target: SI-FN-14, preserve every stored function output and its PK association
+        target: SI-FN-14, preserve MinHash or embedding outputs and their PK association
         method: 1. Insert/Referenced snapshot 32 source rows; 2. Import and compare outputs; 3. search and reload
         expected: Completed/32 rows; exact stored output values by PK; same data after reload
         """
@@ -2068,9 +2100,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self._assert_function_payload(client, source, rows)
         self.create_snapshot(client, snapshot, source, db_name=db_name)
         uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
-        expected_outputs = self._read_function_outputs(
-            client, source, family, source_fields, snapshot_function_reader, uri=uri
-        )
+        expected_outputs = self._read_function_outputs(client, source, family)
         assert set(expected_outputs) == {row["id"] for row in rows}
         definitions = self._definitions(client, target)
 
@@ -2083,9 +2113,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 self.release_collection(client, target)
                 self.load_collection(client, target)
             self._assert_function_payload(client, target, rows)
-            actual_outputs = self._read_function_outputs(
-                client, target, family, target_fields, snapshot_function_reader
-            )
+            actual_outputs = self._read_function_outputs(client, target, family)
             assert actual_outputs == expected_outputs
             self._assert_function_search(client, target, family, rows, expected_outputs)
         self._assert_function_search(client, source, family, rows, expected_outputs)
@@ -2097,7 +2125,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self,
         snapshot_resources,
         tei_endpoint,
-        snapshot_function_reader,
         family,
         input_type,
         db_name,
@@ -2121,7 +2148,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.flush(client, target)
         self.load_collection(client, target)
         self._assert_function_payload(client, target, sentinel)
-        sentinel_output = self._read_function_outputs(client, target, family, target_fields, snapshot_function_reader)
+        sentinel_output = self._read_function_outputs(client, target, family)
         assert set(sentinel_output) == {-1}
         self.create_snapshot(client, snapshot, source, db_name=db_name)
         uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
@@ -2135,10 +2162,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 self.release_collection(client, target)
                 self.load_collection(client, target)
             self._assert_function_payload(client, target, sentinel)
-            assert (
-                self._read_function_outputs(client, target, family, target_fields, snapshot_function_reader)
-                == sentinel_output
-            )
+            assert self._read_function_outputs(client, target, family) == sentinel_output
         assert self._definitions(client, target) == definitions
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -2305,7 +2329,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         """
         target: SI-FN-17 V3, rewritten data/LOB/index ownership and target definitions survive deleting the bundle
         method: 1. export indexed TEXT source 2. Import to preindexed/unindexed targets 3. delete bundle; reload
-        expected: two Completed/4096 jobs; target HNSW/mmap retained; actual target-owned artifacts and exact values
+        expected: two Completed/4096 jobs; target IVF_FLAT/HNSW and mmap retained; target-owned artifacts and exact values
         """
         client, source, targets, snapshot, store, bucket, prefix, capture = snapshot_ownership_resources
         settings = ownership_runtime_config()
@@ -2314,18 +2338,23 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
         api_key = cf.param_info.param_token
 
-        # Step 1: Source HNSW differs from the two target definitions; T2 really starts unindexed.
+        # Step 1: Prebuild an incompatible target index and leave the other target unindexed.
+        source_index = ("source_hnsw", "HNSW", {"M": 8, "efConstruction": 64})
+        target_indexes = {
+            "preindexed": ("target_ivf", "IVF_FLAT", {"nlist": 16}),
+            "unindexed": ("target_hnsw", "HNSW", {"M": 16, "efConstruction": 128}),
+        }
         fields = self._create_owned_snapshot_collection(client, source, mmap=False)
-        self._create_owned_hnsw(client, source, "source_hnsw", 8, 64)
+        self._create_owned_index(client, source, *source_index)
         initial = {}
         for scenario, target in targets.items():
             assert self._create_owned_snapshot_collection(client, target, mmap=True) == fields
             if scenario == "preindexed":
-                self._create_owned_hnsw(client, target, "target_hnsw", 16, 128)
+                self._create_owned_index(client, target, *target_indexes[scenario])
             initial[target] = self._definitions(client, target)
             assert str(initial[target]["collection"]["properties"]["mmap.enabled"]).lower() == "true"
             if scenario == "preindexed":
-                assert_hnsw_definition(initial[target], "target_hnsw", 16, 128, mmap=True)
+                assert_owned_index_definition(initial[target], *target_indexes[scenario], mmap=True)
             else:
                 assert initial[target]["indexes"] == {}
         for start in range(0, len(rows), 128):
@@ -2336,10 +2365,10 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.load_collection(client, source)
         self._assert_owned_snapshot_rows(client, source, rows)
         source_definitions = self._definitions(client, source)
-        assert_hnsw_definition(source_definitions, "source_hnsw", 8, 64, mmap=False)
+        assert_owned_index_definition(source_definitions, *source_index, mmap=False)
 
         # Step 2: Capture real source data/LOB/HNSW evidence, then export exactly one private bundle.
-        source_uri, source_evidence = capture(source, snapshot, "source_hnsw", 8, 64, minimum)
+        source_uri, source_evidence = capture(source, snapshot, *source_index, minimum_rows=minimum)
         source_lobs = inspect_snapshot_lob_inventory(store, bucket, source_uri, fields)
         log.info(f"SI-FN-17 source registered LOB objects={source_lobs}")
         source_files = [
@@ -2360,10 +2389,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             uri,
             source_definitions["collection"]["collection_id"],
             fields["vec"]["field_id"],
-            "source_hnsw",
-            8,
-            64,
-            minimum,
+            *source_index,
+            minimum_rows=minimum,
             layout="self_contained",
         )
         bundle = owned_bundle_fingerprints(store, bucket, prefix)
@@ -2391,17 +2418,25 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert self._definitions(client, target) == initial[target]
             if scenario == "unindexed":
                 assert self.list_indexes(client, target)[0] == []
-                self._create_owned_hnsw(client, target, "target_hnsw", 16, 128)
-            assert self.wait_for_index_ready(client, target, "target_hnsw", timeout=300)
+                self._create_owned_index(client, target, *target_indexes[scenario])
+            assert self.wait_for_index_ready(client, target, target_indexes[scenario][0], timeout=300)
             final_definitions[target] = self._definitions(client, target)
             assert final_definitions[target]["collection"] == initial[target]["collection"]
             assert final_definitions[target]["partitions"] == initial[target]["partitions"]
-            assert_hnsw_definition(final_definitions[target], "target_hnsw", 16, 128, mmap=True)
+            assert_owned_index_definition(final_definitions[target], *target_indexes[scenario], mmap=True)
             self.load_collection(client, target)
             self._assert_owned_snapshot_rows(client, target, rows)
-            self._assert_owned_snapshot_search(client, target, rows)
-            target_uri, evidence = capture(target, snapshot + "_" + scenario, "target_hnsw", 16, 128, minimum)
+            target_uri, evidence = capture(
+                target, snapshot + "_" + scenario, *target_indexes[scenario], minimum_rows=minimum
+            )
+            self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], evidence)
             target_evidence[target] = evidence
+            if scenario == "preindexed":
+                source_index_files = {source_fingerprints[key] for key in source_evidence["index_files"]}
+                target_index_files = set(snapshot_file_fingerprints(store, bucket, evidence["index_files"]).values())
+                assert target_index_files - source_index_files, (
+                    "Every target IVF_FLAT index file matches a source HNSW file"
+                )
             target_lobs = inspect_snapshot_lob_inventory(store, bucket, target_uri, fields)
             log.info(f"SI-FN-17 {scenario} registered LOB objects={target_lobs}")
             assert set(evidence["segment_ids"]).isdisjoint(source_evidence["segment_ids"])
@@ -2419,13 +2454,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert not list(store.list_objects(bucket, prefix=prefix, recursive=True))
 
         # Step 5: Reload without that bundle and repeat complete values/search/definition checks.
-        for target in targets.values():
+        for scenario, target in targets.items():
             self.release_collection(client, target)
             assert self.get_load_state(client, target)[0]["state"].name == "NotLoad"
             self.load_collection(client, target)
             assert self.get_load_state(client, target)[0]["state"].name == "Loaded"
             self._assert_owned_snapshot_rows(client, target, rows)
-            self._assert_owned_snapshot_search(client, target, rows)
+            self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], target_evidence[target])
             assert self._definitions(client, target) == final_definitions[target]
         assert self._definitions(client, source) == source_definitions
         assert snapshot_file_fingerprints(store, bucket, source_files) == source_fingerprints
@@ -2441,8 +2476,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
     ):
         """
         target: SI-FN-18, commit/abort normal and fully deleted Referenced snapshots into a nonempty target
-        method: 1. prove source fixture 2. auto/explicit commit or abort 3. repeat/reject actions 4. reload and reuse
-        expected: committed normal129 rows; zero-row/aborted1 sentinel; three followups17 rows; terminal states stable
+        method: write to the target while a normal import is Uncommitted, then commit or abort, reload and reuse
+        expected: target writes survive either outcome and reload; only committed snapshot rows become visible
         """
         client, source, target, snapshot, next_source, next_snapshot = snapshot_lifecycle_resources
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
@@ -2496,6 +2531,11 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         }
         terminal = "Failed" if action == "abort" else "Completed"
         if action != "auto":
+            if source_case == "normal":
+                updated, inserted = self._snapshot_lifecycle_rows([sentinel["id"], 10001], "during_import")
+                assert self.upsert(client, target, [deepcopy(updated)])[0]["upsert_count"] == 1
+                assert self.insert(client, target, [deepcopy(inserted)])[0]["insert_count"] == 1
+                expected.update({updated["id"]: updated, inserted["id"]: inserted})
             self._assert_rows(client, target, expected)
             self._assert_lifecycle_search(client, target, expected)
             operation = commit_import if action == "commit" else abort_import
@@ -2817,7 +2857,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         owned_snapshots = []
         assert not list(store.list_objects(bucket, prefix=prefix, recursive=True))
 
-        def capture(name, snap, index_name, m, ef_construction, minimum):
+        def capture(name, snap, index_name, index_type, index_params, *, minimum_rows):
             deadline = time.monotonic() + 120
             owned_snapshots.append((name, snap))
             fields = {f["name"]: f for f in self.describe_collection(client, name)[0]["fields"]}
@@ -2833,9 +2873,9 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                         collection_id,
                         fields["vec"]["field_id"],
                         index_name,
-                        m,
-                        ef_construction,
-                        minimum,
+                        index_type,
+                        index_params,
+                        minimum_rows=minimum_rows,
                     )
                     return uri, evidence
                 except IndexEvidencePending:
@@ -2875,14 +2915,14 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.alter_collection_properties(client, name, {"mmap.enabled": mmap})
         return {f["name"]: f for f in self.describe_collection(client, name)[0]["fields"]}
 
-    def _create_owned_hnsw(self, client, name, index_name, m, ef_construction):
+    def _create_owned_index(self, client, name, index_name, index_type, index_params):
         indexes = self.prepare_index_params(client)[0]
         indexes.add_index(
             field_name="vec",
             index_name=index_name,
-            index_type="HNSW",
+            index_type=index_type,
             metric_type="L2",
-            params={"M": m, "efConstruction": ef_construction},
+            params=index_params,
         )
         self.create_index(client, name, indexes, timeout=300)
 
@@ -2921,7 +2961,18 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     assert row[field] == truth[field], (name, row["id"], field)
                     assert len(row[field].encode("utf-8")) == len(truth[field].encode("utf-8"))
 
-    def _assert_owned_snapshot_search(self, client, name, rows):
+    def _assert_owned_snapshot_search(self, client, name, rows, index, evidence):
+        index_name, index_type, index_params = index
+        indexed = set(evidence["indexed_segments"])
+        loaded = [segment for segment in client.list_loaded_segments(name, timeout=30) if segment.segment_id in indexed]
+        assert {segment.segment_id for segment in loaded} == indexed, loaded
+        # QueryView reports the built index type in index_name. The legacy path can report the user name.
+        assert all(
+            segment.index_id == evidence["index_id"] and segment.index_name in (index_name, index_type)
+            for segment in loaded
+        ), loaded
+        exact = index_type == "IVF_FLAT"
+        search_params = {"nprobe": index_params["nlist"]} if exact else {"ef": 128}
         queries = [rows[pk]["vec"] for pk in (0, 2048, 4095)]
         results = self.search(
             client,
@@ -2930,53 +2981,11 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             anns_field="vec",
             limit=5,
             output_fields=["marker"],
-            search_params={"metric_type": "L2", "params": {"ef": 128}},
+            search_params={"metric_type": "L2", "params": search_params},
             consistency_level="Strong",
             timeout=60,
         )[0]
-        assert_owned_hnsw_search(results, queries, rows)
-
-    @pytest.fixture
-    def snapshot_function_reader(self, snapshot_resources, minio_host, minio_bucket, tmp_path, db_name):
-        client, _, _, _ = snapshot_resources
-        cfg = get_minio_config(minio_host, minio_bucket)
-        store, bucket = new_minio_client(cfg), cfg["bucket"]
-        owned = []
-
-        def read(name, fields, uri=None, layout="referenced"):
-            if uri is None:
-                # Capture the current target again after reload, rather than reread an old snapshot.
-                self.flush(client, name)
-                snap = f"fn14_oracle_{uuid4().hex}"
-                owned.append((name, snap))
-                self.create_snapshot(client, snap, name, db_name=db_name)
-                uri = self.describe_snapshot(client, snap, name, db_name=db_name)[0].s3_location
-            _, rows, _ = read_snapshot_partition_rows(
-                store,
-                bucket,
-                uri,
-                {
-                    "id": fields["id"]["field_id"],
-                    "vector": fields["vec"]["field_id"],
-                    "output": fields["output"]["field_id"],
-                },
-                tmp_path,
-                layout=layout,
-                case_id="SI-FN-14",
-            )
-            assert len(rows) == len({row["id"] for row in rows}), "Duplicate physical PKs"
-            return {row["id"]: normalize_output("bm25", row["output"]) for row in rows}
-
-        try:
-            yield read
-        finally:
-            if not self._retain_import_resources:
-                for name, snap in reversed(owned):
-                    if (
-                        self.has_collection(client, name)[0]
-                        and snap in self.list_snapshots(client, name, db_name=db_name)[0]
-                    ):
-                        self.drop_snapshot(client, snap, name, db_name=db_name)
+        assert_owned_index_search(results, queries, rows, required_hits=5 if exact else 4)
 
     def _create_function_collection(self, client, name, family, input_type, tei_endpoint, with_output=True):
         schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
@@ -3051,42 +3060,42 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert row["doc"] == original["doc"] and row["marker"] == original["marker"]
             np.testing.assert_array_equal(np.asarray(row["vec"], dtype=np.float32), original["vec"])
 
-    def _read_function_outputs(self, client, name, family, fields, reader, uri=None, layout="referenced"):
-        if family == "bm25":
-            return reader(name, fields, uri=uri, layout=layout)
+    def _read_function_outputs(self, client, name, family):
         rows = self.query(client, name, filter="", output_fields=["id", "output"], limit=100)[0]
         assert len(rows) == len({row["id"] for row in rows}), "Duplicate query PKs"
         return {row["id"]: normalize_output(family, row["output"]) for row in rows}
 
     def _assert_function_search(self, client, name, family, rows, outputs):
-        if family in ("bm25", "minhash"):
-            data = [rows[0]["doc"]]
-            metric = "BM25" if family == "bm25" else "MHJACCARD"
-            params = {}
+        query_row = rows[0]
+        query_pk = query_row["id"]
+        limit = 5
+        if family == "minhash":
+            data, metric = [query_row["doc"]], "MHJACCARD"
         else:
-            vector = outputs[rows[0]["id"]]
-            data = [list(vector)]
-            metric = "L2"
-            params = {}
+            data, metric = [list(outputs[query_pk])], "L2"
         results = self.search(
             client,
             name,
             data=data,
             anns_field="output",
-            limit=5,
-            search_params={"metric_type": metric, "params": params},
+            limit=limit,
+            search_params={"metric_type": metric, "params": {}},
             output_fields=["id", "marker"],
         )[0]
         assert len(results) == 1
         hits = results[0]
-        assert (1 <= len(hits) <= 5) if family == "minhash" else len(hits) == 5
+        assert (1 <= len(hits) <= limit) if family == "minhash" else len(hits) == limit
         ids = [hit["id"] for hit in hits]
         expected = {row["id"]: row for row in rows}
         assert len(ids) == len(set(ids)) and set(ids) <= set(expected)
         distances = [hit["distance"] for hit in hits]
         assert all(np.isfinite(distance) for distance in distances)
-        assert distances == sorted(distances, reverse=metric in ("BM25", "MHJACCARD"))
-        if family == "embedding_float":
+        assert distances == sorted(distances, reverse=metric == "MHJACCARD")
+        if family == "minhash":
+            scores_by_pk = dict(zip(ids, distances))
+            assert scores_by_pk.get(query_pk) == pytest.approx(1.0), hits
+        else:
+            assert family == "embedding_float"
             assert set(outputs) == set(expected)
             query = np.asarray(data[0], dtype=np.float64)
             exact_distances = {
@@ -3829,6 +3838,16 @@ MAPPING_CREATE_FAILURES = {
 }
 
 
+ER03_SOURCE_FAILURES = {
+    "unknown_layout": ("create", r"unsupported snapshot layout: 99\b"),
+    "invalid_format": ("create", r"invalid snapshot format version: -1\b"),
+    "missing_schema": ("create", r"snapshot source schema is missing"),
+    "no_data": ("job", r"snapshot contains no data segments"),
+    "empty_snapshot": ("job", r"snapshot contains no data segments"),
+    "l0_only": ("job", r"snapshot contains no data segments"),
+}
+
+
 class TestSnapshotImportErrors(SnapshotBatchBase):
     @staticmethod
     def _source(batch, partitions=()):
@@ -4060,9 +4079,7 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         batch.assert_rows(source, rows)
 
     @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize(
-        "variant", ["unknown_layout", "invalid_format", "missing_schema", "no_data", "empty_snapshot", "l0_only"]
-    )
+    @pytest.mark.parametrize("variant", ER03_SOURCE_FAILURES)
     def test_batch_er03_unsupported_source(self, batch, variant):
         """
         target: SI-ER-03, invalid metadata and empty snapshot differ from deleted real data
@@ -4116,13 +4133,7 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
             target,
             uri,
             label="SI-ER-03/" + variant,
-            reason=["layout"]
-            if variant == "unknown_layout"
-            else ["version", "format"]
-            if variant == "invalid_format"
-            else ["schema"]
-            if variant == "missing_schema"
-            else ["segment", "empty", "data", "manifest"],
+            failure=ER03_SOURCE_FAILURES[variant],
         )
         self._unchanged(batch, target, before)
         batch.assert_rows(source, plain_rows(range(8, 32) if variant == "l0_only" else range(32)))
@@ -4373,7 +4384,7 @@ class TestSnapshotImportMutations(SnapshotBatchBase):
     def test_batch_fn26_mutations_and_compaction(self, batch):
         """
         target: SI-FN-26, imported rows remain mutable through real compaction
-        method: 1. Import 128+sentinel 2. delete/upsert/insert 3. confirm compaction output 4. reload
+        method: 1. Import 128+sentinel 2. delete/upsert/insert 3. verify compaction replaces loaded segments 4. reload
         expected: successful compaction of an imported segment; 129 exact rows after reload
         """
         source = batch.create("source")
@@ -4399,6 +4410,8 @@ class TestSnapshotImportMutations(SnapshotBatchBase):
         batch.client.flush(target)
         expected = plain_rows([-1]) + updates + plain_rows(range(32, 144))
         batch.assert_rows(target, expected)
+        loaded_before = {segment.segment_id for segment in batch.client.list_loaded_segments(target, timeout=30)}
+        assert imported_ids <= loaded_before, (imported_ids, loaded_before)
         compact_id = batch.client.compact(target, timeout=30)
         assert compact_id > 0, f"No compaction tasks scheduled for {target}: {compact_id}"
         self.wait_for_compaction_ready(batch.client, compact_id, timeout=600)
@@ -4409,7 +4422,30 @@ class TestSnapshotImportMutations(SnapshotBatchBase):
             if imported_ids.intersection(plan.sources) and plan.target > 0 and plan.target not in plan.sources
         ]
         assert imported_outputs, f"No compaction output for imported segments {imported_ids}: {plans}"
-        batch.record("compaction", compact_id=compact_id, imported_ids=sorted(imported_ids), plans=imported_outputs)
+        consumed_ids = {source for plan in imported_outputs for source in plan["sources"]}
+        output_ids = {plan["target"] for plan in imported_outputs} - consumed_ids
+        assert output_ids, imported_outputs
+        deadline = time.monotonic() + 300
+        loaded_after = set()
+        while time.monotonic() < deadline:
+            loaded_after = {segment.segment_id for segment in batch.client.list_loaded_segments(target, timeout=30)}
+            if output_ids <= loaded_after and loaded_after.isdisjoint(consumed_ids):
+                break
+            time.sleep(2)
+        else:
+            pytest.fail(
+                f"Compaction {compact_id} did not switch loaded segments: "
+                f"expected output={output_ids}, retired inputs={consumed_ids}, "
+                f"loaded before={loaded_before}, loaded after={loaded_after}"
+            )
+        batch.record(
+            "compaction",
+            compact_id=compact_id,
+            imported_ids=sorted(imported_ids),
+            plans=imported_outputs,
+            loaded_before=sorted(loaded_before),
+            loaded_after=sorted(loaded_after),
+        )
         batch.reload_assert(target, expected)
         assert (
             batch.client.query(target, filter="id in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", output_fields=["id"])
@@ -4777,7 +4813,11 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
         rows = plain_rows(range(32))
         for row in rows:
             row["required"] = vector_value(dtype, row["id"])
-            row["optional"] = None if row["id"] % 4 == 0 else vector_value(dtype, row["id"])
+            # Offset the optional field by one four-row group to preserve zero and boundary vectors.
+            row["optional"] = None if row["id"] % 4 == 0 else vector_value(dtype, (row["id"] + 4) % len(rows))
+        assert any(
+            row["optional"] is not None and not np.array_equal(row["required"], row["optional"]) for row in rows
+        ), dtype
         truth = {row["id"]: deepcopy(row) for row in rows}
         batch.client.insert(source, deepcopy(rows))
         batch.client.flush(source)
