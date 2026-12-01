@@ -88,6 +88,10 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	}
 	defer o.lifetime.Done()
 
+	if opt.Channel.AccessMode == types.AccessModeRO && opt.Channel.WALReplicaID != 0 {
+		return o.openReadReplica(ctx, opt.Channel)
+	}
+
 	// Determine which walName to use
 	walName, err := o.determineWALName(ctx, opt)
 	if err != nil {
@@ -117,7 +121,7 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	case types.AccessModeRW:
 		wal, err = o.openWriter(ctx, l, opt, nil, nil, nil)
 	case types.AccessModeRO:
-		wal, err = o.openReadReplica(ctx, o.replicaReadBackend(l))
+		wal, err = o.openROWAL(o.replicaReadBackend(l))
 	default:
 		panic("unknown access mode")
 	}
@@ -430,25 +434,25 @@ func (o *openerAdaptorImpl) replicaReadBackend(l walimpls.WALImpls) walimpls.WAL
 	return autowalimpls.New(l, o.backendOpener(l.Channel()))
 }
 
-// openReadReplica starts one ordered reader from the checkpoint's physical anchor.
-func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALImpls) (wal.WAL, error) {
-	if l.Channel().WALReplicaID == 0 {
-		return o.openROWAL(l)
-	}
-	stored, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, l.Channel().Name)
+// openReadReplica uses the same durable checkpoint to select the backend and start the scanner.
+func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.PChannelInfo) (wal.WAL, error) {
+	stored, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, channel.Name)
 	if err != nil {
-		l.Close()
 		return nil, err
 	}
+	// The previous writer may have crashed before creating the physical log.
 	if stored == nil || stored.RecoveryMagic == utility.RecoveryMagicStreamingInitialized {
-		l.Close()
 		return nil, errors.Mark(merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint"), wal.ErrReplicaCheckpointNotReady)
 	}
 	if stored.RecoveryMagic != utility.RecoveryMagicRecoveryStorageV2 {
-		l.Close()
 		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", stored.RecoveryMagic)
 	}
-	r, err := o.startReadReplica(ctx, l, utility.NewWALCheckpointFromProto(stored))
+	cp := utility.NewWALCheckpointFromProto(stored)
+	l, err := o.backendOpener(channel)(ctx, cp.MessageID.WALName(), types.AccessModeRO)
+	if err != nil {
+		return nil, err
+	}
+	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp)
 	if err != nil {
 		return nil, err
 	}

@@ -97,6 +97,8 @@ For each grant B tracks A's NodeID and original lease along with its confirmed T
 
 Without confirmed Seal, B starts `streaming.walBalancer.nodeLostGracePeriod` once when it confirms loss of the original lease. Wait only before opening the write backend and claiming the checkpoint term. If staging outlasts the grace period, proceed immediately to the grant check and activation. Initializing or migrating a checkpoint to format 2 still requires write authority. A cold successor that never identified a predecessor registration opens directly in the first term. In later terms it conservatively starts grace when it first confirms there is no RW advertisement. Both paths recheck the grant and visible writer before activation, even with zero grace.
 
+A cold replica reads the checkpoint before opening a physical WAL. With a format 2 checkpoint it opens the backend named by the MessageID and starts the scanner at that same position. If the checkpoint is absent or still at format 1, an RO waits for the writer to publish it. A successor holding the writer grant can initialize or migrate it after the activation checks above. Catalog errors, unsupported formats and physical open failures propagate to reconciliation.
+
 ### Concurrent AlterWAL and promotion
 
 The RO opens its logical scanner at the physical position in the durable checkpoint. On an AlterWAL record on the old backend, it continues from the target position in that record and remembers the latest switch TimeTick and target MessageID. This anchor can select the candidate writer even after the buffer releases the switch record at a later checkpoint. The replica watch needs no backend-switch event.
