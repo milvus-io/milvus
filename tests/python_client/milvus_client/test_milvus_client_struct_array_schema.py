@@ -48,6 +48,7 @@ from pymilvus.exceptions import MilvusException
 from pymilvus.grpc_gen import milvus_pb2, schema_pb2
 from utils.util_log import test_log as log
 
+
 class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
     @staticmethod
     def _nested_wire(client, name):
