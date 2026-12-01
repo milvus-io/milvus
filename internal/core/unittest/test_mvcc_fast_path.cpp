@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 
+#include "common/LazyBitmap.h"
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
@@ -132,11 +133,15 @@ TEST_F(MvccFastPathTest, Level1_SealedNoDeletes_SkipFilter) {
 
     // Verify output bitmap is all zeros (no rows filtered out)
     ASSERT_NE(result.output, nullptr);
-    auto col = std::static_pointer_cast<ColumnVector>(result.output->child(0));
+    auto col = TryGetLazyBitmapVector(result.output);
     ASSERT_NE(col, nullptr);
-    TargetBitmapView view(col->GetRawData(), col->size());
-    EXPECT_EQ(view.count(), 0)
+    auto& mask = col->bitmap();
+    EXPECT_EQ(mask.size(), N_);
+    EXPECT_FALSE(mask.IsMaterialized())
+        << "Level 1: no delete record, bitmap storage should not be allocated";
+    EXPECT_EQ(mask.count(), 0)
         << "Level 1: bitmap should be all zeros (no filtering)";
+    EXPECT_FALSE(mask.IsMaterialized()) << "count() must not allocate";
 }
 
 // ---------------------------------------------------------------------------
@@ -154,10 +159,11 @@ TEST_F(MvccFastPathTest, Level2_SealedWithDeletes_DeleteMaskOnly) {
 
     // Verify output bitmap has some bits set (deleted rows marked)
     ASSERT_NE(result.output, nullptr);
-    auto col = std::static_pointer_cast<ColumnVector>(result.output->child(0));
+    auto col = TryGetLazyBitmapVector(result.output);
     ASSERT_NE(col, nullptr);
-    TargetBitmapView view(col->GetRawData(), col->size());
-    EXPECT_GT(view.count(), 0)
+    EXPECT_TRUE(col->bitmap().IsMaterialized())
+        << "Level 2: delete records exist, bitmap must be real";
+    EXPECT_GT(col->bitmap().count(), 0)
         << "Level 2: bitmap should have deleted rows marked";
 }
 
@@ -290,10 +296,9 @@ TEST_F(MvccFastPathTest, Level1_NoCachePollution_SequentialQueries) {
     // First query – Level 1
     auto result1 = RunMvccPlan(segment.get());
     ASSERT_TRUE(result1.all_rows_visible);
-    auto col1 =
-        std::static_pointer_cast<ColumnVector>(result1.output->child(0));
+    auto col1 = TryGetLazyBitmapVector(result1.output);
     ASSERT_NE(col1, nullptr);
-    TargetBitmapView view1(col1->GetRawData(), col1->size());
+    TargetBitmapView view1 = col1->bitmap().Materialize();
     EXPECT_EQ(view1.count(), 0);
 
     // Simulate downstream mutation (ElementFilterBitsNode does doc_bitset.flip)
@@ -303,10 +308,9 @@ TEST_F(MvccFastPathTest, Level1_NoCachePollution_SequentialQueries) {
     // Second query on the same thread – must NOT see the flipped bits
     auto result2 = RunMvccPlan(segment.get());
     ASSERT_TRUE(result2.all_rows_visible);
-    auto col2 =
-        std::static_pointer_cast<ColumnVector>(result2.output->child(0));
+    auto col2 = TryGetLazyBitmapVector(result2.output);
     ASSERT_NE(col2, nullptr);
-    TargetBitmapView view2(col2->GetRawData(), col2->size());
+    TargetBitmapView view2 = col2->bitmap().Materialize();
     EXPECT_EQ(view2.count(), 0)
         << "Second query must return clean bitmap, not polluted cache";
 }

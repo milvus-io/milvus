@@ -38,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/LazyBitmap.h"
 #include "common/Common.h"
 #include "common/Array.h"
 #include "common/Consts.h"
@@ -4698,14 +4699,11 @@ TEST_F(MatchExprTest, WholeFilterCacheDistinguishesInnerPredicates) {
                     auto fragment = plan::PlanFragment(plans[i]);
                     auto result = query::ExecPlanNodeVisitor::ExecuteTask(
                         fragment, context);
-                    auto column = std::dynamic_pointer_cast<ColumnVector>(
-                        result->childrens()[0]);
-                    ASSERT_NE(column, nullptr);
-                    BitsetTypeView excluded(column->GetRawData(),
-                                            column->size());
+                    auto mask_vector = TryGetLazyBitmapVector(result);
+                    ASSERT_NE(mask_vector, nullptr);
                     const bool matches =
                         type == expr::MatchType::MatchMost ? i == 1 : i == 0;
-                    EXPECT_EQ(excluded.count(), matches ? 0 : N_);
+                    EXPECT_EQ(mask_vector->bitmap().count(), matches ? 0 : N_);
                 }
             }
             EXPECT_EQ(cache.GetEntryCount(), 2);
@@ -4739,10 +4737,10 @@ TEST_F(MatchExprTest, SkippedAndRowDomainLegacyIndexFallsBackToRawData) {
         context->set_read_snapshot(sealed->CaptureReadSnapshot());
         auto result =
             query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
-        auto col =
-            std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
-        ASSERT_NE(col, nullptr);
-        BitsetTypeView excluded(col->GetRawData(), col->size());
+        auto mask_vector = TryGetLazyBitmapVector(result);
+        ASSERT_NE(mask_vector, nullptr);
+        // The bits are read row by row below, so take the storage.
+        auto excluded = mask_vector->bitmap().Materialize();
         ASSERT_EQ(excluded.size(), N_);
         for (size_t row = 0; row < N_; ++row) {
             bool expected_hit = false;

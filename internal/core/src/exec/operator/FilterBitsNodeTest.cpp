@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/LazyBitmap.h"
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
@@ -259,11 +260,9 @@ class FilterBitsTraceTest : public testing::Test {
         auto output = node.GetOutput();
         EXPECT_NE(output, nullptr);
         if (output != nullptr) {
-            auto column =
-                std::static_pointer_cast<ColumnVector>(output->child(0));
-            EXPECT_EQ(ToVector(TargetBitmapView(column->GetRawData(),
-                                                column->size())),
-                      expected);
+            EXPECT_EQ(
+                ToVector(GetLazyBitmapVector(output)->bitmap().Materialize()),
+                expected);
         }
         if (expected_materialization >= 0) {
             EXPECT_EQ(ExprResCacheManager::Instance().GetMaterializationBytes(),

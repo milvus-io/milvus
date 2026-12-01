@@ -59,6 +59,7 @@
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/TieredStorageConfig.h"
+#include "common/LazyBitmap.h"
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/JsonCastType.h"
@@ -2525,10 +2526,7 @@ TEST_P(TestLazyManifest, LazyManifestReopenInvalidatesExpressionCache) {
             auto fragment = plan::PlanFragment(filter);
             auto result =
                 query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
-            auto column =
-                std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
-            return TargetBitmapView(column->GetRawData(), column->size())
-                .count();
+            return GetLazyBitmapVector(result)->bitmap().count();
         };
         // DataGen marks only even rows valid. Of values 0..63, only the
         // 16 even values above 31 match, leaving 48 excluded rows.
@@ -3819,9 +3817,9 @@ TEST_P(TestChunkSegmentStorageV2,
         query::ExecPlanNodeVisitor::ExecuteTask(plan_fragment, query_context);
     ASSERT_NE(row, nullptr);
     ASSERT_EQ(row->childrens().size(), 1);
-    auto col_vec = std::dynamic_pointer_cast<ColumnVector>(row->childrens()[0]);
-    ASSERT_NE(col_vec, nullptr);
-    BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+    auto mask_vec = TryGetLazyBitmapVector(row);
+    ASSERT_NE(mask_vec, nullptr);
+    BitsetTypeView view = mask_vec->bitmap().Materialize();
     BitsetType final(view);
     final.flip();
     ASSERT_EQ(RowCount() - threshold.int64_val(), final.count());
@@ -4457,8 +4455,8 @@ RunWithStorageUsage(const std::shared_ptr<milvus::plan::PlanNode>& plan,
 
     auto row = milvus::query::ExecPlanNodeVisitor::ExecuteTask(fragment,
                                                                query_context);
-    auto column = milvus::query::GetColumnVectorForTest(row->childrens()[0]);
-    BitsetType selected{BitsetTypeView(column->GetRawData(), column->size())};
+    BitsetType selected{BitsetTypeView(
+        milvus::GetLazyBitmapVector(row)->bitmap().Materialize())};
     selected.flip();
     return {static_cast<int64_t>(selected.count()),
             op_context.storage_usage.scanned_total_bytes.load()};

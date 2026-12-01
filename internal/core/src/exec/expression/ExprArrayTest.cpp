@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/LazyBitmap.h"
 #include "bitset/bitset.h"
 #include "common/Array.h"
 #include "common/Consts.h"
@@ -340,9 +341,8 @@ ExecuteQueryExprWithBatchSize(std::shared_ptr<plan::FilterBitsNode> filter_plan,
     AssertInfo(
         row->childrens().size() == 1,
         "query expr operator's result vector's children size not equal one");
-    auto col_vec = milvus::query::GetColumnVectorForTest(row->childrens()[0]);
-    AssertInfo(col_vec != nullptr, "failed to cast to ColumnVector");
-    BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+    BitsetTypeView view =
+        milvus::GetLazyBitmapVector(row)->bitmap().Materialize();
     BitsetType query_view(view);
     query_view.flip();
     return query_view;

@@ -39,6 +39,7 @@
 #include "common/ChunkWriter.h"
 #include "common/FieldData.h"
 #include "common/Json.h"
+#include "common/LazyBitmap.h"
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
@@ -1207,11 +1208,11 @@ TEST(JsonStatsLazyInitializationTest, FilterEvaluatesWhileProjectionIsLoading) {
 
     ASSERT_EQ(before_release, std::future_status::ready);
     ASSERT_NE(rows, nullptr);
-    auto excluded = std::dynamic_pointer_cast<ColumnVector>(rows->child(0));
+    // The filter hands on exclusion bits only; validity is not part of it.
+    auto excluded = TryGetLazyBitmapVector(rows);
     ASSERT_NE(excluded, nullptr);
-    ASSERT_EQ(excluded->size(), 3);
-    EXPECT_TRUE(TargetBitmapView(excluded->GetRawData(), 3).all());
-    EXPECT_TRUE(TargetBitmapView(excluded->GetValidRawData(), 3).all());
+    ASSERT_EQ(excluded->bitmap().size(), 3);
+    EXPECT_TRUE(excluded->bitmap().all());
     EXPECT_TRUE(JsonStatsProjectionTestAccessor::FirstCellLoaded(*stats, kind));
 }
 

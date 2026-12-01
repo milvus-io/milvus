@@ -90,10 +90,9 @@ class PhyElementFilterBitsNode : public Operator {
  private:
     friend class ElementFilterBitsNodeCandidateTest;
 
-    std::pair<TargetBitmap, TargetBitmap>
+    TargetBitmap
     EvaluateElementExpression(
         const TargetBitmapView& doc_bitset,
-        const TargetBitmapView& doc_bitset_valid,
         const IStructElementOffsets* struct_element_offsets);
 
     std::unique_ptr<ExprSet> element_exprs_;

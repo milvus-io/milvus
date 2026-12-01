@@ -17,6 +17,7 @@
 
 #include "SimpleNumericAggregate.h"
 #include "common/EasyAssert.h"
+#include "common/LazyBitmap.h"
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
@@ -96,6 +97,12 @@ class CountAggregate : public SimpleNumericAggregate<bool, int64_t, int64_t> {
                    fmt::format("input column count for count aggregation "
                                "must be exactly one for now, but got:{}",
                                input.size()));
+        if (auto mask_vector =
+                std::dynamic_pointer_cast<LazyBitmapVector>(input[0])) {
+            const auto& mask = mask_vector->bitmap();
+            addToGroup(group, mask.size() - mask.count());
+            return;
+        }
         const auto& column = std::dynamic_pointer_cast<ColumnVector>(input[0]);
         AssertInfo(column != nullptr,
                    "input[0] must be ColumnVector for count aggregation");

@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "common/LazyBitmap.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -65,11 +66,7 @@ ExecPlanNodeVisitor::ExecuteTask(
         auto result = task->Next();
         if (!result) {
             if (ret && !ret->childrens().empty()) {
-                auto first_column =
-                    std::dynamic_pointer_cast<ColumnVector>(ret->child(0));
-                AssertInfo(first_column,
-                           "first column must be a column vector");
-                if (first_column->IsBitmap()) {
+                if (TryGetLazyBitmapVector(ret) != nullptr) {
                     if (query_context->bitset_is_element_level()) {
                         Assert(processed_num ==
                                query_context->get_active_element_count());
@@ -340,13 +337,9 @@ ExecPlanNodeVisitor::setupRetrieveResult(
     }
     AssertInfo(!result->childrens().empty(),
                "Result row vector must have at least one column");
-    auto first_column =
-        std::dynamic_pointer_cast<ColumnVector>(result->child(0));
-    AssertInfo(first_column,
-               "children inside row vector must be of column vector for now");
-    tmp_retrieve_result.total_data_cnt_ = first_column->size();
-    if (first_column->IsBitmap()) {
-        BitsetTypeView view(first_column->GetRawData(), first_column->size());
+    tmp_retrieve_result.total_data_cnt_ = result->child(0)->size();
+    if (auto mask_vector = TryGetLazyBitmapVector(result)) {
+        auto& mask = mask_vector->bitmap();
         if (query_context->bitset_is_element_level()) {
             // Element-level query: bitset is element-level, need to convert to (doc_id, element_index)
             tmp_retrieve_result.element_level_ = true;
@@ -354,6 +347,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                 "Element Level Find", tracer::GetRootSpan(), true);
             auto struct_element_offsets =
                 query_context->get_struct_element_offsets();
+            BitsetTypeView view = mask.Materialize();
             auto [doc_offsets, element_indices, has_more] =
                 segment->find_first_n_element(retrieve_candidate_budget_
                                                   ? segcore::Unlimited
@@ -370,7 +364,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             if (retrieve_candidate_budget_) {
                 // Candidate extraction stays complete; Grep applies its soft
                 // scan threshold after optional index filtering.
-                const auto reserved_rows = view.size() - view.count();
+                const auto reserved_rows = mask.size() - mask.count();
                 limit = segcore::Unlimited;
                 if (reserved_rows >
                     static_cast<uint64_t>(*retrieve_candidate_budget_) /
@@ -382,6 +376,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                               *retrieve_candidate_budget_);
                 }
             }
+            BitsetTypeView view = mask.Materialize();
             auto results_pair = segment->find_first_n(limit, view);
             tmp_retrieve_result.result_offsets_ = std::move(results_pair.first);
             tmp_retrieve_result.has_more_result = results_pair.second;
@@ -489,14 +484,11 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             auto result = ExecuteTask(plan_fragment, query_context);
 
             if (result != nullptr && !result->childrens().empty()) {
-                auto col_vec = std::dynamic_pointer_cast<ColumnVector>(
-                    result->childrens()[0]);
-                if (col_vec != nullptr) {
-                    BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+                if (auto mask_vector = TryGetLazyBitmapVector(result)) {
                     // Bitset convention: bit=1 means the row is filtered OUT
                     // (excluded). So valid rows = total active rows minus the
                     // set bits.  Do NOT invert this subtraction.
-                    valid_count = active_count - view.count();
+                    valid_count = active_count - mask_vector->bitmap().count();
                 }
             }
         }

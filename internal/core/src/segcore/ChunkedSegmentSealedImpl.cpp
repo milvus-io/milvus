@@ -4290,6 +4290,12 @@ ChunkedSegmentSealedImpl::mask_with_delete(BitsetTypeView& bitset,
     deleted_record_->Query(bitset, ins_barrier, timestamp);
 }
 
+bool
+ChunkedSegmentSealedImpl::has_delete_records() const {
+    // Same emptiness test DeletedRecord::Query starts with.
+    return deleted_record_->size() != 0;
+}
+
 void
 ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
                                         const void* query_data,

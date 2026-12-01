@@ -774,6 +774,14 @@ class SegmentInternalInterface : public SegmentInterface {
                      int64_t ins_barrier,
                      Timestamp timestamp) const = 0;
 
+    // False only when mask_with_delete() is guaranteed to set no bit for any
+    // timestamp, i.e. the segment holds no delete record at all. Lets callers
+    // skip allocating the bitmap. The default is the safe answer.
+    virtual bool
+    has_delete_records() const {
+        return true;
+    }
+
     // count of chunk that has raw data
     virtual int64_t
     num_chunk_data(FieldId field_id, OpContext* op_ctx = nullptr) const = 0;

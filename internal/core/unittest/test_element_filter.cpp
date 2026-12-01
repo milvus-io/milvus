@@ -7302,13 +7302,13 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
         observed->expect_offsets = selected_rows < rows / 100;
         observed->expected_candidates = selected_rows;
         node.element_exprs_ = std::move(expressions);
-        TargetBitmap parents(rows, false), unused_validity(rows, false);
+        TargetBitmap parents(rows, false);
         for (int i = 0; i < selected_rows; ++i) {
             parents[(i * 137 + 1) % rows] = true;
         }
         auto offsets = segment->GetStructElementOffsets(field);
-        auto [filtered, valid] = node.EvaluateElementExpression(
-            parents.view(), unused_validity.view(), offsets.get());
+        auto filtered =
+            node.EvaluateElementExpression(parents.view(), offsets.get());
         EXPECT_EQ(observed->evals, observed->expect_offsets ? 1 : 10);
         for (int row = 0; row < rows; ++row) {
             const auto value = row % 7;
@@ -7316,7 +7316,6 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
             if (negate)
                 hit = !hit;
             EXPECT_EQ(bool(filtered[row]), !(parents[row] && hit));
-            EXPECT_TRUE(valid[row]);
         }
     }
 
@@ -7350,17 +7349,12 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
         node.element_exprs_ = std::move(expressions);
         TargetBitmap parents(rows, false);
         parents[1] = true;  // 0.1% hit ratio forces the offset path.
-        // MVCC source selections leave their validity channel unused.
-        TargetBitmap parent_valid(rows, false);
-        auto [filtered, valid] =
-            node.EvaluateElementExpression(TargetBitmapView(parents),
-                                           TargetBitmapView(parent_valid),
-                                           &offsets);
+        auto filtered =
+            node.EvaluateElementExpression(TargetBitmapView(parents), &offsets);
         ASSERT_EQ(observed->inputs.size(), 1);
         EXPECT_EQ(observed->inputs[0], (OffsetVector{1, 2, 3}));
         for (int64_t element = 0; element < starts.back(); ++element) {
             EXPECT_EQ(filtered[element], element != 2);
-            EXPECT_TRUE(valid[element]);
         }
     }
 
@@ -7470,8 +7464,6 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
         observed->expected_backing = [&] { return offsets.selection_data; };
         node.element_exprs_ = std::move(recorder);
         TargetBitmap parents(rows, false);
-        // A row selection from MVCC may have an all-zero validity channel.
-        TargetBitmap parent_valid(rows, false);
         for (auto row : {6, 7, 9, 12}) {
             parents[row] = true;
         }
@@ -7481,10 +7473,8 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
         if (all_rows) {
             parents.set();
         }
-        auto [filtered, valid] =
-            node.EvaluateElementExpression(TargetBitmapView(parents),
-                                           TargetBitmapView(parent_valid),
-                                           &offsets);
+        auto filtered =
+            node.EvaluateElementExpression(TargetBitmapView(parents), &offsets);
         EXPECT_EQ(offsets.selections, all_rows ? 0 : 1);
         EXPECT_EQ(offsets.paired, 0);
         std::vector<int64_t> expected_work;
@@ -7497,7 +7487,6 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
                 }
                 EXPECT_EQ(filtered[element],
                           !(candidate && element % 3 == 0 && element % 5 != 1));
-                EXPECT_TRUE(valid[element]);
             }
         }
         EXPECT_EQ(observed->evaluated, expected_work);

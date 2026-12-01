@@ -29,6 +29,7 @@
 #include "common/StructElementOffsets.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/LazyBitmap.h"
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
@@ -118,24 +119,19 @@ PhyElementFilterBitsNode::GetOutput() {
         // all-filtered bitmap so downstream operators can still consume a
         // non-empty filter and convert it if they need element-level input.
         TargetBitmap bitset(query_context_->get_active_count(), true);
-        TargetBitmap valid_bitset(query_context_->get_active_count(), true);
-        std::vector<VectorPtr> col_res;
-        col_res.push_back(std::make_shared<ColumnVector>(
-            std::move(bitset), std::move(valid_bitset)));
-        return std::make_shared<RowVector>(std::move(col_res));
+        return MakeLazyBitmapOutput(LazyBitmap(std::move(bitset)));
     }
 
     // Step 2: Prepare doc bitset
-    auto col_input = GetColumnVector(input_);
-    TargetBitmapView doc_bitset(col_input->GetRawData(), col_input->size());
-    TargetBitmapView doc_bitset_valid(col_input->GetValidRawData(),
-                                      col_input->size());
+    // Flipped in place to turn "excluded" into "selected", so the storage is
+    // needed here.
+    auto doc_bitset = GetLazyBitmapVector(input_)->bitmap().Materialize();
     doc_bitset.flip();
 
     // Step 3: Evaluate element expression
     // Use offset mode or full mode based on selectivity
-    auto [expr_result, valid_expr_result] = EvaluateElementExpression(
-        doc_bitset, doc_bitset_valid, struct_element_offsets.get());
+    auto expr_result =
+        EvaluateElementExpression(doc_bitset, struct_element_offsets.get());
 
     // Step 4: Set query context
     query_context_->set_struct_name(struct_name_);
@@ -160,16 +156,12 @@ PhyElementFilterBitsNode::GetOutput() {
         filtered_count,
         total_cost));
 
-    std::vector<VectorPtr> col_res;
-    col_res.push_back(std::make_shared<ColumnVector>(
-        std::move(expr_result), std::move(valid_expr_result)));
-    return std::make_shared<RowVector>(std::move(col_res));
+    return MakeLazyBitmapOutput(LazyBitmap(std::move(expr_result)));
 }
 
-std::pair<TargetBitmap, TargetBitmap>
+TargetBitmap
 PhyElementFilterBitsNode::EvaluateElementExpression(
     const TargetBitmapView& doc_bitset,
-    const TargetBitmapView& doc_bitset_valid,
     const IStructElementOffsets* struct_element_offsets) {
     tracer::AutoSpan span("PhyElementFilterBitsNode::EvaluateElementExpression",
                           tracer::GetRootSpan(),
@@ -207,9 +199,7 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         // (expressions return nullptr on empty input) and mark all elements
         // as filtered out.
         if (element_offsets.empty()) {
-            TargetBitmap bitset(total_elements, true);
-            TargetBitmap valid_bitset(total_elements, true);
-            return std::make_pair(std::move(bitset), std::move(valid_bitset));
+            return TargetBitmap(total_elements, true);
         }
 
         EvalCtx eval_ctx(operator_context_->get_exec_context(),
@@ -243,7 +233,6 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
 
         // Scatter results to full bitset
         TargetBitmap bitset(total_elements, false);
-        TargetBitmap valid_bitset(total_elements, true);
         for (size_t i = 0; i < element_offsets.size(); ++i) {
             if (bitsetview[i] && validview[i]) {
                 bitset[element_offsets[i]] = true;
@@ -257,7 +246,7 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
                         element_offsets.size(),
                         total_elements));
 
-        return std::make_pair(std::move(bitset), std::move(valid_bitset));
+        return bitset;
     } else {
         // Keep sequential/index execution, but expose parent candidates in
         // the flattened element coordinates of each expression batch.
@@ -343,9 +332,8 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
                         total_elements));
 
         // Only definite TRUE elements are selected. UNKNOWN is filtered out
-        // regardless of its data bit, so output validity is all true.
-        TargetBitmap valid_bitset(total_elements, true);
-        return std::make_pair(std::move(eval_bitset), std::move(valid_bitset));
+        // regardless of its data bit.
+        return eval_bitset;
     }
 }
 

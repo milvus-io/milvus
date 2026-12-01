@@ -1488,6 +1488,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      int64_t ins_barrier,
                      Timestamp timestamp) const override;
 
+    bool
+    has_delete_records() const override;
+
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,

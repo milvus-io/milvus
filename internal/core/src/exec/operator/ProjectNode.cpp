@@ -24,6 +24,7 @@
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/FieldData.h"
+#include "common/LazyBitmap.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Operator.h"
@@ -138,9 +139,7 @@ PhyProjectNode::GetOutput() {
     if (is_finished_ || input_ == nullptr) {
         return nullptr;
     }
-    auto col_input = GetColumnVector(input_);
-    // raw data view
-    TargetBitmapView raw_data_view(col_input->GetRawData(), col_input->size());
+    auto& mask = GetLazyBitmapVector(input_)->bitmap();
 
     // When no fields need to be projected (e.g., count(*) only), count valid
     // logical rows directly from the bitmap.  For element-level bitmaps this is
@@ -148,8 +147,7 @@ PhyProjectNode::GetOutput() {
     // segments (OffsetOrderedMap), which would undercount rows with duplicate
     // PKs.
     if (fields_to_project_.empty()) {
-        auto valid_count =
-            static_cast<int64_t>(col_input->size()) - raw_data_view.count();
+        auto valid_count = static_cast<int64_t>(mask.size() - mask.count());
         is_finished_ = true;
         if (valid_count == 0) {
             return nullptr;
@@ -159,6 +157,7 @@ PhyProjectNode::GetOutput() {
         return row_vector;
     }
 
+    TargetBitmapView raw_data_view = mask.Materialize();
     auto selected = SelectOffsets(raw_data_view, query_context_, segment_);
     auto& selected_offsets = selected.row_offsets;
     auto& selected_element_indices = selected.element_indices;
