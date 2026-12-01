@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	sq "github.com/milvus-io/milvus/internal/views/segmentscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -132,7 +133,15 @@ func (f *execution) search(ctx context.Context, req *viewpb.SearchOnViewRequest)
 			}
 			search.MvccTimestamp = reads.ReadTimestamp
 			plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
-			return h.SubmitSearchSegments(sq.SQInput[sq.SearchSegmentsInput]{Payload: sq.SearchSegmentsInput{Reads: reads, Plan: plan, MVCC: req.Mvcc}})
+			prepared, err := tasks.PrepareViewSearch(ctx, reads.Collection, plan, f.scheduler.NodeID())
+			if err != nil {
+				return nil, err
+			}
+			future, err := h.SubmitSearchSegments(sq.SQInput[sq.SearchSegmentsInput]{Payload: sq.SearchSegmentsInput{Reads: reads, Plan: plan, MVCC: req.Mvcc, Prepared: prepared}})
+			if err != nil {
+				prepared.Release()
+			}
+			return future, err
 		}()
 		if err != nil {
 			return nil, err

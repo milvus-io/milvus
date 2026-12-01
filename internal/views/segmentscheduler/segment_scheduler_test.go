@@ -3,6 +3,7 @@ package segmentscheduler
 import (
 	"context"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,8 +107,10 @@ func TestSegmentSQQueueExitsWhilePoolIsFull(t *testing.T) {
 	defer cancel()
 	queued := launchRead(s, blockingRead(ctx, "search", 3, started, release))
 	awaitDepth(t, s, 3)
-	require.ErrorIs(t, s.enqueue(blockingRead(t.Context(), "query", 2, started, release)), merr.ErrServiceTooManyRequests)
+	other := launchRead(s, blockingRead(ctx, "query", 2, started, release))
+	awaitDepth(t, s, 5)
 	cancel()
+	require.ErrorIs(t, receive(t, other), context.Canceled)
 	require.ErrorIs(t, receive(t, queued), context.Canceled)
 	awaitDepth(t, s, 0)
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0.5")
@@ -140,6 +143,53 @@ func TestSegmentSQPartialExpiryAndFirstCause(t *testing.T) {
 		return physicalStage{visit: func(context.Context, int) error { return cause }}
 	}
 	require.Same(t, cause, s.enqueue(r2))
+}
+
+func TestSegmentSQBatchPreparation(t *testing.T) {
+	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "2")
+	for _, fail := range []bool{false, true} {
+		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
+			s := NewSQScheduler(718, metrics.QueryNodeSegmentScheduler)
+			defer s.Close()
+			started := make(chan struct{})
+			ready := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(ready) })
+			defer unblock()
+			scans := make(chan int, 3)
+			r := newSQRequest(t.Context(), "search", 3)
+			cause := viewerror.NewViewInvalidated("prepare failed")
+			r.bind = func([]*sqRequest) physicalStage {
+				return physicalStage{
+					prepare: func(context.Context) error {
+						close(started)
+						<-ready
+						if fail {
+							return cause
+						}
+						return nil
+					},
+					visit: func(_ context.Context, i int) error { scans <- i; return nil },
+				}
+			}
+			done := launchRead(s, r)
+			receive(t, started)
+			// The other pool slot can execute unrelated ready work during preparation.
+			independent := newSQRequest(t.Context(), "query", 1)
+			independent.bind = func([]*sqRequest) physicalStage {
+				return physicalStage{visit: func(context.Context, int) error { return nil }}
+			}
+			require.NoError(t, receive(t, launchRead(s, independent)))
+			require.Empty(t, scans)
+			unblock()
+			if fail {
+				require.Same(t, cause, receive(t, done))
+				require.Empty(t, scans)
+			} else {
+				require.NoError(t, receive(t, done))
+				require.ElementsMatch(t, []int{0, 1, 2}, []int{receive(t, scans), receive(t, scans), receive(t, scans)})
+			}
+		})
+	}
 }
 
 func TestSegmentSQBudgetAndGpuSlots(t *testing.T) {
@@ -203,8 +253,11 @@ func TestSegmentSQContinuationUsesSharedFIFO(t *testing.T) {
 type newestFirstQueue struct{ fifoPendingQueue }
 
 func (q *newestFirstQueue) peek() *SegmentSQTask {
-	if e := q.order.Back(); e != nil {
-		return e.Value.(*SegmentSQTask)
+	for e := q.order.Back(); e != nil; e = e.Prev() {
+		task := e.Value.(*SegmentSQTask)
+		if task.ready() {
+			return task
+		}
 	}
 	return nil
 }

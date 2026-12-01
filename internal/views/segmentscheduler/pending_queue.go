@@ -1,11 +1,6 @@
 package segmentscheduler
 
-import (
-	"container/list"
-
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-)
+import "container/list"
 
 // SegmentSQTask represents one occurrence of a pinned segment in a request.
 // Distinct callers can therefore cancel their entries independently. A zero
@@ -19,10 +14,14 @@ type SegmentSQTask struct {
 	bucket   *list.Element
 }
 
+func (t *SegmentSQTask) ready() bool {
+	g := t.request.group
+	return g == nil || g.prepare == nil
+}
+
 // pendingQueue defines the policy boundary. Implementations choose the next
-// primary and maintain a separate lookup for compatible search followers.
+// ready primary and maintain a separate lookup for compatible search followers.
 type pendingQueue interface {
-	pushBatch([]*SegmentSQTask) error
 	push([]*SegmentSQTask)
 	peek() *SegmentSQTask
 	remove(*SegmentSQTask) bool
@@ -35,17 +34,6 @@ type pendingQueue interface {
 type fifoPendingQueue struct {
 	order     list.List
 	bySegment map[any]*list.List
-}
-
-func (q *fifoPendingQueue) pushBatch(batch []*SegmentSQTask) error {
-	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt()
-	// Match legacy unlimited mode. A batch entering below the watermark can
-	// cross it, so even a single wide request can make progress.
-	if len(batch) != 0 && limit > 0 && q.order.Len() >= limit {
-		return merr.WrapErrTooManyRequests(int32(limit), "limit by queryNode.scheduler.unsolvedQueueSize")
-	}
-	q.push(batch)
-	return nil
 }
 
 func (q *fifoPendingQueue) len() int { return q.order.Len() }
@@ -69,8 +57,11 @@ func (q *fifoPendingQueue) push(batch []*SegmentSQTask) {
 }
 
 func (q *fifoPendingQueue) peek() *SegmentSQTask {
-	if first := q.order.Front(); first != nil {
-		return first.Value.(*SegmentSQTask)
+	for e := q.order.Front(); e != nil; e = e.Next() {
+		task := e.Value.(*SegmentSQTask)
+		if task.ready() {
+			return task
+		}
 	}
 	return nil
 }
