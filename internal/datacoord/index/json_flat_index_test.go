@@ -851,17 +851,13 @@ func TestJSONFlatCoordinatorRetirementAfterSchedulerRebase(t *testing.T) {
 	mt.Segments.SetSegment(100, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}))
 	build := NewIndexBuildTask(model.CloneSegmentIndex(record), 1, mt, im, nil, nil, nil)
 	require.False(t, build.CanCompleteOnCoordinator(), "cold schema must not fake-finish even a zero-row task")
-	require.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(context.Background()))
+	require.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(context.Background(), nil))
 	schema = jsonFlatTestSchema()
-	build.NodeID = 20
-	require.False(t, build.CanCompleteOnCoordinator())
-	require.Equal(t, task.LocalNeedsWorker, build.CompleteOnCoordinator(context.Background()), "assigned work must be canceled first")
-	build.NodeID = 0
 	require.True(t, build.CanCompleteOnCoordinator())
-	require.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(context.Background()))
+	require.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(context.Background(), nil))
 	_, exists := im.GetIndexJob(1000)
 	require.True(t, exists, "catalog failure preserves the pending record")
-	require.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(context.Background()))
+	require.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(context.Background(), nil))
 	_, exists = im.GetIndexJob(1000)
 	require.False(t, exists, "unassigned retirement needs no worker resources")
 }
