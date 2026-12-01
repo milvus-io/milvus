@@ -76,15 +76,7 @@ func TestSpawnReplicasWithRG(t *testing.T) {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		if i%3 == 0 {
-			m.HandleNodeUp(ctx, int64(i))
-		}
-		if i%3 == 1 {
-			m.HandleNodeUp(ctx, int64(i))
-		}
-		if i%3 == 2 {
-			m.HandleNodeUp(ctx, int64(i))
-		}
+		require.NoError(t, m.ReconcileNodes(ctx))
 	}
 
 	type args struct {
@@ -317,7 +309,7 @@ func TestRecoverReplicaOfCollection_WaitRGReady(t *testing.T) {
 	m.PutCollection(ctx, CreateTestCollection(collectionID, 2))
 
 	// Create rg1 first and fill it completely before creating rg2,
-	// so that HandleNodeUp assigns nodes to the correct RG.
+	// so that the first two nodes are assigned to rg1.
 	m.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 2},
 		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 2},
@@ -330,7 +322,7 @@ func TestRecoverReplicaOfCollection_WaitRGReady(t *testing.T) {
 			Address:  "127.0.0.1",
 			Hostname: "localhost",
 		}))
-		m.HandleNodeUp(ctx, int64(i))
+		require.NoError(t, m.ReconcileNodes(ctx))
 	}
 	rg1 := m.GetResourceGroup(ctx, "rg1")
 	require.Equal(t, 0, rg1.MissingNumOfNodes(), "rg1 should be fully ready")
@@ -347,7 +339,7 @@ func TestRecoverReplicaOfCollection_WaitRGReady(t *testing.T) {
 		Address:  "127.0.0.1",
 		Hostname: "localhost",
 	}))
-	m.HandleNodeUp(ctx, 3)
+	require.NoError(t, m.ReconcileNodes(ctx))
 
 	// Verify rg2 is missing nodes
 	rg2 := m.GetResourceGroup(ctx, "rg2")
@@ -390,7 +382,7 @@ func TestRecoverReplicaOfCollection_WaitRGReady(t *testing.T) {
 		Address:  "127.0.0.1",
 		Hostname: "localhost",
 	}))
-	m.HandleNodeUp(ctx, 4)
+	require.NoError(t, m.ReconcileNodes(ctx))
 
 	rg2 = m.GetResourceGroup(ctx, "rg2")
 	require.Equal(t, 0, rg2.MissingNumOfNodes(), "rg2 should now be fully ready")
@@ -430,7 +422,7 @@ func TestRecoverReplicaOfCollection_ExistingReplicaNotAffectedByMissingNodes(t *
 			Address:  "127.0.0.1",
 			Hostname: "localhost",
 		}))
-		m.HandleNodeUp(ctx, int64(i))
+		require.NoError(t, m.ReconcileNodes(ctx))
 	}
 
 	// Existing replica (has RW nodes, does NOT have NeedWaitRGReady flag)
@@ -551,7 +543,7 @@ func TestAddNodesToCollectionsInRG(t *testing.T) {
 			Address:  "127.0.0.1",
 			Hostname: "localhost",
 		}))
-		m.HandleNodeUp(ctx, nodeID)
+		require.NoError(t, m.ReconcileNodes(ctx))
 	}
 	RecoverAllCollection(m)
 

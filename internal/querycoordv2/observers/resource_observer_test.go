@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/rgpb"
@@ -32,6 +33,7 @@ import (
 	. "github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -42,7 +44,7 @@ type ResourceObserverSuite struct {
 	kv kv.MetaKv
 	// dependency
 	store    *mocks.QueryCoordCatalog
-	meta     *meta.Meta
+	meta     *meta.ResourceManager
 	observer *ResourceObserver
 	nodeMgr  *session.NodeManager
 
@@ -74,9 +76,9 @@ func (suite *ResourceObserverSuite) SetupTest() {
 
 	// meta
 	suite.store = mocks.NewQueryCoordCatalog(suite.T())
-	idAllocator := RandomIncrementIDAllocator()
+
 	suite.nodeMgr = session.NewNodeManager()
-	suite.meta = meta.NewMeta(idAllocator, suite.store, suite.nodeMgr)
+	suite.meta = meta.NewResourceManager(suite.store, suite.nodeMgr)
 
 	suite.observer = NewResourceObserver(suite.meta)
 
@@ -88,8 +90,8 @@ func (suite *ResourceObserverSuite) SetupTest() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.meta.HandleNodeUp(suite.ctx, int64(i))
 	}
+	suite.Require().NoError(suite.meta.ReconcileNodes(suite.ctx))
 }
 
 func (suite *ResourceObserverSuite) TearDownTest() {
@@ -131,13 +133,13 @@ func (suite *ResourceObserverSuite) TestObserverRecoverOperation() {
 	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID: 10,
 	}))
-	suite.meta.HandleNodeUp(ctx, 10)
+	suite.observer.checkAndRecoverResourceGroup(ctx)
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg1"))
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg2"))
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg3"))
 	// new node is down, rg3 cannot use that node anymore.
 	suite.nodeMgr.Remove(10)
-	suite.meta.HandleNodeDown(ctx, 10)
+	suite.meta.NotifyNodeChange()
 	suite.observer.checkAndRecoverResourceGroup(ctx)
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg1"))
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg2"))
@@ -150,7 +152,7 @@ func (suite *ResourceObserverSuite) TestObserverRecoverOperation() {
 		NodeID: 11,
 	}))
 	// should be failure, so new node cannot be used by rg3.
-	suite.meta.HandleNodeUp(ctx, 11)
+	suite.observer.checkAndRecoverResourceGroup(ctx)
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg1"))
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg2"))
 	suite.Error(suite.meta.MeetRequirement(ctx, "rg3"))
@@ -165,13 +167,13 @@ func (suite *ResourceObserverSuite) TestObserverRecoverOperation() {
 
 func (suite *ResourceObserverSuite) TestRetryFailedNodeRemovals() {
 	ctx := suite.ctx
-	manager := suite.meta.ResourceManager
+	manager := suite.meta
 	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Unset()
 	failed := suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(context.DeadlineExceeded)
 	suite.nodeMgr.Remove(1)
-	suite.ErrorIs(manager.HandleNodeDown(ctx, 1), context.DeadlineExceeded)
+	manager.NotifyNodeChange()
 	suite.nodeMgr.Stopping(2)
-	manager.HandleNodeStopping(ctx, 2)
+	manager.NotifyNodeChange()
 	suite.observer.checkAndRecoverResourceGroup(ctx)
 	suite.Equal(meta.DefaultResourceGroupName, manager.GetResourceGroupByNodeID(1))
 	suite.Equal(meta.DefaultResourceGroupName, manager.GetResourceGroupByNodeID(2))
@@ -195,7 +197,7 @@ func (suite *ResourceObserverSuite) TestSchedule() {
 		suite.Eventually(func() bool {
 			rgs := suite.meta.ListResourceGroups(ctx)
 			for _, rg := range rgs {
-				if err := suite.meta.ResourceManager.GetResourceGroup(ctx, rg).MeetRequirement(); err != nil {
+				if err := suite.meta.GetResourceGroup(ctx, rg).MeetRequirement(); err != nil {
 					return false
 				}
 			}
@@ -226,4 +228,61 @@ func (suite *ResourceObserverSuite) TearDownSuite() {
 
 func TestResourceObserver(t *testing.T) {
 	suite.Run(t, new(ResourceObserverSuite))
+}
+
+// A caller can stop waiting after admission. The observer still owns the write,
+// while the watch can record another departure without waiting for the catalog.
+func TestMembershipRequestDuringSessionChange(t *testing.T) {
+	paramtable.Init()
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	store := mocks.NewQueryCoordCatalog(t)
+	nodes := session.NewNodeManager()
+	manager := meta.NewResourceManager(store, nodes)
+	seed := store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil)
+	for _, id := range []int64{1, 2} {
+		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
+	}
+	require.NoError(t, manager.ReconcileNodes(ctx))
+	seed.Unset()
+
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).RunAndReturn(func(worker context.Context, groups ...*querypb.ResourceGroup) error {
+		close(writing)
+		select {
+		case <-release:
+			return nil
+		case <-worker.Done():
+			return worker.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}).Once()
+	store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+	observer := NewResourceObserver(manager)
+	observer.Start()
+	defer observer.Stop()
+	client, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- observer.SetNodeSuspended(client, 1, true) }()
+	select {
+	case <-writing:
+	case <-ctx.Done():
+		t.Fatal("suspend request did not reach the catalog")
+	}
+	nodes.Remove(2)
+	manager.NotifyNodeChange()
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	close(release)
+	require.Eventually(t, func() bool {
+		return manager.IsNodeSuspended(1) && manager.GetResourceGroupByNodeID(2) == ""
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, observer.SetNodeSuspended(ctx, 1, false))
+	require.Equal(t, meta.DefaultResourceGroupName, manager.GetResourceGroupByNodeID(1))
+	observer.Stop()
+	require.Error(t, observer.SetNodeSuspended(ctx, 1, true))
 }

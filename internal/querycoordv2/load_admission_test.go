@@ -91,7 +91,7 @@ func (f *admissionFixture) putResourceGroup(t *testing.T, rgName string, nodeIDs
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		f.meta.HandleNodeUp(ctx, nodeID)
+		require.NoError(t, f.meta.ReconcileNodes(ctx))
 	}
 	nodes, err := f.meta.GetNodes(ctx, rgName)
 	require.NoError(t, err)

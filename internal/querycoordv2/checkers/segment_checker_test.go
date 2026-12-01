@@ -117,8 +117,7 @@ func (suite *SegmentCheckerTestSuite) TestLoadSegments() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// set target
 	segments := []*datapb.SegmentInfo{
@@ -202,8 +201,7 @@ func (suite *SegmentCheckerTestSuite) TestSkipLoadSegments() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// set target
 	segments := []*datapb.SegmentInfo{
@@ -1270,8 +1268,7 @@ func (suite *SegmentCheckerTestSuite) TestReopenOnStaleDataVersion() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// target carries a newer DataVersion than the loaded segment in dist
 	segments := []*datapb.SegmentInfo{

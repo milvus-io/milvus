@@ -118,8 +118,7 @@ func (suite *IndexCheckerSuite) TestLoadIndex() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	checker.dist.SegmentDistManager.Update(1, utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel"))
@@ -159,8 +158,7 @@ func (suite *IndexCheckerSuite) TestLoadIndex() {
 	// test skip load index for read only node
 	suite.nodeMgr.Stopping(1)
 	suite.nodeMgr.Stopping(2)
-	suite.meta.HandleNodeStopping(ctx, 1)
-	suite.meta.HandleNodeStopping(ctx, 2)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 	tasks = checker.Check(context.Background())
 	suite.Require().Len(tasks, 0)
@@ -191,8 +189,7 @@ func (suite *IndexCheckerSuite) TestIndexInfoNotMatch() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	checker.dist.SegmentDistManager.Update(1, utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel"))
@@ -259,8 +256,7 @@ func (suite *IndexCheckerSuite) TestGetIndexInfoFailed() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	checker.dist.SegmentDistManager.Update(1, utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel"))
@@ -306,8 +302,7 @@ func (suite *IndexCheckerSuite) TestCreateNewIndex() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	segment := utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel")
@@ -399,8 +394,7 @@ func TestRemoveRedundantIndex(t *testing.T) {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	require.NoError(t, checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	segment := utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel")
@@ -465,8 +459,7 @@ func (suite *IndexCheckerSuite) TestLoadJsonIndex() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	fieldIndexInfo := &querypb.FieldIndexInfo{
@@ -519,8 +512,7 @@ func (suite *IndexCheckerSuite) TestLoadJsonIndex() {
 	// test skip load json index for read only node
 	suite.nodeMgr.Stopping(1)
 	suite.nodeMgr.Stopping(2)
-	suite.meta.HandleNodeStopping(ctx, 1)
-	suite.meta.HandleNodeStopping(ctx, 2)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 	tasks = checker.Check(context.Background())
 	suite.Require().Len(tasks, 0)
@@ -552,8 +544,7 @@ func (suite *IndexCheckerSuite) TestJsonIndexNotMatch() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	checker.dist.SegmentDistManager.Update(1, utils.CreateTestSegment(1, 1, 2, 1, 1, "test-insert-channel"))
@@ -613,8 +604,7 @@ func (suite *IndexCheckerSuite) TestCreateNewJsonIndex() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
-	checker.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	// dist
 	fieldIndexInfo := &querypb.FieldIndexInfo{

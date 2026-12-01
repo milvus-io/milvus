@@ -114,8 +114,7 @@ func (suite *CheckerControllerSuite) TestBasic() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.meta.HandleNodeUp(ctx, 1)
-	suite.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 
 	// set target
 	channels := []*datapb.VchannelInfo{

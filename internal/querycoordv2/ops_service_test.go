@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -32,6 +31,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
+	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/assign"
 	"github.com/milvus-io/milvus/internal/querycoordv2/balance"
 	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
@@ -419,6 +419,20 @@ func (suite *OpsServiceSuite) TestSuspendAndResumeBalance() {
 }
 
 func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
+	timeout := merr.WrapErrIoFailedErr(context.DeadlineExceeded, "save resource group")
+	var unavailable atomic.Bool
+	catalog := metastoremocks.NewQueryCoordCatalog(suite.T())
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, ...*querypb.ResourceGroup) error {
+		if unavailable.Load() {
+			return timeout
+		}
+		return nil
+	})
+	manager := meta.NewResourceManager(catalog, suite.nodeMgr)
+	suite.server.resourceObserver = observers.NewResourceObserver(manager)
+	suite.server.resourceObserver.Start()
+	defer suite.server.resourceObserver.Stop()
+
 	// test server unhealthy
 	suite.server.UpdateStateCode(commonpb.StateCode_Abnormal)
 	ctx := context.Background()
@@ -450,19 +464,17 @@ func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.meta.HandleNodeUp(ctx, 1)
-	nodes, err := suite.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	suite.Require().NoError(manager.ReconcileNodes(ctx))
+	nodes, err := manager.GetNodes(ctx, meta.DefaultResourceGroupName)
 	suite.NoError(err)
 	suite.Contains(nodes, int64(1))
 	// An unconfirmed removal must return the metastore error to the operator.
-	timeout := merr.WrapErrIoFailedErr(context.DeadlineExceeded, "save resource group")
-	save := mockey.Mock(querycoord.Catalog.SaveResourceGroup).Return(timeout).Build()
-	defer save.UnPatch()
+	unavailable.Store(true)
 	resp, err = suite.server.SuspendNode(ctx, &querypb.SuspendNodeRequest{NodeID: 1})
 	suite.NoError(err)
 	suite.Equal(merr.Code(timeout), resp.GetCode())
-	suite.False(suite.meta.IsNodeSuspended(1))
-	save.UnPatch()
+	suite.False(manager.IsNodeSuspended(1))
+	unavailable.Store(false)
 
 	// The original request and a repeated suspension are both safe to retry.
 	resp, err = suite.server.SuspendNode(ctx, &querypb.SuspendNodeRequest{
@@ -470,7 +482,7 @@ func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
 	})
 	suite.NoError(err)
 	suite.True(merr.Ok(resp))
-	nodes, err = suite.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	nodes, err = manager.GetNodes(ctx, meta.DefaultResourceGroupName)
 	suite.NoError(err)
 	suite.NotContains(nodes, int64(1))
 
@@ -478,12 +490,19 @@ func (suite *OpsServiceSuite) TestSuspendAndResumeNode() {
 	suite.NoError(err)
 	suite.True(merr.Ok(resp))
 
+	unavailable.Store(true)
+	resp, err = suite.server.ResumeNode(ctx, &querypb.ResumeNodeRequest{NodeID: 1})
+	suite.NoError(err)
+	suite.Equal(merr.Code(timeout), resp.GetCode())
+	suite.True(manager.IsNodeSuspended(1))
+	unavailable.Store(false)
+
 	resp, err = suite.server.ResumeNode(ctx, &querypb.ResumeNodeRequest{
 		NodeID: 1,
 	})
 	suite.NoError(err)
 	suite.True(merr.Ok(resp))
-	nodes, err = suite.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	nodes, err = manager.GetNodes(ctx, meta.DefaultResourceGroupName)
 	suite.NoError(err)
 	suite.Contains(nodes, int64(1))
 }
@@ -630,7 +649,7 @@ func (suite *OpsServiceSuite) TestTransferSegment() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.meta.HandleNodeUp(ctx, node)
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 
 	// test transfer segment success, expect generate 1 balance segment task
@@ -883,7 +902,7 @@ func (suite *OpsServiceSuite) TestTransferChannel() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.meta.HandleNodeUp(ctx, node)
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 
 	// test transfer channel success, expect generate 1 balance channel task

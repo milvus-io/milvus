@@ -19,7 +19,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -244,7 +243,7 @@ func (suite *ResourceManagerSuite) TestManipulateResourceGroup() {
 		Hostname: "localhost",
 	}))
 	defer suite.manager.nodeMgr.Remove(1)
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 	err = suite.manager.RemoveResourceGroup(ctx, "rg2")
 	suite.ErrorIs(err, merr.ErrParameterInvalid)
 	suite.manager.AlterResourceGroups(ctx, map[string]*rgpb.ResourceGroupConfig{
@@ -263,7 +262,7 @@ func (suite *ResourceManagerSuite) TestManipulateResourceGroup() {
 			sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1",
 		},
 	}))
-	suite.manager.HandleNodeUp(ctx, 10)
+	suite.Require().NoError(suite.manager.ReconcileNodes(ctx))
 
 	suite.manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID:   11,
@@ -273,7 +272,7 @@ func (suite *ResourceManagerSuite) TestManipulateResourceGroup() {
 			sessionutil.LabelResourceGroup: "rg11",
 		},
 	}))
-	suite.manager.HandleNodeUp(ctx, 11)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 11, false))
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg11").NodeNum())
 }
 
@@ -287,7 +286,7 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 	_, err := suite.manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(1, 1))
 	suite.NoError(err)
 	// test add node to rg
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 
 	// test add non-exist node to rg
@@ -295,31 +294,31 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 		"rg1": newResourceGroupConfig(2, 3),
 	})
 	suite.NoError(err)
-	suite.manager.HandleNodeUp(ctx, 2)
+	suite.ErrorIs(suite.manager.SetNodeSuspended(ctx, 2, false), merr.ErrNodeNotFound)
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
 	// teardown a non-exist node from rg.
-	suite.manager.HandleNodeDown(ctx, 2)
+	suite.ErrorIs(suite.manager.SetNodeSuspended(ctx, 2, true), merr.ErrNodeNotFound)
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
 	// test add exist node to rg
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
 	// teardown a exist node from rg.
-	suite.manager.HandleNodeDown(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, true))
 	suite.Zero(suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
 	// teardown a exist node from rg.
-	suite.manager.HandleNodeDown(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, true))
 	suite.Zero(suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
@@ -350,24 +349,24 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.manager.HandleNodeUp(ctx, 11)
-	suite.manager.HandleNodeUp(ctx, 12)
-	suite.manager.HandleNodeUp(ctx, 13)
-	suite.manager.HandleNodeUp(ctx, 14)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 11, false))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 12, false))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 13, false))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 14, false))
 
 	suite.Equal(4, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
-	suite.manager.HandleNodeDown(ctx, 11)
-	suite.manager.HandleNodeDown(ctx, 12)
-	suite.manager.HandleNodeDown(ctx, 13)
-	suite.manager.HandleNodeDown(ctx, 14)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 11, true))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 12, true))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 13, true))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 14, true))
 	suite.Equal(1, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
-	suite.manager.HandleNodeDown(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, true))
 	suite.Zero(suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Zero(suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
@@ -382,7 +381,7 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 
 	suite.Equal(20, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
@@ -391,7 +390,7 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 
 	// down all nodes
 	for i := 1; i <= 100; i++ {
-		suite.manager.HandleNodeDown(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), true))
 		suite.Equal(100-i, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum()+
 			suite.manager.GetResourceGroup(ctx, "rg2").NodeNum()+
 			suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
@@ -405,7 +404,7 @@ func (suite *ResourceManagerSuite) TestNodeUpAndDown() {
 	})
 
 	for i := 1; i <= 100; i++ {
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 		suite.Equal(i, suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 		suite.Equal(0, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 		suite.Equal(0, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
@@ -420,7 +419,7 @@ func (suite *ResourceManagerSuite) TestAutoRecover() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	suite.Equal(100, suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 
@@ -655,11 +654,7 @@ func (suite *ResourceManagerSuite) TestIncomingNode() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.manager.incomingNode.Insert(1)
-
-	suite.Equal(1, suite.manager.CheckIncomingNodeNum(ctx))
-	suite.manager.AssignPendingIncomingNode(ctx)
-	suite.Equal(0, suite.manager.CheckIncomingNodeNum(ctx))
+	suite.NoError(suite.manager.ReconcileNodes(ctx))
 	nodes, err := suite.manager.GetNodes(ctx, DefaultResourceGroupName)
 	suite.NoError(err)
 	suite.Len(nodes, 1)
@@ -683,12 +678,12 @@ func (suite *ResourceManagerSuite) TestUnassignFail() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 
 	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Unset()
 	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(merr.WrapErrServiceInternal("mocked")).Once()
 
-	suite.ErrorIs(suite.manager.HandleNodeDown(ctx, 1), merr.ErrServiceInternal)
+	suite.ErrorIs(suite.manager.SetNodeSuspended(ctx, 1, true), merr.ErrServiceInternal)
 	suite.Equal("rg1", suite.manager.GetResourceGroupByNodeID(1))
 }
 
@@ -709,7 +704,7 @@ func (suite *ResourceManagerSuite) TestUnassignRetriesTransientEtcdError() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.manager.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, false))
 	suite.Equal("rg1", suite.manager.GetResourceGroupByNodeID(1))
 
 	// An etcd restart makes the first save fail with leader changed.
@@ -718,43 +713,7 @@ func (suite *ResourceManagerSuite) TestUnassignRetriesTransientEtcdError() {
 	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Once()
 
 	suite.NotPanics(func() {
-		suite.manager.HandleNodeDown(ctx, 1)
-	})
-	suite.Empty(suite.manager.GetResourceGroupByNodeID(1))
-}
-
-func (suite *ResourceManagerSuite) TestUnassignSurvivesCallerCancel() {
-	mockKV := mocks.NewMetaKv(suite.T())
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil)
-
-	store := querycoord.NewCatalog(mockKV)
-	suite.manager = NewResourceManager(store, session.NewNodeManager())
-
-	suite.manager.AlterResourceGroups(suite.ctx, map[string]*rgpb.ResourceGroupConfig{
-		"rg1": newResourceGroupConfig(20, 30),
-	})
-
-	suite.manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1,
-		Address:  "localhost",
-		Hostname: "localhost",
-	}))
-	suite.manager.HandleNodeUp(suite.ctx, 1)
-	suite.Equal("rg1", suite.manager.GetResourceGroupByNodeID(1))
-
-	// A SuspendNode client goes away while the save hits a transient etcd
-	// error, wrapped the way etcdKV returns it.
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Unset()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, map[string]string) error {
-		cancel()
-		return merr.WrapErrIoFailedErr(rpctypes.ErrLeaderChanged, "execute etcd txn failed")
-	}).Once()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Once()
-
-	suite.NotPanics(func() {
-		suite.manager.HandleNodeDown(ctx, 1)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, 1, true))
 	})
 	suite.Empty(suite.manager.GetResourceGroupByNodeID(1))
 }
@@ -855,7 +814,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeAssign() {
 				"dc_name": "label1",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(0, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
@@ -872,7 +831,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeAssign() {
 				"dc_name": "label2",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
@@ -893,7 +852,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeAssign() {
 				"dc_name": "label3",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
@@ -1046,7 +1005,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 				"dc_name": "label1",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 
 	// test new querynode with label2
@@ -1059,7 +1018,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 				"dc_name": "label2",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	// test new querynode with label3
 	for i := 41; i <= 50; i++ {
@@ -1071,14 +1030,14 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 				"dc_name": "label3",
 			},
 		}))
-		suite.manager.HandleNodeUp(ctx, int64(i))
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(i), false))
 	}
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg3").NodeNum())
 
 	// test node down with label1
-	suite.manager.HandleNodeDown(ctx, int64(1))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(1), true))
 	suite.manager.nodeMgr.Remove(int64(1))
 	suite.Equal(9, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
@@ -1093,7 +1052,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 			"dc_name": "label2",
 		},
 	}))
-	suite.manager.HandleNodeUp(ctx, int64(101))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(101), false))
 	suite.Equal(9, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg3").NodeNum())
@@ -1108,7 +1067,7 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 			"dc_name": "label1",
 		},
 	}))
-	suite.manager.HandleNodeUp(ctx, int64(102))
+	suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, int64(102), false))
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg2").NodeNum())
 	suite.Equal(10, suite.manager.GetResourceGroup(ctx, "rg3").NodeNum())
@@ -1144,8 +1103,8 @@ func createTestResourceManager(t *testing.T) *ResourceManager {
 	return manager
 }
 
-// TestResourceManager_handleNodeUp tests the private handleNodeUp method
-func TestResourceManager_handleNodeUp(t *testing.T) {
+// TestResourceManagerAssignsLiveNode checks assignment from the session snapshot
+func TestResourceManagerAssignsLiveNode(t *testing.T) {
 	// Arrange
 	manager := createTestResourceManager(t)
 	ctx := context.Background()
@@ -1160,11 +1119,7 @@ func TestResourceManager_handleNodeUp(t *testing.T) {
 	manager.nodeMgr.Add(nodeInfo)
 
 	// Act
-	manager.handleNodeUp(ctx, nodeID)
-
-	// Assert
-	// After successful assignment, node should be removed from incomingNode
-	assert.False(t, manager.incomingNode.Contain(nodeID))
+	require.NoError(t, manager.ReconcileNodes(ctx))
 
 	// Verify node was assigned to default resource group
 	nodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1193,12 +1148,12 @@ func TestResourceManager_GetResourceGroupByNodeID(t *testing.T) {
 	assert.Equal(t, "", manager.GetResourceGroupByNodeID(nodeID))
 
 	// After assignment, membership is visible even though the label is still empty.
-	manager.handleNodeUp(ctx, nodeID)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 	assert.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(nodeID))
 }
 
-// TestResourceManager_handleNodeDown tests the private handleNodeDown method
-func TestResourceManager_handleNodeDown(t *testing.T) {
+// TestResourceManagerRemovesDepartedNode checks a session deletion
+func TestResourceManagerRemovesDepartedNode(t *testing.T) {
 	// Arrange
 	manager := createTestResourceManager(t)
 	ctx := context.Background()
@@ -1212,17 +1167,15 @@ func TestResourceManager_handleNodeDown(t *testing.T) {
 	})
 	manager.nodeMgr.Add(nodeInfo)
 
-	// Add node to incoming set and assign it to a resource group first
-	manager.handleNodeUp(ctx, nodeID)
+	// Assign the live node to a resource group first
+	require.NoError(t, manager.ReconcileNodes(ctx))
 	nodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
 	assert.NoError(t, err)
 	assert.Contains(t, nodes, nodeID)
 
 	// Act
-	manager.handleNodeDown(ctx, nodeID)
-
-	// Assert
-	assert.False(t, manager.incomingNode.Contain(nodeID))
+	manager.nodeMgr.Remove(nodeID)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 
 	// Verify node was removed from resource group
 	nodes, err = manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1234,8 +1187,8 @@ func TestResourceManager_handleNodeDown(t *testing.T) {
 	assert.False(t, exists)
 }
 
-// TestResourceManager_handleNodeStopping tests the private handleNodeStopping method
-func TestResourceManager_handleNodeStopping(t *testing.T) {
+// TestResourceManagerRemovesStoppingNode checks a stopping session
+func TestResourceManagerRemovesStoppingNode(t *testing.T) {
 	// Arrange
 	manager := createTestResourceManager(t)
 	ctx := context.Background()
@@ -1249,17 +1202,15 @@ func TestResourceManager_handleNodeStopping(t *testing.T) {
 	})
 	manager.nodeMgr.Add(nodeInfo)
 
-	// Add node to incoming set and assign it to a resource group first
-	manager.handleNodeUp(ctx, nodeID)
+	// Assign the live node to a resource group first
+	require.NoError(t, manager.ReconcileNodes(ctx))
 	nodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
 	assert.NoError(t, err)
 	assert.Contains(t, nodes, nodeID)
 
 	// Act
-	manager.handleNodeStopping(ctx, nodeID)
-
-	// Assert
-	assert.False(t, manager.incomingNode.Contain(nodeID))
+	manager.nodeMgr.Stopping(nodeID)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 
 	// Verify node was removed from resource group
 	nodes, err = manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1271,8 +1222,8 @@ func TestResourceManager_handleNodeStopping(t *testing.T) {
 	assert.False(t, exists)
 }
 
-// TestResourceManager_CheckNodesInResourceGroup tests the CheckNodesInResourceGroup method
-func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
+// TestResourceManagerReconcileNodes checks the current session snapshot
+func TestResourceManagerReconcileNodes(t *testing.T) {
 	// Arrange
 	manager := createTestResourceManager(t)
 
@@ -1301,12 +1252,10 @@ func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
 
 	// Add nodes to default resource group
 	ctx := context.Background()
-	manager.handleNodeUp(ctx, 1001)
-	manager.handleNodeUp(ctx, 1002)
-	manager.handleNodeUp(ctx, 1004)
+	// Reconciliation uses the session list, including the stopping node.
 
 	// Act
-	manager.CheckNodesInResourceGroup(ctx)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 
 	// Verify final state: offline node (1004) should be removed
 	finalNodes, err := manager.GetNodes(context.Background(), DefaultResourceGroupName)
@@ -1323,7 +1272,7 @@ func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
 	assert.Contains(t, finalNodes, int64(1003), "New node should be added")
 }
 
-func TestCheckNodesInResourceGroupCleansFilteredOfflineMember(t *testing.T) {
+func TestReconcileNodesCleansFilteredOfflineMember(t *testing.T) {
 	ctx := t.Context()
 	manager := createTestResourceManager(t)
 	cfg := newResourceGroupConfig(1, 1)
@@ -1335,13 +1284,13 @@ func TestCheckNodesInResourceGroupCleansFilteredOfflineMember(t *testing.T) {
 	require.Empty(t, manager.groups["filtered"].GetNodes())
 	require.Equal(t, "filtered", manager.GetResourceGroupByNodeID(42))
 
-	manager.CheckNodesInResourceGroup(ctx)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 	require.Empty(t, manager.groups["filtered"].GetAllNodes())
 	require.Empty(t, manager.GetResourceGroupByNodeID(42))
 }
 
-// TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy tests CheckNodesInResourceGroup with all healthy nodes
-func TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy(t *testing.T) {
+// TestResourceManagerReconcileNodes_AllNodesHealthy tests CheckNodesInResourceGroup with all healthy nodes
+func TestResourceManagerReconcileNodes_AllNodesHealthy(t *testing.T) {
 	// Arrange
 	manager := createTestResourceManager(t)
 
@@ -1361,11 +1310,11 @@ func TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy(t *testing.T)
 
 	// Add nodes to default resource group
 	ctx := context.Background()
-	manager.handleNodeUp(ctx, 1001)
-	manager.handleNodeUp(ctx, 1002)
+	require.NoError(t, manager.SetNodeSuspended(ctx, 1001, false))
+	require.NoError(t, manager.SetNodeSuspended(ctx, 1002, false))
 
 	// Act
-	manager.CheckNodesInResourceGroup(ctx)
+	require.NoError(t, manager.ReconcileNodes(ctx))
 
 	// Verify that healthy nodes remain unchanged
 	finalNodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1388,7 +1337,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_ScaleUp() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.Equal(3, suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 	originalNodes := suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).GetNodes()
@@ -1417,7 +1366,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_ScaleDown() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.manager.AutoRecoverResourceGroup(ctx, "rg1")
 	suite.Equal(3, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
@@ -1447,7 +1396,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_NoMatchWhenConfigDi
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(0, 0))
 
@@ -1476,7 +1425,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_LexOrder() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	originalNodes := suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).GetNodes()
 
@@ -1505,7 +1454,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_MultipleDonors() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.manager.AutoRecoverResourceGroup(ctx, "rg1")
 	suite.manager.AutoRecoverResourceGroup(ctx, "rg2")
@@ -1543,7 +1492,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_RecipientAlreadyHas
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.manager.AutoRecoverResourceGroup(ctx, "rg1")
 	suite.Positive(suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
@@ -1572,7 +1521,7 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_NodeIDMapConsistenc
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 
 	// Verify nodeIDMap before swap.
@@ -1607,7 +1556,7 @@ func (suite *ResourceManagerSuite) TestGetResourceGroups() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 
 	// Get multiple RGs.
@@ -1638,7 +1587,7 @@ func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup(
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.manager.HandleNodeUp(ctx, i)
+		suite.Require().NoError(suite.manager.SetNodeSuspended(ctx, i, false))
 	}
 	suite.Equal("rg1", suite.manager.nodeIDMap[1])
 	suite.Equal("rg1", suite.manager.nodeIDMap[2])
@@ -1653,41 +1602,6 @@ func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup(
 	suite.Equal("rg1", suite.manager.nodeIDMap[1])
 	_, exists := suite.manager.nodeIDMap[2]
 	suite.False(exists, "nodeIDMap should not contain node 2 after it was removed from rg1")
-}
-
-func TestReconcileNodeRemovalAfterLostReply(t *testing.T) {
-	paramtable.Init()
-	nodes := session.NewNodeManager()
-	manager := NewResourceManager(querycoord.NewCatalog(nil), nodes)
-	var persisted []int64
-	var loseReply bool
-	save := mockey.Mock(querycoord.Catalog.SaveResourceGroup).To(func(_ querycoord.Catalog, _ context.Context, groups ...*querypb.ResourceGroup) error {
-		persisted = groups[0].GetNodes()
-		if loseReply {
-			return merr.WrapErrIoFailedErr(context.DeadlineExceeded, "save resource group")
-		}
-		return nil
-	}).Build()
-	defer save.UnPatch()
-
-	ctx := t.Context()
-	node := session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10})
-	nodes.Add(node)
-	manager.HandleNodeUp(ctx, 10)
-	require.Equal(t, []int64{10}, persisted)
-
-	nodes.Remove(10)
-	loseReply = true
-	require.ErrorIs(t, manager.HandleNodeDown(ctx, 10), context.DeadlineExceeded)
-	require.Empty(t, persisted, "the removal committed before its response was lost")
-	require.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(10))
-
-	nodes.Add(node)
-	manager.HandleNodeUp(ctx, 10)
-	loseReply = false
-	require.NoError(t, manager.ReconcileNodeRemovals(ctx, DefaultResourceGroupName))
-	require.Equal(t, []int64{10}, persisted)
-	require.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(10))
 }
 
 func TestReconcileNodeRemovalAfterResourceGroupSwap(t *testing.T) {
@@ -1721,14 +1635,14 @@ func TestReconcileNodeRemovalAfterResourceGroupSwap(t *testing.T) {
 	}))
 	for _, id := range []int64{departed, spare} {
 		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
-		manager.HandleNodeUp(ctx, id)
+		require.NoError(t, manager.SetNodeSuspended(ctx, id, false))
 	}
 	require.Equal(t, source, manager.GetResourceGroupByNodeID(departed))
 	require.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(spare))
 
 	nodes.Remove(departed)
 	saveErr = merr.WrapErrServiceUnavailableMsg("catalog unavailable")
-	require.Error(t, manager.HandleNodeDown(ctx, departed))
+	require.Error(t, manager.ReconcileNodes(ctx))
 	swap := map[string]*rgpb.ResourceGroupConfig{
 		source: newResourceGroupConfig(0, 0),
 		target: newResourceGroupConfig(1, 1),
@@ -1738,18 +1652,9 @@ func TestReconcileNodeRemovalAfterResourceGroupSwap(t *testing.T) {
 
 	saveErr = nil
 	require.NoError(t, manager.AlterResourceGroups(ctx, swap))
-	require.Equal(t, []int64{departed}, persisted[target])
-	require.NoError(t, manager.RemoveResourceGroup(ctx, source))
-
-	saveErr = merr.WrapErrServiceUnavailableMsg("catalog unavailable")
-	require.Error(t, manager.ReconcileNodeRemovals(ctx, target))
-	require.Equal(t, target, manager.GetResourceGroupByNodeID(departed))
-	require.Equal(t, []int64{departed}, persisted[target])
-
-	saveErr = nil
-	require.NoError(t, manager.ReconcileNodeRemovals(ctx, target))
-	require.Empty(t, persisted[target])
+	require.Empty(t, persisted[target], "a swap must not write the departed node into its new group")
 	require.Empty(t, manager.GetResourceGroupByNodeID(departed))
+	require.NoError(t, manager.RemoveResourceGroup(ctx, source))
 	require.NoError(t, manager.AutoRecoverResourceGroup(ctx, target))
 	require.NoError(t, manager.MeetRequirement(ctx, target))
 	require.Equal(t, []int64{spare}, persisted[target])

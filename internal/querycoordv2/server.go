@@ -447,7 +447,7 @@ func (s *Server) initObserver() {
 		s.targetMgr,
 	)
 
-	s.resourceObserver = observers.NewResourceObserver(s.meta)
+	s.resourceObserver = observers.NewResourceObserver(s.meta.ResourceManager)
 
 	s.leaderCacheObserver = observers.NewLeaderCacheObserver(
 		s.proxyClientManager,
@@ -480,6 +480,10 @@ func (s *Server) startQueryCoord() error {
 	err = s.rewatchNodes(sessions)
 	if err != nil {
 		return err
+	}
+
+	if err := s.meta.ReconcileNodes(s.ctx); err != nil {
+		mlog.Warn(s.ctx, "resource observer will retry initial membership reconciliation", mlog.Err(err))
 	}
 
 	s.wg.Add(1)
@@ -726,13 +730,17 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 	for _, nodeSession := range sessionMap {
 		nodeInfo := s.nodeMgr.Get(nodeSession.ServerID)
 		if nodeInfo == nil {
-			s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			nodeInfo = session.NewNodeInfo(session.ImmutableNodeInfo{
 				NodeID:   nodeSession.GetServerID(),
 				Address:  nodeSession.GetAddress(),
 				Hostname: nodeSession.HostName,
 				Version:  nodeSession.Version,
 				Labels:   nodeSession.GetServerLabel(),
-			}))
+			})
+			if nodeSession.Stopping {
+				nodeInfo.SetState(session.NodeStateStopping)
+			}
+			s.nodeMgr.Add(nodeInfo)
 
 			// call handleNodeUp no matter what state new querynode is in
 			// all component need this op so that stopping balance could work correctly
@@ -740,16 +748,13 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 
 			if nodeSession.Stopping {
 				mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(nodeSession.ServerID)
 				s.handleNodeStopping(nodeSession.ServerID)
 			}
 		}
 	}
 
-	// Note: Node manager doesn't persist node list, so after query coord restart, we cannot
-	// update all node statuses in resource manager based on session and node manager's node list.
-	// Therefore, manual status checking of all nodes in resource manager is needed.
-	s.meta.CheckNodesInResourceGroup(s.ctx)
+	// A fresh snapshot can also reveal stale persisted members without a delete event.
+	s.meta.NotifyNodeChange()
 
 	return nil
 }
@@ -768,7 +773,7 @@ func (s *Server) handleNodeUp(node int64) {
 	s.distController.StartDistInstance(s.ctx, node)
 
 	// need assign to new rg and replica
-	s.meta.HandleNodeUp(s.ctx, node)
+	s.meta.NotifyNodeChange()
 
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
 	s.checkerController.Check()
@@ -785,7 +790,7 @@ func (s *Server) handleNodeDown(node int64) {
 	// Clear tasks
 	s.taskScheduler.RemoveByNode(node)
 
-	_ = s.meta.HandleNodeDown(s.ctx, node) // The resource observer retries failed removals.
+	s.meta.NotifyNodeChange()
 
 	// clean node's metrics
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(node))
@@ -797,7 +802,7 @@ func (s *Server) handleNodeStopping(node int64) {
 	s.nodeMgr.Stopping(node)
 
 	// mark node as stopping in resource manager
-	s.meta.HandleNodeStopping(s.ctx, node)
+	s.meta.NotifyNodeChange()
 
 	// trigger checker to check stopping node
 	s.checkerController.Check()
