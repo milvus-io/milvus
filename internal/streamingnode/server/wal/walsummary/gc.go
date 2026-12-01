@@ -336,6 +336,17 @@ func (m *Manager) chunkReleasedLocked(chunk *streamingpb.PChannelSummaryChunkInd
 			continue
 		}
 		floor := m.dataViewRetention[index.GetVchannel()]
+		for target, source := range m.materializedSources {
+			if source != index.GetVchannel() {
+				continue
+			}
+			start := m.materializedStarts[target]
+			if index.GetTransform().GetEndTimeTick() <= start {
+				continue
+			}
+			floor = min(floor, max(start, m.gcFrontiers[target]))
+			floor = min(floor, max(start, m.dataViewRetention[target]))
+		}
 		if floor == 0 {
 			// No GC position yet: nothing of this vchannel may be released.
 			return false
@@ -379,4 +390,23 @@ func (m *Manager) SetDataViewRetention(vchannel string, startAfter uint64) {
 		m.dataViewRetention = make(map[string]uint64)
 	}
 	m.dataViewRetention[vchannel] = startAfter
+}
+
+// BindMaterializedView retains the source delete section on behalf of its target.
+func (m *Manager) BindMaterializedView(source, target string, start uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.materializedSources == nil {
+		m.materializedSources = map[string]string{}
+		m.materializedStarts = map[string]uint64{}
+	}
+	m.materializedSources[target] = source
+	m.materializedStarts[target] = start
+}
+
+func (m *Manager) ReleaseMaterializedView(target string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.materializedSources, target)
+	delete(m.materializedStarts, target)
 }

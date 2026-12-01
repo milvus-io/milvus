@@ -9,6 +9,8 @@ import (
 )
 
 type writeOnlyInsertBuffer struct {
+	filteredRows uint64
+	firstOutput  message.ImmutableMessage
 	// Successful object output is reused while DataCoord publication retries.
 	persisted    *flushResult
 	entries      []message.RetainedImmutableMessage
@@ -24,6 +26,9 @@ func (b *writeOnlyInsertBuffer) appendMessage(msg message.RetainedImmutableMessa
 		b.fromTimeTick = timetick
 	}
 	b.toTimeTick = timetick
+	if rows > 0 && b.firstOutput == nil {
+		b.firstOutput = msg.Message()
+	}
 	b.rows += rows
 	b.binarySize += binarySize
 	b.entries = append(b.entries, msg)

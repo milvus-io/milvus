@@ -36,6 +36,7 @@ func newTxnSession(
 
 // TxnSession is a session for a transaction.
 type TxnSession struct {
+	completion             chan struct{} // lazily allocated for a target flush waiting on this source transaction
 	mu                     sync.Mutex
 	vchannel               string                       // The vchannel of the session.
 	lastTimetick           uint64                       // session last timetick.
@@ -47,6 +48,7 @@ type TxnSession struct {
 	doneWait               chan struct{}                // The channel for waiting the transaction committed.
 	definitelyNotCommitted bool                         // The rollback is known not to have committed; fencing an unresolved Commit does not establish this.
 	cleanupCallbacks       []func()                     // The cleanup callbacks function for the session.
+	hasInsert              bool                         // An appended insert owns assignments on all materialized targets of this source.
 	hasNonInsert           bool                         // A successful body requires Transform consumption.
 	metricsGuard           *metricsutil.TxnMetricsGuard // The metrics guard for the session.
 }
@@ -86,7 +88,9 @@ func (s *TxnSession) AddNewMessageDoneAndKeepalive(msg message.ImmutableMessage)
 	defer s.mu.Unlock()
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
+		s.hasInsert = true
 	case message.MessageTypeUpsert:
+		s.hasInsert = true
 		if message.MustAsImmutableUpsertMessageV2(msg).Header().GetDeleteRows() > 0 {
 			s.hasNonInsert = true
 		}
@@ -306,6 +310,10 @@ func (s *TxnSession) cleanupIfExpiredOrDone(ts uint64) (cleaned, retryable bool)
 
 // cleanup calls the cleanup functions.
 func (s *TxnSession) cleanup() {
+	if s.completion != nil {
+		close(s.completion)
+		s.completion = nil
+	}
 	for _, f := range s.cleanupCallbacks {
 		f()
 	}
