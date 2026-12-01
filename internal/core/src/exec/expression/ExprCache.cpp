@@ -18,6 +18,7 @@
 
 #include <folly/ScopeGuard.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <chrono>
@@ -870,9 +871,12 @@ ExprResCacheManager::TryAcquireDiskBytes(
         bool found = false;
         {
             std::lock_guard clock_lock(disk_clock_mutex_);
-            // Each entry has at most five Clock usage credits; one extra pass
-            // selects a victim. Also bounded when every file is pinned.
-            const auto scan_limit = disk_clock_segments_.size() * 6;
+            // Bound each lock hold, including visits to pinned/protected files.
+            // Keep the hand and decremented usage credits for later attempts;
+            // exhausted scans let the writer fall back to charged local slots.
+            constexpr size_t kMaxCandidates = 256;
+            const auto scan_limit =
+                std::min(disk_clock_segments_.size() * 6, kMaxCandidates);
             for (size_t scanned = 0; scanned < scan_limit; ++scanned) {
                 if (disk_clock_hand_ >= disk_clock_segments_.size()) {
                     disk_clock_hand_ = 0;

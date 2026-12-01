@@ -4093,6 +4093,71 @@ TEST_F(DiskCacheRegistrationTest, AllPinnedFilesSurviveFailedAdmission) {
     Peer::AssertDiskState(manager, keys.size());
 }
 
+TEST_F(DiskCacheRegistrationTest,
+       BoundedScansPreserveProgressAndAllowLocalSlotReuse) {
+    constexpr size_t kFiles = 300;
+    config.disk_max_bytes = kFiles * 345;
+    ASSERT_TRUE(manager.SetConfig(config));
+    std::vector<milvus::test::ExprCacheKey> keys;
+    std::vector<Peer::ReadHandle> readers;
+    for (size_t i = 0; i < kFiles; ++i) {
+        keys.emplace_back(6000 + i, "initial");
+        manager.Put(keys.back(), value);
+        readers.push_back(
+            Peer::AcquireReadHandle(manager, keys.back(), value.active_count));
+        ASSERT_TRUE(readers.back());
+    }
+    ASSERT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes);
+    ASSERT_EQ(Peer::DiskClockHand(manager), 0u);
+
+    // All files are pinned. Each failed growth must stop early and reuse a
+    // charged slot in the writing file, while the next scan resumes its hand.
+    auto previous = keys.back();
+    for (size_t attempt = 1; attempt <= 2; ++attempt) {
+        const milvus::test::ExprCacheKey next{
+            previous.segment_id, "replacement-" + std::to_string(attempt)};
+        manager.Put(next, value);
+        EXPECT_EQ(Peer::DiskClockHand(manager), (attempt * 256) % kFiles);
+        EXPECT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes);
+        EXPECT_EQ(manager.GetEntryCount(), kFiles);
+        ExpectHit(next);
+        EXPECT_EQ(milvus::test::CacheReadStatus(
+                      manager, previous, value.active_count),
+                  ExprResCacheManager::LookupResult::Miss);
+        previous = next;
+    }
+
+    // One file becomes evictable. Failed scans must retain its reduced heat
+    // as well as their position, so later growth can reclaim it.
+    constexpr size_t kVictim = 250;
+    readers[kVictim] = {};
+    const auto initial_usage = Peer::DiskSegmentUsage(manager, keys[kVictim]);
+    ASSERT_GT(initial_usage, 0);
+    const milvus::test::ExprCacheKey next{previous.segment_id, "cool-victim"};
+    manager.Put(next, value);
+    EXPECT_EQ(Peer::DiskSegmentUsage(manager, keys[kVictim]),
+              initial_usage - 1);
+    ExpectHit(next);
+    for (size_t attempt = 0;
+         attempt < 8 &&
+         Peer::IsDiskSegmentRegistered(manager, keys[kVictim].segment_id);
+         ++attempt) {
+        const milvus::test::ExprCacheKey retry{
+            next.segment_id, "retry-" + std::to_string(attempt)};
+        manager.Put(retry, value);
+        ExpectHit(retry);
+    }
+    EXPECT_FALSE(
+        Peer::IsDiskSegmentRegistered(manager, keys[kVictim].segment_id));
+    EXPECT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes - 345 + 281);
+    Peer::AssertDiskState(manager, kFiles - 1);
+    for (size_t i = 0; i + 1 < kFiles; ++i) {
+        if (i != kVictim) {
+            ExpectHit(keys[i]);
+        }
+    }
+}
+
 TEST_F(DiskCacheRegistrationTest, EvictionSkipsPinnedFileForIdleVictim) {
     config.disk_max_bytes = 2 * 345;
     ASSERT_TRUE(manager.SetConfig(config));

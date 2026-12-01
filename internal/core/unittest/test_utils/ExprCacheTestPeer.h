@@ -113,6 +113,12 @@ class ExprCacheTestPeer {
         return manager.disk_segment_usage_.at(key.SegmentKey());
     }
 
+    static size_t
+    DiskClockHand(ExprResCacheManager& manager) {
+        std::lock_guard lock(manager.disk_clock_mutex_);
+        return manager.disk_clock_hand_;
+    }
+
     static ExprResCacheManager::LookupResult
     Get(ExprResCacheManager& manager,
         const ExprResCacheManager::Key& key,

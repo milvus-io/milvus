@@ -358,7 +358,11 @@ hits and `Put` writes touch a segment-level Clock usage counter. Before writing 
 header or previously uncharged slot, the writer reserves capacity from a shared
 budget. On exhaustion the manager detaches Clock victims other than the writing
 segment, destroys them outside its locks, and retries. Reader/writer-held files
-are skipped and keep their reservations. If growth still fails, the writing file
+are skipped and keep their reservations. Each victim search visits at most
+`min(6 * file_count, 256)` candidates, including skipped files, while holding the
+directory and Clock locks. Exhausting this scan budget fails the reservation;
+the Clock position and decremented usage credits survive for later attempts.
+If growth still fails, the writing file
 reuses a free charged slot, or evicts a local Clock victim for a new expression.
 This reuse neither grows nor releases the reservation. The file's exclusive lock
 waits for active reads before unpublishing a victim; its slot is overwritten only
