@@ -119,6 +119,12 @@ func TestJSONFlatIndexLogicalAndPhysicalViews(t *testing.T) {
 	typed.IndexID, typed.IndexName = 11, "typed"
 	typed.IndexParams[1].Value = "DOUBLE"
 	putJSONFlatTestIndex(m, typed)
+	s.allocator = meta.NewMockAllocator(t)
+	versioned, err := s.ListIndexes(context.Background(), &indexpb.ListIndexesRequest{CollectionID: 1, WithDefinitionVersion: true})
+	require.NoError(t, merr.CheckRPCCall(versioned, err))
+	require.Positive(t, versioned.GetDefinitionVersion())
+	require.Len(t, versioned.GetIndexInfos(), 1)
+	assert.Equal(t, typed.IndexID, versioned.GetIndexInfos()[0].GetIndexID())
 	assert.True(t, m.HasIndex(1))
 	assert.True(t, m.IsUnIndexedSegment(1, 100))
 	m.UpdateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 100, IndexID: 11, BuildID: 1001, IndexState: commonpb.IndexState_Finished})

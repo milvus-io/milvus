@@ -2725,6 +2725,7 @@ type proxyConfig struct {
 	MaxResultEntries                  ParamItem `refreshable:"true"`
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
+	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 
 	AccessLog AccessLogConfig
@@ -3438,6 +3439,20 @@ Disabled if the value is less or equal to 0.`,
 		Export:       false,
 	}
 	p.EnableLocalCollectionVisibility.Init(base.mgr)
+	p.MetaCacheFillTimeout = ParamItem{
+		Key:          "proxy.metaCacheFillTimeout",
+		Version:      "3.0.8",
+		DefaultValue: "60",
+		Doc:          "Maximum time in seconds for the RPCs of one Proxy metadata cache fill. A shorter caller deadline takes precedence.",
+		Formatter: func(v string) string {
+			if getAsDuration(v, time.Second) <= 0 {
+				return p.MetaCacheFillTimeout.DefaultValue
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.MetaCacheFillTimeout.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",
@@ -6663,7 +6678,7 @@ exceeds this threshold, the earliest growing segments will be sealed.`,
 	p.DVForceAllIndexReady = ParamItem{
 		Key:          "dataCoord.dataview.forceAllIndexReady",
 		Version:      "2.6.2",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          `If set to true, Milvus will wait all indices ready before the segment appears in indexed dataview.`,
 		Export:       false,
 	}
@@ -9225,6 +9240,7 @@ type streamingConfig struct {
 	WALBalancerPolicyVChannelFairRebalanceTolerance     ParamItem `refreshable:"true"`
 	WALBalancerPolicyVChannelFairRebalanceMaxStep       ParamItem `refreshable:"true"`
 	WALBalancerExpectedInitialStreamingNodeNum          ParamItem `refreshable:"true"`
+	WALBalancerExpectedStreamingNodeNumPerRG            ParamItem `refreshable:"true"`
 
 	// broadcaster
 	WALBroadcasterConcurrencyRatio       ParamItem `refreshable:"false"`
@@ -9508,6 +9524,20 @@ then open the streaming service to continue the upgrade process.`,
 		Export:       false,
 	}
 	p.WALBalancerExpectedInitialStreamingNodeNum.Init(base.mgr)
+
+	p.WALBalancerExpectedStreamingNodeNumPerRG = ParamItem{
+		Key:     "streaming.walBalancer.expectedStreamingNodeNumPerRG",
+		Version: "3.1.0",
+		Doc: `The expected available streaming node number per resource group, 0 by default, means no expected number (disabled).
+When set to N (> 0), the WAL balancer suspends the automatic rebalance until every resource group that owns
+read-write pchannels has at least N available streaming nodes. Intended for blue-green rolling upgrades: keep newly
+added streaming nodes from absorbing channels until each resource group (one resource group equals one replica under
+strictResourceGroupIsolation) has its full streaming node quota. New WAL assignment, failure recovery, frozen-node
+evacuation and manual transfer are not affected.`,
+		DefaultValue: "0",
+		Export:       false,
+	}
+	p.WALBalancerExpectedStreamingNodeNumPerRG.Init(base.mgr)
 
 	p.WALBroadcasterConcurrencyRatio = ParamItem{
 		Key:          "streaming.walBroadcaster.concurrencyRatio",

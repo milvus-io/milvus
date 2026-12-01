@@ -18,6 +18,7 @@
 package index
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -77,7 +78,10 @@ type IndexMeta struct {
 
 	// collectionIndexes records which indexes are on the collection
 	// collID -> indexID -> index
-	fieldIndexLock      sync.RWMutex
+	fieldIndexLock sync.RWMutex
+	// A new cell identifies a new definition snapshot, including an empty one.
+	// Its timestamp is allocated on the first versioned read. Both are protected by fieldIndexLock.
+	definitionVersions  map[int64]*uint64
 	segmentLocksOnce    sync.Once
 	segmentLocks        *lock.KeyLock[int64]
 	Indexes             map[UniqueID]map[UniqueID]*model.Index
@@ -265,6 +269,10 @@ func (m *IndexMeta) ReloadFromKV(collectionIDs []int64) error {
 func (m *IndexMeta) updateCollectionIndex(index *model.Index) {
 	if _, ok := m.Indexes[index.CollectionID]; !ok {
 		m.Indexes[index.CollectionID] = make(map[UniqueID]*model.Index)
+	}
+	previous := m.Indexes[index.CollectionID][index.IndexID]
+	if m.definitionVersions[index.CollectionID] != nil && !proto.Equal(model.MarshalIndexModel(previous), model.MarshalIndexModel(index)) {
+		delete(m.definitionVersions, index.CollectionID)
 	}
 	m.Indexes[index.CollectionID][index.IndexID] = index
 }
@@ -773,6 +781,54 @@ func (m *IndexMeta) GetIndexesForCollection(collID UniqueID, indexName string) [
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 
+	return m.getIndexesForCollectionLocked(collID, indexName)
+}
+
+// GetIndexSnapshot binds a TSO to a committed definition list. Allocating it
+// outside fieldIndexLock keeps unrelated collections and DDL moving. A DDL
+// that replaced the list while allocation was in flight invalidates the cell.
+func (m *IndexMeta) GetIndexSnapshot(ctx context.Context, collID int64, allocate func(context.Context) (uint64, error)) ([]*model.Index, int64, error) {
+	for {
+		m.fieldIndexLock.RLock()
+		cell := m.definitionVersions[collID]
+		if cell != nil && *cell != 0 {
+			indexes, version := m.getIndexesForCollectionLocked(collID, ""), *cell
+			m.fieldIndexLock.RUnlock()
+			slices.SortFunc(indexes, func(a, b *model.Index) int { return cmp.Compare(a.IndexID, b.IndexID) })
+			return indexes, int64(version), nil
+		}
+		m.fieldIndexLock.RUnlock()
+
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions == nil {
+			m.definitionVersions = make(map[int64]*uint64)
+		}
+		cell = m.definitionVersions[collID]
+		if cell == nil {
+			cell = new(uint64)
+			m.definitionVersions[collID] = cell
+		}
+		m.fieldIndexLock.Unlock()
+
+		ts, err := allocate(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ts == 0 {
+			return nil, 0, merr.WrapErrServiceInternal("TSO returned zero for index definition version")
+		}
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions[collID] == cell && *cell == 0 {
+			*cell = ts
+		}
+		m.fieldIndexLock.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func (m *IndexMeta) getIndexesForCollectionLocked(collID UniqueID, indexName string) []*model.Index {
 	indexInfos := make([]*model.Index, 0)
 	for _, index := range m.Indexes[collID] {
 		if index.IsDeleted {
@@ -860,8 +916,14 @@ func (m *IndexMeta) JSONFlatSchemaReady(collectionID UniqueID) bool {
 }
 
 func (m *IndexMeta) GetPhysicalIndexesForCollection(collID UniqueID) []*model.Index {
+	return m.FilterPhysicalIndexes(collID, m.GetIndexesForCollection(collID, ""))
+}
+
+// FilterPhysicalIndexes projects an existing definition snapshot without rereading
+// definitions, so the result retains the snapshot's definition version.
+func (m *IndexMeta) FilterPhysicalIndexes(collID UniqueID, indexes []*model.Index) []*model.Index {
 	classify := m.indexClassifier(collID)
-	return lo.Filter(m.GetIndexesForCollection(collID, ""), func(index *model.Index, _ int) bool {
+	return lo.Filter(indexes, func(index *model.Index, _ int) bool {
 		return classify(index) == indexPhysical
 	})
 }
@@ -928,7 +990,7 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 
 	deletedSet := make(map[UniqueID]struct{}, len(indexes))
 	for _, index := range indexes {
-		m.Indexes[index.CollectionID][index.IndexID] = index
+		m.updateCollectionIndex(index)
 		deletedSet[index.IndexID] = struct{}{}
 	}
 
@@ -1446,6 +1508,9 @@ func (m *IndexMeta) RemoveIndex(ctx context.Context, collID, indexID UniqueID) e
 		return err
 	}
 
+	if idx := m.Indexes[collID][indexID]; idx != nil && !idx.IsDeleted {
+		delete(m.definitionVersions, collID)
+	}
 	delete(m.Indexes[collID], indexID)
 	if len(m.Indexes[collID]) == 0 {
 		delete(m.Indexes, collID)
@@ -1546,23 +1611,26 @@ func (m *IndexMeta) GetUnindexedSegments(collectionID int64, segmentIDs []int64)
 }
 
 func (m *IndexMeta) AllDenseWithDiskIndex(collectionID int64, schema *schemapb.CollectionSchema) bool {
-	indexInfos := m.GetIndexesForCollection(collectionID, "")
-
-	// dense vector fields only, struct vector sub-fields included
-	vectorFields := lo.Filter(typeutil.GetVectorFieldSchemas(schema), func(field *schemapb.FieldSchema, _ int) bool {
-		return !typeutil.IsSparseFloatVectorType(field.GetDataType())
-	})
-	fieldIndexTypes := lo.SliceToMap(indexInfos, func(t *model.Index) (int64, indexparamcheck.IndexType) {
-		return t.FieldID, meta.GetIndexType(t.IndexParams)
-	})
-	vectorFieldsWithDiskIndex := lo.Filter(vectorFields, func(field *schemapb.FieldSchema, _ int) bool {
-		if indexType, ok := fieldIndexTypes[field.FieldID]; ok {
-			return vecindexmgr.GetVecIndexMgrInstance().IsDiskVecIndex(indexType)
+	m.fieldIndexLock.RLock()
+	indexes := m.Indexes[collectionID]
+	fieldIndexTypes := make(map[int64]indexparamcheck.IndexType, len(indexes))
+	for _, index := range indexes {
+		if !index.IsDeleted {
+			fieldIndexTypes[index.FieldID] = meta.GetIndexType(index.IndexParams)
 		}
-		return false
-	})
+	}
+	m.fieldIndexLock.RUnlock()
 
-	return len(vectorFields) == len(vectorFieldsWithDiskIndex)
+	for _, field := range typeutil.GetVectorFieldSchemas(schema) {
+		if typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+			continue
+		}
+		indexType, ok := fieldIndexTypes[field.GetFieldID()]
+		if !ok || !vecindexmgr.GetVecIndexMgrInstance().IsDiskVecIndex(indexType) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *IndexMeta) HasIndex(collectionID int64) bool {
