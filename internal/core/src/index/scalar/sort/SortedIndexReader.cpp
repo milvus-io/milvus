@@ -16,6 +16,7 @@
 
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/scalar/sort/SortedMembership.h"
+#include "index/scalar/sort/SortedTopRows.h"
 
 #include <algorithm>
 #include <cstring>
@@ -857,6 +858,20 @@ template <typename T>
 int64_t
 SortedIndexReader<T>::Count() const {
     return *index_->Metadata().count;
+}
+
+template <typename T>
+std::optional<std::vector<int64_t>>
+SortedIndexReader<T>::TryTopRows(const TargetBitmapView& excluded,
+                                 bool ascending,
+                                 size_t limit) const {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        if (CoordDomain() == Domain::Row && Count() == excluded.size()) {
+            return detail::TrySortedTopRows(
+                GetStorage()->values.Entries(), excluded, ascending, limit);
+        }
+    }
+    return std::nullopt;
 }
 
 template <typename T>

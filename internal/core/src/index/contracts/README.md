@@ -81,6 +81,7 @@ iterators and borrowed storage views must retain their exact storage pin for the
 | `ReaderCaps.h` | Metadata-only capability description of a single inventory entry |
 | `IScalarPredicateReader.h` | Point and range queries; string inputs are `string_view`s borrowed for the duration of the call |
 | `INullReader.h` | Null queries, independent of point queries; no separate caps bit |
+| `IOrderedRowReader.h` | Bounded selection in key order over an exclusion mask. An empty result means no visible rows; `nullopt` means the caller must use its original selection path. |
 | `IPatternMatchReader.h` | String pattern matching and the adapter for typed readers; exactness and the per-call cost guard are expressed separately |
 | `ITextMatchReader.h` | Tokenized full-text queries; supporting text match does not imply supporting null queries |
 | `INgramReader.h` | ngram candidate superset; the consumer reads the raw values and verifies them exactly |

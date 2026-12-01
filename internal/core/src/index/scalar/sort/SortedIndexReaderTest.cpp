@@ -229,6 +229,34 @@ TEST(SortedIndexReaderTest, ProvidesInt64Queries) {
               nullptr);
 }
 
+TEST(SortedIndexReaderTest, OrderedWindowHonorsMaskAndDiscardsPartialWalk) {
+    std::array<int64_t, 32> values;
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = (i * 17) % values.size();
+    }
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend =
+        ScalarReaderBackends().Get<int64_t>("SortedInt64NonNull");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    const auto* ordered = dynamic_cast<const IOrderedRowReader*>(reader.get());
+    ASSERT_NE(nullptr, ordered);
+    TargetBitmap mask(values.size(), false);
+    TargetBitmapView view(mask.data(), mask.size());
+    mask.set(0);
+    EXPECT_EQ(ordered->TryTopRows(view, true, 2),
+              (std::vector<int64_t>{17, 2}));
+    EXPECT_EQ(ordered->TryTopRows(view, false, 2),
+              (std::vector<int64_t>{15, 30}));
+    for (size_t i = 0; i < values.size(); ++i) {
+        mask[i] = values[i] != 2 && values[i] != 31;
+    }
+    EXPECT_FALSE(
+        ordered->TryTopRows(view, true, 2));  // Second hit past budget.
+    EXPECT_EQ(ordered->TryTopRows(view, true, 4),
+              (std::vector<int64_t>{2, 15}));  // Exhausted: genuinely short.
+}
+
 TEST(SortedIndexReaderTest, ProvidesVarcharQueries) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("SortedVarchar");

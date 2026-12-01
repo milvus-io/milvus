@@ -619,12 +619,23 @@ BuildOrderByProjectNode(const proto::plan::QueryPlanNode& query,
     // Save pipeline field IDs before moving project_ids into ProjectNode.
     auto pipeline_field_ids = project_ids;
 
+    std::optional<plan::ProjectNode::OrderedWindow> window;
+    if (!is_element_level && order_by_field_count == 1 && query.limit() > 0) {
+        const auto& order = query.order_by_fields(0);
+        const auto key = FieldId(order.field_id());
+        const auto type = schema->GetFieldType(key);
+        if (IsIntegerDataType(type) && type != DataType::BOOL &&
+            !(*schema)[key].is_nullable()) {
+            window.emplace(key, order.ascending(), query.limit());
+        }
+    }
     auto plannode =
         std::make_shared<plan::ProjectNode>(milvus::plan::GetNextPlanNodeId(),
                                             std::move(project_ids),
                                             std::move(project_names),
                                             std::move(project_types),
-                                            sources);
+                                            sources,
+                                            window);
     return {
         plannode, std::move(deferred_field_ids), std::move(pipeline_field_ids)};
 }
