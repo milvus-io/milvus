@@ -460,7 +460,7 @@ func (s *globalTaskScheduler) completeOnCoordinator(task Task, local Coordinator
 		defer s.localTasks.Remove(taskID)
 		ctx, cancel := context.WithTimeout(s.ctx, paramtable.Get().DataCoordCfg.RequestTimeoutSeconds.GetAsDuration(time.Second))
 		defer cancel()
-		switch local.CompleteOnCoordinator(ctx) {
+		switch local.CompleteOnCoordinator(ctx, s.cluster) {
 		case LocalCompleted:
 			s.backoffs.Remove(taskID)
 		case LocalRetry:

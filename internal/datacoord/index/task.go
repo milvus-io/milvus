@@ -276,7 +276,7 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	}
 	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
 	case indexLogicalOnlyJSONFlat:
-		return it.NodeID == 0 // Assigned work still needs worker cancellation.
+		return true
 	case indexUnknown:
 		return false
 	}
@@ -303,13 +303,12 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	return false
 }
 
-func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context) globalTask.CoordinatorResult {
+func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster session.Cluster) globalTask.CoordinatorResult {
 	if prepared := it.prepareForWorker(ctx); prepared != nil {
-		// Assigned work needs the cluster handle to cancel its worker first.
-		if !prepared.jsonFlat || it.NodeID != 0 {
+		if !prepared.jsonFlat {
 			return globalTask.LocalNeedsWorker
 		}
-		it.retireJSONFlatTask(ctx, nil)
+		it.retireJSONFlatTask(ctx, cluster)
 	}
 	switch it.GetTaskState() {
 	case taskcommon.None, taskcommon.Failed, taskcommon.Finished:

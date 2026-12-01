@@ -560,23 +560,20 @@ func TestJSONFlatTaskCoordinatorCompletion(t *testing.T) {
 			mt := &meta.Meta{IndexCatalog: m, Collections: typeutil.NewConcurrentMap[UniqueID, *meta.CollectionInfo](), Segments: meta.NewSegmentsInfo()}
 			mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}})
 			build := newIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, m, nil, nil, nil)
-			assert.Equal(t, !assigned, build.CanCompleteOnCoordinator())
+			assert.True(t, build.CanCompleteOnCoordinator())
 			if assigned {
-				assert.Equal(t, task.LocalNeedsWorker, build.CompleteOnCoordinator(ctx))
-				_, exists := m.GetIndexJob(1000)
-				require.True(t, exists, "assigned work must be canceled before cleanup")
 				worker := session.NewMockCluster(t)
 				worker.EXPECT().DropIndex(nodeID, int64(1000)).Return(nil).Once()
 				catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
-				build.CreateTaskOnWorker(20, worker, taskcommon.Resource{})
+				assert.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(ctx, worker))
 			} else {
 				// Local cleanup must retain the scheduler's bounded context.
 				catalog.EXPECT().DropSegmentIndex(ctx, int64(1), int64(0), int64(100), int64(1000)).Return(merr.ErrServiceUnavailable).Once()
-				assert.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(ctx))
+				assert.Equal(t, task.LocalRetry, build.CompleteOnCoordinator(ctx, nil))
 				_, exists := m.GetIndexJob(1000)
 				require.True(t, exists, "failed persistence must remain scheduled")
 				catalog.EXPECT().DropSegmentIndex(ctx, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
-				assert.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(ctx))
+				assert.Equal(t, task.LocalCompleted, build.CompleteOnCoordinator(ctx, nil))
 			}
 			_, exists := m.GetIndexJob(1000)
 			assert.False(t, exists)
