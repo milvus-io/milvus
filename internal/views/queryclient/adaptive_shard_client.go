@@ -286,7 +286,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}
 		}
 		recordCompleted := func(latency time.Duration, success, hedgeWon bool) {
-			if cfg.HedgeEnabled && (multiReplica || hedgeSent) {
+			if multiReplica || hedgeSent {
 				s.selection.completed(key, latency, success, hedgeSent, hedgeWon)
 			}
 		}

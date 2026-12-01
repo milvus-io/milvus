@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -1198,6 +1199,10 @@ func TestOverloadRetryExcludesReplicaAcrossViewVersions(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}}
+	// Both equal-weight draws choose replica 1 without ID exclusion.
+	rng := rand.New(rand.NewSource(2))
+	require.Less(t, rng.Float64(), 0.5)
+	require.Less(t, rng.Float64(), 0.5)
 	client = adaptiveTestClient(planner, service)
 	client.replicas.channels["channel"] = &replicaRoute{
 		changed: make(chan struct{}),
@@ -1211,7 +1216,7 @@ func TestOverloadRetryExcludesReplicaAcrossViewVersions(t *testing.T) {
 	}
 	client.selectionConfig = func() ReplicaSelectionConfig {
 		cfg := adaptiveTestConfig()
-		cfg.LatencyWeighted = false
+		cfg.LatencyWeighted = true
 		cfg.HedgeEnabled = false
 		return cfg
 	}
@@ -1256,4 +1261,28 @@ func TestOverloadExtraAttemptBudgetSharedAcrossOpenCalls(t *testing.T) {
 	_, err = client.executeShard(t.Context(), "channel", params)
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Len(t, dispatched, 3, "a stream restart must not grant another overload failover")
+}
+
+func TestAdaptiveSamplesWhileHedgingDisabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			return adaptiveTestPlan(shard), nil
+		}}
+		calls := 0
+		service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			calls++
+			time.Sleep(500 * time.Millisecond)
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+		}}
+		client := adaptiveTestClient(planner, service)
+		cfg := adaptiveTestConfig()
+		cfg.HedgeEnabled = false
+		client.selectionConfig = func() ReplicaSelectionConfig { return cfg }
+		_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+		cfg.HedgeEnabled = true
+		key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
+		require.Equal(t, 500*time.Millisecond, client.selection.hedgeDelay(key, cfg), "live enabling must use latency observed while hedging was off")
+	})
 }

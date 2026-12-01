@@ -802,6 +802,8 @@ queryNode:
     unsolvedQueueSize: 1024
     # The share of the time a read task has left when it is queued that it may wait in the queue.
     # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+    # Without another eligible replica, the refusal reaches the caller.
+    # Tasks labeled DeleteQueryLabel are exempt; queue capacity and deadlines still apply.
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0.15
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.

@@ -300,8 +300,8 @@ func replicaAttemptPenalty(ctx context.Context, start, now time.Time) time.Durat
 func (p *replicaPolicy) hedgeDelay(key replicaPolicyKey, cfg ReplicaSelectionConfig) time.Duration {
 	delay := cfg.HedgeMinDelay
 	shard := p.shardFor(key)
-	now := time.Now()
 	shard.mu.Lock()
+	now := time.Now()
 	if stats := shard.keys[key]; stats != nil {
 		if quantile, ok := stats.requests.p99(now, &shard.scratch); ok {
 			delay = max(delay, quantile)

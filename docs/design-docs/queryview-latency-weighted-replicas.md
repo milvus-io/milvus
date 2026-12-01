@@ -134,6 +134,16 @@ has waited more than half of the new task's limit. Already-expired tasks fail
 as expired rather than overloaded, and tasks waiting beyond their limit by
 dequeue time are refused then (`read_task_queue_duration{outcome="overloaded"}`).
 
+Tasks whose context carries `DeleteQueryLabel` are exempt from this queue wait
+limit. This protects legacy delete-by-expression QueryStream tasks: another
+worker may already have published deletes while this task is still queued.
+Queue capacity, cancellation, and request deadlines still apply; this exemption
+does not make deletion atomic.
+The QueryView delete path collects the complete read batch before publishing
+deletes, so it does not share this streaming partial-delete failure mode.
+For ordinary reads without another eligible replica, including single-replica
+collections, a queue-wait refusal is returned to the caller.
+
 With a positive ratio, QueryNode also submits QueryView Search and Query tasks
 to its read scheduler. The view retains its selected segment handles until
 the task completes or the queue refuses it. The scheduler executes those
@@ -214,8 +224,11 @@ pruned group does not add a separate observation for every rejected member. Pinn
 Unknown replica latency uses the candidate fallback before applying the current
 failure penalty. A recent penalty still suppresses a replica with no successes;
 a small decayed penalty cannot make an unknown replica appear faster than the
-fallback. Hedge-delay samples continue to be collected while hedging is disabled
-so live enabling can use the observed workload latency.
+fallback. With latency-weighted selection enabled, multi-replica requests continue
+collecting hedge-delay samples while hedging is disabled, so live enabling uses
+the observed workload latency. Single-replica requests retain no sample state.
+Sample and hedge-outcome timestamps use monotonic offsets in pointer-free rings.
+After warmup, p99 is cached for 250 ms and recomputed with shard-local scratch.
 
 ## Default behavior and streaming boundary
 
