@@ -1159,7 +1159,7 @@ TEST_F(FileWriterTest, LocalFileIOPoolUsesPriorityWorkerExecutor) {
 
     auto thread_name = std::move(future).get();
     EXPECT_EQ(thread_name.rfind("MILVUS_LF_IO_", 0), 0);
-    EXPECT_EQ(executor->getNumPriorities(), 2);
+    EXPECT_EQ(executor->getNumPriorities(), 3);
 }
 
 TEST_F(FileWriterTest, LocalFileIOWorkerCanUseFileWriter) {
