@@ -331,7 +331,7 @@ def test_list_nondefault_database_permissions(host, port, token, transport):
                 assert result["code"] == 0, result
                 if result["rows"]:
                     row, = result["rows"]
-                    assert row["kind"] == "Search" and row["user"] == owner and row["expr"] == expr, row
+                    assert (row["kind"], row["user"], row["expr"], row["db"]) == ("Search", owner, expr, database), row
                     break
                 assert not call.done(), "Search completed before scoped List observed it"
                 sleep(0.02)
