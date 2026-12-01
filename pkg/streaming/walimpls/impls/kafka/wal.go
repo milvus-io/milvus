@@ -18,8 +18,9 @@ var _ walimpls.WALImpls = (*walImpl)(nil)
 
 type walImpl struct {
 	*helper.WALHelper
-	p              *kafka.Producer
-	consumerConfig kafka.ConfigMap
+	p                   *kafka.Producer
+	transactionalWriter *kafkaTransactionalWriter
+	consumerConfig      kafka.ConfigMap
 }
 
 func (w *walImpl) WALName() message.WALName {
@@ -38,14 +39,17 @@ func (w *walImpl) Append(ctx context.Context, msg message.MutableMessage) (messa
 		header := kafka.Header{Key: key, Value: []byte(value)}
 		headers = append(headers, header)
 	}
-	ch := make(chan kafka.Event, 1)
 	topic := w.Channel().Name
-
-	if err := w.p.Produce(&kafka.Message{
+	record := &kafka.Message{
 		TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: 0},
 		Value:          pb.Payload,
 		Headers:        headers,
-	}, ch); err != nil {
+	}
+	if w.transactionalWriter != nil {
+		return w.transactionalWriter.Append(ctx, record)
+	}
+	ch := make(chan kafka.Event, 1)
+	if err := w.p.Produce(record, ch); err != nil {
 		return nil, err
 	}
 
@@ -114,7 +118,8 @@ func (w *walImpl) Truncate(ctx context.Context, id message.MessageID) error {
 }
 
 func (w *walImpl) Close() {
-	// The lifetime control of the producer is delegated to the wal adaptor.
-	// So we just make resource cleanup here.
-	// But kafka producer is not topic level, so we don't close it here.
+	if w.transactionalWriter != nil {
+		w.transactionalWriter.Close()
+	}
+	// The opener owns the producer shared by non-transactional WALs.
 }

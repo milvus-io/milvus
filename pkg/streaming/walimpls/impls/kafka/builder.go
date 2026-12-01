@@ -27,6 +27,10 @@ func (b *builderImpl) Name() message.WALName {
 // Build build a wal instance.
 func (b *builderImpl) Build() (walimpls.OpenerImpls, error) {
 	producerConfig, consumerConfig := b.getProducerConfig(), b.getConsumerConfig()
+	if paramtable.Get().KafkaCfg.EnableTransactionalWAL.GetAsBool() {
+		consumerConfig.SetKey("isolation.level", "read_committed")
+		return &transactionalOpener{producerConfig: producerConfig, consumerConfig: consumerConfig}, nil
+	}
 
 	p, err := kafka.NewProducer(&producerConfig)
 	if err != nil {
