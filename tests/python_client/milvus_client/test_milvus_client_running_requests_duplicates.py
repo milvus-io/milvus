@@ -6,19 +6,22 @@ from uuid import uuid4
 import pytest
 import requests
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import management_clients as management_clients
-from milvus_client.running_requests_helpers import (
+from common.running_requests import management_clients as management_clients
+from common.running_requests import (
     management_records,
     search_collection,
     search_for_management,
     wait_for_requests,
 )
+from common.running_requests import running_requests_endpoint as running_requests_endpoint
 from pymilvus import MilvusException
 
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.parametrize("transport", ["python", "rest"])
-def test_duplicate_live_cancel_id_and_post_exit_retry(transport, management_clients, host, port, token):
+def test_duplicate_live_cancel_id_and_post_exit_retry(
+    running_requests_endpoint, transport, management_clients, host, port, token
+):
     app, operator = management_clients
     collection = f"running_requests_duplicate_{uuid4().hex}"
     expr = "id >= 0"
@@ -33,7 +36,7 @@ def test_duplicate_live_cancel_id_and_post_exit_retry(transport, management_clie
             assert all(node.answered and not node.unimplemented for node in result.node_results), result
             return [(row.request_id, row.state) for row in result.canceled], result.not_found, result.undetermined
         response = requests.post(
-            f"http://{host}:{port}/v2/vectordb/requests/running/cancel",
+            f"{running_requests_endpoint}/v2/vectordb/requests/running/cancel",
             headers=headers,
             json={"requestIds": ids, "reason": reason},
             timeout=10,

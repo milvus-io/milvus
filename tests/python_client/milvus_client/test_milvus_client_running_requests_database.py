@@ -8,15 +8,18 @@ from uuid import uuid4
 import pytest
 import requests
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import NQ, search_collection, search_for_management
-from milvus_client.running_requests_helpers import management_clients as management_clients
+from common.running_requests import NQ, search_collection, search_for_management
+from common.running_requests import management_clients as management_clients
+from common.running_requests import running_requests_endpoint as running_requests_endpoint
 from pymilvus import MilvusClient, MilvusException
 
 
 @pytest.mark.tags(CaseLabel.L1)
-def test_rest_list_database_scope_with_same_named_collections(management_clients, host, port, token):
+def test_rest_list_database_scope_with_same_named_collections(
+    running_requests_endpoint, management_clients, host, port, token
+):
     default, operator = management_clients
-    uri = f"http://{host}:{port}"
+    uri = f"{running_requests_endpoint}"
     db = f"running_requests_db_{uuid4().hex}"
     collection = f"running_requests_same_name_{uuid4().hex}"
     reason = f"db-scope-{uuid4().hex}"

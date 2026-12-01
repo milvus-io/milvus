@@ -1,5 +1,6 @@
 """Shared setup and observation helpers for running-request E2E tests."""
 
+import logging
 from contextlib import ExitStack, contextmanager
 from time import monotonic, sleep
 
@@ -14,6 +15,21 @@ TOPK = 10
 
 
 @contextmanager
+def _drop_after_use(app, collection):
+    """Keep the original failure visible if an unavailable server also prevents cleanup."""
+    try:
+        yield
+    except BaseException:
+        try:
+            app.drop_collection(collection, timeout=30)
+        except Exception:
+            logging.getLogger(__name__).warning("Collection cleanup also failed: %s", collection, exc_info=True)
+        raise
+    else:
+        app.drop_collection(collection, timeout=30)
+
+
+@contextmanager
 def search_collection(app, collection, *, fields=("vector",), index_type="FLAT", rows=ROWS):
     with ExitStack() as resources:
         schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -21,7 +37,7 @@ def search_collection(app, collection, *, fields=("vector",), index_type="FLAT",
         for field in fields:
             schema.add_field(field, DataType.FLOAT_VECTOR, dim=DIM)
         app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
-        resources.callback(app.drop_collection, collection, timeout=30)
+        resources.enter_context(_drop_after_use(app, collection))
         generator = np.random.default_rng(1113)
         for start in range(0, rows, 5000):
             count = min(5000, rows - start)
@@ -37,17 +53,35 @@ def search_collection(app, collection, *, fields=("vector",), index_type="FLAT",
             indexes.add_index(field, index_type=index_type, metric_type="L2", params=index_params)
         app.create_index(collection, indexes, timeout=120)
         app.load_collection(collection, timeout=120)
+        visible = app.query(
+            collection,
+            filter="id >= 0",
+            output_fields=["count(*)"],
+            consistency_level="Strong",
+            timeout=30,
+        )
+        assert visible == [{"count(*)": rows}], (collection, visible)
         yield generator.random((NQ, DIM), dtype=np.float32)
 
 
+def resolve_endpoint(host, port, uri):
+    """Honor the same --uri precedence as the standard client framework."""
+    return (uri or f"http://{host}:{port}").rstrip("/")
+
+
 @pytest.fixture
-def management_clients(host, port, token):
+def running_requests_endpoint(host, port, uri):
+    return resolve_endpoint(host, port, uri)
+
+
+@pytest.fixture
+def management_clients(host, port, uri, token):
     """Use the configured endpoint for both clients, including on Standalone."""
     with ExitStack() as resources:
         clients = []
         for _ in range(2):
             client = MilvusClient(
-                uri=f"http://{host}:{port}",
+                uri=resolve_endpoint(host, port, uri),
                 token=token,
                 dedicated=True,
                 grpc_options={"grpc.use_local_subchannel_pool": 1},

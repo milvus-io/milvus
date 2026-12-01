@@ -2,17 +2,19 @@ package testcases
 
 import (
 	"context"
-	"github.com/milvus-io/milvus/client/v3/entity"
-	client "github.com/milvus-io/milvus/client/v3/milvusclient"
-	"github.com/milvus-io/milvus/tests/go_client/common"
-	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/stats"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/stats"
+
+	"github.com/milvus-io/milvus/client/v3/entity"
+	client "github.com/milvus-io/milvus/client/v3/milvusclient"
+	"github.com/milvus-io/milvus/tests/go_client/common"
 )
 
 func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.Client, first *entity.RunningRequest, submitted, firstBegin, firstEnd time.Time) {
@@ -92,7 +94,7 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
 		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
 		{"elapsed-large", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1_000_000_000 * time.Millisecond)},
-		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(time.Duration(1<<63 - 1))},
+		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1<<63 - 1)},
 	} {
 		excluded, err := mc.ListRunningRequests(ctx, test.option)
 		require.NoError(t, err, test.name)
@@ -110,21 +112,31 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		require.Len(t, current.Requests, 1, "live target must survive both excluded elapsed checks")
 		require.Equal(t, running.ID, current.Requests[0].ID)
 	}
-
 }
 
 type runningRequestSearchWireCounter struct {
-	sent atomic.Int32
+	sent    atomic.Int32
+	methods []string
 }
 
-type runningRequestSearchWireKey struct{}
+type runningRequestSearchWireKey struct {
+	counter *runningRequestSearchWireCounter
+}
 
-func (*runningRequestSearchWireCounter) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
-	return context.WithValue(ctx, runningRequestSearchWireKey{}, strings.HasSuffix(info.FullMethodName, "/Search"))
+func (c *runningRequestSearchWireCounter) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	methods := c.methods
+	if len(methods) == 0 {
+		methods = []string{"/Search"}
+	}
+	matched := false
+	for _, method := range methods {
+		matched = matched || strings.HasSuffix(info.FullMethodName, method)
+	}
+	return context.WithValue(ctx, runningRequestSearchWireKey{counter: c}, matched)
 }
 
 func (c *runningRequestSearchWireCounter) HandleRPC(ctx context.Context, event stats.RPCStats) {
-	search, _ := ctx.Value(runningRequestSearchWireKey{}).(bool)
+	search, _ := ctx.Value(runningRequestSearchWireKey{counter: c}).(bool)
 	if _, sent := event.(*stats.OutHeader); search && sent {
 		c.sent.Add(1)
 	}

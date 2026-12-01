@@ -6,27 +6,35 @@ from uuid import uuid4
 
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import NQ, TOPK, search_collection
-from milvus_client.running_requests_helpers import management_clients as management_clients
+from common.running_requests import NQ, TOPK, search_collection
+from common.running_requests import management_clients as management_clients
+from common.running_requests import running_requests_endpoint as running_requests_endpoint
 from pymilvus import AsyncMilvusClient, MilvusException
 from pymilvus.exceptions import ParamError
 
 
 @pytest.mark.tags(CaseLabel.L1)
-def test_async_list_and_cancel_search_without_retry(host, port, token, management_clients, monkeypatch):
+def test_async_list_and_cancel_search_without_retry(
+    running_requests_endpoint, host, port, token, management_clients, monkeypatch
+):
     app, _ = management_clients
     collection = f"running_requests_async_{uuid4().hex}"
     reason = f"async-cancel-{uuid4().hex}"
-    uri = f"http://{host}:{port}"
+    uri = f"{running_requests_endpoint}"
 
     async def exercise(vectors):
         async with AsyncExitStack() as resources:
-            caller = AsyncMilvusClient(uri=uri, token=token)
+            connection_options = dict(
+                uri=uri, token=token, dedicated=True, grpc_options={"grpc.use_local_subchannel_pool": 1}
+            )
+            caller = AsyncMilvusClient(**connection_options)
             resources.push_async_callback(caller.close)
-            operator = AsyncMilvusClient(uri=uri, token=token)
+            operator = AsyncMilvusClient(**connection_options)
             resources.push_async_callback(operator.close)
 
+            caller_handler = await caller._get_connection()
             operator_handler = await operator._get_connection()
+            assert caller_handler is not operator_handler
 
             def unexpected_cancel_rpc(*args, **kwargs):
                 pytest.fail("Empty IDs must be rejected before issuing a Cancel RPC")
@@ -38,8 +46,9 @@ def test_async_list_and_cancel_search_without_retry(host, port, token, managemen
             assert invalid.value.code == 1
 
             options = dict(anns_field="vector", limit=TOPK, search_params={"metric_type": "L2"})
-            baseline = await caller.search(collection, vectors, timeout=90, **options)
-            search_stub = (await caller._get_connection())._async_stub
+            baseline = await caller.search(collection, vectors[:1], timeout=90, **options)
+            assert len(baseline) == 1 and len(baseline[0]) == TOPK, baseline
+            search_stub = caller_handler._async_stub
             search_rpc = search_stub.Search
             attempts = []
 
@@ -92,8 +101,8 @@ def test_async_list_and_cancel_search_without_retry(host, port, token, managemen
                 assert error.value.code == 3002 and reason in error.value.message
                 assert len(attempts) == 1
                 assert all(item.request_id != request_id for item in await records())
-                control = await caller.search(collection, vectors, timeout=90, **options)
-                assert len(control) == len(baseline) == len(vectors)
+                control = await caller.search(collection, vectors[:1], timeout=90, **options)
+                assert len(control) == len(baseline) == 1
                 for actual, expected in zip(control, baseline):
                     assert [hit["id"] for hit in actual] == [hit["id"] for hit in expected]
                     assert [hit["distance"] for hit in actual] == pytest.approx([hit["distance"] for hit in expected])

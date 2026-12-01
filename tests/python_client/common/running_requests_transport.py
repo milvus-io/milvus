@@ -1,4 +1,4 @@
-"""Wire adapters used by the running request L3 scenarios."""
+"""Wire adapters shared by running-request scenarios."""
 
 import json
 import subprocess

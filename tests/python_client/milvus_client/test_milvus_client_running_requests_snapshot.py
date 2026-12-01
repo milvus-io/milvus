@@ -6,23 +6,46 @@ from uuid import uuid4
 import pytest
 import requests
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     management_clients as management_clients,
 )
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     management_records,
     search_collection,
     search_for_management,
     wait_for_requests,
 )
+from common.running_requests import running_requests_endpoint as running_requests_endpoint
 from pymilvus import MilvusException
+
+
+@pytest.fixture(scope="module")
+def expression_collection(request):
+    from contextlib import ExitStack
+
+    from pymilvus import MilvusClient
+
+    uri = (
+        request.config.getoption("--uri")
+        or f"http://{request.config.getoption('--host')}:{request.config.getoption('--port')}"
+    )
+    token = request.config.getoption("--token")
+    collection = f"running_requests_expression_{uuid4().hex}"
+    with ExitStack() as resources:
+        app = MilvusClient(uri=uri, token=token, dedicated=True)
+        resources.callback(app.close)
+        operator = MilvusClient(uri=uri, token=token, dedicated=True)
+        resources.callback(operator.close)
+        vectors = resources.enter_context(search_collection(app, collection))
+        yield app, operator, collection, vectors
 
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.parametrize("boundary", [255, 256, 257, "utf8-at-254", "utf8-at-255"])
-def test_running_request_expression_prefix(boundary, host, port, token, management_clients):
-    app, operator = management_clients
-    collection = f"running_requests_expression_{uuid4().hex}"
+def test_running_request_expression_prefix(
+    running_requests_endpoint, boundary, host, port, token, expression_collection
+):
+    app, operator, collection, vectors = expression_collection
     if isinstance(boundary, int):
         expr = "id >= 0".ljust(boundary)
         assert len(expr.encode("utf-8")) == boundary
@@ -33,12 +56,12 @@ def test_running_request_expression_prefix(boundary, host, port, token, manageme
     expected = expr.encode("utf-8")[:256].decode("utf-8", errors="ignore")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(search_for_management, app, collection, vectors, expr)
         row = wait_for_requests(operator, collection, {expected: call})[expected]
         assert row.expr == expected
         response = requests.post(
-            f"http://{host}:{port}/v2/vectordb/requests/running/list",
+            f"{running_requests_endpoint}/v2/vectordb/requests/running/list",
             headers=headers,
             json={"dbName": "default", "collectionName": collection},
             timeout=10,

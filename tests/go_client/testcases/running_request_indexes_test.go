@@ -26,14 +26,22 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 		index      index.Index
 		params     index.AnnParam
 	}{
-		{"ivf-flat", hp.Int64Vec, common.DefaultFloatVecFieldName, entity.FieldTypeFloatVector,
-			index.NewIvfFlatIndex(entity.L2, 128), index.NewIvfAnnParam(128)},
-		{"binary", hp.VarcharBinary, common.DefaultBinaryVecFieldName, entity.FieldTypeBinaryVector,
-			index.NewBinFlatIndex(entity.HAMMING), nil},
-		{"sparse", hp.Int64VarcharSparseVec, common.DefaultSparseVecFieldName, entity.FieldTypeSparseVector,
-			index.NewSparseInvertedIndex(entity.IP, 0), nil},
-		{"bm25", hp.FullTextSearch, common.DefaultTextSparseVecFieldName, entity.FieldTypeNone,
-			index.NewSparseInvertedIndex(entity.BM25, 0), nil},
+		{
+			"ivf-flat", hp.Int64Vec, common.DefaultFloatVecFieldName, entity.FieldTypeFloatVector,
+			index.NewIvfFlatIndex(entity.L2, 128), index.NewIvfAnnParam(128),
+		},
+		{
+			"binary", hp.VarcharBinary, common.DefaultBinaryVecFieldName, entity.FieldTypeBinaryVector,
+			index.NewBinFlatIndex(entity.HAMMING), nil,
+		},
+		{
+			"sparse", hp.Int64VarcharSparseVec, common.DefaultSparseVecFieldName, entity.FieldTypeSparseVector,
+			index.NewSparseInvertedIndex(entity.IP, 0), nil,
+		},
+		{
+			"bm25", hp.FullTextSearch, common.DefaultTextSparseVecFieldName, entity.FieldTypeNone,
+			index.NewSparseInvertedIndex(entity.BM25, 0), nil,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

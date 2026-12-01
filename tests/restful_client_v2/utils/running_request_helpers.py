@@ -23,7 +23,7 @@ def rest(endpoint, token):
             headers={
                 "Content-Type": "application/json",
                 **headers,
-                **({"Accept-Type-Allow-Int64": "true"} if allow_int64 else {}),
+                "Accept-Type-Allow-Int64": str(allow_int64).lower(),
             },
             timeout=timeout,
         )

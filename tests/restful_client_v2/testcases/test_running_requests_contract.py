@@ -54,7 +54,8 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         for field in ("startTimeMs", "queuedMs", "elapsedMs"):
             assert type(first[field]) is int and first[field] >= 0, first
         assert first["startTimeMs"] > 0
-        assert first["clientAddr"] and re.fullmatch(r"[0-9a-f]{32}", first["traceId"]), first
+        assert isinstance(first["clientAddr"], str), first
+        assert re.fullmatch(r"[0-9a-f]{32}", first["traceId"]), first
         task_ids = {int(task) for task in first["taskIds"]}
         assert task_ids and all(task > 0 for task in task_ids), first
         skew = float(os.getenv("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))

@@ -3,14 +3,16 @@ package testcases
 import (
 	"context"
 	"fmt"
-	"github.com/cockroachdb/errors"
-	"github.com/milvus-io/milvus/client/v3/entity"
-	client "github.com/milvus-io/milvus/client/v3/milvusclient"
-	"github.com/milvus-io/milvus/tests/go_client/common"
-	"github.com/stretchr/testify/require"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/client/v3/entity"
+	client "github.com/milvus-io/milvus/client/v3/milvusclient"
+	"github.com/milvus-io/milvus/tests/go_client/common"
 )
 
 func checkRunningExpressionBoundaries(t *testing.T, ctx context.Context, mc *client.Client, collection string, proxyID int64, vectors []entity.Vector) {

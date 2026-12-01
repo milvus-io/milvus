@@ -1,15 +1,15 @@
 """Running-request lifecycle, List filters and Cancel result buckets."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from threading import Barrier
 from time import monotonic, sleep
 from unittest.mock import Mock
 from uuid import uuid4
 
+import numpy as np
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     NQ,
     TOPK,
     management_records,
@@ -17,21 +17,19 @@ from milvus_client.running_requests_helpers import (
     search_for_management,
     wait_for_requests,
 )
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     management_clients as management_clients,
 )
-from pymilvus import MilvusClient, MilvusException
+from pymilvus import MilvusException
 from pymilvus.exceptions import ParamError
 
 
 @pytest.fixture
-def single_proxy_client(host, port, token):
-    with ExitStack() as resources:
-        app = MilvusClient(uri=f"http://{host}:{port}", token=token, dedicated=True)
-        resources.callback(app.close)
-        listed = app.list_running_requests(collection_name=f"missing_{uuid4().hex}", timeout=10)
-        node_id = single_node_id(listed)
-        yield app, node_id
+def single_proxy_client(management_clients):
+    app, _ = management_clients
+    listed = app.list_running_requests(collection_name=f"missing_{uuid4().hex}", timeout=10)
+    node_id = single_node_id(listed)
+    yield app, node_id
 
 
 def single_node_id(result):
@@ -47,8 +45,9 @@ def single_node_id(result):
 
 
 @pytest.mark.tags(CaseLabel.L0)
-def test_list_and_cancel_search_on_single_proxy(single_proxy_client, monkeypatch):
+def test_list_and_cancel_search_on_single_proxy(single_proxy_client, management_clients, monkeypatch):
     app, node_id = single_proxy_client
+    _, operator = management_clients
     attempts = []
     original_search = app._get_connection()._stub.Search
 
@@ -61,7 +60,7 @@ def test_list_and_cancel_search_on_single_proxy(single_proxy_client, monkeypatch
     filters = {"collection_name": collection}
 
     def records():
-        result = app.list_running_requests(timeout=10, **filters)
+        result = operator.list_running_requests(timeout=10, **filters)
         assert single_node_id(result) == node_id
         return result.requests
 
@@ -80,7 +79,8 @@ def test_list_and_cancel_search_on_single_proxy(single_proxy_client, monkeypatch
                 timeout=90,
             )
 
-        baseline = search(vectors)
+        baseline = search(vectors[:1])
+        assert len(baseline) == 1 and len(baseline[0]) == TOPK, baseline
         attempts.clear()
         with ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(search, vectors)
@@ -108,7 +108,7 @@ def test_list_and_cancel_search_on_single_proxy(single_proxy_client, monkeypatch
             assert all(type(task) is int for task in data["task_ids"])
             request_id = row.request_id
             assert isinstance(request_id, str) and request_id, row
-            canceled = app.cancel_requests([request_id], reason=reason, timeout=10)
+            canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
             assert len(canceled.node_results) == 1, canceled
             node = canceled.node_results[0]
             assert node.node_id == node_id and node.answered and not node.unimplemented, node
@@ -120,8 +120,8 @@ def test_list_and_cancel_search_on_single_proxy(single_proxy_client, monkeypatch
 
         assert all(row.request_id != request_id for row in records())
         assert len(attempts) == 1, attempts
-        control = search(vectors)
-        assert len(control) == len(baseline) == NQ
+        control = search(vectors[:1])
+        assert len(control) == len(baseline) == 1
         for actual, expected in zip(control, baseline):
             assert [hit["id"] for hit in actual] == [hit["id"] for hit in expected]
             assert [hit["distance"] for hit in actual] == pytest.approx([hit["distance"] for hit in expected])
@@ -210,12 +210,15 @@ def test_cancel_batch_classifies_live_completed_and_unknown_ids(management_clien
     reason = f"batch-{uuid4().hex}"
 
     with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=2) as pool:
-        baseline = search_for_management(app, collection, vectors, completed_expr)
-        completed = pool.submit(search_for_management, app, collection, vectors, completed_expr)
+        baseline = search_for_management(app, collection, vectors[:1], completed_expr)
+        assert len(baseline) == 1 and len(baseline[0]) == TOPK, baseline
+        completed_vectors = np.repeat(vectors[:1], 128, axis=0)
+        completed = pool.submit(search_for_management, app, collection, completed_vectors, completed_expr)
         completed_id = wait_for_requests(operator, collection, {completed_expr: completed})[completed_expr].request_id
         completed_results = completed.result(timeout=90)
-        assert len(completed_results) == len(baseline) == NQ
-        for hits, expected in zip(completed_results, baseline):
+        assert len(completed_results) == len(completed_vectors) == 128
+        for hits in completed_results:
+            expected = baseline[0]
             assert [hit["id"] for hit in hits] == [hit["id"] for hit in expected]
             assert [hit["distance"] for hit in hits] == pytest.approx([hit["distance"] for hit in expected])
         assert all(row.request_id != completed_id for row in management_records(operator, collection_name=collection))

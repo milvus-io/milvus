@@ -52,7 +52,9 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert snapshot["proxyId"] == node_id and snapshot["dbName"] == "default"
         assert snapshot["collectionName"] == filters["collectionName"]
         assert snapshot["nq"] == NQ and snapshot["topk"] == TOPK and snapshot["cancellable"]
-        assert all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) for value in snapshot["taskIds"])
+        assert all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) for value in snapshot["taskIds"]), (
+            snapshot
+        )
         numeric = records(allow_int64=True)
         assert len(numeric) == 1 and numeric[0]["requestId"] == request_id, numeric
         assert all(type(value) is int and value > 0 for value in numeric[0]["taskIds"])

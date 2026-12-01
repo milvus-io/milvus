@@ -8,8 +8,8 @@ from uuid import uuid4
 import grpc
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import management_clients as management_clients
-from milvus_client.running_requests_helpers import (
+from common.running_requests import management_clients as management_clients
+from common.running_requests import (
     management_records,
     search_collection,
     search_for_management,

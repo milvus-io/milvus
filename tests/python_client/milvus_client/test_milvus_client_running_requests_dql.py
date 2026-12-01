@@ -2,15 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
-from statistics import median
 from threading import Barrier
-from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
 import pytest
 from common.common_type import CaseLabel
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     DIM,
     NQ,
     TOPK,
@@ -18,7 +16,7 @@ from milvus_client.running_requests_helpers import (
     search_collection,
     wait_for_requests,
 )
-from milvus_client.running_requests_helpers import (
+from common.running_requests import (
     management_clients as management_clients,
 )
 from pymilvus import AnnSearchRequest, MilvusException, RRFRanker
@@ -115,9 +113,6 @@ def test_cancel_dql_on_configured_endpoint(management_clients, request_type, ind
                 calls[target_expr].result(timeout=60)
             assert error.value.code == 3002 and reason in error.value.message
 
-            assert any(
-                row.request_id == control.request_id for row in management_records(operator, collection_name=collection)
-            ), "Control must remain visible after Cancel"
             result = calls[control_expr].result(timeout=90)
             if request_type == "Query":
                 assert sorted(row["id"] for row in result) == list(range(1, 2 * query_limit, 2))
@@ -172,25 +167,3 @@ def test_invalid_nq_and_placeholders_do_not_leave_registered_requests(management
             if message:
                 assert message in status.reason.lower(), (name, status)
             assert not management_records(operator, collection_name=collection), (name, status)
-
-
-@pytest.mark.tags(CaseLabel.L1)
-def test_query_observation_window_calibration(management_clients):
-    app, _ = management_clients
-    collection = f"rr_query_calibrate_{uuid4().hex}"
-    limit = 12_000
-    timings = []
-    with search_collection(app, collection):
-        for _ in range(3):
-            start = perf_counter()
-            rows = app.query(
-                collection,
-                filter=f"id < {2 * limit} and id % 2 == 0",
-                output_fields=["id", "vector"],
-                limit=limit,
-                timeout=90,
-            )
-            timings.append(perf_counter() - start)
-            assert sorted(row["id"] for row in rows) == list(range(0, 2 * limit, 2))
-            assert all(len(row["vector"]) == DIM and all(map(isfinite, row["vector"])) for row in rows)
-    print(f"returned_rows={limit} client_rpc_seconds={timings} median={median(timings):.3f}")

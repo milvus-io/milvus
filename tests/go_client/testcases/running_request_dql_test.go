@@ -3,14 +3,12 @@ package testcases
 import (
 	"context"
 	"fmt"
-	"google.golang.org/grpc"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
@@ -21,18 +19,10 @@ import (
 
 func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	var queryCalls, hybridCalls atomic.Int32
+	queryCalls := &runningRequestSearchWireCounter{methods: []string{"/Query"}}
+	hybridCalls := &runningRequestSearchWireCounter{methods: []string{"/HybridSearch"}}
 	cfg := hp.GetDefaultClientConfig()
-	cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(
-		func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			if strings.HasSuffix(method, "/Query") {
-				queryCalls.Add(1)
-			}
-			if strings.HasSuffix(method, "/HybridSearch") {
-				hybridCalls.Add(1)
-			}
-			return invoke(ctx, method, req, reply, conn, opts...)
-		}))
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(queryCalls), grpc.WithStatsHandler(hybridCalls))
 	app := hp.CreateMilvusClient(ctx, t, cfg)
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
@@ -46,7 +36,7 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 
 	expr := fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)
 	t.Run("Query", func(t *testing.T) {
-		before := queryCalls.Load()
+		before := queryCalls.sent.Load()
 		query := func(ctx context.Context, limit int) (client.ResultSet, error) {
 			return app.Query(ctx, client.NewQueryOption(schema.CollectionName).WithFilter(expr).
 				WithOutputFields(common.DefaultInt64FieldName, field).WithLimit(limit).
@@ -56,7 +46,7 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 			_, err := query(ctx, 16384)
 			return err
 		})
-		require.EqualValues(t, 1, queryCalls.Load()-before, "canceled Query was retransmitted")
+		require.EqualValues(t, 1, queryCalls.sent.Load()-before, "canceled Query was retransmitted")
 		control, err := app.Query(ctx, client.NewQueryOption(schema.CollectionName).
 			WithFilter(fmt.Sprintf("%s in [0, 1]", common.DefaultInt64FieldName)).
 			WithOutputFields(common.DefaultInt64FieldName, field).WithConsistencyLevel(entity.ClStrong))
@@ -73,7 +63,6 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 	})
 
 	t.Run("HybridSearch", func(t *testing.T) {
-
 		const nq, topK = 4096, 10
 		vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
 		hybrid := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
@@ -85,12 +74,12 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, baseline, 1)
 		require.Equal(t, topK, baseline[0].ResultCount)
-		before := hybridCalls.Load()
+		before := hybridCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "HybridSearch", expr, 2*nq, topK, func(ctx context.Context) error {
 			_, err := hybrid(ctx, vectors)
 			return err
 		})
-		require.EqualValues(t, 1, hybridCalls.Load()-before, "canceled HybridSearch was retransmitted")
+		require.EqualValues(t, 1, hybridCalls.sent.Load()-before, "canceled HybridSearch was retransmitted")
 		control, err := hybrid(ctx, vectors[:1])
 		require.NoError(t, err)
 		require.Len(t, control, 1)

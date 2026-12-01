@@ -3,13 +3,11 @@ package testcases
 import (
 	"context"
 	"fmt"
-	"google.golang.org/grpc"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -21,15 +19,9 @@ import (
 
 func TestCancelGoIteratorBatch(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	var rpcCalls atomic.Int32
+	rpcCalls := &runningRequestSearchWireCounter{methods: []string{"/Search", "/Query"}}
 	cfg := hp.GetDefaultClientConfig()
-	cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(
-		func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			if strings.HasSuffix(method, "/Search") || strings.HasSuffix(method, "/Query") {
-				rpcCalls.Add(1)
-			}
-			return invoke(ctx, method, req, reply, conn, opts...)
-		}))
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(rpcCalls))
 	app := hp.CreateMilvusClient(ctx, t, cfg)
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
@@ -58,13 +50,13 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		require.NoError(t, err)
 		require.Positive(t, first.ResultCount)
 
-		before := rpcCalls.Load()
+		before := rpcCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, 0, 0, func(ctx context.Context) error {
 			_, err := target.Next(ctx)
 			return err
 		})
 
-		require.EqualValues(t, 1, rpcCalls.Load()-before, "canceled iterator batch was retransmitted")
+		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
 		next, err := control.Next(ctx)
 		require.NoError(t, err)
 		assertIteratorBatchesDisjoint(t, first.IDs, next.IDs)
@@ -95,13 +87,13 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, initialIDs.Len(), first.ResultCount)
 
-		before := rpcCalls.Load()
+		before := rpcCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", secondExpr, 0, 0, func(ctx context.Context) error {
 			_, err := target.Next(ctx)
 			return err
 		})
 
-		require.EqualValues(t, 1, rpcCalls.Load()-before, "canceled iterator batch was retransmitted")
+		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
 		next, err := control.Next(ctx)
 		require.NoError(t, err)
 		assertIteratorBatchesDisjoint(t, first.GetColumn(pk), next.GetColumn(pk))
