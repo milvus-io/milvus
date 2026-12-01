@@ -201,7 +201,7 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 			FieldsData: make([]*schemapb.FieldData, 0),
 			Scores:     make([]float32, 0),
 			Ids:        &schemapb.IDs{},
-			Topks:      make([]int64, 0),
+			Topks:      make([]int64, info.GetNq()),
 		}, nil
 	}
 	nq := info.GetNq()
