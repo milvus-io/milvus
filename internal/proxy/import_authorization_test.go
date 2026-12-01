@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -248,6 +249,34 @@ func TestImportListFiltersAlignedMetadataAndReusesCollectionDecisions(t *testing
 	require.Equal(t, int64(43), c.listRequest.GetCollectionID())
 	require.Equal(t, []string{"own1", "own2"}, resp.GetJobIDs())
 	require.Equal(t, 1, showCalls, "explicit collection selection does not enumerate the database again")
+}
+
+func TestImportListGlobalPrivilegeResolvesCollectionOnce(t *testing.T) {
+	coord, _ := setupMetadataPrivileges(t)
+	privilege.GetPrivilegeCache().InitPolicyInfo(
+		[]string{funcutil.PolicyForPrivilege("importer", "Collection", "*", "PrivilegeImport", "*")},
+		[]string{funcutil.EncodeUserRoleCache("global", "importer"), funcutil.EncodeUserRoleCache("manager", "admin")},
+	)
+	for _, user := range []string{"global", "manager"} {
+		t.Run(user, func(t *testing.T) {
+			c := &importAuthorizationCoordinator{metadataPrivilegeCoordinator: coord}
+			calls := 0
+			c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+				calls++
+				resp, err := coord.DescribeCollection(context.Background(), req)
+				resp.UpdateTimestamp = uint64(calls)
+				resp.UpdateTimestampStr = strconv.Itoa(calls)
+				return resp, err
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), user, "tenant_b")
+			resp, err := node.ListImports(ctx, &internalpb.ListImportsRequest{DbName: "tenant_b"})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Equal(t, []int64{41}, resp.GetCollectionIds())
+			require.Equal(t, 1, calls)
+		})
+	}
 }
 
 func TestImportMetadataRevalidatesIdentityAfterAuthorization(t *testing.T) {
@@ -500,14 +529,15 @@ func TestGetImportStateManualCommitAcrossCollectionDrop(t *testing.T) {
 	poll(internalpb.ImportJobState_Completed, commonpb.ImportState_ImportCompleted)
 }
 
-func TestImportMutationRequiresLiveTarget(t *testing.T) {
+func TestImportMutationAuthorization(t *testing.T) {
 	for _, tc := range []struct {
 		name, user                      string
 		lookupErr, snapshotErr, wantErr error
 	}{
 		{"scoped grant", "reader", nil, nil, nil},
 		{"no grant", "other", nil, nil, merr.ErrPrivilegeNotPermitted},
-		{"root after drop", "root", merr.ErrCollectionNotFound, nil, merr.ErrPrivilegeNotPermitted},
+		{"root after drop", "root", merr.ErrCollectionNotFound, nil, nil},
+		{"scoped after drop", "reader", merr.ErrCollectionNotFound, nil, merr.ErrPrivilegeNotPermitted},
 		{"metadata unavailable", "root", merr.ErrServiceUnavailable, nil, merr.ErrServiceUnavailable},
 		{"unknown job", "root", nil, merr.ErrImportSysFailed, merr.ErrPrivilegeNotPermitted},
 	} {
