@@ -29,11 +29,10 @@
 namespace milvus {
 
 // Hashes route lookups; the shared canonical input and derivation domains
-// establish identity. A 128-bit collision must never reuse another predicate's
+// establish identity. A hash collision must never reuse another predicate's
 // result. Copies and derived signatures share the potentially large input.
 struct ExprCacheSignature {
-    uint64_t low{0};
-    uint64_t high{0};
+    uint64_t hash{0};
 
     ExprCacheSignature() = default;
     ExprCacheSignature(const std::string& text)
@@ -52,7 +51,7 @@ struct ExprCacheSignature {
 
     bool
     operator==(const ExprCacheSignature& other) const {
-        if (low != other.low || high != other.high) {
+        if (hash != other.hash) {
             return false;
         }
         if (identity_ == other.identity_) {
@@ -72,8 +71,7 @@ struct ExprCacheSignature {
     Derive(uint64_t domain) const {
         // Hash only the fixed-width parent hash and new domain. Exact equality
         // also checks the original input and EVERY domain, including TTL time.
-        const std::array<uint64_t, 3> input{low, high, domain};
-        const auto hash = XXH3_128bits(input.data(), sizeof(input));
+        const std::array<uint64_t, 2> input{hash, domain};
         auto identity = std::make_shared<Identity>();
         if (identity_) {
             identity->text = identity_->text;
@@ -81,8 +79,7 @@ struct ExprCacheSignature {
         }
         identity->domains.push_back(domain);
         ExprCacheSignature derived;
-        derived.low = hash.low64;
-        derived.high = hash.high64;
+        derived.hash = XXH64(input.data(), sizeof(input), 0);
         derived.identity_ = std::move(identity);
         return derived;
     }
@@ -112,9 +109,7 @@ struct ExprCacheSignature {
     };
 
     explicit ExprCacheSignature(std::shared_ptr<const std::string> text) {
-        const auto hash = XXH3_128bits(text->data(), text->size());
-        low = hash.low64;
-        high = hash.high64;
+        hash = XXH64(text->data(), text->size(), 0);
         auto identity = std::make_shared<Identity>();
         identity->text = std::move(text);
         identity_ = std::move(identity);
@@ -126,7 +121,7 @@ struct ExprCacheSignature {
 struct ExprCacheSignatureHasher {
     size_t
     operator()(const ExprCacheSignature& signature) const noexcept {
-        return signature.low ^ signature.high;
+        return signature.hash;
     }
 };
 }  // namespace milvus
@@ -137,7 +132,6 @@ struct fmt::formatter<milvus::ExprCacheSignature>
     template <typename FormatContext>
     auto
     format(const milvus::ExprCacheSignature& value, FormatContext& ctx) const {
-        return fmt::format_to(
-            ctx.out(), "{:016x}{:016x}", value.high, value.low);
+        return fmt::format_to(ctx.out(), "{:016x}", value.hash);
     }
 };

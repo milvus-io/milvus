@@ -249,8 +249,7 @@ DiskSlotFile::Get(ExprCacheSignature signature,
                   strerror(errno));
         return false;
     }
-    if (slot_hdr.sig_low != meta.sig_hash.low ||
-        slot_hdr.sig_high != meta.sig_hash.high) {
+    if (slot_hdr.sig_hash != signature.hash) {
         LOG_ERROR("DiskSlotFile::Get: sig_hash mismatch on disk for slot_id={}",
                   meta.slot_id);
         return false;
@@ -324,14 +323,13 @@ DiskSlotFile::Put(ExprCacheSignature signature,
         free_slots_.push_back(slot_id);
     });
     meta->slot_id = slot_id;
-    meta->sig_hash = signature;
     meta->active_count = active_count;
     meta->usage_count.store(1, std::memory_order_relaxed);
     // Readers can continue using every published slot while this writer
     // prepares and writes an unpublished slot.
     lock.unlock();
     std::vector<char> buffer(slot_size_, 0);
-    const SlotHeader header{signature.low, signature.high, active_count, 0};
+    const SlotHeader header{signature.hash, active_count, 0};
     std::memcpy(buffer.data(), &header, sizeof(header));
     std::memcpy(buffer.data() + kSlotHeaderSize, result.data(), bitset_bytes_);
     std::memcpy(buffer.data() + kSlotHeaderSize + bitset_bytes_,

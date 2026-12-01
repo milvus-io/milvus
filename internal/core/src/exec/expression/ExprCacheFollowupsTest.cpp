@@ -387,21 +387,18 @@ TEST_P(ExprCacheFollowupsTest,
 TEST_P(ExprCacheFollowupsTest, HashCollisionsCannotAliasResultsOrDerivedKeys) {
     const ExprCacheSignature first("field=100:value=1");
     ExprCacheSignature different("field=100:value=2");
-    // Force a collision in BOTH hash halves; no probabilistic search needed.
-    different.low = first.low;
-    different.high = first.high;
+    // Force a full 64-bit hash collision; no probabilistic search needed.
+    different.hash = first.hash;
     auto ttl_100 = first.Derive(3).Derive(101).Derive(100);
     auto ttl_200 = first.Derive(3).Derive(101).Derive(200);
-    ttl_200.low = ttl_100.low;
-    ttl_200.high = ttl_100.high;
+    ttl_200.hash = ttl_100.hash;
     const std::vector<std::pair<ExprCacheSignature, ExprCacheSignature>> cases{
         {first, different},
         {first.Derive(1), different.Derive(1)},
         {ttl_100, ttl_200}};
     for (const auto& [left, right] : cases) {
         manager_.Clear();
-        ASSERT_EQ(left.low, right.low);
-        ASSERT_EQ(left.high, right.high);
+        ASSERT_EQ(left.hash, right.hash);
         ASSERT_NE(left, right);
         test::ExprCacheKey left_key{81005, left};
         test::ExprCacheKey right_key{81005, right};
@@ -481,12 +478,11 @@ TEST(ExprCacheSignatureTest, TermSetsNormalizeOrderButPreserveTypesAndDomains) {
     EXPECT_EQ(first.vals_.size(), 3);
 }
 
-TEST(ExprCacheSignatureTest, PoolComparesBothHashHalves) {
+TEST(ExprCacheSignatureTest, PoolComparesExactIdentityAfterHashCollision) {
     EntryPool pool(1 << 20);
     pool.Configure(1 << 20, false, 0);
-    ExprCacheSignature first, second;
-    first.low = second.high = 17;
-    first.high = second.low = 31;  // same hasher bucket
+    ExprCacheSignature first("first"), second("second");
+    second.hash = first.hash;
     pool.Put({1, 1}, first, 64, TargetBitmap(64, true), TargetBitmap(64, true));
     pool.Put(
         {1, 1}, second, 64, TargetBitmap(64, false), TargetBitmap(64, true));
@@ -515,8 +511,7 @@ TEST(ExprCacheSignatureTest, ExactIdentityIncludesEveryDomainAndSharesText) {
                            base.Derive(2),
                            base.Derive(3).Derive(102).Derive(100),
                            base.Derive(3).Derive(101).Derive(200)}) {
-        different.low = full.low;
-        different.high = full.high;
+        different.hash = full.hash;
         EXPECT_NE(full, different);
     }
 }

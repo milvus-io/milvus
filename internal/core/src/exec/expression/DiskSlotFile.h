@@ -68,17 +68,17 @@ class ExprCacheDiskBudget {
 // File layout:
 //   [FileHeader 64B][slot_0][slot_1]...[slot_N-1]
 //
-// Each slot has a fixed header (25B) + raw result and validity bitsets.
-// Slot size = 25 + 2 * ((row_count + 63) / 64) * 8
+// Each slot has a fixed header (17B) + raw result and validity bitsets.
+// Slot size = 17 + 2 * ((row_count + 63) / 64) * 8
 // All slots in one file are the same size.
 
 class DiskSlotFile {
  public:
     static constexpr uint32_t kMagic = 0x45584352;  // "EXCR"
-    static constexpr uint32_t kVersion = 3;
+    static constexpr uint32_t kVersion = 2;
     static constexpr size_t kFileHeaderSize = 64;
     static constexpr size_t kSlotHeaderSize =
-        25;  // sig_hash(16) + active_count(8) + flags(1)
+        17;  // sig_hash(8) + active_count(8) + flags(1)
 
 #pragma pack(push, 1)
     struct FileHeader {
@@ -92,15 +92,14 @@ class DiskSlotFile {
     };
 
     struct SlotHeader {
-        uint64_t sig_low;
-        uint64_t sig_high;
+        uint64_t sig_hash;
         int64_t active_count;
         uint8_t flags;  // bit 0 = valid_all_ones
     };
 #pragma pack(pop)
 
     static_assert(sizeof(FileHeader) == 64, "FileHeader must be 64 bytes");
-    static_assert(sizeof(SlotHeader) == 25, "SlotHeader must be 25 bytes");
+    static_assert(sizeof(SlotHeader) == 17, "SlotHeader must be 17 bytes");
 
     class Reservation {
      public:
@@ -182,7 +181,6 @@ class DiskSlotFile {
 
     struct SlotMeta {
         uint32_t slot_id;
-        ExprCacheSignature sig_hash;
         int64_t active_count;
         std::atomic<uint8_t> usage_count{0};
     };

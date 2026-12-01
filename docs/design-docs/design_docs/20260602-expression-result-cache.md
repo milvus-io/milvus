@@ -109,7 +109,7 @@ void SetExprResCacheConfig(const char* mode,
 ```cpp
 struct Key {
     int64_t segment_id;
-    ExprCacheSignature signature; // XXH3-128 + shared canonical identity
+    ExprCacheSignature signature; // XXH64 + shared canonical identity
     ExprCacheGenerationPtr generation;
 };
 
@@ -189,7 +189,7 @@ a live snapshot token are rejected. `MATCH` signatures include the complete chil
 predicate as well as struct name, match type, and count.
 
 The expression signature retains a shared immutable canonical input alongside
-its XXH3-128 hash, lazily memoized with `call_once` on the logical expression and
+its XXH64 hash, lazily memoized with `call_once` on the logical expression and
 reused across segment executions. Most leaves use `ToString()`; IN signatures
 sort and deduplicate typed serialized values without changing evaluation order.
 Hashes locate candidate entries, but equality checks the full canonical input
@@ -231,7 +231,7 @@ If `active_count` mismatches, the entry is treated as stale and the request fall
 Memory mode uses `EntryPool`.
 
 Both backends require sealed snapshot generations. `EntryPool` keys contain
-segment id, generation, a 128-bit hash and shared exact signature storage. Active
+segment id, generation, a 64-bit hash and shared exact signature storage. Active
 count remains entry metadata for defensive shape validation. The memory budget
 conservatively charges the full retained key per entry, even when its string is
 shared; replacing an entry charges the capacity of the map key that survives. In-flight readers can retain a
@@ -321,7 +321,7 @@ File layout:
 Slot layout:
 
 ```text
-[SlotHeader 25B][raw result bitmap][raw valid bitmap]
+[SlotHeader 17B][raw result bitmap][raw valid bitmap]
 ```
 
 Each segment owns one cache file:
@@ -451,7 +451,7 @@ count, keeping old observations from accumulating as the table grows.
 
 Existing keys do not bypass admission. The bounded tracker is approximate:
 hash-slot collisions can share counters. Hashes combine segment id, generation,
-the 128-bit hash and active count; exact storage identity also checks canonical
+the 64-bit hash and active count; exact storage identity also checks canonical
 input and domains, but excludes active count.
 
 ### 6. Dynamic Refresh Semantics
@@ -1252,7 +1252,7 @@ Current limitations:
 - Disk mode stores raw bitmaps; compression is memory-only.
 - Disk mode supports sealed segments only.
 - Cache key quality depends on canonical signature stability and completeness;
-  complete identity is checked even when 128-bit hashes collide.
+  complete identity is checked even when 64-bit hashes collide.
 - Metrics report usage bytes and successful reads; misses, admission and eviction
   counters remain follow-ups.
 

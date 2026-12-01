@@ -3278,7 +3278,7 @@ TEST(DiskSlotFileTest, SmallSegmentAllocatesSlotsLazily) {
     EXPECT_EQ(Access::SlotId(file, "lazy_expr"), 0u);
     EXPECT_LT(Access::FreeSlotBytes(file), 1024u);
     RecordProperty("free_slot_bytes_after_put", Access::FreeSlotBytes(file));
-    EXPECT_EQ(file.GetUsedBytes(), 345u);
+    EXPECT_EQ(file.GetUsedBytes(), 337u);
 
     milvus::TargetBitmap out_result;
     milvus::TargetBitmap out_valid;
@@ -3301,7 +3301,7 @@ TEST(DiskSlotFileTest, FailedWritesReuseSlotsAndDuplicatesKeepPublishedResult) {
     constexpr int64_t rows = 1000;
     const auto path = (tmpdir / "seg_102.excr").string();
     // Exactly three slots: a failed write must not lose one of them.
-    milvus::exec::DiskSlotFile file(102, path, rows, 64 + 3 * 281);
+    milvus::exec::DiskSlotFile file(102, path, rows, 64 + 3 * 273);
     auto result = MakeBits(rows, true);
     auto valid = MakeBits(rows, true);
     file.Put("first", rows, result, valid);
@@ -3522,9 +3522,9 @@ TEST(DiskSlotFileTest, ClockEviction) {
     std::filesystem::create_directories(tmpdir);
 
     const int64_t row_count = 256;
-    // Slot size includes the 128-bit signature header and both bitmaps.
+    // Slot size includes the 64-bit signature header and both bitmaps.
     // (result + valid bitsets stored per slot)
-    // File size for exactly 5 slots: 64 + 5 * 89 = 509
+    // File size for exactly 5 slots: 64 + 5 * 81 = 469
     uint32_t bitset_bytes = static_cast<uint32_t>(((row_count + 63) / 64) * 8);
     uint32_t expected_slot_size =
         milvus::exec::DiskSlotFile::kSlotHeaderSize + bitset_bytes * 2;
@@ -3917,7 +3917,7 @@ class DiskCacheRegistrationFailureTest
 TEST_P(DiskCacheRegistrationFailureTest, FailureLeavesNoFileAndRetryCanEvict) {
     manager.Put(resident, value);
     const auto bytes_before = manager.GetCurrentBytes();
-    ASSERT_EQ(bytes_before, 345u);
+    ASSERT_EQ(bytes_before, 337u);
     int injected = 0;
     EXPECT_FALSE(Peer::Put(manager, candidate, value, [&](Stage stage) {
         if (stage == Stage::FileCreate) {
@@ -3958,7 +3958,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(DiskCacheRegistrationTest,
        ConcurrentFirstPutsSkipCreationAndPreserveOtherFiles) {
-    config.disk_max_bytes = 2 * 345;
+    config.disk_max_bytes = 2 * 337;
     ASSERT_TRUE(manager.SetConfig(config));
     manager.Put(resident, value);
     std::promise<void> entered, resume;
@@ -3991,7 +3991,7 @@ TEST_F(DiskCacheRegistrationTest,
               std::future_status::ready);
     EXPECT_TRUE(contender.get());
     EXPECT_EQ(creates.load(), 1);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     Peer::AssertDiskState(manager, 1);
     ExpectHit(resident);
     resume.set_value();
@@ -4041,7 +4041,7 @@ TEST_F(DiskCacheRegistrationTest,
     // The old epoch cannot publish, but its marker must be removed for retry.
     manager.Put(candidate, value);
     ExpectHit(candidate);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
 }
 
 TEST_F(DiskCacheRegistrationTest, ExistingFileSurvivesFailedPut) {
@@ -4109,7 +4109,7 @@ TEST_F(DiskCacheRegistrationTest, PinnedReaderPreservesLookupAndBudget) {
     const auto gauge_base = gauge.Value();
     manager.Put(resident, value);
     const auto charge = manager.GetCurrentBytes();
-    ASSERT_EQ(charge, 345u);
+    ASSERT_EQ(charge, 337u);
     auto reader = milvus::exec::ExprCacheTestPeer::AcquireReadHandle(
         manager, resident, value.active_count);
     auto second_reader = reader;
@@ -4148,7 +4148,7 @@ TEST_F(DiskCacheRegistrationTest, PinnedReaderPreservesLookupAndBudget) {
 }
 
 TEST_F(DiskCacheRegistrationTest, AllPinnedFilesSurviveFailedAdmission) {
-    config.disk_max_bytes = 3 * 345;
+    config.disk_max_bytes = 3 * 337;
     ASSERT_TRUE(manager.SetConfig(config));
     const std::vector<milvus::test::ExprCacheKey> keys{
         resident, {532, "second"}, {533, "third"}};
@@ -4188,7 +4188,7 @@ TEST_F(DiskCacheRegistrationTest, AllPinnedFilesSurviveFailedAdmission) {
 TEST_F(DiskCacheRegistrationTest,
        BoundedScansPreserveProgressAndAllowLocalSlotReuse) {
     constexpr size_t kFiles = 300;
-    config.disk_max_bytes = kFiles * 345;
+    config.disk_max_bytes = kFiles * 337;
     ASSERT_TRUE(manager.SetConfig(config));
     std::vector<milvus::test::ExprCacheKey> keys;
     std::vector<Peer::ReadHandle> readers;
@@ -4241,7 +4241,7 @@ TEST_F(DiskCacheRegistrationTest,
     }
     EXPECT_FALSE(
         Peer::IsDiskSegmentRegistered(manager, keys[kVictim].segment_id));
-    EXPECT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes - 345 + 281);
+    EXPECT_EQ(manager.GetCurrentBytes(), config.disk_max_bytes - 337 + 273);
     Peer::AssertDiskState(manager, kFiles - 1);
     for (size_t i = 0; i + 1 < kFiles; ++i) {
         if (i != kVictim) {
@@ -4251,7 +4251,7 @@ TEST_F(DiskCacheRegistrationTest,
 }
 
 TEST_F(DiskCacheRegistrationTest, EvictionSkipsPinnedFileForIdleVictim) {
-    config.disk_max_bytes = 2 * 345;
+    config.disk_max_bytes = 2 * 337;
     ASSERT_TRUE(manager.SetConfig(config));
     const milvus::test::ExprCacheKey idle{532, "idle"};
     manager.Put(resident, value);
@@ -4275,7 +4275,7 @@ class DiskCachePinnedWriterTest
           milvus::exec::ExprCacheTestPeer::DiskPutStage> {};
 
 TEST_P(DiskCachePinnedWriterTest, FailedAdmissionPreservesInFlightWriter) {
-    config.disk_max_bytes = 345;
+    config.disk_max_bytes = 337;
     ASSERT_TRUE(manager.SetConfig(config));
     std::promise<void> entered, resume;
     auto ready = entered.get_future();
@@ -4295,7 +4295,7 @@ TEST_P(DiskCachePinnedWriterTest, FailedAdmissionPreservesInFlightWriter) {
     ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
     const auto charge = manager.GetCurrentBytes();
-    EXPECT_EQ(charge, GetParam() == Stage::SlotWrite ? 64u : 345u);
+    EXPECT_EQ(charge, GetParam() == Stage::SlotWrite ? 64u : 337u);
     contender =
         std::async(std::launch::async, [&] { manager.Put(candidate, value); });
     EXPECT_EQ(contender.wait_for(std::chrono::seconds(5)),
@@ -4310,7 +4310,7 @@ TEST_P(DiskCachePinnedWriterTest, FailedAdmissionPreservesInFlightWriter) {
     EXPECT_EQ(
         milvus::test::CacheReadStatus(manager, candidate, value.active_count),
         milvus::exec::ExprResCacheManager::LookupResult::Miss);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     Peer::AssertDiskState(manager, 1);
     // The completed writer no longer pins the resident file.
     ExpectRetryEvictsResident();
@@ -4355,7 +4355,7 @@ TEST_F(DiskCacheRegistrationTest, FailedAdmissionDoesNotWaitForDiskRead) {
     EXPECT_EQ(
         milvus::test::CacheReadStatus(manager, candidate, value.active_count),
         milvus::exec::ExprResCacheManager::LookupResult::Miss);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     Peer::AssertDiskState(manager, 1);
 }
 
@@ -4444,16 +4444,16 @@ TEST_F(DiskCacheRegistrationTest, ConcurrentWritersCannotSpendPinnedBytes) {
               std::future_status::ready);
     ASSERT_EQ(second_ready.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u + 2 * 64u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u + 2 * 64u);
     resume.set_value();
     release.dismiss();
     EXPECT_TRUE(first.get());
     EXPECT_TRUE(second.get());
     EXPECT_EQ(manager.GetEntryCount(), 1u);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     ExpectHit(resident);
     reader = {};
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     ExpectRetryEvictsResident();
 }
 
@@ -4462,9 +4462,9 @@ TEST_F(DiskCacheRegistrationTest, FailedWriteSlotsStayChargedAndAreReused) {
     config.disk_max_bytes = 1024;
     ASSERT_TRUE(manager.SetConfig(config));
     manager.Put(resident, value);
-    ASSERT_EQ(manager.GetCurrentBytes(), 345u);
+    ASSERT_EQ(manager.GetCurrentBytes(), 337u);
     manager.Put(resident, value);  // Duplicate must not charge a staging slot.
-    ASSERT_EQ(manager.GetCurrentBytes(), 345u);
+    ASSERT_EQ(manager.GetCurrentBytes(), 337u);
     auto reader =
         Peer::AcquireReadHandle(manager, resident, value.active_count);
     ASSERT_TRUE(reader);
@@ -4482,14 +4482,14 @@ TEST_F(DiskCacheRegistrationTest, FailedWriteSlotsStayChargedAndAreReused) {
         manager.Put(another, value);  // Charge slot 1, then fail pwrite.
     }
     ASSERT_EQ(manager.GetEntryCount(), 1u);
-    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 273u);
     manager.Put(another, value);  // Reuse slot 1 without another charge.
     EXPECT_EQ(manager.GetEntryCount(), 2u);
-    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 273u);
     ExpectHit(resident);
     ExpectHit(another);
     manager.Clear();
-    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 281u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 64u + 2 * 273u);
     reader = {};
     EXPECT_EQ(manager.GetCurrentBytes(), 0u);
 }
@@ -4503,7 +4503,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureReusesChargedSlots) {
         const milvus::test::ExprCacheKey another{
             resident.segment_id, "another_" + std::to_string(attempt)};
         manager.Put(another, value);
-        EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+        EXPECT_EQ(manager.GetCurrentBytes(), 337u);
         EXPECT_EQ(manager.GetEntryCount(), 1u);
         EXPECT_EQ(std::filesystem::file_size(path), file_size);
         ExpectHit(another);
@@ -4515,7 +4515,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureReusesChargedSlots) {
 }
 
 TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureReusesColdSlot) {
-    config.disk_max_bytes = 64 + 2 * 281;
+    config.disk_max_bytes = 64 + 2 * 273;
     ASSERT_TRUE(manager.SetConfig(config));
     const milvus::test::ExprCacheKey hot{resident.segment_id, "hot"};
     const milvus::test::ExprCacheKey another{resident.segment_id, "another"};
@@ -4525,7 +4525,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureReusesColdSlot) {
         ExpectHit(hot);
     }
     manager.Put(another, value);
-    EXPECT_EQ(manager.GetCurrentBytes(), 626u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 610u);
     EXPECT_EQ(manager.GetEntryCount(), 2u);
     EXPECT_EQ(
         milvus::test::CacheReadStatus(manager, resident, value.active_count),
@@ -4537,7 +4537,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureReusesColdSlot) {
 TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureWithPinnedOtherFiles) {
     // Each file is smaller than the total budget: clamping maxFileSize to
     // maxBytes would not help when the other files cannot be reclaimed.
-    config.disk_max_bytes = 3 * 345;
+    config.disk_max_bytes = 3 * 337;
     ASSERT_TRUE(manager.SetConfig(config));
     const milvus::test::ExprCacheKey third{532, "third"};
     manager.Put(resident, value);
@@ -4554,7 +4554,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureWithPinnedOtherFiles) {
         const milvus::test::ExprCacheKey another{
             resident.segment_id, "another_" + std::to_string(attempt)};
         manager.Put(another, value);
-        EXPECT_EQ(manager.GetCurrentBytes(), 1035u);
+        EXPECT_EQ(manager.GetCurrentBytes(), 1011u);
         EXPECT_EQ(manager.GetEntryCount(), 3u);
         Peer::AssertDiskState(manager, 3);
         ExpectHit(another);
@@ -4576,7 +4576,7 @@ TEST_F(DiskCacheRegistrationTest,
     for (int attempt = 0; attempt < 3; ++attempt) {
         manager.Put(resident, replacement);
         ExpectHit(resident);
-        EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+        EXPECT_EQ(manager.GetCurrentBytes(), 337u);
         EXPECT_EQ(manager.GetEntryCount(), 1u);
     }
     const milvus::test::ExprCacheKey another{resident.segment_id, "another"};
@@ -4585,7 +4585,7 @@ TEST_F(DiskCacheRegistrationTest,
     EXPECT_EQ(
         milvus::test::CacheReadStatus(manager, resident, value.active_count),
         milvus::exec::ExprResCacheManager::LookupResult::Miss);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
 }
 
 TEST_F(DiskCacheRegistrationTest,
@@ -4614,12 +4614,12 @@ TEST_F(DiskCacheRegistrationTest,
                       manager, resident, value.active_count),
                   milvus::exec::ExprResCacheManager::LookupResult::Miss);
         EXPECT_EQ(manager.GetEntryCount(), 0u);
-        EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+        EXPECT_EQ(manager.GetCurrentBytes(), 337u);
     }
     manager.Put(another, value);
     ExpectHit(another);
     EXPECT_EQ(manager.GetEntryCount(), 1u);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
 }
 
 TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureWaitsForActiveRead) {
@@ -4674,7 +4674,7 @@ TEST_F(DiskCacheRegistrationTest, SlotGrowthFailureWaitsForActiveRead) {
     EXPECT_EQ(
         milvus::test::CacheReadStatus(manager, resident, value.active_count),
         milvus::exec::ExprResCacheManager::LookupResult::Miss);
-    EXPECT_EQ(manager.GetCurrentBytes(), 345u);
+    EXPECT_EQ(manager.GetCurrentBytes(), 337u);
 }
 
 TEST(ExprResCacheManagerV2Test, DiskModeGlobalCapacityEvictsSegments) {

@@ -19,7 +19,6 @@
 #include <folly/ScopeGuard.h>
 #include <unistd.h>
 #include <algorithm>
-#include <array>
 #include <filesystem>
 #include <chrono>
 #include <functional>
@@ -126,10 +125,8 @@ AdmissionKeyHash(const ExprResCacheManager::Key& key, int64_t active_count) {
     // Storage still keeps only one snapshot per (segment_id, signature).
     // Hash the stable digest, never the signature object: its shared identity
     // contains allocation addresses that differ across equivalent expressions.
-    const std::array<uint64_t, 2> signature_hash{key.signature.low,
-                                                 key.signature.high};
-    const auto key_hash = XXH64(signature_hash.data(),
-                                sizeof(signature_hash),
+    const auto key_hash = XXH64(&key.signature.hash,
+                                sizeof(key.signature.hash),
                                 static_cast<uint64_t>(key.segment_id));
     const auto generation = key.SegmentKey().generation;
     const auto snapshot_hash = XXH64(&generation, sizeof(generation), key_hash);
