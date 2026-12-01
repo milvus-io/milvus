@@ -74,14 +74,25 @@ class LoadExecutor final : public folly::Executor {
 
     void
     add(folly::Func func) override {
+        auto enqueue = [&]() {
+            if (supports_priorities_) {
+                executor_->addWithPriority(std::move(func), priority_);
+            } else {
+                executor_->add(std::move(func));
+            }
+        };
+        const auto* existing = dynamic_cast<const LoadSequenceData*>(
+            folly::RequestContext::get()->getContextData(kLoadSequenceToken));
+        if (existing != nullptr && existing->sequence == sequence_ &&
+            !existing->group.owner_before(group_) &&
+            !group_.owner_before(existing->group)) {
+            enqueue();
+            return;
+        }
         folly::ShallowCopyRequestContextScopeGuard context(
             kLoadSequenceToken,
             std::make_unique<LoadSequenceData>(sequence_, group_));
-        if (supports_priorities_) {
-            executor_->addWithPriority(std::move(func), priority_);
-        } else {
-            executor_->add(std::move(func));
-        }
+        enqueue();
     }
 
     AsyncLoadPriority
