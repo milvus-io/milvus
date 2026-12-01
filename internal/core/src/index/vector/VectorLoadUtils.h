@@ -234,6 +234,12 @@ ParseNormalizedLoadMetadata(const Config& params, LoadBackend backend) {
 inline void
 ParseVectorShapeMetadata(const Config& params, NormalizedLoadMetadata& result) {
     result.runtime_dim = ReadInt64(params, DIM_KEY);
+    // An all-null sparse segment has no term IDs to infer a dimension from.
+    // Accept the same unspecified dimension sentinel as the build adapter.
+    if (result.physical_type == DataType::VECTOR_SPARSE_U32_F32 &&
+        result.runtime_dim.value_or(-1) == -1) {
+        result.runtime_dim = 0;
+    }
     if (result.runtime_dim.has_value() &&
         (*result.runtime_dim < 0 ||
          (*result.runtime_dim == 0 &&
