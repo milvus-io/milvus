@@ -25,6 +25,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -206,8 +207,9 @@ type MilvusRoles struct {
 
 	ServerType string
 
-	closed chan struct{}
-	once   sync.Once
+	closed                  chan struct{}
+	once                    sync.Once
+	startupCanceledBySignal atomic.Bool
 }
 
 // NewMilvusRoles creates a new MilvusRoles with private fields initialized.
@@ -294,20 +296,22 @@ func (mr *MilvusRoles) waitForAllComponentsReady(cancel context.CancelFunc, comp
 		}
 	}
 	componentMap := make(map[string]component, len(componentFutureMap))
+	mr.startupCanceledBySignal.Store(false)
 	readyCount := 0
 	for {
 		index, _, _ := reflect.Select(selectCases)
 		if index == 0 {
-			cancel()
+			mr.startupCanceledBySignal.Store(true)
 			mlog.Warn(context.TODO(), "components are not ready before closing, wait for the start of components to be canceled...")
+			cancel()
 			return nil, context.Canceled
 		} else {
 			role := roles[index-1]
 			component, err := futures[index-1].Await()
 			readyCount++
 			if err != nil {
-				cancel()
 				mlog.Warn(context.TODO(), "component is not ready before closing", mlog.String("role", role), mlog.Err(err))
+				cancel()
 				return nil, err
 			} else {
 				componentMap[role] = &stopOnceComponent{component: component}
@@ -436,7 +440,7 @@ func (mr *MilvusRoles) componentNum() int {
 }
 
 // Run Milvus components.
-func (mr *MilvusRoles) Run() {
+func (mr *MilvusRoles) Run() error {
 	// start signal handler, defer close func
 	closeFn := mr.handleSignals()
 	defer closeFn()
@@ -468,7 +472,7 @@ func (mr *MilvusRoles) Run() {
 		params := paramtable.Get()
 		// Recover visible legacy local files before etcd and components start.
 		if !mr.migrateLocalStorageLayoutOrDie(ctx, params) {
-			return
+			return nil
 		}
 		if params.EtcdCfg.UseEmbedEtcd.GetAsBool() {
 			// Start etcd server.
@@ -501,7 +505,7 @@ func (mr *MilvusRoles) Run() {
 			paramtable.Get().MQCfg.Type.Key: func(string) string { return walName.String() },
 		}); err != nil {
 			mlog.Error(context.TODO(), "failed to process immutable configs", mlog.Err(err))
-			return
+			return err
 		}
 	}
 
@@ -607,8 +611,12 @@ func (mr *MilvusRoles) Run() {
 
 	componentMap, err := mr.waitForAllComponentsReady(cancel, componentFutureMap)
 	if err != nil {
+		if mr.startupCanceledBySignal.Load() {
+			mlog.Info(context.TODO(), "Milvus startup canceled due to shutdown signal", mlog.Err(err))
+			return nil
+		}
 		mlog.Warn(context.TODO(), "Failed to wait for all components ready", mlog.Err(err))
-		return
+		return err
 	}
 	mlog.Info(context.TODO(), "All components are ready", mlog.Strings("roles", lo.Keys(componentMap)))
 
@@ -714,6 +722,7 @@ func (mr *MilvusRoles) Run() {
 	kvfactory.CloseEtcdClient()
 
 	mlog.Info(context.TODO(), "Milvus components graceful stop done")
+	return nil
 }
 
 func (mr *MilvusRoles) GetRoles() []string {
