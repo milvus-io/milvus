@@ -62,3 +62,52 @@ func TestSegmentsGather(t *testing.T) {
 	g.Expire(time.Now())
 	assert.Zero(t, g.segments.Len())
 }
+
+// A backward clock step makes the recorded spans negative. Counter.Add panics
+// on a negative value, so the observer must never be handed one.
+func TestSegmentGatherNegativeSpan(t *testing.T) {
+	l := SegmentLabel{
+		DatabaseName:  "db_negative_span",
+		ResourceGroup: "rg_negative_span",
+	}
+	g := newSegmentObserver("1", l)
+	defer g.Clear()
+
+	t.Run("cache_load", func(t *testing.T) {
+		r := NewCacheLoadRecord(l).WithBytes(1)
+		rewindClock(&r.baseRecord)
+		r.finish(nil)
+		assert.NotPanics(t, func() { g.Observe(r) })
+	})
+
+	t.Run("cache_evict", func(t *testing.T) {
+		r := NewCacheEvictRecord(l).WithBytes(1)
+		rewindClock(&r.baseRecord)
+		r.finish(nil)
+		assert.NotPanics(t, func() { g.Observe(r) })
+	})
+
+	t.Run("query_access", func(t *testing.T) {
+		r := NewQuerySegmentAccessRecord(l, "query")
+		rewindClock(&r.baseRecord)
+		r.CacheMissing()
+		r.finish(nil)
+		assert.NotPanics(t, func() { g.Observe(r) })
+	})
+
+	t.Run("search_access", func(t *testing.T) {
+		r := NewSearchSegmentAccessRecord(l)
+		rewindClock(&r.baseRecord)
+		r.CacheMissing()
+		r.finish(nil)
+		assert.NotPanics(t, func() { g.Observe(r) })
+	})
+
+	// The whole path of a real access, through the global observer.
+	t.Run("finish", func(t *testing.T) {
+		r := NewSearchSegmentAccessRecord(l)
+		rewindClock(&r.baseRecord)
+		r.CacheMissing()
+		assert.NotPanics(t, func() { r.Finish(nil) })
+	})
+}
