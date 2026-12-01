@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/targets"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -416,11 +417,20 @@ func (s *CompactionTriggerManagerSuite) TestHandleSortSignal() {
 }
 
 func (s *CompactionTriggerManagerSuite) TestRequiredGroupSortBypassesTaskBudget() {
-	for _, auto := range []bool{false, true} {
-		s.Run(strconv.FormatBool(auto), func() {
+	for _, tc := range []struct {
+		name   string
+		ticker TickerType
+		auto   bool
+	}{
+		{"legacy manual", SingleTicker, false},
+		{"legacy auto", SingleTicker, true},
+		{"target manual", TargetTicker, false},
+		{"target auto", TargetTicker, true},
+	} {
+		s.Run(tc.name, func() {
 			s.SetupTest()
 			pt := paramtable.Get()
-			s.Require().NoError(pt.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, strconv.FormatBool(auto)))
+			s.Require().NoError(pt.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, strconv.FormatBool(tc.auto)))
 			s.T().Cleanup(func() { pt.Reset(Params.DataCoordCfg.EnableAutoCompaction.Key) })
 			s.Require().NoError(pt.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "true"))
 			s.T().Cleanup(func() { pt.Reset(Params.DataCoordCfg.EnableSortCompaction.Key) })
@@ -435,16 +445,21 @@ func (s *CompactionTriggerManagerSuite) TestRequiredGroupSortBypassesTaskBudget(
 			s.Require().NoError(m.AddSegmentChangeGroup(context.Background(), group))
 			s.handler.(*meta.NMockHandler).EXPECT().GetCollection(mock.Anything, s.testLabel.CollectionID).
 				Return(&meta.CollectionInfo{ID: s.testLabel.CollectionID, Schema: &schemapb.CollectionSchema{}}, nil)
-			s.triggerManager = NewCompactionTriggerManager(meta.NewMockAllocator(s.T()), s.handler, s.inspector, m, nil, nil, nil, nil, s.versionManager)
+			var targetMeta *targets.CompactionTargetMeta
+			if tc.ticker == TargetTicker {
+				targetMeta = targets.NewLoadedCompactionTargetMeta(s.T(), s.T().Context())
+				s.inspector.EXPECT().attemptLimit(mock.Anything, ProducerTBC, 0).Return(0, "").Once()
+			}
+			s.triggerManager = NewCompactionTriggerManager(meta.NewMockAllocator(s.T()), s.handler, s.inspector, m, nil, nil, nil, targetMeta, nil)
 			s.setIndexMeta(&index.IndexMeta{Indexes: make(map[UniqueID]map[UniqueID]*model.Index)})
 			s.inspector.EXPECT().getCompactionTasksNum(mock.Anything).Return(0).Once()
 			s.inspector.EXPECT().EnqueueCompaction(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
 				return task.GetType() == datapb.CompactionType_SortCompaction && len(task.GetInputSegments()) == 1 && task.GetInputSegments()[0] == 900
 			}), AdmissionOptions{Producer: ProducerTriggerManager, DependencySort: true}).Return(nil).Once()
-			if auto {
+			if tc.auto && tc.ticker == SingleTicker {
 				s.inspector.EXPECT().isFull().Return(true).Once()
 			}
-			s.triggerManager.handleTicker(context.Background(), SingleTicker)
+			s.triggerManager.handleTicker(s.T().Context(), tc.ticker)
 		})
 	}
 }

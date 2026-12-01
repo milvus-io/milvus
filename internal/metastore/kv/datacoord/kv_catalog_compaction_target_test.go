@@ -189,7 +189,7 @@ func (m *catalogCompactionTargetMemoryKV) MultiSaveAndRemove(ctx context.Context
 	m.writes.Lock()
 	defer m.writes.Unlock()
 	for _, pred := range preds {
-		value, err := m.MemoryKV.Load(ctx, pred.Key())
+		value, err := m.Load(ctx, pred.Key())
 		switch pred.Type() {
 		case predicates.PredTypeNotExist:
 			if err == nil {

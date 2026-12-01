@@ -79,7 +79,7 @@ func NewCompactionTargetTestCatalog(
 			mu.Lock()
 			defer mu.Unlock()
 			if !proto.Equal(previous, stored[previous.GetTargetID()]) {
-				return merr.ErrCompactionPlanConflict
+				return merr.WrapErrCompactionPlanConflict("standing compaction target changed")
 			}
 			stored[next.GetTargetID()] = proto.CloneOf(next)
 			return nil

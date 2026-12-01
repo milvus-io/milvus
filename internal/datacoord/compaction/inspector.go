@@ -561,7 +561,7 @@ func (c *Inspector) EnqueueCompaction(ctx context.Context, task *datapb.Compacti
 	startTime := tsoutil.PhysicalTime(taskCreateTS).Unix()
 	t.SetTask(t.ShadowClone(ctask.SetStartTime(startTime), ctask.SetCreateTs(taskCreateTS)))
 	if err := ctx.Err(); err != nil {
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		c.meta.SetSegmentsCompacting(context.WithoutCancel(ctx), t.GetTaskProto().GetInputSegments(), false)
 		return err
 	}
 	err = c.compactionTaskMeta.SaveCompactionTask(ctx, t.GetTaskProto())
