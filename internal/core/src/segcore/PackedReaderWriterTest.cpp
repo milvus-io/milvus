@@ -405,12 +405,8 @@ TEST_F(CPackedImportTest, ReadsSourceFooterAndWritesWithTargetKeyset) {
     CPluginContext wrong_zone{29, 45, "b3RoZXI="};
     ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
     CPackedReader rejected_reader = nullptr;
-    auto status = NewPackedReader(&source_path,
-                                  1,
-                                  &c_schema,
-                                  buffer_size,
-                                  &rejected_reader,
-                                  &wrong_zone);
+    auto status = NewPackedReader(
+        &source_path, 1, &c_schema, buffer_size, &rejected_reader, &wrong_zone);
     EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
     EXPECT_FALSE(CheckStatus(status));
     EXPECT_EQ(rejected_reader, nullptr);

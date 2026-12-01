@@ -47,9 +47,9 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
     }
     auto decryptor =
         has_keyset_ ? plugin->GetDecryptorForKeyset(context->ez_id,
-                                                   context->collection_id,
-                                                   bound_keyset_,
-                                                   std::string(context->key))
+                                                    context->collection_id,
+                                                    bound_keyset_,
+                                                    std::string(context->key))
                     : plugin->GetDecryptor(
                           context->ez_id, context->collection_id, context->key);
     AssertInfo(decryptor != nullptr, "cipher plugin returned no decryptor");
