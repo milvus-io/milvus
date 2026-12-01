@@ -74,11 +74,15 @@ class LoadExecutor final : public folly::Executor {
 
     void
     add(folly::Func func) override {
+        // Coroutine continuations may use this executor after their caller returns.
+        auto keep_alive = folly::Executor::getKeepAliveToken(this);
+        auto task = [keep_alive = std::move(keep_alive),
+                     func = std::move(func)]() mutable { func(); };
         auto enqueue = [&]() {
             if (supports_priorities_) {
-                executor_->addWithPriority(std::move(func), priority_);
+                executor_->addWithPriority(std::move(task), priority_);
             } else {
-                executor_->add(std::move(func));
+                executor_->add(std::move(task));
             }
         };
         const auto* existing = dynamic_cast<const LoadSequenceData*>(

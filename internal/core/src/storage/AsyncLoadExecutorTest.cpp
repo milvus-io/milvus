@@ -359,6 +359,21 @@ TEST(AsyncLoadExecutorTest, OrdersPriorityThenSequenceWithStableTies) {
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5, 6}));
 }
 
+TEST(AsyncLoadExecutorTest, QueuedTaskKeepsBoundExecutorAlive) {
+    folly::ManualExecutor base;
+    auto bound = ResolveAsyncLoadExecutor(
+        folly::getKeepAliveToken(&base), AsyncLoadPriority::High, 42);
+    auto* executor = bound.get();
+    bool ran = false;
+    bound->add([&] {
+        EXPECT_EQ(GetAsyncLoadSequence(executor), 42);
+        ran = true;
+    });
+    bound.reset();
+    base.drain();
+    EXPECT_TRUE(ran);
+}
+
 // One worker makes task reservations observable in execution order. Keep all
 // classes backlogged for two complete rounds, then verify empty-class skipping.
 TEST(AsyncLoadExecutorTest, WeightedPrioritiesKeepSequenceAndMakeProgress) {
