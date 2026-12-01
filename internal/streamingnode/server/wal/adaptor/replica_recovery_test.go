@@ -29,7 +29,7 @@ func TestReplicaRecoveryBarrier(t *testing.T) {
 			cursor, _, err := buffer.Pin(true)
 			require.NoError(t, err)
 			if tc.capture {
-				buffer.ObserveRecoveryBarrier(barrier, utility.NewTxnBuffer(nil, nil))
+				buffer.ObserveRecoveryBarrier(barrier, utility.NewTxnBuffer(nil, nil), utility.NewTxnTombstones())
 			}
 			buffer.Observe([]message.ImmutableMessage{barrier, next}, 3)
 			ready := make(chan struct{})

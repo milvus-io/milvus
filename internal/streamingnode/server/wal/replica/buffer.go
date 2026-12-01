@@ -119,7 +119,7 @@ func (b *Buffer) Close() {
 	defer b.mu.Unlock()
 	b.closed = true
 	for c := range b.cursors {
-		c.barrier, c.txns = nil, nil
+		c.barrier, c.txns, c.tombstones = nil, nil, nil
 	}
 	clear(b.cursors)
 	b.notifyLocked()

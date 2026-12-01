@@ -120,6 +120,14 @@ type RecoveryStream interface {
 	Close() error
 }
 
+// ReplicaRecoveryStream follows WAL switches on the replica scanner and supplies
+// the Commit results it retained before the logical buffer discarded the prefix.
+type ReplicaRecoveryStream interface {
+	RecoveryStream
+	// TxnTombstones transfers the independent result window after RecoveryBarrier is consumed.
+	TxnTombstones() *utility.TxnTombstones
+}
+
 // RecoveryStorage owns WAL recovery state for one pchannel.
 type RecoveryStorage interface {
 	// Metrics gets the metrics of the recovery storage.

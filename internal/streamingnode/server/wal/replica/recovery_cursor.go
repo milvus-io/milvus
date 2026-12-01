@@ -18,6 +18,7 @@ type RecoveryCursor struct {
 	through        uint64
 	barrier        message.ImmutableMessage
 	txns           *utility.TxnBuffer
+	tombstones     *utility.TxnTombstones
 	captureBarrier bool
 }
 
@@ -48,28 +49,29 @@ func (b *Buffer) Pin(writer bool) (*RecoveryCursor, uint64, error) {
 }
 
 // ObserveRecoveryBarrier runs on the scanner goroutine, before it publishes
-// the batch. Only a recovering writer needs a copy of unfinished transactions.
-func (b *Buffer) ObserveRecoveryBarrier(barrier message.ImmutableMessage, txns *utility.TxnBuffer) {
+// the batch. Capture both unfinished transactions and retained Commit results at that cut.
+func (b *Buffer) ObserveRecoveryBarrier(barrier message.ImmutableMessage, txns *utility.TxnBuffer, tombstones *utility.TxnTombstones) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for c := range b.cursors {
 		if c.captureBarrier {
 			c.txns = txns.Snapshot()
+			c.tombstones = tombstones.Snapshot()
 			c.barrier = barrier
 		}
 	}
 }
 
-func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*utility.TxnBuffer, bool) {
+func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*utility.TxnBuffer, *utility.TxnTombstones, bool) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if c.barrier == nil || c.barrier.TimeTick() != barrier.TimeTick() || c.barrier.WALName() != barrier.WALName() || !c.barrier.MessageID().EQ(barrier.MessageID()) {
-		return nil, false
+		return nil, nil, false
 	}
-	txns := c.txns
-	c.barrier, c.txns, c.captureBarrier = nil, nil, false
-	return txns, true
+	txns, tombstones := c.txns, c.tombstones
+	c.barrier, c.txns, c.tombstones, c.captureBarrier = nil, nil, nil, false
+	return txns, tombstones, true
 }
 
 // TakeAvailable transfers the confirmed suffix to a staged RecoveryStorage.
@@ -121,7 +123,7 @@ func (c *RecoveryCursor) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.cursors, c)
-	c.barrier, c.txns = nil, nil
+	c.barrier, c.txns, c.tombstones = nil, nil, nil
 	b.truncateLocked()
 	b.notifyLocked()
 }

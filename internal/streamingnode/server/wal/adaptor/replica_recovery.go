@@ -40,6 +40,7 @@ type replicaRecoveryStream struct {
 	ch           chan message.ImmutableMessage
 	notifier     *syncutil.AsyncTaskNotifier[error]
 	transactions *utility.TxnBuffer
+	tombstones   *utility.TxnTombstones
 }
 
 func (s *replicaRecoveryStream) consume(b *replicaRecoveryBuilder, barrier message.ImmutableMessage) error {
@@ -53,7 +54,7 @@ func (s *replicaRecoveryStream) consume(b *replicaRecoveryBuilder, barrier messa
 			cut := msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == barrier.TimeTick() && msg.WALName() == barrier.WALName() && msg.MessageID().EQ(barrier.MessageID())
 			if cut {
 				var ok bool
-				if s.transactions, ok = b.cursor.TakeTransactions(barrier); !ok {
+				if s.transactions, s.tombstones, ok = b.cursor.TakeTransactions(barrier); !ok {
 					return merr.WrapErrServiceUnavailable("replica scanner lost writer startup barrier")
 				}
 			}
@@ -74,6 +75,7 @@ func (s *replicaRecoveryStream) consume(b *replicaRecoveryBuilder, barrier messa
 }
 func (s *replicaRecoveryStream) Chan() <-chan message.ImmutableMessage { return s.ch }
 func (s *replicaRecoveryStream) TxnBuffer() *utility.TxnBuffer         { return s.transactions }
+func (s *replicaRecoveryStream) TxnTombstones() *utility.TxnTombstones { return s.tombstones }
 func (s *replicaRecoveryStream) Error() error                          { return s.notifier.BlockAndGetResult() }
 func (s *replicaRecoveryStream) Close() error                          { s.notifier.Cancel(); return s.Error() }
 

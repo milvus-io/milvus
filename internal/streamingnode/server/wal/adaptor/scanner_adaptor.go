@@ -109,6 +109,9 @@ func newScannerAdaptor(
 		ScannerHelper:     helper.NewScannerHelper(name),
 		metrics:           scanMetrics,
 	}
+	if s.replicaBuffer != nil {
+		s.replicaTombstones = utility.NewTxnTombstones()
+	}
 	go s.execute()
 	return s
 }
@@ -116,6 +119,7 @@ func newScannerAdaptor(
 // scannerAdaptorImpl is a wrapper of ScannerImpls to extend it into a Scanner interface.
 type scannerAdaptorImpl struct {
 	replicaObserve    func([]message.ImmutableMessage, uint64)
+	replicaTombstones *utility.TxnTombstones
 	replicaPending    []message.ImmutableMessage // assembled messages awaiting a physical confirmation
 	replicaBuffer     *replica.Buffer
 	deliverWALControl bool
@@ -368,11 +372,18 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 				s.replicaBuffer.ObserveSwitch(msg.TimeTick(), start)
 			}
 		}
-		if msg.MessageType() == message.MessageTypeRecoveryBarrier {
-			s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer)
-		}
 		s.replicaPending = append(s.replicaPending, msgs...)
 		if msg.IsPersisted() {
+			// The buffer may truncate these transactions before a future writer replays them.
+			s.replicaTombstones.Advance(msg.TimeTick())
+			for _, assembled := range s.replicaPending {
+				if transaction, ok := assembled.(message.ImmutableTxnMessage); ok {
+					s.replicaTombstones.Observe(transaction)
+				}
+			}
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier {
+				s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer, s.replicaTombstones)
+			}
 			s.replicaBuffer.Observe(s.replicaPending, msg.TimeTick())
 			if s.replicaObserve != nil {
 				s.replicaObserve(s.replicaPending, msg.TimeTick())

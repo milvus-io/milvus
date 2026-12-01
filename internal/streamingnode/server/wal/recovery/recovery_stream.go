@@ -39,7 +39,7 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 	rs := recoveryStreamBuilder.Build(BuildRecoveryStreamParam{
 		StartCheckpoint: r.checkpoint.MessageID,
 		RecoveryBarrier: lastTimeTickMessage,
-		StopAtWALSwitch: !r.writerBarrierObserved,
+		StopAtWALSwitch: true,
 	})
 	r.recoveryStream = rs
 	defer func() {
@@ -47,8 +47,12 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 			r.Logger().Warn(context.TODO(), "recovery from wal stream failed", mlog.Err(err))
 		}
 	}()
-	tombstones := utility.NewTxnTombstones()
-	tombstones.Advance(lastTimeTickMessage.TimeTick())
+	replicaStream, fromReplica := rs.(ReplicaRecoveryStream)
+	var tombstones *utility.TxnTombstones
+	if !fromReplica {
+		tombstones = utility.NewTxnTombstones()
+		tombstones.Advance(lastTimeTickMessage.TimeTick())
+	}
 L:
 	for {
 		select {
@@ -63,7 +67,9 @@ L:
 			}
 			// Result recovery also uses complete transactions in the replayed prefix,
 			// even when their data effects are already checkpointed.
-			tombstones.Observe(msg)
+			if !fromReplica {
+				tombstones.Observe(msg)
+			}
 			// LastConfirmedMessageID can replay an already completed prefix.
 			// Filter after scanner ordering and transaction assembly so older txn
 			// fragments can still contribute to a commit beyond the checkpoint.
@@ -72,7 +78,7 @@ L:
 					return nil, err
 				}
 			}
-			if !r.writerBarrierObserved && message.IsWALSwitch(msg) {
+			if !fromReplica && message.IsWALSwitch(msg) {
 				start, switchErr := message.WALSwitchStart(msg)
 				if switchErr != nil {
 					return nil, switchErr
@@ -108,6 +114,9 @@ L:
 	snapshot = r.buildInitialRecoverySnapshot()
 	snapshot.RecoveryBarrier = lastTimeTickMessage
 	snapshot.TxnBuffer = rs.TxnBuffer()
+	if fromReplica {
+		tombstones = replicaStream.TxnTombstones()
+	}
 	snapshot.TxnTombstones = tombstones
 	snapshot.SummaryRecovery, err = r.buildIdempotencySnapshots(ctx)
 	if err != nil {

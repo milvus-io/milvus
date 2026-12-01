@@ -225,7 +225,7 @@ func TestReplicaPromotionFollowsDurableSwitch(t *testing.T) {
 					}
 					require.True(t, start.EQ(anchor))
 					probe := recoveryTestMessage(t, message.MessageTypeRecoveryBarrier, 40).IntoImmutableMessage(wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 2}))
-					buf.ObserveRecoveryBarrier(probe, utility.NewTxnBuffer(nil, nil))
+					buf.ObserveRecoveryBarrier(probe, utility.NewTxnBuffer(nil, nil), utility.NewTxnTombstones())
 					buf.Observe([]message.ImmutableMessage{probe}, 40)
 					return probe, nil
 				}).Build()

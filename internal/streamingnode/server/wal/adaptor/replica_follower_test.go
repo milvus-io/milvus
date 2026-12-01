@@ -19,6 +19,8 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -358,6 +360,69 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, utility.RecoveryMagicRecoveryStorageV2, cp.RecoveryMagic)
 	require.Equal(t, channel.Term, cp.Term)
+}
+
+func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		checkpointed, promote bool
+	}{
+		{name: "cold open with checkpointed commit", checkpointed: true},
+		{name: "commit first confirmed by writer startup barrier"},
+		{name: "promotion with commit in staged suffix", promote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			opener, backend, _ := coldReplicaTestOpener(t)
+			opener.interceptorBuilders = []interceptors.InterceptorBuilder{timetick.NewInterceptorBuilder()}
+			channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 1}
+			raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+			require.NoError(t, err)
+			defer raw.Close()
+			appendRecord := func(kind message.MessageType) message.ImmutableMessage {
+				ts, err := resource.Resource().TSOAllocator().Allocate(ctx)
+				require.NoError(t, err)
+				return appendRecoveryTestMessage(t, raw, kind, ts)
+			}
+			anchor := appendRecord(message.MessageTypeTimeTick)
+			appendRecord(message.MessageTypeBeginTxn)
+			commit := appendRecord(message.MessageTypeCommitTxn)
+			cp := &utility.WALCheckpoint{MessageID: anchor.MessageID(), TimeTick: anchor.TimeTick(), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: channel.Term}
+			var confirmed message.ImmutableMessage
+			if tc.checkpointed || tc.promote {
+				confirmed = appendRecord(message.MessageTypeTimeTick)
+			}
+			if tc.checkpointed {
+				cp.TimeTick = confirmed.TimeTick()
+			}
+			require.NoError(t, resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}))
+			channel.Term++
+			var writer wal.WAL
+			if !tc.promote {
+				writer, err = opener.Open(ctx, &wal.OpenOption{Channel: channel})
+			} else {
+				target := channel
+				target.AccessMode, target.Term = types.AccessModeRO, 0
+				reader, openErr := opener.Open(ctx, &wal.OpenOption{Channel: target})
+				require.NoError(t, openErr)
+				ro := reader.(*roWALAdaptorImpl)
+				require.NoError(t, ro.WaitThrough(ctx, confirmed.TimeTick()))
+				writer, err = ro.Promote(ctx, channel, true, func(context.Context) error { return nil })
+			}
+			require.NoError(t, err)
+			defer writer.Close()
+			retry := message.NewCommitTxnMessageBuilderV2().WithVChannel(commit.VChannel()).
+				WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).
+				MustBuildMutable().WithTxnContext(*commit.TxnContext())
+			result, err := writer.Append(ctx, retry)
+			require.NoError(t, err)
+			require.Equal(t, commit.MessageID(), result.MessageID)
+			require.Equal(t, commit.TimeTick(), result.TimeTick)
+			require.Equal(t, commit.LastConfirmedMessageID(), result.LastConfirmedMessageID)
+			require.Equal(t, commit.TxnContext(), result.TxnCtx)
+		})
+	}
 }
 
 func coldReplicaTestOpener(t *testing.T) (*openerAdaptorImpl, walimpls.OpenerImpls, kv.MetaKv) {
