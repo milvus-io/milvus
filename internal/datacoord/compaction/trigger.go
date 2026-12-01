@@ -470,7 +470,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 		if err := ctx.Err(); err != nil {
 			return finishOnCtxErr(err)
 		}
-		log := mlog.With(
+		log := mlog.WithLazy(
 			mlog.Int64("group.partitionID", group.PartitionID),
 			mlog.String("group.channel", group.ChannelName),
 		)
