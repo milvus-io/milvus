@@ -231,6 +231,8 @@ type adaptiveReplicaResult struct {
 }
 
 func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
+	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
 	if err != nil {
 		return nil, err

@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -1094,7 +1095,7 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 }
 
 // The default streaming setting must not silently bypass adaptive routing.
-func TestLegacyAdaptiveRoutingUsesBatchWithStreamingAllowed(t *testing.T) {
+func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 	for _, operation := range []string{"search", "query"} {
 		for _, weighted := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/weighted=%v", operation, weighted), func(t *testing.T) {
@@ -1105,12 +1106,12 @@ func TestLegacyAdaptiveRoutingUsesBatchWithStreamingAllowed(t *testing.T) {
 					}
 					return response, nil
 				}}
-				service := &adaptiveTestService{
-					search: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+				service := &legacyServiceClient{
+					searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
 					},
-					query: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-						return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
+					queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+						return &fakeQueryStream{}, nil
 					},
 				}
 				client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: func() ReplicaSelectionConfig {
@@ -1125,10 +1126,11 @@ func TestLegacyAdaptiveRoutingUsesBatchWithStreamingAllowed(t *testing.T) {
 					require.Nil(t, result.Stream)
 					require.Len(t, result.Results, 1)
 				} else {
-					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, Req: &internalpb.RetrieveRequest{CollectionID: 100}})
+					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
 					require.NoError(t, err)
-					require.Nil(t, result.Stream)
-					require.Len(t, result.Results, 1)
+					require.NotNil(t, result.Stream)
+					require.Empty(t, result.Results)
+					require.NoError(t, result.Stream.Close())
 				}
 				class := "search/Strong"
 				if operation == "query" {
@@ -1161,6 +1163,8 @@ func TestSingleReplicaSkipsPolicyStateAndHedges(t *testing.T) {
 		return cfg
 	}
 
+	idleKey := replicaPolicyKey{channel: "retired", class: "query"}
+	client.selection.shardFor(idleKey).statsLocked(idleKey, time.Now().Add(-4*time.Minute))
 	attemptCounter := metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts")
 	noReplicaCounter := metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica")
 	baseAttempts := testutil.ToFloat64(attemptCounter)
@@ -1169,6 +1173,7 @@ func TestSingleReplicaSkipsPolicyStateAndHedges(t *testing.T) {
 	plan, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), plan.ShardID.ReplicaID)
+	require.NotContains(t, client.selection.shardFor(idleKey).keys, idleKey)
 	require.Equal(t, 1.0, testutil.ToFloat64(attemptCounter)-baseAttempts)
 	require.Zero(t, testutil.ToFloat64(noReplicaCounter)-baseNoReplica)
 

@@ -177,15 +177,17 @@ type ShardSearchRequest struct {
 
 // ShardQueryRequest contains the parameters for a shard-level query (retrieve) execution.
 type ShardQueryRequest struct {
-	VChannel       string
-	Req            *internalpb.RetrieveRequest
-	Schema         *schemapb.CollectionSchema
-	MVCC           *viewpb.QueryPlanMVCC
-	BarrierMVCC    uint64
-	Reducer        reducer.RetrieveResultReducer
-	retryErrors    []error
-	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
-	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	// selectionConfig binds all shards to the Legacy Query entry snapshot.
+	selectionConfig *ReplicaSelectionConfig
+	VChannel        string
+	Req             *internalpb.RetrieveRequest
+	Schema          *schemapb.CollectionSchema
+	MVCC            *viewpb.QueryPlanMVCC
+	BarrierMVCC     uint64
+	Reducer         reducer.RetrieveResultReducer
+	retryErrors     []error
+	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
+	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 	// StreamChunkBytes enables chunked transport for adaptive attempts when positive.
 	// Chunks remain private until commit; reduction still consumes a complete batch.
 	StreamChunkBytes int
@@ -450,7 +452,13 @@ func (s *shardViewQueryClient) SearchStreams(
 // Replica resolution is handled internally. Results are fed into the provided reducer.
 // Returns the ShardPlan for potential requery.
 func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
-	if cfg := s.replicaSelectionConfig(); cfg.LatencyWeighted || cfg.HedgeEnabled {
+	var cfg ReplicaSelectionConfig
+	if req.selectionConfig != nil {
+		cfg = *req.selectionConfig
+	} else {
+		cfg = s.replicaSelectionConfig()
+	}
+	if cfg.LatencyWeighted || cfg.HedgeEnabled {
 		return s.queryWithReplicaSelection(ctx, req, cfg)
 	}
 	return s.executeShard(ctx, req.VChannel, &shardExecParams{

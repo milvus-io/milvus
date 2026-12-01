@@ -83,9 +83,8 @@ func TestReplicaPolicyPrunesRetiredReplicasInActiveChannel(t *testing.T) {
 		2: {lastUsed: now.Add(-11 * time.Minute), inflight: 1},
 		3: {lastUsed: now},
 	}}
-	shard.mu.Lock()
-	stats := shard.statsLocked(key, now)
-	shard.mu.Unlock()
+	policy.completed(key, time.Millisecond, true, false, false)
+	stats := shard.keys[key]
 	require.NotContains(t, stats.replicas, int64(1))
 	require.Contains(t, stats.replicas, int64(2))
 	require.Contains(t, stats.replicas, int64(3))
@@ -144,7 +143,7 @@ func TestUnknownReplicaUsesFallbackBeforePenalty(t *testing.T) {
 		shard.rng = rand.New(rand.NewSource(1))
 		now := time.Now()
 		state := shard.statsLocked(key, now)
-		state.replicas[1] = &replicaStats{}
+		state.replicas[1] = &replicaStats{lastUsed: now}
 		state.replicas[1].succeed(now, 50*time.Millisecond, cfg.Decay)
 		state.replicas[2] = &replicaStats{penalty: 5 * time.Second, penaltyAt: now.Add(-age), lastUsed: now}
 		candidates := []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}
@@ -160,4 +159,22 @@ func TestUnknownReplicaUsesFallbackBeforePenalty(t *testing.T) {
 			require.InDelta(t, 1000, selected, 100)
 		}
 	}
+}
+
+func TestPolicyCleanupVisitsIdleBuckets(t *testing.T) {
+	p := newReplicaPolicy()
+	idle := replicaPolicyKey{channel: "idle", class: "query"}
+	active := replicaPolicyKey{channel: "active", class: "query"}
+	for p.shardFor(idle) == p.shardFor(active) {
+		active.channel += "x"
+	}
+	old := time.Now().Add(-4 * time.Minute)
+	bucket := p.shardFor(idle)
+	bucket.statsLocked(idle, old)
+	pending := replicaPolicyKey{channel: "inflight", class: "query"}
+	p.shardFor(pending).statsLocked(pending, old).replicas[1] = &replicaStats{lastUsed: old, inflight: 1}
+	p.completed(active, time.Millisecond, true, false, false)
+	require.NotContains(t, bucket.keys, idle)
+	require.Contains(t, p.shardFor(pending).keys, pending)
+	require.Contains(t, p.shardFor(active).keys, active)
 }

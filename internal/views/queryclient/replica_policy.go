@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -34,8 +35,9 @@ const (
 	replicaStatsIdleTimeout = 3 * time.Minute
 )
 
-// ReplicaSelectionConfig is sampled once per shard request. Changing the live
-// configuration never changes which policy owns an outstanding selection.
+// ReplicaSelectionConfig is sampled once per request. Legacy Query shares its
+// entry snapshot across shards; direct shard calls capture their own snapshot.
+// Live changes never change which policy owns an outstanding selection.
 type ReplicaSelectionConfig struct {
 	LatencyWeighted bool
 	Decay           time.Duration
@@ -73,16 +75,18 @@ type replicaPolicyShard struct {
 	mu      sync.Mutex
 	keys    map[replicaPolicyKey]*replicaPolicyStats
 	rng     *rand.Rand
-	cleaned time.Time
 	scratch []time.Duration
 }
 
 type replicaPolicy struct {
-	shards [replicaPolicyShards]replicaPolicyShard
+	cleanupMu   sync.Mutex
+	cleanupNext atomic.Int64
+	epoch       time.Time
+	shards      [replicaPolicyShards]replicaPolicyShard
 }
 
 func newReplicaPolicy() *replicaPolicy {
-	p := &replicaPolicy{}
+	p := &replicaPolicy{epoch: time.Now()}
 	baseSeed := time.Now().UnixNano()
 	for i := range p.shards {
 		p.shards[i].keys = make(map[replicaPolicyKey]*replicaPolicyStats)
@@ -115,26 +119,6 @@ func (p *replicaPolicy) shardFor(key replicaPolicyKey) *replicaPolicyShard {
 }
 
 func (s *replicaPolicyShard) statsLocked(key replicaPolicyKey, now time.Time) *replicaPolicyStats {
-	if now.Sub(s.cleaned) > time.Minute {
-		for k, stats := range s.keys {
-			for id, replica := range stats.replicas {
-				if replica.inflight == 0 && now.Sub(replica.lastUsed) > replicaStatsIdleTimeout {
-					delete(stats.replicas, id)
-				}
-			}
-			if now.Sub(stats.lastUsed) <= replicaStatsIdleTimeout {
-				continue
-			}
-			idle := true
-			for _, replica := range stats.replicas {
-				idle = idle && replica.inflight == 0
-			}
-			if idle {
-				delete(s.keys, k)
-			}
-		}
-		s.cleaned = now
-	}
 	stats := s.keys[key]
 	if stats == nil {
 		stats = &replicaPolicyStats{replicas: make(map[int64]*replicaStats)}
@@ -147,6 +131,7 @@ func (s *replicaPolicyShard) statsLocked(key replicaPolicyKey, now time.Time) *r
 // selectReplica is called only with eligible candidates from the live directory.
 // It reserves no work: begin pairs the selected replica with exactly one attempt.
 func (p *replicaPolicy) selectReplica(key replicaPolicyKey, candidates []qviews.Replica, cfg ReplicaSelectionConfig) qviews.Replica {
+	p.maybeCleanup(time.Now())
 	if len(candidates) <= 1 {
 		return candidates[0]
 	}
@@ -212,6 +197,7 @@ type replicaObservation struct {
 }
 
 func (p *replicaPolicy) begin(key replicaPolicyKey, replicaID int64, cfg ReplicaSelectionConfig) *replicaObservation {
+	p.maybeCleanup(time.Now())
 	now := time.Now()
 	shard := p.shardFor(key)
 	shard.mu.Lock()
@@ -324,6 +310,7 @@ func (p *replicaPolicy) allowHedge(key replicaPolicyKey) bool {
 }
 
 func (p *replicaPolicy) completed(key replicaPolicyKey, latency time.Duration, success, hedgeSent, hedgeWon bool) {
+	p.maybeCleanup(time.Now())
 	if !success && !hedgeSent {
 		return
 	}
@@ -341,4 +328,41 @@ func (p *replicaPolicy) completed(key replicaPolicyKey, latency time.Duration, s
 		}
 		stats.hedges.add(now, hedgeWon)
 	}
+}
+
+// maybeCleanup visits idle buckets as well as the one selected by this request.
+// It is called before acquiring a bucket lock and never holds two bucket locks.
+func (p *replicaPolicy) maybeCleanup(now time.Time) {
+	elapsed := now.Sub(p.epoch).Nanoseconds()
+	if elapsed < p.cleanupNext.Load() || !p.cleanupMu.TryLock() {
+		return
+	}
+	defer p.cleanupMu.Unlock()
+	if elapsed < p.cleanupNext.Load() {
+		return
+	}
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+
+		for k, stats := range s.keys {
+			for id, replica := range stats.replicas {
+				if replica.inflight == 0 && now.Sub(replica.lastUsed) > replicaStatsIdleTimeout {
+					delete(stats.replicas, id)
+				}
+			}
+			if now.Sub(stats.lastUsed) <= replicaStatsIdleTimeout {
+				continue
+			}
+			idle := true
+			for _, replica := range stats.replicas {
+				idle = idle && replica.inflight == 0
+			}
+			if idle {
+				delete(s.keys, k)
+			}
+		}
+		s.mu.Unlock()
+	}
+	p.cleanupNext.Store(elapsed + int64(time.Minute))
 }

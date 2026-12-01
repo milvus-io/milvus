@@ -1,5 +1,14 @@
 # Query Client Legacy Domain Design
 
+Implementation update: the batch contract below describes the initial integration.
+Legacy Query also supports a final ReduceStream when `enableReduceStream` is on,
+including adaptive replica selection. Committed per-vchannel results enter the
+shared final reducer, and Proxy consumes that stream with its existing output
+quota and then runs QueryPipeline. Attempt buffers remain private until commit;
+this does not bound peak memory by chunk size. See the
+[adaptive read design](../../../queryview-latency-weighted-replicas.md) for current
+transport, configuration snapshot, and resource-limit behavior.
+
 ## 1. Overview
 
 This document describes the Proxy integration boundary for QueryView query

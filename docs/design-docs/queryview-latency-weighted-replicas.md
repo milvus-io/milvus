@@ -26,10 +26,10 @@ routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
 When either latency-weighted selection or hedging is enabled, legacy Search and
-Query retain batch reduction with isolated attempt results. For supported Query
+Query isolate attempt results until commit. For supported Query
 requests, `proxy.queryView.enableReduceStream` enables chunked `QueryOnViewStream`
 transport inside each adaptive attempt. All workers must reach EOF before the
-winner publishes one reconstructed result per worker to the batch reducer; failed
+winner publishes one reconstructed result per worker to the vchannel reducer; failed
 and losing attempts never publish. Transport chunks are concatenated in receive
 order without another limit, offset, deduplication, or aggregation. Worker
 metadata (including `HasMoreResult`) stays attached to that complete result so
@@ -39,7 +39,7 @@ reconstruction the chunk payloads, row references, and materialized result can
 coexist; hedged attempts can each incur this cost. A single
 row larger than the gRPC receive limit can still fail. Losing attempts retain the
 existing completion/cancellation policy.
-Search retains unary adaptive execution. With both features disabled, the
+Completed adaptive vchannel results enter the final Query ReduceStream and Proxy output quota consumer. Search retains unary adaptive execution. With both features disabled, the
 existing streaming reduction path takes effect. Requery using retained plans
 keeps its existing path.
 
@@ -67,7 +67,8 @@ retrying worker business errors such as `CodeMemAllocateFailed` (OOM) across
 replicas inside `shard_client`, avoiding cascading OOM amplification while still
 recording negative replica feedback for subsequent routing.
 
-Selections retain the configuration sampled at shard-request entry. Live
+Selections retain their entry configuration. Legacy Query shares one request-level
+snapshot across all shards; direct shard calls capture their own snapshot. Live
 configuration changes cannot leave unmatched accounting for dispatched work.
 Idle replica entries are pruned even when their channel remains active. Idle
 channel/class entries are also reclaimed. Cleanup is lazy, at most once per
@@ -260,3 +261,11 @@ Search streams currently have no shard-local receive-phase restart: some child
 streams may already have published results. Their receive-phase overload is
 returned to the caller. Setup-phase failover and the adaptive batch path retain
 their existing bounded retry behavior.
+
+### Adaptive Query final reduction and resource limits
+
+With `enableReduceStream`, each adaptive Query attempt receives worker chunks privately until EOF. Only the winning attempt publishes its completed worker results. The completed vchannel results then enter the existing final Query ReduceStream and Proxy `maxOutputSize` consumer, preserving global limit, offset, aggregation, duplicate-PK validation and output quota semantics. This enforces the output quota; buffering complete attempts does not bound peak memory by chunk size.
+
+Replica selection configuration is captured once at Legacy Query entry and shared by all shard dispatches and retries. A live configuration change affects subsequent requests. Policy cleanup periodically scans all buckets during active traffic, retains in-flight state, and does not require another request for an idle key to reclaim it.
+
+Adaptive Search still uses unary `SearchOnView`, including when `enableReduceStream` is enabled. Its per-worker response must fit `queryNode.grpc.clientMaxRecvSize`; oversized unary responses fail with gRPC `ResourceExhausted`. Search streaming support is a separate follow-up, so the defaults do not promise chunked Search responses or a streaming memory bound.

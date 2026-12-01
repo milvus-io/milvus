@@ -261,9 +261,7 @@ func TestLegacyAdaptiveQueryChunkedBatchParity(t *testing.T) {
 					result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4, ReduceType: int32(reduceType), SerializedExprPlan: expr}, Schema: schema, AllowStreaming: enabled, ReduceStreamChunkBytes: 16})
 					require.NoError(t, err)
 					require.Equal(t, enabled, streamed)
-					require.Nil(t, result.Stream)
-					require.Len(t, result.Results, 1)
-					got := result.Results[0]
+					got := collectAdaptiveResult(t, result)
 					require.Equal(t, []int64{1, 2, 3, 4}, got.GetIds().GetIntId().GetData())
 					require.Equal(t, []int64{10, 20, 30, 40}, got.FieldsData[0].GetScalars().GetLongData().Data)
 					require.Equal(t, int64(42), got.AllRetrieveCount)
@@ -382,11 +380,11 @@ func TestAdaptiveIteratorPagesAcrossWorkers(t *testing.T) {
 					for _, streaming := range []bool{false, true} {
 						result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4 + offset, ReduceType: int32(reduceType), SerializedExprPlan: expr}, Schema: schema, AllowStreaming: streaming, ReduceStreamChunkBytes: 16})
 						require.NoError(t, err)
-						require.Len(t, result.Results, 1)
-						got := result.Results[0]
+						got := collectAdaptiveResult(t, result)
 						if !streaming {
 							unary = got
 						} else {
+							unary.Status = got.Status // Final stream normalizes an omitted success status.
 							require.True(t, proto.Equal(unary, got), "unary=%v streamed=%v", unary, got)
 						}
 						// Proxy skips offset after shard reduction; a transport chunk
@@ -399,4 +397,96 @@ func TestAdaptiveIteratorPagesAcrossWorkers(t *testing.T) {
 			})
 		}
 	}
+}
+
+func collectAdaptiveResult(t *testing.T, result *LegacyQueryResult) *internalpb.RetrieveResults {
+	t.Helper()
+	if result.Stream == nil {
+		require.Len(t, result.Results, 1)
+		return result.Results[0]
+	}
+	defer result.Stream.Close()
+	var chunks []*internalpb.RetrieveResults
+	for {
+		chunk, err := result.Stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		chunks = append(chunks, chunk)
+	}
+	require.NotEmpty(t, chunks)
+	merged, err := concatenateWorkerQueryChunks(chunks, nil)
+	require.NoError(t, err)
+	return merged
+}
+
+type changingQueryResolver struct{ resolve func() }
+
+func (r changingQueryResolver) ResolveVChannels(context.Context, int64) ([]string, error) {
+	r.resolve()
+	return []string{"channel"}, nil
+}
+
+func TestAdaptiveQueryKeepsEntryConfigSnapshot(t *testing.T) {
+	cfg := adaptiveTestConfig()
+	cfg.HedgeMinDelay = time.Hour
+	reads, streams, unary := 0, 0, 0
+	service := &legacyServiceClient{
+		queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+			streams++
+			return &fakeQueryStream{recv: []fakeQueryStreamRecv{{chunk: newTestQueryChunk([]int64{1})}}}, nil
+		},
+		queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			unary++
+			return nil, status.Error(codes.ResourceExhausted, "unary receive limit")
+		},
+	}
+	shard := adaptiveTestClient(adaptiveQueryPlanner(), service)
+	shard.selectionConfig = func() ReplicaSelectionConfig { reads++; return cfg }
+	client := &legacyClient{shardClient: shard, shardResolver: changingQueryResolver{resolve: func() { cfg.HedgeEnabled = false; cfg.LatencyWeighted = false }}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	filter, err := planparserv2.CreateRetrievePlan(helper, "id > 0", nil)
+	require.NoError(t, err)
+	expr, err := proto.Marshal(filter)
+	require.NoError(t, err)
+	result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1, SerializedExprPlan: expr}, Schema: schema, AllowStreaming: true, ReduceStreamChunkBytes: 16})
+	require.NoError(t, err)
+	require.NotNil(t, result.Stream)
+	require.NoError(t, result.Stream.Close())
+	require.Equal(t, 1, reads)
+	require.Equal(t, 1, streams)
+	require.Zero(t, unary)
+	_, err = shard.Query(t.Context(), &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}, Reducer: newLegacyQueryCollector()})
+	require.Error(t, err)
+	require.Equal(t, 2, reads)
+	require.Equal(t, 1, unary)
+}
+
+func (s *adaptiveChunkRPCServer) SearchOnView(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{SlicedBlob: make([]byte, 8192)}}, nil
+}
+
+func TestAdaptiveSearchUnaryReceiveLimit(t *testing.T) {
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	viewpb.RegisterViewQueryServiceServer(server, &adaptiveChunkRPCServer{})
+	defer server.Stop()
+	defer listener.Close()
+	go func() { _ = server.Serve(listener) }()
+	conn, err := grpc.NewClient("passthrough:///search-limit", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(4096)))
+	require.NoError(t, err)
+	defer conn.Close()
+	rpc := viewpb.NewViewQueryServiceClient(conn)
+	client := adaptiveTestClient(&adaptiveTestPlanner{plan: func(_ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		return adaptiveTestPlan(id), nil
+	}}, &legacyServiceClient{searchOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		return rpc.SearchOnView(ctx, req)
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100, Topk: 1, Nq: 1}, Reducer: newLegacySearchCollector()})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 }
