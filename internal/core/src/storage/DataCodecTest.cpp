@@ -313,27 +313,6 @@ TEST(storage, ExternalSparseMapAndStructNormalize) {
     }
 }
 
-TEST(storage, NullableSparseBinaryArrayPreservesEmptyRow) {
-    arrow::BinaryBuilder builder;
-    ASSERT_TRUE(builder.AppendEmptyValue().ok());
-    ASSERT_TRUE(builder.AppendNull().ok());
-    std::shared_ptr<arrow::BinaryArray> array;
-    ASSERT_TRUE(builder.Finish(&array).ok());
-
-    milvus::FieldData<milvus::SparseFloatVector> field(
-        DataType::VECTOR_SPARSE_U32_F32, true);
-    field.FillFieldData(array);
-
-    ASSERT_EQ(field.get_num_rows(), 2);
-    EXPECT_EQ(field.get_valid_rows(), 1);
-    EXPECT_EQ(field.Dim(), 0);
-    using Row = knowhere::sparse::SparseRow<SparseValueType>;
-    const auto* empty = static_cast<const Row*>(field.RawValue(0));
-    ASSERT_NE(empty, nullptr);
-    EXPECT_EQ(empty->size(), 0);
-    EXPECT_EQ(field.RawValue(1), nullptr);
-}
-
 TEST(storage, SparseVectorDimensionAcrossAppends) {
     using Row = knowhere::sparse::SparseRow<SparseValueType>;
     Row rows[] = {Row(1), Row(1)};

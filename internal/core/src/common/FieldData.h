@@ -483,8 +483,7 @@ class FieldDataSparseVectorImpl
                          SparseRow* dest) {
         auto dim = vec_dim_;
         for (size_t i = 0; i < count; ++i) {
-            dest[i] = CopyAndWrapSparseRow(source[i].data(),
-                                           source[i].data_byte_size());
+            dest[i] = source[i];
             dim = std::max(dim, dest[i].dim());
         }
         vec_dim_ = dim;
