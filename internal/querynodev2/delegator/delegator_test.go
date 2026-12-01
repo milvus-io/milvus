@@ -2666,6 +2666,16 @@ func TestUpdateSchemaReturnsInvalidFunctionMetadata(t *testing.T) {
 	require.NotNil(t, sd.getIDFOracle())
 }
 
+// Route a mocked worker RPC through the same collection update used by QueryNode.
+func expectWorkerSchemaUpdate(t *testing.T, workers *cluster.MockManager, nodeID int64, collections segments.CollectionManager) {
+	t.Helper()
+	worker := cluster.NewMockWorker(t)
+	workers.EXPECT().GetWorker(mock.Anything, nodeID).Return(worker, nil).Once()
+	worker.EXPECT().UpdateSchema(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *querypb.UpdateSchemaRequest) (*commonpb.Status, error) {
+		return merr.Status(collections.UpdateSchema(req.GetCollectionID(), req.GetSchema(), req.GetSchemaBarrierTs())), nil
+	}).Once()
+}
+
 func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T) {
 	paramtable.Init()
 	paramtable.SetNodeID(1)
@@ -2677,6 +2687,8 @@ func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T
 	key := delegatorFunctionRunnerKey("test-channel")
 	require.NoError(t, function.GetManager().Alloc(1000, key, oldSchema))
 
+	workers := cluster.NewMockManager(t)
+	expectWorkerSchemaUpdate(t, workers, 1, manager.Collection)
 	sd := &shardDelegator{
 		collectionID:               1000,
 		vchannelName:               "test-channel",
@@ -2684,7 +2696,7 @@ func TestUpdateSchemaUpdatesDelegatorRuntimeAfterCollectionAdvanced(t *testing.T
 		collectionManager:          manager.Collection,
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
-		workerManager:              cluster.NewMockManager(t),
+		workerManager:              workers,
 		deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"1", "test-channel"}),
 		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
@@ -2791,16 +2803,19 @@ func TestUpdateDelegatorSchemaAdvancesBarrierForSameVersion(t *testing.T) {
 	require.True(t, sd.bm25Functions.Equal(newBM25FunctionSet(oldSchema)))
 }
 
-func TestUpdateSchemaSkipsStaleSchemaBeforeSideEffects(t *testing.T) {
+func TestUpdateSchemaReplayDoesNotRollBackCollection(t *testing.T) {
 	paramtable.Init()
 	paramtable.SetNodeID(1)
 	currentSchema := newFunctionRuntimeTestSchemaWithVersion(2, newMinHashFunctionSchema())
 	workerManager := cluster.NewMockManager(t)
-	collectionManager := segments.NewMockCollectionManager(t)
+	collectionManager := segments.NewCollectionManager()
+	require.NoError(t, collectionManager.PutOrRef(1000, currentSchema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 100}))
+	defer collectionManager.Unref(1000, 1)
+	expectWorkerSchemaUpdate(t, workerManager, 1, collectionManager)
 	sd := &shardDelegator{
 		collectionID:               1000,
 		vchannelName:               "test-channel",
-		collection:                 segments.NewCollectionWithoutSegcoreForTest(1000, currentSchema),
+		collection:                 collectionManager.Get(1000),
 		collectionManager:          collectionManager,
 		lifetime:                   lifetime.NewLifetime(lifetime.Working),
 		distribution:               NewDistribution("test-channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion)),
