@@ -39,8 +39,7 @@ class GrowingIndexSnapshotPin {
  public:
     GrowingIndexSnapshotPin() = default;
 
-    explicit
-    operator bool() const noexcept {
+    explicit operator bool() const noexcept {
         return snapshot_ != nullptr;
     }
 

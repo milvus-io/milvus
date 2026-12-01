@@ -2596,12 +2596,12 @@ class SegmentExpr : public Expr {
         }
         TargetBitmap unused(elem_count, true);
         auto mark_nulls = []<FilterType filter_type = FilterType::sequential>(
-                              const ElementValidityOnly* data,
-                              ValidityView valid_data,
-                              const int32_t* offsets,
-                              const int size,
-                              TargetBitmapView res,
-                              TargetBitmapView valid_res) {
+            const ElementValidityOnly* data,
+            ValidityView valid_data,
+            const int32_t* offsets,
+            const int size,
+            TargetBitmapView res,
+            TargetBitmapView valid_res) {
             if (data == nullptr || !valid_data) {
                 return;
             }
