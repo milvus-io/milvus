@@ -38,6 +38,9 @@ func TestQNHandler_AcquireReadyViewReturnsExactVersion(t *testing.T) {
 func TestQNHandler_QueryViewLeaseDefersSegmentRelease(t *testing.T) {
 	mgr := newMockSegmentManager()
 	h := NewQNQueryViewHandler(mgr)
+	// Reference-counting deferral is independent of the time-based serving
+	// lease; disable the lease so release happens as soon as refs reach zero.
+	h.leaseDuration = 0
 
 	rc := &reportCollector{}
 	view := newPreparingQNView(1, 1)

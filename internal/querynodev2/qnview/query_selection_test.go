@@ -43,6 +43,9 @@ func TestQNSelectionIntersectsPartitionScopeBeforePinning(t *testing.T) {
 				original := proto.Clone(topology)
 				view := qviews.NewQueryViewAtQueryNode(buildHandlerTestMeta(1), topology)
 				h := NewQNQueryViewHandler(mgr)
+				// The test asserts immediate release after the retained query;
+				// the serving lease would defer it, so disable the lease.
+				h.leaseDuration = 0
 				rc := &reportCollector{}
 				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: rc.onReport}})
 				key := view.QueryViewKey()

@@ -50,6 +50,9 @@ func (s *qnShardView) acquireReadyView(ctx context.Context, version qviews.Query
 		return nil, viewerror.NewViewInvalidated("query view %s is not ready, current state is %s", version.String(), entry.sm.State().String())
 	}
 	entry.queryRefs++
+	// Renew the serving lease: a search→requery window keeps the view Ready
+	// (and its segments) even if Coord pushes Dropped before the requery.
+	s.renewServingLeaseLocked(entry)
 	view := proto.Clone(entry.View.IntoProto()).(*viewpb.QueryViewOfShard)
 	var once sync.Once
 	return &QueryViewLease{
@@ -69,7 +72,14 @@ func (s *qnShardView) releaseQueryViewLease(version qviews.QueryViewVersion) {
 		return
 	}
 	entry.queryRefs--
-	if entry.queryRefs == 0 && entry.releasePending {
-		s.releaseQueryResourceLocked(version, entry)
+	if entry.queryRefs == 0 {
+		// Re-evaluate pending work: a deferred Dropped push may now deliver, and
+		// an already-requested release may now start.
+		if entry.releasePending {
+			s.advancePendingReleaseLocked(version, entry)
+		}
+		if entry.dropPending {
+			s.advancePendingDropLocked(version, entry)
+		}
 	}
 }
