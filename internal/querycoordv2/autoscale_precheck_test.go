@@ -731,10 +731,10 @@ func TestCurrentQueryNodeResourceStatusByRGUsesActiveResourceGroupNodes(t *testi
 	catalog.EXPECT().
 		SaveResourceGroup(mock.Anything, mock.Anything).
 		Return(nil).
-		Twice()
+		Once()
 	metaManager := meta.NewMeta(nil, catalog, nodeManager, metacache.NewMetaStore(nil))
-	require.NoError(t, metaManager.ReconcileNodes(context.Background()))
-	require.NoError(t, metaManager.ReconcileNodes(context.Background()))
+	require.NoError(t, metaManager.SetNodeSuspended(t.Context(), 3, true))
+	require.NoError(t, metaManager.ReconcileNodes(t.Context()))
 	nodeManager.Stopping(2)
 
 	metricsPayload := newAutoscalePrecheckMetrics(t, 1024, 512, 1)
