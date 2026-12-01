@@ -96,3 +96,35 @@ func TestWeightedRetryWaitsForEligibleLeader(t *testing.T) {
 		}
 	}
 }
+
+func TestWeightedRetryRefreshesInvalidatedSingleLeader(t *testing.T) {
+	h := newHedgeHarness(t, 1, 2)
+	mgr := NewMockShardClientManager(t)
+	invalidated := false
+	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(context.Context, bool, string, string, int64, string) ([]NodeInfo, error) {
+		node := int64(1)
+		if invalidated {
+			node = 2
+		}
+		return []NodeInfo{{NodeID: node, Serviceable: true}}, nil
+	})
+	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil)
+	h.policy.clientMgr = mgr
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		var calls []int64
+		err := h.policy.ExecuteWithRetry(ctx, ChannelWorkload{Channel: hedgeTestChannel, StatsClass: hedgeTestClass, Nq: 1, Hedgeable: true, Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+			calls = append(calls, node)
+			if node == 1 {
+				invalidated = true
+				return RouteInvalidated(merr.ErrCollectionNotLoaded)
+			}
+			return nil
+		}})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2}, calls)
+		require.Equal(t, 10*time.Millisecond, time.Since(start))
+	})
+}

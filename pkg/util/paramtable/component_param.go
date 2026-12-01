@@ -191,6 +191,7 @@ func (p *ComponentParam) init(bt *BaseTable) {
 func (p *ComponentParam) versionGateItems() []*ParamItem {
 	return []*ParamItem{
 		&p.ProxyCfg.HedgingEnabled,
+		&p.QueryNodeCfg.MaxQueueWaitRatio,
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 	}
 }
@@ -4881,11 +4882,19 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "2.6.28",
-		DefaultValue: "0.15",
+		DefaultValue: "auto",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
 Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
+auto keeps the limit off until all online sessions reach 2.6.28 for one minute, then persists 0.15 in the config center.
+Explicit numeric values override auto. Before rolling upgrade or rollback, set 0 in the effective config source and verify refresh.
+Do not publish auto to configuration shared with old binaries; keep a numeric 0 until all readers support auto.
+MixCoord must also observe the opt-out. A persisted config-center value overrides local YAML/env.
+Embedded etcd uses the local version immediately; without remote config auto remains 0.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto", PreSwitchValue: "0", GateVersion: "2.6.28", TargetValue: "0.15", SwitchDelay: time.Minute,
+		},
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)

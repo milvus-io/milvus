@@ -354,11 +354,24 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 	}
 
 	var lastErr error
+	routeRefreshUsed := false
 	backoff := replicaRecoveryInitialBackoff
 	for i := 0; i < attempts; i++ {
 		shouldRetry, fastFailover, err := fn()
 		if err == nil {
 			return nil
+		}
+		// A cancellation result can win select against ctx.Done. Preserve the
+		// previous execution failure before replacing it with that local outcome.
+		if isCallerCancellation(ctx, err) {
+			if lastErr != nil {
+				return lastErr
+			}
+			// Keep local dispatch evidence already wrapping the context error.
+			if errors.Is(err, ctx.Err()) {
+				return err
+			}
+			return ctx.Err()
 		}
 		if !shouldRetry {
 			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
@@ -367,6 +380,11 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 			return err
 		}
 
+		var invalidated *routeInvalidatedError
+		if !routeRefreshUsed && errors.As(err, &invalidated) {
+			routeRefreshUsed = true
+			fastFailover = true
+		}
 		wait := backoff
 		if fastFailover {
 			wait = latencyWeightedRetryInterval
