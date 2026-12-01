@@ -311,7 +311,10 @@ DiskSlotFile::Put(ExprCacheSignature signature,
     if (slot_index_.find(signature) != slot_index_.end()) {
         return;
     }
-    free_slots_.reserve(free_slots_.size() + 1);
+    // Failed growth can leave an unused ID in the free list after reusing a
+    // charged victim. Reserve room for that ID and the rollback ID so unwinding
+    // never needs to allocate. writer_mutex_ excludes other free-list writers.
+    free_slots_.reserve(free_slots_.size() + 2);
     auto meta = std::make_unique<SlotMeta>();
     auto slot_id = AllocateSlot();
     if (slot_id >= num_slots_) {

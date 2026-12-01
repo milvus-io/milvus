@@ -4681,6 +4681,7 @@ TEST_F(DiskCacheRegistrationTest,
     auto reader = milvus::exec::ExprCacheTestPeer::AcquireReadHandle(
         manager, resident, value.active_count);
     ASSERT_TRUE(reader);
+    const auto free_slot_bytes = Access::FreeSlotBytes(*reader.disk);
     const auto path = milvus::test::CacheFile(directory, resident.segment_id);
     const milvus::test::ExprCacheKey another{resident.segment_id, "another"};
     const int read_only_fd = ::open(path.c_str(), O_RDONLY);
@@ -4701,6 +4702,9 @@ TEST_F(DiskCacheRegistrationTest,
                   milvus::exec::ExprResCacheManager::LookupResult::Miss);
         EXPECT_EQ(manager.GetEntryCount(), 0u);
         EXPECT_EQ(manager.GetCurrentBytes(), 337u);
+        // Both the unused ID and the charged rollback ID must fit without
+        // growing the free list during eviction or rollback.
+        EXPECT_EQ(Access::FreeSlotBytes(*reader.disk), free_slot_bytes);
     }
     manager.Put(another, value);
     ExpectHit(another);
