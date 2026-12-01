@@ -413,7 +413,7 @@ func (suite *CollectionManagerSuite) TestRecoverLoadingCollection() {
 	})
 	suite.NoError(mgr.PutCollection(ctx, expired, expiredPartitions...))
 	suite.clearMemory()
-	suite.NoError(mgr.Recover(ctx))
+	suite.NoError(mgr.Recover(ctx, suite.broker))
 	suite.Nil(mgr.GetCollection(ctx, suite.collections[0]))
 	for _, collectionID := range suite.collections[1:] {
 		suite.Equal(int32(3), mgr.GetCollection(ctx, collectionID).GetRecoverTimes())
