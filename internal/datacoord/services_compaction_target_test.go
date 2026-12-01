@@ -332,12 +332,18 @@ func TestCreateRewriteCompactionTargetPersistsCompleteMatch(t *testing.T) {
 	catalog, records := targets.NewCompactionTargetTestCatalog(t)
 	s, resource := newTargetRPCServer(t, catalog, alloc)
 	for _, segment := range []*datapb.SegmentInfo{
-		{ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 7,
-			StartPosition: &msgpb.MsgPosition{Timestamp: 90}, DmlPosition: &msgpb.MsgPosition{Timestamp: 110}},
-		{ID: 11, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 8,
-			StartPosition: &msgpb.MsgPosition{Timestamp: 100}},
-		{ID: 12, CollectionID: 1, State: commonpb.SegmentState_Growing, NumOfRows: 9,
-			StartPosition: &msgpb.MsgPosition{Timestamp: 80}},
+		{
+			ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 7,
+			StartPosition: &msgpb.MsgPosition{Timestamp: 90}, DmlPosition: &msgpb.MsgPosition{Timestamp: 110},
+		},
+		{
+			ID: 11, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 8,
+			StartPosition: &msgpb.MsgPosition{Timestamp: 100},
+		},
+		{
+			ID: 12, CollectionID: 1, State: commonpb.SegmentState_Growing, NumOfRows: 9,
+			StartPosition: &msgpb.MsgPosition{Timestamp: 80},
+		},
 	} {
 		s.meta.Segments.SetSegment(segment.GetID(), meta.NewSegmentInfo(segment))
 	}
@@ -742,10 +748,14 @@ func TestCompactionTargetRewriteFollowsLineageFromCurrentRecords(t *testing.T) {
 	for _, segment := range []*datapb.SegmentInfo{
 		{ID: 11, CollectionID: 1, State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{10}},
 		{ID: 12, CollectionID: 1, State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{10}},
-		{ID: 13, CollectionID: 1, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-			CompactionFrom: []int64{11, 12}, CreateTs: 99, NumOfRows: 16},
-		{ID: 14, CollectionID: 2, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-			CompactionFrom: []int64{10}, NumOfRows: 5},
+		{
+			ID: 13, CollectionID: 1, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			CompactionFrom: []int64{11, 12}, CreateTs: 99, NumOfRows: 16,
+		},
+		{
+			ID: 14, CollectionID: 2, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			CompactionFrom: []int64{10}, NumOfRows: 5,
+		},
 	} {
 		publish(segment)
 	}

@@ -18,10 +18,11 @@ package targets
 
 import (
 	"context"
-	"errors"
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/index"

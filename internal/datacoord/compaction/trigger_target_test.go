@@ -218,10 +218,14 @@ func TestStandingSizeAdmitsOneCompletePackageAcrossGroups(t *testing.T) {
 	const mib = 1024 * 1024
 	cfg := &Params.DataCoordCfg
 	for _, setting := range []struct{ key, value string }{
-		{cfg.EnableAutoCompaction.Key, "true"}, {cfg.EnableSortCompaction.Key, "false"},
-		{cfg.SegmentMaxSize.Key, "1"}, {cfg.MaxFragmentsPerGroup.Key, "8"},
-		{cfg.IndexBasedCompaction.Key, "false"}, {cfg.CompactionRateLimitTokens.Key, "1"},
-		{cfg.CompactionRateLimitInterval.Key, "3600"}, {cfg.CompactionPreAllocateIDExpansionFactor.Key, "1"},
+		{cfg.EnableAutoCompaction.Key, "true"},
+		{cfg.EnableSortCompaction.Key, "false"},
+		{cfg.SegmentMaxSize.Key, "1"},
+		{cfg.MaxFragmentsPerGroup.Key, "8"},
+		{cfg.IndexBasedCompaction.Key, "false"},
+		{cfg.CompactionRateLimitTokens.Key, "1"},
+		{cfg.CompactionRateLimitInterval.Key, "3600"},
+		{cfg.CompactionPreAllocateIDExpansionFactor.Key, "1"},
 		{cfg.TwoTierCompaction.Key, "false"},
 	} {
 		require.NoError(t, Params.Save(setting.key, setting.value))

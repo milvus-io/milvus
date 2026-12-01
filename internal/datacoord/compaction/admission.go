@@ -18,13 +18,12 @@ package compaction
 
 import (
 	"context"
-	"errors"
 	"math"
 	"strconv"
 	"sync"
 	"time"
 
-	cockroacherrors "github.com/cockroachdb/errors"
+	"github.com/cockroachdb/errors"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -41,7 +40,7 @@ var ErrAdmissionLimited = errors.New("compaction task admission limited")
 var errClusteringOverlapsOptimize = errors.New("clustering overlaps an OPTIMIZE target")
 
 func clusteringOverlapsOptimize(targetID int64) error {
-	return cockroacherrors.Mark(merr.Wrapf(merr.ErrCompactionPlanConflict,
+	return errors.Mark(merr.Wrapf(merr.ErrCompactionPlanConflict,
 		"Clustering overlaps OPTIMIZE target %d; this Clustering work was not admitted", targetID), errClusteringOverlapsOptimize)
 }
 

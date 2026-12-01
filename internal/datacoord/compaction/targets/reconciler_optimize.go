@@ -140,9 +140,9 @@ func (r *CompactionTargetReconciler) mixViews(
 		if pool == nil {
 			facts := eligible[key.group.CollectionID]
 			pool = &view.MixView{
-				RewriteInputs: view.RewriteInputs{Group: input.Label, TTL: facts.ttl, Schema: facts.schema, ExpectedSize: facts.expectedSize},
-				OptimizeSize:  opt.expected,
-				MaxFragments:  size.MaxFragments,
+				RewriteInputs:  view.RewriteInputs{Group: input.Label, TTL: facts.ttl, Schema: facts.schema, ExpectedSize: facts.expectedSize},
+				OptimizeSize:   opt.expected,
+				MaxFragments:   size.MaxFragments,
 				MaxSegmentRows: size.MaxRows,
 			}
 			groups[key] = pool

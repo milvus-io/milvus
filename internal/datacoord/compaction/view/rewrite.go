@@ -74,7 +74,7 @@ type MixView struct {
 	RewriteRequired map[int64]struct{}
 	SizeExpected    int64
 	MaxFragments    int64
-	MaxSegmentRows int64
+	MaxSegmentRows  int64
 	SizeInputs      []*SegmentView
 }
 

@@ -67,7 +67,9 @@ func (r *recordingInspector) GetCompactionInfo(context.Context, int64) *policy.C
 	return nil
 }
 
-func (r *recordingInspector) attemptLimit(_ context.Context, _ Producer, plans int) (int, string) { return plans, "" }
+func (r *recordingInspector) attemptLimit(_ context.Context, _ Producer, plans int) (int, string) {
+	return plans, ""
+}
 func (r *recordingInspector) recordAdmissionDeferral(Producer, string) {}
 func (r *recordingInspector) EnqueueCompaction(ctx context.Context, task *datapb.CompactionTask, _ AdmissionOptions) error {
 	r.mu.Lock()

@@ -17,7 +17,6 @@
 package datacoord
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -36,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -157,7 +157,8 @@ func TestStandingIndexVersionCompactionTargetUsesPublishedArtifacts(t *testing.T
 	)
 	addCollection := func(id int64, properties map[string]string, externalField string) {
 		t.Helper()
-		mt.AddCollection(&meta.CollectionInfo{ID: id, Properties: funcutil.Map2KeyValuePair(properties),
+		mt.AddCollection(&meta.CollectionInfo{
+			ID: id, Properties: funcutil.Map2KeyValuePair(properties),
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, DataType: schemapb.DataType_FloatVector, ExternalField: externalField},
 				{FieldID: 101, DataType: schemapb.DataType_Int64},

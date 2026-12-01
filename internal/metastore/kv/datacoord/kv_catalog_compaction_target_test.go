@@ -99,8 +99,10 @@ func (s *CatalogCompactionTargetSuite) TestCreateListStopAndRemove() {
 	s.Equal(datapb.TargetIntent_INTENT_REWRITE, records[0].GetIntent())
 	s.Equal(datapb.TargetIntent(999), records[1].GetIntent())
 
-	stop := &datapb.CompactionTarget{TargetID: 10, State: datapb.TargetState_TARGET_STATE_INACTIVE,
-		InactivatedAtTS: 500, StopReason: "operator_dropped"}
+	stop := &datapb.CompactionTarget{
+		TargetID: 10, State: datapb.TargetState_TARGET_STATE_INACTIVE,
+		InactivatedAtTS: 500, StopReason: "operator_dropped",
+	}
 	updated, changed, err := s.catalog.StopCompactionTarget(s.ctx, stop, s.epoch)
 	s.Require().NoError(err)
 	s.True(changed)
@@ -292,8 +294,10 @@ func TestOptimizeSlotSerializesCoordinatorsAndReleasesAtStop(t *testing.T) {
 	require.NoError(t, rootcatalog.NewCatalog(backend).CreateCollection(ctx, collection, collection.UpdateTimestamp))
 	scope := &metastore.CompactionTargetCollectionVersion{DatabaseID: collection.DBID, Revision: collection.UpdateTimestamp}
 	newCandidate := func(id int64) *datapb.CompactionTarget {
-		return &datapb.CompactionTarget{TargetID: id, CollectionID: collection.CollectionID,
-			Intent: datapb.TargetIntent_INTENT_OPTIMIZE, Optimize: &datapb.CompactionTargetOptimize{InputTargetSizeBytes: 1000, ActualTargetSizeBytes: 1000}}
+		return &datapb.CompactionTarget{
+			TargetID: id, CollectionID: collection.CollectionID,
+			Intent: datapb.TargetIntent_INTENT_OPTIMIZE, Optimize: &datapb.CompactionTargetOptimize{InputTargetSizeBytes: 1000, ActualTargetSizeBytes: 1000},
+		}
 	}
 	delayed := &delayedTargetCreateKV{MetaKv: backend}
 	first := NewCatalog(delayed, "", "")
@@ -414,13 +418,17 @@ func TestCompactionTargetCreateEpochOrdersRecoverySnapshot(t *testing.T) {
 }
 
 func TestCompactionTargetWritesAreOrderedWithRecovery(t *testing.T) {
-	standing := &datapb.CompactionTarget{TargetID: 100, Intent: datapb.TargetIntent_INTENT_SORT,
-		TailLimit: -1, ActivatedAtTS: 10, Enabled: proto.Bool(true), ConditionRevision: 1}
+	standing := &datapb.CompactionTarget{
+		TargetID: 100, Intent: datapb.TargetIntent_INTENT_SORT,
+		TailLimit: -1, ActivatedAtTS: 10, Enabled: proto.Bool(true), ConditionRevision: 1,
+	}
 	updatedStanding := proto.CloneOf(standing)
 	updatedStanding.Enabled = proto.Bool(false)
 	updatedStanding.ConditionRevision++
-	optimize := &datapb.CompactionTarget{TargetID: 200, CollectionID: 42,
-		Intent: datapb.TargetIntent_INTENT_OPTIMIZE, ActivatedAtTS: 10}
+	optimize := &datapb.CompactionTarget{
+		TargetID: 200, CollectionID: 42,
+		Intent: datapb.TargetIntent_INTENT_OPTIMIZE, ActivatedAtTS: 10,
+	}
 	stoppedOptimize := proto.CloneOf(optimize)
 	stoppedOptimize.State = datapb.TargetState_TARGET_STATE_INACTIVE
 	stoppedOptimize.InactivatedAtTS = 20
@@ -465,8 +473,10 @@ func TestCompactionTargetWritesAreOrderedWithRecovery(t *testing.T) {
 					require.NoError(t, err)
 					var scope *metastore.CompactionTargetCollectionVersion
 					if test.before == optimize {
-						collection := &model.Collection{CollectionID: optimize.GetCollectionID(), DBID: 2,
-							State: etcdpb.CollectionState_CollectionCreated}
+						collection := &model.Collection{
+							CollectionID: optimize.GetCollectionID(), DBID: 2,
+							State: etcdpb.CollectionState_CollectionCreated,
+						}
 						require.NoError(t, rootcatalog.NewCatalog(backend).CreateCollection(ctx, collection, 0))
 						scope = &metastore.CompactionTargetCollectionVersion{DatabaseID: collection.DBID}
 					}

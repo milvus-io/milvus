@@ -57,15 +57,21 @@ func TestStandingCleanupPublishesMixRows(t *testing.T) {
 		ttlField                   bool
 		want                       []int64
 	}{
-		{name: "Delete Cleanup shares L2 rewrite with strict TTL", level: datapb.SegmentLevel_L2,
+		{
+			name: "Delete Cleanup shares L2 rewrite with strict TTL", level: datapb.SegmentLevel_L2,
 			ttlSeconds: 3600, toleranceHours: 0, ages: []time.Duration{2 * time.Hour, time.Minute, time.Minute, time.Minute, time.Minute},
-			deletePKs: []int64{2, 2}, want: []int64{3, 4, 5}},
-		{name: "ordinary TTL publishes an empty frontier with strict disabled", level: datapb.SegmentLevel_L1,
+			deletePKs: []int64{2, 2}, want: []int64{3, 4, 5},
+		},
+		{
+			name: "ordinary TTL publishes an empty frontier with strict disabled", level: datapb.SegmentLevel_L1,
 			ttlSeconds: 3600, toleranceHours: -1, ages: []time.Duration{2 * time.Hour, 2 * time.Hour, 2 * time.Hour},
-			want: nil},
-		{name: "entity TTL filters published expiration values", level: datapb.SegmentLevel_L1,
+			want: nil,
+		},
+		{
+			name: "entity TTL filters published expiration values", level: datapb.SegmentLevel_L1,
 			toleranceHours: -1, ages: []time.Duration{time.Minute, time.Minute, time.Minute, time.Minute, time.Minute},
-			ttlField: true, want: []int64{2, 3, 4, 5}},
+			ttlField: true, want: []int64{2, 3, 4, 5},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enableCompactionTargetReconciler(t)
@@ -173,8 +179,10 @@ func TestStandingCleanupPublishesMixRows(t *testing.T) {
 
 			// A collection TTL update after planning must not change the
 			// already selected task's row filter.
-			mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: schema,
-				Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "86400"}}})
+			mt.AddCollection(&meta.CollectionInfo{
+				ID: 1, Schema: schema,
+				Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "86400"}},
+			})
 			task.PlanID = 3000
 			task.PreAllocatedSegmentIDs = &datapb.IDRange{Begin: 5000, End: 5010}
 			taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)

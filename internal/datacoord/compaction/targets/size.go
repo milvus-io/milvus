@@ -33,7 +33,7 @@ type SizeCondition struct {
 	Enabled      bool
 	MaxSize      int64
 	DiskMaxSize  int64
-	MaxRows int64
+	MaxRows      int64
 	MaxFragments int64
 }
 

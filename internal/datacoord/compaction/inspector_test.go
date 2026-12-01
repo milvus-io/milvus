@@ -17,7 +17,6 @@
 package compaction
 
 import (
-	"google.golang.org/protobuf/proto"
 	"context"
 	"testing"
 	"time"
@@ -27,6 +26,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"

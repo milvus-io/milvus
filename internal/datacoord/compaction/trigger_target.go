@@ -19,9 +19,9 @@ package compaction
 import (
 	"container/list"
 	"context"
-	"errors"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
