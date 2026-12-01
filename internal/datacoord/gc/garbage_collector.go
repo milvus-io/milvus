@@ -3131,13 +3131,13 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 			// Delete manifest directory
 			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				// Continue with metadata and etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
+			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				// Continue with etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete etcd record

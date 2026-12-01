@@ -5028,3 +5028,95 @@ func TestGarbageCollectorIsPaused(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, gc.IsPaused(2), "a global pause covers every collection")
 }
+
+func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
+	ctx := t.Context()
+	for _, failManifest := range []bool{true, false} {
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+		require.NoError(t, err)
+		t.Cleanup(sm.Close)
+		gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+		t.Cleanup(gc.Close)
+		info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
+		require.NoError(t, catalog.SaveSnapshot(ctx, info))
+		manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+		for _, file := range []string{manifestPath, metadataPath} {
+			require.NoError(t, cm.Write(ctx, file, []byte("data")))
+		}
+		failedFile := metadataPath
+		if failManifest {
+			failedFile = manifestPath
+		}
+		var remove func(*storage.LocalChunkManager, context.Context, string) error
+		patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+			func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+				if file == failedFile {
+					return assert.AnError
+				}
+				return remove(cm, ctx, file)
+			}).Build()
+		defer patch.UnPatch()
+		gc.recycleSnapshots(ctx, nil)
+		patch.UnPatch()
+		rows, err := sm.GetDeletingSnapshots(ctx)
+		assert.NoError(t, err)
+		assert.Len(t, rows, 1, "a failed object deletion must retain the durable retry marker")
+		assert.FileExists(t, failedFile)
+		gc.recycleSnapshots(ctx, nil)
+		rows, err = catalog.ListSnapshots(ctx)
+		assert.NoError(t, err)
+		assert.Empty(t, rows, "remove the marker only after all objects have been deleted")
+		assert.NoFileExists(t, manifestPath)
+		assert.NoFileExists(t, metadataPath)
+		gc.Close()
+		sm.Close()
+	}
+}
+
+func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+	defer gc.Close()
+	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
+	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	for _, file := range []string{manifestPath, metadataPath} {
+		require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	}
+	responseLost := false
+	var remove func(*storage.LocalChunkManager, context.Context, string) error
+	patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+			if file != metadataPath {
+				return remove(cm, ctx, file)
+			}
+			if responseLost {
+				return merr.WrapErrIoKeyNotFound(file)
+			}
+			if err := remove(cm, ctx, file); err != nil {
+				return err
+			}
+			responseLost = true
+			return assert.AnError
+		}).Build()
+	defer patch.UnPatch()
+	gc.recycleSnapshots(ctx, nil)
+	rows, err := sm.GetDeletingSnapshots(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "retain the marker when the successful delete response is lost")
+	assert.NoFileExists(t, manifestPath)
+	assert.NoFileExists(t, metadataPath)
+	gc.recycleSnapshots(ctx, nil)
+	rows, err = catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, rows, "a missing metadata object must not prevent retry completion")
+}
