@@ -73,6 +73,11 @@ var ErrStaleCleanupRevision = errors.New("WAL tombstone GC topology revision cha
 // snapshot: absent sections mean "unchanged", and deletion is carried by
 // explicit Removed* sections, not by omission. See SaveRecoverySnapshot.
 type WALRecoverySnapshot struct {
+	// CreateOnly initializes the first published position with an absent-key CAS.
+	CreateOnly bool
+	// LegacyReplayAnchor pins the inclusive V1 seek before component batches and
+	// is removed atomically with the final V2 checkpoint. Only the migration sets it.
+	LegacyReplayAnchor *streamingpb.WALCheckpoint
 	// CleanupRevision guards physical tombstone removal on a replicated WAL.
 	// A cleanup-only batch never advances the consume checkpoint.
 	CleanupRevision int64

@@ -176,6 +176,7 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
+// InitialCheckpointFromBarrier establishes the first position of a new PChannel.
 func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
 		MessageID: lastTimeTickMessage.LastConfirmedMessageID(),
@@ -241,7 +242,6 @@ type recoveryStorageImpl struct {
 	currentClusterID        string
 	channel                 types.PChannelInfo
 	checkpoint              *WALCheckpoint
-	writerCatalog           metastore.StreamingNodeCataLog
 	pchannelControl         *streamingpb.PChannelRecoveryControlMeta
 	ackTracker              *messageack.Tracker
 	tailController          *recoveryTailController

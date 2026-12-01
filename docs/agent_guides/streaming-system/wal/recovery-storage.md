@@ -58,7 +58,9 @@ values and provide deduplication. If publication spans multiple transactions, th
 seek in the PChannel catalog key `legacy-replay-anchor` before deleting any
 allocation that will be recreated by replay. The V1 checkpoint keeps its original
 position. A retry caps its new seek at the saved anchor. The final transaction
-publishes V2 and removes the anchor together. The single writer opens its scanner from the published position.
+publishes V2 and removes the anchor together. RO waits for a published V2
+checkpoint before opening its scanner; a cold writer establishes that checkpoint
+before constructing its local read side.
 
 WAL append cancellation ends the writer lifecycle and requires this recovery flow
 before writes resume. It does not prove that the interrupted record was absent.

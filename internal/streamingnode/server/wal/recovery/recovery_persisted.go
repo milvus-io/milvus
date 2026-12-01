@@ -74,8 +74,36 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if _, err := r.migrateLegacyRecoveryInfo(ctx, vchannelMetas, segmentMetas); err != nil {
 		return err
 	}
+	if err := validateRecoveredViewMeta(
+		vchannelMetas,
+		segmentMetas,
+		true,
+	); err != nil {
+		return err
+	}
 	r.Logger().Info(context.TODO(), "recover segment info done", mlog.Int("segments", len(segmentMetas)))
 	return r.initRecoveryModules(ctx, vchannelMetas, segmentMetas, summaryManager)
+}
+
+// MigrateReplicaCheckpoint prepares the cold writer's durable baseline before pinning a scanner.
+func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint) (*utility.WALCheckpoint, error) {
+	if cp.Magic == utility.RecoveryMagicRecoveryStorageV2 {
+		return cp, nil
+	}
+	if cp.Magic != utility.RecoveryMagicStreamingInitialized {
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", cp.Magic)
+	}
+	vchannels, segments, err := readRecoveryMeta(ctx, channel.Name)
+	if err != nil {
+		return nil, err
+	}
+	r := newRecoveryStorage(channel, cp)
+	defer r.closeRecoveryResources()
+	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", channel.String())))
+	if _, err := r.migrateLegacyRecoveryInfo(ctx, vchannels, segments); err != nil {
+		return nil, err
+	}
+	return r.checkpoint, nil
 }
 
 // FrozenSnapshot contains the durable writer baseline read while the old writer
@@ -111,7 +139,7 @@ func ReadFrozenSnapshot(ctx context.Context, target types.PChannelInfo) (*Frozen
 // side effects before activation. An older metadata format needs the existing
 // exclusive migration path and is restored after ownership changes.
 func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, retention vchannel.QueryRetention) error {
-	if s.Checkpoint == nil || s.Checkpoint.Magic != utility.RecoveryMagicSchemaMetadataAligned {
+	if s.Checkpoint == nil || s.Checkpoint.Magic != utility.RecoveryMagicRecoveryStorageV2 {
 		return nil
 	}
 	r := newRecoveryStorage(target, s.Checkpoint, WithQueryRetention(retention))
@@ -246,7 +274,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		return false, merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
 	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 {
-		return false, validateRecoveredViewMeta(vchannels, segments, true)
+		return false, nil
 	}
 	if r.checkpoint.Magic != utility.RecoveryMagicStreamingInitialized {
 		return false, merr.WrapErrDataIntegrityMsg(
@@ -370,14 +398,12 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	migratedCheckpoint.TimeTick = 0
 	migratedCheckpoint.Magic = utility.RecoveryMagicRecoveryStorageV2
 	migratedCheckpoint.Term = r.channel.Term
-	// Rewinding replay must preserve control effects covered by the old checkpoint.
-	migratedCheckpoint.ApplyControl(r.pchannelControl)
-	if err := r.persistLegacyRecoveryMigration(ctx, &metastore.WALRecoverySnapshot{
-		VChannels:          vchannels,
-		SegmentAssignments: normalizedSegments,
-		RemovedSegmentIDs:  removedSegmentIDs,
-		ConsumeCheckpoint:  migratedCheckpoint.IntoProto(),
-		LegacyReplayAnchor: checkpoint.IntoProto(),
+	if err := r.persistLegacyRecoveryMigration(ctx, &legacyRecoveryMigration{
+		vchannels:         vchannels,
+		segments:          normalizedSegments,
+		removedSegmentIDs: removedSegmentIDs,
+		checkpoint:        migratedCheckpoint,
+		replayAnchor:      checkpoint,
 	}); err != nil {
 		return false, merr.Wrap(err, "persist legacy recovery migration")
 	}
@@ -389,6 +415,14 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		mlog.Uint64("legacySeekTimeTick", checkpoint.TimeTick),
 	)
 	return true, nil
+}
+
+type legacyRecoveryMigration struct {
+	vchannels         map[string]*streamingpb.VChannelMeta
+	segments          map[int64]*streamingpb.SegmentAssignmentMeta
+	removedSegmentIDs []int64
+	checkpoint        *utility.WALCheckpoint
+	replayAnchor      *utility.WALCheckpoint
 }
 
 // Resolve the schema with the same timestamp semantics as the legacy flusher.
@@ -469,9 +503,7 @@ func (r *recoveryStorageImpl) rebuildLegacySegmentSnapshots(
 			removed = append(removed, id)
 			continue
 		}
-		if legacy[id] == nil || info.GetState() == commonpb.SegmentState_Sealed ||
-			allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED ||
-			allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
+		if legacy[id] == nil || info.GetState() == commonpb.SegmentState_Sealed || allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED || allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
 			snapshot.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
 		}
 		normalized[id] = snapshot
@@ -713,13 +745,21 @@ func (r *recoveryStorageImpl) persistLegacyRecoveryMigration(
 	ctx context.Context,
 	snapshot *metastore.WALRecoverySnapshot,
 ) error {
-	if err := r.alignCollectionSchema(ctx, snapshot.VChannels); err != nil {
+	checkpoint := migration.checkpoint
+	// The control state advances atomically with the checkpoint: freeze it
+	// into the migrated checkpoint so the migration keeps the control effects
+	// that were covered by the old checkpoint.
+	checkpoint.ApplyControl(r.pchannelControl)
+	if err := r.alignCollectionSchema(ctx, migration.vchannels); err != nil {
 		return err
 	}
-	if err := validateRecoveredViewMeta(snapshot.VChannels, snapshot.SegmentAssignments, true); err != nil {
-		return err
-	}
-	return r.writerCatalog.SaveRecoverySnapshot(ctx, r.channel.Name, snapshot)
+	return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
+		LegacyReplayAnchor: migration.replayAnchor.IntoProto(),
+		VChannels:          migration.vchannels,
+		SegmentAssignments: migration.segments,
+		RemovedSegmentIDs:  migration.removedSegmentIDs,
+		ConsumeCheckpoint:  checkpoint.IntoProto(),
+	})
 }
 
 func validateRecoveredViewMeta(

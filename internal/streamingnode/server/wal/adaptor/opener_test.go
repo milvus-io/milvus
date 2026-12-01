@@ -123,7 +123,7 @@ func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testi
 		idAllocator:  typeutil.NewIDAllocator(),
 		walInstances: typeutil.NewConcurrentMap[int64, wal.WAL](),
 	}
-	l, err := opener.openRWWAL(context.Background(), walImpls, &wal.OpenOption{Channel: channel, DisableFlusher: true})
+	l, err := opener.openWriter(context.Background(), walImpls, &wal.OpenOption{Channel: channel, DisableFlusher: true}, nil, nil, nil)
 	require.ErrorIs(t, err, errExpected)
 	assert.Nil(t, l)
 
