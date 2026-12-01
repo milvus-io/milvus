@@ -1475,6 +1475,14 @@ func (sm *Manager) restoreData(
 	return jobID, nil
 }
 
+type redactedExternalError struct {
+	cause   error
+	message string
+}
+
+func (e *redactedExternalError) Error() string { return e.message }
+func (e *redactedExternalError) Unwrap() error { return e.cause }
+
 func (sm *Manager) handleExternalRestoreSourceError(
 	ctx context.Context,
 	sourceCollectionID int64,
@@ -1488,12 +1496,12 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	publication ...*restorePublication,
 ) (int64, error) {
 	wrappedErr := merr.Wrap(err, operation)
+	sanitizedReason := sanitizeSnapshotExportReason(wrappedErr, externalSpec)
 	if !copysegment.IsPermanentSnapshotError(err) {
-		return 0, wrappedErr
+		return 0, &redactedExternalError{cause: wrappedErr, message: sanitizedReason}
 	}
 
 	createsCollection := len(publication) > 0 && publication[0] != nil && publication[0].createsCollection
-	sanitizedReason := sanitizeSnapshotExportReason(wrappedErr, externalSpec)
 	now := uint64(time.Now().UnixNano())
 	failedJob := &copysegment.Job{
 		CopySegmentJob: &datapb.CopySegmentJob{

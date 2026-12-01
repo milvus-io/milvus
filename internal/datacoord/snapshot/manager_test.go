@@ -6552,3 +6552,34 @@ func TestSnapshotManager_HandleExternalRestoreSourceError_RedactsSecretsAndPrese
 	assert.NotContains(t, captured.GetReason(), secretVal)
 	assert.Contains(t, captured.GetReason(), "<redacted>")
 }
+
+func TestSnapshotManager_HandleExternalRestoreSourceError_RedactsTransientError(t *testing.T) {
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	sm := &Manager{}
+	transientErr := merr.WrapErrIoFailedReason("s3://bucket/path", "503 timeout access_key_id="+secretKey+" access_key_value="+secretVal)
+
+	jobID, err := sm.handleExternalRestoreSourceError(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		externalSpec,
+		200,
+		702,
+		"failed to read external snapshot data",
+		transientErr,
+	)
+	require.Error(t, err)
+	assert.Zero(t, jobID)
+	assert.True(t, errors.Is(err, merr.ErrIoFailed))
+	assert.Equal(t, merr.Code(merr.ErrIoFailed), merr.Code(err))
+	assert.NotContains(t, err.Error(), secretKey)
+	assert.NotContains(t, err.Error(), secretVal)
+	assert.Contains(t, err.Error(), "<redacted>")
+	status := merr.Status(err)
+	assert.NotContains(t, status.GetReason(), secretKey)
+	assert.NotContains(t, status.GetReason(), secretVal)
+}
