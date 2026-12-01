@@ -316,9 +316,20 @@ const (
 	replicaRecoveryMaxBackoff     = 3 * time.Second
 )
 
-func hasUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet) bool {
+// hasAvailableUntriedLeader follows selectCandidate's serviceability preference
+// and preferred-node fast path without reserving workload or selecting a node.
+func hasAvailableUntriedLeader(leaders []NodeInfo, excluded *typeutil.UniqueSet, lw *LatencyWeightedBalancer, preferred int64) bool {
+	serviceable := false
 	for _, node := range leaders {
-		if !excluded.Contain(node.NodeID) {
+		if !excluded.Contain(node.NodeID) && node.Serviceable {
+			if node.NodeID == preferred {
+				return true
+			}
+			serviceable = true
+		}
+	}
+	for _, node := range leaders {
+		if !excluded.Contain(node.NodeID) && (!serviceable || node.Serviceable) && lw.isNodeAvailable(node.NodeID) {
 			return true
 		}
 	}
@@ -450,7 +461,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 					if isOverloadErr(err) {
 						overloadErr, refused = err, true
 					} else if lw != nil && shouldRetry {
-						fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
+						fastFailover = hasAvailableUntriedLeader(shardLeaders, &excludeNodes, lw, workload.PreferredNodeID)
 					}
 				}
 				return shouldRetry, err
@@ -482,7 +493,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 
 			lastErr = errors.Wrapf(err, "failed to get delegator %d for channel %s", targetNode.NodeID, workload.Channel)
 			if lw != nil {
-				fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
+				fastFailover = hasAvailableUntriedLeader(shardLeaders, &excludeNodes, lw, workload.PreferredNodeID)
 			}
 			return true, lastErr
 		}
@@ -504,7 +515,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			if isOverloadErr(err) {
 				overloadErr, refused = lastErr, true
 			} else if lw != nil {
-				fastFailover = hasUntriedLeader(shardLeaders, &excludeNodes)
+				fastFailover = hasAvailableUntriedLeader(shardLeaders, &excludeNodes, lw, workload.PreferredNodeID)
 			}
 			return true, lastErr
 		}
