@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
@@ -546,10 +547,12 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 			Scope:       querypb.DataScope_All,
 		}
 
-		ctx, cancel := context.WithCancel(ctx)
+		// Stop reading on a batch failure without canceling writes already
+		// dispatched by this attempt: their results still have to be collected.
+		queryCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		log.Debug(ctx, "start query for delete", mlog.Int64("msgID", dr.msgID))
-		client, err := qn.QueryStream(ctx, queryReq)
+		client, err := qn.QueryStream(queryCtx, queryReq)
 		if err != nil {
 			log.Warn(ctx, "query stream for delete create failed", mlog.Err(err))
 			return err
@@ -558,7 +561,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 		taskCh := make(chan *DeleteTask, 256)
 		var receiveErr error
 		go func() {
-			receiveErr = dr.receiveQueryResult(ctx, client, taskCh)
+			receiveErr = dr.receiveQueryResult(ctx, queryCtx, client, taskCh)
 			close(taskCh)
 		}()
 		var allQueryCnt int64
@@ -566,10 +569,17 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 		var scannedTotalBytes int64
 		// wait all task finish
 		var sessionTS uint64
+		var taskErr error
 		for task := range taskCh {
 			err := task.WaitToFinish()
 			if err != nil {
-				return err
+				if taskErr == nil || errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+					taskErr = err
+				}
+				cancel()
+				// Drain every admitted task, including one waiting to enter the
+				// bounded channel, so a later unknown outcome is not discarded.
+				continue
 			}
 			dr.count.Add(task.count)
 			allQueryCnt += task.allQueryCnt
@@ -580,6 +590,9 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 			}
 		}
 
+		if taskErr != nil {
+			return taskErr
+		}
 		// query or produce task failed
 		if receiveErr != nil {
 			return receiveErr
@@ -592,7 +605,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 	}
 }
 
-func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.QueryNode_QueryStreamClient, taskCh chan *DeleteTask) error {
+func (dr *DeleteRunner) receiveQueryResult(ctx, queryCtx context.Context, client querypb.QueryNode_QueryStreamClient, taskCh chan *DeleteTask) error {
 	// If a complex delete tries to delete multiple partitions in the filter, use AllPartitionID
 	// otherwise use the target partitionID, which can come from partition name(UDF) or a partition key expression
 	// TODO: Get partitionID from Query results
@@ -602,6 +615,9 @@ func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 	}
 
 	for {
+		if err := queryCtx.Err(); err != nil {
+			return err
+		}
 		result, err := client.Recv()
 		if err != nil {
 			if err == io.EOF {
@@ -618,13 +634,16 @@ func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 		}
 
 		if dr.limiter != nil {
-			err := dr.limiter.Alloc(ctx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(result.GetIds()))
+			err := dr.limiter.Alloc(queryCtx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(result.GetIds()))
 			if err != nil {
 				mlog.Warn(ctx, "query stream for delete failed because rate limiter", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
 				return err
 			}
 		}
 
+		if err := queryCtx.Err(); err != nil {
+			return err
+		}
 		task, err := dr.produce(ctx, result.GetIds(), msgPartitionID)
 		if err != nil {
 			mlog.Warn(ctx, "produce delete task failed", mlog.Err(err))

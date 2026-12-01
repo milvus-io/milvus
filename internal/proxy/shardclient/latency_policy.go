@@ -378,6 +378,14 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		if err == nil {
 			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
 		}
+		if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+			// The write outcome says nothing about the read replica's health.
+			// Release its selection without recording success or failure.
+			if selected {
+				lw.ReleaseSelection(statsKey(workload), node.NodeID)
+			}
+			return false, err
+		}
 		if selected || len(leaders) > 1 {
 			lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
 		}
