@@ -16,9 +16,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -2475,7 +2477,7 @@ func TestGenSnapshotDependencyErrors(t *testing.T) {
 			defer segments.UnPatch()
 			decompress := mockey.Mock(binlog.DecompressMultiBinLogs).Return(errFor("decompress")).Build()
 			defer decompress.UnPatch()
-			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), errFor("compact_delta")).Build()
+			deltas := mockey.Mock((*ServerHandler).getCompactedDeltalogs).Return([]*datapb.FieldBinlog(nil), []int64(nil), errFor("compact_delta")).Build()
 			defer deltas.UnPatch()
 			indexFiles := mockey.Mock(uncompressIndexFiles).Return([]*indexpb.IndexFilePathInfo(nil), errFor("index_files")).Build()
 			defer indexFiles.UnPatch()
@@ -2906,4 +2908,74 @@ func TestGenSnapshot_SummaryIndexesNeedNoManifestRead(t *testing.T) {
 	require.EqualValues(t, 7, empty.GetBuildID())
 	require.Equal(t, "empty", empty.GetIndexName())
 	require.Empty(t, empty.GetIndexFilePaths())
+}
+
+func TestGenSnapshot_ProtectsCompactedDeltalogOwners(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mt.ChunkManager = cm
+	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
+	seedCollections(handler.s, &meta.CollectionInfo{
+		ID: 100, Schema: meta.NewTestSchema(), Partitions: []int64{10},
+		PartitionIDsByName: map[string]int64{"_default": 10}, VChannelNames: []string{"ch-1"},
+	})
+	for _, segment := range []*datapb.SegmentInfo{
+		{
+			ID: 1000, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, StartPosition: &msgpb.MsgPosition{Timestamp: 10},
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
+		},
+		{
+			ID: 1001, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1000},
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 2}}}},
+		},
+		{
+			ID: 1002, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1001},
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 3}}}},
+		},
+		{
+			ID: 1003, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1000},
+		},
+	} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
+	}
+
+	snapshotData, err := handler.GenSnapshot(ctx, 100, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
+	require.NoError(t, err)
+	require.Len(t, snapshotData.Segments, 1)
+	require.Len(t, snapshotData.Segments[0].GetDeltalogs(), 2)
+	assert.Contains(t, snapshotData.Segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogPath(), "/1001/")
+	assert.Contains(t, snapshotData.Segments[0].GetDeltalogs()[1].GetBinlogs()[0].GetLogPath(), "/1002/")
+	assert.ElementsMatch(t, []int64{1000, 1001, 1002}, snapshotData.GCSegmentIDs)
+	snapshotData.SnapshotInfo.Id = 5000
+	snapshotData.SnapshotInfo.Name = "compacted-deltas"
+
+	sm, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	require.NoError(t, sm.SaveSnapshot(ctx, snapshotData))
+	stored, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, snapshotData.SnapshotInfo.GetS3Location(), true)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1000}, stored.SegmentIDs)
+	for _, id := range []int64{1000, 1001, 1002} {
+		assert.True(t, sm.IsSegmentGCBlocked(100, id), "segment %d must be protected", id)
+	}
+	assert.False(t, sm.IsSegmentGCBlocked(100, 1003))
+	sm.Close()
+
+	reloaded, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, cm)
+	require.NoError(t, err)
+	t.Cleanup(reloaded.Close)
+	require.Eventually(t, func() bool {
+		ref, ok := reloaded.SnapshotID2RefIndex.Get(5000)
+		return ok && ref.IsLoaded() && !reloaded.IsSegmentGCBlocked(100, 1003)
+	}, 5*time.Second, 10*time.Millisecond)
+	for _, id := range []int64{1000, 1001, 1002} {
+		assert.True(t, reloaded.IsSegmentGCBlocked(100, id), "segment %d must remain protected after reload", id)
+	}
 }

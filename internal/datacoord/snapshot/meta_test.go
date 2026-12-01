@@ -682,7 +682,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
 	snapshotData := createTestSnapshotDataForMeta()
-	// Add pre-computed IDs to test fast path
+	// Manifest inventory alone does not include compacted deltalog owners.
 	snapshotData.SegmentIDs = []int64{1001}
 	// Use the SnapshotInfo from snapshotData for catalog.ListSnapshots
 	snapshotInfo := snapshotData.SnapshotInfo
@@ -696,7 +696,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	// Mock SnapshotReader.ReadSnapshot - now called with metadataFilePath instead of collection/snapshot IDs
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.False(t, includeSegments) // Fast path: includeSegments=false
+		assert.True(t, includeSegments)
 		return snapshotData, nil
 	}).Build()
 	defer mock2.UnPatch()
@@ -1431,7 +1431,6 @@ func TestSnapshotMeta_ListSnapshots_FilterByCollection(t *testing.T) {
 
 func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Test reload with legacy snapshots that don't have pre-computed IDs
-	// In current implementation, SegmentIDs will be empty for legacy snapshots
 	// Arrange
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
@@ -1447,7 +1446,7 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Legacy snapshot data without pre-computed IDs
 	legacySnapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: snapshotInfo,
-		Segments:     nil, // Not populated when includeSegments=false
+		Segments:     []*datapb.SegmentDescription{{SegmentId: 1001}},
 		Indexes:      nil,
 		SegmentIDs:   nil, // Empty - legacy format
 	}
@@ -1461,7 +1460,7 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Mock SnapshotReader.ReadSnapshot - only called once with metadataFilePath
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.False(t, includeSegments) // Should only read metadata, not full segments
+		assert.True(t, includeSegments)
 		return legacySnapshotData, nil
 	}).Build()
 	defer mock2.UnPatch()
@@ -1484,8 +1483,8 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Manually trigger loading (simulates background goroutine)
 	sm.loadUnloadedRefIndexes()
 
-	// Legacy snapshots will have empty ID sets
-	assert.False(t, refIndex.ContainsSegment(1001))
+	// Recover owners even when metadata predates pre-computed IDs.
+	assert.True(t, refIndex.ContainsSegment(1001))
 }
 
 func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
@@ -1548,6 +1547,7 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 				S3Location:   legacyFormatInfo.S3Location,
 			},
 			SegmentIDs: nil, // Empty - legacy format
+			Segments:   []*datapb.SegmentDescription{{SegmentId: 10020}},
 		}, nil
 	}).Build()
 	defer mock2.UnPatch()
@@ -1575,8 +1575,8 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 	assert.True(t, newRefIndex.ContainsSegment(10010))
 	assert.True(t, newRefIndex.ContainsSegment(10011))
 
-	// Verify legacy format snapshot has empty ID sets
-	assert.False(t, legacyRefIndex.ContainsSegment(10020))
+	// Verify legacy format snapshot recovers its owners from manifests.
+	assert.True(t, legacyRefIndex.ContainsSegment(10020))
 
 	// Verify call counts
 	newCount, _ := callCounts.Load(newFormatInfo.S3Location)
@@ -4690,4 +4690,43 @@ func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
 	infos, err = sm.ListSnapshots(context.Background(), 100, 0)
 	require.NoError(t, err)
 	assert.Empty(t, infos)
+}
+
+func TestSnapshotMeta_LoadDeltalogOwnerReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		logPath string
+		readErr error
+		blocked bool
+	}{
+		{name: "legacy delta", logPath: "root/delta_log/100/10/1001/2"},
+		{name: "v3 delta", logPath: "root/insert_log/100/10/1001/_delta/2"},
+		{name: "unknown owner", logPath: "root/insert_log/custom/_delta/2", blocked: true},
+		{name: "custom numeric base", logPath: "root/custom/100/10/1001/_delta/2", blocked: true},
+		{name: "unreadable manifest", readErr: errors.New("manifest read failed"), blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := CreateTestSnapshotMeta(t)
+			defer sm.Close()
+			sm.SnapshotID2Info.Insert(1, &datapb.SnapshotInfo{Id: 1, CollectionId: 100})
+			sm.SnapshotID2RefIndex.Insert(1, NewSnapshotRefIndex())
+			sm.RebuildAllSegmentProtection()
+			read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(
+				func(_ *snapshotstorage.SnapshotReader, _ context.Context, _ string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+					require.True(t, includeSegments)
+					return &snapshotstorage.SnapshotData{
+						SegmentIDs: []int64{1000}, BuildIDs: []int64{5000},
+						Segments: []*datapb.SegmentDescription{{SegmentId: 1000, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: tc.logPath}}}}}},
+					}, tc.readErr
+				}).Build()
+			defer read.UnPatch()
+			require.True(t, sm.loadUnloadedRefIndexes())
+			sm.RebuildAllSegmentProtection()
+			assert.True(t, sm.IsSegmentGCBlocked(100, 1000))
+			assert.True(t, sm.IsSegmentGCBlocked(100, 1001))
+			assert.True(t, sm.IsBuildIDGCBlocked(100, 5000))
+			assert.Equal(t, tc.blocked, sm.IsSegmentGCBlocked(100, 1002))
+			assert.False(t, sm.IsSegmentGCBlocked(200, 2001))
+		})
+	}
 }

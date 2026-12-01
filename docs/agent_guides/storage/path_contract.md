@@ -110,6 +110,11 @@ A new snapshot blocks index reclamation in its collection from revision selectio
 through pin publication. Queued deletes check snapshot pins again before removing
 files. Dropped-segment GC clears completed index readiness before deleting files
 and retains the manifest and any task rows for retry.
+Snapshot metadata keeps `segment_ids` equal to its manifest inventory. In-memory
+GC references also protect compacted children whose deltalogs occur in another
+segment's snapshot manifest. On restart, these owners are recovered from saved
+deltalog paths while collection GC remains blocked; unreadable manifests or
+unrecognized owners keep that protection.
 Referenced snapshots in summary mode record the selected manifest revisions and
 build IDs without opening segment manifests. Restore and export resolve the
 selected build IDs using those revisions. Exported bundles carry explicit index

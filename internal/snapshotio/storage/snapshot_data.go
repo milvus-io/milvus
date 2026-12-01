@@ -56,6 +56,8 @@ type SnapshotData struct {
 	SegmentIDs    []int64
 	BuildIDs      []int64
 	Layout        datapb.SnapshotLayout
+	// GCSegmentIDs includes compacted deltalog owners and is rebuilt from manifests on reload.
+	GCSegmentIDs []int64
 	// IndexFilesFromManifest marks an inventory whose file paths are resolved on demand.
 	IndexFilesFromManifest bool
 }
