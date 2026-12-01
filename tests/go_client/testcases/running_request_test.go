@@ -188,6 +188,9 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, running.ID, vectors)
 	})
 	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, running.ProxyID, vectors)
+	t.Run("cancel-isolates-control", func(t *testing.T) {
+		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors)
+	})
 }
 
 // TestCancelRequestsEmptyIDs rejects empty/nil IDs before any management RPC.
