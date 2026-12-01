@@ -1323,8 +1323,8 @@ func TestGarbageCollector_recycleUnusedJSONStatsFiles_GlobalFormatPrefixOnce(t *
 	gcx.RecycleUnusedJSONStatsFiles(ctx, nil)
 
 	assert.Equal(t, map[string]int{
-		"gc/json_stats/1": 1,
-		"gc/json_stats/2": 1,
+		"gc/json_stats/1/": 1,
+		"gc/json_stats/2/": 1,
 	}, walkCalls)
 }
 

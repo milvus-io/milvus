@@ -4691,3 +4691,53 @@ func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, infos)
 }
+
+func TestSnapshotMeta_PendingGCProtection(t *testing.T) {
+	sm := CreateTestSnapshotMetaLoaded(t)
+	sm.SetSnapshotPending(100)
+	for _, collection := range []int64{100, -1} {
+		assert.True(t, sm.IsSegmentGCBlocked(collection, 1000))
+		assert.True(t, sm.IsBuildIDGCBlocked(collection, 5000))
+		_, admitted := sm.TryGuardIndexGC(collection)
+		assert.False(t, admitted)
+	}
+	assert.False(t, sm.IsSegmentGCBlocked(200, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(200, 6000))
+	sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1}, []int64{1000}, []int64{5000})
+	sm.ClearSnapshotPending(100)
+	assert.True(t, sm.IsSegmentGCBlocked(100, 1000))
+	assert.True(t, sm.IsBuildIDGCBlocked(100, 5000))
+	assert.False(t, sm.IsSegmentGCBlocked(-1, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(-1, 6000))
+}
+
+func TestSnapshotMeta_PendingDrainsOrphanGC(t *testing.T) {
+	for _, localActive := range []bool{false, true} {
+		sm := CreateTestSnapshotMetaLoaded(t)
+		orphan, ok := sm.TryGuardIndexGC(-1)
+		require.True(t, ok)
+		var local func()
+		if localActive {
+			local, ok = sm.TryGuardIndexGC(100)
+			require.True(t, ok)
+		}
+		drained := sm.SetSnapshotPending(100)
+		require.NotNil(t, drained)
+		if local != nil {
+			local()
+		}
+		select {
+		case <-drained:
+			t.Fatal("unknown-collection deletion must also finish")
+		default:
+		}
+		orphan()
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			t.Fatal("snapshot did not observe drained GC")
+		}
+		sm.ClearSnapshotPending(100)
+		assert.Nil(t, sm.SetSnapshotPending(100))
+	}
+}
