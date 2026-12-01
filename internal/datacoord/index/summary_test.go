@@ -405,3 +405,18 @@ func TestSummaryOnlyRetirementStagesInventoryAndAccountsAfterCommit(t *testing.T
 	require.NoError(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19))
 	require.EqualValues(t, 0, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
 }
+
+func TestMatchMaterializedIndexVersionsFromSummary(t *testing.T) {
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	ctx := t.Context()
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	mt.MetaStore.PutSegment(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, BuildId: 20, HasArtifact: true}},
+	})
+	matches, err := dm.IndexMeta.MatchMaterializedIndexVersions(ctx, 1, []int64{3},
+		IndexVersionCondition{Mode: IndexVersionAbsent}, IndexVersionCondition{Mode: IndexVersionAtLeast, Version: 2})
+	require.NoError(t, err)
+	require.Equal(t, []int64{3}, matches)
+}

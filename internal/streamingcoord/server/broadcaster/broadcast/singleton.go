@@ -1,3 +1,19 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package broadcast
 
 import (
@@ -24,6 +40,15 @@ func Register(broadcaster broadcaster.Broadcaster) {
 // GetWithContext gets the broadcaster with context.
 func GetWithContext(ctx context.Context) (broadcaster.Broadcaster, error) {
 	return singleton.GetWithContext(ctx)
+}
+
+// TryLockResourceKeys shares the recovered broadcaster's locks with local
+// work. It leaves both WAL and broadcast state unchanged.
+func TryLockResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (func(), error) {
+	if !singleton.Ready() {
+		return nil, merr.WrapErrServiceNotReadyMsg("broadcaster recovery is not ready")
+	}
+	return singleton.Get().TryLockResourceKeys(ctx, resourceKeys...)
 }
 
 // StartBroadcastWithResourceKeys starts a broadcast with resource keys.

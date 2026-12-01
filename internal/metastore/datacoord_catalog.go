@@ -1,3 +1,19 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package metastore
 
 import (
@@ -28,6 +44,13 @@ type BinlogsUpdateMask struct {
 	WithoutDeltalogs     bool // if true, the deltalogs will not be updated
 	WithoutStatslogs     bool // if true, the statslogs will not be updated
 	WithoutBm25Statslogs bool // if true, the bm25 statslogs will not be updated
+}
+
+// CompactionTargetCollectionVersion identifies the collection row authorized
+// for a Target creation. DatabaseID is the catalog ID, including legacy 0.
+type CompactionTargetCollectionVersion struct {
+	DatabaseID int64
+	Revision   uint64
 }
 
 func (m *BinlogsIncrement) GetUpdateBinlogs() []*datapb.FieldBinlog {
@@ -127,10 +150,20 @@ type DataCoordCatalog interface {
 	ListCompactionTask(ctx context.Context) ([]*datapb.CompactionTask, error)
 	SaveCompactionTask(ctx context.Context, task *datapb.CompactionTask) error
 	DropCompactionTask(ctx context.Context, task *datapb.CompactionTask) error
+	// FenceCompactionTargetWrites advances the write epoch before the active
+	// coordinator loads its Target snapshot. Target writes require that epoch.
+	FenceCompactionTargetWrites(ctx context.Context) (uint64, error)
 	ListCompactionTargets(ctx context.Context) ([]*datapb.CompactionTarget, error)
-	SaveCompactionTarget(ctx context.Context, record *datapb.CompactionTarget) error
-	UpdateCompactionTargetState(ctx context.Context, targetID int64, state datapb.TargetState, inactivatedAtTS uint64) error
-	DropCompactionTarget(ctx context.Context, record *datapb.CompactionTarget) error
+	LoadCompactionTarget(ctx context.Context, targetID int64) (*datapb.CompactionTarget, error)
+	CreateCompactionTarget(ctx context.Context, record *datapb.CompactionTarget, collection *CompactionTargetCollectionVersion, epoch uint64) (mayHaveCommitted bool, err error)
+	// ResolveCompactionTargetCreate returns the record if the pending Create
+	// committed, or fences its transaction and returns nil.
+	ResolveCompactionTargetCreate(ctx context.Context, candidate *datapb.CompactionTarget, collection CompactionTargetCollectionVersion, epoch uint64) (*datapb.CompactionTarget, error)
+	UpdateStandingCompactionTarget(ctx context.Context, previous, next *datapb.CompactionTarget, epoch uint64) error
+	StopCompactionTarget(ctx context.Context, record *datapb.CompactionTarget, epoch uint64) (current *datapb.CompactionTarget, changed bool, err error)
+	DropCompactionTarget(ctx context.Context, record *datapb.CompactionTarget, epoch uint64) error
+	// DropCompactionTargetCreateFence runs after the durable collection tombstone.
+	DropCompactionTargetCreateFence(ctx context.Context, collectionID int64, epoch uint64) error
 
 	ListPartitionStatsInfos(ctx context.Context) ([]*datapb.PartitionStatsInfo, error)
 

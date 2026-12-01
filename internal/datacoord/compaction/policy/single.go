@@ -38,10 +38,11 @@ import (
 // support l2 single segment only for now
 // todo: move l1 single compaction here
 type SingleCompactionPolicy struct {
-	Meta      *meta.Meta
-	IndexMeta *index.IndexMeta
-	allocator allocator.Allocator
-	handler   meta.Handler
+	Meta         *meta.Meta
+	IndexMeta    *index.IndexMeta
+	StandingSort bool
+	allocator    allocator.Allocator
+	handler      meta.Handler
 }
 
 // Ensure singleCompactionPolicy implements CompactionPolicy interface
@@ -134,7 +135,7 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Info(ctx, "skip sort compaction for external collection", mlog.FieldCollectionID(collection.ID))
 		return nil
 	}
-	if !canTriggerSortCompaction(segment) {
+	if !CanTriggerSortCompaction(segment) {
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction",
 			mlog.String("state", segment.GetState().String()),
 			mlog.String("level", segment.GetLevel().String()),
@@ -209,7 +210,7 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 	groupSort := policy.Meta.GroupSortCandidates(collectionID)
 	triggerableSegments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID),
 		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) &&
+			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && CanTriggerSortCompaction(seg) &&
 				!policy.Meta.IsSegmentCompactionProtected(seg.GetID())
 		}))
 	if len(triggerableSegments) == 0 {
@@ -286,10 +287,13 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 		return nil, nil, nil, 0, err
 	}
 
-	invisibleSortViews, visibleSortViews, err := policy.triggerSortCompaction(ctx, newTriggerID, collectionID, collectionTTL)
-	if err != nil {
-		mlog.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
-		return nil, nil, nil, 0, err
+	var invisibleSortViews, visibleSortViews []view.CompactionView
+	if !policy.StandingSort {
+		invisibleSortViews, visibleSortViews, err = policy.triggerSortCompaction(ctx, newTriggerID, collectionID, collectionTTL)
+		if err != nil {
+			mlog.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+			return nil, nil, nil, 0, err
+		}
 	}
 	if !IsCollectionAutoCompactionEnabled(collection) {
 		mlog.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collectionID))
@@ -319,7 +323,7 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 		}
 
 		for _, segment := range group.Segments {
-			if HasTooManyDeletions(segment) {
+			if HasTooManyDeletions(ctx, segment) {
 				segmentViews := view.GetViewsByInfo(segment)
 				cv := &MixSegmentView{
 					Label:         segmentViews[0].Label,

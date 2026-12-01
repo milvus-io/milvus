@@ -73,12 +73,12 @@ func TestGeneratePlansRowCap(t *testing.T) {
 			t.Run("segments holding maxRows rows are full", func(t *testing.T) {
 				// On bytes alone they are small and get merged into one
 				// 80 M row bucket.
-				uncapped := tr.generatePlans(newSegments(20, maxRows), signal, compactTime, expectedSize, 0)
+				uncapped := tr.generatePlans(t.Context(), newSegments(20, maxRows), signal, compactTime, expectedSize, 0)
 				require.NotEmpty(t, uncapped)
 				require.Equal(t, 20*maxRows, lo.Sum(bucketRows(uncapped)))
 				// Under the cap each one is full and none is selected: an
 				// output the writer cut at maxRows rows is not compacted again.
-				require.Empty(t, tr.generatePlans(newSegments(20, maxRows), signal, compactTime, expectedSize, maxRows))
+				require.Empty(t, tr.generatePlans(t.Context(), newSegments(20, maxRows), signal, compactTime, expectedSize, maxRows))
 			})
 
 			// Segments that already hold more than maxRows rows, such as the
@@ -87,12 +87,12 @@ func TestGeneratePlansRowCap(t *testing.T) {
 			// and no plan is generated to split them. They are cut at maxRows
 			// only when another compaction rewrites them.
 			t.Run("segments above maxRows rows are not split actively", func(t *testing.T) {
-				require.Empty(t, tr.generatePlans(newSegments(5, 3*maxRows), signal, compactTime, expectedSize, maxRows))
+				require.Empty(t, tr.generatePlans(t.Context(), newSegments(5, 3*maxRows), signal, compactTime, expectedSize, maxRows))
 			})
 
 			// Twenty segments of maxRows / 8 rows each.
 			t.Run("smaller segments are packed up to maxRows rows", func(t *testing.T) {
-				buckets := tr.generatePlans(newSegments(20, maxRows/8), signal, compactTime, expectedSize, maxRows)
+				buckets := tr.generatePlans(t.Context(), newSegments(20, maxRows/8), signal, compactTime, expectedSize, maxRows)
 				require.NotEmpty(t, buckets)
 				expansion := paramtable.Get().DataCoordCfg.SegmentExpansionRate.GetAsFloat()
 				for _, bucket := range buckets {

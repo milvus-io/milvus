@@ -63,12 +63,12 @@ func TestRowCapSizing(t *testing.T) {
 		require.Equal(t, 48e6, RowCappedSize(48e6, maxRows, gb, 0))
 	})
 	t.Run("PlanMaxSegmentRows", func(t *testing.T) {
-		require.Equal(t, maxRows, PlanMaxSegmentRows(gb, gb, maxRows))
+		require.Equal(t, maxRows, view.PlanMaxSegmentRows(gb, gb, maxRows))
 		// a plan with a smaller byte target cuts at the same fraction of the rows
-		require.Equal(t, maxRows/4, PlanMaxSegmentRows(gb/4, gb, maxRows))
-		require.Equal(t, maxRows, PlanMaxSegmentRows(2*gb, gb, maxRows))
-		require.Zero(t, PlanMaxSegmentRows(gb, gb, 0))
-		require.Zero(t, PlanMaxSegmentRows(0, gb, maxRows))
+		require.Equal(t, maxRows/4, view.PlanMaxSegmentRows(gb/4, gb, maxRows))
+		require.Equal(t, maxRows, view.PlanMaxSegmentRows(2*gb, gb, maxRows))
+		require.Zero(t, view.PlanMaxSegmentRows(gb, gb, 0))
+		require.Zero(t, view.PlanMaxSegmentRows(0, gb, maxRows))
 	})
 }
 

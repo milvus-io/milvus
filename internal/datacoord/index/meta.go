@@ -1065,6 +1065,56 @@ func (m *IndexMeta) GetSegmentsIndexTasks(collectionID UniqueID, segIDs []Unique
 	return segmentsIndexes
 }
 
+// MatchMaterializedIndexVersions returns matching segment IDs in input order.
+// Definitions stay stable while it reads the current registered artifacts.
+func (m *IndexMeta) MatchMaterializedIndexVersions(
+	ctx context.Context, collectionID int64, segmentIDs []int64, vector, scalar IndexVersionCondition,
+) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+
+	definitions := m.Indexes[collectionID]
+	if len(definitions) == 0 {
+		return nil, nil
+	}
+	indexIsVector := make(map[int64]bool, len(definitions))
+	vectorIndexManager := vecindexmgr.GetVecIndexMgrInstance()
+	for id, definition := range definitions {
+		if definition.IsDeleted {
+			continue
+		}
+		isVector := vectorIndexManager.IsVecIndex(meta.GetIndexType(definition.IndexParams))
+		if (isVector && vector.Mode != IndexVersionAbsent) || (!isVector && scalar.Mode != IndexVersionAbsent) {
+			indexIsVector[id] = isVector
+		}
+	}
+	if len(indexIsVector) == 0 {
+		return nil, nil
+	}
+
+	var match []int64
+	for _, id := range segmentIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for indexID, artifact := range m.segmentIndexSummaries(id) {
+			isVector, live := indexIsVector[indexID]
+			if !live || artifact.IsDeleted || !artifact.HasArtifact {
+				continue
+			}
+			if isVector && vector.ViolatedBy(artifact.CurrentIndexVersion) ||
+				!isVector && scalar.ViolatedBy(artifact.CurrentScalarIndexVersion) {
+				match = append(match, id)
+				break
+			}
+		}
+	}
+	return match, ctx.Err()
+}
+
 // getQueryViewIndexSnapshot returns collection index definitions and segment
 // index records from the same field-index metadata snapshot. Callers must use
 // the returned collection definitions to build FieldIndexInfo instead of

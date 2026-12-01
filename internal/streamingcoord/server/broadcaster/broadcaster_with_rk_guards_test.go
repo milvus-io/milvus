@@ -1,3 +1,19 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package broadcaster
 
 import (
@@ -76,17 +92,19 @@ func TestBroadcastLeavesGuardsWithTheTaskWhenTheAckWaitFails(t *testing.T) {
 
 	// So the caller's deferred Close() must leave the lock where it is.
 	api.Close()
-	_, err = bm.resourceKeyLocker.FastLock(collKey)
-	require.ErrorIs(t, err, errFastLockFailed)
+	readKey := message.NewSharedCollectionNameResourceKey("db1", "coll1")
+	guard, err := bm.TryLockResourceKeys(t.Context(), readKey)
+	require.NoError(t, err)
+	require.Nil(t, guard, "local collection work must wait for the pending broadcast")
 
 	// The task releases it once, when it finishes acking.
 	releaseAppends()
 	require.Eventually(t, func() bool {
-		g, err := bm.resourceKeyLocker.FastLock(collKey)
-		if err != nil {
+		release, err := bm.TryLockResourceKeys(t.Context(), readKey)
+		if err != nil || release == nil {
 			return false
 		}
-		g.Unlock()
+		release()
 		return true
 	}, 10*time.Second, 10*time.Millisecond)
 }

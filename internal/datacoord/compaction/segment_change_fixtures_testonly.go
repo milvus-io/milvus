@@ -19,6 +19,7 @@
 package compaction
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -39,7 +40,7 @@ func NewSegmentChangeTestInspector(t *testing.T, m *meta.Meta, alloc allocator.A
 }
 
 func (c *Inspector) AdmitCompactionTaskForTest(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
-	return c.admitCompactionTask(t)
+	return c.admitCompactionTask(context.Background(), t)
 }
 
 func (c *Inspector) RecoverCompactionTaskForTest(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
