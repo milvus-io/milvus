@@ -12,9 +12,11 @@ import (
 )
 
 type SearchSegmentsInput struct {
-	Reads *PinnedSegments
-	Plan  *querypb.SearchRequest
-	MVCC  *viewpb.QueryPlanMVCC
+	// Ownership transfers on successful submission.
+	Prepared *tasks.PreparedViewSearch
+	Reads    *PinnedSegments
+	Plan     *querypb.SearchRequest
+	MVCC     *viewpb.QueryPlanMVCC
 }
 
 type SearchCandidates struct {
@@ -34,6 +36,7 @@ type (
 	RefineSelection struct{ SearchCandidates }
 	searchBatch     struct {
 		reads        *PinnedSegments
+		prepared     *tasks.PreparedViewSearch
 		parts        []*tasks.ViewSearchPart
 		ctx          context.Context
 		cancel       context.CancelCauseFunc
@@ -62,18 +65,19 @@ func (b *searchBatch) drop() {
 	for _, p := range b.parts {
 		p.Release()
 	}
+	b.prepared.Release()
 	b.reads.Release()
 }
 
 func (h *SQHandle) SubmitSearchSegments(input SQInput[SearchSegmentsInput]) (*Future[SearchCandidates], error) {
 	in := input.Payload
 	reads, req := in.Reads, in.Plan
-	if reads == nil || len(reads.Segments) == 0 || req.GetReq() == nil {
+	if reads == nil || len(reads.Segments) == 0 || req.GetReq() == nil || in.Prepared == nil {
 		return nil, invalidStage()
 	}
 	r := newSQRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = reads.Collection.IsGpuIndex()
-	r.search = &scheduledSearch{h: h, reads: reads, req: req, mvcc: in.MVCC}
+	r.search = &scheduledSearch{prepared: in.Prepared, h: h, reads: reads, req: req, mvcc: in.MVCC}
 	r.search.prepare(reads.Collection.Schema())
 	if r.search.compat != nil {
 		for i, seg := range reads.Segments {
@@ -81,7 +85,10 @@ func (h *SQHandle) SubmitSearchSegments(input SQInput[SearchSegmentsInput]) (*Fu
 		}
 	}
 	reads.Retain()
-	r.release = reads.Release
+	r.release = func() {
+		in.Prepared.Release()
+		reads.Release()
+	}
 	r.bind = h.scheduler.bindSearch
 	if err := h.scheduler.submit(r); err != nil {
 		reads.Release()
@@ -92,21 +99,23 @@ func (h *SQHandle) SubmitSearchSegments(input SQInput[SearchSegmentsInput]) (*Fu
 
 func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
 	owner := members[0].search
-	b := &searchBatch{reads: owner.reads.Retain(), parts: make([]*tasks.ViewSearchPart, len(owner.reads.Segments)), localRefine: owner.localRefine}
+	b := &searchBatch{prepared: owner.prepared, reads: owner.reads, parts: make([]*tasks.ViewSearchPart, len(owner.reads.Segments)), localRefine: owner.localRefine}
 	b.ctx, b.cancel = context.WithCancelCause(context.WithoutCancel(owner.h.ctx))
 	b.refs.Store(1 + int64(len(members)))
 	b.owners.Store(int64(len(members)))
 	for i := range b.parts {
 		b.parts[i] = &tasks.ViewSearchPart{}
 	}
-	requests := make([]*querypb.SearchRequest, len(members))
 	var nq int64
 	for i, member := range members {
 		m := member.search
-		member.release()
+		// Transfer the representative's pinned reads and native request to the batch.
+		if i > 0 {
+			b.prepared.AddMember(m.prepared)
+			member.release()
+		}
 		member.release = nil
 		m.candidate = SearchCandidates{batch: b, member: i}
-		requests[i] = m.req
 		nq += m.req.Req.Nq
 		m.h.own(func() {
 			if b.owners.Add(-1) == 0 {
@@ -115,11 +124,11 @@ func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
 			b.drop()
 		})
 	}
-	s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(requests)))
+	s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 	s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
 	selected := b.reads.selected()
 	visit := func(ctx context.Context, i int) error {
-		return b.parts[i].Scan(ctx, b.reads.Collection, selected[i:i+1], requests, s.nodeID(), b.localRefine)
+		return b.parts[i].Scan(ctx, b.prepared, selected[i:i+1], b.localRefine)
 	}
 	if owner.req.GetFilterOnly() {
 		visit = finishAfterVisits(len(selected), visit, func(context.Context) error {
@@ -127,7 +136,11 @@ func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
 			return nil
 		})
 	}
-	return physicalStage{release: b.drop, visit: visit}
+	stage := physicalStage{release: b.drop, visit: visit}
+	if len(members) > 1 {
+		stage.prepare = b.prepared.PrepareMergedVectors
+	}
+	return stage
 }
 
 func batchPhase[T any](h *SQHandle, b *searchBatch, stage *sharedStage[T], name string, count int, visit func(context.Context, int) error, result func() T) (*Future[T], error) {

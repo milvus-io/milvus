@@ -4,16 +4,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestFIFOSegmentQueue(t *testing.T) {
-	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
-	old := cfg.SwapTempValue("2")
-	defer cfg.SwapTempValue(old)
-
 	key := 1
 	other := 2
 	a := &SegmentSQTask{identity: key}
@@ -23,12 +16,14 @@ func TestFIFOSegmentQueue(t *testing.T) {
 	query := &SegmentSQTask{}
 	q := new(fifoPendingQueue)
 
+	for _, entry := range []*SegmentSQTask{a, b, c, d, query} {
+		entry.request = &sqRequest{}
+	}
 	require.Nil(t, q.peek())
-	require.NoError(t, q.pushBatch([]*SegmentSQTask{a}))
-	require.NoError(t, q.pushBatch([]*SegmentSQTask{b, c, d, query}))
+	q.push([]*SegmentSQTask{a})
+	q.push([]*SegmentSQTask{b, c, d, query})
 	require.Equal(t, 5, q.order.Len())
-	require.ErrorIs(t, q.pushBatch([]*SegmentSQTask{{}, {}}), merr.ErrServiceTooManyRequests)
-	require.NoError(t, q.pushBatch(nil))
+	q.push(nil)
 	require.Same(t, a, q.peek())
 	require.Equal(t, []*SegmentSQTask{c, d}, q.candidates(a, 10))
 	require.Equal(t, []*SegmentSQTask{c}, q.candidates(a, 1))
@@ -38,8 +33,7 @@ func TestFIFOSegmentQueue(t *testing.T) {
 	require.False(t, q.remove(c))
 	require.Equal(t, []*SegmentSQTask{d}, q.candidates(a, 10))
 
-	cfg.SwapTempValue("0")
-	require.NoError(t, q.pushBatch([]*SegmentSQTask{c}))
+	q.push([]*SegmentSQTask{c})
 	for _, want := range []*SegmentSQTask{a, b, d, query, c} {
 		require.Same(t, want, q.peek())
 		require.True(t, q.remove(want))

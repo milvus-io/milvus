@@ -52,8 +52,10 @@ type sqRequest struct {
 }
 
 // bind is called while freezing a batch. It only binds ready inputs and
-// resource references. All computation happens after dequeue in visit.
+// resource references. Preparation and segment execution run outside the scheduler lock.
 type physicalStage struct {
+	// Optional one-time preparation for a newly merged physical batch.
+	prepare func(context.Context) error
 	visit   func(context.Context, int) error
 	release func()
 }
@@ -87,15 +89,15 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.Segme
 	return s
 }
 
-// The gRPC server can start before QN has registered its session.
-func (s *SQScheduler) nodeID() int64 {
+// NodeID resolves the worker ID even when gRPC starts before QN registers its session.
+func (s *SQScheduler) NodeID() int64 {
 	if s.serverID != 0 {
 		return s.serverID
 	}
 	return paramtable.GetNodeID()
 }
 
-func (s *SQScheduler) nodeLabel() string { return strconv.FormatInt(s.nodeID(), 10) }
+func (s *SQScheduler) nodeLabel() string { return strconv.FormatInt(s.NodeID(), 10) }
 
 func (s *SQScheduler) cancelLoop() {
 	defer s.wg.Done()
@@ -165,12 +167,7 @@ func (s *SQScheduler) submit(r *sqRequest) error {
 		s.observeExit(r, len(r.entries), queueOutcome(err))
 		return err
 	}
-	if r.continuation {
-		s.queue.push(r.entries)
-	} else if err := s.queue.pushBatch(r.entries); err != nil {
-		s.observeExit(r, len(r.entries), "rejected")
-		return err
-	}
+	s.queue.push(r.entries)
 	r.pending = len(r.entries)
 	s.requests[r] = struct{}{}
 	s.observeDepth()
@@ -295,7 +292,7 @@ func (s *SQScheduler) dispatchLoop() {
 		s.pool.acquire(r.gpu)
 		s.observeActive()
 		s.wg.Add(1)
-		go s.executeSegment(g, head)
+		go s.executeSegment(g, head, g.prepare)
 	}
 }
 
@@ -325,7 +322,7 @@ func (s *SQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup
 	return g
 }
 
-func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
+func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask, prepare func(context.Context) error) {
 	defer s.wg.Done()
 	s.mu.Lock()
 	start := time.Now()
@@ -334,6 +331,15 @@ func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask) {
 	}
 	s.mu.Unlock()
 	err := context.Cause(g.ctx)
+	if err == nil && prepare != nil {
+		err = prepare(g.ctx)
+		if err == nil {
+			s.mu.Lock()
+			g.prepare = nil
+			s.changed.Broadcast()
+			s.mu.Unlock()
+		}
+	}
 	if err == nil {
 		err = g.visit(g.ctx, task.index)
 	}

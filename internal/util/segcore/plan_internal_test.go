@@ -22,7 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 )
 
-func TestNewSearchRequestSkipsPlaceholderCleanupOnMetricMismatch(t *testing.T) {
+func TestNewSearchRequestPlaceholderOwnership(t *testing.T) {
 	paramtable.Init()
 
 	const dim = 128
@@ -122,5 +122,19 @@ func TestNewSearchRequestSkipsPlaceholderCleanupOnMetricMismatch(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "metric type not match")
 		require.Zero(t, cleaned.Load())
+	})
+	t.Run("failed replacement preserves the original vectors", func(t *testing.T) {
+		req, err := NewSearchRequest(collection, &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: serializedPlan, MetricType: "L2"}}, placeholderGroupBytes)
+		require.NoError(t, err)
+		defer req.Delete()
+		original := req.PlaceholderGroup()
+		for _, blob := range [][]byte{nil, {0xff}} {
+			require.Error(t, req.ReplacePlaceholderGroup(blob))
+			require.Equal(t, original, req.PlaceholderGroup())
+			require.EqualValues(t, 1, req.GetNumOfQuery())
+		}
+		require.NoError(t, req.ReplacePlaceholderGroup(placeholderGroupBytes))
+		require.NotEqual(t, original, req.PlaceholderGroup())
+		require.EqualValues(t, 1, req.GetNumOfQuery())
 	})
 }

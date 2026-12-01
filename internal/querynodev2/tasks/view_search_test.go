@@ -58,7 +58,7 @@ func TestViewSearchStringIDsAfterReduceRelease(t *testing.T) {
 	}
 	task := &SearchTask{originTopks: []int64{2}, originNqs: []int64{1}, tr: timerecord.NewTimeRecorder("search")}
 	hits := &ViewSearchHits{
-		parts:   []*ViewSearchPart{{task: task, request: ts.searchReq, result: ts.searchResults[0]}},
+		parts:   []*ViewSearchPart{{PreparedViewSearch: &PreparedViewSearch{task: task, request: ts.searchReq}, result: ts.searchResults[0]}},
 		outputs: make([]*schemapb.SearchResultData, 1),
 	}
 	alloc := memory.NewCheckedAllocator(clearOnFreeAllocator{memory.NewGoAllocator()})

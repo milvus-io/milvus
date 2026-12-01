@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -222,12 +223,63 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		require.NoError(t, proto.Unmarshal(baseline[1].SlicedBlob, want))
 		require.True(t, proto.Equal(want, got))
 	})
+	// Count native constructions while dispatch is blocked, independently of the number of segments.
+	trackPlans := func(t *testing.T) *atomic.Int64 {
+		var count atomic.Int64
+		var construct func(*segments.Collection, *querypb.SearchRequest, []byte) (*segcore.SearchRequest, error)
+		patch := mockey.Mock((*segments.Collection).NewSearchRequest).Origin(&construct).To(func(c *segments.Collection, req *querypb.SearchRequest, blob []byte) (*segcore.SearchRequest, error) {
+			count.Add(1)
+			return construct(c, req, blob)
+		}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+		return &count
+	}
+	t.Run("one native plan for a wide RPC before dispatch", func(t *testing.T) {
+		plans := trackPlans(t)
+		entered := make(chan *segcore.SearchRequest, 2)
+		resume := make(chan struct{})
+		resumeScans := sync.OnceFunc(func() { close(resume) })
+		scan := mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			entered <- req
+			<-resume
+			result, err := selected[0].Search(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			return []*segments.SearchResult{result}, nil
+		}).Build()
+		defer scan.UnPatch()
+		defer resumeScans()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		started := make(chan int, 1)
+		block := blockQuery(t, started, release)
+		receive(t, started)
+		done := make(chan error, 1)
+		go func() { _, err := search(t.Context(), 1, false); done <- err }()
+		awaitDepth(t, 2)
+		require.EqualValues(t, 1, plans.Load())
+		previous := cfg.MaxReadConcurrency.SwapTempValue("2")
+		defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+		unblock()
+		require.Same(t, receive(t, entered), receive(t, entered))
+		resumeScans()
+		require.NoError(t, receive(t, block))
+		require.NoError(t, receive(t, done))
+		require.EqualValues(t, 1, plans.Load())
+	})
 	t.Run("one combined scan for each physical segment", func(t *testing.T) {
+		plans := trackPlans(t)
+		var shared atomic.Pointer[segcore.SearchRequest]
 		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		var scans atomic.Int64
 		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
 			if req.GetNumOfQuery() == 2 && len(selected) == 1 {
 				scans.Add(1)
+				if !shared.CompareAndSwap(nil, req) && shared.Load() != req {
+					t.Error("physical scans received different native requests")
+				}
 			}
 			return origin(ctx, req, selected)
 		}).Build()
@@ -257,6 +309,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 			require.True(t, proto.Equal(values[0], values[1]))
 			require.Equal(t, map[string]uint64{"v1": 2}, got.result.GetChannelsMvcc())
 		}
+		require.EqualValues(t, 2, plans.Load())
 		require.EqualValues(t, 2, scans.Load())
 		require.Zero(t, borrows.Load())
 	})

@@ -17,12 +17,49 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// ViewSearchPart retains a segment's native result and the plan needed for
-// its later offset reads, including across a QueryView replacement.
-type ViewSearchPart struct {
+// PreparedViewSearch owns the native plan and placeholders for one logical search.
+// Once batch membership is fixed, every segment reads the same prepared input.
+type PreparedViewSearch struct {
 	task    *SearchTask
 	request *segcore.SearchRequest
 	chains  *preparedQueryNodeFunctionChains
+}
+
+func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, nodeID int64) (*PreparedViewSearch, error) {
+	t := NewSearchTask(ctx, collection, nil, req, nodeID)
+	t.scheduleSpan.End()
+	request, chains, err := t.prepareSegmentSearch()
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedViewSearch{task: t, request: request, chains: chains}, nil
+}
+
+func (p *PreparedViewSearch) Release() { p.request.Delete() }
+
+// AddMember retains only the follower's Go inputs and result destination.
+func (p *PreparedViewSearch) AddMember(other *PreparedViewSearch) {
+	p.task.absorb(other.task)
+}
+
+// PrepareMergedVectors installs the final NQ and placeholders before scans start.
+func (p *PreparedViewSearch) PrepareMergedVectors(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if err := p.task.combinePlaceHolderGroups(); err != nil {
+		return err
+	}
+	if err := p.request.ReplacePlaceholderGroup(p.task.placeholderGroup); err != nil {
+		return err
+	}
+	p.task.setTakeForOutputAllowed(p.request)
+	return nil
+}
+
+// ViewSearchPart owns just the result and frame for one segment.
+type ViewSearchPart struct {
+	*PreparedViewSearch
 	result  *segments.SearchResult
 	frame   *chain.DataFrame
 	count   int64
@@ -36,9 +73,6 @@ func (p *ViewSearchPart) Release() {
 	if p.result != nil {
 		p.result.Release()
 	}
-	if p.request != nil {
-		p.request.Delete()
-	}
 }
 
 func (t *SearchTask) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQueryNodeFunctionChains, error) {
@@ -49,7 +83,7 @@ func (t *SearchTask) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQu
 	if err != nil {
 		return nil, nil, err
 	}
-	req.Plan().SetTakeForOutputAllowed(requestAllowsTakeForOutput(searchTakeForOutputResultCount(t.nq, t.topk, req.Plan().GetGroupSize())))
+	t.setTakeForOutputAllowed(req)
 	var prepared *preparedQueryNodeFunctionChains
 	if !req.FilterOnly() {
 		prepared, err = prepareQueryNodeFunctionChains(t.req.GetReq().GetSerializedExprPlan(), t.collection.Schema())
@@ -61,22 +95,13 @@ func (t *SearchTask) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQu
 	return req, prepared, nil
 }
 
-func (p *ViewSearchPart) Scan(ctx context.Context, collection *segments.Collection, selected []segments.Segment, requests []*querypb.SearchRequest, nodeID int64, deferExport bool) error {
+func (t *SearchTask) setTakeForOutputAllowed(req *segcore.SearchRequest) {
+	req.Plan().SetTakeForOutputAllowed(requestAllowsTakeForOutput(searchTakeForOutputResultCount(t.nq, t.topk, req.Plan().GetGroupSize())))
+}
+
+func (p *ViewSearchPart) Scan(ctx context.Context, prepared *PreparedViewSearch, selected []segments.Segment, deferExport bool) error {
 	p.segment = selected[0]
-	for i, req := range requests {
-		t := NewSearchTask(ctx, collection, nil, req, nodeID)
-		t.scheduleSpan.End()
-		if i == 0 {
-			p.task = t
-		} else {
-			p.task.absorb(t)
-		}
-	}
-	var err error
-	p.request, p.chains, err = p.task.prepareSegmentSearch()
-	if err != nil {
-		return err
-	}
+	p.PreparedViewSearch = prepared
 	results, err := segments.SearchSelectedSegments(ctx, p.request, selected)
 	if err != nil {
 		return err
@@ -117,17 +142,18 @@ func (p *ViewSearchPart) Refine(ctx context.Context) error {
 }
 
 func (p *ViewSearchPart) export(ctx context.Context) error {
-	p.task.ctx = ctx
+	// Segment export and L0 execution use this stage context concurrently.
+	local := SearchTask{ctx: ctx, serverID: p.task.serverID}
 	var inputs *chain.DataFrameInputPlan
 	if p.chains.l0 != nil {
 		inputs = p.chains.l0.inputPlan
 	}
 	results := []*segments.SearchResult{p.result}
-	frames, err := p.task.exportSearchResultsAsArrow(results, p.request.Plan(), inputs)
+	frames, err := local.exportSearchResultsAsArrow(results, p.request.Plan(), inputs)
 	if err != nil {
 		return err
 	}
-	err = p.task.applyL0Rerank(frames, p.chains.l0, []segments.Segment{p.segment}, p.request)
+	err = local.applyL0Rerank(frames, p.chains.l0, []segments.Segment{p.segment}, p.request)
 	p.frame = frames[0]
 	return err
 }

@@ -3,6 +3,7 @@ package viewquery
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -12,6 +13,8 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -19,7 +22,8 @@ import (
 // Framework serves unary and streaming Phase 2 RPCs for either role.
 type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
-	execution nodeExecution
+	execution  nodeExecution
+	activeRPCs atomic.Int64
 }
 type nodeExecution interface {
 	search(context.Context, *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error)
@@ -27,7 +31,25 @@ type nodeExecution interface {
 	statistics(context.Context, *viewpb.StatisticsOnViewRequest) (int64, error)
 }
 
+// enterRPC counts each Phase 2 RPC through its final response, including stream sends.
+func (s *Framework) enterRPC() error {
+	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
+	for {
+		active := s.activeRPCs.Load()
+		if limit > 0 && active >= limit {
+			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
+		}
+		if s.activeRPCs.CompareAndSwap(active, active+1) {
+			return nil
+		}
+	}
+}
+
 func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
 	if err := validateCommonRequestShape(req.GetShardId(), req.GetVersion(), req.GetMvcc()); err != nil {
 		return nil, err
 	}
@@ -39,6 +61,14 @@ func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.Statistics
 }
 
 func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
+	return s.searchOnView(ctx, req)
+}
+
+func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
 	}
@@ -50,6 +80,10 @@ func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 }
 
 func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
+	}
+	defer s.activeRPCs.Add(-1)
 	initial, err := stream.Recv()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -71,7 +105,7 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
-	response, err := s.SearchOnView(stream.Context(), request)
+	response, err := s.searchOnView(stream.Context(), request)
 	if err != nil {
 		return err
 	}
@@ -91,6 +125,14 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 }
 
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
+	return s.queryOnView(ctx, req)
+}
+
+func (s *Framework) queryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	if err := validateQueryRequest(req); err != nil {
 		return nil, err
 	}
@@ -116,6 +158,10 @@ var (
 )
 
 func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
+	}
+	defer s.activeRPCs.Add(-1)
 	initial, err := stream.Recv()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -138,7 +184,7 @@ func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnView
 		return status.Error(codes.InvalidArgument, "unsupported QueryOnViewStream request or limit")
 	}
 
-	response, err := s.QueryOnView(stream.Context(), request)
+	response, err := s.queryOnView(stream.Context(), request)
 	if err != nil {
 		return err
 	}
