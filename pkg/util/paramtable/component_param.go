@@ -2894,7 +2894,11 @@ type proxyConfig struct {
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
-	ReplicaSelectionPolicy            ParamItem `refreshable:"false"`
+	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
+	LatencyWeightedDecay              ParamItem `refreshable:"true"`
+	LatencyWeightedMinShare           ParamItem `refreshable:"true"`
+	HedgingEnabled                    ParamItem `refreshable:"true"`
+	HedgingMinDelay                   ParamItem `refreshable:"true"`
 	CheckQueryNodeHealthInterval      ParamItem `refreshable:"false"`
 	CostMetricsExpireTime             ParamItem `refreshable:"false"`
 	CheckWorkloadRequestNum           ParamItem `refreshable:"false"`
@@ -2914,8 +2918,10 @@ type proxyConfig struct {
 	MaxArrayCapacity                  ParamItem `refreshable:"true"`
 	MaxIndexParamsSize                ParamItem `refreshable:"true"`
 	MaxResultEntries                  ParamItem `refreshable:"true"`
+	HybridSearchGroupSizeFactor       ParamItem `refreshable:"true"`
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
+	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 	MaterializeEnabled                ParamItem `refreshable:"true"`
 
@@ -3424,9 +3430,34 @@ please adjust in embedded Milvus: false`,
 		Key:          "proxy.replicaSelectionPolicy",
 		Version:      "2.3.0",
 		DefaultValue: "look_aside",
-		Doc:          "replica selection policy in multiple replicas load balancing, support round_robin, look_aside and refined_look_aside",
+		Doc:          "Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.",
+		Export:       true,
 	}
 	p.ReplicaSelectionPolicy.Init(base.mgr)
+
+	p.LatencyWeightedDecay = ParamItem{
+		Key: "proxy.latencyWeighted.decay", DefaultValue: "10s", Version: "3.0.0",
+		Doc: "Time constant of the exponential decay for replica latency samples and failure penalties.", Export: true,
+	}
+	p.LatencyWeightedDecay.Init(base.mgr)
+
+	p.LatencyWeightedMinShare = ParamItem{
+		Key: "proxy.latencyWeighted.minShare", DefaultValue: "0.001", Version: "3.0.0",
+		Doc: "Minimum selection share of each eligible replica so slow or recovering replicas keep being probed.", Export: true,
+	}
+	p.LatencyWeightedMinShare.Init(base.mgr)
+
+	p.HedgingEnabled = ParamItem{
+		Key: "proxy.hedging.enabled", DefaultValue: "false", Version: "3.0.0",
+		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.", Export: true,
+	}
+	p.HedgingEnabled.Init(base.mgr)
+
+	p.HedgingMinDelay = ParamItem{
+		Key: "proxy.hedging.minDelay", DefaultValue: "200ms", Version: "3.0.0",
+		Doc: "Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).", Export: true,
+	}
+	p.HedgingMinDelay.Init(base.mgr)
 
 	p.CheckQueryNodeHealthInterval = ParamItem{
 		Key:          "proxy.checkQueryNodeHealthInterval",
@@ -3596,6 +3627,18 @@ Disabled if the value is less or equal to 0.`,
 	}
 	p.MaxResultEntries.Init(base.mgr)
 
+	p.HybridSearchGroupSizeFactor = ParamItem{
+		Key:          "proxy.hybridSearchGroupSizeFactor",
+		Version:      "3.1.0",
+		DefaultValue: "3",
+		Doc: `In a hybrid search with group_by, each sub-search keeps up to group_size * hybridSearchGroupSizeFactor entities per group.
+The final result still returns group_size entities per group, and strict_group_size still fills each group to group_size.
+Keeping more entities per group lets the reranker see the score of an entity on every route, instead of losing it
+because the route kept a different entity of the same group. Values less than 1 are treated as 1.`,
+		Export: true,
+	}
+	p.HybridSearchGroupSizeFactor.Init(base.mgr)
+
 	p.MaxSearchAggregationResultEntries = ParamItem{
 		Key:          "proxy.maxSearchAggregationResultEntries",
 		Version:      "3.0.0",
@@ -3637,6 +3680,20 @@ Disabled if the value is less or equal to 0.`,
 		Export:       false,
 	}
 	p.EnableLocalCollectionVisibility.Init(base.mgr)
+	p.MetaCacheFillTimeout = ParamItem{
+		Key:          "proxy.metaCacheFillTimeout",
+		Version:      "3.0.7",
+		DefaultValue: "60",
+		Doc:          "Maximum time in seconds for the RPCs of one Proxy metadata cache fill. A shorter caller deadline takes precedence.",
+		Formatter: func(v string) string {
+			if getAsDuration(v, time.Second) <= 0 {
+				return p.MetaCacheFillTimeout.DefaultValue
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.MetaCacheFillTimeout.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",
@@ -4269,13 +4326,13 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Version:      "3.0.0",
 		DefaultValue: "16",
 		PanicIfEmpty: true,
-		Doc:          "maximum concurrent automatic collection releases per scan; runtime updates take effect on the next scan",
+		Doc:          "maximum concurrent automatic collection releases",
 		Export:       true,
 		Formatter: func(v string) string {
 			if getAsInt(v) <= 0 {
 				mlog.Warn(context.TODO(), "queryCoord.autoRelease.releaseConcurrency must be positive, using default",
 					mlog.String("configured", v))
-				return "16"
+				return p.AutoReleaseConcurrency.DefaultValue
 			}
 			return v
 		},
@@ -4305,7 +4362,7 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Version:      "3.0.0",
 		DefaultValue: "64",
 		Export:       true,
-		Doc:          "maximum collection LRU releases selected per scan, independent of releaseConcurrency",
+		Doc:          "maximum queued and running collection LRU releases across scans",
 		Formatter: func(v string) string {
 			value, err := strconv.Atoi(v)
 			if err != nil || value <= 0 {
@@ -4843,6 +4900,8 @@ type queryNodeConfig struct {
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
 	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
+	MaxQueueWait          ParamItem `refreshable:"true"`
 	MaxReadConcurrency    ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
 	MaxGroupNQ            ParamItem `refreshable:"true"`
@@ -5971,6 +6030,26 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Export:       true,
 	}
 	p.MaxUnsolvedQueueSize.Init(base.mgr)
+
+	p.MaxQueueWaitRatio = ParamItem{
+		Key:          "queryNode.scheduler.maxQueueWaitRatio",
+		Version:      "3.0.0",
+		DefaultValue: "0",
+		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
+A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+0 disables the limit: a task waits until it is executed or its deadline passes.`,
+		Export: true,
+	}
+	p.MaxQueueWaitRatio.Init(base.mgr)
+
+	p.MaxQueueWait = ParamItem{
+		Key:          "queryNode.scheduler.maxQueueWait",
+		Version:      "3.0.0",
+		DefaultValue: "1s",
+		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Export:       true,
+	}
+	p.MaxQueueWait.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",
@@ -9949,6 +10028,8 @@ type streamingConfig struct {
 
 	// txn
 	TxnDefaultKeepaliveTimeout ParamItem `refreshable:"true"`
+	TxnTombstoneMaxCount       ParamItem `refreshable:"true"`
+	TxnTombstoneMaxLifetime    ParamItem `refreshable:"true"`
 
 	// write ahead buffer
 	WALWriteAheadBufferCapacity  ParamItem `refreshable:"true"`
@@ -10320,6 +10401,22 @@ Zero disables this key-length bound; requests that carry no key are accepted at 
 		Export:       true,
 	}
 	p.TxnDefaultKeepaliveTimeout.Init(base.mgr)
+	p.TxnTombstoneMaxCount = ParamItem{
+		Key:          "streaming.txn.tombstoneMaxCount",
+		Version:      "3.0.0",
+		DefaultValue: "1024",
+		Doc:          "Maximum retained entries per WAL in each of the successful and expired transaction caches; zero disables retention.",
+		Export:       true,
+	}
+	p.TxnTombstoneMaxCount.Init(base.mgr)
+	p.TxnTombstoneMaxLifetime = ParamItem{
+		Key:          "streaming.txn.tombstoneMaxLifetime",
+		Version:      "3.0.0",
+		DefaultValue: "1m",
+		Doc:          "Maximum transaction result retention relative to WAL TimeTick; capacity eviction may shorten this window.",
+		Export:       true,
+	}
+	p.TxnTombstoneMaxLifetime.Init(base.mgr)
 
 	p.WALWriteAheadBufferCapacity = ParamItem{
 		Key:          "streaming.walWriteAheadBuffer.capacity",

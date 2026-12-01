@@ -48,6 +48,7 @@ uncommitted batch retains its catalog records for retry. Restart scans the
 remaining records.
 
 Existing local artifact files that need relocation remain catalog-backed.
+Legacy row-domain StructArray indexes remain catalog-backed until rebuilt by compaction.
 Readers always combine the catalog records and summaries. After publish, GC
 protects the old and new layout for live builds and keeps snapshot pins
 effective across placement changes.

@@ -274,7 +274,9 @@ func (i *ManifestIndexBackfillInspector) scan(ctx context.Context) ([]segmentMan
 }
 
 func catalogBackfillCandidate(record *model.SegmentIndex) bool {
-	return record != nil && !record.IsDeleted && !record.ManifestPublished && record.IndexState == commonpb.IndexState_Finished
+	// The legacy row-domain marker must stay in the catalog until compaction rebuilds the index.
+	return record != nil && !record.LegacyRowDomain && !record.IsDeleted &&
+		!record.ManifestPublished && record.IndexState == commonpb.IndexState_Finished
 }
 
 func (i *ManifestIndexBackfillInspector) canBackfillRecord(record *model.SegmentIndex) bool {

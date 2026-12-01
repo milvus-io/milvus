@@ -21,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -309,7 +311,7 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 			},
 			6: {
 				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 6, BuildID: 31, IndexVersion: 4,
-				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"retained-index"},
+				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"retained-index"}, LegacyRowDomain: true,
 			},
 			7: {
 				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 7, BuildID: 33, IndexVersion: 5,
@@ -348,8 +350,16 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.EqualValues(t, 30, local[0].GetManifestIndexes().GetSummaries()[0].GetBuildId())
 	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 2)
 	taskFiles := make(map[int64][]string)
+	legacyFlag := &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"}
 	for _, info := range local[0].GetManifestIndexes().GetFinishedTasks() {
 		taskFiles[info.GetBuildID()] = info.GetIndexFilePaths()
+		loaded := segmentutil.PackQueryViewFieldIndexInfo(&indexpb.IndexInfo{FieldID: info.GetFieldID()}, info)
+		if info.GetBuildID() == 31 {
+			require.Contains(t, info.GetIndexParams(), legacyFlag)
+			require.Contains(t, loaded.GetIndexParams(), legacyFlag)
+		} else {
+			require.NotContains(t, loaded.GetIndexParams(), legacyFlag)
+		}
 	}
 	require.Contains(t, taskFiles, int64(31))
 	require.Contains(t, taskFiles, int64(33))
@@ -380,6 +390,11 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	files := make(map[int64][]string)
 	for _, info := range full[0].GetLoadInfo().GetIndexInfos() {
 		files[info.GetBuildID()] = info.GetIndexFilePaths()
+		if info.GetBuildID() == 31 {
+			require.Contains(t, info.GetIndexParams(), legacyFlag)
+		} else {
+			require.NotContains(t, info.GetIndexParams(), legacyFlag)
+		}
 	}
 	require.Equal(t, []string{base + "/_index/30/4/index.bin"}, files[30])
 	require.Equal(t, taskFiles[31], files[31])

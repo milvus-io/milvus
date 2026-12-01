@@ -1377,6 +1377,11 @@ func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *
 			break
 		}
 	}
+	if record.LegacyRowDomain {
+		params = append(params[:len(params):len(params)], &commonpb.KeyValuePair{
+			Key: common.LegacyRowDomainKey, Value: "true",
+		})
+	}
 	name := definition.GetIndexName()
 	if record.IndexType != "" {
 		name = record.IndexType

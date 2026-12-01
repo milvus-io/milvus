@@ -2609,6 +2609,25 @@ func TestSnapshotExplicitIndexFilesPreserveStorePathVersion(t *testing.T) {
 	assert.Empty(t, indexFiles)
 }
 
+func TestSnapshotExplicitIndexFilesPreserveLegacyRowDomain(t *testing.T) {
+	definitions := map[int64]*indexpb.IndexInfo{10: {
+		FieldID: 100, IndexName: "sub_idx",
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}},
+	}}
+	records := map[int64]*model.SegmentIndex{10: {
+		CollectionID: 1, PartitionID: 20, SegmentID: 2, IndexID: 10, BuildID: 30,
+		IndexType: "BITMAP", IndexVersion: 40, IndexState: commonpb.IndexState_Finished,
+		IndexFileKeys: []string{"index_data"}, LegacyRowDomain: true,
+	}}
+	indexFiles, buildIDs, err := collectSnapshotIndexSummaries(
+		&datapb.SegmentInfo{CollectionID: 1, ID: 2}, definitions, records, "files")
+	require.NoError(t, err)
+	require.Empty(t, buildIDs)
+	require.Len(t, indexFiles, 1)
+	assert.Contains(t, indexFiles[0].GetIndexParams(), &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"})
+	assert.Len(t, definitions[10].GetIndexParams(), 1)
+}
+
 func TestUncompressJsonStatsForSnapshotPaths(t *testing.T) {
 	handler := &ServerHandler{
 		s: &Server{

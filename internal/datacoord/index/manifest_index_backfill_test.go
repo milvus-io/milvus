@@ -370,6 +370,36 @@ func TestManifestIndexBackfillSkipsTaskOnlyAndManifestOnlyRecords(t *testing.T) 
 		"a manifest-resident record has no catalog row to migrate")
 }
 
+func TestManifestIndexBackfillRetainsLegacyRowDomainRecord(t *testing.T) {
+	ctx := t.Context()
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
+	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+	record, ok := m.IndexCatalog.(*IndexMeta).GetIndexJob(meta.RestartBuildID)
+	require.True(t, ok)
+	record = model.CloneSegmentIndex(record)
+	record.LegacyRowDomain = true
+	require.NoError(t, catalog.AlterSegmentIndexes(ctx, []*model.SegmentIndex{record}))
+
+	restarted := BootMigrationMeta(t, catalog, meta.RestartCollID)
+	inspector := NewMigrationBackfillInspector(ctx, restarted)
+	work, pending := inspector.scan(ctx)
+	require.Empty(t, work)
+	require.Zero(t, pending)
+	require.ErrorIs(t, inspector.backfillIndexes(ctx, record.SegmentID, record.BuildID), meta.ErrSegmentIndexBackfillSkipped)
+
+	indexMeta := restarted.IndexCatalog.(*IndexMeta)
+	_, err := indexMeta.StageSegmentIndexMutation(meta.SegmentIndexMutation{
+		Type: meta.SegmentIndexBackfill, BuildID: record.BuildID, SegmentID: record.SegmentID,
+	})
+	require.ErrorIs(t, err, meta.ErrSegmentIndexBackfillSkipped)
+	rows, err := catalog.ListSegmentIndexes(ctx, record.CollectionID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].LegacyRowDomain)
+	require.Empty(t, restarted.GetSegment(ctx, record.SegmentID).GetIndexSummaries())
+}
+
 func TestManifestIndexBackfillIgnoresCopiedManifestRecord(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
