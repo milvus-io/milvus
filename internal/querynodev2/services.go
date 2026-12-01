@@ -221,6 +221,11 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		// Replica reassignment does not require rebuilding a channel subscription.
 		// Only advance its generation and preserve live data and the query view;
 		// QueryCoord reconciles worker routes and target partitions separately.
+		if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+			if err := existing.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		if existing.UpdateVersion(req.GetVersion()) {
 			node.distDeltaTracker.markChannelUpsert(channel.GetChannelName())
 		}
@@ -262,6 +267,7 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		queryView,
 		node.binlogSaver,
 		delegator.WithLeaderViewUpdatedCallback(node.markLeaderViewUpdated),
+		delegator.WithInitialIndexMeta(req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()),
 	)
 	if err != nil {
 		log.Warn(ctx, "failed to create shard delegator", mlog.Err(err))
@@ -643,6 +649,22 @@ func (node *QueryNode) UpdateSchema(ctx context.Context, req *querypb.UpdateSche
 		log.Warn(ctx, "failed to update schema", mlog.Err(err))
 	}
 
+	return merr.Status(err), nil
+}
+
+// SyncIndexMeta applies the collection index list a delegator publishes to its
+// workers. A stopping node still serves its remaining segments, so it accepts it.
+func (node *QueryNode) SyncIndexMeta(ctx context.Context, req *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+	if err := node.lifetime.Add(merr.IsHealthyOrStopping); err != nil {
+		return merr.Status(err), nil
+	}
+	defer node.lifetime.Done()
+
+	err := node.manager.Collection.UpdateIndexMeta(ctx, req.GetCollectionID(), req.GetIndexInfoList(), req.GetIndexInfoVersion())
+	if err != nil {
+		mlog.Warn(ctx, "failed to sync index meta", mlog.Int64("collectionID", req.GetCollectionID()),
+			mlog.Int64("indexInfoVersion", req.GetIndexInfoVersion()), mlog.Err(err))
+	}
 	return merr.Status(err), nil
 }
 
@@ -1584,6 +1606,15 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 				}
 				return id, action.GetCheckpoint().Timestamp
 			})
+			// QueryCoord makes the new target readable once this call succeeds, so
+			// the workers must have the index list first: a search plan on a field
+			// missing from it fails. A request without a version carries no list.
+			if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+				if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+					log.Warn(ctx, "failed to sync index meta to workers", mlog.Err(err))
+					return merr.Status(err), nil
+				}
+			}
 			shardDelegator.AddExcludedSegments(droppedInfos)
 			flushedInfo := lo.SliceToMap(action.GetSealedInTarget(), func(id int64) (int64, uint64) {
 				if action.GetCheckpoint() == nil {
@@ -1593,6 +1624,10 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 			})
 			shardDelegator.AddExcludedSegments(flushedInfo)
 			shardDelegator.SyncTargetVersion(action, req.GetLoadMeta().GetPartitionIDs())
+		case querypb.SyncType_UpdateIndexMeta:
+			if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()); err != nil {
+				return merr.Status(err), nil
+			}
 		case querypb.SyncType_UpdatePartitionStats:
 			log.Info(ctx, "sync update partition stats versions")
 			shardDelegator.SyncPartitionStats(ctx, action.PartitionStatsVersions)
