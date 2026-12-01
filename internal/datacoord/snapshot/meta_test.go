@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kv_datacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -4915,6 +4916,112 @@ func snapshotSummaryNames(infos []*datapb.SnapshotSummary) []string {
 		names[i] = info.GetName()
 	}
 	return names
+}
+
+func TestSnapshotMeta_CleanupPendingSnapshot_MissingCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		snapshots []*datapb.SnapshotInfo
+	}{
+		{name: "empty_catalog"},
+		{
+			name: "other_snapshot",
+			snapshots: []*datapb.SnapshotInfo{{
+				Id: 5001, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending,
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			catalog := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+			sm := &SnapshotMeta{catalog: catalog, chunkManager: cm}
+			candidate := &datapb.SnapshotInfo{
+				Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending,
+			}
+			lock := sm.getPinLock(candidate.GetId())
+			var retainedFiles []string
+			for _, info := range tc.snapshots {
+				require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
+				manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), info.GetCollectionId(), info.GetId())
+				for _, file := range []string{snapshotstorage.GetSegmentManifestPath(manifestDir, 1000), metadataPath} {
+					require.NoError(t, cm.Write(ctx, file, []byte("another snapshot")))
+					retainedFiles = append(retainedFiles, file)
+				}
+			}
+
+			cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+
+			require.NoError(t, err)
+			require.False(t, cleaned, "an already removed candidate is a no-op")
+			_, retained := sm.pinLocks.Get(candidate.GetId())
+			require.False(t, retained, "an absent snapshot must not retain its lock entry")
+			require.True(t, lock.TryLock(), "cleanup must release the removed lock")
+			lock.Unlock()
+			for _, file := range retainedFiles {
+				require.FileExists(t, file, "a different snapshot must retain its objects")
+			}
+		})
+	}
+}
+
+func TestSnapshotMeta_CleanupPendingSnapshot_MissingMetadataObject(t *testing.T) {
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	catalog := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	candidate := &datapb.SnapshotInfo{
+		Id:               5000,
+		CollectionId:     100,
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: 12345,
+	}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(candidate)))
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), candidate.GetCollectionId(), candidate.GetId())
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	require.NoError(t, cm.Write(ctx, manifestPath, []byte("partial manifest")))
+
+	var remove func(*storage.LocalChunkManager, context.Context, string) error
+	patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+			if file == metadataPath {
+				return merr.WrapErrIoKeyNotFound(file)
+			}
+			return remove(cm, ctx, file)
+		}).Build()
+	defer patch.UnPatch()
+
+	sm := &SnapshotMeta{catalog: catalog, chunkManager: cm}
+	cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+	require.NoError(t, err)
+	require.True(t, cleaned, "missing metadata object must not block pending snapshot cleanup")
+	assert.NoFileExists(t, manifestPath)
+	rows, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestSnapshotMeta_CleanupPendingSnapshot_ReplacedMarker(t *testing.T) {
+	ctx := t.Context()
+	catalog := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm := &SnapshotMeta{catalog: catalog, chunkManager: cm}
+	current := &datapb.SnapshotInfo{
+		Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending, PendingStartTime: 2,
+	}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(current)))
+	_, path := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	require.NoError(t, cm.Write(ctx, path, []byte("new upload")))
+	stale := proto.Clone(current).(*datapb.SnapshotInfo)
+	stale.PendingStartTime = 1
+
+	cleaned, err := sm.CleanupPendingSnapshot(ctx, stale)
+
+	require.NoError(t, err)
+	require.False(t, cleaned)
+	require.FileExists(t, path)
+	stored, _, err := catalog.Get(ctx, metastore.SnapshotType, metastore.SnapshotType.Coordinate(current))
+	require.NoError(t, err)
+	require.True(t, proto.Equal(current, stored.(*datapb.SnapshotInfo)))
 }
 
 func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {

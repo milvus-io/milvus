@@ -262,7 +262,7 @@ type SnapshotMeta struct {
 	// atomically under the write lock.
 	pinMu sync.RWMutex
 
-	// pinLocks serializes concurrent Pin/Unpin/cleanExpired writers that target
+	// pinLocks serializes Save, pending cleanup, and Pin/Unpin/cleanExpired writers that target
 	// the same snapshot. Each entry is lazily created via getPinLock and removed
 	// when the snapshot is dropped. A per-snapshot lock lets etcd IO on snapshot
 	// A run in parallel with etcd IO on snapshot B, which pinMu alone (a global
@@ -564,6 +564,21 @@ func (sm *SnapshotMeta) Close() {
 // Returns:
 //   - error: Error if any phase fails
 func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
+	// The producer allocates a fresh ID for every create attempt. Hold the
+	// same lock as pending cleanup until all object and catalog writes finish.
+	snapshotID := snapshot.SnapshotInfo.GetId()
+	lock := sm.getPinLock(snapshotID)
+	lock.Lock()
+	saved := false
+	defer func() {
+		if !saved {
+			// A failed attempt is never retried with this ID. Future GC may
+			// recreate the lock, but must revalidate its durable marker.
+			sm.pinLocks.Remove(snapshotID)
+		}
+		lock.Unlock()
+	}()
+
 	// Step 1: Extract segment IDs and build IDs for reference tracking
 	// Also populate snapshotstorage.SnapshotData fields so they are persisted to S3 metadata.json.
 	// Without this, after restart the RefIndex loaded from S3 would have nil segmentIDs,
@@ -648,6 +663,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 		mlog.Int("numSegments", len(snapshot.Segments)),
 		mlog.Int("numIndexes", len(snapshot.Indexes)))
 
+	saved = true
 	return nil
 }
 
@@ -1134,17 +1150,46 @@ func (sm *SnapshotMeta) GetPendingSnapshots(ctx context.Context, pendingTimeout 
 	return pendingSnapshots, nil
 }
 
-// CleanupPendingSnapshot removes a pending snapshot from catalog.
-// This is called by GC after S3 files have been cleaned up.
-//
-// Parameters:
-//   - ctx: Context for cancellation and timeout control
-//   - snapshot: The pending snapshot to remove from catalog
-//
-// Returns:
-//   - error: Error if catalog delete fails
-func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
-	return sm.catalog.Update(ctx, metastore.DropSnapshot(snapshot.GetCollectionId(), snapshot.GetId()))
+// CleanupPendingSnapshot rechecks a timed-out marker under the same lock as
+// SaveSnapshot. It reports whether both the objects and the marker were removed.
+func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, candidate *datapb.SnapshotInfo) (bool, error) {
+	id := candidate.GetId()
+	lock := sm.getPinLock(id)
+	if !lock.TryLock() {
+		return false, nil
+	}
+	defer lock.Unlock()
+
+	// A commit can reach the catalog even if its reply is lost and the
+	// snapshot never reaches the memory cache. Re-read just this record.
+	key := metastore.SnapshotType.Coordinate(candidate)
+	record, _, err := sm.catalog.Get(ctx, metastore.SnapshotType, key)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		sm.pinLocks.Remove(id)
+		return false, nil
+	}
+	if err != nil {
+		return false, merr.Wrap(err, "failed to revalidate pending snapshot")
+	}
+	current := record.(*datapb.SnapshotInfo)
+	if current.GetId() != id || current.GetCollectionId() != candidate.GetCollectionId() ||
+		current.GetState() != datapb.SnapshotState_SnapshotStatePending ||
+		current.GetPendingStartTime() != candidate.GetPendingStartTime() {
+		return false, nil
+	}
+
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(sm.chunkManager.RootPath(), current.GetCollectionId(), id)
+	if err := sm.chunkManager.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
+		return false, merr.Wrap(err, "failed to remove pending snapshot manifests")
+	}
+	if err := sm.chunkManager.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+		return false, merr.Wrap(err, "failed to remove pending snapshot metadata")
+	}
+	if err := sm.catalog.Update(ctx, metastore.DropSnapshot(current.GetCollectionId(), id)); err != nil {
+		return false, merr.Wrap(err, "failed to drop pending snapshot from catalog")
+	}
+	sm.pinLocks.Remove(id)
+	return true, nil
 }
 
 // GetDeletingSnapshots returns all snapshots in DELETING state.

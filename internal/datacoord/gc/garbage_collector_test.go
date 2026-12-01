@@ -5185,3 +5185,192 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
 }
+
+func TestGarbageCollector_PendingSnapshotSaveInFlight(t *testing.T) {
+	params := paramtable.Get()
+	key := params.DataCoordCfg.SnapshotPendingTimeout.Key
+	previous := params.DataCoordCfg.SnapshotPendingTimeout.GetValue()
+	require.NoError(t, params.Save(key, "0"))
+	t.Cleanup(func() { _ = params.Save(key, previous) })
+
+	for _, tc := range []struct {
+		name         string
+		rejectCommit bool
+		loseReply    bool
+	}{
+		{name: "committed"},
+		{name: "commit rejected", rejectCommit: true},
+		{name: "commit reply lost", loseReply: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+			require.NoError(t, err)
+			defer sm.Close()
+			mt := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionCreated})
+			gc := NewGarbageCollector(mt, nil, GcOption{Cli: cm, SnapshotMeta: sm})
+			defer gc.Close()
+			data := &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: "pending"},
+				Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}},
+				Segments:     []*datapb.SegmentDescription{{SegmentId: 1000, PartitionId: 10}},
+			}
+			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+			manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+			entered, proceed := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(proceed) })
+			var write func(*storage.LocalChunkManager, context.Context, string, []byte) error
+			defer mockey.Mock((*storage.LocalChunkManager).Write).Origin(&write).To(
+				func(cm *storage.LocalChunkManager, ctx context.Context, key string, value []byte) error {
+					if key == metadataPath {
+						close(entered)
+						select {
+						case <-proceed:
+						case <-time.After(10 * time.Second):
+							return merr.WrapErrServiceInternal("GC blocked the snapshot writer")
+						}
+					}
+					return write(cm, ctx, key, value)
+				}).Build().UnPatch()
+			var update func(*datacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+			defer mockey.Mock((*datacoord.Catalog).Update).Origin(&update).To(
+				func(c *datacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+					info, ok := actions[0].Entry.(*datapb.SnapshotInfo)
+					committing := ok && actions[0].Type != metastore.ActionDelete &&
+						info.GetState() == datapb.SnapshotState_SnapshotStateCommitted
+					if committing && tc.rejectCommit {
+						return assert.AnError
+					}
+					err := update(c, ctx, actions...)
+					if err == nil && committing && tc.loseReply {
+						return assert.AnError
+					}
+					return err
+				}).Build().UnPatch()
+
+			result := make(chan error, 1)
+			go func() {
+				result <- sm.SaveSnapshot(ctx, data)
+				close(result)
+			}()
+			defer func() {
+				unblock()
+				<-result
+			}()
+			select {
+			case <-entered:
+			case err := <-result:
+				t.Fatalf("save returned before publishing metadata: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("snapshot writer did not reach metadata publication")
+			}
+			gc.recycleSnapshots(ctx, nil)
+			pending, err := sm.GetPendingSnapshots(ctx, 0)
+			require.NoError(t, err)
+			require.Len(t, pending, 1, "retain the active writer's cleanup marker")
+			require.FileExists(t, manifestPath)
+			unblock()
+			err = <-result
+			if tc.rejectCommit || tc.loseReply {
+				require.ErrorIs(t, err, assert.AnError)
+			} else {
+				require.NoError(t, err)
+			}
+
+			// The candidate was read before the commit completed. In the lost
+			// reply case the durable state differs from the in-memory cache.
+			cleaned, err := sm.CleanupPendingSnapshot(ctx, pending[0])
+			require.NoError(t, err)
+			require.Equal(t, tc.rejectCommit, cleaned)
+			rows, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
+			require.NoError(t, err)
+			if tc.rejectCommit {
+				require.Empty(t, rows)
+				require.NoFileExists(t, manifestPath)
+				require.NoFileExists(t, metadataPath)
+				return
+			}
+			require.Len(t, rows, 1)
+			require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, rows[0].GetState())
+			_, err = snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadataPath, true)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGarbageCollector_PendingSnapshotCleanupRetries(t *testing.T) {
+	ctx := t.Context()
+	type failurePoint int
+	const (
+		revalidationFailure failurePoint = iota
+		manifestFailure
+		metadataFailure
+		catalogFailure
+	)
+	for _, tc := range []struct {
+		name  string
+		point failurePoint
+	}{
+		{name: "revalidation", point: revalidationFailure},
+		{name: "manifest", point: manifestFailure},
+		{name: "metadata", point: metadataFailure},
+		{name: "catalog", point: catalogFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+			require.NoError(t, err)
+			t.Cleanup(sm.Close)
+			gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+			t.Cleanup(gc.Close)
+			require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(&datapb.SnapshotInfo{
+				Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending,
+			})))
+			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+			manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+			siblingDir, _ := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
+			siblingPath := snapshotstorage.GetSegmentManifestPath(siblingDir, 1000)
+			require.NoError(t, cm.Write(ctx, siblingPath, []byte("another snapshot")))
+			for _, file := range []string{manifestPath, metadataPath} {
+				require.NoError(t, cm.Write(ctx, file, []byte("data")))
+			}
+			var unpatch func()
+			switch tc.point {
+			case revalidationFailure:
+				patch := mockey.Mock((*datacoord.Catalog).Get).Return(nil, metastore.Revision(0), assert.AnError).Build()
+				unpatch = func() { patch.UnPatch() }
+			case manifestFailure:
+				patch := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(assert.AnError).Build()
+				unpatch = func() { patch.UnPatch() }
+			case metadataFailure:
+				var remove func(*storage.LocalChunkManager, context.Context, string) error
+				patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+					func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+						if file == metadataPath {
+							return assert.AnError
+						}
+						return remove(cm, ctx, file)
+					}).Build()
+				unpatch = func() { patch.UnPatch() }
+			case catalogFailure:
+				patch := mockey.Mock((*datacoord.Catalog).Update).Return(assert.AnError).Build()
+				unpatch = func() { patch.UnPatch() }
+			}
+			gc.recycleSnapshots(ctx, nil)
+			unpatch()
+			rows, err := sm.GetPendingSnapshots(ctx, 0)
+			require.NoError(t, err)
+			require.Len(t, rows, 1, "failed cleanup must remain discoverable")
+			gc.recycleSnapshots(ctx, nil)
+			rows, err = metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+			require.NoFileExists(t, manifestPath)
+			require.NoFileExists(t, metadataPath)
+			require.FileExists(t, siblingPath, "cleanup must stay within one snapshot directory")
+		})
+	}
+}
