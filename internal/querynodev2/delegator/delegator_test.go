@@ -18,6 +18,7 @@ package delegator
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -38,8 +39,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/function"
@@ -49,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -3617,4 +3621,478 @@ func (s *DelegatorSuite) TestDelegatorSearchWithMinHashFunction() {
 		s.NoError(err)
 		defer delegator.Close()
 	})
+}
+
+// The two searchable groups have 90/100 and 180/200 rows on worker 1.
+// Worker 2 owns the remaining 10% of each group; unrelated rows dominate the channel.
+func newPartialSearchTestDelegator(t *testing.T) (*shardDelegator, *cluster.MockWorker, *cluster.MockWorker) {
+	t.Helper()
+	paramtable.Init()
+	params := paramtable.Get()
+	for param, value := range map[*paramtable.ParamItem]string{
+		&params.QueryNodeCfg.PartialResultRequiredDataRatio: "0.8",
+		&params.QueryNodeCfg.EnableSegmentPrune:             "false",
+		&params.QueryNodeCfg.EnableSegmentFilter:            "false",
+	} {
+		key, old := param.Key, param.GetValue()
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { require.NoError(t, params.Save(key, old)) })
+	}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, IsClusteringKey: true},
+		{
+			FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		},
+	}}
+	const collectionID = int64(56255)
+	const channel = "partial-search-test"
+	require.NoError(t, function.GetManager().Alloc(collectionID, delegatorFunctionRunnerKey(channel), schema))
+	t.Cleanup(func() { function.GetManager().Release(collectionID, delegatorFunctionRunnerKey(channel)) })
+	rowCounts := map[int64]int64{1: 90, 2: 10, 3: 180, 4: 20, 5: 700}
+	dist := NewDistribution(channel, NewChannelQueryView(nil, rowCounts, []int64{10, 20}, 1))
+	t.Cleanup(dist.Close)
+	partitionStats := make(map[int64]*storage.PartitionStatsSnapshot)
+	for _, spec := range []struct{ id, node, partition, pk int64 }{
+		{1, 1, 10, 10}, {2, 2, 10, 10}, {3, 1, 20, 20}, {4, 2, 20, 20}, {5, 1, 20, 30},
+	} {
+		candidate := pkoracle.NewBloomFilterSet(spec.id, spec.partition, commonpb.SegmentState_Sealed)
+		candidate.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(spec.pk)})
+		dist.AddDistributions(SegmentEntry{SegmentID: spec.id, NodeID: spec.node, PartitionID: spec.partition, Version: 1, Candidate: candidate})
+		if partitionStats[spec.partition] == nil {
+			partitionStats[spec.partition] = &storage.PartitionStatsSnapshot{SegmentStats: make(map[int64]storage.SegmentStats)}
+		}
+		partitionStats[spec.partition].SegmentStats[spec.id] = *storage.NewSegmentStats([]storage.FieldStats{{
+			FieldID: 100, Type: schemapb.DataType_Int64,
+			Min: storage.NewInt64FieldValue(spec.pk), Max: storage.NewInt64FieldValue(spec.pk),
+		}}, int(rowCounts[spec.id]))
+	}
+	dist.SyncTargetVersion(&querypb.SyncAction{TargetVersion: 1, SealedSegmentRowCount: rowCounts}, []int64{10, 20})
+	manager := cluster.NewMockManager(t)
+	worker1, worker2 := cluster.NewMockWorker(t), cluster.NewMockWorker(t)
+	manager.EXPECT().GetWorker(mock.Anything, int64(1)).Return(worker1, nil).Maybe()
+	manager.EXPECT().GetWorker(mock.Anything, int64(2)).Return(worker2, nil).Maybe()
+	return &shardDelegator{
+		collectionID: collectionID, vchannelName: channel,
+		collection: segments.NewCollectionWithoutSegcoreForTest(collectionID, schema),
+		lifetime:   lifetime.NewLifetime(lifetime.Working), distribution: dist,
+		workerManager: manager, partitionStats: partitionStats,
+		latestTsafe: atomic.NewUint64(10000), latestRequiredMVCCTimeTick: atomic.NewUint64(0),
+	}, worker1, worker2
+}
+
+func partialSearchTestRequest(t *testing.T, sd *shardDelegator, expr string) *querypb.SearchRequest {
+	t.Helper()
+	helper, err := typeutil.CreateSchemaHelper(sd.collection.Schema())
+	require.NoError(t, err)
+	plan, err := planparserv2.CreateSearchPlan(helper, expr, "vector", &planpb.QueryInfo{Topk: 1, MetricType: metric.L2, SearchParams: "{}"}, nil, nil)
+	require.NoError(t, err)
+	serialized, err := proto.Marshal(plan)
+	require.NoError(t, err)
+	return &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{
+			Base: commonpbutil.NewMsgBase(), CollectionID: sd.collectionID,
+			FieldId: 101, Nq: 1, Topk: 1, MetricType: metric.L2, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually,
+			SerializedExprPlan: serialized, PkFilter: common.PkFilterHasPkFilter,
+		},
+		DmlChannels: []string{sd.vchannelName},
+	}
+}
+
+func TestSearchPartialResultQueryScope(t *testing.T) {
+	for _, filter := range []string{"partition", "clustering", "pk"} {
+		for _, failure := range []string{"rpc", "status", "offline"} {
+			t.Run(filter+"/"+failure, func(t *testing.T) {
+				sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+				req := partialSearchTestRequest(t, sd, "pk == 10")
+				params := paramtable.Get()
+				switch filter {
+				case "partition":
+					req.Req.PartitionIDs = []int64{10}
+				case "clustering":
+					require.NoError(t, params.Save(params.QueryNodeCfg.EnableSegmentPrune.Key, "true"))
+				case "pk":
+					require.NoError(t, params.Save(params.QueryNodeCfg.EnableSegmentFilter.Key, "true"))
+				}
+				worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, request *querypb.SearchRequest) {
+					assert.Equal(t, []int64{1}, request.GetSegmentIDs())
+				}).Return(&internalpb.SearchResults{Status: merr.Success()}, nil)
+				switch failure {
+				case "rpc":
+					worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceUnavailable)
+				case "status":
+					worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{Status: merr.Status(merr.ErrServiceUnavailable)}, nil)
+				case "offline":
+					// Include an offline segment in the other partition as well.
+					sd.distribution.MarkOfflineSegments(2, 4)
+					if filter == "pk" {
+						// Offline candidates are unknown, so PK filtering conservatively keeps
+						// both offline segments. Limit the partition to the queried one.
+						req.Req.PartitionIDs = []int64{10}
+					}
+				}
+				results, err := sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				// The same 90% coverage must fail a 95% requirement. This also proves
+				// the failed/offline segment was retained in the denominator.
+				require.NoError(t, params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.95"))
+				_, err = sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+				require.Error(t, err)
+			})
+		}
+	}
+}
+
+func TestSearchPartialResultAllSealedPruned(t *testing.T) {
+	for _, filter := range []string{"partition", "clustering", "pk"} {
+		t.Run(filter, func(t *testing.T) {
+			sd, worker, worker2 := newPartialSearchTestDelegator(t)
+			params := paramtable.Get()
+			key := params.QueryNodeCfg.EnableSegmentPrune.Key
+			if filter == "pk" {
+				key = params.QueryNodeCfg.EnableSegmentFilter.Key
+			}
+			req := partialSearchTestRequest(t, sd, "pk == 999")
+			partitionID := int64(10)
+			if filter == "partition" {
+				partitionID = 30
+				req.Req.PartitionIDs = []int64{partitionID}
+				sd.distribution.SyncTargetVersion(&querypb.SyncAction{
+					TargetVersion: 2, SealedSegmentRowCount: sd.distribution.queryView.sealedSegmentRowCount,
+				}, []int64{10, 20, 30})
+			} else {
+				require.NoError(t, params.Save(key, "true"))
+			}
+			results, err := sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+			require.NoError(t, err)
+			require.Empty(t, results)
+
+			// Even a zero required ratio must not swallow a growing-only failure.
+			require.NoError(t, params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0"))
+			localID := paramtable.GetNodeID()
+			if localID != 1 && localID != 2 {
+				sd.workerManager.(*cluster.MockManager).EXPECT().GetWorker(mock.Anything, localID).Return(worker, nil)
+			}
+			// Select the mock corresponding to the local growing worker.
+			if localID == 2 {
+				worker = worker2
+			}
+			worker.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, request *querypb.SearchRequest) {
+				assert.Equal(t, querypb.DataScope_Streaming, request.GetScope())
+				assert.Equal(t, []int64{6}, request.GetSegmentIDs())
+			}).Return(nil, merr.ErrServiceUnavailable).Once()
+			sd.distribution.AddGrowing(SegmentEntry{SegmentID: 6, NodeID: localID, PartitionID: partitionID})
+			sd.distribution.SyncTargetVersion(&querypb.SyncAction{
+				TargetVersion: 3, GrowingInTarget: []int64{6},
+				SealedSegmentRowCount: sd.distribution.queryView.sealedSegmentRowCount,
+			}, []int64{10, 20, 30})
+			_, err = sd.Search(context.Background(), req)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		})
+	}
+}
+
+func TestHybridSearchPartialResultConcurrentPruning(t *testing.T) {
+	sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QueryNodeCfg.EnableSegmentPrune.Key, "true"))
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+		plan := &planpb.PlanNode{}
+		assert.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), plan))
+		pk := plan.GetVectorAnns().GetPredicates().GetUnaryRangeExpr().GetValue().GetInt64Val()
+		expected := int64(1)
+		if pk == 20 {
+			expected = 3
+		}
+		assert.Equal(t, []int64{expected}, req.GetSegmentIDs())
+		return &internalpb.SearchResults{Status: merr.Success(), ResultData: &schemapb.SearchResultData{
+			NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{expected}}}},
+		}}, nil
+	}).Times(32)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceUnavailable).Times(32)
+	req := partialSearchTestRequest(t, sd, "")
+	req.Req.IsAdvanced = true
+	for i := 0; i < 32; i++ {
+		sub := partialSearchTestRequest(t, sd, fmt.Sprintf("pk == %d", 10+(i%2)*10))
+		req.Req.SubReqs = append(req.Req.SubReqs, &internalpb.SubSearchRequest{
+			SerializedExprPlan: sub.Req.SerializedExprPlan, FieldId: 101, Nq: 1, Topk: 1, MetricType: metric.L2,
+		})
+	}
+	results, err := sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+	require.NoError(t, err)
+	require.Len(t, results, len(req.Req.SubReqs))
+	for i, result := range results {
+		assert.Equal(t, []int64{1 + int64(i%2)*2}, result.GetResultData().GetIds().GetIntId().GetData())
+	}
+}
+
+func partialSearchTestResult() *internalpb.SearchResults {
+	return &internalpb.SearchResults{Status: merr.Success(), ResultData: &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 1, Topks: []int64{0},
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
+	}}
+}
+
+func TestHybridSearchPartialResultPartitionScope(t *testing.T) {
+	for _, ratio := range []string{"0.8", "0.95"} {
+		t.Run(ratio, func(t *testing.T) {
+			sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+			params := paramtable.Get()
+			require.NoError(t, params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, ratio))
+			// An unrequested partition makes the old channel-wide evaluator reject
+			// this case, while a union-scoped evaluator incorrectly accepts 970/1000.
+			sd.distribution.AddDistributions(SegmentEntry{SegmentID: 6, NodeID: 1, PartitionID: 30})
+			sd.distribution.SyncTargetVersion(&querypb.SyncAction{
+				TargetVersion: 2, SealedSegmentRowCount: map[int64]int64{1: 90, 2: 10, 3: 180, 4: 20, 5: 700, 6: 1000},
+			}, []int64{10, 20, 30})
+			worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				expected := []int64{1}
+				if req.GetReq().GetPartitionIDs()[0] == 20 {
+					expected = []int64{3, 5}
+				}
+				assert.ElementsMatch(t, expected, req.GetSegmentIDs())
+			}).Return(partialSearchTestResult(), nil).Twice()
+			worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				expected := int64(2)
+				if req.GetReq().GetPartitionIDs()[0] == 20 {
+					expected = 4
+				}
+				assert.Equal(t, []int64{expected}, req.GetSegmentIDs())
+			}).Return(nil, merr.ErrServiceUnavailable).Twice()
+			req := partialSearchTestRequest(t, sd, "")
+			req.Req.IsAdvanced = true
+			req.Req.PartitionIDs = []int64{10, 20}
+			// Search returns at the first failed future. Put the insufficient
+			// partition last so both sub-searches finish before test cleanup.
+			for _, partition := range []int64{20, 10} {
+				req.Req.SubReqs = append(req.Req.SubReqs, &internalpb.SubSearchRequest{
+					PartitionIDs: []int64{partition}, SerializedExprPlan: req.Req.SerializedExprPlan,
+					FieldId: 101, Nq: 1, Topk: 1, MetricType: metric.L2,
+				})
+			}
+			results, err := sd.Search(context.Background(), req)
+			if ratio == "0.95" {
+				require.ErrorIs(t, err, merr.ErrServiceUnavailable, "partition A only has 90/100 rows")
+			} else {
+				require.NoError(t, err)
+				require.Len(t, results, 2)
+			}
+		})
+	}
+}
+
+func TestHybridSearchPartialResultMixedScope(t *testing.T) {
+	sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+	localID := paramtable.GetNodeID()
+	if localID != 1 && localID != 2 {
+		sd.workerManager.(*cluster.MockManager).EXPECT().GetWorker(mock.Anything, localID).Return(worker1, nil)
+	}
+	sd.distribution.AddGrowing(
+		SegmentEntry{SegmentID: 6, PartitionID: 10},
+		SegmentEntry{SegmentID: 7, PartitionID: 20},
+	)
+	checkRequest := func(req *querypb.SearchRequest, node int64) {
+		var expected []int64
+		restricted := len(req.GetReq().GetPartitionIDs()) > 0
+		switch {
+		case req.GetScope() == querypb.DataScope_Streaming:
+			expected = []int64{6}
+			if !restricted {
+				expected = append(expected, 7)
+			}
+		case node == 1:
+			expected = []int64{1}
+			if !restricted {
+				expected = append(expected, 3, 5)
+			}
+		default:
+			expected = []int64{2}
+			if !restricted {
+				expected = append(expected, 4)
+			}
+		}
+		assert.ElementsMatch(t, expected, req.GetSegmentIDs())
+	}
+	worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+		checkRequest(req, 1)
+	}).Return(partialSearchTestResult(), nil)
+	worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+		checkRequest(req, 2)
+	}).Return(partialSearchTestResult(), nil)
+	req := partialSearchTestRequest(t, sd, "")
+	req.Req.IsAdvanced = true
+	// The proxy's mixed-scope union is unrestricted; only the first sub-search
+	// should be narrowed again. Growing segments follow the same scope.
+	for _, partitions := range [][]int64{{10}, nil} {
+		req.Req.SubReqs = append(req.Req.SubReqs, &internalpb.SubSearchRequest{
+			PartitionIDs: partitions, SerializedExprPlan: req.Req.SerializedExprPlan,
+			FieldId: 101, Nq: 1, Topk: 1, MetricType: metric.L2,
+		})
+	}
+	results, err := sd.Search(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+}
+
+func TestSearchPartialResultLateTargetSegment(t *testing.T) {
+	for _, workerFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("workerFails=%t", workerFails), func(t *testing.T) {
+			sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+			dist := sd.distribution
+			dist.RemoveDistributions([]SegmentEntry{{SegmentID: 5, NodeID: wildcardNodeID}}, nil)
+			// Sync while sealed segment 5 is absent. Its growing counterpart must
+			// become redundant, and the late sealed copy must wait for another sync.
+			dist.AddGrowing(SegmentEntry{SegmentID: 5, PartitionID: 20})
+			action := &querypb.SyncAction{
+				TargetVersion: 2, SealedInTarget: []int64{1, 2, 3, 4, 5},
+				SealedSegmentRowCount: dist.queryView.sealedSegmentRowCount,
+			}
+			dist.SyncTargetVersion(action, []int64{10, 20})
+			dist.AddDistributions(SegmentEntry{SegmentID: 5, NodeID: 1, PartitionID: 20, Version: 2})
+			require.True(t, dist.Serviceable())
+			require.Equal(t, unreadableTargetVersion, dist.sealedSegments[5].TargetVersion)
+			worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				assert.Equal(t, querypb.DataScope_Historical, req.GetScope())
+				assert.ElementsMatch(t, []int64{1, 3}, req.GetSegmentIDs())
+			}).Return(partialSearchTestResult(), nil).Once()
+			var workerErr error
+			if workerFails {
+				workerErr = merr.ErrServiceUnavailable
+			}
+			worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(partialSearchTestResult(), workerErr).Once()
+			_, err := sd.Search(context.Background(), partialSearchTestRequest(t, sd, ""))
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable, "missing target rows must fail even when all dispatched workers succeed")
+
+			// The next sync admits the sealed copy, with no duplicate growing read.
+			action.TargetVersion++
+			dist.SyncTargetVersion(action, []int64{10, 20})
+			worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				assert.Equal(t, querypb.DataScope_Historical, req.GetScope())
+				assert.ElementsMatch(t, []int64{1, 3, 5}, req.GetSegmentIDs())
+			}).Return(partialSearchTestResult(), nil).Once()
+			worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(partialSearchTestResult(), nil).Once()
+			results, err := sd.Search(context.Background(), partialSearchTestRequest(t, sd, ""))
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+		})
+	}
+}
+
+func TestSearchPartialResultUnloadedPartition(t *testing.T) {
+	for _, filter := range []string{"clustering", "pk", "hybrid"} {
+		t.Run(filter, func(t *testing.T) {
+			sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+			params := paramtable.Get()
+			key := params.QueryNodeCfg.EnableSegmentPrune.Key
+			if filter == "pk" {
+				key = params.QueryNodeCfg.EnableSegmentFilter.Key
+			}
+			require.NoError(t, params.Save(key, "true"))
+			// Segment 6 is in the target, but its distribution and partition are
+			// still unknown. Neither pruning path can prove it irrelevant.
+			sd.distribution.SyncTargetVersion(&querypb.SyncAction{
+				TargetVersion:         2,
+				SealedSegmentRowCount: map[int64]int64{1: 90, 2: 10, 3: 180, 4: 20, 5: 700, 6: 10},
+			}, []int64{10, 20})
+			worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				assert.Equal(t, []int64{1}, req.GetSegmentIDs())
+			}).Return(&internalpb.SearchResults{Status: merr.Success()}, nil).Twice()
+			worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.SearchRequest) {
+				assert.Equal(t, []int64{2}, req.GetSegmentIDs())
+			}).Return(&internalpb.SearchResults{Status: merr.Success()}, nil).Twice()
+			req := partialSearchTestRequest(t, sd, "pk == 10")
+			req.Req.PartitionIDs = []int64{10}
+			expectedResults := 2
+			if filter == "hybrid" {
+				req.Req.IsAdvanced = true
+				req.Req.SubReqs = []*internalpb.SubSearchRequest{{
+					PartitionIDs: []int64{10}, SerializedExprPlan: req.Req.SerializedExprPlan,
+					FieldId: 101, Nq: 1, Topk: 1, MetricType: metric.L2,
+				}}
+				expectedResults = 1
+			}
+			// Coverage is 100/110, not 100/100 or 100/1010.
+			require.NoError(t, params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.9"))
+			results, err := sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+			require.NoError(t, err)
+			require.Len(t, results, expectedResults)
+			require.NoError(t, params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.95"))
+			_, err = sd.Search(context.Background(), proto.Clone(req).(*querypb.SearchRequest))
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			assert.Contains(t, err.Error(), "segments not ready for query: [6]")
+		})
+	}
+}
+
+func TestFullResultReadsLateTargetSegment(t *testing.T) {
+	for _, api := range []string{"Search", "Query", "QueryStream", "GetStatistics"} {
+		for _, partition := range []int64{0, 10, 20} {
+			t.Run(fmt.Sprintf("%s/partition=%d", api, partition), func(t *testing.T) {
+				sd, worker1, worker2 := newPartialSearchTestDelegator(t)
+				require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key, "1"))
+				dist := sd.distribution
+				dist.RemoveDistributions([]SegmentEntry{{SegmentID: 5, NodeID: wildcardNodeID}}, nil)
+				action := &querypb.SyncAction{
+					TargetVersion: 2, SealedInTarget: []int64{1, 2, 3, 4, 5},
+					SealedSegmentRowCount: dist.queryView.sealedSegmentRowCount,
+				}
+				dist.SyncTargetVersion(action, []int64{10, 20})
+				dist.AddDistributions(SegmentEntry{SegmentID: 5, NodeID: 1, PartitionID: 20, Version: 2})
+				require.True(t, dist.Serviceable())
+				for _, worker := range []*cluster.MockWorker{worker1, worker2} {
+					worker.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(partialSearchTestResult(), nil).Maybe()
+					worker.EXPECT().QuerySegments(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{Status: merr.Success()}, nil).Maybe()
+					worker.EXPECT().QueryStreamSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+					worker.EXPECT().GetStatistics(mock.Anything, mock.Anything).Return(&internalpb.GetStatisticsResponse{Status: merr.Success()}, nil).Maybe()
+				}
+				var partitions []int64
+				if partition != 0 {
+					partitions = []int64{partition}
+				}
+				run := func() error {
+					switch api {
+					case "Search":
+						req := partialSearchTestRequest(t, sd, "")
+						req.Req.PartitionIDs = partitions
+						_, err := sd.Search(context.Background(), req)
+						return err
+					case "GetStatistics":
+						_, err := sd.GetStatistics(context.Background(), &querypb.GetStatisticsRequest{
+							Req:         &internalpb.GetStatisticsRequest{CollectionID: sd.collectionID, PartitionIDs: partitions, GuaranteeTimestamp: 1},
+							DmlChannels: []string{sd.vchannelName},
+						})
+						return err
+					default:
+						req := &querypb.QueryRequest{
+							Req:         &internalpb.RetrieveRequest{CollectionID: sd.collectionID, PartitionIDs: partitions, GuaranteeTimestamp: 1},
+							DmlChannels: []string{sd.vchannelName},
+						}
+						if api == "QueryStream" {
+							return sd.QueryStream(context.Background(), req, nil)
+						}
+						_, err := sd.Query(context.Background(), req)
+						return err
+					}
+				}
+				err := run()
+				if partition == 10 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+					// QueryNode serializes this error and Proxy decodes it before
+					// deciding whether to use request-level retry or a blacklist.
+					decoded := merr.Error(merr.Status(err))
+					require.ErrorIs(t, decoded, merr.ErrServiceUnavailable)
+					require.True(t, merr.IsRetryableErr(decoded))
+					require.Equal(t, merr.SystemError, merr.GetErrorType(decoded))
+				}
+				action.TargetVersion++
+				dist.SyncTargetVersion(action, []int64{10, 20})
+				require.NoError(t, run(), "next target sync restores complete reads")
+				sd.workerManager.(*cluster.MockManager).AssertNotCalled(t, "GetWorker", mock.Anything, int64(-1))
+			})
+		}
+	}
 }
