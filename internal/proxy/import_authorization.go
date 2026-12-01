@@ -26,9 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -70,29 +68,53 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 	}, nil
 }
 
-// authorizeRetainedImport checks grants that apply to every collection in every
-// database. RootCoord expands collection privilege groups into individual grants.
-// Exact scope matters here: a request-side "*" in the ordinary group matcher
-// can match a grant on just one collection.
-func authorizeRetainedImport(subject rbacSubject, requireLiveCollection bool) error {
-	if requireLiveCollection {
-		return importPrivilegeDenied()
+// authorizedImportJobResource returns the current collection after checking Import.
+// A nil resource with no error means the target disappeared and this caller
+// has instance-wide access to the retained snapshot.
+func (node *Proxy) authorizedImportJobResource(ctx context.Context, collectionID int64) (*importResource, error) {
+	subject, err := getCurrentUserRBACSubject(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if subject.bypass {
+	global := subject.bypass
+	if !global {
+		global, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
+		if err != nil {
+			return nil, err
+		}
+	}
+	resource, err := node.resolveImportResource(ctx, collectionID)
+	if err == nil && !global {
+		err = node.authorizeImportResource(ctx, collectionID, resource, subject)
+	}
+	if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
+		if global {
+			return nil, nil
+		}
+		return nil, importPrivilegeDenied()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resource, nil
+}
+
+func (node *Proxy) authorizeImportMutation(ctx context.Context, jobID int64) error {
+	if authorizationDisabled() {
 		return nil
 	}
-	allCollections := funcutil.PolicyForResource(util.AnyWord, commonpb.ObjectType_Collection.String(), util.AnyWord)
-	const matcher = `r.sub == "admin" || (r.sub == p.sub && r.obj == p.obj && globMatch(r.act, p.act))`
-	for _, role := range subject.roleNames {
-		allowed, err := privilege.GetEnforcer().EnforceWithMatcher(matcher, role, allCollections, commonpb.ObjectPrivilege_PrivilegeImport.String())
-		if err != nil {
-			return err
-		}
-		if allowed {
-			return nil
-		}
+	snapshot, err := node.getImportJobSnapshot(ctx, &internalpb.GetImportProgressRequest{JobID: strconv.FormatInt(jobID, 10)})
+	if err := merr.CheckRPCCall(snapshot, err); err != nil {
+		return err
 	}
-	return importPrivilegeDenied()
+	resource, err := node.authorizedImportJobResource(ctx, snapshot.GetCollectionId())
+	if err != nil {
+		return err
+	}
+	if resource == nil {
+		return importPrivilegeDenied()
+	}
+	return nil
 }
 
 func importSubject(ctx context.Context) (rbacSubject, error) {

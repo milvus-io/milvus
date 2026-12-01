@@ -18,7 +18,11 @@ package rbac
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +148,26 @@ func (s *importMetadataSuite) TestResourceAuthorization() {
 	mustStatus(client.OperatePrivilegeV2(root, globalRW))
 	checkProgress(jobs["import_b"], true)
 	checkProgress(123456789, false)
+	// The same global grant permits reading the old job but requires a live
+	// collection for either REST mutation, even after same-name recreation.
+	for _, action := range []string{"commit", "abort"} {
+		body := fmt.Sprintf(`{"jobId":"%d"}`, jobs["import_b"])
+		url := fmt.Sprintf("http://localhost:%d/v2/vectordb/jobs/import/%s", paramtable.ProxyExternalPort, action)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+		s.Require().NoError(err)
+		req.Header.Set("Content-Type", "application/json")
+		req.SetBasicAuth("import_reader", "import_password")
+		resp, err := http.DefaultClient.Do(req)
+		s.Require().NoError(err)
+		var result struct {
+			Code int32 `json:"code"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		s.Require().NoError(err)
+		s.Equal(http.StatusForbidden, resp.StatusCode, action)
+		s.Equal(merr.Code(merr.ErrPrivilegeNotPermitted), result.Code, action)
+	}
 	globalRW.Type = milvuspb.OperatePrivilegeType_Revoke
 	mustStatus(client.OperatePrivilegeV2(root, globalRW))
 	checkProgress(jobs["import_b"], false)
