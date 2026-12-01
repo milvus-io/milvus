@@ -48,6 +48,12 @@ import (
 // (pkg/extension) before calling Main; nothing runs earlier than the first
 // line here except package initialization.
 func Main(args []string) {
+	if code := runMain(args); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runMain(args []string) int {
 	// after 2.6.0, we enable streaming service by default.
 	// TODO: after remove all streamingutil.IsStreamingServiceEnabled(), we can remove this code.
 	streamingutil.SetStreamingServiceEnabled()
@@ -108,12 +114,15 @@ func Main(args []string) {
 				} else {
 					log.Println("exit code:", cmd.ProcessState.ExitCode())
 				}
-				return
+				return 0
 			}
 		}
 	}
 
-	RunMilvus(args)
+	if err := runMilvus(args); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // subprocessArgs returns args with the --run-with-subprocess marker removed,
