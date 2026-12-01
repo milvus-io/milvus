@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
 
@@ -208,12 +209,17 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 	p := hits.parts[0]
 	t := p.task
-	out, err := t.marshalReducedResult(i, reduced, hits.count)
 	if reduced.DF != nil {
-		reduced.DF.Release()
+		defer reduced.DF.Release()
 	}
+	out, err := t.marshalReducedResult(i, reduced, hits.count)
 	if err != nil {
 		return err
+	}
+	// Exported string IDs borrow Arrow buffers, but the response outlives this frame.
+	ids := out.GetIds().GetStrId().GetData()
+	for j, id := range ids {
+		ids[j] = strings.Clone(id)
 	}
 	hits.outputs[i] = out
 	if p.request.Plan().HasTargetEntries() {
@@ -330,18 +336,18 @@ func (h *ViewSearchHits) AssembleFields(ctx context.Context) error {
 		return err
 	}
 	type source struct {
-		seg, idx  int64
-		fieldIdxs []int64
+		seg int
+		idx int64
 	}
+	indices := make([]*typeutil.FieldDataIdxComputer, len(h.fields))
 	locations := make([][]source, len(h.outputs))
 	for i, out := range h.outputs {
 		locations[i] = make([]source, typeutil.GetSizeOfIDs(out.Ids))
 	}
 	for _, i := range h.segments {
-		fields := h.fields[i]
-		idxs := typeutil.NewFieldDataIdxComputer(fields)
+		indices[i] = typeutil.NewFieldDataIdxComputer(h.fields[i])
 		for j, r := range h.rows[i] {
-			locations[r.member][r.row] = source{int64(i), int64(j), idxs.Compute(int64(j))}
+			locations[r.member][r.row] = source{seg: i, idx: int64(j)}
 		}
 	}
 	for member, out := range h.outputs {
@@ -350,7 +356,8 @@ func (h *ViewSearchHits) AssembleFields(ctx context.Context) error {
 			if len(out.FieldsData) == 0 {
 				out.FieldsData = typeutil.PrepareResultFieldData(fields, int64(len(locations[member])))
 			}
-			typeutil.AppendFieldData(out.FieldsData, fields, src.idx, src.fieldIdxs...)
+			// Compute reuses its buffer. Consume this row before advancing the segment.
+			typeutil.AppendFieldData(out.FieldsData, fields, src.idx, indices[src.seg].Compute(src.idx)...)
 		}
 	}
 	return nil

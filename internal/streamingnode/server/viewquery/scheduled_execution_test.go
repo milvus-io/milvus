@@ -12,6 +12,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -104,6 +106,13 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 			launch := func(ctx context.Context, version int64, target float32) <-chan reply {
 				resp := make(chan reply, 1)
 				req := schedulertest.FloatANN(t, target)
+				var plan planpb.PlanNode
+				require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+				plan.OutputFieldIds = []int64{101}
+				req.OutputFieldsId = plan.OutputFieldIds
+				expr, err := proto.Marshal(&plan)
+				require.NoError(t, err)
+				req.SerializedExprPlan = expr
 				handle := batchGrowingHandle{nativeGrowingHandle: nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 3}, collection: collection, segment: native}, version: version, borrows: &borrows}
 				ts := snview.NewSNSearchSegmentTasks([]snview.SNSearchSegmentTask{{Handle: handle, Request: req, VChannel: "v1", MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: 10, TransformingTimetick: 1}}})
 				workers.Add(1)
@@ -139,6 +148,8 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				rows, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{r.result})
 				require.NoError(t, err)
 				require.Equal(t, []int64{id}, rows[0].GetIds().GetIntId().GetData())
+				require.Len(t, rows[0].FieldsData, 1)
+				require.Equal(t, []float32{float32(id), float32(id)}, rows[0].FieldsData[0].GetVectors().GetFloatVector().GetData())
 				require.EqualValues(t, 10, r.result.GetChannelsMvcc()["v1"])
 			}
 			pending := metrics.StreamingNodeSegmentScheduler.PendingSegments.WithLabelValues("715")
