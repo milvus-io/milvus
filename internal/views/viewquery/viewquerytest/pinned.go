@@ -6,7 +6,7 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
-	sq "github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"

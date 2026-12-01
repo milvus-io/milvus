@@ -10,7 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 )
 
@@ -31,7 +31,7 @@ func TestSegmentSchedulerClosesBeforeWAL(t *testing.T) {
 	closeWAL := mockey.Mock((*schedulerTestWALManager).Close).To(func(*schedulerTestWALManager) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := s.segmentScheduler.BeginSQ(ctx, segmentscheduler.SQInput[segmentscheduler.SQMeta]{Payload: segmentscheduler.SQMeta{Operation: "query"}})
+		_, err := s.segmentScheduler.BeginSQ(ctx, sqscheduler.SQInput[sqscheduler.SQMeta]{Payload: sqscheduler.SQMeta{Operation: "query"}})
 		var cause *viewerror.ViewError
 		require.ErrorAs(t, err, &cause)
 		require.True(t, cause.IsOnShutdown())

@@ -44,9 +44,10 @@ native initialization and legacy repeated-version recovery changes remain
 separate prerequisites; these component checks do not establish full dynamic-schema
 integration or legacy repeated-version recovery.
 
-The existing SN scheduler executes `SearchTask` / `QueryTask.ExecuteOnSegments`
-with segment adapters. It does not use the old QueryNode scheduler or delegate
-historical work to SN. The client fans out the sealed portion separately.
+The SN adapter supplies pinned growing segments to the shared QueryView framework.
+SQScheduler dispatches their scan, reduce and result stages using
+`internal/views/execution`. The client fans out the sealed portion separately
+to QN, which uses the same framework and execution stages.
 QN loaders, ReadState management and native preparation are described below.
 
 ## Required interfaces

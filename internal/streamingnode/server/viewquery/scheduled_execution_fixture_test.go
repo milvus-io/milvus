@@ -7,18 +7,18 @@ import (
 	"sort"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
 // NewSegmentTaskExecutor adapts the provider's pinned reads to the node's scheduler.
-func NewSegmentTaskExecutor(scheduler *segmentscheduler.SQScheduler) SegmentTaskExecutor {
+func NewSegmentTaskExecutor(scheduler *sqscheduler.SQScheduler) SegmentTaskExecutor {
 	return &scheduledExecutor{scheduler: scheduler}
 }
 
 type scheduledExecutor struct {
-	scheduler *segmentscheduler.SQScheduler
+	scheduler *sqscheduler.SQScheduler
 }
 
 func (e *scheduledExecutor) Search(ctx context.Context, selection []snview.SNSearchSegmentTask) (*internalpb.SearchResults, error) {
@@ -26,14 +26,14 @@ func (e *scheduledExecutor) Search(ctx context.Context, selection []snview.SNSea
 	sort.Slice(selection, func(i, j int) bool { return selection[i].Handle.ID() < selection[j].Handle.ID() })
 	collection, selected, handles := searchExecutionScope(selection)
 	first := selection[0]
-	req := buildSNSearchRequest(first.Request, first.MVCC, first.VChannel, handles)
+	req := buildSNSearchRequest(first.Request, first.VChannel, handles)
 	req.FilterOnly = first.Options.GetFilterOnly()
 	req.EnableExprCache = first.Options.GetEnableExprCache()
 	coll, segs, err := buildGrowingSearchTaskInputs(collection, selected, req)
 	if err != nil {
 		return nil, err
 	}
-	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	items := make([]sqscheduler.PinnedSegment, len(handles))
 	var releases []func()
 	for i, h := range handles {
 		items[i].Segment = segs[i]
@@ -42,7 +42,7 @@ func (e *scheduledExecutor) Search(ctx context.Context, selection []snview.SNSea
 			releases = append(releases, pin.Borrow())
 		}
 	}
-	reads := segmentscheduler.NewPinnedSegments(coll, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, func() {
+	reads := sqscheduler.NewPinnedSegments(coll, req.Scope, first.MVCC.GetGrowingTimetick(), req.DmlChannels[0], items, func() {
 		for _, release := range releases {
 			release()
 		}
@@ -58,10 +58,10 @@ func (e *scheduledExecutor) Query(ctx context.Context, selection []snview.SNQuer
 	if err != nil {
 		return nil, err
 	}
-	items := make([]segmentscheduler.PinnedSegment, len(handles))
+	items := make([]sqscheduler.PinnedSegment, len(handles))
 	for i, seg := range segs {
 		items[i].Segment = seg
 	}
-	reads := segmentscheduler.NewPinnedSegments(coll, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, nil)
+	reads := sqscheduler.NewPinnedSegments(coll, req.Scope, req.Req.MvccTimestamp, req.DmlChannels[0], items, nil)
 	return viewquerytest.Query(ctx, e.scheduler, reads, req, first.MVCC)
 }

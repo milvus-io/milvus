@@ -18,7 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -42,7 +42,7 @@ type Server struct {
 
 	// basic component instances.
 	walManager       walmanager.Manager
-	segmentScheduler *segmentscheduler.SQScheduler
+	segmentScheduler *sqscheduler.SQScheduler
 }
 
 // Init initializes the streamingnode server.
@@ -109,7 +109,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
-	s.segmentScheduler = segmentscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
+	s.segmentScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
 	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.segmentScheduler))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

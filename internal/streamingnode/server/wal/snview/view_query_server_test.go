@@ -12,7 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -91,8 +91,8 @@ type fakeViewQueryWAL struct {
 
 func (w *fakeViewQueryWAL) OpenScope(_ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	w.scope = scope
-	return &viewquery.OpenedReadScope{Release: func() { w.releases++ }, Pin: func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
-		return segmentscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), scope.ShardID.VChannel, nil, nil), nil
+	return &viewquery.OpenedReadScope{Release: func() { w.releases++ }, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+		return sqscheduler.NewPinnedSegments(nil, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), scope.ShardID.VChannel, nil, nil), nil
 	}}, nil
 }
 

@@ -126,7 +126,7 @@ the stage metrics described above.
 - Batch budget/queue/read and chunk construction:
   `internal/core/src/segcore/memory_planner.cpp`,
   `internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.cpp`.
-- Go stage owners: `internal/querynodev2/tasks/search_task*.go`.
+- Go search execution stage timers: `internal/views/execution/search.go`.
 
 `QueryMetricsTest.cpp` checks exported finite buckets, seconds, one observation
 per timer, exceptional and returned failures, concurrent recording and inflight

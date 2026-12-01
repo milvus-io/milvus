@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -74,7 +74,7 @@ func TestPinnedSealedSegmentsReleaseOnFailure(t *testing.T) {
 		manager := newMockSegmentManager()
 		handler := NewQNQueryViewHandler(manager)
 		version := int32(1)
-		pin := func(scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+		pin := func(scope viewquery.ReadScope) (*sqscheduler.PinnedSegments, error) {
 			opened, err := handler.OpenScope(t.Context(), scope)
 			if err != nil {
 				return nil, err

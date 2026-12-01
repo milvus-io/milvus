@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -29,8 +29,8 @@ func TestStatisticsRPCDelegatesAndPreservesErrors(t *testing.T) {
 			if providerErr != nil {
 				return nil, providerErr
 			}
-			return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*segmentscheduler.PinnedSegments, error) {
-				return segmentscheduler.NewPinnedSegments(nil, 0, 100, got.ShardID.VChannel, nil, nil), nil
+			return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+				return sqscheduler.NewPinnedSegments(nil, 0, 100, got.ShardID.VChannel, nil, nil), nil
 			}}, nil
 		}).Build()
 		server := viewquery.NewFramework(&snview.SNQueryViewHandler{}, nil, nil)

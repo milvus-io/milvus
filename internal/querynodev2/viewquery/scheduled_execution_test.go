@@ -23,13 +23,14 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/execution"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler/schedulertest"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	framework "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -89,7 +91,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 	borrow := mockey.Mock(qnview.BorrowSearchHandle).To(func(qnview.SealedSegmentHandle) func() { borrows.Add(1); return func() { borrows.Add(-1) } }).Build()
 	defer borrow.UnPatch()
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 3, TransformingTimetick: 2}
-	scheduler := segmentscheduler.NewSQScheduler(705, metrics.QueryNodeSegmentScheduler)
+	scheduler := sqscheduler.NewSQScheduler(705, metrics.QueryNodeSegmentScheduler)
 	defer scheduler.Close()
 	s := NewSegmentTaskExecutor(scheduler)
 	blockQuery := func(t *testing.T, started chan<- int, release <-chan struct{}) <-chan error {
@@ -100,8 +102,8 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		plan.OutputFieldIds = []int64{100, common.TimeStampField}
 		expr, err := proto.Marshal(plan)
 		require.NoError(t, err)
-		var scan func(*tasks.ViewQuery, context.Context, int) error
-		patch := mockey.Mock((*tasks.ViewQuery).Scan).Origin(&scan).To(func(q *tasks.ViewQuery, ctx context.Context, i int) error {
+		var scan func(*execution.ViewQuery, context.Context, int) error
+		patch := mockey.Mock((*execution.ViewQuery).Scan).Origin(&scan).To(func(q *execution.ViewQuery, ctx context.Context, i int) error {
 			started <- i
 			select {
 			case <-release:
@@ -123,6 +125,112 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		pending := metrics.QueryNodeSegmentScheduler.PendingSegments.WithLabelValues("705")
 		require.Eventually(t, func() bool { return testutil.ToFloat64(pending) == float64(depth) }, 5*time.Second, time.Millisecond)
 	}
+	t.Run("hybrid admission and failure", func(t *testing.T) {
+		handler := qnview.NewQNQueryViewHandler(nil)
+		server := framework.NewFramework(handler, optimizer.NewNoopLocalOptimizer(), scheduler)
+		var pins atomic.Int64
+		var beforePin func(int64)
+		defer mockey.Mock((*qnview.QNQueryViewHandler).OpenScope).To(func(_ *qnview.QNQueryViewHandler, _ context.Context, scope framework.ReadScope) (*framework.OpenedReadScope, error) {
+			id := scope.PartitionIDs[0]
+			return &framework.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+				if beforePin != nil {
+					beforePin(id)
+				}
+				pins.Add(1)
+				seg := handles[id-1].Segment().(nativeReadable).read
+				return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, 2, "v1", []sqscheduler.PinnedSegment{{Segment: seg}}, func() { pins.Add(-1) }), nil
+			}}, nil
+		}).Build().UnPatch()
+		makeRequest := func() *viewpb.SearchOnViewRequest {
+			parent := schedulertest.FloatANN(t, 1)
+			parent.IsAdvanced = true
+			for _, id := range []int64{1, 0, 2} {
+				sub := schedulertest.FloatANN(t, float32(id))
+				parent.SubReqs = append(parent.SubReqs, &internalpb.SubSearchRequest{Skip: id == 0, Nq: 1, Topk: 1, PartitionIDs: []int64{id}, SerializedExprPlan: sub.SerializedExprPlan, PlaceholderGroup: sub.PlaceholderGroup})
+			}
+			return &viewpb.SearchOnViewRequest{LegacyReq: parent, Mvcc: mvcc, ShardId: &viewpb.ShardID{Vchannel: "v1"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}}
+		}
+		t.Run("prepare failure admits zero scans", func(t *testing.T) {
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			started := make(chan int, 1)
+			blocker := blockQuery(t, started, release)
+			receive(t, started)
+			var depthAtSecondPin float64
+			beforePin = func(id int64) {
+				if id == 2 {
+					depthAtSecondPin = testutil.ToFloat64(metrics.QueryNodeSegmentScheduler.PendingSegments.WithLabelValues("705"))
+				}
+			}
+			defer func() { beforePin = nil }()
+			req := makeRequest()
+			req.LegacyReq.SubReqs[2].PlaceholderGroup = nil
+			_, err := server.SearchOnView(t.Context(), req)
+			require.Error(t, err)
+			require.Zero(t, depthAtSecondPin)
+			require.Zero(t, pins.Load())
+			unblock()
+			require.NoError(t, receive(t, blocker))
+		})
+		t.Run("canceled admission releases all prepared inputs", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			beforePin = func(id int64) {
+				if id == 2 {
+					cancel()
+				}
+			}
+			defer func() { beforePin = nil }()
+			_, err := server.SearchOnView(ctx, makeRequest())
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, pins.Load())
+			awaitDepth(t, 0)
+		})
+		t.Run("later timeout wakes first scan before native drain", func(t *testing.T) {
+			ratio := cfg.MaxQueueWaitRatio.SwapTempValue("1")
+			defer cfg.MaxQueueWaitRatio.SwapTempValue(ratio)
+			wait := cfg.MaxQueueWait.SwapTempValue("250ms")
+			defer cfg.MaxQueueWait.SwapTempValue(wait)
+			entered := make(chan int64, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, _ *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+				entered <- selected[0].ID()
+				<-ctx.Done()
+				<-release
+				return nil, context.Cause(ctx)
+			}).Build().UnPatch()
+			defer unblock()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req := makeRequest()
+			done := make(chan error, 1)
+			go func() { _, err := server.SearchOnView(ctx, req); done <- err }()
+			require.EqualValues(t, 1, receive(t, entered))
+			require.ErrorIs(t, receive(t, done), merr.ErrServiceTooManyRequests)
+			require.NoError(t, ctx.Err())
+			require.EqualValues(t, 1, pins.Load())
+			unblock()
+			require.Eventually(t, func() bool { return pins.Load() == 0 }, 5*time.Second, time.Millisecond)
+		})
+		t.Run("subresults preserve indices across skipped search", func(t *testing.T) {
+			res, err := server.SearchOnView(t.Context(), makeRequest())
+			require.NoError(t, err)
+			rows := res.LegacyResults.SubResults
+			require.Len(t, rows, 3)
+			for i, row := range rows {
+				require.EqualValues(t, i, row.ReqIndex)
+			}
+			for i, id := range map[int]int64{0: 1, 2: 2} {
+				row := rows[i]
+				decoded, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{{ResultData: row.ResultData, SlicedBlob: row.SlicedBlob}})
+				require.NoError(t, err)
+				require.Equal(t, []int64{id}, decoded[0].GetIds().GetIntId().GetData())
+			}
+			require.Zero(t, pins.Load())
+		})
+	})
 	search := func(ctx context.Context, v float32, reverse bool) (*internalpb.SearchResults, error) {
 		req := schedulertest.FloatANN(t, v)
 		selection := []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
@@ -454,7 +562,7 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 
 // Exercise the production QN provider and scheduler together, including the
 // zero counts needed by the client's second-round segment selection.
-func testPKPrunedFilterOnly(t *testing.T, collection *segments.Collection, handles []qnview.SealedSegmentHandle, scheduler *segmentscheduler.SQScheduler) {
+func testPKPrunedFilterOnly(t *testing.T, collection *segments.Collection, handles []qnview.SealedSegmentHandle, scheduler *sqscheduler.SQScheduler) {
 	cfg := &paramtable.Get().QueryNodeCfg.EnableSegmentFilter
 	old := cfg.SwapTempValue("true")
 	defer cfg.SwapTempValue(old)

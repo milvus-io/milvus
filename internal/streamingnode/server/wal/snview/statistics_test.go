@@ -11,7 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/segmentscheduler"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -76,7 +76,7 @@ func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
 		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{}, Release: func() { released++ }}
 		acquire := mockey.Mock((*SNQueryViewHandler).acquireUpView).Return(lease, nil).Build()
 		handler := &SNQueryViewHandler{}
-		pin := func(scope viewquery.ReadScope) (*segmentscheduler.PinnedSegments, error) {
+		pin := func(scope viewquery.ReadScope) (*sqscheduler.PinnedSegments, error) {
 			opened, err := handler.OpenScope(t.Context(), scope)
 			if err != nil {
 				return nil, err

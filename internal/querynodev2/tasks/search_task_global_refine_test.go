@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 )
 
 // Global Refine (master PR #48895) is configured via QueryInfo.search_topk_ratio
@@ -54,18 +55,18 @@ func TestSearchTaskGlobalRefineRatiosPassThrough(t *testing.T) {
 		topK        int64 = 10
 	)
 
-	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{SkipSearchReq: true})
-	defer ts.cleanup()
+	ts := executiontest.NewSegments(t, numSegments, msgLength, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
 
 	queryReq, err := mock_segcore.GenQueryRequestWithGlobalRefine(
-		ts.collection.GetCCollection(), ts.segIDs,
-		nq, topK, testCollectionID,
+		ts.Collection.GetCCollection(), ts.SegmentIDs,
+		nq, topK, executiontest.CollectionID,
 		4.0, // searchTopkRatio
 		2.0, // refineTopkRatio
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.collection, ts.manager, queryReq, 1)
+	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
 	require.NoError(t, task.Execute(),
 		"Execute should succeed end-to-end with refine ratios in QueryInfo")
@@ -100,18 +101,18 @@ func TestSearchTaskGlobalRefineDisabled(t *testing.T) {
 		topK        int64 = 10
 	)
 
-	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{SkipSearchReq: true})
-	defer ts.cleanup()
+	ts := executiontest.NewSegments(t, numSegments, msgLength, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
 
 	queryReq, err := mock_segcore.GenQueryRequestWithGlobalRefine(
-		ts.collection.GetCCollection(), ts.segIDs,
-		nq, topK, testCollectionID,
+		ts.Collection.GetCCollection(), ts.SegmentIDs,
+		nq, topK, executiontest.CollectionID,
 		0, // both 0 → disabled
 		0,
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.collection, ts.manager, queryReq, 1)
+	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
 	require.NoError(t, task.Execute())
 
@@ -132,19 +133,19 @@ func TestSearchTaskGlobalRefineInvalidRatio(t *testing.T) {
 		topK        int64 = 10
 	)
 
-	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{SkipSearchReq: true})
-	defer ts.cleanup()
+	ts := executiontest.NewSegments(t, numSegments, msgLength, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
 
 	// search_topk_ratio = 0.5 → invalid (must be >= 1.0 when > 0).
 	queryReq, err := mock_segcore.GenQueryRequestWithGlobalRefine(
-		ts.collection.GetCCollection(), ts.segIDs,
-		nq, topK, testCollectionID,
+		ts.Collection.GetCCollection(), ts.SegmentIDs,
+		nq, topK, executiontest.CollectionID,
 		0.5,
 		2.0,
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.collection, ts.manager, queryReq, 1)
+	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
 	err = task.Execute()
 	require.Error(t, err, "invalid search_topk_ratio must be rejected")
@@ -163,19 +164,19 @@ func TestSearchTaskGlobalRefineInvalidRefineRatio(t *testing.T) {
 		topK        int64 = 10
 	)
 
-	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{SkipSearchReq: true})
-	defer ts.cleanup()
+	ts := executiontest.NewSegments(t, numSegments, msgLength, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
 
 	// search_topk_ratio passes validation; refine_topk_ratio = 0.5 must be rejected.
 	queryReq, err := mock_segcore.GenQueryRequestWithGlobalRefine(
-		ts.collection.GetCCollection(), ts.segIDs,
-		nq, topK, testCollectionID,
+		ts.Collection.GetCCollection(), ts.SegmentIDs,
+		nq, topK, executiontest.CollectionID,
 		2.0,
 		0.5,
 	)
 	require.NoError(t, err)
 
-	task := NewSearchTask(context.Background(), ts.collection, ts.manager, queryReq, 1)
+	task := NewSearchTask(context.Background(), ts.Collection, ts.Manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
 	err = task.Execute()
 	require.Error(t, err, "invalid refine_topk_ratio must be rejected")
