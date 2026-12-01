@@ -125,6 +125,27 @@ func (s *importMetadataSuite) TestResourceAuthorization() {
 	checkProgress(jobs["import_b"], false)
 	checkList("import_b", 0)
 
+	checkMutations := func(jobID int64, httpStatus int, wantErr error) {
+		for _, action := range []string{"commit", "abort"} {
+			body := fmt.Sprintf(`{"jobId":"%d"}`, jobID)
+			url := fmt.Sprintf("http://localhost:%d/v2/vectordb/jobs/import/%s", paramtable.ProxyExternalPort, action)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+			s.Require().NoError(err)
+			req.Header.Set("Content-Type", "application/json")
+			req.SetBasicAuth("import_reader", "import_password")
+			resp, err := http.DefaultClient.Do(req)
+			s.Require().NoError(err)
+			var result struct {
+				Code int32 `json:"code"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&result)
+			resp.Body.Close()
+			s.Require().NoError(err)
+			s.Equal(httpStatus, resp.StatusCode, action)
+			s.Equal(merr.Code(wantErr), result.Code, action)
+		}
+	}
+
 	// A newly created collection with the same name cannot own the old job.
 	mustStatus(client.DropCollection(root, &milvuspb.DropCollectionRequest{DbName: "import_b", CollectionName: "records"}))
 	schema, err := proto.Marshal(integration.ConstructSchema("records", dim, true))
@@ -133,6 +154,7 @@ func (s *importMetadataSuite) TestResourceAuthorization() {
 	grant("import_b", milvuspb.OperatePrivilegeType_Grant)
 	checkProgress(jobs["import_b"], false)
 	checkList("import_b", 0)
+	checkMutations(jobs["import_b"], http.StatusForbidden, merr.ErrPrivilegeNotPermitted)
 
 	// A retained job is readable with instance-wide Import. Revoke the
 	// actual V2 group grant to ensure that access follows the current policy.
@@ -148,26 +170,7 @@ func (s *importMetadataSuite) TestResourceAuthorization() {
 	mustStatus(client.OperatePrivilegeV2(root, globalRW))
 	checkProgress(jobs["import_b"], true)
 	checkProgress(123456789, false)
-	// The same global grant permits reading the old job but requires a live
-	// collection for either REST mutation, even after same-name recreation.
-	for _, action := range []string{"commit", "abort"} {
-		body := fmt.Sprintf(`{"jobId":"%d"}`, jobs["import_b"])
-		url := fmt.Sprintf("http://localhost:%d/v2/vectordb/jobs/import/%s", paramtable.ProxyExternalPort, action)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
-		s.Require().NoError(err)
-		req.Header.Set("Content-Type", "application/json")
-		req.SetBasicAuth("import_reader", "import_password")
-		resp, err := http.DefaultClient.Do(req)
-		s.Require().NoError(err)
-		var result struct {
-			Code int32 `json:"code"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&result)
-		resp.Body.Close()
-		s.Require().NoError(err)
-		s.Equal(http.StatusForbidden, resp.StatusCode, action)
-		s.Equal(merr.Code(merr.ErrPrivilegeNotPermitted), result.Code, action)
-	}
+	checkMutations(jobs["import_b"], http.StatusOK, merr.ErrImportFailed)
 	globalRW.Type = milvuspb.OperatePrivilegeType_Revoke
 	mustStatus(client.OperatePrivilegeV2(root, globalRW))
 	checkProgress(jobs["import_b"], false)

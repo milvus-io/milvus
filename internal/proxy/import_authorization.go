@@ -70,25 +70,18 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 
 // authorizedImportJobResource returns the current collection after checking Import.
 // A nil resource with no error means the target disappeared and this caller
-// has instance-wide access to the retained snapshot.
+// has instance-wide Import privileges on the retained job.
 func (node *Proxy) authorizedImportJobResource(ctx context.Context, collectionID int64) (*importResource, error) {
-	subject, err := getCurrentUserRBACSubject(ctx)
+	subject, err := importSubject(ctx)
 	if err != nil {
 		return nil, err
 	}
-	global := subject.bypass
-	if !global {
-		global, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
-		if err != nil {
-			return nil, err
-		}
-	}
 	resource, err := node.resolveImportResource(ctx, collectionID)
-	if err == nil && !global {
+	if err == nil {
 		err = node.authorizeImportResource(ctx, collectionID, resource, subject)
 	}
 	if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
-		if global {
+		if subject.bypass {
 			return nil, nil
 		}
 		return nil, importPrivilegeDenied()
@@ -107,27 +100,23 @@ func (node *Proxy) authorizeImportMutation(ctx context.Context, jobID int64) err
 	if err := merr.CheckRPCCall(snapshot, err); err != nil {
 		return err
 	}
-	resource, err := node.authorizedImportJobResource(ctx, snapshot.GetCollectionId())
-	if err != nil {
-		return err
-	}
-	if resource == nil {
-		return importPrivilegeDenied()
-	}
-	return nil
+	_, err = node.authorizedImportJobResource(ctx, snapshot.GetCollectionId())
+	return err
 }
 
 func importSubject(ctx context.Context) (rbacSubject, error) {
 	if authorizationDisabled() {
 		return rbacSubject{bypass: true}, nil
 	}
-	return getCurrentUserRBACSubject(ctx)
+	subject, err := getCurrentUserRBACSubject(ctx)
+	if err != nil || subject.bypass {
+		return subject, err
+	}
+	subject.bypass, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
+	return subject, err
 }
 
 func (r *importResource) authorize(subject rbacSubject) error {
-	if subject.bypass {
-		return nil
-	}
 	// The name is already canonical. Resolving it as an alias again through
 	// a potentially stale cache could change the resource being authorized.
 	for _, role := range subject.roleNames {
@@ -143,11 +132,11 @@ func (r *importResource) authorize(subject rbacSubject) error {
 }
 
 func (node *Proxy) authorizeImportResource(ctx context.Context, collectionID int64, resource *importResource, subject rbacSubject) error {
-	if err := resource.authorize(subject); err != nil {
-		return err
-	}
 	if subject.bypass {
 		return nil
+	}
+	if err := resource.authorize(subject); err != nil {
+		return err
 	}
 	if !resource.revisionKnown {
 		// Current coordinators explicitly encode even a legacy stored zero as
