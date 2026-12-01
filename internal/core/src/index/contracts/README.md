@@ -280,7 +280,7 @@ Reader `Count()`. No scalar index version or new file format is required solely 
   write side is responsible for serializing append/commit or satisfying the family's concurrency
   protocol; query correctness depends only on published records and coverage, not on a concrete
   family's commit cadence.
-- Each published record retains one Index version and atomically fixes `Reader::Count()`,
+- Each published record retains one Index version and atomically fixes its full count,
   `CoveredRowEnd()`, the validity/offset mapping, and the lifetimes of its dependencies. `const`
   does not by itself guarantee that the underlying engine is immutable or that Add/Search are safe
   to run concurrently.
@@ -290,6 +290,13 @@ Reader `Count()`. No scalar index version or new file format is required solely 
   pin can be copied or moved and is empty after being moved from. Reader references and
   query-interface pointers must not outlive the pin. The owner must still be protected while the pin
   is acquired; once acquired, the pin can live independently.
+- `PinSnapshot(op_ctx, query_row_end)` optionally supplies the query's completed row-prefix
+  bound through `IIndex::CreateReaderForRows`. A supporting row-domain family can return a
+  shorter reader (`Count=min(published_count, query_row_end)`); `CoveredRowEnd` still reports
+  the full publication coverage. Existing families use the default factory and retain their
+  existing consumer-side clipping. Scalar Expr forwards `active_count` through Segment
+  and GrowingIndexSet; it does not branch on the backend. This bound describes visibility,
+  not an index layout.
 - Coverage is monotonically non-decreasing and cannot cross a hole in row numbers. A failure while
   constructing, allocating, or validating a publication must not replace the current record; the old
   record is released outside the publication lock, and existing pins keep their reader and

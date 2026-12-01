@@ -4740,32 +4740,34 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
-	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
-	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
-	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
-	ChunkRows                          ParamItem `refreshable:"false"`
-	FmindexCostRatio                   ParamItem `refreshable:"false"`
-	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
-	MutableScalarIndexEnabled          ParamItem `refreshable:"false"`
-	MutableScalarIndexFormat           ParamItem `refreshable:"false"`
-	InterimIndexNlist                  ParamItem `refreshable:"false"`
-	InterimIndexNProbe                 ParamItem `refreshable:"false"`
-	InterimIndexSubDim                 ParamItem `refreshable:"false"`
-	InterimIndexRefineRatio            ParamItem `refreshable:"false"`
-	InterimIndexBuildRatio             ParamItem `refreshable:"false"`
-	InterimIndexRefineQuantType        ParamItem `refreshable:"false"`
-	InterimIndexRefineWithQuant        ParamItem `refreshable:"false"`
-	DenseVectorInterminIndexType       ParamItem `refreshable:"false"`
-	InterimIndexSparseIPAlgo           ParamItem `refreshable:"false"`
-	InterimIndexSparseBM25Algo         ParamItem `refreshable:"false"`
-	InterimIndexMemExpandRate          ParamItem `refreshable:"false"`
-	InterimIndexBuildParallelRate      ParamItem `refreshable:"false"`
-	InterimIndexGrowingBuildThreadRate ParamItem `refreshable:"true"`
-	InterimIndexTargetIndexVersion     ParamItem `refreshable:"false"`
-	MultipleChunkedEnable              ParamItem `refreshable:"false"` // Deprecated
-	EnableGeometryCache                ParamItem `refreshable:"false"`
-	EnableGISSplitFusion               ParamItem `refreshable:"false"`
-	ScanCursorOwnsPin                  ParamItem `refreshable:"false"`
+	KnowhereFetchThreadPoolSize              ParamItem `refreshable:"true"`
+	KnowhereThreadPoolSize                   ParamItem `refreshable:"true"`
+	SearchFanoutPoolSizeRatio                ParamItem `refreshable:"true"`
+	ChunkRows                                ParamItem `refreshable:"false"`
+	FmindexCostRatio                         ParamItem `refreshable:"false"`
+	EnableInterminSegmentIndex               ParamItem `refreshable:"false"`
+	MutableScalarIndexEnabled                ParamItem `refreshable:"false"`
+	MutableScalarIndexBackend                ParamItem `refreshable:"false"`
+	MutableScalarIndexFormat                 ParamItem `refreshable:"false"`
+	MutableScalarIndexSortedArrayRebuildRows ParamItem `refreshable:"false"`
+	InterimIndexNlist                        ParamItem `refreshable:"false"`
+	InterimIndexNProbe                       ParamItem `refreshable:"false"`
+	InterimIndexSubDim                       ParamItem `refreshable:"false"`
+	InterimIndexRefineRatio                  ParamItem `refreshable:"false"`
+	InterimIndexBuildRatio                   ParamItem `refreshable:"false"`
+	InterimIndexRefineQuantType              ParamItem `refreshable:"false"`
+	InterimIndexRefineWithQuant              ParamItem `refreshable:"false"`
+	DenseVectorInterminIndexType             ParamItem `refreshable:"false"`
+	InterimIndexSparseIPAlgo                 ParamItem `refreshable:"false"`
+	InterimIndexSparseBM25Algo               ParamItem `refreshable:"false"`
+	InterimIndexMemExpandRate                ParamItem `refreshable:"false"`
+	InterimIndexBuildParallelRate            ParamItem `refreshable:"false"`
+	InterimIndexGrowingBuildThreadRate       ParamItem `refreshable:"true"`
+	InterimIndexTargetIndexVersion           ParamItem `refreshable:"false"`
+	MultipleChunkedEnable                    ParamItem `refreshable:"false"` // Deprecated
+	EnableGeometryCache                      ParamItem `refreshable:"false"`
+	EnableGISSplitFusion                     ParamItem `refreshable:"false"`
+	ScanCursorOwnsPin                        ParamItem `refreshable:"false"`
 
 	TieredWarmupScalarField         ParamItem `refreshable:"true"`
 	TieredWarmupScalarIndex         ParamItem `refreshable:"true"`
@@ -5534,6 +5536,18 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Doc: "Enable the experimental append-only scalar index on Growing segments. Captured at segment creation; VARCHAR fields with text match retain their existing index.",
 	}
 	p.MutableScalarIndexEnabled.Init(base.mgr)
+	p.MutableScalarIndexBackend = ParamItem{
+		Key:     "queryNode.segcore.mutableScalarIndex.backend",
+		Version: "3.0.0", DefaultValue: "btree", Export: true,
+		Doc: "Growing scalar backend: btree or sorted_array. SortedArray supports heap-backed non-PK INT64 only; other fields retain specialized owners or raw evaluation. Requires restart.",
+	}
+	p.MutableScalarIndexBackend.Init(base.mgr)
+	p.MutableScalarIndexSortedArrayRebuildRows = ParamItem{
+		Key:     "queryNode.segcore.mutableScalarIndex.sortedArrayRebuildRows",
+		Version: "3.0.0", DefaultValue: "10000", Export: true,
+		Doc: "SortedArray full-prefix rebuild threshold in newly appended rows, in [1, 4294967295]. Experimental starting value; requires restart.",
+	}
+	p.MutableScalarIndexSortedArrayRebuildRows.Init(base.mgr)
 	p.MutableScalarIndexFormat = ParamItem{
 		Key:     "queryNode.segcore.mutableScalarIndex.format",
 		Version: "3.0.0", DefaultValue: "posting", Export: true,

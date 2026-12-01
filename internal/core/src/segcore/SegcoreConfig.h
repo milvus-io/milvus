@@ -22,6 +22,8 @@
 
 namespace milvus::segcore {
 
+enum class MutableScalarIndexBackend { BTree, SortedArray };
+
 class SegcoreConfig {
  public:
     static SegcoreConfig&
@@ -90,6 +92,29 @@ class SegcoreConfig {
     bool
     get_mutable_scalar_index_single() const {
         return mutable_scalar_index_single_;
+    }
+
+    void
+    set_mutable_scalar_index_backend(MutableScalarIndexBackend backend,
+                                     int64_t rebuild_rows) {
+        if ((backend != MutableScalarIndexBackend::BTree &&
+             backend != MutableScalarIndexBackend::SortedArray) ||
+            rebuild_rows <= 0 || rebuild_rows > UINT32_MAX) {
+            ThrowInfo(ConfigInvalid,
+                      "invalid mutable scalar backend or rebuild row count");
+        }
+        mutable_scalar_index_backend_ = backend;
+        sorted_array_rebuild_rows_ = rebuild_rows;
+    }
+
+    MutableScalarIndexBackend
+    get_mutable_scalar_index_backend() const {
+        return mutable_scalar_index_backend_;
+    }
+
+    int64_t
+    get_sorted_array_rebuild_rows() const {
+        return sorted_array_rebuild_rows_;
     }
 
     int32_t
@@ -376,6 +401,9 @@ class SegcoreConfig {
     inline static bool enable_interim_segment_index_ = false;
     inline static bool enable_mutable_scalar_index_ = false;
     inline static bool mutable_scalar_index_single_ = false;
+    inline static MutableScalarIndexBackend mutable_scalar_index_backend_ =
+        MutableScalarIndexBackend::BTree;
+    inline static int64_t sorted_array_rebuild_rows_ = 10000;
     inline static int32_t interim_index_target_version_ = -1;
     inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;

@@ -46,6 +46,10 @@ class ScopedSegcoreConfigRestore {
           nprobe_(config.get_nprobe()),
           enable_interim_segment_index_(
               config.get_enable_interim_segment_index()),
+          mutable_scalar_enabled_(config.get_enable_mutable_scalar_index()),
+          mutable_scalar_single_(config.get_mutable_scalar_index_single()),
+          mutable_scalar_backend_(config.get_mutable_scalar_index_backend()),
+          sorted_array_rebuild_rows_(config.get_sorted_array_rebuild_rows()),
           interim_index_target_version_(
               config.get_interim_index_target_version()),
           storage_v3_enabled_(config.get_storage_v3_enabled()),
@@ -65,6 +69,10 @@ class ScopedSegcoreConfigRestore {
     }
 
     ~ScopedSegcoreConfigRestore() {
+        config_.set_mutable_scalar_index(mutable_scalar_enabled_,
+                                         mutable_scalar_single_);
+        config_.set_mutable_scalar_index_backend(mutable_scalar_backend_,
+                                                 sorted_array_rebuild_rows_);
         config_.set_chunk_rows(chunk_rows_);
         config_.set_nlist(nlist_);
         config_.set_nprobe(nprobe_);
@@ -94,6 +102,10 @@ class ScopedSegcoreConfigRestore {
     int64_t nlist_;
     int64_t nprobe_;
     bool enable_interim_segment_index_;
+    bool mutable_scalar_enabled_;
+    bool mutable_scalar_single_;
+    MutableScalarIndexBackend mutable_scalar_backend_;
+    int64_t sorted_array_rebuild_rows_;
     int32_t interim_index_target_version_;
     bool storage_v3_enabled_;
     bool enable_growing_source_flush_;

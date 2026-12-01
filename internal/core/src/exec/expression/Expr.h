@@ -2596,12 +2596,12 @@ class SegmentExpr : public Expr {
         }
         TargetBitmap unused(elem_count, true);
         auto mark_nulls = []<FilterType filter_type = FilterType::sequential>(
-            const ElementValidityOnly* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res) {
+                              const ElementValidityOnly* data,
+                              ValidityView valid_data,
+                              const int32_t* offsets,
+                              const int size,
+                              TargetBitmapView res,
+                              TargetBitmapView valid_res) {
             if (data == nullptr || !valid_data) {
                 return;
             }
@@ -3918,7 +3918,8 @@ class SegmentExpr : public Expr {
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
-            growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
+            growing_index_pin_ =
+                segment_->PinGrowingIndex(op_ctx_, field_id_, active_count_);
             if (!growing_index_pin_) {
                 ClearSelectedIndex();
                 exec_path_ = ExprExecPath::RawData;

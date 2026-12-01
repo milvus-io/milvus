@@ -30,6 +30,7 @@
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
 #include "index/growing/MutableScalarGrowingIndex.h"
+#include "index/growing/SortedArrayGrowingIndex.h"
 #include "index/growing/RTreeGrowingSpatialIndex.h"
 #include "index/growing/TantivyGrowingTextIndex.h"
 #include "knowhere/comp/index_param.h"
@@ -299,9 +300,42 @@ GrowingIndexSet::StageAppender(const Schema& schema,
         scalar_type == DataType::VARCHAR;
     // Primary-key lookup already has its own growing PK-to-offsets mapping.
     // Do not build a second value directory for that field.
+    const auto primary_field = schema.get_primary_field_id();
     if (field_id.get() >= START_USER_FIELDID &&
-        schema.get_primary_field_id() != field_id && mutable_scalar &&
-        segcore_config.get_enable_mutable_scalar_index()) {
+        (!primary_field || primary_field->get() != field_id.get()) &&
+        mutable_scalar && segcore_config.get_enable_mutable_scalar_index()) {
+        if (segcore_config.get_mutable_scalar_index_backend() ==
+            MutableScalarIndexBackend::SortedArray) {
+            if (scalar_type != DataType::INT64) {
+                return std::nullopt;
+            }
+            const auto* raw =
+                dynamic_cast<const ConcurrentVector<int64_t>*>(field_raw_data);
+            AssertInfo(raw != nullptr,
+                       "sorted scalar index requires INT64 raw storage");
+            // UnRegister can retire mmap blocks before the last reader pin.
+            // Keep raw evaluation until that lifetime supports borrowed tails.
+            if (raw->is_mmap()) {
+                return std::nullopt;
+            }
+            const auto rebuild_rows =
+                segcore_config.get_sorted_array_rebuild_rows();
+            auto owner = index::CreateSortedArrayGrowingIndex(
+                MakeGrowingScalarSource(field_raw_data),
+                {static_cast<size_t>(rebuild_rows),
+                 segment_id,
+                 field_id.get()});
+            LOG_INFO(
+                "growing mutable scalar index created: segment={}, field={}, "
+                "backend=sorted_array, type=INT64, rebuild_rows={}",
+                segment_id,
+                field_id.get(),
+                rebuild_rows);
+            return Appender(field_id,
+                            index::ReaderCaps{.predicate = true},
+                            std::move(owner),
+                            true);
+        }
         const bool single = segcore_config.get_mutable_scalar_index_single();
         auto owner = index::CreateMutableScalarGrowingIndex(
             scalar_type,

@@ -33,6 +33,7 @@
 #include "common/Types.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/ReaderCaps.h"
+#include "index/growing/GrowingScalarSource.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/indexing/FieldIndexCapability.h"
 
@@ -52,6 +53,10 @@ ResolveGrowingBuildThreadNum(const SegcoreConfig& segcore_config);
 class InsertRecordGrowing;
 class VectorBase;
 
+// Retains the append-only, heap-backed INT64 column without copying its raw payload.
+std::shared_ptr<const index::GrowingScalarSource>
+MakeGrowingScalarSource(const VectorBase* raw);
+
 class GrowingIndexSet {
  public:
     struct Appender {
@@ -62,8 +67,8 @@ class GrowingIndexSet {
 
         index::ReaderCaps caps;
         std::unique_ptr<index::IGrowingIndex> owner;
-        // SCANN_DVR refines through the growing column; other connected
-        // families can release the column after a covering reader owns raw.
+        // Source-backed owners (SCANN_DVR and SortedArray) borrow the growing
+        // column; owning vector readers may allow raw release after coverage.
         bool source_backed{false};
         FieldIndexCapability capability;
     };
@@ -154,14 +159,16 @@ class GrowingIndexSet {
     // publication for deferred publishers. Synchronous vector owners only
     // check published failure state before pinning the available record.
     index::GrowingIndexSnapshotPin
-    PinSnapshot(milvus::OpContext* op_ctx, FieldId field_id) const {
+    PinSnapshot(milvus::OpContext* op_ctx,
+                FieldId field_id,
+                std::optional<int64_t> query_row_end = std::nullopt) const {
         std::shared_lock lock(mutex_);
         auto it = appenders_.find(field_id);
         if (it == appenders_.end() || !it->second.owner) {
             return {};
         }
         it->second.owner->CommitIfNeeded();
-        return it->second.owner->PinSnapshot(op_ctx);
+        return it->second.owner->PinSnapshot(op_ctx, query_row_end);
     }
 
     FieldIndexCapability

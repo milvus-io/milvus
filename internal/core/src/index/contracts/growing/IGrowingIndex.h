@@ -39,7 +39,8 @@ class GrowingIndexSnapshotPin {
  public:
     GrowingIndexSnapshotPin() = default;
 
-    explicit operator bool() const noexcept {
+    explicit
+    operator bool() const noexcept {
         return snapshot_ != nullptr;
     }
 
@@ -70,10 +71,14 @@ class GrowingIndexSnapshotPin {
     };
 
     GrowingIndexSnapshotPin(std::shared_ptr<const Snapshot> snapshot,
-                            milvus::OpContext* op_ctx)
+                            milvus::OpContext* op_ctx,
+                            std::optional<int64_t> query_row_end)
         : snapshot_(std::move(snapshot)),
-          reader_(snapshot_ ? snapshot_->index->CreateReader(op_ctx)
-                            : nullptr) {
+          reader_(snapshot_
+                      ? (query_row_end ? snapshot_->index->CreateReaderForRows(
+                                             op_ctx, *query_row_end)
+                                       : snapshot_->index->CreateReader(op_ctx))
+                      : nullptr) {
     }
 
     // Copies of this pin share its request reader; separate pins create their
@@ -114,13 +119,17 @@ class IGrowingIndex {
     // Pin a published version and create a request reader without index I/O.
     // op_ctx is borrowed until this pin and all its copies are released.
     GrowingIndexSnapshotPin
-    PinSnapshot(milvus::OpContext* op_ctx = nullptr) const {
+    PinSnapshot(milvus::OpContext* op_ctx = nullptr,
+                std::optional<int64_t> query_row_end = std::nullopt) const {
+        AssertInfo(!query_row_end || *query_row_end >= 0,
+                   "growing query row bound must be nonnegative");
         std::shared_ptr<const GrowingIndexSnapshotPin::Snapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(snapshot_mutex_);
             snapshot = snapshot_;
         }
-        return GrowingIndexSnapshotPin(std::move(snapshot), op_ctx);
+        return GrowingIndexSnapshotPin(
+            std::move(snapshot), op_ctx, query_row_end);
     }
 
     virtual DataType

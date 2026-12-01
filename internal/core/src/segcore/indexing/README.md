@@ -42,6 +42,14 @@ Sealed and growing indexes use different ownership and publication mechanisms:
 : Retains a published Index version and a request reader, together with the contiguous coverage
   bound `CoveredRowEnd`.
 
+`MakeGrowingScalarSource`
+: Adapts an existing flat INT64 `ConcurrentVector` into borrowed logical-row spans for the
+  SortedArray backend (heap-backed columns only). The source retains the chunk container; each visit retains a
+  `ChunkSnapshot` and splits at chunk boundaries. The caller supplies a completed row bound;
+  allocated capacity is not visibility. Published scalar rows must remain append-only:
+  clearing, rewriting or remapping the source while referenced is unsupported. This does not
+  introduce scalar raw-data GC or transfer raw-data ownership to the index.
+
 ## Loading code ownership
 
 `SealedIndexLoader` and `TextMatchIndexLoader` live in this directory. They prepare
@@ -129,7 +137,7 @@ flowchart TB
     reader --> execute["Reader::In / Range / Search"]
     execute --> storage["Concrete reader pins Storage or Engine"]
     storage --> result["bitmap / top-k / iterator"]
-    select --> growing["PinGrowingIndex(op_ctx, field)"]
+    select --> growing["PinGrowingIndex(op_ctx, field, query_row_end)"]
     growing --> snapshot["Index version + request reader + CoveredRowEnd"]
     snapshot --> execute
     select -->|no usable entry| fallback["column scan / brute force"]
@@ -146,6 +154,20 @@ storage, and creating another reader does not duplicate that storage.
 `GrowingIndexSet` solely holds the writable `IGrowingIndex`. The owner can keep accepting appends and
 publish snapshots with higher coverage; an older pin keeps the record it obtained, including the
 reader dependencies, Count, validity/offset mapping, and the coverage bound.
+
+Scalar Expr passes its existing `active_count` through `PinGrowingIndex` and
+`GrowingIndexSet::PinSnapshot` to the owner's optional query-row bound. SortedArray
+uses it to bound both the indexed prefix and borrowed raw-tail scan internally;
+other families retain their existing reader factory and consumer-side clipping.
+No prefix/tail decision is made by Expr.
+
+`mutableScalarIndex.backend=sorted_array` selects only non-PK INT64 fields through
+`StageAppender`, including schema-reopen backfill. Its positive
+`sortedArrayRebuildRows` threshold controls synchronous full-prefix rebuilds.
+The default backend remains `btree`, with unchanged posting/single selection.
+Unsupported SortedArray fields retain specialized owners or raw evaluation. Mmap
+columns use raw evaluation: descriptor unregistration can retire their blocks before
+the last reader pin, so retaining the chunk container alone is insufficient.
 
 `CoveredRowEnd` denotes contiguous coverage of the Segment row range `[0, end)`:
 

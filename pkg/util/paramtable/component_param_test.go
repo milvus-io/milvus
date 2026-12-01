@@ -120,6 +120,24 @@ func TestDataNodeConcurrencyAndImportMemoryFallbacks(t *testing.T) {
 	}
 }
 
+func TestQueryNodeMutableScalarIndexSettings(t *testing.T) {
+	t.Setenv("LOCAL_STORAGE_SIZE", "1")
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	assert.False(t, cfg.MutableScalarIndexEnabled.GetAsBool())
+	assert.Equal(t, "btree", cfg.MutableScalarIndexBackend.GetValue())
+	assert.Equal(t, "posting", cfg.MutableScalarIndexFormat.GetValue())
+	assert.Equal(t, int64(10000), cfg.MutableScalarIndexSortedArrayRebuildRows.GetAsInt64())
+	require.NoError(t, params.Save(cfg.MutableScalarIndexBackend.Key, "sorted_array"))
+	require.NoError(t, params.Save(cfg.MutableScalarIndexSortedArrayRebuildRows.Key, "32"))
+	assert.Equal(t, "sorted_array", cfg.MutableScalarIndexBackend.GetValue())
+	assert.Equal(t, int64(32), cfg.MutableScalarIndexSortedArrayRebuildRows.GetAsInt64())
+	assert.Equal(t, "posting", cfg.MutableScalarIndexFormat.GetValue())
+}
+
 func TestQueryNodeSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))

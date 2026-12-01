@@ -76,6 +76,30 @@ SegcoreSetMutableScalarIndex(bool enabled, bool single) {
 }
 
 extern "C" CStatus
+SegcoreSetMutableScalarIndexBackend(int32_t backend, int64_t rebuild_rows) {
+    try {
+        MutableScalarIndexBackend selected;
+        switch (backend) {
+            case CMutableScalarBTree:
+                selected = MutableScalarIndexBackend::BTree;
+                break;
+            case CMutableScalarSortedArray:
+                selected = MutableScalarIndexBackend::SortedArray;
+                break;
+            default:
+                ThrowInfo(ConfigInvalid,
+                          "unknown mutable scalar backend {}",
+                          static_cast<int>(backend));
+        }
+        SegcoreConfig::default_config().set_mutable_scalar_index_backend(
+            selected, rebuild_rows);
+        return SuccessCStatus();
+    } catch (const std::exception& e) {
+        return FailureCStatus(&e);
+    }
+}
+
+extern "C" CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version) {
     try {
         const int64_t current_version =

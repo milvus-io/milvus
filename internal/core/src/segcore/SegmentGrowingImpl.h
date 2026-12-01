@@ -534,9 +534,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext* op_ctx,
-                    FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(op_ctx, field_id);
+    PinGrowingIndex(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        std::optional<int64_t> query_row_end = std::nullopt) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id, query_row_end);
     }
 
     bool

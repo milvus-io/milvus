@@ -68,7 +68,7 @@ Do not add a second index manager or per-posting MVCC timestamps.
 `queryNode.segcore.mutableScalarIndex.format` selects `posting` (default) or `single`
 at startup. Invalid values fail initialization. Both formats use the same image,
 reader interfaces, fixed-prefix publication, NULL bitmap, accounting counter and
-range/complement selection. The enable switch and field exclusions still apply.
+single-pass range traversal. The enable switch and field exclusions still apply.
 
 - `posting` retains one owned value key and a stable Posting per distinct value.
 - `single` uses `absl::btree_map<(value, uint32 row_offset), empty payload>`; offset
@@ -83,6 +83,43 @@ range/complement selection. The enable switch and field exclusions still apply.
   segment, no Sealed segment, expression cache off, warmup, one query thread, IN and
   10%/90% ranges. Base/raw, posting and single use identical data and resources.
   This POC does not introduce an adaptive grouping policy or claim a concurrency gain.
+
+## Optional SortedArray backend
+
+The same startup-only configuration can select an INT64 SortedArray owner:
+
+```yaml
+mutableScalarIndex:
+  enabled: true
+  backend: sorted_array          # default: btree
+  format: posting                # B-tree only; ignored by SortedArray
+  sortedArrayRebuildRows: 10000   # positive uint32 row count; experimental
+```
+
+- Only heap-backed non-PK INT64 fields use SortedArray. Growing mmap columns keep
+  raw evaluation because descriptor unregistration can retire blocks before the last
+  reader pin is released. Other scalar types also keep raw evaluation;
+  specialized text, spatial, and vector owners retain their existing selection rules.
+  The B-tree default and its posting/single implementations are unchanged.
+- Existing Initialize and staged schema-reopen paths create the owner through
+  `GrowingIndexSet::StageAppender`, then feed contiguous raw-ready ranges through
+  `IAppendable<ScalarBatch<int64_t>>`. SortedArray borrows the retained scalar column.
+- After at least `sortedArrayRebuildRows` new rows, append synchronously rebuilds
+  an immutable full-prefix array of `(value, uint32 offset)`. Flush forces a build.
+  Readers already in flight retain their old generation; acquiring a reader does
+  not wait for an in-progress rebuild. This initial threshold is not a production
+  recommendation and rebuilding still adds insert-path work.
+- Expr supplies its existing query-visible row end `Q = get_active_count(Q_TS)`
+  through Segment / GrowingIndexSet / IGrowingIndex to the reader factory. It uses
+  the existing scalar predicate and NULL interfaces without a SortedArray branch.
+  If `S` is the pinned generation's sorted end, the reader emits matching sorted
+  offsets below `min(S, Q)` and scans existing raw rows `[S, Q)` only when `Q > S`.
+  It merges both into the usual result bitmap. Old snapshots with `Q < S` filter
+  by original row offset and do not need an all-raw fallback.
+- Result and validity have the bounded reader length; publication coverage retains
+  its separate meaning. Existing delete/TTL filtering and explicit-offset handling
+  remain in the execution framework. No raw-value reader or raw-column release is
+  introduced. No duplicated raw-tail array, persistence format, or query timer is added.
 
 ## Synchronization
 
@@ -115,31 +152,19 @@ range/complement selection. The enable switch and field exclusions still apply.
 - Index execution waits on the required locks. No lock-contention-triggered raw scan fallback
   is introduced. The existing nonblocking publication check on reader pin is unchanged.
 
-## Range complement execution
+## Range execution
 
-- Adapt the existing BitmapIndex `UnionKeyRange` rule: either set matching non-NULL offsets
-  in an empty result, or start with the pinned validity bitmap and clear excluded offsets.
-  Single-bound and interval ranges estimate the cheaper side. Equality/IN
-  and literal prefix retain their existing positive paths; NOT IN/inequality retain inversion.
-- Do not rebuild the sealed index's static `range_prefix` table on append. Query-local cursors
-  enumerate the inside and the two outside ranges, advancing the side with the smaller count
-  accumulated so far. Once a complete side's estimate is no larger than the other's accumulated
-  estimate, counting stops. Counting reuses the atomic completed count with a relaxed load,
-  without registering a Posting reader or accessing its offsets.
-- Counts are cost hints: they may lag an append or include rows newer than the pinned prefix.
-  They never authorize access to offsets or determine result visibility. An inaccurate estimate
-  may choose a more expensive direction; both directions remain correct. The chosen cursor(s)
-  rewind for emission using the same owned upper-key bound. Emit registers an active Posting reader
-  and checks the pinned row boundary, including when new keys appear between the two passes.
-- Set and clear emission are separate compile-time specializations using the existing bitmap
-  `set`/`reset` operations. The selected direction is fixed outside the Posting loop; query
-  semantics, NULL handling, admission, and prefix checks are identical for both. Per-word grouping is deferred
-  until its benefit is measured for sparse as well as clustered offsets.
-- Memory stays bounded to three small cursor buffers; no per-key prefix statistics or bitmap
-  cache is added. The query-local probing policy is an implementation choice to validate,
-  not a claimed industry standard or measured speedup. Near-balanced ranges can count both
-  sides before emission; old snapshots may encounter many keys with no visible offsets even
-  though their latest count hints are nonzero.
+- Single-bound and interval ranges reuse the existing positive `ScanRange` path:
+  locate the lower boundary and emit matching non-NULL entries into an empty bitmap.
+  There is no inside/outside counting prepass, cursor rewind, or complement selection.
+- Both layouts use one bounded cursor buffer, copying at most 256 entries per tree-lock
+  interval. The owned upper-key bound, Posting reader admission, and pinned row-offset
+  visibility checks are unchanged. NULL rows never enter the value tree.
+- Equality/IN, literal prefix, and NOT IN/inequality retain their existing execution paths.
+  No append statistics, bitmap cache, lock policy, or storage-layout changes are introduced.
+- Broad ranges now emit the matching side even when the excluded side is smaller.
+  Removing the prepass reduces repeated traversal but does not guarantee a speedup for
+  broad ranges; the 10% and 90% cases must be measured separately.
 
 ## Publication and query bounds
 

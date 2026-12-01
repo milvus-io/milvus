@@ -32,6 +32,15 @@ SegcoreSetEnableInterminSegmentIndex(const bool);
 void
 SegcoreSetMutableScalarIndex(bool enabled, bool single);
 
+typedef enum CMutableScalarIndexBackend {
+    CMutableScalarBTree = 0,
+    CMutableScalarSortedArray = 1,
+} CMutableScalarIndexBackend;
+
+// Accept an integer at the C boundary so unknown codes can be rejected safely.
+CStatus
+SegcoreSetMutableScalarIndexBackend(int32_t backend, int64_t rebuild_rows);
+
 CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 

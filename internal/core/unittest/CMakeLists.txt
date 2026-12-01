@@ -80,6 +80,7 @@ set(MILVUS_TEST_FILES
         test_commit_timestamp.cpp
         test_schema_reopen.cpp
         test_growing_concurrent_reopen.cpp
+        test_sorted_array_growing.cpp
         test_segment_read_lease.cpp
         CipherPluginContextTest.cpp
         test_knowhere_status_mapping.cpp

@@ -80,3 +80,21 @@ target_link_libraries(bit_sliced_index_benchmark PRIVATE
         "${BSI_BENCHMARK_FMT_LIBRARY}")
 add_dependencies(bit_sliced_index_benchmark milvus_core)
 install(TARGETS bit_sliced_index_benchmark DESTINATION benchmark)
+
+# INT64 immutable SortedArray vs the production raw SIMD/bitmap kernels.
+# Keep this component benchmark independent of a running Milvus server.
+add_executable(growing_scalar_index_benchmark GrowingScalarIndexBenchmark.cpp)
+target_include_directories(growing_scalar_index_benchmark PRIVATE ${CMAKE_HOME_DIRECTORY}/src)
+target_link_libraries(growing_scalar_index_benchmark PRIVATE
+        "$<COMPILE_ONLY:milvus_core>"
+        "$<TARGET_FILE:milvus_core>"
+        "$<TARGET_FILE:milvus-storage>"
+        "$<TARGET_FILE:knowhere>"
+        "${BSI_BENCHMARK_MILVUS_COMMON_LIBRARY}"
+        gRPC::grpc++
+        Boost::filesystem
+        glog::glog
+        "${BSI_BENCHMARK_FOLLY_LIBRARY}"
+        "${BSI_BENCHMARK_FMT_LIBRARY}")
+add_dependencies(growing_scalar_index_benchmark milvus_core)
+install(TARGETS growing_scalar_index_benchmark DESTINATION benchmark)

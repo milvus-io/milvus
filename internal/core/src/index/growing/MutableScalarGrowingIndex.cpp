@@ -359,17 +359,6 @@ struct MutableScalarStorage {
         }
     }
 
-    size_t
-    EstimatedCount(Entry entry) const {
-        CheckHealthy();
-        if constexpr (Single) {
-            return 1;
-        } else {
-            // Advisory only; this never authorizes element access.
-            return entry->completed.load(std::memory_order_relaxed);
-        }
-    }
-
     template <bool Matched>
     void
     Emit(Entry entry, TargetBitmap& result, int64_t count) const {
@@ -507,37 +496,23 @@ class MutableScalarReader final
             return NotIn(1, &value);
         switch (op) {
             case CompareOp::GreaterThan:
-                return EvaluateRange(
+                return ScanRange(
                     [&](const auto& tree) { return tree.upper_bound(value); },
-                    [&](const auto& key) {
-                        return !ScalarLess<T>{}(value, key);
-                    },
-                    [](const auto& tree) { return tree.end(); },
                     [](const auto&) { return true; });
             case CompareOp::GreaterEqual:
-                return EvaluateRange(
+                return ScanRange(
                     [&](const auto& tree) { return tree.lower_bound(value); },
-                    [&](const auto& key) {
-                        return ScalarLess<T>{}(key, value);
-                    },
-                    [](const auto& tree) { return tree.end(); },
                     [](const auto&) { return true; });
             case CompareOp::LessThan:
-                return EvaluateRange(
-                    [](const auto& tree) { return tree.begin(); },
-                    [](const auto&) { return false; },
-                    [&](const auto& tree) { return tree.lower_bound(value); },
-                    [&](const auto& key) {
-                        return ScalarLess<T>{}(key, value);
-                    });
+                return ScanRange([](const auto& tree) { return tree.begin(); },
+                                 [&](const auto& key) {
+                                     return ScalarLess<T>{}(key, value);
+                                 });
             case CompareOp::LessEqual:
-                return EvaluateRange(
-                    [](const auto& tree) { return tree.begin(); },
-                    [](const auto&) { return false; },
-                    [&](const auto& tree) { return tree.upper_bound(value); },
-                    [&](const auto& key) {
-                        return !ScalarLess<T>{}(value, key);
-                    });
+                return ScanRange([](const auto& tree) { return tree.begin(); },
+                                 [&](const auto& key) {
+                                     return !ScalarLess<T>{}(value, key);
+                                 });
             default:
                 ThrowInfo(OpTypeInvalid,
                           "unsupported mutable scalar comparison");
@@ -549,16 +524,9 @@ class MutableScalarReader final
         if (hi < lo || (!(lo < hi) && (!lo_inc || !hi_inc))) {
             return TargetBitmap(count_, false);
         }
-        return EvaluateRange(
+        return ScanRange(
             [&](const auto& tree) {
                 return lo_inc ? tree.lower_bound(lo) : tree.upper_bound(lo);
-            },
-            [&](const auto& key) {
-                return lo_inc ? ScalarLess<T>{}(key, lo)
-                              : !ScalarLess<T>{}(lo, key);
-            },
-            [&](const auto& tree) {
-                return hi_inc ? tree.upper_bound(hi) : tree.lower_bound(hi);
             },
             [&](const auto& key) {
                 return hi_inc ? !ScalarLess<T>{}(hi, key)
@@ -663,13 +631,6 @@ class MutableScalarReader final
             return position_ < size_ ? &entries_[position_++] : nullptr;
         }
 
-        void
-        Reset() {
-            resume_.reset();
-            position_ = size_ = 0;
-            done_ = !last_key_.has_value();
-        }
-
      private:
         void
         Fill() {
@@ -713,8 +674,8 @@ class MutableScalarReader final
             storage_->template Emit<Matched>(*posting, result, count_);
     }
 
-    // Prefix matching retains the positive path. Ordinary ranges can choose
-    // the complement below, without changing the result or validity contract.
+    // Range and prefix queries emit matching entries in one pass. Do not
+    // enumerate either side first just to choose a complement direction.
     template <typename Seek, typename InRange>
     TargetBitmap
     ScanRange(Seek seek, InRange in_range) const {
@@ -727,79 +688,6 @@ class MutableScalarReader final
         return result;
     }
 
-    // Adapt BitmapIndexReader::UnionKeyRange's clear-the-smaller-side rule.
-    // Abseil has no maintained row ranks: probe atomic posting-count
-    // estimates on the side with the smaller accumulated count until one side
-    // finishes below the other's accumulated estimate. This avoids a mutable
-    // prefix table, a full-key prepass for selective ranges, or query-sized buffers.
-    // Estimates may include newer rows or lag an append; they choose only the
-    // execution direction. Emit still enforces the pinned prefix under lock.
-    template <typename SeekLower,
-              typename BeforeLower,
-              typename SeekUpper,
-              typename BeforeUpper>
-    TargetBitmap
-    EvaluateRange(SeekLower lower,
-                  BeforeLower before_lower,
-                  SeekUpper upper,
-                  BeforeUpper before_upper) const {
-        const auto last_key = LastKey();
-        const auto make_cursor = [&](auto seek, auto in_range) {
-            return MembershipCursor<decltype(seek), decltype(in_range)>(
-                *storage_, std::move(seek), std::move(in_range), last_key);
-        };
-        auto inside = make_cursor(lower, before_upper);
-        auto left = make_cursor([](const auto& tree) { return tree.begin(); },
-                                before_lower);
-        auto right = make_cursor(upper, [](const auto&) { return true; });
-        const auto next_outside = [&]() -> const Entry* {
-            if (const auto* posting = left.Next())
-                return posting;
-            return right.Next();
-        };
-
-        uint64_t inside_rows = 0, outside_rows = 0;
-        bool inside_done = false, outside_done = false;
-        bool prefer_inside = true;
-        bool complement = false;
-        for (;;) {
-            if (inside_done && inside_rows <= outside_rows)
-                break;
-            if (outside_done && outside_rows <= inside_rows) {
-                complement = true;
-                break;
-            }
-            if (!inside_done &&
-                (outside_done || inside_rows < outside_rows ||
-                 (inside_rows == outside_rows && prefer_inside))) {
-                prefer_inside = false;
-                if (const auto* posting = inside.Next())
-                    inside_rows += storage_->EstimatedCount(*posting);
-                else
-                    inside_done = true;
-            } else {
-                prefer_inside = true;
-                if (const auto* posting = next_outside())
-                    outside_rows += storage_->EstimatedCount(*posting);
-                else
-                    outside_done = true;
-            }
-        }
-
-        auto result =
-            complement ? validity_.ToBitmap() : TargetBitmap(count_, false);
-        if (complement) {
-            left.Reset();
-            right.Reset();
-            EmitCursor<false>(left, result);
-            EmitCursor<false>(right, result);
-        } else {
-            inside.Reset();
-            EmitCursor<true>(inside, result);
-        }
-        storage_->CheckHealthy();
-        return result;
-    }
     std::shared_ptr<MutableScalarStorage<T, Single>> storage_;
     const int64_t count_;
     const SharedValidityBitmap::Snapshot validity_;
