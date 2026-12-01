@@ -1842,6 +1842,17 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
         .embedding_offsets = std::span<const size_t>(offsets),
     };
     Persist(*std::move(*builder).Build(input));
+    // Check the writer separately: the loader also accepts the 3.0 sentinel.
+    auto persisted = Run(storage::V1RemoteSource::OpenAsync(
+        context_, paths_, Options(adapted.params, false)));
+    const auto bytes =
+        Run(persisted->ReadEntryAsync(EMPTY_EMB_LIST_OFFSETS_KEY));
+    namespace wire = ::milvus::index::detail;
+    ASSERT_EQ(bytes.size(),
+              wire::GetEmptyEmbeddingListPayloadSize(offsets.size()));
+    EXPECT_EQ(wire::DecodeEmptyEmbeddingListPayload(bytes.data(), bytes.size())
+                  .offsets,
+              std::vector<size_t>(offsets.begin(), offsets.end()));
     for (bool mmap : {false, true}) {
         auto options = Options(adapted.params, mmap);
         LoadResourceRequest base{};
