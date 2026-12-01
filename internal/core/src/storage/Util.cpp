@@ -546,7 +546,10 @@ AddOneBinaryToArrowBuilder(std::shared_ptr<arrow::ArrayBuilder> builder,
     auto binary_builder =
         std::dynamic_pointer_cast<arrow::BinaryBuilder>(builder);
     arrow::Status ast;
-    if (data == nullptr || length < 0) {
+    if (length == 0) {
+        // A valid sparse row with zero entries can have a null data pointer.
+        ast = binary_builder->AppendEmptyValue();
+    } else if (data == nullptr || length < 0) {
         ast = binary_builder->AppendNull();
     } else {
         ast = binary_builder->Append(data, length);

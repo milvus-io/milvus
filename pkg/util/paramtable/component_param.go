@@ -2922,6 +2922,7 @@ type proxyConfig struct {
 	HybridSearchGroupSizeFactor       ParamItem `refreshable:"true"`
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
+	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 	MaterializeEnabled                ParamItem `refreshable:"true"`
 
@@ -3680,6 +3681,20 @@ Disabled if the value is less or equal to 0.`,
 		Export:       false,
 	}
 	p.EnableLocalCollectionVisibility.Init(base.mgr)
+	p.MetaCacheFillTimeout = ParamItem{
+		Key:          "proxy.metaCacheFillTimeout",
+		Version:      "3.0.7",
+		DefaultValue: "60",
+		Doc:          "Maximum time in seconds for the RPCs of one Proxy metadata cache fill. A shorter caller deadline takes precedence.",
+		Formatter: func(v string) string {
+			if getAsDuration(v, time.Second) <= 0 {
+				return p.MetaCacheFillTimeout.DefaultValue
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.MetaCacheFillTimeout.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",
@@ -10058,6 +10073,8 @@ type streamingConfig struct {
 
 	// txn
 	TxnDefaultKeepaliveTimeout ParamItem `refreshable:"true"`
+	TxnTombstoneMaxCount       ParamItem `refreshable:"true"`
+	TxnTombstoneMaxLifetime    ParamItem `refreshable:"true"`
 
 	// write ahead buffer
 	WALWriteAheadBufferCapacity  ParamItem `refreshable:"true"`
@@ -10085,8 +10102,11 @@ type streamingConfig struct {
 	FlushL0MaxSize     ParamItem `refreshable:"true"`
 
 	// summary store retention
-	SummaryMaxBytesPerPChannel   ParamItem `refreshable:"true"`
-	SummaryCacheBytesPerPChannel ParamItem `refreshable:"false"`
+	SummaryMaxRetentionBytes        ParamItem `refreshable:"false"`
+	SummaryMaxRetentionDuration     ParamItem `refreshable:"false"`
+	SummaryGCIntervalDuration       ParamItem `refreshable:"false"`
+	SummaryOrphanGCIntervalDuration ParamItem `refreshable:"false"`
+	SummaryCacheBytesPerPChannel    ParamItem `refreshable:"false"`
 
 	// recovery configuration.
 	WALRecoveryPersistInterval           ParamItem `refreshable:"true"`
@@ -10429,6 +10449,22 @@ Zero disables this key-length bound; requests that carry no key are accepted at 
 		Export:       true,
 	}
 	p.TxnDefaultKeepaliveTimeout.Init(base.mgr)
+	p.TxnTombstoneMaxCount = ParamItem{
+		Key:          "streaming.txn.tombstoneMaxCount",
+		Version:      "3.0.0",
+		DefaultValue: "1024",
+		Doc:          "Maximum retained entries per WAL in each of the successful and expired transaction caches; zero disables retention.",
+		Export:       true,
+	}
+	p.TxnTombstoneMaxCount.Init(base.mgr)
+	p.TxnTombstoneMaxLifetime = ParamItem{
+		Key:          "streaming.txn.tombstoneMaxLifetime",
+		Version:      "3.0.0",
+		DefaultValue: "1m",
+		Doc:          "Maximum transaction result retention relative to WAL TimeTick; capacity eviction may shorten this window.",
+		Export:       true,
+	}
+	p.TxnTombstoneMaxLifetime.Init(base.mgr)
 
 	p.WALWriteAheadBufferCapacity = ParamItem{
 		Key:          "streaming.walWriteAheadBuffer.capacity",
@@ -10558,17 +10594,38 @@ If the binary size of l0 segment is greater than this size, it will be flushed.`
 	}
 	p.FlushL0MaxSize.Init(base.mgr)
 
-	p.SummaryMaxBytesPerPChannel = ParamItem{
-		Key:     "streaming.summary.maxBytesPerPChannel",
-		Version: "3.0.0",
-		Doc: `The soft budget of the retained WALSummary chunk objects per pchannel, 4GB by default.
-The summary store keeps the transform records of every vchannel so the L0 materializer can read them back;
-chunks are released by the retention GC when the budget is exceeded, but never below the per-vchannel
-materialization frontiers.`,
+	p.SummaryMaxRetentionBytes = ParamItem{
+		Key:          "streaming.summary.maxRetentionBytes",
+		Version:      "3.1.0",
 		DefaultValue: "4GB",
-		Export:       false,
+		Export:       true,
+		Doc:          "Retained WALSummary object capacity per PChannel. Regular GC runs only above this size and never removes a whole chunk if the remaining size would fall below it. Nonnegative integer with optional binary K/KB, M/MB or G/GB suffix. Zero disables only the capacity floor; invalid values prevent WAL opening. Applied when the WAL opens.",
 	}
-	p.SummaryMaxBytesPerPChannel.Init(base.mgr)
+	p.SummaryMaxRetentionBytes.Init(base.mgr)
+	p.SummaryMaxRetentionDuration = ParamItem{
+		Key:          "streaming.summary.maxRetentionDuration",
+		Version:      "3.1.0",
+		DefaultValue: "24h",
+		Export:       true,
+		Doc:          "Minimum age of Summary history for regular GC and of object modification time for orphan GC. DataView and idempotency recovery dependencies remain protected. Applied when the WAL opens.",
+	}
+	p.SummaryMaxRetentionDuration.Init(base.mgr)
+	p.SummaryGCIntervalDuration = ParamItem{
+		Key:          "streaming.summary.gcIntervalDuration",
+		Version:      "3.1.0",
+		DefaultValue: "10m",
+		Export:       true,
+		Doc:          "Regular WALSummary GC interval. Nonpositive values disable regular GC. Applied when the WAL opens.",
+	}
+	p.SummaryGCIntervalDuration.Init(base.mgr)
+	p.SummaryOrphanGCIntervalDuration = ParamItem{
+		Key:          "streaming.summary.orphanGCIntervalDuration",
+		Version:      "3.1.0",
+		DefaultValue: "24h",
+		Export:       true,
+		Doc:          "Orphan WALSummary chunk and obsolete manifest GC interval. Nonpositive values disable orphan GC. Applied when the WAL opens.",
+	}
+	p.SummaryOrphanGCIntervalDuration.Init(base.mgr)
 
 	p.SummaryCacheBytesPerPChannel = ParamItem{
 		Key:          "streaming.summary.cacheBytesPerPChannel",

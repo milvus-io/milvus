@@ -123,7 +123,9 @@ func runMain(args []string) int {
 		}
 	}
 
-	RunMilvus(args)
+	if err := runMilvus(args); err != nil {
+		return 1
+	}
 	return 0
 }
 
