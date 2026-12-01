@@ -113,11 +113,11 @@ LocalFileIOPool::Configure(const int worker_count) {
         if (effective_worker_count == 0) {
             retired_executor = std::move(executor_);
         } else if (executor_ == nullptr) {
-            auto new_executor = std::make_shared<Executor>(
-                effective_worker_count,
-                Executor::makeDefaultPriorityQueue(2),
+            auto new_executor = MakeLoadPriorityExecutor(
+                {static_cast<size_t>(effective_worker_count),
+                 static_cast<size_t>(effective_worker_count)},
                 std::make_shared<folly::NamedThreadFactory>("MILVUS_LF_IO_"));
-            executor_ = std::move(new_executor);
+            executor_ = std::shared_ptr<Executor>(std::move(new_executor));
         } else {
             executor_to_resize = executor_;
         }
@@ -155,6 +155,14 @@ LocalFileIOPool::Configure(const int worker_count) {
     permit_cv_.notify_all();
 
     LOG_INFO("Set local file I/O worker count to {}", effective_worker_count);
+}
+
+void
+LocalFileIOPool::SetSchedulingWeights(std::array<size_t, 3> weights) {
+    std::lock_guard lock(executor_mutex_);
+    if (executor_ != nullptr) {
+        SetLoadPriorityExecutorWeights(*executor_, weights);
+    }
 }
 
 folly::Executor::KeepAlive<>

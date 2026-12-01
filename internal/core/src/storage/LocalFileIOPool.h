@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <condition_variable>
@@ -79,6 +80,10 @@ class LocalFileIOPool {
     // Sets worker and write concurrency. Zero disables the executor and limit.
     void
     Configure(int worker_count);
+
+    // Updates scheduling weights only on an active executor, without creating it.
+    void
+    SetSchedulingWeights(std::array<size_t, 3> weights);
 
     // Returns an empty token when the dedicated executor is disabled.
     [[nodiscard]] folly::Executor::KeepAlive<>
