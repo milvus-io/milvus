@@ -769,6 +769,300 @@ func (s *ReadSuite) TestQuerySessionTs() {
 	s.Equal(uint64(2024), rs.SessionTs)
 }
 
+type wrappedSearchOption struct {
+	SearchOption
+}
+
+type cachedSearchOption struct {
+	req *milvuspb.SearchRequest
+}
+
+func (o *cachedSearchOption) Request() (*milvuspb.SearchRequest, error) {
+	return o.req, nil
+}
+
+type cachedQueryOption struct {
+	req *milvuspb.QueryRequest
+}
+
+func (o *cachedQueryOption) Request() (*milvuspb.QueryRequest, error) {
+	return o.req, nil
+}
+
+type cachedHybridSearchOption struct {
+	req *milvuspb.HybridSearchRequest
+}
+
+func (o *cachedHybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
+	return o.req, nil
+}
+
+func (s *ReadSuite) TestExplainResults() {
+	ctx := context.Background()
+
+	s.Run("search_multi_nq_zero_nq_and_custom_wrapper", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("summary", params[spExplain])
+			_, hasFormat := params[spExplainFormat]
+			s.False(hasFormat)
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "text",
+					Text:   "query (segments=2, rows_total=100)\n",
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 2,
+					TopK:       1,
+					Topks:      []int64{1, 1},
+					Scores:     []float32{0.9, 0.8},
+					Ids: &schemapb.IDs{
+						IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}},
+					},
+				},
+			}, nil
+		}).Once()
+
+		vec := entity.FloatVector(make([]float32, 128))
+		// Public SearchOption wrapper works cleanly and empty ExplainOption defaults to summary.
+		wrapped := wrappedSearchOption{SearchOption: NewSearchOption(collectionName, 1, []entity.Vector{vec, vec})}
+		rs, explainOut, err := s.client.SearchWithExplain(ctx, wrapped, ExplainOption{})
+		s.Require().NoError(err)
+		s.Len(rs, 2)
+		s.Require().NotNil(explainOut)
+		s.Equal(ExplainFormatText, explainOut.Format)
+		s.Equal("query (segments=2, rows_total=100)\n", explainOut.Text)
+
+		// nq == 0 response still delivers request-level ExplainResult.
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("detail", params[spExplain])
+			s.Equal("json", params[spExplainFormat])
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "json",
+					Text:   `{"level":"detail","segments":0,"rows_total":0}`,
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 0,
+					TopK:       0,
+				},
+			}, nil
+		}).Once()
+
+		zeroRs, zeroNqOut, err := s.client.SearchWithExplain(ctx, NewSearchOption(collectionName, 1, nil), ExplainOption{
+			Level:  ExplainDetail,
+			Format: ExplainFormatJSON,
+		})
+		s.Require().NoError(err)
+		s.Empty(zeroRs)
+		s.Require().NotNil(zeroNqOut)
+		s.Equal(ExplainFormatJSON, zeroNqOut.Format)
+		s.JSONEq(`{"level":"detail","segments":0,"rows_total":0}`, zeroNqOut.Text)
+	})
+
+	s.Run("hybrid_search_outer_rank_params_only", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, hsr *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+			rankParams := entity.KvPairsMap(hsr.GetRankParams())
+			s.Equal("detail", rankParams[spExplain])
+			s.Equal("json", rankParams[spExplainFormat])
+
+			subParams := entity.KvPairsMap(hsr.GetRequests()[0].GetSearchParams())
+			_, subHasExplain := subParams[spExplain]
+			_, subHasFormat := subParams[spExplainFormat]
+			s.False(subHasExplain)
+			s.False(subHasFormat)
+
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "json",
+					Text:   `{"level":"detail","segments":1}`,
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 1,
+					TopK:       1,
+					Topks:      []int64{1},
+					Scores:     []float32{0.5},
+					Ids: &schemapb.IDs{
+						IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}},
+					},
+				},
+			}, nil
+		}).Once()
+
+		vec := entity.FloatVector(make([]float32, 128))
+		opt := NewHybridSearchOption(collectionName, 1, NewAnnRequest("Vector", 1, vec))
+		rs, hybridOut, err := s.client.HybridSearchWithExplain(ctx, opt, ExplainOption{
+			Level:  ExplainDetail,
+			Format: ExplainFormatJSON,
+		})
+		s.Require().NoError(err)
+		s.Len(rs, 1)
+		s.Require().NotNil(hybridOut)
+		s.Equal(ExplainFormatJSON, hybridOut.Format)
+		s.JSONEq(`{"level":"detail","segments":1}`, hybridOut.Text)
+
+		// Reusing the same option for a non-explain call does not carry explain params.
+		req, err := opt.HybridRequest()
+		s.Require().NoError(err)
+		_, stillHasExplain := entity.KvPairsMap(req.GetRankParams())[spExplain]
+		s.False(stillHasExplain)
+	})
+
+	s.Run("query_get_nil_explain_and_error", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			params := entity.KvPairsMap(qr.GetQueryParams())
+			s.Equal("detail", params[spExplain])
+			return &milvuspb.QueryResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "text",
+					Text:   "query (segments=1, rows_total=10)\n",
+				},
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", []int64{1}),
+				},
+			}, nil
+		}).Once()
+
+		opt := NewQueryOption(collectionName).
+			WithFilter("ID > 0").
+			WithOutputFields("ID")
+		rs, queryOut, err := s.client.QueryWithExplain(ctx, opt, ExplainOption{Level: ExplainDetail})
+		s.Require().NoError(err)
+		s.Equal(1, rs.Len())
+		s.Require().NotNil(queryOut)
+		s.Equal(ExplainFormatText, queryOut.Format)
+		s.Equal("query (segments=1, rows_total=10)\n", queryOut.Text)
+
+		// Older server returning nil Explain produces a nil *ExplainResult.
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{s.getInt64FieldData("ID", []int64{1})},
+		}, nil).Once()
+		_, getOut, err := s.client.GetWithExplain(ctx, opt, ExplainOption{Level: ExplainSummary})
+		s.Require().NoError(err)
+		s.Nil(getOut)
+
+		// RPC failure returns nil *ExplainResult.
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).Return(nil, merr.WrapErrParameterInvalidMsg("strict hint miss")).Once()
+		_, errOut, err := s.client.QueryWithExplain(ctx, opt, ExplainOption{Level: ExplainSummary})
+		s.Error(err)
+		s.Nil(errOut)
+	})
+
+	s.Run("cached_custom_option_not_mutated_by_explain", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+		vec := entity.FloatVector(make([]float32, 128))
+
+		// Search: explain call must not mutate cached *SearchRequest.
+		searchReq, err := NewSearchOption(collectionName, 1, []entity.Vector{vec}).Request()
+		s.Require().NoError(err)
+		cachedSearch := &cachedSearchOption{req: searchReq}
+
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("detail", params[spExplain])
+			s.Equal("json", params[spExplainFormat])
+			return &milvuspb.SearchResults{
+				Status:  merr.Success(),
+				Explain: &milvuspb.ExplainResult{Format: "json", Text: `{}`},
+				Results: &schemapb.SearchResultData{NumQueries: 0},
+			}, nil
+		}).Once()
+		_, explainOut, err := s.client.SearchWithExplain(ctx, cachedSearch, ExplainOption{Level: ExplainDetail, Format: ExplainFormatJSON})
+		s.Require().NoError(err)
+		s.Require().NotNil(explainOut)
+		_, leaked := entity.KvPairsMap(searchReq.GetSearchParams())[spExplain]
+		s.False(leaked)
+
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			_, hasExplain := params[spExplain]
+			_, hasFormat := params[spExplainFormat]
+			s.False(hasExplain)
+			s.False(hasFormat)
+			return &milvuspb.SearchResults{
+				Status:  merr.Success(),
+				Results: &schemapb.SearchResultData{NumQueries: 0},
+			}, nil
+		}).Once()
+		_, err = s.client.Search(ctx, cachedSearch)
+		s.Require().NoError(err)
+
+		// Query: explain call must not mutate cached *QueryRequest.
+		queryReq, err := NewQueryOption(collectionName).WithFilter("ID > 0").WithOutputFields("ID").Request()
+		s.Require().NoError(err)
+		cachedQuery := &cachedQueryOption{req: queryReq}
+
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			params := entity.KvPairsMap(qr.GetQueryParams())
+			s.Equal("summary", params[spExplain])
+			return &milvuspb.QueryResults{
+				Status:  merr.Success(),
+				Explain: &milvuspb.ExplainResult{Format: "text", Text: "query\n"},
+			}, nil
+		}).Once()
+		_, qExplain, err := s.client.QueryWithExplain(ctx, cachedQuery, ExplainOption{Level: ExplainSummary})
+		s.Require().NoError(err)
+		s.Require().NotNil(qExplain)
+		_, leaked = entity.KvPairsMap(queryReq.GetQueryParams())[spExplain]
+		s.False(leaked)
+
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			_, hasExplain := entity.KvPairsMap(qr.GetQueryParams())[spExplain]
+			s.False(hasExplain)
+			return &milvuspb.QueryResults{Status: merr.Success()}, nil
+		}).Once()
+		_, err = s.client.Query(ctx, cachedQuery)
+		s.Require().NoError(err)
+
+		// HybridSearch: explain call must not mutate cached *HybridSearchRequest.
+		hybridReq, err := NewHybridSearchOption(collectionName, 1, NewAnnRequest("Vector", 1, vec)).HybridRequest()
+		s.Require().NoError(err)
+		cachedHybrid := &cachedHybridSearchOption{req: hybridReq}
+
+		s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, hsr *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(hsr.GetRankParams())
+			s.Equal("detail", params[spExplain])
+			return &milvuspb.SearchResults{
+				Status:  merr.Success(),
+				Explain: &milvuspb.ExplainResult{Format: "text", Text: "hybrid\n"},
+				Results: &schemapb.SearchResultData{NumQueries: 0},
+			}, nil
+		}).Once()
+		_, hExplain, err := s.client.HybridSearchWithExplain(ctx, cachedHybrid, ExplainOption{Level: ExplainDetail})
+		s.Require().NoError(err)
+		s.Require().NotNil(hExplain)
+		_, leaked = entity.KvPairsMap(hybridReq.GetRankParams())[spExplain]
+		s.False(leaked)
+
+		s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, hsr *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+			_, hasExplain := entity.KvPairsMap(hsr.GetRankParams())[spExplain]
+			s.False(hasExplain)
+			return &milvuspb.SearchResults{
+				Status:  merr.Success(),
+				Results: &schemapb.SearchResultData{NumQueries: 0},
+			}, nil
+		}).Once()
+		_, err = s.client.HybridSearch(ctx, cachedHybrid)
+		s.Require().NoError(err)
+	})
+}
+
 func TestRead(t *testing.T) {
 	suite.Run(t, new(ReadSuite))
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -34,11 +35,24 @@ import (
 )
 
 func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
+	resultSets, _, err := c.search(ctx, option, nil, callOptions...)
+	return resultSets, err
+}
+
+func (c *Client) SearchWithExplain(ctx context.Context, option SearchOption, explain ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
+	return c.search(ctx, option, &explain, callOptions...)
+}
+
+func (c *Client) search(ctx context.Context, option SearchOption, explain *ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
 	startTime := time.Now()
 	req, err := option.Request()
 	if err != nil {
 		c.recordOperation("Search", "", startTime, err)
-		return nil, err
+		return nil, nil, err
+	}
+	if explain != nil {
+		req = proto.Clone(req).(*milvuspb.SearchRequest)
+		req.SearchParams = withExplainParams(req.GetSearchParams(), *explain)
 	}
 	collectionName := req.GetCollectionName()
 	defer func() {
@@ -50,10 +64,11 @@ func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ..
 
 	collection, err := c.getCollectionInDB(ctx, db, collectionName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var resultSets []ResultSet
+	var explainRes *ExplainResult
 
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.Search(ctx, req, callOptions...)
@@ -62,11 +77,14 @@ func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ..
 			return err
 		}
 		resultSets, err = c.handleSearchResult(collection.Schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
+		if err == nil && explain != nil {
+			explainRes = explainResultFromPB(resp.GetExplain())
+		}
 
 		return err
 	})
 
-	return resultSets, err
+	return resultSets, explainRes, err
 }
 
 func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string, nq int, resp *milvuspb.SearchResults) ([]ResultSet, error) {
@@ -403,12 +421,26 @@ func newEmptyStructArrayColumn(field *entity.Field, selectedSubFields map[string
 }
 
 func (c *Client) Query(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
+	resultSet, _, err := c.query(ctx, option, nil, callOptions...)
+	return resultSet, err
+}
+
+func (c *Client) QueryWithExplain(ctx context.Context, option QueryOption, explain ExplainOption, callOptions ...grpc.CallOption) (ResultSet, *ExplainResult, error) {
+	return c.query(ctx, option, &explain, callOptions...)
+}
+
+func (c *Client) query(ctx context.Context, option QueryOption, explain *ExplainOption, callOptions ...grpc.CallOption) (ResultSet, *ExplainResult, error) {
 	startTime := time.Now()
 	var resultSet ResultSet
+	var explainRes *ExplainResult
 	req, err := option.Request()
 	if err != nil {
 		c.recordOperation("Query", "", startTime, err)
-		return resultSet, err
+		return resultSet, nil, err
+	}
+	if explain != nil {
+		req = proto.Clone(req).(*milvuspb.QueryRequest)
+		req.QueryParams = withExplainParams(req.GetQueryParams(), *explain)
 	}
 	collectionName := req.GetCollectionName()
 	defer func() {
@@ -420,7 +452,7 @@ func (c *Client) Query(ctx context.Context, option QueryOption, callOptions ...g
 
 	collection, err := c.getCollectionInDB(ctx, db, collectionName)
 	if err != nil {
-		return resultSet, err
+		return resultSet, nil, err
 	}
 
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -435,9 +467,12 @@ func (c *Client) Query(ctx context.Context, option QueryOption, callOptions ...g
 			outputFields = req.GetOutputFields()
 		}
 		resultSet, err = c.parseQueryResult(collection.Schema, outputFields, resp)
+		if err == nil && explain != nil {
+			explainRes = explainResultFromPB(resp.GetExplain())
+		}
 		return err
 	})
-	return resultSet, err
+	return resultSet, explainRes, err
 }
 
 // parseQueryResult converts a Query RPC response into a ResultSet, including the matched
@@ -471,12 +506,29 @@ func (c *Client) Get(ctx context.Context, option QueryOption, callOptions ...grp
 	return c.Query(ctx, option, callOptions...)
 }
 
+func (c *Client) GetWithExplain(ctx context.Context, option QueryOption, explain ExplainOption, callOptions ...grpc.CallOption) (ResultSet, *ExplainResult, error) {
+	return c.QueryWithExplain(ctx, option, explain, callOptions...)
+}
+
 func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
+	resultSets, _, err := c.hybridSearch(ctx, option, nil, callOptions...)
+	return resultSets, err
+}
+
+func (c *Client) HybridSearchWithExplain(ctx context.Context, option HybridSearchOption, explain ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
+	return c.hybridSearch(ctx, option, &explain, callOptions...)
+}
+
+func (c *Client) hybridSearch(ctx context.Context, option HybridSearchOption, explain *ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
 	startTime := time.Now()
 	req, err := option.HybridRequest()
 	if err != nil {
 		c.recordOperation("HybridSearch", "", startTime, err)
-		return nil, err
+		return nil, nil, err
+	}
+	if explain != nil {
+		req = proto.Clone(req).(*milvuspb.HybridSearchRequest)
+		req.RankParams = withExplainParams(req.GetRankParams(), *explain)
 	}
 	collectionName := req.GetCollectionName()
 	defer func() {
@@ -488,10 +540,11 @@ func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, ca
 
 	collection, err := c.getCollectionInDB(ctx, db, collectionName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var resultSets []ResultSet
+	var explainRes *ExplainResult
 
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.HybridSearch(ctx, req, callOptions...)
@@ -501,10 +554,13 @@ func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, ca
 		}
 
 		resultSets, err = c.handleSearchResult(collection.Schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
+		if err == nil && explain != nil {
+			explainRes = explainResultFromPB(resp.GetExplain())
+		}
 
 		return err
 	})
-	return resultSets, err
+	return resultSets, explainRes, err
 }
 
 func (c *Client) RunAnalyzer(ctx context.Context, option RunAnalyzerOption, callOptions ...grpc.CallOption) ([]*entity.AnalyzerResult, error) {

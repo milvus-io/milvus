@@ -1071,8 +1071,52 @@ func (s *QueryIteratorSuite) TestQueryIteratorWithFilter() {
 	s.ErrorIs(err, io.EOF)
 }
 
+func (s *SearchIteratorSuite) TestSearchIteratorIndexHints() {
+	vec := entity.FloatVector(make([]float32, 128))
+	hints := []string{"idx_a", "idx_b"}
+	opt := NewSearchIteratorOption("coll", vec).
+		WithFilter("age > 10").
+		WithIndexHints(hints...).
+		WithIndexHintStrict(true).
+		WithBatchSize(50)
+	hints[0] = "mutated"
+
+	s.Require().NoError(opt.ValidateParams())
+	req, err := opt.SearchOption().Request()
+	s.Require().NoError(err)
+	params := entity.KvPairsMap(req.GetSearchParams())
+	s.Equal(`["idx_a","idx_b"]`, params[spIndexHints])
+	s.Equal("true", params[spIndexHintStrict])
+}
+
 func TestQueryIterator(t *testing.T) {
 	suite.Run(t, new(QueryIteratorSuite))
+}
+
+func (s *QueryIteratorSuite) TestQueryIteratorIndexHints() {
+	hints := []string{"idx_q1", "idx_q2"}
+	opt := NewQueryIteratorOption("coll").
+		WithFilter("id > 0").
+		WithIndexHints(hints...).
+		WithIndexHintStrict(true).
+		WithBatchSize(100)
+	hints[0] = "mutated"
+
+	s.Require().NoError(opt.ValidateParams())
+	req, err := opt.Request()
+	s.Require().NoError(err)
+	params := entity.KvPairsMap(req.GetQueryParams())
+	s.Equal(`["idx_q1","idx_q2"]`, params[spIndexHints])
+	s.Equal("true", params[spIndexHintStrict])
+
+	optDefault := NewQueryIteratorOption("coll")
+	defaultReq, err := optDefault.Request()
+	s.Require().NoError(err)
+	defaultParams := entity.KvPairsMap(defaultReq.GetQueryParams())
+	_, hasHints := defaultParams[spIndexHints]
+	_, hasStrict := defaultParams[spIndexHintStrict]
+	s.False(hasHints)
+	s.False(hasStrict)
 }
 
 func TestComposeIteratorExprVarChar(t *testing.T) {

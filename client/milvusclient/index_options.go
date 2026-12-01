@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/common"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 )
@@ -61,6 +62,11 @@ func (opt *createIndexOption) WithIndexName(indexName string) *createIndexOption
 	return opt
 }
 
+func (opt *createIndexOption) WithVisible(visible bool) *createIndexOption {
+	opt.extraParams[common.IndexVisibleKey] = visible
+	return opt
+}
+
 func NewCreateIndexOption(collectionName string, fieldName string, index index.Index) *createIndexOption {
 	return &createIndexOption{
 		collectionName: collectionName,
@@ -88,7 +94,7 @@ func (opt *listIndexOption) WithFieldName(fieldName string) *listIndexOption {
 }
 
 func (opt *listIndexOption) Matches(idxDef *milvuspb.IndexDescription) bool {
-	return opt.fieldName == "" || idxDef.GetFieldName() == opt.fieldName
+	return opt.fieldName == "" || opt.fieldName == idxDef.GetFieldName()
 }
 
 func (opt *listIndexOption) Request() *milvuspb.DescribeIndexRequest {
@@ -172,6 +178,10 @@ func (opt *alterIndexPropertiesOption) Request() *milvuspb.AlterIndexRequest {
 func (opt *alterIndexPropertiesOption) WithProperty(key string, value any) *alterIndexPropertiesOption {
 	opt.properties[key] = fmt.Sprintf("%v", value)
 	return opt
+}
+
+func (opt *alterIndexPropertiesOption) WithVisible(visible bool) *alterIndexPropertiesOption {
+	return opt.WithProperty(common.IndexVisibleKey, visible)
 }
 
 func NewAlterIndexPropertiesOption(collectionName string, indexName string) *alterIndexPropertiesOption {

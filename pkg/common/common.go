@@ -386,6 +386,7 @@ const (
 
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
+	IndexNameKey   = "index_name"
 	MetricTypeKey  = "metric_type"
 	DimKey         = "dim"
 	MaxLengthKey   = "max_length"
