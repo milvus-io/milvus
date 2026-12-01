@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -406,7 +407,7 @@ func TestRankParamsGetSubSearchGroupSize(t *testing.T) {
 }
 
 func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
-	const fixedToken = "123e4567-e89b-12d3-a456-426614174000"
+	iterID := uuid.NewString()
 
 	t.Run("int64 row cursor", func(t *testing.T) {
 		res := &schemapb.SearchResultData{
@@ -424,12 +425,12 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		var topK int64
 		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterCursorKey, Value: cursor},
 			{Key: SearchIterBatchSizeKey, Value: "4"},
 		}, 0, true, 0, &topK, false)
 		require.NoError(t, err)
-		assert.Equal(t, fixedToken, info.GetToken())
+		assert.Equal(t, iterID, info.GetToken())
 		assert.Equal(t, float32(1.25), info.GetLastBound())
 		assert.Equal(t, int64ToBigEndianBytes(42), info.GetLastPrimaryKey())
 		assert.Equal(t, int32(schemapb.DataType_Int64), info.GetPrimaryKeyType())
@@ -453,12 +454,12 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		var topK int64
 		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterCursorKey, Value: cursor},
 			{Key: SearchIterBatchSizeKey, Value: "2"},
 		}, 0, true, 0, &topK, false)
 		require.NoError(t, err)
-		assert.Equal(t, fixedToken, info.GetToken())
+		assert.Equal(t, iterID, info.GetToken())
 		assert.NotNil(t, info.LastPrimaryKey)
 		assert.Empty(t, info.GetLastPrimaryKey())
 		assert.Equal(t, int32(schemapb.DataType_VarChar), info.GetPrimaryKeyType())
@@ -474,12 +475,12 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		var topK int64
 		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterCursorKey, Value: cursor},
 			{Key: SearchIterBatchSizeKey, Value: "2"},
 		}, 0, true, 0, &topK, false)
 		require.NoError(t, err)
-		assert.Equal(t, fixedToken, info.GetToken())
+		assert.Equal(t, iterID, info.GetToken())
 		assert.Equal(t, float32(2.0), info.GetLastBound())
 		assert.Nil(t, info.LastPrimaryKey)
 		assert.Nil(t, info.PrimaryKeyType)
@@ -504,12 +505,12 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		var topK int64
 		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterCursorKey, Value: cursor},
 			{Key: SearchIterBatchSizeKey, Value: "2"},
 		}, 0, true, 0, &topK, false)
 		require.NoError(t, err)
-		assert.Equal(t, fixedToken, info.GetToken())
+		assert.Equal(t, iterID, info.GetToken())
 		assert.Equal(t, int64ToBigEndianBytes(5), info.GetLastPrimaryKey())
 		require.NotNil(t, info.LastElementIndex)
 		assert.Equal(t, int32(2), info.GetLastElementIndex())
@@ -519,12 +520,12 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		var topK int64
 		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterBatchSizeKey, Value: "3"},
 			{Key: SearchIterLastBoundKey, Value: "1.5"},
 		}, 0, true, 0, &topK, false)
 		require.NoError(t, err)
-		assert.Equal(t, fixedToken, info.GetToken())
+		assert.Equal(t, iterID, info.GetToken())
 		assert.Equal(t, float32(1.5), info.GetLastBound())
 		assert.Nil(t, info.LastPrimaryKey)
 		assert.Nil(t, info.LastElementIndex)
@@ -542,7 +543,7 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 
 		_, err = parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
 			{Key: SearchIterV2Key, Value: "true"},
-			{Key: SearchIterIdKey, Value: fixedToken},
+			{Key: SearchIterIdKey, Value: iterID},
 			{Key: SearchIterCursorKey, Value: "bad-cursor"},
 			{Key: SearchIterBatchSizeKey, Value: "3"},
 		}, 0, true, 0, &topK, false)
