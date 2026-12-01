@@ -7740,9 +7740,26 @@ ChunkedSegmentSealedImpl::PlanDirectInterimIndexes(
     auto& selected = planned.front();
     selected.reserve(fields.size());
     for (const auto field : fields) {
-        if (layout->has_field(field) &&
-            IsVectorDataType((*layout)[field].get_data_type()) &&
-            !RuntimeVectorIndexReady(current.runtime.get(), field)) {
+        if (!layout->has_field(field) ||
+            !IsVectorDataType((*layout)[field].get_data_type())) {
+            continue;
+        }
+        // A retained segment-local interim index binds the column it was
+        // built from. When the column is replaced the index must be rebuilt,
+        // so it must not exempt the field from planning. Only a persisted
+        // vector index skips the rebuild.
+        bool has_persisted_vector_index = false;
+        if (current.runtime != nullptr) {
+            for (const auto& entry : current.runtime->indexes.Entries(field)) {
+                if (is_vector_registration(entry) &&
+                    entry.key.identity.kind() !=
+                        IndexIdentity::Kind::SegmentLocal) {
+                    has_persisted_vector_index = true;
+                    break;
+                }
+            }
+        }
+        if (!has_persisted_vector_index) {
             selected.push_back(field);
         }
     }
@@ -8415,6 +8432,10 @@ ChunkedSegmentSealedImpl::ExecuteLoadDiffAsync(
     // target's cached metadata capability unless a prepared request overrides it.
     std::unordered_set<FieldId> index_raw_fields;
     if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
+        std::unordered_set<FieldId> binlogs_replaced_fields;
+        for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
+            binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
+        }
         index_raw_fields.reserve(schema_snapshot->get_field_ids().size());
         for (const auto field : schema_snapshot->get_field_ids()) {
             if (SystemProperty::Instance().IsSystem(field)) {
@@ -8459,6 +8480,16 @@ ChunkedSegmentSealedImpl::ExecuteLoadDiffAsync(
                 }
             } else if (!diff.indexes_to_drop.contains(field)) {
                 has_raw = HasIndexRawDataFromState(*current, field);
+                // A retained interim index binds the column it was built
+                // from. When the binlogs change, the column is reloaded and
+                // the interim index is rebuilt, so the interim's raw-data
+                // claim must not skip the reload. A retained persisted index
+                // keeps its claim.
+                if (has_raw && binlogs_replaced_fields.contains(field) &&
+                    get_bit_if_present(current->binlog_index_bitset, field) &&
+                    !get_bit_if_present(current->index_ready_bitset, field)) {
+                    has_raw = false;
+                }
             }
             if (has_raw) {
                 index_raw_fields.insert(field);
@@ -8812,6 +8843,49 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
                 DropIndexFromState(staged_state, field_id);
             });
         }
+    }
+
+    // A replaced column invalidates a retained interim index, whose
+    // translator binds the old column. Retire it here; an interim rebuild
+    // planned for the replace group re-registers a fresh index afterwards.
+    // For lazy replacements no rebuild runs, and queries fall back to
+    // scanning the new column.
+    std::unordered_set<FieldId> replaced_fields;
+    for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
+        replaced_fields.insert(field_ids.begin(), field_ids.end());
+    }
+    for (const auto* groups :
+         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [_, field_ids] : *groups) {
+            replaced_fields.insert(field_ids.begin(), field_ids.end());
+        }
+    }
+    if (diff.load_external_manifest && diff.manifest_updated) {
+        // The external manifest path loads every column again.
+        for (const auto& [field_id, _] :
+             committer.runtime()->vec_binlog_config) {
+            replaced_fields.insert(field_id);
+        }
+    }
+    for (const auto field_id : replaced_fields) {
+        committer.Commit(
+            [&committer, field_id](RuntimeResourceState& runtime,
+                                   PublishedSegmentState& staged_state) {
+                if (!runtime.vec_binlog_config.contains(field_id)) {
+                    return;
+                }
+                committer.RetireInterimVectorIndexingLocked(field_id);
+                clear_bit_if_present(
+                    staged_state.published_binlog_index_ready_bitset, field_id);
+                // Keep raw-data flags when a persisted vector index is (or is
+                // being) installed for the field; otherwise the flags would
+                // describe the retired interim index.
+                if (!get_bit_if_present(
+                        staged_state.published_index_ready_bitset, field_id)) {
+                    ClearPublishedIndexRawDataInState(staged_state, field_id);
+                    ClearIndexRawDataInState(staged_state, field_id);
+                }
+            });
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");

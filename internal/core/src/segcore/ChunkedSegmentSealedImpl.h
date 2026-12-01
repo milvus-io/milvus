@@ -1754,6 +1754,24 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 std::shared_ptr<const VecIndexConfig>(std::move(binlog_config));
         }
 
+        // Retires a retained segment-local interim vector index for a field
+        // whose raw column is being replaced. The interim translator binds
+        // the old column, so keeping the registration would serve stale
+        // data; a planned rebuild re-registers a fresh index from the new
+        // column. Persisted vector indexes are left untouched.
+        void
+        RetireInterimVectorIndexingLocked(FieldId field_id) {
+            for (const auto& entry : runtime_->indexes.Entries(field_id)) {
+                if (entry.kind == IndexKind::Vector &&
+                    entry.key.identity.kind() ==
+                        IndexIdentity::Kind::SegmentLocal) {
+                    RetireCacheIndexingLocked(
+                        runtime_->indexes.Drop(entry.key));
+                }
+            }
+            runtime_->vec_binlog_config.erase(field_id);
+        }
+
         void
         Publish(const std::shared_ptr<const PublishedSegmentState>& current,
                 const StateDelta& delta,
@@ -2890,7 +2908,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx = nullptr) {
         auto current = CapturePublishedState();
         auto layout = current->fields;
-        if (PlanDirectInterimIndexes(*current, layout, {field_id}).empty()) {
+        // Keep the historical idempotency guard: an existing vector
+        // registration (persisted or interim) is not replaced here. The
+        // production direct path re-plans a retained interim build only when
+        // its column is replaced.
+        if (!layout->has_field(field_id) ||
+            RuntimeVectorIndexReady(current->runtime.get(), field_id)) {
             return false;
         }
         return generate_interim_index((*layout)[field_id],

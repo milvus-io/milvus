@@ -7148,6 +7148,106 @@ TEST(SealedSegmentReopen, NewRawVectorBuildsPlannedInterim) {
     }
 }
 
+TEST(SealedSegmentReopen, ReplacedBinlogsRetiresAndRebuildsRetainedInterim) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    FieldIndexMeta vector_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2},
+         {"nlist", "16"}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, vector_meta}});
+    auto config = SegcoreConfig::default_config();
+    config.set_enable_interim_segment_index(true);
+    config.set_chunk_rows(1024);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(16);
+    config.set_nprobe(16);
+    constexpr int64_t rows = 1000;
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    // The initial load builds and retains an interim index for the vector
+    // field; the replacement carries different vectors in new binlog files.
+    const auto dataset_old = DataGen(schema, rows, 42);
+    const auto dataset_new = DataGen(schema, rows, 43);
+    auto load_old = PrepareInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, dataset_old, cm);
+    auto load_new = PrepareInsertBinlog(kCollectionID,
+                                        kPartitionID,
+                                        kSegmentID + 1,
+                                        dataset_new,
+                                        cm,
+                                        "",
+                                        {},
+                                        TestRemotePath + "replaced_");
+    auto segment = CreateSealedSegment(schema, index_meta, kSegmentID, config);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->LoadFieldData(load_old);
+
+    proto::segcore::SegmentLoadInfo previous;
+    previous.set_segmentid(kSegmentID);
+    previous.set_collectionid(kCollectionID);
+    previous.set_partitionid(kPartitionID);
+    previous.set_num_of_rows(rows);
+    previous.set_storageversion(1);
+    auto append_binlog_paths = [](proto::segcore::SegmentLoadInfo& info,
+                                  const LoadFieldDataInfo& load) {
+        for (const auto& [id, field_info] : load.field_infos) {
+            auto* binlog = info.add_binlog_paths();
+            binlog->set_fieldid(id);
+            for (size_t i = 0; i < field_info.insert_files.size(); ++i) {
+                auto* file = binlog->add_binlogs();
+                file->set_log_path(field_info.insert_files[i]);
+                file->set_entries_num(field_info.entries_nums[i]);
+                file->set_log_size(field_info.memory_sizes[i]);
+            }
+        }
+    };
+    append_binlog_paths(previous, load_old);
+    sealed->SetLoadInfo(previous);
+    const auto before = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(GetFieldBit(before->binlog_index_bitset, vec));
+    const auto retained_config = before->runtime->vec_binlog_config.at(vec);
+
+    auto target = previous;
+    target.clear_binlog_paths();
+    auto load_pk_only = load_old;
+    load_pk_only.field_infos.erase(vec.get());
+    append_binlog_paths(target, load_pk_only);
+    auto load_vec_new = load_new;
+    load_vec_new.field_infos.erase(pk.get());
+    load_vec_new.field_infos.erase(RowFieldID.get());
+    load_vec_new.field_infos.erase(TimestampFieldID.get());
+    append_binlog_paths(target, load_vec_new);
+
+    OpContext ctx;
+    ASSERT_NO_THROW(sealed->Reopen(&ctx, target));
+    const auto after = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->runtime->fields.contains(vec));
+    EXPECT_FALSE(GetFieldBit(after->index_ready_bitset, vec));
+    EXPECT_TRUE(GetFieldBit(after->binlog_index_bitset, vec));
+    // The stale interim index bound to the old column must be rebuilt.
+    EXPECT_TRUE(after->runtime->vec_binlog_config.contains(vec));
+    EXPECT_NE(after->runtime->vec_binlog_config.at(vec), retained_config);
+
+    const auto new_vectors = dataset_new.get_col<float>(vec);
+    const int64_t offsets[] = {0, rows - 1};
+    const auto result = sealed->bulk_subscript(nullptr, vec, offsets, 2);
+    const auto& loaded = result->vectors().float_vector().data();
+    ASSERT_EQ(loaded.size(), 8);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(loaded.Get(i), new_vectors[i]);
+        EXPECT_FLOAT_EQ(loaded.Get(4 + i), new_vectors[(rows - 1) * 4 + i]);
+    }
+}
+
 TEST(SealedSegmentCowState,
      StagedVectorIndexRetiresPublishedWarmupOnlyAfterPublish) {
     auto schema = std::make_shared<Schema>();

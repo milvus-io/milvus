@@ -360,12 +360,20 @@ from raw values.
 `interim_indexes_to_build` groups supported vector fields being prepared without
 a persisted index in the complete target metadata or an interim index retained
 from the input snapshot. Persisted-index identity survives metadata compaction.
-Unchanged external columns do not cause new interim attempts. A column staged
+Unchanged external columns do not cause new interim attempts. A retained interim
+index binds the column it was built from, so a field in a replace group is
+always re-planned: the staged committer retires the stale segment-local
+registration, and the rebuild re-registers a fresh index from the new column.
+For lazy replacements no rebuild runs, and queries fall back to scanning the
+new column. A column staged
 for lazy materialization is excluded before any interim build work, so load
 does not open its reader. Execution also checks configuration, supported index
 types, row thresholds, and nullable data, without depending on another task's
 current index-ready state.
 Legacy direct `LoadFieldData()` constructs its fixed plan from its entry snapshot.
+The same replace rule applies there: only a persisted vector index exempts a
+loaded vector field from the interim plan; a retained segment-local interim
+index is rebuilt so its translator never serves the replaced column.
 Each group builds serially, retaining the original data loader's grouping;
 distinct groups may run in parallel. In particular, moving interim construction
 out of an eager multi-vector column group does not fan its fields out into

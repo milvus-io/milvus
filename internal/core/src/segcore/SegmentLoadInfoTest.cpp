@@ -4631,11 +4631,36 @@ TEST_F(SegmentLoadInfoTest, InterimPlanDeduplicatesRawReloadActions) {
     ASSERT_EQ(diff.binlogs_to_replace.size(), 1);
     EXPECT_EQ(diff.interim_indexes_to_build,
               (std::vector<std::vector<FieldId>>{{FieldId(101)}}));
-    EXPECT_TRUE(current
-                    .ComputeDiff(target,
-                                 fields,
-                                 ExistingSnapshot(fields, {}, {FieldId(101)}))
-                    .interim_indexes_to_build.empty());
+    // A retained interim index binds the old column. A replaced column
+    // invalidates that binding, so the build is re-planned instead of
+    // skipped.
+    EXPECT_EQ(
+        current
+            .ComputeDiff(
+                target, fields, ExistingSnapshot(fields, {}, {FieldId(101)}))
+            .interim_indexes_to_build,
+        (std::vector<std::vector<FieldId>>{{FieldId(101)}}));
+}
+
+TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
+    proto_.clear_manifest_path();
+    proto_.clear_index_infos();
+    auto fields = LoadFieldsFor(schema_);
+    SegmentLoadInfo current(proto_, fields);
+    const auto snapshot = ExistingSnapshot(fields, {}, {FieldId(101)});
+    // Unchanged binlogs keep the retained interim index; no rebuild planned.
+    auto unchanged = current.ComputeDiff(current, fields, snapshot);
+    EXPECT_TRUE(unchanged.binlogs_to_replace.empty());
+    EXPECT_TRUE(unchanged.interim_indexes_to_build.empty());
+    // Changed binlogs replace the column, so the retained interim index is
+    // re-planned and rebuilt from the new column.
+    proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
+        "/path/to/new_binlog");
+    SegmentLoadInfo target(proto_, fields);
+    auto replaced = current.ComputeDiff(target, fields, snapshot);
+    ASSERT_EQ(replaced.binlogs_to_replace.size(), 1);
+    EXPECT_EQ(replaced.interim_indexes_to_build,
+              (std::vector<std::vector<FieldId>>{{FieldId(101)}}));
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {

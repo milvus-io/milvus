@@ -1066,13 +1066,19 @@ SegmentLoadInfo::ComputeInterimIndexes(
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot)
     const {
-    auto eligible = [&](FieldId field_id) {
+    auto eligible = [&](FieldId field_id, bool column_replaced) {
         if (!HasFieldInSchema(field_id) || !fields->has_field(field_id) ||
             field_index_id_cache_.contains(field_id) ||
-            (existing_snapshot && existing_snapshot->runtime &&
-             existing_snapshot->runtime->vec_binlog_config.contains(
-                 field_id)) ||
             diff.field_data_to_drop.contains(field_id)) {
+            return false;
+        }
+        // A retained interim index binds the column it was built from. A
+        // replaced column invalidates that binding, so the build must be
+        // re-planned instead of skipped; the rebuild retires the stale
+        // registration.
+        if (!column_replaced && existing_snapshot &&
+            existing_snapshot->runtime &&
+            existing_snapshot->runtime->vec_binlog_config.contains(field_id)) {
             return false;
         }
         const auto type = (*fields)[field_id].get_data_type();
@@ -1082,11 +1088,13 @@ SegmentLoadInfo::ComputeInterimIndexes(
                type == DataType::VECTOR_SPARSE_U32_F32;
     };
     std::unordered_set<FieldId> planned_fields;
-    auto add_group = [&](const std::vector<FieldId>& field_ids) {
+    auto add_group = [&](const std::vector<FieldId>& field_ids,
+                         bool column_replaced) {
         std::vector<FieldId> group;
         group.reserve(field_ids.size());
         for (const auto field_id : field_ids) {
-            if (eligible(field_id) && planned_fields.insert(field_id).second) {
+            if (eligible(field_id, column_replaced) &&
+                planned_fields.insert(field_id).second) {
                 group.push_back(field_id);
             }
         }
@@ -1094,24 +1102,28 @@ SegmentLoadInfo::ComputeInterimIndexes(
             diff.interim_indexes_to_build.push_back(std::move(group));
         }
     };
-    for (const auto* groups : {&diff.column_groups_to_load,
-                               &diff.column_groups_to_lazyload,
-                               &diff.column_groups_to_replace,
-                               &diff.column_groups_to_lazyreplace}) {
+    for (const auto* groups :
+         {&diff.column_groups_to_load, &diff.column_groups_to_lazyload}) {
         for (const auto& [group_id, field_ids] : *groups) {
-            add_group(field_ids);
+            add_group(field_ids, false);
         }
     }
     for (const auto* groups :
-         {&diff.binlogs_to_load, &diff.binlogs_to_replace}) {
-        for (const auto& [field_ids, binlog] : *groups) {
-            add_group(field_ids);
+         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [group_id, field_ids] : *groups) {
+            add_group(field_ids, true);
         }
+    }
+    for (const auto& [field_ids, binlog] : diff.binlogs_to_load) {
+        add_group(field_ids, false);
+    }
+    for (const auto& [field_ids, binlog] : diff.binlogs_to_replace) {
+        add_group(field_ids, true);
     }
     if (diff.load_external_manifest) {
         std::unordered_map<std::string, std::vector<FieldId>> candidates;
         for (const auto field_id : fields->get_field_ids()) {
-            if (eligible(field_id) &&
+            if (eligible(field_id, diff.manifest_updated) &&
                 (diff.manifest_updated ||
                  !HasExistingRawField(existing_snapshot, field_id))) {
                 candidates[fields->get_storage_column_name(field_id)].push_back(
@@ -1143,11 +1155,11 @@ SegmentLoadInfo::ComputeInterimIndexes(
                     if (preload && fields->ShouldPreload(field_id)) {
                         eager.push_back(field_id);
                     } else {
-                        add_group({field_id});
+                        add_group({field_id}, diff.manifest_updated);
                     }
                 }
             }
-            add_group(eager);
+            add_group(eager, diff.manifest_updated);
         }
     }
 }
