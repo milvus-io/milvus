@@ -376,6 +376,10 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
     }
     if (state == ArtifactState::EmptyEmbeddingList) {
         const auto& offsets = engine.EmptyEmbListOffsets();
+        // A 3.0 element-level memory index uses {0} for zero elements,
+        // regardless of how many parent rows the segment contains.
+        const bool empty_element_marker = backend == LoadBackend::Memory &&
+                                          element_level && offsets.size() == 1;
         if (valid.enabled) {
             if (static_cast<uint64_t>(valid.valid_count) + 1 !=
                 offsets.size()) {
@@ -389,7 +393,7 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                           "empty embedding-list offsets disagree with valid "
                           "parent rows");
             }
-        } else if (params.num_rows.has_value() &&
+        } else if (params.num_rows.has_value() && !empty_element_marker &&
                    static_cast<uint64_t>(*params.num_rows) + 1 !=
                        offsets.size()) {
             if (backend == LoadBackend::Memory) {

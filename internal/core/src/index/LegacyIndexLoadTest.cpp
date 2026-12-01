@@ -1876,6 +1876,95 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
     EXPECT_TRUE(std::filesystem::is_empty(staging_));
 }
 
+// The 3.0 memory writer persisted a single zero for empty lists. Some
+// releases also attached a bitmap over the original parent rows.
+class LegacyEmptyLists final : public storage::Artifact {
+ public:
+    explicit LegacyEmptyLists(std::optional<uint8_t> bitmap,
+                              size_t offset_count = 1)
+        : bitmap_(bitmap), offset_count_(offset_count) {
+    }
+
+    void
+    Serialize(storage::FileSink& sink) const override {
+        namespace wire = ::milvus::index::detail;
+        std::vector<uint8_t> payload(
+            wire::GetEmptyEmbeddingListPayloadSize(offset_count_));
+        wire::EncodeEmptyEmbeddingListPayload(
+            payload.data(),
+            4,
+            offset_count_,
+            std::vector<size_t>(offset_count_, 0));
+        sink.WriteEntry(
+            EMPTY_EMB_LIST_OFFSETS_KEY, payload.data(), payload.size());
+        if (bitmap_) {
+            const uint64_t rows = 3;
+            sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows, sizeof(rows));
+            sink.WriteEntry(VALID_DATA_KEY, &*bitmap_, sizeof(uint8_t));
+        }
+    }
+
+ private:
+    std::optional<uint8_t> bitmap_;
+    size_t offset_count_;
+};
+
+TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
+    auto load = [&](const std::string& metric, bool mmap) {
+        auto adapted = AdaptIndexType({
+            .index_type = "FLAT",
+            .field_type = DataType::VECTOR_ARRAY,
+            .element_type = DataType::VECTOR_FLOAT,
+            .index_engine_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+            .params = {{METRIC_TYPE, metric}, {DIM_KEY, 4}},
+        });
+        adapted.params["nullable"] = true;
+        adapted.params[INDEX_NUM_ROWS_KEY] = 3;
+        return LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load({IndexFiles{context_,
+                              paths_,
+                              LegacyIndexStorageConfig{
+                                  storage::V1SourceLayout::MemoryEntries}},
+                   Options(adapted.params, mmap),
+                   TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
+    };
+
+    for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(metric);
+            SCOPED_TRACE(mmap);
+            for (uint8_t bitmap : {0b101, 0}) {
+                Persist(LegacyEmptyLists(bitmap));
+                const auto reader = load(metric, mmap);
+                const auto* vectors =
+                    dynamic_cast<const IVectorReader*>(reader.get());
+                ASSERT_NE(vectors, nullptr);
+                EXPECT_EQ(reader->Count(), 0);
+                EXPECT_EQ(vectors->ValidCount(), bitmap ? 2 : 0);
+                for (int row = 0; row < 3; ++row) {
+                    EXPECT_EQ(vectors->IsRowValid(row),
+                              bool(bitmap & (1 << row)));
+                }
+            }
+        }
+    }
+
+    // A newer 3.0 element-level index uses {0} with no bitmap for zero elements.
+    Persist(LegacyEmptyLists(std::nullopt));
+    const auto reader = load("L2", false);
+    const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
+    ASSERT_NE(vectors, nullptr);
+    EXPECT_EQ(reader->Count(), 0);
+    EXPECT_FALSE(vectors->HasValidData());
+
+    // Only the single-zero legacy representation can be recovered.
+    Persist(LegacyEmptyLists(0b101, 2));
+    ExpectError(DataFormatBroken, [&] { load("MAX_SIM_L2", false); });
+}
+
 // Before element-level metrics became ordinary vector input, a VECTOR_ARRAY
 // field indexed under an element-level metric (L2, IP, COSINE) was built in
 // embedding-list mode: the engine received the list offsets and the

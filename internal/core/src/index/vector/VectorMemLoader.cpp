@@ -318,11 +318,18 @@ PopulateState(bool use_async,
         auto entries = co_await ReadEntries(use_async, source, plan.all_names);
         auto empty = DecodeEmptyEmbeddingList(entries);
         state.engine.SetDim(empty.dim);
-        state.engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
         const auto id_map_path = co_await stage_id_map_mmap_dir();
         const auto input = co_await ReadValidity(
             use_async, source, plan, params, id_map_path, entries);
         if (input.validity.has_value()) {
+            // Older 3.0 memory builds wrote only the initial zero even when
+            // the parent bitmap contained valid (empty) lists.
+            if (empty.offsets.size() == 1) {
+                const auto& validity = *input.validity;
+                const auto valid_count = CountValidDataBitmap(
+                    validity.logical_row_count, validity.data);
+                empty.offsets.resize(valid_count + 1, 0);
+            }
             auto local_io = [&] {
                 const auto status = state.engine.native_index.ImportValidity(
                     *input.validity, input.mmap);
@@ -336,6 +343,7 @@ PopulateState(bool use_async,
                 local_io();
             }
         }
+        state.engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
         ValidateLoadedDimension(params,
                                 state.engine.Dim(),
                                 DimensionSource::PersistedArtifact,
