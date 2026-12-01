@@ -1100,22 +1100,17 @@ func (m *IndexMeta) MatchMaterializedIndexVersions(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		artifacts, ok := m.SegmentIndexes.Get(id)
-		if !ok {
-			continue
-		}
-		artifacts.Range(func(indexID int64, artifact *model.SegmentIndex) bool {
+		for indexID, artifact := range m.segmentIndexSummaries(id) {
 			isVector, live := indexIsVector[indexID]
-			if !live || artifact.IsDeleted || len(artifact.IndexFileKeys) == 0 {
-				return true
+			if !live || artifact.IsDeleted || !artifact.HasArtifact {
+				continue
 			}
 			if isVector && vector.ViolatedBy(artifact.CurrentIndexVersion) ||
 				!isVector && scalar.ViolatedBy(artifact.CurrentScalarIndexVersion) {
 				match = append(match, id)
-				return false
+				break
 			}
-			return true
-		})
+		}
 	}
 	return match, ctx.Err()
 }

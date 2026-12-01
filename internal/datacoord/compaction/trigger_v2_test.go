@@ -438,9 +438,9 @@ func (s *CompactionTriggerManagerSuite) TestRequiredGroupSortBypassesTaskBudget(
 			s.triggerManager = NewCompactionTriggerManager(meta.NewMockAllocator(s.T()), s.handler, s.inspector, m, nil, nil, nil, nil, s.versionManager)
 			s.setIndexMeta(&index.IndexMeta{Indexes: make(map[UniqueID]map[UniqueID]*model.Index)})
 			s.inspector.EXPECT().getCompactionTasksNum(mock.Anything).Return(0).Once()
-			s.inspector.EXPECT().EnqueueCompaction(mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			s.inspector.EXPECT().EnqueueCompaction(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
 				return task.GetType() == datapb.CompactionType_SortCompaction && len(task.GetInputSegments()) == 1 && task.GetInputSegments()[0] == 900
-			})).Return(nil).Once()
+			}), AdmissionOptions{Producer: ProducerTriggerManager, DependencySort: true}).Return(nil).Once()
 			if auto {
 				s.inspector.EXPECT().isFull().Return(true).Once()
 			}

@@ -222,6 +222,7 @@ func TestStandingSizeAdmitsOneCompletePackageAcrossGroups(t *testing.T) {
 		{cfg.EnableSortCompaction.Key, "false"},
 		{cfg.SegmentMaxSize.Key, "1"},
 		{cfg.MaxFragmentsPerGroup.Key, "8"},
+		{cfg.SegmentMaxRows.Key, "1000"},
 		{cfg.IndexBasedCompaction.Key, "false"},
 		{cfg.CompactionRateLimitTokens.Key, "1"},
 		{cfg.CompactionRateLimitInterval.Key, "3600"},
@@ -292,6 +293,7 @@ func TestStandingSizeAdmitsOneCompletePackageAcrossGroups(t *testing.T) {
 	require.Equal(t, datapb.CompactionType_MixCompaction, task.GetType())
 	require.Equal(t, []int64{100, 101}, task.GetInputSegments())
 	require.Equal(t, int64(mib), task.GetMaxSize())
+	require.EqualValues(t, 1000, task.GetMaxSegmentRows())
 	require.Equal(t, int64(1), task.GetPreAllocatedSegmentIDs().GetEnd()-task.GetPreAllocatedSegmentIDs().GetBegin())
 	require.False(t, task.GetSizeCompactionHint())
 	require.False(t, segmentMeta.IsSegmentCompacting(102))

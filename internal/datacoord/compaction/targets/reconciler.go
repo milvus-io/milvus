@@ -92,12 +92,9 @@ func (reconciler *CompactionTargetReconciler) Reconcile(ctx context.Context) (ma
 	standingRewrites = append(standingRewrites, reconciler.selectableStorageRewrites(ctx, auto, segments)...)
 	standingRewrites = append(standingRewrites, reconciler.selectableCleanupRewrites(ctx, auto, segments, eligible)...)
 	manager := reconciler.CompactionTargetMeta
-	var size SizeCondition
-	var sizeErr error
+	size, sizeErr := readSizeCondition(auto)
 	if _, err := manager.SyncSize(ctx, reconciler.allocator); err != nil {
 		sizeErr = err
-	} else {
-		size, sizeErr = readSizeCondition(auto)
 	}
 	if sizeErr != nil {
 		mlog.RatedWarn(ctx, rate.Limit(1), "could not synchronize Standing SIZE compaction target", mlog.Err(sizeErr))

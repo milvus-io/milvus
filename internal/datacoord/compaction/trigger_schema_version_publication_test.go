@@ -108,7 +108,7 @@ func TestStandingSchemaVersionPublishesRealV3Results(t *testing.T) {
 	}}
 	setSchema := func(schema *schemapb.CollectionSchema, ttl string) {
 		mt.AddCollection(&meta.CollectionInfo{
-			ID: collectionID, Schema: schema, Properties: map[string]string{common.CollectionTTLConfigKey: ttl},
+			ID: collectionID, Schema: schema, Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: ttl}},
 		})
 	}
 	const year = "31536000"
