@@ -271,7 +271,7 @@ func (suite *ServiceSuite) SetupTest() {
 			Address:  "localhost",
 			Hostname: "localhost",
 		}))
-		suite.meta.HandleNodeUp(context.TODO(), node)
+		suite.Require().NoError(suite.meta.SetNodeSuspended(context.TODO(), node, false))
 	}
 	suite.taskScheduler = task.NewMockScheduler(suite.T())
 	suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
@@ -638,14 +638,14 @@ func (suite *ServiceSuite) TestResourceGroup() {
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 2},
 		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 2},
 	})
-	server.meta.HandleNodeUp(ctx, 1011)
-	server.meta.HandleNodeUp(ctx, 1012)
+	suite.Require().NoError(server.meta.SetNodeSuspended(ctx, 1011, false))
+	suite.Require().NoError(server.meta.SetNodeSuspended(ctx, 1012, false))
 	server.meta.AddResourceGroup(ctx, "rg12", &rgpb.ResourceGroupConfig{
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 2},
 		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 2},
 	})
-	server.meta.HandleNodeUp(ctx, 1013)
-	server.meta.HandleNodeUp(ctx, 1014)
+	suite.Require().NoError(server.meta.SetNodeSuspended(ctx, 1013, false))
+	suite.Require().NoError(server.meta.SetNodeSuspended(ctx, 1014, false))
 	// QueryView management reads desired replicas from LoadConfig and retained
 	// placements from the registry, not the legacy ReplicaManager.
 	for id, group := range map[int64]string{1: "rg11", 2: "rg12"} {
@@ -741,7 +741,7 @@ func (suite *ServiceSuite) TestTransferNode() {
 	ctx := context.Background()
 	server := suite.server
 
-	server.resourceObserver = observers.NewResourceObserver(server.meta)
+	server.resourceObserver = observers.NewResourceObserver(server.meta.ResourceManager)
 	server.resourceObserver.Start()
 	server.replicaObserver = observers.NewReplicaObserver(server.meta, server.dist, server.targetMgr)
 	server.replicaObserver.Start()
@@ -842,10 +842,10 @@ func (suite *ServiceSuite) TestTransferNode() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.meta.HandleNodeUp(ctx, 11)
-	suite.meta.HandleNodeUp(ctx, 12)
-	suite.meta.HandleNodeUp(ctx, 13)
-	suite.meta.HandleNodeUp(ctx, 14)
+	suite.Require().NoError(suite.meta.SetNodeSuspended(ctx, 11, false))
+	suite.Require().NoError(suite.meta.SetNodeSuspended(ctx, 12, false))
+	suite.Require().NoError(suite.meta.SetNodeSuspended(ctx, 13, false))
+	suite.Require().NoError(suite.meta.SetNodeSuspended(ctx, 14, false))
 
 	resp, err = server.TransferNode(ctx, &milvuspb.TransferNodeRequest{
 		SourceResourceGroup: "rg3",
@@ -975,11 +975,11 @@ func (suite *ServiceSuite) TestTransferReplica() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	suite.server.meta.HandleNodeUp(ctx, 1001)
-	suite.server.meta.HandleNodeUp(ctx, 1002)
-	suite.server.meta.HandleNodeUp(ctx, 1003)
-	suite.server.meta.HandleNodeUp(ctx, 1004)
-	suite.server.meta.HandleNodeUp(ctx, 1005)
+	suite.Require().NoError(suite.server.meta.SetNodeSuspended(ctx, 1001, false))
+	suite.Require().NoError(suite.server.meta.SetNodeSuspended(ctx, 1002, false))
+	suite.Require().NoError(suite.server.meta.SetNodeSuspended(ctx, 1003, false))
+	suite.Require().NoError(suite.server.meta.SetNodeSuspended(ctx, 1004, false))
+	suite.Require().NoError(suite.server.meta.SetNodeSuspended(ctx, 1005, false))
 
 	resp, err = suite.server.TransferReplica(ctx, &querypb.TransferReplicaRequest{
 		SourceResourceGroup: meta.DefaultResourceGroupName,
@@ -1717,7 +1717,7 @@ func (suite *ServiceSuite) TestHandleNodeUp() {
 		suite.server.targetMgr,
 	)
 	suite.server.resourceObserver = observers.NewResourceObserver(
-		suite.server.meta,
+		suite.server.meta.ResourceManager,
 	)
 	suite.server.replicaObserver.Start()
 	defer suite.server.replicaObserver.Stop()

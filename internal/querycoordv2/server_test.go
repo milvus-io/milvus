@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tikv/client-go/v2/txnkv"
 
@@ -175,7 +176,7 @@ func (suite *ServerSuite) SetupTest() {
 		suite.Require().NoError(err)
 		ok := suite.waitNodeUp(suite.nodes[i], 5*time.Second)
 		suite.Require().True(ok)
-		suite.server.meta.HandleNodeUp(suite.ctx, suite.nodes[i].ID)
+		suite.Require().NoError(suite.server.meta.SetNodeSuspended(suite.ctx, suite.nodes[i].ID, false))
 		suite.expectLoadAndReleasePartitions(suite.nodes[i])
 	}
 
@@ -636,8 +637,6 @@ func TestRewatchNodes(t *testing.T) {
 	server.meta = &meta.Meta{
 		ResourceManager: meta.NewResourceManager(nil, nil),
 	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
 
 	// Act: Call rewatchNodes
 	err := server.rewatchNodes(sessions)
@@ -678,8 +677,6 @@ func TestRewatchNodesWithEmptySessions(t *testing.T) {
 	server.meta = &meta.Meta{
 		ResourceManager: meta.NewResourceManager(nil, nil),
 	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
 
 	// Act: Call rewatchNodes with empty sessions
 	err := server.rewatchNodes(nil)
@@ -760,9 +757,6 @@ func TestHandleNodeDownMetricsCleanup(t *testing.T) {
 	defer mockRemoveFromManager.UnPatch()
 	mockInvalidateSystemInfoMetrics := mockey.Mock((*metricsinfo.MetricsCacheManager).InvalidateSystemInfoMetrics).Return().Build()
 	defer mockInvalidateSystemInfoMetrics.UnPatch()
-
-	mockResourceManagerHandleNodeDown := mockey.Mock((*meta.ResourceManager).HandleNodeDown).Return(nil).Build()
-	defer mockResourceManagerHandleNodeDown.UnPatch()
 
 	// Act: Call handleNodeDown which should clean up metrics
 	server.handleNodeDown(nodeID)
@@ -1198,7 +1192,7 @@ func TestGetLeakedResourcesByCollectionPerRG(t *testing.T) {
 				sessionutil.LabelResourceGroup:                  "querynode-label",
 			},
 		}))
-		s.meta.HandleNodeUp(ctx, 98)
+		require.NoError(t, s.meta.SetNodeSuspended(ctx, 98, false))
 		assert.Empty(t, s.meta.GetResourceGroupByNodeID(98))
 		s.dist.ChannelDistManager.Update(98, meta.DmChannelFromVChannel(&datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "c1"}))
 

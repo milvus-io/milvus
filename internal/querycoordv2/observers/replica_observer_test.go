@@ -195,10 +195,8 @@ func (suite *ReplicaObserverSuite) TestCheckNodesInReplica() {
 		Address:  "localhost:8080",
 		Hostname: "localhost",
 	}))
-	suite.meta.HandleNodeUp(ctx, 1)
-	suite.meta.HandleNodeUp(ctx, 2)
-	suite.meta.HandleNodeUp(ctx, 3)
-	suite.meta.HandleNodeUp(ctx, 4)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 
 	err := suite.meta.PutCollection(ctx, utils.CreateTestCollection(suite.collectionID, 2))
 	suite.NoError(err)
