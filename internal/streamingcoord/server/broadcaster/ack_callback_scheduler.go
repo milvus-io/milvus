@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
-	"github.com/cockroachdb/errors"
 	"go.opentelemetry.io/otel/codes"
 	"golang.org/x/time/rate"
 
@@ -312,17 +311,15 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	}
 	// call the ack callback until done, under the persisted trace context.
 	bt.ObserveAckCallbackBegin()
-	callbackErr := runAckCallbackWithTrace(ctx, msg, func(spanCtx context.Context) error {
+	if err := runAckCallbackWithTrace(ctx, msg, func(spanCtx context.Context) error {
 		return s.callMessageAckCallbackUntilDone(spanCtx, msg, makeMap)
-	})
-	var rejection *registry.AckCallbackRejection
-	if callbackErr != nil && !errors.As(callbackErr, &rejection) {
-		return callbackErr
+	}); err != nil {
+		return err
 	}
 	bt.ObserveAckCallbackDone()
 
 	logger.Debug(ctx, "ack callback done")
-	if err := bt.MarkAckCallbackDone(ctx, callbackErr); err != nil {
+	if err := bt.MarkAckCallbackDone(ctx); err != nil {
 		// The catalog is reliable to write, so we can mark the ack callback done without retrying.
 		return err
 	}
@@ -339,9 +336,8 @@ func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Conte
 
 	for {
 		err := registry.CallMessageAckCallback(ctx, msg, result)
-		var rejection *registry.AckCallbackRejection
-		if err == nil || errors.As(err, &rejection) {
-			return err
+		if err == nil {
+			return nil
 		}
 		nextInterval := backoff.NextBackOff()
 		s.Logger().Warn(ctx,

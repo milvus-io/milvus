@@ -3830,14 +3830,8 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 		})
 	})
 
-	for _, test := range []struct {
-		name   string
-		result error
-	}{
-		{name: "success"},
-		{name: "manifest_adoption_conflict", result: merr.Wrap(merr.ErrServiceUnimplemented, "index inventory changed after manifest preflight")},
-	} {
-		mockey.PatchConvey(test.name, t, func() {
+	t.Run("success", func(t *testing.T) {
+		mockey.PatchConvey("TestProxy_BatchUpdateManifest_success", t, func() {
 			metaCache := &MetaCache{}
 			mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
 				return UniqueID(100), nil
@@ -3854,28 +3848,21 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			mixcoord := &grpcmixcoordclient.Client{}
 			node.mixCoord = mixcoord
 			mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
-				if assert.Len(t, req.GetItems(), 2) {
-					assert.EqualValues(t, 1, req.Items[0].GetSegmentId())
-					assert.EqualValues(t, 10, req.Items[0].GetManifestVersion())
-					assert.EqualValues(t, 1, req.Items[1].GetSegmentId())
-					assert.EqualValues(t, 20, req.Items[1].GetManifestVersion())
-				}
-				return merr.Status(test.result), nil
+				return merr.Success(), nil
 			}).Build()
 
 			resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
 				CollectionName: "test_collection",
 				Items: []*milvuspb.BatchUpdateManifestItem{
 					{SegmentId: 1, ManifestVersion: 10},
-					{SegmentId: 1, ManifestVersion: 20},
+					{SegmentId: 2, ManifestVersion: 20},
 				},
 			})
 
 			assert.NoError(t, err)
-			assert.Equal(t, merr.Status(test.result).GetCode(), resp.GetCode())
-			assert.Equal(t, merr.Status(test.result).GetReason(), resp.GetReason())
+			assert.True(t, merr.Ok(resp))
 		})
-	}
+	})
 }
 
 func TestProxyAdmitsMilvusTableStructSubField(t *testing.T) {

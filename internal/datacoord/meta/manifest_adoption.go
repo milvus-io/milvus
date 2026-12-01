@@ -31,8 +31,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ManifestAdoptionConflict is a rejected inventory check. ACK callbacks must
-// distinguish it from failures to read storage or persist the catalog.
+// ManifestAdoptionConflict means a prepared revision changes the published
+// index inventory. Backfill classification reports it per segment.
 type ManifestAdoptionConflict struct{ error }
 
 func (e *ManifestAdoptionConflict) Unwrap() error { return e.error }
@@ -46,8 +46,8 @@ func hasPublishedIndexInventory(segment *SegmentInfo) bool {
 	return segment != nil && (segment.GetManifestHasIndex() || len(segment.GetIndexSummaries()) != 0)
 }
 
-// CheckManifestAdoption preflights a version-only RPC. The ACK applies the same
-// check against the current metadata under the manifest locks.
+// CheckManifestAdoption checks a prepared backfill revision during classification.
+// Publication repeats the check against current metadata under the manifest locks.
 func (m *Meta) CheckManifestAdoption(ctx context.Context, segment *SegmentInfo, version int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -195,77 +195,4 @@ func recheckManifestAdoption(checked, latest *SegmentInfo) error {
 		return merr.WrapErrServiceUnavailableErr(ErrSegmentManifestStale, "manifest inventory changed while checking segment %d", latest.GetID())
 	}
 	return nil
-}
-
-// ManifestVersionUpdate is a strictly forward pointer adoption carried by the
-// BatchUpdateManifest ACK. Equal or older revisions are successful no-ops.
-type ManifestVersionUpdate struct {
-	SegmentID int64
-	Version   int64
-}
-
-// The old monotonic operators could only leave the highest version in the
-// segment. Preflight and replay must validate that same effective version.
-func normalizeManifestVersions(versions []ManifestVersionUpdate) ([]int64, map[int64]int64) {
-	latestRequested := make(map[int64]int64, len(versions))
-	ids := make([]int64, 0, len(versions))
-	for _, update := range versions {
-		if update.Version <= 0 {
-			continue
-		}
-		old, exists := latestRequested[update.SegmentID]
-		if !exists {
-			ids = append(ids, update.SegmentID)
-		}
-		latestRequested[update.SegmentID] = max(old, update.Version)
-	}
-	slices.Sort(ids)
-	return ids, latestRequested
-}
-
-// CheckManifestVersions preflights the same V3 updates that the ACK will
-// verify again while holding the manifest publication locks.
-func (m *Meta) CheckManifestVersions(ctx context.Context, versions []ManifestVersionUpdate) error {
-	ids, latestRequested := normalizeManifestVersions(versions)
-	for _, id := range ids {
-		if err := m.CheckManifestAdoption(ctx, m.Segments.GetSegment(id), latestRequested[id]); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// AdoptManifestVersions holds all manifest locks before taking any segment
-// writer locks. It reads immutable manifests outside the writer locks and
-// stages every update before any catalog write, including the V2 operators.
-func (m *Meta) AdoptManifestVersions(ctx context.Context, versions []ManifestVersionUpdate, operators ...UpdateOperator) error {
-	if len(versions) == 0 {
-		return m.UpdateSegmentsInfo(ctx, operators...)
-	}
-	ids, latestRequested := normalizeManifestVersions(versions)
-
-	var committed []*SegmentInfo
-	defer func() { m.NotifyQueryViewSegmentUpdates(ctx, committed) }()
-	locks := m.GetSegmentManifestLocks()
-	if err := AcquireSegmentManifestLocks(ctx, locks, ids); err != nil {
-		return err
-	}
-	defer locks.UnlockMany(ids)
-
-	for _, id := range ids {
-		segment := m.Segments.GetSegment(id)
-		if segment == nil {
-			continue
-		}
-		if err := m.CheckManifestAdoption(ctx, segment, latestRequested[id]); err != nil {
-			return err
-		}
-		operators = append(operators, updateManifestVersion(id, latestRequested[id], segment))
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var err error
-	committed, err = m.UpdateSegmentsInfoWithoutNotify(ctx, operators...)
-	return err
 }

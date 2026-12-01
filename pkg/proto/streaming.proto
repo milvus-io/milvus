@@ -102,7 +102,6 @@ message BroadcastTask {
     BroadcastTaskState state = 2;    // state of the task.
     bytes acked_vchannel_bitmap = 3 [deprecated = true]; // deprecated, use acked_checkpoints instead.
     repeated AckedCheckpoint acked_checkpoints = 4; // given vchannels that have been acked, the size of bitmap is same with message.BroadcastHeader().VChannels.
-    common.Status ack_callback_error = 5; // terminal rejection recorded with the tombstone.
 }
 
 // AckedResult is the result of the ack.

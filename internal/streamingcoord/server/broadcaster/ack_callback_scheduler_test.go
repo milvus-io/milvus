@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -17,49 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-func TestAckCallbackRejectionSurvivesRecovery(t *testing.T) {
-	registry.ResetRegistration()
-	t.Cleanup(registry.ResetRegistration)
-	attempts := 0
-	registry.RegisterDropCollectionV1AckCallback(func(context.Context, message.BroadcastResultDropCollectionMessageV1) error {
-		attempts++
-		if attempts == 1 {
-			return merr.ErrServiceUnavailable
-		}
-		return registry.RejectAckCallback(merr.Wrap(merr.ErrServiceUnimplemented, "explicit test rejection"))
-	})
-
-	var persisted *streamingpb.BroadcastTask
-	catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
-	catalog.EXPECT().SaveBroadcastTask(mock.Anything, uint64(1), mock.Anything).
-		RunAndReturn(func(_ context.Context, _ uint64, task *streamingpb.BroadcastTask) error {
-			persisted = proto.Clone(task).(*streamingpb.BroadcastTask)
-			return nil
-		}).Once()
-	resource.InitForTest(resource.OptStreamingCatalog(catalog))
-
-	s := newAckCallbackScheduler(mlog.With())
-	rk := message.NewExclusiveCollectionNameResourceKey("db", "collection")
-	metrics := newBroadcasterMetrics()
-	task := newBroadcastTaskFromProto(createNewWaitAckBroadcastTaskFromMessage(
-		createNewBroadcastMsg([]string{"v1"}, rk).WithBroadcastID(1),
-		streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, []byte{1}), metrics, s)
-	task.SetLogger(mlog.With())
-	require.NoError(t, s.executeAckCallback(task, s.rkLocker.Lock(rk)))
-	require.Equal(t, 2, attempts)
-	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, persisted.GetState())
-
-	recovered := newBroadcastTaskFromProto(persisted, metrics, s)
-	for _, entry := range []*broadcastTask{task, recovered} {
-		result, err := entry.BlockUntilDone(t.Context())
-		require.Nil(t, result)
-		require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
-		require.ErrorContains(t, err, "explicit test rejection")
-	}
-}
 
 func TestAckCallbackUnlocksAfterPersistenceBeforeGCHandoff(t *testing.T) {
 	registry.ResetRegistration()

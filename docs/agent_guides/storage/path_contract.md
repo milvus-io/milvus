@@ -106,15 +106,16 @@ switch chooses placement for newly created tasks. Forward migration also
 requires `dataCoord.index.manifestIndexBackfill.enabled`, which defaults to false.
 Consumers combine existing records and summaries independently of both settings.
 
-`BatchUpdateManifest` and the prepared-version form of `CommitBackfillResult`
-can adopt the requested forward revision when it preserves the segment's
-published index artifacts. DataCoord checks index identity, physical load
-metadata, and resolved paths against the current inventory under the manifest
-publication locks. Each protected BuildID must identify exactly one entry.
+The prepared-version form of `CommitBackfillResult` can adopt the requested
+forward revision when it preserves the segment's published index artifacts.
+DataCoord checks index identity, physical load metadata, and resolved paths
+against the current inventory under the manifest publication locks. Each
+protected BuildID must identify exactly one entry.
 Summaries without files require no manifest entry. For a marker-only segment,
-the current revision supplies the inventory. Batch admission and replay check the
-highest requested revision per segment. Callers remain responsible for
-preserving the indexed data.
+the current revision supplies the inventory. Callers remain responsible for
+preserving the indexed data. The deprecated `BatchUpdateManifest` keeps its
+existing broadcast and pointer-update behavior with the obsolete summary-mode
+guard removed.
 
 GC checks the current manifest after a task lookup misses. A new snapshot
 blocks index reclamation from revision selection through pin publication.

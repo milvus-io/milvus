@@ -479,12 +479,6 @@ func (b *broadcastTask) BlockUntilDone(ctx context.Context) (*types.BroadcastApp
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-b.done:
-		b.mu.Lock()
-		err := merr.Error(b.task.GetAckCallbackError())
-		b.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
 		_, result := b.BroadcastResult()
 		return &types.BroadcastAppendResult{
 			BroadcastID:   b.Header().BroadcastID,
@@ -638,24 +632,17 @@ func ackedCount(task *streamingpb.BroadcastTask) int {
 }
 
 // MarkAckCallbackDone marks the ack callback is done.
-func (b *broadcastTask) MarkAckCallbackDone(ctx context.Context, callbackErr error) error {
+func (b *broadcastTask) MarkAckCallbackDone(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.task.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
 		b.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
-		if callbackErr != nil {
-			b.task.AckCallbackError = merr.Status(callbackErr)
-		}
+		close(b.done)
 		b.dirty = true
 	}
 
 	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
 		return err
-	}
-	select {
-	case <-b.done:
-	default:
-		close(b.done)
 	}
 
 	if b.guards != nil {

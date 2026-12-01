@@ -1778,10 +1778,6 @@ func UpdateManifestHasIndex(segmentID int64) UpdateOperator {
 }
 
 func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperator {
-	return updateManifestVersion(segmentID, manifestVersion, nil)
-}
-
-func updateManifestVersion(segmentID int64, manifestVersion int64, checked *SegmentInfo) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		// Inspect the pending value without registering a write for a stale/no-op
 		// manifest. Other operators in this batch may already have changed it.
@@ -1818,13 +1814,6 @@ func updateManifestVersion(segmentID int64, manifestVersion int64, checked *Segm
 					mlog.Int64("incomingVer", manifestVersion))
 			}
 			return false
-		}
-		if checked != nil {
-			if err := recheckManifestAdoption(checked, segment); err != nil {
-				return modPack.Fail(err)
-			}
-		} else if hasPublishedIndexInventory(segment) {
-			return modPack.Fail(manifestAdoptionConflict(segmentID, "revision was not checked"))
 		}
 		segment = modPack.Get(segmentID)
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)

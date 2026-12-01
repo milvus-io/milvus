@@ -140,14 +140,14 @@ func TestSchemaTargetPersistenceBoundary(t *testing.T) {
 		save.UnPatch()
 
 		save = mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(context.Canceled).Build()
-		require.ErrorIs(t, task.MarkAckCallbackDone(ctx, nil), context.Canceled)
+		require.ErrorIs(t, task.MarkAckCallbackDone(ctx), context.Canceled)
 		requireSchemaTarget(t, bm, 100, 1)
 		save.UnPatch()
 		mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build()
-		require.NoError(t, task.MarkAckCallbackDone(t.Context(), nil))
+		require.NoError(t, task.MarkAckCallbackDone(t.Context()))
 		requireSchemaTarget(t, bm, 100, 0)
 		require.Contains(t, bm.tasks, uint64(1), "retirement preserves the tombstone and deduplication")
-		require.NoError(t, task.MarkAckCallbackDone(t.Context(), nil))
+		require.NoError(t, task.MarkAckCallbackDone(t.Context()))
 		require.Nil(t, task.schemaForTarget, "completion releases the task's cached schema")
 		task.markTombstoneDropped()
 		bm.removeBroadcastTask(1)
@@ -192,8 +192,8 @@ func TestSchemaTargetSecondaryAndRecovery(t *testing.T) {
 		require.Equal(t, map[string]uint64{"v1": 9}, requireSchemaTarget(t, next, 100, 9).TimeTicks)
 		for _, id := range []uint64{9, 10, 11} {
 			requireSchemaTarget(t, next, 100, id)
-			require.NoError(t, next.tasks[id].MarkAckCallbackDone(t.Context(), nil))
-			require.NoError(t, next.tasks[id].MarkAckCallbackDone(t.Context(), nil))
+			require.NoError(t, next.tasks[id].MarkAckCallbackDone(t.Context()))
+			require.NoError(t, next.tasks[id].MarkAckCallbackDone(t.Context()))
 			if id < 11 {
 				requireSchemaTarget(t, next, 100, id+1)
 			}

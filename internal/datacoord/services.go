@@ -2538,16 +2538,11 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	defer broadcaster.Close()
 
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
-	versions := make([]meta.ManifestVersionUpdate, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
-		versions = append(versions, meta.ManifestVersionUpdate{SegmentID: item.GetSegmentId(), Version: item.GetManifestVersion()})
 		items = append(items, &messagespb.BatchUpdateManifestItem{
 			SegmentId:       item.GetSegmentId(),
 			ManifestVersion: item.GetManifestVersion(),
 		})
-	}
-	if err := s.meta.CheckManifestVersions(ctx, versions); err != nil {
-		return merr.Status(err), nil
 	}
 
 	if _, err := broadcaster.Broadcast(ctx, message.NewBatchUpdateManifestMessageBuilderV2().

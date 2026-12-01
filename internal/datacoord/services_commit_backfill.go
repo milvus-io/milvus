@@ -403,11 +403,9 @@ func (s *Server) classifyBackfillSegments(ctx context.Context, result *BackfillR
 	}
 	sort.Strings(segIDs)
 
-	// Per-segment classification is dominated by one manifest read from object
-	// storage per V3 delta entry (the replay/conflict pre-check). Run it with
-	// bounded concurrency so a large result does not pay the object-storage
-	// latency serially, while preserving the deterministic per-segment order in
-	// the returned units and statuses. Meta reads (GetSegment) take no lock;
+	// Classification can read manifests for delta replay or prepared index
+	// inventory checks. Bound concurrency while preserving deterministic order
+	// in the returned units and statuses. Meta reads (GetSegment) take no lock;
 	// the per-segment body appends nothing to shared slices. errgroup.SetLimit
 	// bounds the live goroutine count, so a result with hundreds of thousands of
 	// segments does not park one goroutine per segment.

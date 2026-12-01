@@ -208,16 +208,13 @@ type SegmentManifestCommit struct {
 }
 
 func (m *Meta) checkPreparedManifestInventory(ctx context.Context, commit SegmentManifestCommit, segment *SegmentInfo) error {
-	if commit.VerifyIndexInventory {
-		if err := validatePreparedManifest(segment.GetManifestPath(), commit.Mutation.ManifestPath); err != nil {
-			return merr.Wrap(err, "validate prepared manifest")
-		}
-		return m.checkManifestAdoption(ctx, segment, commit.Mutation.ManifestPath, commit.StorageConfig)
+	if !commit.VerifyIndexInventory {
+		return nil
 	}
-	if commit.Mutation.Type == ManifestMutationNoop && commit.ExpectedManifest == "" && hasPublishedIndexInventory(segment) {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest adoption cannot preserve the published index inventory; use structured backfill")
+	if err := validatePreparedManifest(segment.GetManifestPath(), commit.Mutation.ManifestPath); err != nil {
+		return merr.Wrap(err, "validate prepared manifest")
 	}
-	return nil
+	return m.checkManifestAdoption(ctx, segment, commit.Mutation.ManifestPath, commit.StorageConfig)
 }
 
 // CommitSegmentManifest is the only DataCoord primitive that both creates a

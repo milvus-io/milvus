@@ -41,9 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
-	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
-	streamingcoordkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -60,7 +58,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
-	streamingresource "github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -71,8 +68,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	types2 "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -83,7 +78,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -4510,6 +4504,62 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.EqualValues(t, 7, replay.GetFailedSegments())
 	})
 
+	t.Run("v3_prepared_revision_defers_failed_reads_to_publication", func(t *testing.T) {
+		ctx := t.Context()
+		mt, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		cfg := newAdoptionTestStorage(t, mt)
+		const segmentID, indexID, buildID = 1001, 10, 100
+		seed := seedAdoptionTestSegment(t, mt, cfg, segmentID)
+		source, err := packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{
+			Indexes: []packed.ManifestIndexInfo{{
+				ColumnName: "100", FieldID: 100, IndexID: indexID, IndexName: "scalar", IndexType: "INVERTED",
+				BuildID: buildID, IndexVersion: 1, Path: "100/1", IndexFileKeys: []string{"original"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}},
+		})
+		require.NoError(t, err)
+		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(segmentID, source),
+			meta.UpdateManifestHasIndex(segmentID), meta.UpdateIndexSummaries(segmentID, []*datapb.SegmentIndexSummary{{
+				IndexId: indexID, BuildId: buildID, FieldId: 100, IndexVersion: 1, HasArtifact: true,
+			}})))
+		candidate := addAdoptionTestColumn(t, cfg, source)
+		resultJSON := fmt.Sprintf(`{"success":true,"collectionId":100,"segments":{"1001":{"version":%d,"sourceVersion":%d,"rowCount":10,"outputPath":"x"}}}`,
+			adoptionVersion(t, candidate), adoptionVersion(t, source))
+		s := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
+		mt.ChunkManager.(*mock_storage.MockChunkManager).EXPECT().RootPath().Return(cfg.GetRootPath()).Maybe()
+
+		var failedReadsLeft atomic.Int32
+		var readOriginal func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error)
+		patch := mockey.Mock(packed.GetManifestIndexInfosAsync).Origin(&readOriginal).To(
+			func(ctx context.Context, io *packed.ManifestIOContext, manifest string, config *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				if packed.SameManifestPath(manifest, candidate) && failedReadsLeft.Add(-1) >= 0 {
+					return nil, merr.WrapErrStorageMsg("injected candidate manifest read failure")
+				}
+				return readOriginal(ctx, io, manifest, config)
+			}).Build()
+		defer patch.UnPatch()
+		request := &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"}
+
+		failedReadsLeft.Store(2)
+		failed, err := s.CommitBackfillResult(ctx, request)
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrStorage)
+		require.EqualValues(t, 1, failed.GetFailedSegments())
+		require.Len(t, failed.GetSegmentStatuses(), 1)
+		require.Contains(t, failed.GetSegmentStatuses()[0].GetReason(), "read candidate manifest")
+		require.Equal(t, source, mt.GetSegment(ctx, segmentID).GetManifestPath())
+		require.Zero(t, failedReadsLeft.Load())
+
+		failedReadsLeft.Store(1)
+		retried, err := s.CommitBackfillResult(ctx, request)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(retried.GetStatus()))
+		require.EqualValues(t, 1, retried.GetCommittedSegments())
+		require.Equal(t, packed.ManifestPathKey(candidate), packed.ManifestPathKey(mt.GetSegment(ctx, segmentID).GetManifestPath()))
+		require.EqualValues(t, -1, failedReadsLeft.Load())
+	})
+
 	t.Run("v3_prepared_revision_rechecks_index_publication", func(t *testing.T) {
 		ctx := t.Context()
 		mt, dm, err := index.NewMemoryMetaWithIndex(t)
@@ -6514,153 +6564,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 	})
 }
 
-// --- Test BatchUpdateManifest ---
-
-func TestBatchUpdateManifestChecksEffectiveInventory(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		sharedBuild  bool
-		duplicates   bool
-		preserving   bool
-		reverseItems bool
-		oldConflict  bool
-	}{
-		{name: "changed_type"},
-		{name: "shared_build", sharedBuild: true},
-		{name: "lower_conflict_first", duplicates: true, preserving: true},
-		{name: "lower_conflict_last", duplicates: true, preserving: true, reverseItems: true},
-		{name: "higher_conflict_last", duplicates: true, sharedBuild: true},
-		{name: "higher_conflict_first", duplicates: true, sharedBuild: true, reverseItems: true},
-		{name: "already_ambiguous_marker_only", oldConflict: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			const indexedID, otherID = 10, 20
-			mt, _, err := index.NewMemoryMetaWithIndex(t)
-			require.NoError(t, err)
-			cfg := newAdoptionTestStorage(t, mt)
-			server := seedCollections(&Server{meta: mt},
-				&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: meta.NewTestSchema()})
-			server.stateCode.Store(commonpb.StateCode_Healthy)
-			entry := packed.ManifestIndexInfo{
-				ColumnName: "100", FieldID: 100, IndexID: 10, IndexName: "scalar", IndexType: "INVERTED",
-				BuildID: 30, IndexVersion: 1, Path: "30/1",
-				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-				IndexFileKeys:         []string{"artifact"}, NumRows: 10,
-			}
-			seed := seedAdoptionTestSegment(t, mt, cfg, indexedID)
-			source, err := packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
-			require.NoError(t, err)
-			if tc.oldConflict {
-				source = writeAdoptionTestConflict(t, cfg, source, entry, true)
-			} else {
-				require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIndexSummaries(indexedID, []*datapb.SegmentIndexSummary{{
-					IndexId: 10, FieldId: 100, BuildId: 30, IndexVersion: 1, HasArtifact: true,
-				}})))
-			}
-			require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(indexedID, source), meta.UpdateManifestHasIndex(indexedID)))
-			otherSource := seedAdoptionTestSegment(t, mt, cfg, otherID)
-			otherVersion := adoptionVersion(t, addAdoptionTestColumn(t, cfg, otherSource))
-
-			var versions []int64
-			var adopted string
-			switch {
-			case tc.oldConflict:
-				versions = []int64{adoptionVersion(t, addAdoptionTestColumn(t, cfg, source))}
-			case !tc.duplicates:
-				bad := writeAdoptionTestConflict(t, cfg, source, entry, tc.sharedBuild)
-				versions = []int64{adoptionVersion(t, bad)}
-			case tc.preserving:
-				bad, err := packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{
-					DropIndexes: []packed.DropIndexEntry{{IndexID: entry.IndexID, ExpectedBuildID: entry.BuildID}},
-				})
-				require.NoError(t, err)
-				// Restore the physical descriptor, with a changed display name,
-				// a legacy property, and a separate build.
-				unrelated := entry
-				unrelated.IndexID, unrelated.BuildID, unrelated.Path = 11, 31, "31/1"
-				entry.IndexName = "renamed"
-				entry.Properties = map[string]string{"legacy_property": "ignored"}
-				adopted, err = packed.CommitManifestUpdates(bad, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry, unrelated}})
-				require.NoError(t, err)
-				versions = []int64{adoptionVersion(t, bad), adoptionVersion(t, adopted)}
-			default:
-				good := addAdoptionTestColumn(t, cfg, source)
-				bad := writeAdoptionTestConflict(t, cfg, good, entry, true)
-				versions = []int64{adoptionVersion(t, good), adoptionVersion(t, bad)}
-			}
-			if tc.reverseItems {
-				versions[0], versions[1] = versions[1], versions[0]
-			}
-			request := &datapb.BatchUpdateManifestRequest{CollectionId: 100, Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: otherID, ManifestVersion: otherVersion},
-			}}
-			body := &messagespb.BatchUpdateManifestMessageBody{Items: []*messagespb.BatchUpdateManifestItem{
-				{SegmentId: otherID, ManifestVersion: otherVersion},
-			}}
-			for _, version := range versions {
-				request.Items = append(request.Items, &datapb.BatchUpdateManifestItem{SegmentId: indexedID, ManifestVersion: version})
-				body.Items = append(body.Items, &messagespb.BatchUpdateManifestItem{SegmentId: indexedID, ManifestVersion: version})
-			}
-			registry.ResetRegistration()
-			t.Cleanup(registry.ResetRegistration)
-			(&ddl.Callbacks{Deps: ddl.Deps{Meta: mt}}).RegisterBatchUpdateManifestCallbacks()
-			wal := mock_streaming.NewMockWALAccesser(t)
-			wal.EXPECT().ControlChannel().Return("control_channel").Maybe()
-			streaming.SetWALForTest(wal)
-			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
-			bapi.EXPECT().Close().Once()
-			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
-				func(ctx context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
-					return nil, registry.CallMessageAckCallback(ctx, msg, nil)
-				}).Maybe()
-			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(bapi, nil).Build()
-			defer start.UnPatch()
-
-			// Admit via the DataCoord RPC, then exercise an already persisted
-			// message carrying the original items even if preflight rejects.
-			status, err := server.BatchUpdateManifest(ctx, request)
-			require.NoError(t, err)
-			msg := message.NewBatchUpdateManifestMessageBuilderV2().
-				WithHeader(&message.BatchUpdateManifestMessageHeader{CollectionId: 100}).
-				WithBody(body).
-				WithControlChannelBroadcast().
-				MustBuildBroadcast()
-			if tc.preserving {
-				require.NoError(t, merr.Error(status))
-				require.Equal(t, packed.ManifestPathKey(adopted), packed.ManifestPathKey(mt.GetSegment(ctx, indexedID).GetManifestPath()))
-				require.Equal(t, otherVersion, adoptionVersion(t, mt.GetSegment(ctx, otherID).GetManifestPath()))
-			} else {
-				expected := merr.ErrServiceUnimplemented
-				if tc.oldConflict {
-					expected = merr.ErrDataIntegrity
-				}
-				assert.ErrorIs(t, merr.Error(status), expected)
-				assert.Equal(t, source, mt.GetSegment(ctx, indexedID).GetManifestPath())
-				assert.Equal(t, otherSource, mt.GetSegment(ctx, otherID).GetManifestPath())
-			}
-			// Replay the original body independently of the admission result.
-			require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(indexedID, source), meta.UpdateManifest(otherID, otherSource)))
-			if tc.preserving {
-				require.NoError(t, registry.CallMessageAckCallback(ctx, msg, nil))
-				require.Equal(t, packed.ManifestPathKey(adopted), packed.ManifestPathKey(mt.GetSegment(ctx, indexedID).GetManifestPath()))
-				require.Equal(t, otherVersion, adoptionVersion(t, mt.GetSegment(ctx, otherID).GetManifestPath()))
-				return
-			}
-			err = registry.CallMessageAckCallback(ctx, msg, nil)
-			var rejected *registry.AckCallbackRejection
-			if tc.oldConflict {
-				assert.ErrorIs(t, err, merr.ErrDataIntegrity)
-				assert.NotErrorAs(t, err, &rejected)
-			} else {
-				assert.ErrorAs(t, err, &rejected)
-			}
-			assert.Equal(t, source, mt.GetSegment(ctx, indexedID).GetManifestPath())
-			assert.Equal(t, otherSource, mt.GetSegment(ctx, otherID).GetManifestPath())
-		})
-	}
-}
-
 func writeAdoptionTestConflict(t *testing.T, cfg *indexpb.StorageConfig, source string, entry packed.ManifestIndexInfo, sharedBuild bool) string {
 	t.Helper()
 	if sharedBuild {
@@ -6681,168 +6584,6 @@ func writeAdoptionTestConflict(t *testing.T, cfg *indexpb.StorageConfig, source 
 		require.Equal(t, "BITMAP", entries[0].IndexType)
 	}
 	return candidate
-}
-
-func TestBatchUpdateManifestRejectsWholeBatchAfterIndexPublication(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	const collectionID, indexedSegmentID, otherSegmentID = 100, 10, 20
-	mt, dm, err := index.NewMemoryMetaWithIndex(t)
-	require.NoError(t, err)
-	server := seedCollections(&Server{meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}},
-		&meta.CollectionInfo{ID: collectionID, DatabaseName: "default", Schema: meta.NewTestSchema()})
-	server.stateCode.Store(commonpb.StateCode_Healthy)
-	cfg := newAdoptionTestStorage(t, mt)
-	indexedSeed := seedAdoptionTestSegment(t, mt, cfg, indexedSegmentID)
-	otherSeed := seedAdoptionTestSegment(t, mt, cfg, otherSegmentID)
-	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
-		CollectionID: collectionID, IndexID: 1, FieldID: 100, IndexName: "scalar",
-		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
-	}))
-	indexRow := &model.SegmentIndex{
-		CollectionID: collectionID, PartitionID: 1, SegmentID: indexedSegmentID, IndexID: 1, BuildID: 30, IndexVersion: 1,
-		IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-	}
-	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, indexRow))
-	task := index.NewIndexBuildTask(indexRow, 1, mt, dm.IndexMeta, nil, nil, nil)
-
-	registry.ResetRegistration()
-	t.Cleanup(registry.ResetRegistration)
-	(&ddl.Callbacks{Deps: ddl.Deps{Meta: mt}}).RegisterBatchUpdateManifestCallbacks()
-	streamCatalog := streamingcoordkv.NewCataLog(meta.NewMetaMemoryKV())
-	mix := mocks2.NewMockMixCoordClient(t)
-	mix.EXPECT().AllocID(mock.Anything, mock.Anything).
-		Return(&rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 1, Count: 1000}, nil).Once()
-	mixFuture := syncutil.NewFuture[types.MixCoordClient]()
-	mixFuture.Set(mix)
-	streamingresource.InitForTest(streamingresource.OptStreamingCatalog(streamCatalog), streamingresource.OptMixCoordClient(mixFuture))
-
-	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
-	completion := make(chan error, 1)
-	var appends atomic.Int32
-	var catalogAttempts atomic.Int32
-	catalog := mt.Catalog
-	var alter func(*datacoordkv.Catalog, context.Context, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
-	alterPatch := mockey.Mock((*datacoordkv.Catalog).AlterSegments).Origin(&alter).To(
-		func(c *datacoordkv.Catalog, ctx context.Context, segments []*datapb.SegmentInfo, increments ...metastore.BinlogsIncrement) error {
-			if c == catalog && len(segments) == 2 && catalogAttempts.Add(1) == 1 {
-				return merr.WrapErrIoFailedReason("injected catalog write failure")
-			}
-			return alter(c, ctx, segments, increments...)
-		}).Build()
-	defer alterPatch.UnPatch()
-	var readAttempts atomic.Int32
-	var readIndexes func(*meta.Meta, context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error)
-	readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Origin(&readIndexes).To(
-		func(m *meta.Meta, ctx context.Context, io *packed.ManifestIOContext, path string, config *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-			if m == mt && appends.Load() == 2 && readAttempts.Add(1) == 1 {
-				return nil, packed.ErrLoonTransient
-			}
-			return readIndexes(m, ctx, io, path, config)
-		}).Build()
-	defer readPatch.UnPatch()
-
-	const rejectedVersion = 3
-	wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, msgs ...message.MutableMessage) types2.AppendResponses {
-		// WAL append is after RPC preflight and before the real ACK callback.
-		attempt := appends.Add(1)
-		if attempt == 1 {
-			err := task.SetJobInfo(&workerpb.IndexTaskInfo{
-				BuildID: indexRow.BuildID, State: commonpb.IndexState_Finished,
-				IndexFileKeys: []string{"artifact"}, SerializedSize: 32, IndexStorePathVersion: indexRow.IndexStorePathVersion,
-			})
-			if err == nil {
-				published := mt.GetSegment(ctx, indexedSegmentID).GetManifestPath()
-				var dropped string
-				dropped, err = packed.CommitManifestUpdates(published, cfg, &packed.ManifestUpdates{
-					DropIndexes: []packed.DropIndexEntry{{IndexID: 1, ExpectedBuildID: 30}},
-				})
-				if err == nil {
-					var version int64
-					_, version, err = packed.UnmarshalManifestPath(dropped)
-					if err == nil && version != rejectedVersion {
-						err = merr.WrapErrServiceInternalMsg("unexpected candidate version %d", version)
-					}
-				}
-			}
-			completion <- err
-		}
-		return types2.AppendResponses{Responses: []types2.AppendResponse{{AppendResult: &types2.AppendResult{
-			MessageID: rmq.NewRmqID(int64(attempt)), LastConfirmedMessageID: rmq.NewRmqID(int64(attempt)), TimeTick: uint64(attempt),
-		}}}}
-	}).Times(3)
-	streaming.SetWALForTest(wal)
-	bc, err := broadcaster.RecoverBroadcaster(ctx)
-	require.NoError(t, err)
-	defer bc.Close()
-	start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(bc.WithUnreplicableResourceKeys).Build()
-	defer start.UnPatch()
-
-	otherCandidate := addAdoptionTestColumn(t, cfg, otherSeed)
-	request := &datapb.BatchUpdateManifestRequest{CollectionId: collectionID, Items: []*datapb.BatchUpdateManifestItem{
-		{SegmentId: otherSegmentID, ManifestVersion: adoptionVersion(t, otherCandidate)},
-		{SegmentId: indexedSegmentID, ManifestVersion: rejectedVersion},
-		{SegmentId: indexedSegmentID, ManifestVersion: adoptionVersion(t, indexedSeed)},
-	}}
-	status, err := server.BatchUpdateManifest(ctx, request)
-	require.NoError(t, err)
-	select {
-	case err := <-completion:
-		require.NoError(t, err)
-	default:
-		t.Fatal("foreground completion did not run after preflight")
-	}
-	require.ErrorIs(t, merr.Error(status), merr.ErrServiceUnimplemented)
-	require.Contains(t, status.GetReason(), "cannot preserve the published index inventory")
-	require.False(t, status.GetRetriable())
-
-	tombstones, err := streamCatalog.ListBroadcastTask(ctx)
-	require.NoError(t, err)
-	require.Len(t, tombstones, 1)
-	rejected := tombstones[0]
-	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, rejected.GetState())
-	require.ErrorIs(t, merr.Error(rejected.GetAckCallbackError()), merr.ErrServiceUnimplemented)
-	replay := message.NewBroadcastMutableMessageBeforeAppend(rejected.GetMessage().GetPayload(), rejected.GetMessage().GetProperties())
-	var conflict *registry.AckCallbackRejection
-	require.ErrorAs(t, registry.CallMessageAckCallback(ctx, replay, nil), &conflict)
-
-	require.Zero(t, catalogAttempts.Load())
-	require.Equal(t, otherSeed, mt.GetSegment(ctx, otherSegmentID).GetManifestPath())
-	published := mt.GetSegment(ctx, indexedSegmentID).GetManifestPath()
-	require.Greater(t, adoptionVersion(t, published), adoptionVersion(t, indexedSeed))
-	require.Less(t, adoptionVersion(t, published), int64(rejectedVersion))
-
-	// Both revisions preserve their inventories. A catalog failure retries
-	// the same callback and must not be recorded as a terminal rejection.
-	indexedCandidate := addAdoptionTestColumn(t, cfg, published)
-	request.Items[1].ManifestVersion = adoptionVersion(t, indexedCandidate)
-	request.Items[2].ManifestVersion = rejectedVersion
-	status, err = server.BatchUpdateManifest(ctx, request)
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(status))
-	require.EqualValues(t, 2, catalogAttempts.Load())
-	require.Equal(t, packed.ManifestPathKey(indexedCandidate), packed.ManifestPathKey(mt.GetSegment(ctx, indexedSegmentID).GetManifestPath()))
-	require.Equal(t, packed.ManifestPathKey(otherCandidate), packed.ManifestPathKey(mt.GetSegment(ctx, otherSegmentID).GetManifestPath()))
-
-	status, err = server.BatchUpdateManifest(ctx, request)
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(status), "an already-reached version is a successful no-op")
-	require.EqualValues(t, 2, catalogAttempts.Load(), "replay did not write the catalog")
-	segments, err := mt.Catalog.ListSegments(ctx, collectionID)
-	require.NoError(t, err)
-	require.Len(t, segments, 2)
-	for _, segment := range segments {
-		if segment.GetID() == indexedSegmentID {
-			require.Equal(t, packed.ManifestPathKey(indexedCandidate), packed.ManifestPathKey(segment.GetManifestPath()))
-			require.Len(t, segment.GetIndexSummaries(), 1)
-			require.True(t, segment.GetIndexSummaries()[0].GetHasArtifact())
-		} else {
-			require.Equal(t, packed.ManifestPathKey(otherCandidate), packed.ManifestPathKey(segment.GetManifestPath()))
-		}
-	}
-	require.EqualValues(t, 5, readAttempts.Load(), "two revisions read after each of the read and catalog failures")
-	t.Logf("WAL appends=%d, ACK manifest read attempts=%d, adoption catalog attempts=%d", appends.Load(), readAttempts.Load(), catalogAttempts.Load())
 }
 
 func newAdoptionTestStorage(t *testing.T, mt *meta.Meta) *indexpb.StorageConfig {
@@ -6897,6 +6638,8 @@ func addAdoptionTestColumn(t *testing.T, cfg *indexpb.StorageConfig, manifest st
 	return next
 }
 
+// --- Test BatchUpdateManifest ---
+
 func TestServer_BatchUpdateManifest(t *testing.T) {
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
@@ -6924,7 +6667,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			broker: mockBroker,
 		})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
-		server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -6952,7 +6694,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			broker: mockBroker,
 		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
-		server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -6990,7 +6731,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			broker: mockBroker,
 		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
-		server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -7037,7 +6777,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			broker: mockBroker,
 		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
-		server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -7060,6 +6799,12 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		registry.ResetRegistration()
 		meta.DrainBuildIndexChForTest()
 		defer meta.DrainBuildIndexChForTest()
+
+		mockUpdateSegmentsInfo := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(
+			func(m *meta.Meta, ctx context.Context, operators ...meta.UpdateOperator) error {
+				return nil
+			}).Build()
+		defer mockUpdateSegmentsInfo.UnPatch()
 
 		// V3 items advance SegmentMeta manifest versions; the callback must
 		// request an asynchronous DataView reconciliation for the Collection.
@@ -7136,9 +6881,9 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		meta.DrainBuildIndexChForTest()
 		defer meta.DrainBuildIndexChForTest()
 
-		mockUpdateSegmentsInfo := mockey.Mock((*meta.Meta).UpdateSegmentsInfoWithoutNotify).To(
-			func(_ *meta.Meta, _ context.Context, _ ...meta.UpdateOperator) ([]*meta.SegmentInfo, error) {
-				return nil, merr.WrapErrIoFailedReason("update segments info failed")
+		mockUpdateSegmentsInfo := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(
+			func(m *meta.Meta, ctx context.Context, operators ...meta.UpdateOperator) error {
+				return errors.New("update segments info failed")
 			}).Build()
 		defer mockUpdateSegmentsInfo.UnPatch()
 
@@ -7178,10 +6923,8 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		registry.ResetRegistration()
 
 		var capturedOps int
-		var capturedVersions []meta.ManifestVersionUpdate
-		mockUpdate := mockey.Mock((*meta.Meta).AdoptManifestVersions).To(
-			func(_ *meta.Meta, _ context.Context, versions []meta.ManifestVersionUpdate, operators ...meta.UpdateOperator) error {
-				capturedVersions = versions
+		mockUpdate := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(
+			func(m *meta.Meta, ctx context.Context, operators ...meta.UpdateOperator) error {
 				capturedOps = len(operators)
 				return nil
 			}).Build()
@@ -7222,8 +6965,10 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		assert.Equal(t, []meta.ManifestVersionUpdate{{SegmentID: 1, Version: 15}}, capturedVersions)
-		assert.Equal(t, 1, capturedOps)
+		// Two operators dispatched: one V3 meta.UpdateManifestVersion, one V2
+		// UpdateSegmentColumnGroupsOperator. Both flow through the single
+		// UpdateSegmentsInfo batch call.
+		assert.Equal(t, 2, capturedOps)
 	})
 
 	t.Run("item_with_both_v2_and_v3_is_skipped", func(t *testing.T) {
@@ -7232,10 +6977,8 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		registry.ResetRegistration()
 
 		var capturedOps int
-		var capturedVersions []meta.ManifestVersionUpdate
-		mockUpdate := mockey.Mock((*meta.Meta).AdoptManifestVersions).To(
-			func(_ *meta.Meta, _ context.Context, versions []meta.ManifestVersionUpdate, operators ...meta.UpdateOperator) error {
-				capturedVersions = versions
+		mockUpdate := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(
+			func(m *meta.Meta, ctx context.Context, operators ...meta.UpdateOperator) error {
 				capturedOps = len(operators)
 				return nil
 			}).Build()
@@ -7277,8 +7020,8 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		assert.Equal(t, []meta.ManifestVersionUpdate{{SegmentID: 2, Version: 25}}, capturedVersions)
-		assert.Zero(t, capturedOps)
+		// ambiguous item is skipped, only the valid V3 item becomes an operator
+		assert.Equal(t, 1, capturedOps)
 	})
 }
 

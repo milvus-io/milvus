@@ -228,9 +228,10 @@ CommitBackfillResult
   preserving the batch atomicity the broadcast ack callback deliberately kept.
   Both V2 and V3 dispatch use bounded batches of `maxBackfillCommitBatch`
   (512), so a large result cannot hold `segMu` (V2) or the manifest locks (V3)
-  for the whole commit; per-segment manifest reads and single-segment commits
-  run under an `errgroup.SetLimit`-bounded worker pool inside the RPC (no
-  goroutine per segment) instead of serially.
+  for the whole commit. Classification and the single-segment commit path each
+  use bounded concurrency. When a batch publishes prepared versions, DataCoord
+  checks their index inventories serially while holding the batch's manifest
+  locks. Each artifact-bearing segment can require one read per revision.
 - **Lock hygiene in the single-segment commit:** the backfill index-removal set
   is re-resolved from current definitions AFTER manifest I/O but BEFORE taking
   `segMu`, and `fieldIndexLock`'s read side is held from that re-resolution
@@ -331,8 +332,8 @@ which cluster commits first.
 - Wire/proto: **no changes.** The ops travel only inside the result JSON
   (Go-decoded) and never cross a message bus; `BatchUpdateManifestItem` and
   `messages.proto` are untouched because backfill no longer broadcasts.
-- `UpdateManifestVersion`, `ddl_callbacks_batch_update_manifest.go`, and the
-  public `BatchUpdateManifest` RPC remain for the batch-DDL adoption path.
+- The deprecated `BatchUpdateManifest` RPC keeps its existing batch-DDL behavior
+  with the obsolete summary-mode guard removed.
 - **Receiver-capability gate (open rollout requirement, producer-side):** a
   delta result (non-empty `ops`, no pre-baked `version`) is consumed only by
   DataCoord builds that decode `BackfillSegment.Ops`. An older DataCoord
