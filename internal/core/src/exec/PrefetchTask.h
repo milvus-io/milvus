@@ -51,6 +51,10 @@ class BestEffortPrefetchTask {
     void
     CancelAndJoin();
 
+    // Work that owns its resources may finish on the pool after cancellation.
+    void
+    CancelAndDetach();
+
  private:
     struct State;
     std::shared_ptr<State> state_;

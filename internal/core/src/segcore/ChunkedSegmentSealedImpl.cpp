@@ -11681,19 +11681,24 @@ ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(FieldId field_id,
            !column->AllCellsCached();
 }
 
-void
-ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
-                                          FieldId field_id) const {
-    auto runtime = CapturePublishedState()->runtime;
-    ScopedPrefetchOpContext prefetch(op_ctx);
-    auto index_reader = CreateIndexReader(prefetch.get(), runtime, field_id);
-    if (index_reader) {
-        const auto* vector =
-            dynamic_cast<const index::IVectorReader*>(index_reader.get());
-        AssertInfo(vector != nullptr, "invalid vector reader");
-        index_reader->Prefetch();
-    } else {
-        PrefetchColumn(op_ctx, get_column(runtime, field_id));
-    }
+std::function<void(OpContext*)>
+ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+    FieldId field_id,
+    const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
+    auto state =
+        snapshot ? ToPublishedState(snapshot) : CapturePublishedState();
+    return [runtime = state->runtime, field_id](OpContext* op_ctx) {
+        ScopedPrefetchOpContext prefetch(op_ctx);
+        auto index_reader =
+            CreateIndexReader(prefetch.get(), runtime, field_id);
+        if (index_reader) {
+            const auto* vector =
+                dynamic_cast<const index::IVectorReader*>(index_reader.get());
+            AssertInfo(vector != nullptr, "invalid vector reader");
+            index_reader->Prefetch();
+        } else {
+            PrefetchColumn(op_ctx, get_column(runtime, field_id));
+        }
+    };
 }
 }  // namespace milvus::segcore

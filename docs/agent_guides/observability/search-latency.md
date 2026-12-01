@@ -29,7 +29,7 @@ first use, with no label-map construction on the observation hot path.
 | `search_execute` | Per executed native segment search, including operators, their initialization and prefetch waits. Inaccessible-field empty results skip this stage. |
 | `vector_prefetch_queue` | Time from submission until a worker or the consumer starts the vector warm read. Cancelling queued work produces no sample. |
 | `vector_prefetch_run` | Time spent warming the vector reader or raw column, including cold storage reads. |
-| `vector_prefetch_wait` | Time the consumer spends completing a submitted warm read or draining it during cleanup. A task contributes one sample. |
+| `vector_prefetch_wait` | Time the consumer spends completing a submitted warm read that the search needs. A task contributes at most one sample. |
 | `field_prefetch_prepare` | Per whole-field prefetch with a column: `num_chunks()` and chunk-ID construction. Includes lazy proxy/column-group synchronization and first materialization. |
 | `field_prefetch_load` | Per whole-field prefetch: the complete `PrefetchChunks` call. Includes cache admission, existing-load waits, data I/O, conversion and cell publication; warm-cache calls are also counted. |
 | `manifest_reader_open` | Per attempted lazy V3 column-group construction: opening the chunk reader (synchronous `get_chunk_reader()` with its status check, or `OpenChunkReadersAsync` when async loading is enabled). Includes metadata-cache lookup, cold footer reads and format-reader initialization. |

@@ -124,4 +124,10 @@ BestEffortPrefetchTask::CancelAndJoin() {
     }
 }
 
+void
+BestEffortPrefetchTask::CancelAndDetach() {
+    Cancel();
+    state_.reset();
+}
+
 }  // namespace milvus::exec

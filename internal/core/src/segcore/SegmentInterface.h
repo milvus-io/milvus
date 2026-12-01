@@ -465,8 +465,12 @@ class SegmentInternalInterface : public SegmentInterface {
         return type() != SegmentType::Growing;
     }
 
-    virtual void
-    prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const {
+    // The returned work owns the captured resources and can outlive the segment.
+    virtual std::function<void(OpContext*)>
+    MakeVectorPrefetch(
+        FieldId field_id,
+        const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
+        return {};
     }
 
     // Apply field nullability to an already-initialized valid_result bitmap.

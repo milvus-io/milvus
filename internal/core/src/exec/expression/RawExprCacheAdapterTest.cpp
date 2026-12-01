@@ -159,6 +159,7 @@ class CountingRawExpr final : public SegmentExpr {
 
     bool
     MayBenefitFromPrefetch() const override {
+        ++prefetch_probe_count;
         return simulate_cold_input;
     }
 
@@ -210,6 +211,7 @@ class CountingRawExpr final : public SegmentExpr {
 
     int eval_count{0};
     int move_count{0};
+    mutable int prefetch_probe_count{0};
     int prefetch_count{0};
     bool simulate_cold_input{true};
     int path_attempts{0};
@@ -806,6 +808,7 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     auto [hit_input, hit_adapter] = MakeAdapter("raw:prefetch-hit");
     hit_adapter->PrefetchAsync(pool);
     hit_adapter->WaitPrefetch();
+    EXPECT_EQ(hit_input->prefetch_probe_count, 0);
     EXPECT_EQ(hit_input->prefetch_count, 0);
     EXPECT_EQ(pool->submitted_tasks(), 0);
 
@@ -817,6 +820,7 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     auto [new_miss_input, new_miss_adapter] = MakeAdapter("raw:prefetch-miss");
     new_miss_adapter->PrefetchAsync(pool);
     new_miss_adapter->WaitPrefetch();
+    EXPECT_EQ(new_miss_input->prefetch_probe_count, 1);
     EXPECT_EQ(new_miss_input->prefetch_count, 1);
     EXPECT_EQ(pool->submitted_tasks(), 1);
 }

@@ -22,6 +22,7 @@
 #include <ratio>
 #include <utility>
 #include <vector>
+#include <folly/ScopeGuard.h>
 
 #include "bitset/bitset.h"
 #include "common/StructElementOffsets.h"
@@ -93,20 +94,44 @@ PhyVectorSearchNode::PrefetchAsync(
         !segment_->MayBenefitFromPrefetch(search_info_.field_id_, true)) {
         return;
     }
-    auto self =
-        std::static_pointer_cast<PhyVectorSearchNode>(shared_from_this());
+    auto warm = segment_->MakeVectorPrefetch(
+        search_info_.field_id_, query_context_->get_read_snapshot());
+    if (!warm) {
+        return;
+    }
+    auto ctx = std::make_shared<OpContext>();
+    auto request_token = token;
+    if (const auto* parent = query_context_->get_op_context()) {
+        request_token =
+            folly::cancellation_token_merge(token, parent->cancellation_token);
+        ctx->runtime_load_priority = parent->runtime_load_priority;
+        ctx->coload_fields = parent->coload_fields;
+        ctx->build_id = parent->build_id;
+        ctx->trace_context = parent->trace_context;
+        ctx->trace_span = parent->trace_span;
+    }
+    auto cold_bytes = query_context_->GetOrCreateVectorPrefetchColdBytes();
     auto submitted = milvus::monitor::QueryStageClock::now();
     prefetch_task_.Start(
-        pool, token, [self, submitted](const auto& cancellation) {
+        pool,
+        request_token,
+        [warm = std::move(warm),
+         ctx = std::move(ctx),
+         cold_bytes = std::move(cold_bytes),
+         submitted](const auto& cancellation) {
             milvus::monitor::ObserveQueryStage(
                 milvus::monitor::QueryStage::VectorPrefetchQueue,
                 milvus::monitor::QueryStageClock::now() - submitted);
             milvus::monitor::QueryStageTimer run(
                 milvus::monitor::QueryStage::VectorPrefetchRun);
-            ScopedPrefetchOpContext ctx(self->query_context_->get_op_context(),
-                                        cancellation);
-            self->segment_->prefetch_vector(ctx.get(),
-                                            self->search_info_.field_id_);
+            ctx->cancellation_token = cancellation;
+            auto publish = folly::makeGuard([&] {
+                cold_bytes->fetch_add(
+                    ctx->storage_usage.scanned_cold_bytes.load(
+                        std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+            });
+            warm(ctx.get());
         });
 }
 
@@ -121,11 +146,7 @@ PhyVectorSearchNode::WaitPrefetch() {
 
 void
 PhyVectorSearchNode::DrainPrefetch() {
-    if (prefetch_task_.IsActive()) {
-        milvus::monitor::QueryStageTimer wait(
-            milvus::monitor::QueryStage::VectorPrefetchWait);
-        prefetch_task_.CancelAndJoin();
-    }
+    prefetch_task_.CancelAndDetach();
 }
 
 RowVectorPtr

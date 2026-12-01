@@ -47,6 +47,8 @@ using namespace milvus;
 using namespace milvus::segcore;
 using namespace std::chrono_literals;
 
+constexpr int64_t kPrefetchColdBytes = 128;
+
 class ObservedSegment : public ChunkedSegmentSealedImpl {
  public:
     using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
@@ -60,10 +62,19 @@ class ObservedSegment : public ChunkedSegmentSealedImpl {
         return ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(field, false);
     }
 
-    void
-    prefetch_vector(OpContext*, FieldId) const override {
-        ++vector_warm_reads;
-        throw std::runtime_error("injected vector warm read failure");
+    std::function<void(OpContext*)>
+    MakeVectorPrefetch(FieldId field,
+                       const std::shared_ptr<const SegmentReadSnapshot>&
+                           snapshot) const override {
+        if (use_real_vector_prefetch) {
+            return ChunkedSegmentSealedImpl::MakeVectorPrefetch(field,
+                                                                snapshot);
+        }
+        return [reads = vector_warm_reads](OpContext* ctx) {
+            ++*reads;
+            ctx->storage_usage.scanned_cold_bytes.fetch_add(kPrefetchColdBytes);
+            throw std::runtime_error("injected vector warm read failure");
+        };
     }
 
     void
@@ -81,7 +92,9 @@ class ObservedSegment : public ChunkedSegmentSealedImpl {
 
     mutable std::atomic<int> scalar_probes{0};
     mutable std::atomic<int> vector_probes{0};
-    mutable std::atomic<int> vector_warm_reads{0};
+    std::shared_ptr<std::atomic<int>> vector_warm_reads =
+        std::make_shared<std::atomic<int>>(0);
+    bool use_real_vector_prefetch{false};
     mutable std::atomic<int> timestamp_warm_reads{0};
 };
 
@@ -247,19 +260,25 @@ TEST_F(DriverPrefetchTest, EmptyFilterResultCancelsQueuedVectorRead) {
     EXPECT_EQ(result.unity_topK_, 0);
     EXPECT_TRUE(result.seg_offsets_.empty());
     EXPECT_EQ(segment_->vector_probes, 1);
-    EXPECT_EQ(segment_->vector_warm_reads, 0);
+    EXPECT_EQ(segment_->vector_warm_reads->load(), 0);
     EXPECT_EQ(segment_->timestamp_warm_reads, 0);
 }
 
 TEST_F(DriverPrefetchTest, VectorWarmReadFailureStillReturnsDemandResults) {
-    const auto warmed = Search("pk >= 0");
-    EXPECT_EQ(segment_->vector_warm_reads, 1);
-    EXPECT_EQ(segment_->timestamp_warm_reads, 0);
+    // Warm demand data first so the comparison isolates the injected cold read.
     ENABLE_DRIVER_PREFETCH.store(false);
+    Search("pk >= 0");
     const auto baseline = Search("pk >= 0");
+    ENABLE_DRIVER_PREFETCH.store(true);
+    const auto warmed = Search("pk >= 0");
+    EXPECT_EQ(segment_->vector_warm_reads->load(), 1);
+    EXPECT_EQ(segment_->timestamp_warm_reads, 0);
     EXPECT_EQ(baseline.seg_offsets_.size(), 3);
     EXPECT_EQ(warmed.seg_offsets_, baseline.seg_offsets_);
     EXPECT_EQ(warmed.distances_, baseline.distances_);
+    EXPECT_EQ(warmed.search_storage_cost_.scanned_remote_bytes,
+              baseline.search_storage_cost_.scanned_remote_bytes +
+                  kPrefetchColdBytes);
 }
 
 TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
@@ -311,7 +330,9 @@ TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
         field_, true));
     EXPECT_EQ(loads, 0);
     OpContext ctx;
-    segment_->ChunkedSegmentSealedImpl::prefetch_vector(&ctx, field_);
+    auto warm = segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+        field_, segment_->CaptureReadSnapshot());
+    warm(&ctx);
     ASSERT_EQ(loads, 1);
     EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
     EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
@@ -331,15 +352,69 @@ class BlockingColumn final : public TestMetricsColumn {
         : TestMetricsColumn(std::move(column), {}), gate_(std::move(gate)) {
     }
     void
-    PrefetchChunks(OpContext*, const std::vector<int64_t>&) const override {
+    PrefetchChunks(OpContext* ctx, const std::vector<int64_t>&) const override {
         entered.set_value();
         gate_.wait();
+        if (ctx) {
+            saw_cancellation =
+                ctx->cancellation_token.isCancellationRequested();
+            ctx->storage_usage.scanned_cold_bytes.fetch_add(kPrefetchColdBytes);
+        }
     }
     mutable std::promise<void> entered;
+    mutable bool saw_cancellation{false};
 
  private:
     std::shared_future<void> gate_;
 };
+
+TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
+    // The resident PK column leaves the vector warmer as the only submission.
+    auto plan = PrepareSearch("pk < 0");
+    std::promise<void> release;
+    auto runtime = segment_->TestCloneMutableRuntimeResourceState();
+    auto column = std::make_shared<BlockingColumn>(
+        runtime->fields.at(field_), release.get_future().share());
+    runtime->fields[field_] = column;
+    segment_->TestPublishRuntimeResourceState(std::move(runtime));
+    segment_->use_real_vector_prefetch = true;
+
+    class StartBeforeSearchPool : public folly::CPUThreadPoolExecutor {
+     public:
+        explicit StartBeforeSearchPool(std::shared_future<void> started)
+            : folly::CPUThreadPoolExecutor(1), started_(std::move(started)) {
+        }
+
+        void
+        add(folly::Func f) override {
+            folly::CPUThreadPoolExecutor::add(std::move(f));
+            started_.wait_for(5s);
+        }
+
+     private:
+        std::shared_future<void> started_;
+    };
+
+    auto started = column->entered.get_future().share();
+    auto pool = std::make_shared<StartBeforeSearchPool>(started);
+    auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore = folly::makeGuard(
+        [&] { milvus::detail::PrefetchThreadPool() = previous; });
+    auto pending =
+        std::async(std::launch::async, [&] { return Search(*plan); });
+    const auto start_status = started.wait_for(5s);
+    const auto return_status = pending.wait_for(5s);
+    release.set_value();
+    const auto result = pending.get();
+    pool->join();
+
+    EXPECT_EQ(start_status, std::future_status::ready);
+    EXPECT_EQ(return_status, std::future_status::ready);
+    EXPECT_EQ(result.unity_topK_, 0);
+    EXPECT_TRUE(result.seg_offsets_.empty());
+    EXPECT_TRUE(column->saw_cancellation);
+    EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, 0);
+}
 
 TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {
     for (bool vector : {false, true}) {
@@ -353,8 +428,10 @@ TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {
         segment_->TestPublishRuntimeResourceState(std::move(runtime));
         auto warm = std::async(std::launch::async, [&] {
             if (vector) {
-                segment_->ChunkedSegmentSealedImpl::prefetch_vector(nullptr,
-                                                                    field);
+                auto warm =
+                    segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+                        field, segment_->CaptureReadSnapshot());
+                warm(nullptr);
             } else {
                 segment_->prefetch_chunks(nullptr, field);
             }

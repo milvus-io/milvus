@@ -559,7 +559,8 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     search_result_opt_ = std::move(query_context->get_search_result());
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
     search_result_opt_->search_storage_cost_.scanned_remote_bytes =
-        op_context.storage_usage.scanned_cold_bytes.load();
+        op_context.storage_usage.scanned_cold_bytes.load() +
+        query_context->GetCompletedVectorPrefetchColdBytes();
     search_result_opt_->search_storage_cost_.scanned_total_bytes =
         op_context.storage_usage.scanned_total_bytes.load();
 }

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -265,6 +266,22 @@ class QueryContext : public Context {
         return op_context_;
     }
 
+    std::shared_ptr<std::atomic<int64_t>>
+    GetOrCreateVectorPrefetchColdBytes() {
+        if (!vector_prefetch_cold_bytes_) {
+            vector_prefetch_cold_bytes_ =
+                std::make_shared<std::atomic<int64_t>>(0);
+        }
+        return vector_prefetch_cold_bytes_;
+    }
+
+    int64_t
+    GetCompletedVectorPrefetchColdBytes() const {
+        return vector_prefetch_cold_bytes_ ? vector_prefetch_cold_bytes_->load(
+                                                 std::memory_order_relaxed)
+                                           : 0;
+    }
+
     int32_t
     get_consistency_level() {
         return consistency_level_;
@@ -413,6 +430,8 @@ class QueryContext : public Context {
 
     // used for save op context
     milvus::OpContext* op_context_{nullptr};
+    // Shared with detached vector warmers. Each publishes its total at completion.
+    std::shared_ptr<std::atomic<int64_t>> vector_prefetch_cold_bytes_;
 
     int32_t consistency_level_ = 0;
 

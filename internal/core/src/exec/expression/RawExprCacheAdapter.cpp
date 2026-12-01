@@ -458,9 +458,6 @@ void
 RawExprCacheAdapter::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
     const folly::CancellationToken& token) {
-    if (!input_->MayBenefitFromPrefetch()) {
-        return;
-    }
     bool cached = false;
     RunExprCacheBestEffort([&] {
         if (input_->HasExprCacheIdentity()) {
@@ -469,7 +466,7 @@ RawExprCacheAdapter::PrefetchAsync(
                 input_->GetActiveCount());
         }
     });
-    if (cached) {
+    if (cached || !input_->MayBenefitFromPrefetch()) {
         return;
     }
     auto self =

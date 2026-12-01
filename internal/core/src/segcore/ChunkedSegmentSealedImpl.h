@@ -707,8 +707,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     bool
     MayBenefitFromPrefetch(FieldId field_id, bool vector_search) const override;
 
-    void
-    prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const override;
+    std::function<void(OpContext*)>
+    MakeVectorPrefetch(FieldId field_id,
+                       const std::shared_ptr<const SegmentReadSnapshot>&
+                           snapshot) const override;
 
     std::shared_ptr<milvus::exec::SimpleGeometryCache>
     GetGeometryCache(FieldId field_id) const override;

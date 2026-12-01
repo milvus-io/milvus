@@ -1223,7 +1223,9 @@ TEST(SealedLazyIndexSlot, HnswArtifactStaysColdUntilPin) {
     auto pin = sealed->CreateIndexReader(nullptr, key);
     EXPECT_EQ(loaded.Value(), loaded_before);
     // Even an already resolved Index needs an explicit engine prefetch.
-    sealed->prefetch_vector(nullptr, vector);
+    auto warm =
+        sealed->MakeVectorPrefetch(vector, sealed->CaptureReadSnapshot());
+    warm(nullptr);
     EXPECT_EQ(loaded.Value(), loaded_before + 1);
     ASSERT_TRUE(pin);
     const auto* reader = dynamic_cast<const index::IVectorReader*>(pin.get());
