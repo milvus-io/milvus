@@ -221,6 +221,10 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
+	frozen, err = frozen.Confirm(ctx, opt.Channel, cp)
+	if err != nil {
+		return nil, err
+	}
 	if opt.Channel.WALReplicaID != 0 {
 		if readSide == nil {
 			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp)
@@ -438,7 +442,7 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALI
 	}
 	if stored == nil || stored.RecoveryMagic == utility.RecoveryMagicStreamingInitialized {
 		l.Close()
-		return nil, merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint")
+		return nil, errors.Mark(merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint"), wal.ErrReplicaCheckpointNotReady)
 	}
 	if stored.RecoveryMagic != utility.RecoveryMagicRecoveryStorageV2 {
 		l.Close()
@@ -532,20 +536,11 @@ func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInf
 			cursor.Close()
 		}
 	}()
-	var snapshot *recovery.FrozenSnapshot
-	if cooperative {
-		snapshot, err = recovery.ReadFrozenSnapshot(ctx, target)
-		if err != nil {
-			return nil, err
-		}
-		if snapshot.Checkpoint != nil && floor > snapshot.Checkpoint.TimeTick {
-			return nil, merr.WrapErrServiceUnavailable("replica buffer no longer covers writer recovery checkpoint")
-		}
-		defer snapshot.Close()
-		if err := snapshot.Prepare(ctx, target, cursor, r.readQueries); err != nil {
-			return nil, err
-		}
+	snapshot, err := recovery.PrepareWriterSnapshot(ctx, target, cursor, floor, r.readQueries, cooperative)
+	if err != nil {
+		return nil, err
 	}
+	defer snapshot.Close()
 	if err := activate(ctx); err != nil {
 		return nil, err
 	}

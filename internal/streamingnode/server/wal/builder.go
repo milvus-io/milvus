@@ -12,6 +12,9 @@ import (
 // side effects became possible. Opening a new writer requires a fresh term.
 var ErrWriterTermConsumed = status.NewUnrecoverableError("writer term has already been used")
 
+// ErrReplicaCheckpointNotReady means only a writer can establish the reader baseline.
+var ErrReplicaCheckpointNotReady = status.NewIgnoreOperation("waiting for writer to publish the replica recovery checkpoint")
+
 // OpenerBuilder is the interface for build wal opener.
 type OpenerBuilder interface {
 	// Name of the wal builder, should be a lowercase string.

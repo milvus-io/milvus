@@ -18,6 +18,7 @@ import (
 	lockinterceptor "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -60,6 +61,40 @@ func TestReplicaOrFlushAppendStopsOnWALCancellation(t *testing.T) {
 			require.EqualValues(t, 1, persisted.Load(), "an uncertain append must be recovered before any further write")
 		})
 	}
+}
+
+func TestSealHandoffWaitsForPhysicalAppend(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		close(entered)
+		select {
+		case <-release:
+			return finishFenceTestAppend(ctx, 1), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}))
+	w.writerCtx, w.cancelWriter = context.WithCancel(w.availableCtx)
+	w.replicaPublisher = replica.NewPublisher(nil)
+	appended := make(chan error, 1)
+	go func() {
+		_, err := w.Append(t.Context(), message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(1).WithLastConfirmedUseMessageID())
+		appended <- err
+	}()
+	waitFenceTestSignal(t, entered)
+	sealed := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), fenceTestTimeout)
+	defer cancel()
+	go func() { sealed <- w.SealHandoff(ctx) }()
+	waitFenceTestSignal(t, w.writerCtx.Done())
+	select {
+	case err := <-sealed:
+		t.Fatalf("Seal finished before physical append returned: %v", err)
+	default:
+	}
+	close(release)
+	require.NoError(t, waitFenceTestError(t, appended))
+	require.NoError(t, waitFenceTestError(t, sealed))
 }
 
 func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *testing.T) {

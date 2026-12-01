@@ -14,16 +14,15 @@ import (
 )
 
 var (
-	_       interceptors.Interceptor                  = (*redoAppendInterceptor)(nil)
-	_       interceptors.InterceptorWithGracefulClose = (*redoAppendInterceptor)(nil)
-	ErrRedo                                           = errors.New("redo")
+	_       interceptors.Interceptor = (*redoAppendInterceptor)(nil)
+	ErrRedo                          = errors.New("redo")
 )
 
 // redoAppendInterceptor is an append interceptor to retry the append operation if needed.
 // It's useful when the append operation want to refresh the append context (such as timetick belong to the message)
 type redoAppendInterceptor struct {
 	shardManager shards.ShardManager
-	gracefulStop chan struct{}
+	writerDone   <-chan struct{}
 }
 
 func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
@@ -82,44 +81,37 @@ func prepareRunner(ctx context.Context, preparation *function.PreparationRequire
 
 // waitUntilGrowingSegmentReady waits until the growing segment is ready if msg is insert.
 func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context, msg message.MutableMessage) error {
-	if msg.MessageType() == message.MessageTypeInsert {
-		insertMessage := message.MustAsMutableInsertMessageV1(msg)
-		h := insertMessage.Header()
-		if len(h.Partitions) != 1 {
-			// TODO: We will support multi-partition insert in the future.
-			panic("insert message should only have one partition")
-		}
-		for _, partition := range h.Partitions {
-			uniqueKey := shards.PartitionUniqueKey{CollectionID: h.CollectionId, PartitionID: partition.PartitionId}
-			ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
-			if err != nil {
-				if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {
-					return status.NewUnrecoverableError("fail to wait growing segment ready, %s", err.Error())
-				}
-				return err
-			}
-			select {
-			case <-ready:
-				continue
-			default:
-			}
-			return interceptors.WaitOutsideAppend(ctx, func() error {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-ready:
-					return nil
-				case <-r.gracefulStop:
-					return status.NewOnShutdownError("redo interceptor is on shutdown")
-				}
-			})
-		}
+	if msg.MessageType() != message.MessageTypeInsert {
+		return nil
 	}
-	return nil
-}
-
-func (r *redoAppendInterceptor) GracefulClose() {
-	close(r.gracefulStop)
+	header := message.MustAsMutableInsertMessageV1(msg).Header()
+	if len(header.Partitions) != 1 {
+		// TODO: We will support multi-partition insert in the future.
+		panic("insert message should only have one partition")
+	}
+	key := shards.PartitionUniqueKey{CollectionID: header.CollectionId, PartitionID: header.Partitions[0].PartitionId}
+	ready, err := r.shardManager.WaitUntilGrowingSegmentReady(key)
+	if err != nil {
+		if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {
+			return status.NewUnrecoverableError("fail to wait growing segment ready, %s", err.Error())
+		}
+		return err
+	}
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
+	return interceptors.WaitOutsideAppend(ctx, func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+			return nil
+		case <-r.writerDone:
+			return status.NewOnShutdownError("WAL writer stopped while waiting for a growing segment")
+		}
+	})
 }
 
 func (r *redoAppendInterceptor) Close() {}

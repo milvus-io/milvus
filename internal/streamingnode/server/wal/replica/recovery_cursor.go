@@ -75,24 +75,42 @@ func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*ut
 }
 
 // TakeAvailable transfers the confirmed suffix to a staged RecoveryStorage.
-// Messages observed later are delivered by Next after the new writer opens.
 func (c *RecoveryCursor) TakeAvailable() ([]message.ImmutableMessage, error) {
+	batch, _, err := c.StageAvailable(false)
+	return batch, err
+}
+
+// StageAvailable transfers the current suffix. An unconfirmed writer keeps
+// it pinned until it adopts the staged state and calls the returned release.
+func (c *RecoveryCursor) StageAvailable(unconfirmed bool) ([]message.ImmutableMessage, func(), error) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.cursors[c]; !ok || b.closed {
-		return nil, io.EOF
+		return nil, nil, io.EOF
 	}
-	return c.takeLocked(), nil
+	batch := c.availableLocked()
+	through := b.through
+	if !unconfirmed {
+		c.advanceLocked(through)
+		return batch, nil, nil
+	}
+	return batch, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		c.advanceLocked(through)
+	}, nil
 }
 
-func (c *RecoveryCursor) takeLocked() []message.ImmutableMessage {
-	b := c.buffer
-	i := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > c.through })
-	batch := slices.Clone(b.tail[i:])
-	c.through = b.through
-	b.truncateLocked()
-	return batch
+func (c *RecoveryCursor) availableLocked() []message.ImmutableMessage {
+	tail := c.buffer.tail
+	i := sort.Search(len(tail), func(i int) bool { return tail[i].TimeTick() > c.through })
+	return slices.Clone(tail[i:])
+}
+
+func (c *RecoveryCursor) advanceLocked(through uint64) {
+	c.through = through
+	c.buffer.truncateLocked()
 }
 
 func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, error) {
@@ -104,7 +122,8 @@ func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, 
 			return nil, io.EOF
 		}
 		if b.through > c.through {
-			batch := c.takeLocked()
+			batch := c.availableLocked()
+			c.advanceLocked(b.through)
 			b.mu.Unlock()
 			return batch, nil
 		}

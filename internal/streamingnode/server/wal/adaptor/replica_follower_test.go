@@ -20,12 +20,15 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -286,6 +289,40 @@ func TestReplicaWatchReportsPinnedFloorAndResendsOnReconnect(t *testing.T) {
 	require.EqualValues(t, 130, floor())
 }
 
+func TestSealHandoffDrainsInsertWaitingForSegment(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	opener, _, _ := coldReplicaTestOpener(t)
+	opener.interceptorBuilders = []interceptors.InterceptorBuilder{redo.NewInterceptorBuilder()}
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), Term: 1, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	instance, err := opener.Open(ctx, &wal.OpenOption{Channel: channel, DisableFlusher: true})
+	require.NoError(t, err)
+	w := instance.(*walAdaptorImpl)
+	waiting, ready := make(chan struct{}), make(chan struct{})
+	// Keep the allocating worker from completing CreateSegment before Seal.
+	defer close(ready)
+	defer mockey.Mock(mockey.GetMethod(w.param.ShardManager, "WaitUntilGrowingSegmentReady")).To(func(shards.PartitionUniqueKey) (<-chan struct{}, error) {
+		close(waiting)
+		return ready, nil
+	}).Build().UnPatch()
+	insert := make(chan error, 1)
+	go func() {
+		_, err := w.Append(ctx, newPreparationTestInsert("pending-insert"))
+		insert <- err
+	}()
+	waitFenceTestSignal(t, waiting)
+	require.NoError(t, w.PrepareHandoff(ctx))
+	require.NoError(t, w.SealHandoff(ctx))
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN, status.AsStreamingError(waitFenceTestError(t, insert)).Code)
+	create := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CreateSegmentMessageHeader{}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable()
+	_, err = w.Append(ctx, create)
+	require.True(t, status.AsStreamingError(err).IsFenced())
+	reader := w.Demote()
+	defer reader.Close()
+	require.True(t, reader.IsAvailable())
+}
+
 func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -364,12 +401,14 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 	for _, tc := range []struct {
-		name                  string
-		checkpointed, promote bool
+		name                                        string
+		checkpointed, promote, unconfirmed, advance bool
 	}{
 		{name: "cold open with checkpointed commit", checkpointed: true},
 		{name: "commit first confirmed by writer startup barrier"},
 		{name: "promotion with commit in staged suffix", promote: true},
+		{name: "lease loss before Catchup with unchanged metadata", promote: true, unconfirmed: true},
+		{name: "lease loss before Catchup with late durable control update", promote: true, unconfirmed: true, advance: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -408,7 +447,15 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 				require.NoError(t, openErr)
 				ro := reader.(*roWALAdaptorImpl)
 				require.NoError(t, ro.WaitThrough(ctx, confirmed.TimeTick()))
-				writer, err = ro.Promote(ctx, channel, true, func(context.Context) error { return nil })
+				writer, err = ro.Promote(ctx, channel, !tc.unconfirmed, func(ctx context.Context) error {
+					if tc.advance {
+						// Same WAL position, newer component publication. The pinned
+						// suffix must still reconstruct the committed transaction.
+						cp.ControlCheckpointTimeTick = confirmed.TimeTick()
+						return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()})
+					}
+					return nil
+				})
 			}
 			require.NoError(t, err)
 			defer writer.Close()

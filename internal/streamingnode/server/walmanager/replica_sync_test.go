@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type replicaTestOpener struct{ wal.Opener }
@@ -38,6 +39,9 @@ func TestReplicaSync(t *testing.T) {
 		opening := make(chan struct{})
 		resume := make(chan struct{})
 		mockey.Mock((*replicaTestOpener).Open).To(func(_ *replicaTestOpener, ctx context.Context, opt *wal.OpenOption) (wal.WAL, error) {
+			if opt.Channel.AccessMode == types.AccessModeRO {
+				return nil, wal.ErrReplicaCheckpointNotReady
+			}
 			opens.Add(1)
 			close(opening)
 			select {
@@ -109,9 +113,15 @@ func TestReplicaSync(t *testing.T) {
 }
 
 func TestReplicaSyncAbandonedWriter(t *testing.T) {
+	grace := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+	old := grace.SwapTempValue("1ms")
+	t.Cleanup(func() { grace.SwapTempValue(old) })
 	mockey.PatchConvey("target failure survives Sync and control reconnect", t, func() {
 		var opens atomic.Int32
 		mockey.Mock((*replicaTestOpener).Open).To(func(_ *replicaTestOpener, ctx context.Context, opt *wal.OpenOption) (wal.WAL, error) {
+			if opt.Channel.AccessMode == types.AccessModeRO {
+				return nil, wal.ErrReplicaCheckpointNotReady
+			}
 			opens.Add(1)
 			if opt.Channel.Term == 7 {
 				return nil, wal.ErrWriterTermConsumed
@@ -176,6 +186,9 @@ func TestReplicaSyncAbandonedWriter(t *testing.T) {
 }
 
 func TestReplicaPromotionResults(t *testing.T) {
+	grace := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+	old := grace.SwapTempValue("1ms")
+	t.Cleanup(func() { grace.SwapTempValue(old) })
 	mockey.PatchConvey("a failed promotion preserves the reader until the next writer grant", t, func() {
 		reader := &handoffTestWAL{}
 		reader.channel = types.PChannelInfo{Name: "p", WALReplicaID: 30, AccessMode: types.AccessModeRO}
@@ -383,9 +396,9 @@ func TestReplicaColdWriterFailure(t *testing.T) {
 			return nil
 		})
 		defer c.Close()
-		mockey.Mock((*ReplicaControl).writerSource).Return(int64(1), nil).Build()
+		mockey.Mock((*ReplicaControl).writerSource).Return(writerRegistration{node: 1}, nil, nil).Build()
 		failure := context.DeadlineExceeded
-		mockey.Mock((*ReplicaControl).prepareSuccessor).To(func(*ReplicaControl, context.Context, *localReplica, wal.WAL, replicaTarget, int64) (wal.WAL, error) {
+		mockey.Mock((*writerHandoff).promote).To(func(*writerHandoff, context.Context, wal.WAL) (wal.WAL, error) {
 			return reader, failure
 		}).Build()
 		r := &localReplica{id: 5}
@@ -454,7 +467,7 @@ func TestReplicaLocallyReplacesWriterTerm(t *testing.T) {
 			return nil
 		})
 		defer c.Close()
-		mockey.Mock((*ReplicaControl).writerSource).Return(int64(0), nil).Build()
+		mockey.Mock((*ReplicaControl).writerSource).Return(writerRegistration{}, nil, nil).Build()
 		mockey.Mock((*handoffTestWAL).Promote).To(func(side *handoffTestWAL, ctx context.Context, grant types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
 			require.Same(t, reader, side)
 			require.Equal(t, want, grant)
