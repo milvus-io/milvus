@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -521,6 +522,11 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			log.Warn(ctx, "search/query channel failed",
 				mlog.Int64("nodeID", targetNode.NodeID),
 				mlog.Err(err))
+			// A write with an unknown result must not be replayed or blamed on
+			// the delegator that served the read preceding it.
+			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+				return false, err
+			}
 			// Check the caller context: a gRPC cancellation error does not
 			// unwrap to context.Canceled. Internal cancellation and deadline
 			// expiry keep the existing blacklist policy.
@@ -610,12 +616,24 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 	// Keep dispatched RPCs on the caller context during mixed-version upgrades.
 	// Older QueryNodes share cancellation across merged Search requests.
 	var wg errgroup.Group
+	var unknownOnce sync.Once
+	var unknownErr error
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			return lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			err := lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+				unknownOnce.Do(func() { unknownErr = err })
+			}
+			return err
 		})
 	}
-	return wg.Wait()
+	err = wg.Wait()
+	// A prior shard error must not make a possibly committed write look safe
+	// to replay. Keep the original error, including its VChannel context.
+	if unknownErr != nil {
+		return unknownErr
+	}
+	return err
 }
 
 // ExecuteOneChannel will execute at any one channel in collection
