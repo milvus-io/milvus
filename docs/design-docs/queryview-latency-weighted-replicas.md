@@ -29,9 +29,14 @@ When either latency-weighted selection or hedging is enabled, legacy Search and
 Query retain batch reduction with isolated attempt results. For supported Query
 requests, `proxy.queryView.enableReduceStream` enables chunked `QueryOnViewStream`
 transport inside each adaptive attempt. All workers must reach EOF before the
-winner publishes its chunks to the batch reducer; failed and losing attempts
-never publish. Chunking avoids a single oversized RPC response, but still buffers
-complete attempt results and does not provide a streaming memory bound. A single
+winner publishes one reconstructed result per worker to the batch reducer; failed
+and losing attempts never publish. Transport chunks are concatenated in receive
+order without another limit, offset, deduplication, or aggregation. Worker
+metadata (including `HasMoreResult`) stays attached to that complete result so
+iterator reduction cannot mistake a chunk boundary for an exhausted worker. Chunking avoids a single oversized RPC response, but still buffers
+complete attempt results and does not provide a streaming memory bound. During
+reconstruction the chunk payloads, row references, and materialized result can
+coexist; hedged attempts can each incur this cost. A single
 row larger than the gRPC receive limit can still fail. Losing attempts retain the
 existing completion/cancellation policy.
 Search retains unary adaptive execution. With both features disabled, the

@@ -25,6 +25,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -165,18 +167,28 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 							err = closeErr
 						}
 					}()
+					var chunks []*internalpb.RetrieveResults
 					for {
 						chunk, err := stream.Recv()
 						if errors.Is(err, io.EOF) {
-							return nil
+							break
 						}
 						if err != nil {
 							return err
 						}
-						if err := collect(&viewpb.QueryOnViewResponse{LegacyResults: chunk}, shard); err != nil {
+						if err := merr.Error(chunk.GetStatus()); err != nil {
 							return err
 						}
+						chunks = append(chunks, chunk)
 					}
+					if len(chunks) == 0 {
+						return nil
+					}
+					result, err := concatenateWorkerQueryChunks(chunks, req.Schema)
+					if err != nil {
+						return err
+					}
+					return collect(&viewpb.QueryOnViewResponse{LegacyResults: result}, shard)
 				},
 			},
 			commit: func(shard qviews.ShardID) error {
@@ -430,4 +442,32 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			return nil, overloadErr
 		}
 	}
+}
+
+// concatenateWorkerQueryChunks reverses SplitRetrieveResult after a worker's EOF.
+// A chunk is a transport boundary, not an independently drainable reduce input.
+// In particular, HasMoreResult describes the entire worker, not its first chunk.
+func concatenateWorkerQueryChunks(chunks []*internalpb.RetrieveResults, schema *schemapb.CollectionSchema) (*internalpb.RetrieveResults, error) {
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	var rows []queryutil.RowRef
+	for i, chunk := range chunks {
+		for row := 0; row < queryutil.GetRowCount(chunk); row++ {
+			rows = append(rows, queryutil.NewRowRef(i, int64(row)))
+		}
+	}
+	merged, err := queryutil.BuildMergedRetrieveResults(chunks, rows, schema)
+	if err != nil {
+		return nil, err
+	}
+	// SplitRetrieveResult puts all worker-level metadata on the first chunk.
+	// Keep it exactly once; replace only the reconstructed row payload.
+	result := chunks[0]
+	result.Ids = merged.Ids
+	result.FieldsData = merged.FieldsData
+	result.ComputedResults = merged.ComputedResults
+	result.ElementLevel = merged.ElementLevel
+	result.ElementIndices = merged.ElementIndices
+	return result, nil
 }

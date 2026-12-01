@@ -17,6 +17,7 @@ package queryclient
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -107,9 +108,8 @@ func TestAdaptiveQueryStreamCommitsOnlyCompleteWinner(t *testing.T) {
 				require.Equal(t, uint64(200), plan.Mvcc.GrowingTimetick)
 				require.Len(t, collector.results, 1)
 				chunks := collector.results[plan.ShardID.String()]
-				require.Len(t, chunks, 2)
-				require.Equal(t, []int64{2}, chunks[0].GetIds().GetIntId().GetData())
-				require.Equal(t, []int64{3}, chunks[1].GetIds().GetIntId().GetData())
+				require.Len(t, chunks, 1)
+				require.Equal(t, []int64{2, 3}, chunks[0].GetIds().GetIntId().GetData())
 				require.Equal(t, 1, primary.closeCount())
 				require.Equal(t, 1, backup.closeCount())
 			})
@@ -201,7 +201,7 @@ func TestAdaptiveQueryStreamAvoidsUnaryReceiveLimit(t *testing.T) {
 	plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4096}, Reducer: collector, StreamChunkBytes: 1024})
 	require.NoError(t, err)
 	chunks := collector.results[plan.ShardID.String()]
-	require.Greater(t, len(chunks), 1)
+	require.Len(t, chunks, 1)
 	var received []int64
 	var count, dataSize int64
 	for _, chunk := range chunks {
@@ -229,43 +229,174 @@ func TestLegacyAdaptiveQueryChunkedBatchParity(t *testing.T) {
 	original.AllRetrieveCount = 42
 	original.HasMoreResult = true
 	original.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 100}
-	for _, enabled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unary", true: "chunked"}[enabled], func(t *testing.T) {
-			streamed := false
-			service := &legacyServiceClient{
-				queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-					return &viewpb.QueryOnViewResponse{LegacyResults: proto.Clone(original).(*internalpb.RetrieveResults)}, nil
-				},
-				queryOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-					streamed = true
-					require.Equal(t, int64(16), req.StreamChunkBytes)
-					chunks, err := queryreducestream.SplitRetrieveResult(proto.Clone(original).(*internalpb.RetrieveResults), 16)
-					if err != nil {
-						return nil, err
+	for _, reduceType := range []reduce.IReduceType{reduce.IReduceNoOrder, reduce.IReduceInOrder, reduce.IReduceInOrderForBest} {
+		for _, hasMore := range []bool{false, true} {
+			original.HasMoreResult = hasMore
+			for _, enabled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("reduce=%d/more=%t/%s", reduceType, hasMore, map[bool]string{false: "unary", true: "chunked"}[enabled]), func(t *testing.T) {
+					streamed := false
+					service := &legacyServiceClient{
+						queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+							return &viewpb.QueryOnViewResponse{LegacyResults: proto.Clone(original).(*internalpb.RetrieveResults)}, nil
+						},
+						queryOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+							streamed = true
+							require.Equal(t, int64(16), req.StreamChunkBytes)
+							chunks, err := queryreducestream.SplitRetrieveResult(proto.Clone(original).(*internalpb.RetrieveResults), 16)
+							if err != nil {
+								return nil, err
+							}
+							stream := &fakeQueryStream{}
+							for _, chunk := range chunks {
+								stream.recv = append(stream.recv, fakeQueryStreamRecv{chunk: chunk})
+							}
+							return stream, nil
+						},
 					}
-					stream := &fakeQueryStream{}
-					for _, chunk := range chunks {
-						stream.recv = append(stream.recv, fakeQueryStreamRecv{chunk: chunk})
-					}
-					return stream, nil
-				},
+					shard := adaptiveTestClient(adaptiveQueryPlanner(), service)
+					cfg := adaptiveTestConfig()
+					cfg.HedgeMinDelay = time.Hour
+					shard.selectionConfig = func() ReplicaSelectionConfig { return cfg }
+					client := &legacyClient{shardClient: shard, shardResolver: &legacyResolver{vchannels: []string{"channel"}}}
+					result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4, ReduceType: int32(reduceType), SerializedExprPlan: expr}, Schema: schema, AllowStreaming: enabled, ReduceStreamChunkBytes: 16})
+					require.NoError(t, err)
+					require.Equal(t, enabled, streamed)
+					require.Nil(t, result.Stream)
+					require.Len(t, result.Results, 1)
+					got := result.Results[0]
+					require.Equal(t, []int64{1, 2, 3, 4}, got.GetIds().GetIntId().GetData())
+					require.Equal(t, []int64{10, 20, 30, 40}, got.FieldsData[0].GetScalars().GetLongData().Data)
+					require.Equal(t, int64(42), got.AllRetrieveCount)
+					require.Equal(t, int64(100), got.GetCostAggregation().GetTotalRelatedDataSize())
+					require.Equal(t, uint64(100), got.MvccTimestamp)
+				})
 			}
-			shard := adaptiveTestClient(adaptiveQueryPlanner(), service)
-			cfg := adaptiveTestConfig()
-			cfg.HedgeMinDelay = time.Hour
-			shard.selectionConfig = func() ReplicaSelectionConfig { return cfg }
-			client := &legacyClient{shardClient: shard, shardResolver: &legacyResolver{vchannels: []string{"channel"}}}
-			result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4, SerializedExprPlan: expr}, Schema: schema, AllowStreaming: enabled, ReduceStreamChunkBytes: 16})
+		}
+	}
+}
+
+// SplitRetrieveResult places worker metadata on its first transport chunk.
+// Reassembly must copy every row without applying another limit or deduplication.
+func TestAdaptiveWorkerChunksRoundTrip(t *testing.T) {
+	for _, elementLevel := range []bool{false, true} {
+		t.Run(fmt.Sprint(elementLevel), func(t *testing.T) {
+			original := newTestQueryChunk([]int64{1, 1, 2, 3})
+			original.HasMoreResult = true
+			original.AllRetrieveCount = 42
+			original.ReqID = 123
+			original.MvccTimestamp = 456
+			original.FeatureBits = 7
+			original.ScannedRemoteBytes = 100
+			original.ScannedTotalBytes = 200
+			original.ChannelIDsRetrieved = []string{"channel"}
+			original.SealedSegmentIDsRetrieved = []int64{1000}
+			original.GlobalSealedSegmentIDs = []int64{1001}
+			original.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 789}
+			original.ElementLevel = elementLevel
+			if elementLevel {
+				original.ElementIndices = []*internalpb.ElementIndices{{Indices: []int32{0}}, {Indices: []int32{1}}, {Indices: []int32{0}}, {Indices: []int32{0}}}
+			}
+			nullable := proto.Clone(original.FieldsData[0]).(*schemapb.FieldData)
+			nullable.FieldId = 102
+			typeutil.SetFieldDataValidData(nullable, []bool{true, false, true, true})
+			nullable.GetScalars().GetLongData().Data = []int64{10, 0, 20, 30}
+			original.FieldsData = append(original.FieldsData, nullable)
+			timestamp := proto.Clone(original.FieldsData[0]).(*schemapb.FieldData)
+			timestamp.FieldId = 1
+			original.FieldsData = append(original.FieldsData, timestamp)
+			computed := proto.Clone(nullable).(*schemapb.FieldData)
+			computed.FieldName = "computed"
+			original.ComputedResults = []*schemapb.FieldData{computed}
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_Int64}, {FieldID: 102, DataType: schemapb.DataType_Int64, Nullable: true}}}
+			chunks, err := queryreducestream.SplitRetrieveResult(proto.Clone(original).(*internalpb.RetrieveResults), 16)
 			require.NoError(t, err)
-			require.Equal(t, enabled, streamed)
-			require.Nil(t, result.Stream)
-			require.Len(t, result.Results, 1)
-			got := result.Results[0]
-			require.Equal(t, []int64{1, 2, 3, 4}, got.GetIds().GetIntId().GetData())
-			require.Equal(t, []int64{10, 20, 30, 40}, got.FieldsData[0].GetScalars().GetLongData().Data)
-			require.Equal(t, int64(42), got.AllRetrieveCount)
-			require.Equal(t, int64(100), got.GetCostAggregation().GetTotalRelatedDataSize())
-			require.Equal(t, uint64(100), got.MvccTimestamp)
+			require.Greater(t, len(chunks), 1)
+			got, err := concatenateWorkerQueryChunks(chunks, schema)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(original, got), "expected %v, got %v", original, got)
 		})
+	}
+}
+
+func TestAdaptiveIteratorPagesAcrossWorkers(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	for _, reduceType := range []reduce.IReduceType{reduce.IReduceInOrder, reduce.IReduceInOrderForBest} {
+		for _, workers := range []int{1, 2} {
+			t.Run(fmt.Sprintf("reduce=%d/workers=%d", reduceType, workers), func(t *testing.T) {
+				lowerBound := int64(0)
+				for page := 0; page < 3; page++ {
+					offset := int64(0)
+					if page == 0 {
+						offset = 2
+					}
+					filter, err := planparserv2.CreateRetrievePlan(helper, fmt.Sprintf("id > %d", lowerBound), nil)
+					require.NoError(t, err)
+					expr, err := proto.Marshal(filter)
+					require.NoError(t, err)
+					response := func(node qviews.WorkNode) *internalpb.RetrieveResults {
+						first := int64(1)
+						if workers == 2 && node.(qviews.QueryNode).ID == 12 {
+							first = 2
+						}
+						var ids []int64
+						for i := first; i <= 8; i += int64(workers) {
+							ids = append(ids, lowerBound+i)
+						}
+						r := newTestQueryChunk(ids)
+						r.HasMoreResult = true
+						return r
+					}
+					service := &legacyServiceClient{
+						queryOnView: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+							return &viewpb.QueryOnViewResponse{LegacyResults: response(node)}, nil
+						},
+						queryOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+							chunks, err := queryreducestream.SplitRetrieveResult(response(node), 16)
+							if err != nil {
+								return nil, err
+							}
+							stream := &fakeQueryStream{}
+							for _, chunk := range chunks {
+								stream.recv = append(stream.recv, fakeQueryStreamRecv{chunk: chunk})
+							}
+							return stream, nil
+						},
+					}
+					planner := adaptiveQueryPlanner()
+					originalPlan := planner.plan
+					planner.plan = func(ctx context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+						r, err := originalPlan(ctx, shard, req)
+						if err == nil && workers == 2 {
+							r.Plan.WorkNodes = append(r.Plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 12}}})
+						}
+						return r, err
+					}
+					shard := adaptiveTestClient(planner, service)
+					cfg := adaptiveTestConfig()
+					cfg.HedgeMinDelay = time.Hour
+					shard.selectionConfig = func() ReplicaSelectionConfig { return cfg }
+					client := &legacyClient{shardClient: shard, shardResolver: &legacyResolver{vchannels: []string{"channel"}}}
+					var unary *internalpb.RetrieveResults
+					for _, streaming := range []bool{false, true} {
+						result, err := client.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 4 + offset, ReduceType: int32(reduceType), SerializedExprPlan: expr}, Schema: schema, AllowStreaming: streaming, ReduceStreamChunkBytes: 16})
+						require.NoError(t, err)
+						require.Len(t, result.Results, 1)
+						got := result.Results[0]
+						if !streaming {
+							unary = got
+						} else {
+							require.True(t, proto.Equal(unary, got), "unary=%v streamed=%v", unary, got)
+						}
+						// Proxy skips offset after shard reduction; a transport chunk
+						// must not exhaust the page before those prefix rows are available.
+						require.GreaterOrEqual(t, len(got.GetIds().GetIntId().Data), int(4+offset))
+						require.Equal(t, []int64{lowerBound + offset + 1, lowerBound + offset + 2, lowerBound + offset + 3, lowerBound + offset + 4}, got.GetIds().GetIntId().Data[offset:offset+4])
+					}
+					lowerBound += 4 + offset
+				}
+			})
+		}
 	}
 }
