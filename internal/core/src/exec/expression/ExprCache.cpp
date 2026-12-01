@@ -361,17 +361,6 @@ ExprResCacheManager::GetMode() const {
 
 bool
 ExprResCacheManager::CanCacheSegment(SegmentType segment_type) const noexcept {
-    bool can_cache = false;
-    RunExprCacheBestEffort([&]() {
-        std::shared_lock state_lock(state_mutex_);
-        can_cache = CanCacheSegmentLocked(segment_type);
-    });
-    return can_cache;
-}
-
-bool
-ExprResCacheManager::CanCacheSegmentLocked(
-    SegmentType segment_type) const noexcept {
     return segment_type == SegmentType::Sealed;
 }
 
@@ -601,13 +590,12 @@ ExprResCacheManager::ObserveMiss(const Key& key,
                                  int64_t active_count,
                                  SegmentType segment_type) {
     AdmissionTicket ticket;
-    if (!IsEnabled() || active_count < 0) {
+    if (!IsEnabled() || active_count < 0 || !CanCacheSegment(segment_type)) {
         return ticket;
     }
 
     std::shared_lock state_lock(state_mutex_);
-    if (!IsEnabled() || !CanCacheSegmentLocked(segment_type) ||
-        (!key.generation || key.generation->IsRetired())) {
+    if (!IsEnabled() || (!key.generation || key.generation->IsRetired())) {
         return ticket;
     }
 

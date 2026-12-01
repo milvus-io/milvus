@@ -340,10 +340,6 @@ class ExprResCacheManager {
                    Value& out_value,
                    const std::function<void()>& before_decode = {});
 
-    // Requires state_mutex_ to be held.
-    bool
-    CanCacheSegmentLocked(SegmentType segment_type) const noexcept;
-
     size_t
     GetDiskCurrentBytesLocked() const;
 
