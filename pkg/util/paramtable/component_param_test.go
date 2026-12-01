@@ -744,6 +744,35 @@ func TestResolveLoadAdmissionLimitsPreservesConfiguredSources(t *testing.T) {
 	}
 }
 
+func TestDiskWriteNumThreads(t *testing.T) {
+	configDir, err := filepath.Abs("../../../configs")
+	require.NoError(t, err)
+	t.Setenv("MILVUSCONF", configDir)
+	for _, tc := range []struct {
+		name  string
+		files []string
+	}{
+		{name: "unset"},
+		{name: "shipped yaml", files: []string{"milvus.yaml"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(tc.files))
+			t.Cleanup(base.mgr.Close)
+			params := &ComponentParam{}
+			params.Init(base)
+			item := &params.CommonCfg.DiskWriteNumThreads
+			assert.False(t, item.Export)
+			assert.Equal(t, hardware.GetCPUNum(), item.GetAsInt())
+			for _, value := range []int{0, 3} {
+				require.NoError(t, params.Save(item.Key, fmt.Sprint(value)))
+				assert.Equal(t, value, item.GetAsInt())
+			}
+			require.NoError(t, params.Reset(item.Key))
+			assert.Equal(t, hardware.GetCPUNum(), item.GetAsInt())
+		})
+	}
+}
+
 func TestQueryNodeLoadConfigKeys(t *testing.T) {
 	pt := &ComponentParam{}
 	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
@@ -754,7 +783,7 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 		removedKey string
 		value      string
 	}{
-		{&cfg.LoadAsyncReadEnabled, "queryNode.segcore.load.asyncReadEnabled", "queryNode.segcore.storageV2.enableAsyncLoad", "true"},
+		{&cfg.LoadAsyncReadEnabled, "queryNode.segcore.load.asyncReadEnabled", "queryNode.segcore.storageV2.enableAsyncLoad", "false"},
 		{&cfg.LoadExecutorThreads, "queryNode.segcore.load.executorThreads", "queryNode.segcore.storageV2.asyncLoadThreadPoolSize", "3"},
 		{&cfg.LoadTransientBudgetBytes, "queryNode.segcore.load.admission.transientBudgetBytes", "common.loadTransientBudgetBytes", "1234"},
 		{&cfg.LoadAdmissionSlots, "queryNode.segcore.load.admission.slots", "common.loadAdmissionSlots", "9"},
@@ -946,9 +975,11 @@ func TestComponentParam(t *testing.T) {
 
 		assert.Equal(t, "queryNode.segcore.load.asyncReadEnabled", item.Key)
 		assert.False(t, item.Export)
-		assert.False(t, item.GetAsBool())
+		assert.True(t, item.GetAsBool())
 
-		params.Save(item.Key, "true")
+		require.NoError(t, params.Save(item.Key, "false"))
+		assert.False(t, item.GetAsBool())
+		require.NoError(t, params.Reset(item.Key))
 		assert.True(t, item.GetAsBool())
 	})
 
@@ -987,9 +1018,9 @@ func TestComponentParam(t *testing.T) {
 
 		assert.False(t, Params.LoadAdmissionSlots.Export)
 		defer params.Reset(Params.LoadAdmissionSlots.Key)
-		assert.Equal(t, int64(2*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
+		assert.Equal(t, int64(10*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "-1")
-		assert.Equal(t, int64(2*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
+		assert.Equal(t, int64(10*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "16")
 		assert.Equal(t, int64(16), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "0")
@@ -1339,6 +1370,7 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, int64(1024), Params.MaxSearchAggregationResultEntries.GetAsInt64())
 		params.Reset(Params.MaxSearchAggregationResultEntries.Key)
 		assert.Equal(t, int64(10000), Params.MaxSearchAggregationResultEntries.GetAsInt64())
+		assert.Equal(t, int64(3), Params.HybridSearchGroupSizeFactor.GetAsInt64())
 
 		assert.Equal(t, int64(16), Params.DDLConcurrency.GetAsInt64())
 		assert.Equal(t, int64(16), Params.DCLConcurrency.GetAsInt64())
@@ -1964,7 +1996,10 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, params.StreamingCfg.WALRecoverySchemaExpirationTolerance.GetAsDurationByParse())
 		assert.Equal(t, 100, params.StreamingCfg.WALRecoveryMaxDirtyMessage.GetAsInt())
 		assert.Equal(t, 10*time.Second, params.StreamingCfg.WALRecoveryPersistInterval.GetAsDurationByParse())
-		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize())
+		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.SummaryMaxRetentionBytes.GetAsSize())
+		assert.Equal(t, 24*time.Hour, params.StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse())
+		assert.Equal(t, 10*time.Minute, params.StreamingCfg.SummaryGCIntervalDuration.GetAsDurationByParse())
+		assert.Equal(t, 24*time.Hour, params.StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse())
 		assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())
 		assert.Equal(t, 256, params.StreamingCfg.IdempotencyMaxKeyLength.GetAsInt())
 		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.WALRecoveryTailLowWatermark.GetAsSize())
@@ -2056,7 +2091,7 @@ func TestComponentParam(t *testing.T) {
 		params.Save(params.StreamingCfg.WALRecoveryGracefulCloseTimeout.Key, "4s")
 		params.Save(params.StreamingCfg.WALRecoveryMaxDirtyMessage.Key, "200")
 		params.Save(params.StreamingCfg.WALRecoveryPersistInterval.Key, "20s")
-		params.Save(params.StreamingCfg.SummaryMaxBytesPerPChannel.Key, "1GB")
+		params.Save(params.StreamingCfg.SummaryMaxRetentionBytes.Key, "1GB")
 		params.Save(params.StreamingCfg.IdempotencyMaxKeyLength.Key, "2048")
 		params.Save(params.StreamingCfg.WALRecoveryTailLowWatermark.Key, "1g")
 		params.Save(params.StreamingCfg.WALRecoveryTailSoftWatermark.Key, "2g")
@@ -2088,7 +2123,7 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 4*time.Second, params.StreamingCfg.WALRecoveryGracefulCloseTimeout.GetAsDurationByParse())
 		assert.Equal(t, 200, params.StreamingCfg.WALRecoveryMaxDirtyMessage.GetAsInt())
 		assert.Equal(t, 20*time.Second, params.StreamingCfg.WALRecoveryPersistInterval.GetAsDurationByParse())
-		assert.Equal(t, int64(1024*1024*1024), params.StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize())
+		assert.Equal(t, int64(1024*1024*1024), params.StreamingCfg.SummaryMaxRetentionBytes.GetAsSize())
 		assert.Equal(t, 2048, params.StreamingCfg.IdempotencyMaxKeyLength.GetAsInt())
 		assert.Equal(t, int64(1*1024*1024*1024), params.StreamingCfg.WALRecoveryTailLowWatermark.GetAsSize())
 		assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.WALRecoveryTailSoftWatermark.GetAsSize())

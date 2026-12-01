@@ -32,6 +32,7 @@ enum SegmentLevel {
 }
 
 service DataCoord {
+  rpc GetDataViewRetention(GetDataViewRetentionRequest) returns (GetDataViewRetentionResponse) {}
   rpc GetStreamingNodeQueryViewResources(GetStreamingNodeQueryViewResourcesRequest) returns (GetStreamingNodeQueryViewResourcesResponse) {}
   rpc Flush(FlushRequest) returns (FlushResponse) {}
   // FlushAll flushes all data in the cluster.
@@ -305,12 +306,16 @@ message GetSegmentInfoRequest {
   common.MsgBase base = 1;
   repeated int64 segmentIDs = 2;
   bool includeUnHealthy =3;
+  // A nonzero collection ID requests the index resource projection for preflight checks.
+  int64 index_resource_collection_id = 4;
 }
 
 message GetSegmentInfoResponse {
   common.Status status = 1;
   repeated SegmentInfo infos = 2;
   map<string, msg.MsgPosition> channel_checkpoint = 3;
+  // An entry, including an empty one, replaces GetIndexInfos for estimation.
+  map<int64, index.SegmentInfo> index_resource_info = 4;
 }
 
 message GetInsertBinlogPathsRequest {
@@ -517,6 +522,7 @@ message SegmentIndexSummary {
   int32 vector_engine_version = 8;
   int32 scalar_engine_version = 9;
   string index_type = 10;
+  optional int64 num_rows = 11;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -2213,6 +2219,9 @@ message SnapshotMetadata {
   repeated int64 segment_ids = 7;
   repeated int64 build_ids = 8;
   SnapshotLayout layout = 9;
+  // Build IDs not represented in the snapshot's file records resolve from the
+  // exact StorageV3 manifests selected at capture time.
+  bool index_files_from_manifest = 10;
 }
 
 message RestoreSnapshotInfo {
@@ -2485,4 +2494,20 @@ message SnapshotSummary {
   // Same Milvus timestamp and semantics as DescribeSnapshot.create_ts.
   int64 create_ts = 2;
   string description = 3;
+}
+
+// Supplies per-VChannel Summary retention from the oldest retained DataView of each
+// collection. A missing shard is not permission to release its history.
+message GetDataViewRetentionRequest {
+  common.MsgBase base = 1;
+  string pchannel = 2;
+}
+
+message GetDataViewRetentionResponse {
+  common.Status status = 1;
+  // Parallel arrays: entry i identifies one shard on the requested PChannel.
+  // Missing channels keep their local retention; omission never permits GC.
+  repeated int64 collection_ids = 2 [packed = true];
+  repeated uint32 vchannel_indices = 3 [packed = true];
+  repeated uint64 transform_start_after_timeticks = 4 [packed = true];
 }

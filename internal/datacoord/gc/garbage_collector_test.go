@@ -2380,21 +2380,23 @@ func TestGarbageCollector_recycleChannelMeta(t *testing.T) {
 
 	store.RemoveCollection(123)
 	store.RemoveCollection(124)
+	// dropping 123's meta deletes its segment change groups in the catalog
+	dropGroup := metastore.DeleteSegmentChangeGroupsOfCollection(123)
 	t.Run("drop collection meta fail keeps channel cp", func(t *testing.T) {
-		catalog.EXPECT().DropSegmentChangeGroups(mock.Anything, int64(123)).Return(errors.New("mock error")).Once()
+		catalog.EXPECT().Update(mock.Anything, dropGroup).Return(errors.New("mock error")).Once()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		assert.Equal(t, 4, len(m.MetaStore.GetChannelCheckpoints()))
 	})
 
 	t.Run("drop channel cp fail", func(t *testing.T) {
-		catalog.EXPECT().DropSegmentChangeGroups(mock.Anything, int64(123)).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, dropGroup).Return(nil).Once()
 		catalog.EXPECT().DropChannelCheckpoint(mock.Anything, mock.Anything).Return(errors.New("mock error")).Twice()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		assert.Equal(t, 4, len(m.MetaStore.GetChannelCheckpoints()))
 	})
 
 	t.Run("channel cp gc ok", func(t *testing.T) {
-		catalog.EXPECT().DropSegmentChangeGroups(mock.Anything, int64(123)).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, dropGroup).Return(nil).Once()
 		catalog.EXPECT().DropChannelCheckpoint(mock.Anything, mock.Anything).Return(nil).Twice()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		// 123's checkpoints are GC'd (its segments are all recycled); 124's
@@ -3115,7 +3117,7 @@ func TestGarbageCollector_recycleDroppedSegments_RecyclesSegmentIndexMeta(t *tes
 		DropTolerance:        0,
 	}))
 
-	assert.Empty(t, dm.IndexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID),
+	assert.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(segment.CollectionID, segment.ID),
 		"deleted field indexes are filtered by the existing query API")
 	assert.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(segment.ID), 1)
 
