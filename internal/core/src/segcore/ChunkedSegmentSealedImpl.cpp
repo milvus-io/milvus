@@ -8489,12 +8489,6 @@ ChunkedSegmentSealedImpl::ExecuteLoadDiffAsync(
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.fields_to_reload.empty()) {
-        tasks.push_back(
-            ReloadColumnsAsync(diff.fields_to_reload, op_ctx, current));
-    }
-
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (diff.load_external_manifest) {
         tasks.push_back(
             LoadColumnGroupsAsync(segment_load_info,
@@ -10237,34 +10231,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             }
         }
     }
-}
-
-folly::coro::Task<void>
-ChunkedSegmentSealedImpl::ReloadColumnsAsync(
-    const std::vector<FieldId>& field_ids,
-    milvus::OpContext* op_ctx,
-    std::shared_ptr<const PublishedSegmentState> current) {
-    std::vector<folly::coro::Task<void>> reload_tasks;
-    reload_tasks.reserve(field_ids.size());
-    for (auto& field_id : field_ids) {
-        auto future = RunMiddleLoadAsync(
-            [field_id,
-             op_ctx,
-             column = get_column(current->runtime, field_id)]() {
-                AssertInfo(column != nullptr,
-                           "cannot reload non-existing field column {}",
-                           field_id.get());
-                auto num_chunks = column->num_chunks();
-                std::vector<int64_t> chunk_ids(num_chunks);
-                for (int64_t chunk_id = 0; chunk_id < num_chunks; chunk_id++) {
-                    chunk_ids[chunk_id] = chunk_id;
-                }
-                column->PrefetchChunks(op_ctx, chunk_ids);
-            });
-        reload_tasks.push_back(std::move(future));
-    }
-
-    co_await JoinLoadTasksAsync(std::move(reload_tasks));
 }
 
 folly::coro::Task<void>

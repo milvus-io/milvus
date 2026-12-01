@@ -2973,9 +2973,6 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffReloadFieldRawToNoRaw) {
         }
     }
     EXPECT_TRUE(found_108_in_replace);
-
-    // fields_to_reload should be empty (new path uses binlogs_to_replace)
-    EXPECT_TRUE(diff.fields_to_reload.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffReloadFieldIndexDropped) {
@@ -3063,7 +3060,6 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffNoReloadWhenIndexStaysRaw) {
     // No changes at all
     EXPECT_FALSE(diff.HasChanges());
     EXPECT_TRUE(diff.binlogs_to_replace.empty());
-    EXPECT_TRUE(diff.fields_to_reload.empty());
     EXPECT_TRUE(diff.field_data_to_drop.empty());
 }
 

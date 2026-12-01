@@ -85,8 +85,6 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
-    std::vector<FieldId> fields_to_reload;
-
     // Attempt interim construction after these raw fields are prepared. Target
     // persisted indexes and interim indexes retained from the input snapshot
     // are excluded before any load task starts; data/config checks remain local.
@@ -152,9 +150,9 @@ struct LoadDiff {
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||
-               !fields_to_reload.empty() || !interim_indexes_to_build.empty() ||
-               !indexes_to_drop.empty() || !json_indexes_to_drop.empty() ||
-               !field_data_to_drop.empty() || !fields_to_fill_default.empty() ||
+               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
+               !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
+               !fields_to_fill_default.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
                !json_stats_to_replace.empty() || !json_stats_to_drop.empty() ||
                !text_indexes_to_create.empty() || manifest_updated ||

@@ -11,8 +11,6 @@
 
 #pragma once
 
-#include <folly/coro/Task.h>
-
 #ifdef MILVUS_UNIT_TEST
 #include <folly/coro/BlockingWait.h>
 #endif
@@ -97,6 +95,15 @@
 namespace milvus::monitor {
 class SegmentLoadTiming;
 }
+
+namespace folly::coro {
+// Task is only used as an incomplete return type in the private coroutine
+// declarations below. Task.h is included by the implementations and by
+// unit-test translation units through BlockingWait.h, so this header does
+// not pull in the full coroutine dependency for every includer.
+template <typename T>
+class Task;
+}  // namespace folly::coro
 
 namespace milvus::segcore {
 
@@ -2193,12 +2200,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     ResolveVortexColumnGroupLocalFormats(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const SealedFieldLayoutPtr& schema_snapshot) const;
-
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    ReloadColumnsAsync(const std::vector<FieldId>& field_ids_to_reload,
-                       milvus::OpContext* op_ctx,
-                       std::shared_ptr<const PublishedSegmentState> current);
 
     // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
     folly::coro::Task<void>

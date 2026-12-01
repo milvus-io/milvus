@@ -144,9 +144,6 @@ struct LoadDiff {
     // Column groups for lazy loading (index has raw data)
     std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_lazyload;
 
-    // Fields to reload (when index raw data availability changes)
-    std::vector<FieldId> fields_to_reload;
-
     // Fields to fill with default values (schema evolution)
     std::vector<FieldId> fields_to_fill_default;
 
@@ -254,7 +251,7 @@ const (
 | Binlog Load | ✅ Implemented | Load field binlogs (Storage V1/V2) |
 | Column Group Load | ✅ Implemented | Load column groups (Storage V3) |
 | Lazy Loading | ✅ Implemented | Skip loading fields with index raw data |
-| Field Reload | ✅ Implemented | Reload when index raw data changes |
+| Field Reload | ✅ Implemented | Reload when index raw data changes, classified as binlog or column-group replacement |
 | Schema Evolution | ✅ Implemented | Fill default values for new fields |
 | Manifest Update | ✅ Implemented | Reopen when manifest path changes |
 | Legacy Format | ✅ Implemented | Handle V1 binlog format |
@@ -387,7 +384,7 @@ resources, and final publication. A single outer `blockingWait` runs
    sorted-PK and retained-index snapshot handling are unchanged.
    Initialize shared LOB metadata
    before concurrent readers can access it.
-2. Start independent formal-index, raw-field, reload, pre-built Text, and JSON
+2. Start independent formal-index, raw-field, pre-built Text, and JSON
    preparation tasks together. Their task vector is joined before dependent
    operations begin.
 3. Build struct offsets, fill defaults, then create every planned Text index in
