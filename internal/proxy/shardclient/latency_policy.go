@@ -61,7 +61,7 @@ func snapshotBalancer(balancer LBBalancer) (LBBalancer, *LatencyWeightedBalancer
 	return balancer, lw
 }
 
-// selectNodeWithPolicy may refresh shard locations and returns the scoped leader
+// selectNodeWithPolicy may refresh shard locations and returns the full leader
 // snapshot used for selection. Hedge execution performs that lookup
 // asynchronously and calls selectCandidate only after it completes.
 func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBalancer, lw *LatencyWeightedBalancer, workload ChannelWorkload, excludeNodes *typeutil.UniqueSet) (NodeInfo, bool, []NodeInfo, error) {
@@ -70,6 +70,7 @@ func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBal
 		if err != nil {
 			return NodeInfo{}, false, nil, err
 		}
+		allLeaders := leaders
 		leaders = FilterByResourceGroup(leaders, workload.ResourceGroup)
 		if !withCache && len(leaders) > 0 {
 			allExcluded := true
@@ -83,8 +84,8 @@ func (lb *LBPolicyImpl) selectNodeWithPolicy(ctx context.Context, balancer LBBal
 				excludeNodes.Clear()
 			}
 		}
-		node, selected, err := lb.selectCandidate(ctx, balancer, lw, workload, leaders, excludeNodes, false)
-		return node, selected, leaders, err
+		node, selected, err := lb.selectCandidate(ctx, balancer, lw, workload, allLeaders, excludeNodes, false)
+		return node, selected, allLeaders, err
 	}
 	node, selected, leaders, err := trySelectNode(true)
 	if err != nil {
@@ -126,6 +127,7 @@ func hasAlternativeLeader(leaders []NodeInfo, primary int64, excluded *typeutil.
 // selection and workload reservation both belong to the calling goroutine.
 func (lb *LBPolicyImpl) selectCandidate(ctx context.Context, balancer LBBalancer, lw *LatencyWeightedBalancer, workload ChannelWorkload, shardLeaders []NodeInfo, excludeNodes *typeutil.UniqueSet, forHedge bool) (_ NodeInfo, _ bool, err error) {
 	log := mlog.With(mlog.FieldCollectionID(workload.CollectionID), mlog.String("channelName", workload.Channel))
+	totalReplicas := len(shardLeaders)
 	shardLeaders = FilterByResourceGroup(shardLeaders, workload.ResourceGroup)
 	if len(shardLeaders) == 0 && workload.ResourceGroup != "" {
 		return NodeInfo{}, false, merr.WrapErrCollectionNotFullyLoaded(workload.CollectionID,
@@ -179,7 +181,7 @@ func (lb *LBPolicyImpl) selectCandidate(ctx context.Context, balancer LBBalancer
 	}
 	var targetNodeID int64
 	if lw != nil {
-		if len(shardLeaders) == 1 && len(nodes) == 1 {
+		if totalReplicas == 1 && len(nodes) == 1 {
 			if !lw.isNodeAvailable(nodes[0]) {
 				err = merr.WrapErrServiceUnavailable("all available nodes are unreachable")
 				return NodeInfo{}, false, err
@@ -247,11 +249,24 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 	}
 
 	var lastErr error
+	routeRefreshUsed := false
 	backoff := replicaRecoveryInitialBackoff
 	for i := 0; i < attempts; i++ {
 		shouldRetry, fastFailover, err := fn()
 		if err == nil {
 			return nil
+		}
+		// A cancellation result can win select against ctx.Done. Preserve the
+		// previous execution failure before replacing it with that local outcome.
+		if isCallerCancellation(ctx, err) {
+			if lastErr != nil {
+				return lastErr
+			}
+			// Keep local dispatch evidence already wrapping the context error.
+			if errors.Is(err, ctx.Err()) {
+				return err
+			}
+			return ctx.Err()
 		}
 		if !shouldRetry {
 			if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) && lastErr != nil {
@@ -260,6 +275,11 @@ func retryWithReplicaBackoff(ctx context.Context, attempts int, fn func() (shoul
 			return err
 		}
 
+		var invalidated *routeInvalidatedError
+		if !routeRefreshUsed && errors.As(err, &invalidated) {
+			routeRefreshUsed = true
+			fastFailover = true
+		}
 		wait := backoff
 		if fastFailover {
 			wait = latencyWeightedRetryInterval
@@ -317,10 +337,10 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			}
 			overloadErr = nil
 		} else {
-			var scopedLeaders []NodeInfo
-			node, selected, scopedLeaders, err = lb.selectNodeWithPolicy(ctx, balancer, lw, workload, &excludeNodes)
+			var selectionLeaders []NodeInfo
+			node, selected, selectionLeaders, err = lb.selectNodeWithPolicy(ctx, balancer, lw, workload, &excludeNodes)
 			if err == nil {
-				leaders = scopedLeaders
+				leaders = selectionLeaders
 			}
 		}
 		if err != nil {
@@ -333,8 +353,9 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			return true, err
 		}
 		start := time.Now()
-		multiReplica := len(leaders) > 1
-		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(leaders, node.NodeID, &excludeNodes) {
+		scopedLeaders := FilterByResourceGroup(leaders, workload.ResourceGroup)
+		multiReplica := len(scopedLeaders) > 1
+		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(scopedLeaders, node.NodeID, &excludeNodes) {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
 				again, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes)
 				if hedged {
@@ -345,7 +366,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 					if isOverloadErr(err) {
 						overloadErr, refused = err, true
 					} else if again {
-						fastFailover = hasAvailableUntriedLeader(leaders, &excludeNodes, lw, workload.PreferredNodeID)
+						fastFailover = hasAvailableUntriedLeader(scopedLeaders, &excludeNodes, lw, workload.PreferredNodeID)
 					}
 				}
 				return again, err
@@ -361,7 +382,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		if err == nil {
 			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
 		}
-		if selected || multiReplica {
+		if selected || len(leaders) > 1 {
 			lw.ObserveAttempt(ctx, statsKey(workload), node.NodeID, selected, start, err)
 		}
 		if err != nil {
@@ -373,7 +394,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			if isOverloadErr(err) {
 				overloadErr, refused = lastErr, true
 			} else {
-				fastFailover = hasAvailableUntriedLeader(leaders, &excludeNodes, lw, workload.PreferredNodeID)
+				fastFailover = hasAvailableUntriedLeader(scopedLeaders, &excludeNodes, lw, workload.PreferredNodeID)
 			}
 			return true, lastErr
 		}

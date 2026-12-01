@@ -30,7 +30,7 @@ clusters.
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection probability among eligible replicas |
 | `proxy.hedging.enabled` | `auto` | Enable hedged Search/Query attempts across replicas, independent of `proxy.replicaSelectionPolicy` |
 | `proxy.hedging.minDelay` | `200ms` | Minimum wait before looking for a hedge target |
-| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
+| `queryNode.scheduler.maxQueueWaitRatio` | `auto` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
 
 Internally, `hedgeOutcomes` retains a `0.3` win-rate threshold (`defaultHedgeMinWinRate`) to
@@ -214,7 +214,7 @@ excess traffic into long queue latency. The following behavior bounds the wait o
 answered requests and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `0.15`; refreshable) limits how long a read task may wait in the
+(default `auto`, resolving to `0` before version activation and `0.15` after; refreshable) limits how long a read task may wait in the
 queue:
 
 ```
@@ -298,8 +298,8 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
 
-Latency-weighted selection and the queue wait limit are enabled by default
-with `maxQueueWaitRatio=0.15`. Hedged reads default to `auto` as described below. Explicit configuration overrides
+Latency-weighted selection is enabled by default. Queue wait protection and
+hedged reads default to separate `auto` version gates as described below. Explicit configuration overrides
 continue to apply. Near capacity, the queue limit can return overload refusals
 for requests that could otherwise succeed after a longer wait.
 
@@ -357,8 +357,8 @@ Existing explicit configurations are not migrated to `auto`.
 
 Embedded-etcd deployments activate immediately when their local version meets
 the threshold, without the stability delay. Without remote config or a usable
-etcd client, distributed `auto` remains off. Replica selection and the queue
-wait limit are independent of hedging activation.
+etcd client, distributed `auto` remains off. Replica selection is independent of version activation. Queue wait protection
+uses its own gate below.
 
 ## Delete-by-expression queue wait
 
@@ -373,3 +373,53 @@ Ordinary reads still receive overload refusals when their queue budget is
 exceeded. With only one eligible replica, no overload failover is available and
 the refusal reaches the client. Enabling this protection can reject requests
 that previously succeeded after a longer queue wait.
+
+
+## Queue wait activation and mixed-version configuration
+
+`queryNode.scheduler.maxQueueWaitRatio=auto` resolves to `0` until every online
+session reaches `3.0.7` and remains eligible for one minute. MixCoord then
+persists `0.15` in the config center and QueryNodes adopt it through normal
+refresh. This delays new early queue refusals while old Proxies or delegators
+still use their repeated overload retry loops. Explicit numeric values override
+the gate; existing explicit values are not migrated to `auto`. Embedded etcd
+uses its local version immediately; without remote config, `auto` stays `0`.
+
+Old binaries parse this parameter as a float and cannot read `auto`. During a
+rolling upgrade, keep shared YAML/env/config-center values numeric `0` until
+all readers support `auto`; deploy `auto` only to upgraded components or remove
+the explicit override after completing the upgrade. Before upgrading a cluster
+already using explicit or persisted `0.15`, first set the effective config-center
+value to `0` and verify every QueryNode has refreshed it. Once all readers are
+upgraded, opt into `auto` in the effective source to start the stability window.
+
+Activation is one-shot: old nodes rejoining or coordinator restart do not reset
+a persisted `0.15`. Before rollback, explicitly set `0` in the config center,
+verify refresh on every QueryNode, and drain requests with captured queue budgets.
+A local YAML/env opt-out must include MixCoord as well as QueryNodes before
+activation; once a value is persisted, it overrides local YAML/env. These are
+existing `VersionGateSwitcher` semantics; this PR does not change the shared
+version-gate implementation or its session race behavior.
+
+## Retry and discovery boundaries
+
+A `NotShardLeader` or `CollectionNotLoaded` RPC response invalidates the leader
+cache and carries a local marker into weighted retry. That request receives at
+most one 10 ms refresh opportunity, within its original context and attempt
+budget. Further exhausted routes use normal exponential recovery backoff.
+Heartbeat-unavailable alternatives and ordinary transport failures do not acquire
+this marker. Overload refusals retain their one-extra-attempt budget and never
+refresh the leader cache for that extra attempt. Caller cancellation, including a
+gRPC cancellation result racing `ctx.Done()`, preserves an earlier execution
+failure; concrete InputErrors and successful attempts retain their precedence.
+
+A request dispatched with only one eligible replica does not arm a hedge timer
+or subscribe to later replica discovery. A replica that joins while that request
+is pending can be used by subsequent retries or requests, but cannot hedge the
+already-running single-replica attempt. This intentional backport performance
+tradeoff keeps the single-replica path free of hedge timer/state overhead.
+
+Resource-group filtering limits routing candidates, hedges, and latency samples
+used for hedge thresholds. A request scoped to one replica of a multi-replica
+collection still reserves shared balancer in-flight workload and records its
+success latency. The actual one-replica collection shortcut remains unchanged.

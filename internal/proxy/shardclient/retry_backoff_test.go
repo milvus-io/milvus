@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -73,4 +75,68 @@ func TestReplicaBackoffRetainsExecutionError(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrChannelNotAvailable)
 		require.Equal(t, 1, calls)
 	})
+}
+
+func TestReplicaBackoffInvalidatedRoute(t *testing.T) {
+	for _, recoverRoute := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			calls := 0
+			start := time.Now()
+			cause := merr.ErrCollectionNotLoaded
+			marked := RouteInvalidated(cause)
+			require.ErrorIs(t, marked, cause)
+			require.Equal(t, merr.Code(cause), merr.Code(marked))
+			require.Equal(t, merr.IsRetryableErr(cause), merr.IsRetryableErr(marked))
+			require.Equal(t, merr.GetErrorType(cause), merr.GetErrorType(marked))
+			err := retryWithReplicaBackoff(ctx, 10, func() (bool, bool, error) {
+				calls++
+				if recoverRoute && calls == 2 {
+					return false, false, nil
+				}
+				return true, false, merr.Wrap(marked, "RPC failed")
+			})
+			require.Equal(t, 2, calls, "only one fast refresh is permitted")
+			require.Equal(t, 10*time.Millisecond, time.Since(start))
+			if recoverRoute {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, cause)
+			}
+		})
+	}
+}
+
+func TestReplicaBackoffCanceledResultKeepsCause(t *testing.T) {
+	for _, outcome := range []error{context.Canceled, status.Error(codes.Canceled, "RPC canceled"), status.Error(codes.DeadlineExceeded, "RPC expired")} {
+		for _, havePrevious := range []bool{false, true} {
+			for _, again := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					calls := 0
+					err := retryWithReplicaBackoff(ctx, 3, func() (bool, bool, error) {
+						calls++
+						if havePrevious && calls == 1 {
+							return true, true, merr.ErrChannelNotAvailable
+						}
+						cancel()
+						return again, false, merr.Wrap(outcome, "RPC result")
+					})
+					if havePrevious {
+						require.ErrorIs(t, err, merr.ErrChannelNotAvailable)
+					} else {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				})
+			}
+		}
+	}
+	// A local cancellation must not reclassify a concrete InputError or success.
+	for _, outcome := range []error{nil, merr.WrapErrParameterInvalidMsg("bad request")} {
+		ctx, cancel := context.WithCancel(t.Context())
+		err := retryWithReplicaBackoff(ctx, 1, func() (bool, bool, error) { cancel(); return false, false, outcome })
+		require.Equal(t, outcome, err)
+	}
 }
