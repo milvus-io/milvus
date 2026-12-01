@@ -762,6 +762,8 @@ func TestValidateRecoveredViewMetaAllowsOnlyMigratedLegacySchemaBaseline(t *test
 }
 
 func TestMigrateLegacyRecoveryInfoUsesSafeCheckpoint(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	checkpoint := &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -942,6 +944,8 @@ func TestRebuildLegacySegmentSnapshotRejectsOwnershipMismatch(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoCapsGlobalCheckpointAtVChannelCheckpoint(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -976,6 +980,8 @@ func TestMigrateLegacyRecoveryInfoCapsGlobalCheckpointAtVChannelCheckpoint(t *te
 }
 
 func TestMigrateLegacyRecoveryInfoFailsClosed(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1013,6 +1019,8 @@ func TestMigrateLegacyRecoveryInfoFailsClosed(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoInstallsCheckpointOnlyAfterPersist(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1047,6 +1055,8 @@ func TestMigrateLegacyRecoveryInfoInstallsCheckpointOnlyAfterPersist(t *testing.
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsCompletedMigration(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	checkpoint := &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1072,6 +1082,8 @@ func TestMigrateLegacyRecoveryInfoSkipsCompletedMigration(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoWithoutActiveVChannels(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1294,12 +1306,12 @@ func TestInitialCheckpointFromLastTimeTickMessage(t *testing.T) {
 	msg := mutableMsg.WithTimeTick(200).WithLastConfirmed(lastConfirmed).
 		IntoImmutableMessage(walimplstest.NewTestMessageID(21))
 
-	checkpoint := initialCheckpointFromLastTimeTickMessage(msg)
+	checkpoint := InitialCheckpointFromBarrier(msg)
 
 	require.NotNil(t, checkpoint)
 	assert.True(t, lastConfirmed.EQ(checkpoint.MessageID))
 	assert.Equal(t, uint64(200), checkpoint.TimeTick)
-	assert.Equal(t, utility.RecoveryMagicSchemaMetadataAligned, checkpoint.Magic)
+	assert.Equal(t, utility.RecoveryMagicRecoveryStorageV2, checkpoint.Magic)
 }
 
 type recordingAckTaskScheduler struct {

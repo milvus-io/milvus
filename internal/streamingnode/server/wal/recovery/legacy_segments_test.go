@@ -11,62 +11,38 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
-type legacyMigrationCatalog struct{ metastore.StreamingNodeCataLog }
+type legacyMigrationCatalog struct {
+	metastore.StreamingNodeCataLog
+	anchor *streamingpb.WALCheckpoint
+}
 
-func TestLegacyMigrationRewindsBeforeComponentRemoval(t *testing.T) {
-	ctx := context.Background()
-	store := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(90), TimeTick: 900, Magic: utility.RecoveryMagicStreamingInitialized})
-	migration := &legacyRecoveryMigration{
-		checkpoint:        &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: 3},
-		legacyTimeTick:    100,
-		removedSegmentIDs: []int64{1},
-	}
-	catalog := &legacyMigrationCatalog{}
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
-	for _, failAt := range []int{1, 2, 0} {
-		calls := 0
-		patch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, channel string, snapshot *metastore.WALRecoverySnapshot) error {
-			calls++
-			require.Equal(t, "test-pchannel", channel)
-			require.EqualValues(t, 3, snapshot.ConsumeCheckpoint.GetTerm())
-			if calls == 1 {
-				require.EqualValues(t, 100, snapshot.ConsumeCheckpoint.GetTimeTick())
-				require.Empty(t, snapshot.RemovedSegmentIDs)
-				require.Empty(t, snapshot.SegmentAssignments)
-				require.EqualValues(t, utility.RecoveryMagicStreamingInitialized, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			} else {
-				require.Zero(t, snapshot.ConsumeCheckpoint.GetTimeTick())
-				require.Equal(t, []int64{1}, snapshot.RemovedSegmentIDs)
-				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			}
-			if calls == failAt {
-				return context.DeadlineExceeded
-			}
-			return nil
-		}).Build()
-		err := store.persistLegacyRecoveryMigration(ctx, migration)
-		patch.UnPatch()
-		if failAt == 0 {
-			require.NoError(t, err)
-			require.Equal(t, 2, calls)
-		} else {
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Equal(t, failAt, calls, "rewind failure must prevent component removal")
-		}
-	}
+func (c *legacyMigrationCatalog) GetLegacyReplayAnchor(context.Context, string) (*streamingpb.WALCheckpoint, error) {
+	return proto.CloneOf(c.anchor), nil
+}
+
+func mockLegacySchemaLookup(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*recoveryStorageImpl).describeCollectionSchema).Return(nil, merr.ErrCollectionNotFound).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 }
 
 // Exercise migration and real segment observation together: a boundary Insert
@@ -74,9 +50,10 @@ func TestLegacyMigrationRewindsBeforeComponentRemoval(t *testing.T) {
 // an allocation removed during migration. Neither may be treated as completed.
 func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 	for _, boundary := range []string{"insert", "create_segment"} {
-		for _, recovery := range []string{"initial", "restart", "retry_after_rewind"} {
+		for _, recovery := range []string{"initial", "restart", "retry_after_components"} {
 			t.Run(boundary+"/"+recovery, func(t *testing.T) {
 				ctx := t.Context()
+				mockLegacySchemaLookup(t)
 				catalog := &legacyMigrationCatalog{}
 				resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 				checkpoint := &utility.WALCheckpoint{
@@ -116,15 +93,6 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 					_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot,
 				) error {
 					saves++
-					if recovery == "retry_after_rewind" && saves == 2 {
-						return context.DeadlineExceeded
-					}
-					// Round-trip the persisted checkpoint, not a pointer to the
-					// caller's mutable snapshot or a process-local migration flag.
-					encoded, err := proto.Marshal(snapshot.ConsumeCheckpoint)
-					require.NoError(t, err)
-					savedCheckpoint = &streamingpb.WALCheckpoint{}
-					require.NoError(t, proto.Unmarshal(encoded, savedCheckpoint))
 					if meta := snapshot.VChannels["v1"]; meta != nil {
 						savedChannel = proto.Clone(meta).(*streamingpb.VChannelMeta)
 					}
@@ -136,6 +104,11 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 							savedSegment = nil
 						}
 					}
+					if recovery == "retry_after_components" && saves == 1 {
+						catalog.anchor = proto.CloneOf(snapshot.LegacyReplayAnchor)
+						return context.DeadlineExceeded
+					}
+					savedCheckpoint = proto.CloneOf(snapshot.ConsumeCheckpoint)
 					return nil
 				}).Build()
 				defer save.UnPatch()
@@ -146,14 +119,24 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 				}
 				store := newStore(checkpoint)
 				migrated, err := store.migrateLegacyRecoveryInfo(ctx, vchannels, segments)
-				if recovery == "retry_after_rewind" {
+				if recovery == "retry_after_components" {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.False(t, migrated)
-					require.EqualValues(t, 100, savedCheckpoint.GetTimeTick())
-					require.Zero(t, savedChannel.GetCheckpointTimeTick(), "old metadata has not been normalized on disk")
+					require.True(t, proto.Equal(checkpoint.IntoProto(), savedCheckpoint))
+					require.EqualValues(t, 900, savedChannel.GetCheckpointTimeTick())
+					getCheckpoint.UnPatch()
+					// The DataCoord seek has advanced since the interrupted migration.
+					ids := []int64(nil)
+					if savedSegment != nil {
+						ids = []int64{1}
+					}
+					defer mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).Return(checkpoint, ids, nil).Build().UnPatch()
 					store = newStore(utility.NewWALCheckpointFromProto(savedCheckpoint))
 					vchannels = map[string]*streamingpb.VChannelMeta{"v1": savedChannel}
-					segments = map[int64]*streamingpb.SegmentAssignmentMeta{1: savedSegment}
+					segments = make(map[int64]*streamingpb.SegmentAssignmentMeta)
+					if savedSegment != nil {
+						segments[1] = savedSegment
+					}
 					migrated, err = store.migrateLegacyRecoveryInfo(ctx, vchannels, segments)
 				}
 				require.NoError(t, err)
@@ -262,4 +245,63 @@ func TestLegacyMigrationEmptyRetiredAllocation(t *testing.T) {
 	info.NumOfRows = 1
 	_, err = legacyAllocationFromDurable(info, 100)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+// A V2 follower can stage its published baseline and consume the pinned suffix
+// before the old writer seals. An interrupted V1 migration cannot enter staging.
+func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
+	ctx := t.Context()
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 100, Magic: utility.RecoveryMagicStreamingInitialized}
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	target := types.PChannelInfo{Name: t.Name(), Term: 2}
+	s := &FrozenSnapshot{Checkpoint: cp}
+	require.NoError(t, s.Prepare(ctx, target, nil, nil))
+	require.Nil(t, s.staged)
+	cp.Magic = utility.RecoveryMagicRecoveryStorageV2
+	store := walsummary.NewStore(cm, target.Name, target.Term)
+	var err error
+	s.summary, err = walsummary.ReadSnapshot(ctx, store, target.Term)
+	require.NoError(t, err)
+	buffer := replica.NewBuffer(0)
+	defer buffer.Close()
+	cursor, _, err := buffer.Pin(true)
+	require.NoError(t, err)
+	defer cursor.Close()
+	tick := func(ts uint64) message.ImmutableMessage {
+		return message.NewTimeTickMessageBuilderV1().WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(cp.MessageID).IntoImmutableMessage(cp.MessageID)
+	}
+	buffer.Observe([]message.ImmutableMessage{tick(100), tick(101)}, 101)
+	defer s.Close()
+	require.NoError(t, s.Prepare(ctx, target, cursor, nil))
+	require.NotNil(t, s.staged)
+	require.True(t, s.staged.taskScheduler.staging.Load())
+	require.EqualValues(t, 101, s.staged.ackTracker.CompletedPoint().TimeTick)
+}
+
+func TestMigrationFailsBeforeReplicaScannerCanOpen(t *testing.T) {
+	ctx := t.Context()
+	channel := types.PChannelInfo{Name: t.Name(), Term: 5}
+	catalog := &legacyMigrationCatalog{}
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 900, Term: 5, Magic: 99}
+	_, err := MigrateReplicaCheckpoint(ctx, channel, cp)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	cp.Magic = utility.RecoveryMagicStreamingInitialized
+	patch := mockey.Mock(readRecoveryMeta).Return(nil, nil, context.DeadlineExceeded).Build()
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	patch.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	patch = mockey.Mock(readRecoveryMeta).Return(nil, nil, nil).Build()
+	defer patch.UnPatch()
+	load := mockey.Mock((*legacyMigrationCatalog).GetLegacyReplayAnchor).Return(nil, context.DeadlineExceeded).Build()
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	load.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	catalog.anchor = (&utility.WALCheckpoint{MessageID: rmq.NewRmqID(2), TimeTick: 20}).IntoProto()
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Equal(t, utility.RecoveryMagicStreamingInitialized, cp.Magic)
 }

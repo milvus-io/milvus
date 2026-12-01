@@ -5,9 +5,9 @@
 | 流程 | 输入和完成条件 |
 | --- | --- |
 | 分配 | Coord 按 SN 资源组为每组放置一个副本，writer 优先放在 streaming.primaryResourceGroup。持久化 desired topology 后向所有存活 SN 广播，重启或未收敛时重发。SN 独立发布自己的可服务路由。 |
-| 冷启动 RO | 从 etcd 读取已发布 checkpoint 和该 PChannel 已持久化的 Up View，从安全 MessageID 开 scanner，重建 Buffer；按 View 版本读取查询元数据和对象、补齐尾部。已持久 Up 走 UpRecovering，满足本地资源、追赶和租约条件后才服务。首次装入以持久状态为入口；有 RW 时再对齐当前 QueryView 目标和 checkpoint。 |
+| 冷启动 RO | 等待 RW 发布格式 2 的 checkpoint，再从 etcd 读取该 PChannel 已持久化的 Up View，从安全 MessageID 开 scanner，重建 Buffer；按 View 版本读取查询元数据和对象、补齐尾部。已持久 Up 走 UpRecovering，满足本地资源、追赶和租约条件后才服务。首次装入以持久状态为入口；有 RW 时再对齐当前 QueryView 目标和 checkpoint。 |
 | 稳态 | RO 观察到的有序 WAL 进入 Buffer，同时分发给已注册的读者。RW 成功持久化的 checkpoint 推进 Buffer 的释放边界。准备新 View 时才读取它需要的 Schema、Segment 元数据、数据文件和历史 Transform。 |
-| 冷启动 RW / 故障接管 | 持有目标 writer term 的实例先隔离旧发布者，从 etcd 恢复 writer 状态、从 S3 恢复 Summary，按组件边界补齐共享 WAL。完成后端 fencing 并观察本任 RecoveryBarrier 后开放写入并公告。普通 RO 无权自行接管。 |
+| 冷启动 RW / 故障接管 | 持有目标 writer term 的实例先隔离旧发布者。首次初始化或从格式 1 迁移时，先提交格式 2 的 checkpoint，再从该物理位置创建本地 scanner 和 Buffer。从 etcd 恢复 writer 状态、从 S3 恢复 Summary，按组件边界补齐共享 WAL。完成后端 fencing 并观察本任 RecoveryBarrier 后开放写入并公告。普通 RO 无权自行接管。 |
 | 协作交接 | B 请求 A 强制同步一个持久 TimeTick，等原 scanner 观察到该点后，请 A 暂停并排尽持久化。在 A 仍可 Append 时，B 构建 writer 的内存状态并追尾。最后 A 停写、撤下 RW 公告，B 领取新 term、fence 后端并观察本任屏障，随后开放写入并公告。 |
 
 接任者在交接中退出时，Coord 根据 SN session 重新选主，持久化更高任期的目标拓扑并广播 Sync。各 SN 按最新目标收敛。底层旧 writer 的隔离由 WAL fence 提供，本 PR 直接使用这一前置条件。[接任者退出时序](wal-replica-protocol.md#接任者在交接中退出)

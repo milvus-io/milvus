@@ -80,15 +80,33 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if err := validateRecoveredViewMeta(
 		vchannelMetas,
 		segmentMetas,
-		r.checkpoint.Magic >= utility.RecoveryMagicRecoveryStorageV2,
+		true,
 	); err != nil {
-		return err
-	}
-	if err := r.alignCollectionSchema(ctx, vchannelMetas); err != nil {
 		return err
 	}
 	r.Logger().Info(context.TODO(), "recover segment info done", mlog.Int("segments", len(segmentMetas)))
 	return r.initRecoveryModules(ctx, vchannelMetas, segmentMetas, summaryManager)
+}
+
+// MigrateReplicaCheckpoint prepares the cold writer's durable baseline before pinning a scanner.
+func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint) (*utility.WALCheckpoint, error) {
+	if cp.Magic == utility.RecoveryMagicRecoveryStorageV2 {
+		return cp, nil
+	}
+	if cp.Magic != utility.RecoveryMagicStreamingInitialized {
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", cp.Magic)
+	}
+	vchannels, segments, err := readRecoveryMeta(ctx, channel.Name)
+	if err != nil {
+		return nil, err
+	}
+	r := newRecoveryStorage(channel, cp)
+	defer r.closeRecoveryResources()
+	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", channel.String())))
+	if _, err := r.migrateLegacyRecoveryInfo(ctx, vchannels, segments); err != nil {
+		return nil, err
+	}
+	return r.checkpoint, nil
 }
 
 // FrozenSnapshot contains the durable writer baseline read while the old writer
@@ -124,7 +142,7 @@ func ReadFrozenSnapshot(ctx context.Context, target types.PChannelInfo) (*Frozen
 // side effects before activation. An older metadata format needs the existing
 // exclusive migration path and is restored after ownership changes.
 func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, retention vchannel.QueryRetention) error {
-	if s.Checkpoint == nil || s.Checkpoint.Magic != utility.RecoveryMagicSchemaMetadataAligned {
+	if s.Checkpoint == nil || s.Checkpoint.Magic != utility.RecoveryMagicRecoveryStorageV2 {
 		return nil
 	}
 	r := newRecoveryStorage(target, s.Checkpoint, WithQueryRetention(retention))
@@ -258,7 +276,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	if r.checkpoint == nil {
 		return false, merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
-	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 || r.checkpoint.Magic == utility.RecoveryMagicSchemaMetadataAligned || r.checkpoint.Magic == utility.RecoveryMagicHotWALSwitch {
+	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 {
 		return false, nil
 	}
 	if r.checkpoint.Magic != utility.RecoveryMagicStreamingInitialized {
@@ -276,6 +294,19 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	checkpoint := &utility.WALCheckpoint{
 		MessageID: r.checkpoint.MessageID,
 		TimeTick:  r.checkpoint.TimeTick,
+	}
+	// A prior attempt may have removed allocations whose creation must be
+	// replayed. Its inclusive seek remains a lower bound across DataCoord reads.
+	anchor, err := resource.Resource().StreamingNodeCatalog().GetLegacyReplayAnchor(ctx, r.channel.Name)
+	if err != nil {
+		return false, err
+	}
+	if anchor != nil {
+		previous := utility.NewWALCheckpointFromProto(anchor)
+		if previous.MessageID.WALName() != checkpoint.MessageID.WALName() {
+			return false, merr.WrapErrDataIntegrityMsg("legacy migration anchor WAL mismatch for %s", r.channel.Name)
+		}
+		checkpoint = previous
 	}
 	unflushed := make(map[int64]string)
 	var droppedSegmentIDs []int64
@@ -320,7 +351,8 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 				vchannelCheckpoint.MessageID.WALName(),
 			)
 		}
-		if vchannelCheckpoint.MessageID.LT(checkpoint.MessageID) {
+		if vchannelCheckpoint.MessageID.LT(checkpoint.MessageID) ||
+			vchannelCheckpoint.MessageID.EQ(checkpoint.MessageID) && vchannelCheckpoint.TimeTick < checkpoint.TimeTick {
 			checkpoint = vchannelCheckpoint
 		}
 		for _, id := range segmentIDs {
@@ -374,7 +406,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		segments:          normalizedSegments,
 		removedSegmentIDs: removedSegmentIDs,
 		checkpoint:        migratedCheckpoint,
-		legacyTimeTick:    checkpoint.TimeTick,
+		replayAnchor:      checkpoint,
 	}); err != nil {
 		return false, merr.Wrap(err, "persist legacy recovery migration")
 	}
@@ -393,7 +425,7 @@ type legacyRecoveryMigration struct {
 	segments          map[int64]*streamingpb.SegmentAssignmentMeta
 	removedSegmentIDs []int64
 	checkpoint        *utility.WALCheckpoint
-	legacyTimeTick    uint64
+	replayAnchor      *utility.WALCheckpoint
 }
 
 // Resolve the schema with the same timestamp semantics as the legacy flusher.
@@ -479,7 +511,7 @@ func (r *recoveryStorageImpl) rebuildLegacySegmentSnapshots(
 			removed = append(removed, id)
 			continue
 		}
-		if legacy[id] == nil || info.GetState() == commonpb.SegmentState_Sealed || allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED {
+		if legacy[id] == nil || info.GetState() == commonpb.SegmentState_Sealed || allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED || allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
 			snapshot.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
 		}
 		normalized[id] = snapshot
@@ -726,20 +758,11 @@ func (r *recoveryStorageImpl) persistLegacyRecoveryMigration(
 	// into the migrated checkpoint so the migration keeps the control effects
 	// that were covered by the old checkpoint.
 	checkpoint.ApplyControl(r.pchannelControl)
-	// Rewind before deleting any allocation whose creation will be replayed.
-	// A crash between catalog batches must reopen from this safe cursor even
-	// though the final format marker has not yet been published.
-	legacyCheckpoint := checkpoint.Clone()
-	legacyCheckpoint.Magic = utility.RecoveryMagicStreamingInitialized
-	// An interrupted migration still needs the legacy timestamp to rebuild
-	// component baselines. Only the final V2 checkpoint has a zero TimeTick.
-	legacyCheckpoint.TimeTick = migration.legacyTimeTick
-	if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: legacyCheckpoint.IntoProto(),
-	}); err != nil {
+	if err := r.alignCollectionSchema(ctx, migration.vchannels); err != nil {
 		return err
 	}
 	return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
+		LegacyReplayAnchor: migration.replayAnchor.IntoProto(),
 		VChannels:          migration.vchannels,
 		SegmentAssignments: migration.segments,
 		RemovedSegmentIDs:  migration.removedSegmentIDs,

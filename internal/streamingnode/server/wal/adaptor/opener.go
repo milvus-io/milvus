@@ -115,12 +115,9 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	var wal wal.WAL
 	switch opt.Channel.AccessMode {
 	case types.AccessModeRW:
-		wal, err = o.openRWWAL(ctx, l, opt)
+		wal, err = o.openWriter(ctx, l, opt, nil, nil, nil)
 	case types.AccessModeRO:
-		if l.WALName() != message.WALNameTest {
-			l = autowalimpls.New(l, o.backendOpener(opt.Channel))
-		}
-		wal, err = o.openReadReplica(ctx, l)
+		wal, err = o.openReadReplica(ctx, o.replicaReadBackend(l))
 	default:
 		panic("unknown access mode")
 	}
@@ -202,34 +199,6 @@ func (o *openerAdaptorImpl) getOrCreateOpenerImpl(ctx context.Context, walName m
 	return opener, nil
 }
 
-// openRWWAL opens a read write wal instance for the channel.
-func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption) (wal.WAL, error) {
-	if opt.Channel.WALReplicaID == 0 {
-		return o.openWriter(ctx, l, opt, nil, nil, nil)
-	}
-	readTarget := opt.Channel
-	readTarget.AccessMode = types.AccessModeRO
-	readTarget.Term = 0
-	reader, err := o.Open(ctx, &wal.OpenOption{Channel: readTarget})
-	if err != nil {
-		l.Close()
-		return nil, err
-	}
-	readSide := reader.(*roWALAdaptorImpl)
-	cursor, _, err := readSide.replicaBuffer.Pin(true)
-	if err != nil {
-		reader.Close()
-		l.Close()
-		return nil, err
-	}
-	writer, err := o.openWriter(ctx, l, opt, readSide, cursor, nil)
-	if err != nil {
-		cursor.Close()
-		reader.Close()
-	}
-	return writer, err
-}
-
 func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption, readSide *roWALAdaptorImpl, cursor *replica.RecoveryCursor, frozen *recovery.FrozenSnapshot) (opened wal.WAL, openErr error) {
 	l = autowalimpls.New(l, o.backendOpener(opt.Channel))
 	id := o.idAllocator.Allocate()
@@ -253,9 +222,31 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
 	if opt.Channel.WALReplicaID != 0 {
+		if readSide == nil {
+			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp)
+			if err != nil {
+				return nil, err
+			}
+			readTarget := opt.Channel
+			readTarget.AccessMode, readTarget.Term = types.AccessModeRO, 0
+			raw, err := o.backendOpener(readTarget)(ctx, cp.MessageID.WALName(), types.AccessModeRO)
+			if err != nil {
+				return nil, err
+			}
+			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp)
+			if err != nil {
+				return nil, err
+			}
+			resources.coldReader = readSide
+			cursor, _, err = readSide.replicaBuffer.Pin(true)
+			resources.cursor = cursor
+			if err != nil {
+				return nil, err
+			}
+		}
 		roWAL.writerPersistence = &replica.Admission{}
 
-		roWAL.replicaPublisher = replica.NewPublisher(cpProto)
+		roWAL.replicaPublisher = replica.NewPublisher(cp.IntoProto())
 	}
 
 	var firstPosition message.MessageID
@@ -410,6 +401,32 @@ func determineLastConfirmedMessageID(lastTimeTickMessageID message.MessageID, tx
 	return lastConfirmedMessageID
 }
 
+// coldReplicaCheckpoint establishes the published baseline before opening any replica scanner.
+func coldReplicaCheckpoint(ctx context.Context, l walimpls.WALImpls, channel types.PChannelInfo, cp *utility.WALCheckpoint) (*utility.WALCheckpoint, error) {
+	if cp != nil {
+		return recovery.MigrateReplicaCheckpoint(ctx, channel, cp)
+	}
+	barrier, err := sendFirstTimeTick(ctx, l, nil)
+	if err != nil {
+		return nil, err
+	}
+	cp = recovery.InitialCheckpointFromBarrier(barrier)
+	cp.Term = channel.Term
+	if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
+		ConsumeCheckpoint: cp.IntoProto(), CreateOnly: true,
+	}); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+func (o *openerAdaptorImpl) replicaReadBackend(l walimpls.WALImpls) walimpls.WALImpls {
+	if l.WALName() == message.WALNameTest {
+		return l
+	}
+	return autowalimpls.New(l, o.backendOpener(l.Channel()))
+}
+
 // openReadReplica starts one ordered reader from the checkpoint's physical anchor.
 func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALImpls) (wal.WAL, error) {
 	if l.Channel().WALReplicaID == 0 {
@@ -420,14 +437,27 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALI
 		l.Close()
 		return nil, err
 	}
-	policy := options.DeliverPolicyAll()
-	if cp := utility.NewWALCheckpointFromProto(stored); cp != nil {
-		policy = options.DeliverPolicyStartFrom(cp.MessageID)
+	if stored == nil || stored.RecoveryMagic == utility.RecoveryMagicStreamingInitialized {
+		l.Close()
+		return nil, merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint")
 	}
+	if stored.RecoveryMagic != utility.RecoveryMagicRecoveryStorageV2 {
+		l.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", stored.RecoveryMagic)
+	}
+	r, err := o.startReadReplica(ctx, l, utility.NewWALCheckpointFromProto(stored))
+	if err != nil {
+		return nil, err
+	}
+	r.startFollowing()
+	return r, nil
+}
+
+func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint) (*roWALAdaptorImpl, error) {
 	id := o.idAllocator.Allocate()
 	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
 	r.replicaOpener = o
-	r.replicaBuffer = replica.NewBuffer(stored.GetTimeTick())
+	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
 	persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)
 	if err != nil {
 		r.Close()
@@ -435,12 +465,12 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALI
 	}
 	// The WAL catalog owns committed Up records. The writer's first complete
 	// snapshot reconciles pending targets and retires locally recovered views.
-	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, stored.GetTimeTick())
+	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, l.Channel().Name, nil, r.readQueries, persisted)
 	r.follower = newFollower(l.Channel().Name, r.readViews, persisted)
 	r.replicaReaderDone = make(chan struct{})
 	r.replicaScanner = newScannerAdaptor(fmt.Sprintf("replica-%d", l.Channel().WALReplicaID), l,
-		wal.ReadOption{DeliverPolicy: policy, IgnorePauseConsumption: true}, r.scanMetrics.NewScannerMetrics(), nil, scannerConfig{replicaBuffer: r.replicaBuffer, replicaObserve: r.readQueries.Observe})
+		wal.ReadOption{DeliverPolicy: options.DeliverPolicyStartFrom(cp.MessageID), IgnorePauseConsumption: true}, r.scanMetrics.NewScannerMetrics(), nil, scannerConfig{replicaBuffer: r.replicaBuffer, replicaObserve: r.readQueries.Observe})
 	go func() {
 		defer close(r.replicaReaderDone)
 		for range r.replicaScanner.Chan() {
@@ -451,7 +481,6 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, l walimpls.WALI
 		}
 	}()
 	o.walInstances.Insert(id, r)
-	r.startFollowing()
 	return r, nil
 }
 

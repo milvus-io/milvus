@@ -175,6 +175,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			}
 			checkpointFirstCreation = true
 		} else {
+			if snapshot.CreateOnly {
+				return merr.WrapErrServiceUnavailable("consume checkpoint already initialized")
+			}
 			// Fast-fail on a strictly older publisher before the commit txn.
 			currentCP := &streamingpb.WALCheckpoint{}
 			if err := proto.Unmarshal([]byte(current), currentCP); err != nil {
@@ -195,6 +198,19 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			TxnKV:  c.metaKV,
 			guards: []predicates.Predicate{predicates.ValueEqual(checkpointKey, current)},
 		}
+	}
+	if anchor := snapshot.LegacyReplayAnchor; anchor != nil {
+		key := buildWALPrefix(pChannelName) + keyLegacyReplayAnchor
+		value, err := proto.Marshal(anchor)
+		if err != nil {
+			return merr.Wrap(err, "marshal legacy replay anchor")
+		}
+		// Preserve the input to a retry before removing any allocation that
+		// depends on a replayed CreateSegment. The published V1 position stays put.
+		if err := snapshotKV.MultiSave(ctx, map[string]string{key: string(value)}); err != nil {
+			return err
+		}
+		b.CommitRemove(key)
 	}
 	// A guarded commit is not retried by the kv wrapper, because its predicate
 	// cannot be re-sent: a leader change or a timeout can apply the transaction

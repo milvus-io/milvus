@@ -54,7 +54,7 @@ func RecoverRecoveryStorage(
 	opts ...RecoveryStorageOption,
 ) (RecoveryStorage, *RecoverySnapshot, error) {
 	if cp == nil {
-		cp = initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage)
+		cp = InitialCheckpointFromBarrier(lastTimeTickMessage)
 	}
 	rs := newRecoveryStorage(recoveryStreamBuilder.Channel(), cp, opts...)
 	if err := rs.recoverRecoveryInfoFromMeta(ctx, recoveryStreamBuilder.Channel()); err != nil {
@@ -175,11 +175,12 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
-func initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
+// InitialCheckpointFromBarrier establishes the first position of a new PChannel.
+func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
 		MessageID: lastTimeTickMessage.LastConfirmedMessageID(),
 		TimeTick:  lastTimeTickMessage.TimeTick(),
-		Magic:     utility.RecoveryMagicSchemaMetadataAligned,
+		Magic:     utility.RecoveryMagicRecoveryStorageV2,
 	}
 }
 
@@ -240,8 +241,6 @@ type recoveryStorageImpl struct {
 	currentClusterID        string
 	channel                 types.PChannelInfo
 	checkpoint              *WALCheckpoint
-	minimumRecoveryMagic    int64
-	walSwitchReady          chan struct{}
 	pchannelControl         *streamingpb.PChannelRecoveryControlMeta
 	ackTracker              *messageack.Tracker
 	tailController          *recoveryTailController
@@ -541,7 +540,7 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	frozenCheckpoint := &WALCheckpoint{
 		MessageID: completedPoint.MessageID,
 		TimeTick:  completedPoint.TimeTick,
-		Magic:     max(r.checkpoint.Magic, r.minimumRecoveryMagic),
+		Magic:     r.checkpoint.Magic,
 		Term:      r.channel.Term,
 	}
 	// Freeze the latest control state with its own applied frontier. Its

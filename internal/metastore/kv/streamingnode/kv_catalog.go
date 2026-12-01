@@ -298,7 +298,14 @@ func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views
 // SaveSegmentAssignments saves the segment assignment info to meta storage.
 // GetConsumeCheckpoint gets the consuming checkpoint of the wal.
 func (c *catalog) GetConsumeCheckpoint(ctx context.Context, pchannelName string) (*streamingpb.WALCheckpoint, error) {
-	key := buildConsumeCheckpointKey(pchannelName)
+	return c.loadWALCheckpoint(ctx, buildConsumeCheckpointKey(pchannelName))
+}
+
+func (c *catalog) GetLegacyReplayAnchor(ctx context.Context, pchannelName string) (*streamingpb.WALCheckpoint, error) {
+	return c.loadWALCheckpoint(ctx, buildWALPrefix(pchannelName)+keyLegacyReplayAnchor)
+}
+
+func (c *catalog) loadWALCheckpoint(ctx context.Context, key string) (*streamingpb.WALCheckpoint, error) {
 	value, err := c.metaKV.Load(ctx, key)
 	if errors.Is(err, merr.ErrIoKeyNotFound) {
 		return nil, nil

@@ -243,14 +243,14 @@ and final L1 commit. Intermediate pack snapshots remain SEALED so a crash retrie
 final publication without losing the seal intent. Flushing/Flushed/Dropped
 DataCoord segments require no more insert-tail recovery.
 
-Before deleting any old allocation metadata, migration persists the conservative
-physical replay checkpoint with the legacy format marker and current owner term.
-It then writes component snapshots/removals and publishes the new format marker
-last. A crash during a chunked catalog update therefore reopens at the safe cursor
-and reruns migration instead of skipping the removed allocation's creation.
+The migration records its conservative physical replay position and inclusive
+seek timestamp under the temporary PChannel key `legacy-replay-anchor`. Every
+component batch is fenced by the original V1 checkpoint value. A successor can
+retry from that checkpoint and cap its seek at the retained anchor even after an
+allocation was removed. The final transaction publishes V2 and removes the
+temporary key.
 
-The legacy rewind retains its inclusive seek timestamp for migration retry and
-component reconstruction. The final V2 checkpoint uses the same physical start
+The final V2 checkpoint uses the same physical start
 with global TimeTick zero: a legacy seek timestamp does not prove completion of
 that message. Component checkpoints and the independent control frontier are
 preserved. Normal replay rebuilds the completed global prefix, including Inserts

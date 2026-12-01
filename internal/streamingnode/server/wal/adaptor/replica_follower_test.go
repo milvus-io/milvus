@@ -21,17 +21,21 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
@@ -191,6 +195,23 @@ func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
 	defer opener.Close()
 	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
 	require.NoError(t, err)
+	for _, magic := range []int64{0, utility.RecoveryMagicStreamingInitialized, 99, utility.RecoveryMagicRecoveryStorageV2} {
+		if magic != 0 {
+			cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: magic}).IntoProto()
+			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+		}
+		if magic == utility.RecoveryMagicRecoveryStorageV2 {
+			break
+		}
+		_, err = opener.(*openerAdaptorImpl).openReadReplica(ctx, raw)
+		if magic == 99 {
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		} else {
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		}
+		raw, err = backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+		require.NoError(t, err)
+	}
 	instance, err := opener.(*openerAdaptorImpl).openReadReplica(ctx, raw)
 	require.NoError(t, err)
 	defer instance.Close()
@@ -266,17 +287,8 @@ func TestReplicaWatchReportsPinnedFloorAndResendsOnReconnect(t *testing.T) {
 func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	client, root := kvfactory.GetEtcdAndPath()
-	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
-	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	catalog := streamingnode.NewCataLog(store)
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")), resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))), resource.OptReplicaClient(client))
-	t.Cleanup(resource.Resource().ReplicaClient().Close)
-	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
-	require.NoError(t, err)
-	opener := adaptImplsToOpener(backend, nil)
-	defer opener.Close()
+	opener, _, store := coldReplicaTestOpener(t)
+	catalog := resource.Resource().StreamingNodeCatalog()
 	name := t.Name() + uuid.NewString()
 	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
 	topology := streamingcoord.NewReplicaTopologyCatalog(store)
@@ -303,4 +315,111 @@ func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	require.EqualValues(t, 5, after.Term)
 	actual, _ := next.(*walAdaptorImpl).ReplicaPublisher().CleanupFloor(after.TimeTick)
 	require.Zero(t, actual)
+}
+
+// The old global position can lie after the retained seek of an interrupted
+// migration. Verify the writer actually consumes the boundary through its
+// local replica cursor, using the ordinary writer Open path and WAL scanner.
+func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	opener, backend, _ := coldReplicaTestOpener(t)
+	catalog := resource.Resource().StreamingNodeCatalog()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 1}
+	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	first, err := sendFirstTimeTick(ctx, raw, nil)
+	require.NoError(t, err)
+	last, err := sendFirstTimeTick(ctx, raw, first.MessageID())
+	require.NoError(t, err)
+	raw.Close()
+	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: utility.RecoveryMagicStreamingInitialized, Term: channel.Term}).IntoProto()
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
+	// The catalog crash test covers how a split write retains this input.
+	anchor := (&utility.WALCheckpoint{MessageID: first.MessageID(), TimeTick: first.TimeTick()}).IntoProto()
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetLegacyReplayAnchor")).Return(anchor, nil).Build().UnPatch()
+	var sawBoundary atomic.Bool
+	var next func(*replica.RecoveryCursor, context.Context) ([]message.ImmutableMessage, error)
+	defer mockey.Mock((*replica.RecoveryCursor).Next).Origin(&next).To(func(c *replica.RecoveryCursor, ctx context.Context) ([]message.ImmutableMessage, error) {
+		msgs, err := next(c, ctx)
+		for _, msg := range msgs {
+			if msg.TimeTick() == first.TimeTick() && msg.MessageID().EQ(first.MessageID()) {
+				sawBoundary.Store(true)
+			}
+		}
+		return msgs, err
+	}).Build().UnPatch()
+	channel.Term++
+	writer, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	defer writer.Close()
+	require.True(t, sawBoundary.Load())
+	cp, err := catalog.GetConsumeCheckpoint(ctx, channel.Name)
+	require.NoError(t, err)
+	require.Equal(t, utility.RecoveryMagicRecoveryStorageV2, cp.RecoveryMagic)
+	require.Equal(t, channel.Term, cp.Term)
+}
+
+func coldReplicaTestOpener(t *testing.T) (*openerAdaptorImpl, walimpls.OpenerImpls, kv.MetaKv) {
+	t.Helper()
+	client, root := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	catalog := streamingnode.NewCataLog(store)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")), resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))), resource.OptReplicaClient(client))
+	t.Cleanup(resource.Resource().ReplicaClient().Close)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	opener := adaptImplsToOpener(backend, nil).(*openerAdaptorImpl)
+	t.Cleanup(opener.Close)
+	return opener, backend, store
+}
+
+// Every failure before the local writer reaches recovery must leave a cold
+// replica retryable, without a registered scanner or a partially opened WAL.
+func TestColdReplicaOpenFailures(t *testing.T) {
+	opener, _, _ := coldReplicaTestOpener(t)
+	catalog := resource.Resource().StreamingNodeCatalog()
+	queryCatalog := resource.Resource().QueryViewCatalog()
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	for _, scenario := range []string{"writer checkpoint read", "reader checkpoint read", "writer term claim", "initial barrier", "initial checkpoint", "RO local views", "RW local views", "RW desired views"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			channel := types.PChannelInfo{Name: uuid.NewString(), Term: 2, WALReplicaID: 1, AccessMode: types.AccessModeRW}
+			if scenario == "RO local views" || scenario == "reader checkpoint read" {
+				channel.AccessMode, channel.Term = types.AccessModeRO, 0
+			}
+			var hook *mockey.Mocker
+			switch scenario {
+			case "writer checkpoint read", "reader checkpoint read":
+				hook = mockey.Mock(mockey.GetMethod(catalog, "GetConsumeCheckpoint")).Return(nil, context.DeadlineExceeded).Build()
+			case "initial barrier":
+				hook = mockey.Mock(sendFirstTimeTick).Return(nil, context.DeadlineExceeded).Build()
+			case "writer term claim", "initial checkpoint":
+				if scenario == "writer term claim" {
+					cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: utility.RecoveryMagicStreamingInitialized, Term: 1}).IntoProto()
+					require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+				}
+				hook = mockey.Mock(mockey.GetMethod(catalog, "SaveRecoverySnapshot")).Return(context.DeadlineExceeded).Build()
+			case "RO local views", "RW local views", "RW desired views":
+				cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: channel.Term}).IntoProto()
+				require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+				if scenario == "RW desired views" {
+					hook = mockey.Mock(mockey.GetMethod(queryCatalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
+				} else {
+					hook = mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
+				}
+			}
+			defer hook.UnPatch()
+			instance, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotErrorIs(t, err, wal.ErrWriterTermConsumed)
+			require.Nil(t, instance)
+			require.Zero(t, opener.walInstances.Len())
+		})
+	}
+	opener.Close()
+	_, err := opener.Open(t.Context(), &wal.OpenOption{})
+	require.Error(t, err)
 }
