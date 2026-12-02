@@ -79,7 +79,7 @@ func bindScalarExpr(schema *typeutil.SchemaHelper, expr *planpb.Expr, inferred s
 		info := node.ColumnExpr.GetInfo()
 		dtype := info.GetDataType()
 		if len(info.GetNestedPath()) != 0 || info.GetIsElementLevel() ||
-			!(typeutil.IsArithmetic(dtype) || typeutil.IsBoolType(dtype) || typeutil.IsStringType(dtype)) {
+			(!typeutil.IsArithmetic(dtype) && !typeutil.IsBoolType(dtype) && !typeutil.IsStringType(dtype)) {
 			return none, merr.WrapErrQueryPlanMsg("unsupported scalar projection column type or path")
 		}
 		return dtype, nil

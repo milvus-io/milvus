@@ -59,9 +59,9 @@ func TestExprExecutionV2StartupConfig(t *testing.T) {
 			t.Cleanup(bt.mgr.Close)
 			params := &ComponentParam{}
 			params.Init(bt)
-			item := params.QueryNodeCfg.EnableExprExecutionV2
+			item := &params.QueryNodeCfg.EnableExprExecutionV2
 			require.Equal(t, tc.want, item.GetAsBool())
-			field, ok := reflect.TypeOf(params.QueryNodeCfg).FieldByName("EnableExprExecutionV2")
+			field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("EnableExprExecutionV2")
 			require.True(t, ok)
 			require.Equal(t, "false", field.Tag.Get("refreshable"))
 		})
