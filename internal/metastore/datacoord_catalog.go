@@ -5,10 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
-	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -77,96 +74,8 @@ type DataCoordCatalog interface {
 	SaveDroppedSegmentsInBatch(ctx context.Context, segments []*datapb.SegmentInfo) error
 	DropSegment(ctx context.Context, segment *datapb.SegmentInfo) error
 
-	// The channel removal flag tells dropped-segment GC whether a channel is
-	// still live. MarkChannelAdded writes it when the channel is created, and
-	// dropping the channel deletes it (DropChannelFlag). A missing flag reads as
-	// a dropped channel.
-	MarkChannelAdded(ctx context.Context, channel string) error
-	// ChannelExists returns lookup errors separately from an absent channel.
-	ChannelExists(ctx context.Context, channel string) (bool, error)
-	// RemoveDroppedChannelFlags deletes the flags older versions left behind as
-	// "removed" for dropped channels and returns how many were deleted.
-	RemoveDroppedChannelFlags(ctx context.Context) (int, error)
-
-	ListChannelCheckpoint(ctx context.Context) (map[string]*msgpb.MsgPosition, error)
-	SaveChannelCheckpoint(ctx context.Context, vChannel string, pos *msgpb.MsgPosition) error
-	SaveChannelCheckpoints(ctx context.Context, positions []*msgpb.MsgPosition) error
-	DropChannelCheckpoint(ctx context.Context, vChannel string) error
-
-	CreateIndex(ctx context.Context, index *model.Index) error
-	ListIndexes(ctx context.Context) ([]*model.Index, error)
-	AlterIndexes(ctx context.Context, newIndexes []*model.Index) error
-	DropIndex(ctx context.Context, collID, dropIdxID typeutil.UniqueID) error
-
-	CreateSegmentIndex(ctx context.Context, segIdx *model.SegmentIndex) error
-	ListSegmentIndexes(ctx context.Context, collectionID int64) ([]*model.SegmentIndex, error)
-	AlterSegmentIndexes(ctx context.Context, newSegIdxes []*model.SegmentIndex) error
-	DropSegmentIndex(ctx context.Context, collID, partID, segID, buildID typeutil.UniqueID) error
-
-	SaveImportJob(ctx context.Context, job *datapb.ImportJob) error
-	ListImportJobs(ctx context.Context) ([]*datapb.ImportJob, error)
-	DropImportJob(ctx context.Context, jobID int64) error
-	SavePreImportTask(ctx context.Context, task *datapb.PreImportTask) error
-	ListPreImportTasks(ctx context.Context) ([]*datapb.PreImportTask, error)
-	DropPreImportTask(ctx context.Context, taskID int64) error
-	SaveImportTask(ctx context.Context, task *datapb.ImportTaskV2) error
-	ListImportTasks(ctx context.Context) ([]*datapb.ImportTaskV2, error)
-	DropImportTask(ctx context.Context, taskID int64) error
-
-	SaveCopySegmentJob(ctx context.Context, job *datapb.CopySegmentJob) error
-	ListCopySegmentJobs(ctx context.Context) ([]*datapb.CopySegmentJob, error)
-	DropCopySegmentJob(ctx context.Context, jobID int64) error
-
-	SaveCopySegmentTask(ctx context.Context, task *datapb.CopySegmentTask) error
-	SaveCopySegmentTasksBatch(ctx context.Context, tasks []*datapb.CopySegmentTask) error
-	ListCopySegmentTasks(ctx context.Context) ([]*datapb.CopySegmentTask, error)
-	DropCopySegmentTask(ctx context.Context, taskID int64) error
-
 	GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool
-
-	ListCompactionTask(ctx context.Context) ([]*datapb.CompactionTask, error)
-	SaveCompactionTask(ctx context.Context, task *datapb.CompactionTask) error
-	DropCompactionTask(ctx context.Context, task *datapb.CompactionTask) error
-	ListCompactionTargets(ctx context.Context) ([]*datapb.CompactionTarget, error)
-	SaveCompactionTarget(ctx context.Context, record *datapb.CompactionTarget) error
-	UpdateCompactionTargetState(ctx context.Context, targetID int64, state datapb.TargetState, inactivatedAtTS uint64) error
-	DropCompactionTarget(ctx context.Context, record *datapb.CompactionTarget) error
-
-	ListPartitionStatsInfos(ctx context.Context) ([]*datapb.PartitionStatsInfo, error)
 
 	GetCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) (int64, error)
 	DropCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) error
-
-	ListStatsTasks(ctx context.Context) ([]*indexpb.StatsTask, error)
-	SaveStatsTask(ctx context.Context, task *indexpb.StatsTask) error
-	DropStatsTask(ctx context.Context, taskID typeutil.UniqueID) error
-
-	// External Collection Refresh - Separated Job/Task storage
-	ListExternalCollectionRefreshJobs(ctx context.Context) ([]*datapb.ExternalCollectionRefreshJob, error)
-	SaveExternalCollectionRefreshJob(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
-	ListExternalCollectionRefreshTasks(ctx context.Context) ([]*datapb.ExternalCollectionRefreshTask, error)
-	SaveExternalCollectionRefreshTask(ctx context.Context, task *datapb.ExternalCollectionRefreshTask) error
-
-	// snapshot related
-	SaveSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error
-	DropSnapshot(ctx context.Context, collectionID int64, snapshotID int64) error
-	ListSnapshots(ctx context.Context) ([]*datapb.SnapshotInfo, error)
-	SaveExportSnapshotJob(ctx context.Context, job *datapb.ExportSnapshotJob) error
-	// SaveExportSnapshotTasks atomically updates a bounded set of tasks and optionally their job.
-	SaveExportSnapshotTasks(ctx context.Context, jobID int64, job *datapb.ExportSnapshotJob, tasks []*datapb.SnapshotExportCopyTask, removed []int64) error
-	ListExportSnapshotTasks(ctx context.Context, jobID int64) ([]*datapb.SnapshotExportCopyTask, error)
-	DropExportSnapshotTasks(ctx context.Context, jobID int64) error
-	ListExportSnapshotJobs(ctx context.Context) ([]*datapb.ExportSnapshotJob, error)
-	DropExportSnapshotJob(ctx context.Context, jobID int64) error
-
-	// Import V3 control-plane records.
-	SaveReshardTask(ctx context.Context, task *datapb.ReshardTask) error
-	ListReshardTasks(ctx context.Context) ([]*datapb.ReshardTask, error)
-	DropReshardTask(ctx context.Context, taskID int64) error
-	SaveImportTaskV3(ctx context.Context, task *datapb.ImportTaskV3) error
-	ListImportTasksV3(ctx context.Context) ([]*datapb.ImportTaskV3, error)
-	DropImportTaskV3(ctx context.Context, taskID int64) error
-	SavePreImportTaskV3(ctx context.Context, task *datapb.PreImportTaskV3) error
-	ListPreImportTasksV3(ctx context.Context) ([]*datapb.PreImportTaskV3, error)
-	DropPreImportTaskV3(ctx context.Context, taskID int64) error
 }

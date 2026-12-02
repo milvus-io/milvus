@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -352,10 +353,10 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			fingerprint, err := snapshotstorage.SnapshotFingerprint(legacy)
 			require.NoError(t, err)
 			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-			require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 				JobId: 100, External: true, SnapshotS3Location: uri, SnapshotFingerprint: fingerprint,
 				State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			}))
+			})))
 			resolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm}, nil).Build()
 			defer resolve.UnPatch()
 			source := &restoreSnapshotSource{}
@@ -973,14 +974,14 @@ func TestLoadCopySnapshotFingerprintCoversStatsAndSupportsLegacyV1(t *testing.T)
 	require.NoError(t, err)
 
 	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: 501, External: true, SnapshotS3Location: uri, SnapshotFingerprint: v2Fingerprint,
 		State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
-	}))
-	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+	})))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: 502, External: true, SnapshotS3Location: uri, SnapshotFingerprint: legacyV1Fingerprint,
 		State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
-	}))
+	})))
 
 	// Unmodified manifest passes both new v2 job and in-flight legacy v1 job.
 	copyMeta, err := NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)

@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -124,7 +125,7 @@ func TestCopiedJSONFlatOwnershipSurvivesGCAndManifestReload(t *testing.T) {
 			// Collection restore can keep this flag until job completion. Explicitly
 			// clear it so neither import protection nor a snapshot can hide lost ownership.
 			require.NoError(t, m.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(2001, false)))
-			rows, err := catalog.ListSegmentIndexes(ctx, 100)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, 100)
 			require.NoError(t, err)
 			require.Empty(t, rows, "the manifest is the only durable artifact record")
 			check := func(m *meta.Meta, im *index.IndexMeta) {

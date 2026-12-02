@@ -182,11 +182,20 @@ type ModelType struct {
     GoType     reflect.Type                // reflect.TypeOf((*model.SegmentChangeGroup)(nil))
     Coordinate func(v any) []string        // identity fields only, no encoding
     Marshal    func(v any) ([]byte, error)
-    Unmarshal  func(value []byte) (any, error)
+    Unmarshal  func(coordinate []string, value []byte) (any, error)
+
+    CheckCoordinate bool                   // fail closed on a value that disagrees with its key
 }
 
 func RegisterModelType(t ModelType) *ModelType
 ```
+
+Encoding and decoding are symmetric: `Coordinate` and `Marshal` turn a
+value into its key and its stored value, and `Unmarshal` turns the key's
+coordinate and the stored value back into a value. A type whose value
+carries its identity ignores the coordinate; a type whose identity lives
+only in the key (a channel flag stores a bare string) takes it from the
+coordinate.
 
 Records form a tree. A record of a type sits at `Root/c1/.../cn`, where
 `c1...cn` is its coordinate, outermost first, and `n` is `Depth`. Every
@@ -243,11 +252,14 @@ var SegmentGroupType = RegisterModelType(ModelType{
 The catalog accepts only a `*ModelType` that `RegisterModelType` returned
 (`Registered`), so an unchecked layout never reaches the store.
 
-Every decoded record is checked against its key: after `Unmarshal`, the
-value's Go type must be `GoType` and its coordinate must equal the one in
-the key, or the read fails (`merr.ErrDataIntegrity` for a coordinate
-mismatch). A value written under the wrong key therefore fails closed
-instead of being served under a foreign identity.
+After `Unmarshal`, the value's Go type must be `GoType`. A type that sets
+`CheckCoordinate` (segment change groups, analyze tasks) is also checked
+against its key: the decoded coordinate must equal the one in the key, or
+the read fails with `merr.ErrDataIntegrity`, so a value written under the
+wrong key fails closed instead of being served under a foreign identity.
+The types migrated from typed methods, which loaded every record as
+stored, leave it unset, so records older versions wrote still load as
+they did.
 
 Cost: the registry is two lookups per action (`reflect.TypeOf` and a map
 read). The functions are stored once per type, never per value.
@@ -549,35 +561,89 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      analyze task delete with the not yet migrated partition-stats actions
      in one `Update`, with the partition-stats info removal as the commit
      marker.
-2. The remaining types with the plain pattern. Every DataCoord type was
-   checked: under each root all records have one depth, and no level above
-   the last holds a value.
+2. The task, index, channel checkpoint and partition-stats info types
+   (done): twenty types with the plain pattern. Each one's typed
+   Save/List/Drop methods are removed from
+   `DataCoordCatalog`; callers write `Update` actions built by the type's
+   constructors and read with `List`.
 
    | Type | Root | Coordinate |
    |---|---|---|
    | import job, preimport task (v2, v3), import task (v2, v3), reshard task | `datacoord-meta/{import-job,preimport-task,preimport-v3-task,import-task,import-task-v3,reshard-task}` | `{id}` |
    | copy-segment job, task | `datacoord-meta/copy-segment-{job,task}` | `{id}` |
-   | compaction task | `datacoord-meta/compaction-task` | `{type}/{triggerID}/{planID}` (type is a string) |
+   | compaction task | `datacoord-meta/compaction-task` | `{type}/{triggerID}/{planID}` (type is the enum name) |
    | compaction target | `datacoord-meta/compaction-target` | `{targetID}` |
    | stats task | `datacoord-meta/stats-task` | `{taskID}` |
-   | partition stats info | `datacoord-meta/partition-stats` | `{coll}/{part}/{vchannel}/{version}` |
    | external refresh job, task | `datacoord-meta/external-collection-refresh-{job,task}` | `{id}` |
    | snapshot | `datacoord-meta/snapshot` | `{coll}/{snapshotID}` |
    | export snapshot job | `datacoord-meta/export-snapshot-job` | `{jobID}` |
-   | index | `field-index` | `{coll}/{indexID}` (value via `model.MarshalIndexModel`) |
-   | segment index | `segment-index` | `{coll}/{part}/{seg}/{buildID}` |
-   | DataView | `coord/dv` | `{coll}/"versions"/{streaming}/{compact}`, a fixed component (`corruptSkip`) |
+   | index | `field-index` | `{coll}/{indexID}` (`*model.Index`, stored via `model.MarshalIndexModel`) |
+   | segment index | `segment-index` | `{coll}/{part}/{seg}/{buildID}` (`*model.SegmentIndex`) |
+   | channel checkpoint | `datacoord-meta/channel-cp` | `{vchannel}` (`*msgpb.MsgPosition`, its `ChannelName`) |
+   | partition-stats info | `datacoord-meta/partition-stats` | `{coll}/{part}/{vchannel}/{version}` |
+   | channel flag | `datacoord-meta/channel-removal` | `{channel}` (`*metastore.ChannelFlag`, the bare string value, channel from the key) |
 
-   A vchannel name contains no "/".
-3. Types with codec quirks, handled in the type's functions: channel
-   checkpoint and channel removal flag (`{vchannel}`; the flag is a plain
-   string), current partition-stats version (`{coll}/{part}/{vchannel}`, a
-   decimal string).
+   Every value but the channel flag carries its own coordinate; the
+   flag's `Unmarshal` takes the channel from the key.
+   - External refresh: a task save and the job save, and the task deletes
+     and the job delete, stay one `Update` each, with the job last. The job
+     was the commit marker; with one marked op at the end, the chunked
+     fallback in the caller's order lands it last as before.
+   - Segment index: an `Update` that holds a segment index value never
+     takes the chunked fallback, as `SegmentIndexEntry` did: a segment index
+     change and the segment manifest pointer that publishes it land
+     together, or fail together. A batch save of segment indexes was one
+     `MultiSave` that failed over the limit; it fails the same way.
+   - `UpdateCompactionTargetState` still reads the record in the catalog
+     (`GetCompactionTarget`), sets its state and saves it, so a target
+     missing from the catalog fails as before.
+   - Channel checkpoint: `SaveChannelCheckpoint(vchannel, pos)` saves a
+     copy of `pos` named `vchannel` when `pos` names another channel, so
+     the record sits under the vchannel the caller names, as the typed
+     method keyed it. Every writer today already names the vchannel; the
+     exception was the compatibility branch of the `UpdateChannelCheckpoint`
+     RPC for old clients. Its `Unmarshal` names a decoded position after
+     its key, as recovery did for checkpoints 2.2.2 stored with another
+     name (#22181), so GC now sees the same name.
+   - Channel flag: `MarkChannelAdded`, `ChannelExists` and
+     `RemoveDroppedChannelFlags` become metastore helpers over `Update`,
+     `Get` and a filtered `List`. Channel drop's flag delete was a commit
+     marker; it is the last action of its `Update` and the dropped segment
+     saves before it carry no marker, so the chunked fallback still lands
+     it last. Deleting the `removed` flags of older versions was chunked
+     by the txn limit; it is now one `Update`, atomic when it fits.
+   - Partition-stats info: the save was never a commit op, so its place in
+     a clustering publication is unchanged. The delete was the commit
+     marker of the partition-stats cleanup, which has at most three ops
+     (analyze task, version rollback, info) and always fits one txn; only
+     under a txn limit below three would the info removal now land before
+     the version rollback.
+3. Types that stay on their typed methods for now:
+   - Segments and their binlogs, and the DataView. They are written with
+     segment changes in one `Update`, and their commit markers make them
+     land last (flush, compaction and clustering publication). A migrated
+     type has no commit marker, so they move together, once the markers go
+     ([Commit markers](#commit-markers)). `GcConfirm` checks segment keys
+     and stays with them.
+   - The current partition-stats version (`{coll}/{part}/{vchannel}`, a
+     decimal string). In a clustering publication it is a commit op in the
+     final txn with the group and the DataView; as an unmarked op it could
+     land before them on the chunked fallback.
+   - The index metadata mode, a single key with no coordinate, written once
+     at startup after checks that read segment keys.
 
 ### Behaviour changes to decide per type
 
-- Decoding checks that a record's coordinate matches its key
-  (`ErrDataIntegrity`); the typed list methods did not.
+- None from decoding: the migrated types leave `CheckCoordinate` unset,
+  so a record whose value disagrees with its key loads as the typed list
+  methods loaded it. Segment change groups and analyze tasks keep the
+  check.
+- An empty coordinate component is rejected. The typed methods wrote and
+  removed keys such as `partition-stats/1/10//1` for an empty vchannel; no
+  production caller passes one.
+- Over the txn limit, `Update` takes the ordered chunked fallback. Batches
+  that were not atomic before (`AlterIndexes` in chunks of 64) are atomic
+  when they fit; nothing that was atomic before becomes chunked.
 - A type migrates with the `Update` semantics: ActionAdd and ActionUpdate
   both replace the record, and it drops its commit markers. Analyze tasks
   had none. Segment change groups had them on terminal saves and deletes;
@@ -680,10 +746,9 @@ and the pk-index manifest pointer). A predicate target carries its condition
 (`PredTargetKeyNotExist`, `PredTargetUnchangedSince`, ...); there is no
 separate predicate type.
 
-- Batches that issue one unbounded `MultiSave` today
-  (`SaveCopySegmentTasksBatch`, `AlterSegmentIndexes`) become atomic-if-fits,
-  chunked otherwise. On etcd, a batch over the txn op limit fails today and
-  succeeds after (as ordered, non-atomic chunks).
+- `AlterSegmentIndexes` (one `MultiSave`) stays one txn that fails over
+  the limit, by the segment index rule. `SaveCopySegmentTasksBatch` had no
+  caller and is removed.
 - `AlterIndexes` (non-atomic chunks of 64 today) becomes atomic when it fits.
 - Prefix drops (`RemoveWithPrefix`, `MultiSaveAndRemoveWithPrefix`) become
   subtree deletes, one op each, in the same txn as the record writes.
@@ -755,7 +820,7 @@ In the POC (type-checked, not yet run):
 - `kv/datacoord/analyze_task_test.go`: the coordinate and legacy key, byte
   identity of a save, an add and a delete, a nil task rejected, `List` and
   `Get`, fail-closed decoding, and the composition with partition-stats
-  actions on the chunked fallback (the partition-stats info removal lands
+  actions on the chunked fallback (the version pointer, a commit op, lands
   last).
 - Business tests in `datacoord/...`: mock expectations move from
   `ListSegmentChangeGroups` / `ListAnalyzeTasks` to `List`, and from

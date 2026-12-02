@@ -336,7 +336,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 			}
 			m.Jobs[10] = job
 			failSave := mode == "save_retry" || mode == "fail_save"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, _ *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, _ ...metastore.UpdateAction) error {
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed
@@ -491,7 +491,8 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 			}}
 			m := &Meta{Jobs: map[int64]ImportJob{10: job}, tasks: newImportTasks(), Catalog: &catalog{}}
 			failSave := mode == "save_retry"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, saved *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				saved := actions[0].Entry.(*datapb.ImportJob)
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed

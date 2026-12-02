@@ -41,6 +41,7 @@ import (
 	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -1202,8 +1203,9 @@ func (s *CopySegmentTaskSuite) TestSyncVectorScalarIndexes_AddSegmentIndexError(
 	collectionID := int64(1)
 	segmentID := int64(100)
 
-	errCatalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	defer mockey.Mock((*kvdatacoord.Catalog).CreateSegmentIndex).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+	errCatalog := catalogmocks.NewDataCoordCatalog(s.T())
+	errCatalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).
+		Return(merr.ErrServiceUnavailable)
 
 	indexes := map[int64]*model.Index{
 		300: {CollectionID: collectionID, FieldID: 101, IndexID: 300, IndexName: "vec_idx"},
@@ -1221,10 +1223,10 @@ func (s *CopySegmentTaskSuite) TestSyncVectorScalarIndexes_AddSegmentIndexError(
 	task := CreateTestCopyTask(collectionID, segmentID)
 
 	copyCatalog := catalogmocks.NewDataCoordCatalog(s.T())
-	copyCatalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	copyCatalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
+	copyCatalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Maybe()
 	copyMeta, cmErr := NewCopySegmentMeta(context.TODO(), copyCatalog, nil, nil, nil, nil)
 	s.NoError(cmErr)
 
@@ -1501,7 +1503,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_IndexWritePlacementMatrix
 			manifestEntries, err := packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, nil)
 			io.Close()
 			s.Require().NoError(err)
-			persisted, err := catalog.ListSegmentIndexes(ctx, collectionID)
+			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, collectionID)
 			s.Require().NoError(err)
 			if tc.enabled {
 				s.Require().Len(manifestEntries, 1)
@@ -1563,7 +1565,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_LegacyStorageRetainsEtcdI
 				s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
 				s.Equal(commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2001).GetState())
 				s.False(m.GetSegment(ctx, 2001).GetIsImporting())
-				persisted, err := catalog.ListSegmentIndexes(ctx, 100)
+				persisted, err := metastore.ListSegmentIndexes(ctx, catalog, 100)
 				s.Require().NoError(err)
 				s.Require().Len(persisted, 1)
 				s.EqualValues(9001, persisted[0].BuildID)
@@ -1589,10 +1591,10 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_PreservesImportingFlagOnF
 
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
 	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("alter failed")).Once()
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Maybe()
 	ms5 := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: context.Background(), Catalog: catalog, Segments: meta.NewSegmentsInfo(ms5), MetaStore: ms5}
 	mt.Segments.SetSegment(segmentID, meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -2171,7 +2173,7 @@ func TestCopySegmentFieldLogicalSizesReplay(t *testing.T) {
 			// Lose the task completion marker. Both the staged group and the
 			// individually finalized target precede that marker in the catalog.
 			catalog := copies.(*Meta).Catalog
-			require.NoError(t, catalog.SaveCopySegmentTask(ctx, preCompletion))
+			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentTask(preCompletion)))
 			copies, err = NewCopySegmentMeta(ctx, catalog, mt, nil, nil, nil)
 			require.NoError(t, err)
 			task = copies.GetTask(ctx, preCompletion.GetTaskId()).(*Task)
@@ -2783,7 +2785,14 @@ func (s *CopySegmentTaskSuite) TestQueryCompletedCopyRetriesCleanupIntentFailure
 		State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
 		SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 2001, ImportedRows: 100}},
 	}, nil)
-	failure := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Return(merr.ErrServiceUnavailable).Build()
+	var updateOrigin func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	failure := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&updateOrigin).
+		To(func(kc *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+			if metastore.Writes(actions, metastore.CopySegmentTaskType) {
+				return merr.ErrServiceUnavailable
+			}
+			return updateOrigin(kc, ctx, actions...)
+		}).Build()
 	defer failure.UnPatch()
 	task.QueryTaskOnWorker(cluster)
 	s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
@@ -2920,9 +2929,9 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_StagingAllowsL0() {
 		State: commonpb.SegmentState_Importing, Level: datapb.SegmentLevel_L0, IsImporting: true,
 	}))
 	copyCatalog := catalogmocks.NewDataCoordCatalog(s.T())
-	copyCatalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
 	copyMeta, err := NewCopySegmentMeta(ctx, copyCatalog, nil, nil, nil, nil)
 	s.Require().NoError(err)
 	task := CreateTestCopyTask(1, 100)
@@ -2949,9 +2958,9 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_StagesOnlyNonL0() {
 		})))
 	}
 	copyCatalog := catalogmocks.NewDataCoordCatalog(s.T())
-	copyCatalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	copyCatalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil)
+	copyCatalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
 	copyMeta, err := NewCopySegmentMeta(ctx, copyCatalog, nil, nil, nil, nil)
 	s.Require().NoError(err)
 	task := CreateTestCopyTask(1, 100).(*Task)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -96,6 +97,54 @@ func (c *indexGCReadinessCatalog) DropSegmentIndex(_ context.Context, _, _, _, b
 	}
 	delete(c.stored, buildID)
 	return nil
+}
+
+// List serves indexes and segment indexes through ListIndexes and
+// ListSegmentIndexes.
+func (c *indexGCReadinessCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.IndexType:
+		indexes, err := c.ListIndexes(ctx)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	case metastore.SegmentIndexType:
+		collectionID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return res, err
+		}
+		indexes, err := c.ListSegmentIndexes(ctx, collectionID)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// Update applies segment index saves through AlterSegmentIndexes and
+// segment index deletes through DropSegmentIndex.
+func (c *indexGCReadinessCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	var saves []*model.SegmentIndex
+	for _, action := range actions {
+		segIdx, ok := action.Entry.(*model.SegmentIndex)
+		if !ok {
+			continue
+		}
+		if action.Type == metastore.ActionDelete {
+			if err := c.DropSegmentIndex(ctx, segIdx.CollectionID, segIdx.PartitionID, segIdx.SegmentID, segIdx.BuildID); err != nil {
+				return err
+			}
+			continue
+		}
+		saves = append(saves, segIdx)
+	}
+	if len(saves) == 0 {
+		return nil
+	}
+	return c.AlterSegmentIndexes(ctx, saves)
 }
 
 func newIndexGCReadinessServer(t *testing.T, secondIndex bool) (*Server, *model.Index, *indexGCReadinessCatalog) {

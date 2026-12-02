@@ -146,7 +146,8 @@ func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
 	segment := BuildSegment(1, 1, 1, "channel")
 	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).
 		Return([]*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(metamocks.ChannelCheckpointsResult(nil), nil).Twice()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
 		Return(metastore.ListResult{}, merr.ErrServiceUnavailable).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).

@@ -496,7 +496,7 @@ func (s *metaStore) UpdateChannelCheckpoint(ctx context.Context, vChannel string
 	}
 	s.mu.RUnlock()
 
-	if err := s.catalog.SaveChannelCheckpoint(ctx, vChannel, pos); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(vChannel, pos)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -516,15 +516,24 @@ func (s *metaStore) UpdateChannelCheckpoint(ctx context.Context, vChannel string
 
 func (s *metaStore) UpdateChannelCheckpoints(ctx context.Context, positions []*msgpb.MsgPosition) error {
 	s.mu.RLock()
+	// One position per channel, the last accepted, so the write saves each
+	// checkpoint key once.
 	var toUpdates []*msgpb.MsgPosition
+	indexOf := make(map[string]int)
 	for _, pos := range positions {
 		if !validChannelCheckpoint(pos) {
 			mlog.Warn(ctx, "illegal channel cp", mlog.Any("pos", pos))
 			continue
 		}
-		if checkpointAdvances(s.checkpoints[pos.GetChannelName()], pos) {
-			toUpdates = append(toUpdates, pos)
+		if !checkpointAdvances(s.checkpoints[pos.GetChannelName()], pos) {
+			continue
 		}
+		if i, ok := indexOf[pos.GetChannelName()]; ok {
+			toUpdates[i] = pos
+			continue
+		}
+		indexOf[pos.GetChannelName()] = len(toUpdates)
+		toUpdates = append(toUpdates, pos)
 	}
 	s.mu.RUnlock()
 
@@ -532,7 +541,7 @@ func (s *metaStore) UpdateChannelCheckpoints(ctx context.Context, positions []*m
 		return nil
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, toUpdates); err != nil {
+	if err := s.catalog.Update(ctx, saveChannelCheckpoints(toUpdates)...); err != nil {
 		return err
 	}
 
@@ -561,7 +570,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 		Timestamp:   funcutil.DroppedChannelCheckpointTimestamp,
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, []*msgpb.MsgPosition{cp}); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(channel, cp)); err != nil {
 		return err
 	}
 
@@ -574,7 +583,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 }
 
 func (s *metaStore) DropChannelCheckpoint(ctx context.Context, vChannel string) error {
-	if err := s.catalog.DropChannelCheckpoint(ctx, vChannel); err != nil {
+	if err := s.catalog.Update(ctx, metastore.DropChannelCheckpoint(vChannel)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -617,15 +626,20 @@ func (s *metaStore) LoadChannelCheckpoints(checkpoints map[string]*msgpb.MsgPosi
 // --- Channel lifecycle methods ---
 
 func (s *metaStore) MarkChannelAdded(ctx context.Context, channel string) error {
-	return s.catalog.MarkChannelAdded(ctx, channel)
+	if err := s.catalog.Update(ctx, metastore.MarkChannelAdded(channel)); err != nil {
+		mlog.Error(ctx, "failed to mark channel added", mlog.String("channel", channel), mlog.Err(err))
+		return err
+	}
+	mlog.Info(ctx, "NON remove flag tombstone added", mlog.String("channel", channel))
+	return nil
 }
 
 func (s *metaStore) ChannelExists(ctx context.Context, channel string) (bool, error) {
-	return s.catalog.ChannelExists(ctx, channel)
+	return metastore.ChannelExists(ctx, s.catalog, channel)
 }
 
 func (s *metaStore) RemoveDroppedChannelFlags(ctx context.Context) (int, error) {
-	return s.catalog.RemoveDroppedChannelFlags(ctx)
+	return metastore.RemoveDroppedChannelFlags(ctx, s.catalog)
 }
 
 // --- File resource methods ---
@@ -711,7 +725,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 
 	s.emitSegmentMetrics()
 
-	channelCPs, err := s.catalog.ListChannelCheckpoint(ctx)
+	channelCPs, err := metastore.ListChannelCheckpoints(ctx, s.catalog)
 	if err != nil {
 		return err
 	}
@@ -766,4 +780,14 @@ func (s *metaStore) emitCheckpointMetrics() {
 				Set(float64(ts.Unix()))
 		}
 	}
+}
+
+// saveChannelCheckpoints returns the actions that save positions, each
+// under its own channel.
+func saveChannelCheckpoints(positions []*msgpb.MsgPosition) []metastore.UpdateAction {
+	actions := make([]metastore.UpdateAction, 0, len(positions))
+	for _, pos := range positions {
+		actions = append(actions, metastore.SaveChannelCheckpoint(pos.GetChannelName(), pos))
+	}
+	return actions
 }

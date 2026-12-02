@@ -58,11 +58,51 @@ type StubCatalog struct {
 	updateActions [][]metastore.UpdateAction
 }
 
-// Update records the actions passed to it (so tests can assert on the
-// composite write a caller issued) and returns updateErr.
+// Update fails every write with updateErr when it is set. Otherwise it
+// sends a single refresh job or task save to
+// SaveExternalCollectionRefreshJob/Task, which tests patch, as the typed
+// catalog methods were called, and records any other write (so tests can
+// assert on the composite write a caller issued).
 func (s *StubCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if s.updateErr != nil {
+		s.updateActions = append(s.updateActions, actions)
+		return s.updateErr
+	}
+	if len(actions) == 1 && actions[0].Type != metastore.ActionDelete {
+		switch v := actions[0].Entry.(type) {
+		case *datapb.ExternalCollectionRefreshJob:
+			return s.SaveExternalCollectionRefreshJob(ctx, v)
+		case *datapb.ExternalCollectionRefreshTask:
+			return s.SaveExternalCollectionRefreshTask(ctx, v)
+		}
+	}
 	s.updateActions = append(s.updateActions, actions)
-	return s.updateErr
+	return nil
+}
+
+// List lists refresh jobs and tasks through ListExternalCollectionRefreshJobs/
+// Tasks, which tests patch; other types are empty.
+func (s *StubCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.RefreshJobType:
+		jobs, err := s.ListExternalCollectionRefreshJobs(ctx)
+		if err != nil {
+			return res, err
+		}
+		for _, job := range jobs {
+			res.Values = append(res.Values, job)
+		}
+	case metastore.RefreshTaskType:
+		tasks, err := s.ListExternalCollectionRefreshTasks(ctx)
+		if err != nil {
+			return res, err
+		}
+		for _, task := range tasks {
+			res.Values = append(res.Values, task)
+		}
+	}
+	return res, nil
 }
 
 func (s *StubCatalog) ListExternalCollectionRefreshJobs(ctx context.Context) ([]*datapb.ExternalCollectionRefreshJob, error) {

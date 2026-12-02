@@ -66,19 +66,19 @@ func (s *CopySegmentCheckerSuite) SetupTest() {
 	s.jobID = 100
 
 	s.catalog = mocks.NewDataCoordCatalog(s.T())
-	s.catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	s.catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	s.alloc = allocator.NewMockAllocator(s.T())
 	s.broker = broker.NewMockBroker(s.T())
@@ -112,7 +112,7 @@ func TestCopySegmentChecker(t *testing.T) {
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoIdMappings() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 
 	// Create a job with no id mappings
 	job := &Job{
@@ -138,8 +138,8 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoIdMappings() {
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckPendingJob_CreateTasks() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 	s.alloc.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Times(1)
 	s.alloc.EXPECT().AllocID(mock.Anything).Return(int64(1002), nil).Times(1)
 
@@ -195,8 +195,8 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_ResumesPartialTaskCreation
 	// failing (etcd hiccup / DataCoord restart): checkPendingJob must create
 	// tasks for the remaining uncovered segments and move the job to Executing
 	// instead of returning early and leaving the job Pending forever.
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 	s.alloc.EXPECT().AllocID(mock.Anything).Return(int64(1002), nil).Times(1)
 
 	idMappings := []*datapb.CopySegmentIDMapping{
@@ -258,8 +258,8 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_AllTasksExistTransitionsTo
 	// Simulate a previous round that created all tasks but failed to persist
 	// the Pending→Executing transition: checkPendingJob must not create any
 	// new task (no AllocID expectation) and must retry the transition.
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(1)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(1)
 
 	idMappings := []*datapb.CopySegmentIDMapping{
 		{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
@@ -309,7 +309,7 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_StaleSnapshotDoesNotResurr
 	// AddJob + the concurrent Failed transition each persist once; the stale
 	// checkPendingJob call must not persist anything (and must not AllocID —
 	// the allocator mock has no expectation and would fail the test).
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
 
 	staleJob := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -340,8 +340,8 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_StaleSnapshotDoesNotResurr
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_UpdateProgress() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 
 	// Create a job
 	idMappings := []*datapb.CopySegmentIDMapping{
@@ -405,8 +405,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_UpdateProgress() {
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_MarkFailed() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
 
 	// Create a job
 	idMappings := []*datapb.CopySegmentIDMapping{
@@ -454,8 +454,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_MarkFailed() {
 
 func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksCompleted() {
 	// One call for AddJob, one for update progress, one for finishJob
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(3)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
 	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
 	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
 
@@ -515,8 +515,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksCompleted() {
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckFailedJob_MarkTasksFailed() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 
 	// Create a failed job
 	job := &Job{
@@ -557,7 +557,7 @@ func (s *CopySegmentCheckerSuite) TestCheckFailedJob_MarkTasksFailed() {
 }
 
 func (s *CopySegmentCheckerSuite) TestTryTimeoutJob() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
 
 	// Create a job with timeout in the past
 	timeoutTs := tsoutil.ComposeTSByTime(time.Now().Add(-1 * time.Hour))
@@ -589,7 +589,7 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_FiresWithProductionTimeoutTs
 	// must actually fire once that deadline has elapsed. Guards against the
 	// regression where the write site stored UnixNano while the reader decoded
 	// a hybrid TSO, so no job ever timed out.
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -613,7 +613,7 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_FiresWithProductionTimeoutTs
 
 func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_NotElapsedKeepsExecuting() {
 	// A freshly composed production deadline must NOT trigger the timeout.
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(1)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(1)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -633,10 +633,10 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_NotElapsedKeepsExecuting() {
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentTaskType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentJobType)).Return(nil)
 
 	// Create a completed job with cleanup time in the past
 	cleanupTs := tsoutil.ComposeTSByTime(time.Now().Add(-1 * time.Hour))
@@ -681,8 +681,8 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
 }
 
 func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsCopied() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Once()
 
 	unpinCalls := 0
 	src := &restoreSnapshotSource{}
@@ -737,7 +737,7 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsC
 
 func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinsTerminalJob() {
 	ctx := context.Background()
-	saveJob := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+	saveJob := mockey.Mock((*mocks.DataCoordCatalog).Update).Return(nil).Build()
 	defer saveJob.UnPatch()
 	job := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: s.jobID, PinId: 88}}
 	UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted)(job)
@@ -765,23 +765,27 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinsTerminalJob() {
 func (s *CopySegmentCheckerSuite) TestCheckGC_NospaceDeletesExpiredJobWithoutSavingIt() {
 	ctx := context.Background()
 	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	s.Require().NoError(catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+	s.Require().NoError(catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId:     s.jobID,
 		PinId:     89,
 		State:     datapb.CopySegmentJobState_CopySegmentJobCompleted,
 		CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
-	}))
-	s.Require().NoError(catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+	})))
+	s.Require().NoError(catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 		TaskId: 2001,
 		JobId:  s.jobID,
 		NodeId: meta.NullNodeID,
 		State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-	}))
+	})))
 
 	nospace := errors.New("etcdserver: mvcc: database space exceeded")
 	unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).Return(int64(0), "", 0, nospace).Build()
 	defer unpin.UnPatch()
-	saveJob := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).Return(nospace).Build()
+	saveJob := mockey.Mock((*kvdatacoord.Catalog).Update).When(
+		func(_ *kvdatacoord.Catalog, _ context.Context, actions ...metastore.UpdateAction) bool {
+			_, ok := mocks.SavedValue[*datapb.CopySegmentJob](actions)
+			return ok
+		}).Return(nospace).Build()
 	defer saveJob.UnPatch()
 	active := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
 	defer active.UnPatch()
@@ -797,23 +801,23 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_NospaceDeletesExpiredJobWithoutSav
 		checker.checkGC(job)
 	}
 	check()
-	jobs, err := catalog.ListCopySegmentJobs(ctx)
+	jobs, err := metastore.ListValues[*datapb.CopySegmentJob](ctx, catalog, metastore.CopySegmentJobType, nil)
 	s.Require().NoError(err)
 	s.Len(jobs, 1)
-	tasks, err := catalog.ListCopySegmentTasks(ctx)
+	tasks, err := metastore.ListValues[*datapb.CopySegmentTask](ctx, catalog, metastore.CopySegmentTaskType, nil)
 	s.Require().NoError(err)
 	s.Len(tasks, 1)
 
 	active.Return(false)
 	check()
-	jobs, err = catalog.ListCopySegmentJobs(ctx)
+	jobs, err = metastore.ListValues[*datapb.CopySegmentJob](ctx, catalog, metastore.CopySegmentJobType, nil)
 	s.Require().NoError(err)
 	s.Empty(jobs)
-	tasks, err = catalog.ListCopySegmentTasks(ctx)
+	tasks, err = metastore.ListValues[*datapb.CopySegmentTask](ctx, catalog, metastore.CopySegmentTaskType, nil)
 	s.Require().NoError(err)
 	s.Empty(tasks)
 	s.Equal(2, unpin.Times())
-	s.Zero(saveJob.Times(), "GC must make progress using only DELETEs")
+	s.Zero(saveJob.MockTimes(), "GC must make progress using only DELETEs")
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckGC_RefreshesElapsedCleanupTsAfterDelayedUnpin() {
@@ -827,7 +831,7 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RefreshesElapsedCleanupTsAfterDela
 	} {
 		s.Run(tc.name, func() {
 			ctx := context.Background()
-			save := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+			save := mockey.Mock((*mocks.DataCoordCatalog).Update).Return(nil).Build()
 			defer save.UnPatch()
 			unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).
 				Return(int64(0), "", 0, errors.New("transient etcd error")).Build()
@@ -864,7 +868,7 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RefreshesElapsedCleanupTsAfterDela
 }
 
 func (s *CopySegmentCheckerSuite) TestLogJobStats() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(3)
 
 	// Create jobs in different states
 	jobs := []*Job{
@@ -912,7 +916,7 @@ func (s *CopySegmentCheckerSuite) TestLogJobStats() {
 }
 
 func (s *CopySegmentCheckerSuite) TestLogTaskStats() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(4)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(4)
 
 	// Create tasks in different states
 	tasks := []*Task{
@@ -976,8 +980,8 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_UpdateSegmentStates() {
 	meta.DrainStatsBuildChForTest()
 	defer meta.DrainStatsBuildChForTest()
 
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
 	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
 	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
 
@@ -1059,7 +1063,7 @@ func (s *CopySegmentCheckerSuite) TestUpdateJobStateAndReleaseRef_Completed() {
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.copyMeta.AddJob(context.TODO(), job)
 
 	// Execute: Update job to Completed via atomic meta method
@@ -1085,7 +1089,7 @@ func (s *CopySegmentCheckerSuite) TestUpdateJobStateAndReleaseRef_Failed() {
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.copyMeta.AddJob(context.TODO(), job)
 
 	// Execute: Update job to Failed via atomic meta method
@@ -1111,7 +1115,7 @@ func (s *CopySegmentCheckerSuite) TestUpdateJobStateAndReleaseRef_Executing() {
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.copyMeta.AddJob(context.TODO(), job)
 
 	// Execute: Update job to Executing (non-terminal state) via atomic meta method
@@ -1138,7 +1142,7 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoMappings_ReleasesRef() {
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.copyMeta.AddJob(context.TODO(), job)
 
 	// Execute: Check pending job
@@ -1154,8 +1158,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksDone_ReleasesRef()
 	jobID := int64(400)
 
 	// Setup mocks: SaveCopySegmentJob is called once for AddJob, once for finishJob update
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
 	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
 	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Maybe()
 
@@ -1218,8 +1222,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 	jobID := int64(500)
 
 	// Setup mocks
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
 
 	// Setup: Create job in Executing state with a failed task
 	job := &Job{
@@ -1269,8 +1273,8 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {
 	jobID := int64(600)
 
 	// Setup mocks
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
 	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Maybe()
 	// AlterSegments returns error to simulate flush failure
 	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(errors.New("etcd unavailable"))

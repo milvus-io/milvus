@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	rootmocks "github.com/milvus-io/milvus/internal/mocks"
@@ -1131,7 +1132,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 		var persistedMu sync.Mutex
 
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(saveCtx context.Context, task *datapb.CompactionTask) error {
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(saveCtx context.Context, task *datapb.CompactionTask) error {
 			close(enteredSave)
 			<-saveCtx.Done()
 			// Simulate an ambiguous write where etcd committed before the cancel response returned.
@@ -1140,14 +1141,14 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 			persistedMu.Unlock()
 			saveObservedErr <- saveCtx.Err()
 			return saveCtx.Err()
-		})
-		catalog.EXPECT().DropCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(dropCtx context.Context, task *datapb.CompactionTask) error {
+		}))
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(dropCtx context.Context, task *datapb.CompactionTask) error {
 			require.NoError(t, dropCtx.Err())
 			persistedMu.Lock()
 			delete(persisted, task.GetPlanID())
 			persistedMu.Unlock()
 			return nil
-		}).Once()
+		})).Once()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 
 		mc := rootmocks.NewMixCoord(t)
@@ -1201,11 +1202,11 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 		m, _, _ := buildTestMetaWithCandidateGroups(t, 2, datapb.SegmentLevel_L1)
 		var droppedPlanIDs []int64
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, task *datapb.CompactionTask) error {
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(_ context.Context, task *datapb.CompactionTask) error {
 			droppedPlanIDs = append(droppedPlanIDs, task.GetPlanID())
 			return nil
-		}).Once()
+		})).Once()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 
 		mc := rootmocks.NewMixCoord(t)
