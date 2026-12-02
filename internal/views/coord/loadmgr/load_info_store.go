@@ -68,6 +68,15 @@ func (s *LoadConfigStore) GetLoadInfo(ctx context.Context, collectionID int64, v
 	}, nil
 }
 
+// VersionIncludesPartition checks the immutable partition scope without resolving indexes.
+// A version removed after the caller's view snapshot can no longer serve.
+func (s *LoadConfigStore) VersionIncludesPartition(collectionID int64, version uint64, partitionID int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg := s.history[collectionID][version]
+	return cfg != nil && slices.Contains(cfg.PartitionIDs, partitionID)
+}
+
 // AcquireLoadInfo pins requirements through final durable View removal. It is
 // serialized with deletion, including creation before the View is persisted.
 func (s *LoadConfigStore) AcquireLoadInfo(ctx context.Context, collectionID int64, version uint64) (func(), error) {

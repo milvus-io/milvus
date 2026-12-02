@@ -15,9 +15,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -158,12 +160,6 @@ func TestMaterializedViewDDLFailures(t *testing.T) {
 	req := &milvuspb.CreateMaterializedViewRequest{MaterializedViewName: "target", Query: &milvuspb.MaterializedViewQuery{CollectionName: "source", OutputFields: []string{"pk"}}}
 	drop := &milvuspb.DropMaterializedViewRequest{MaterializedViewName: "target"}
 	failure := merr.WrapErrServiceInternalMsg("injected storage failure")
-	lock := mockey.Mock(startBroadcastWithDatabaseLock).Return(nil, failure).Build()
-	defer lock.UnPatch()
-	_, err := c.createMaterializedView(ctx, req)
-	require.ErrorIs(t, err, failure)
-	require.ErrorIs(t, c.dropMaterializedView(ctx, drop), failure)
-	lock.Return(&materializedViewTestBroadcast{}, nil)
 	source := newViewTestCollection()
 	source.Name = "source"
 	missing := merr.WrapErrCollectionNotFound("target")
@@ -175,6 +171,12 @@ func TestMaterializedViewDDLFailures(t *testing.T) {
 		}
 		return nil, targetErr
 	}
+	lock := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(nil, failure).Build()
+	defer lock.UnPatch()
+	_, err := c.createMaterializedView(ctx, req)
+	require.ErrorIs(t, err, failure)
+	require.ErrorIs(t, c.dropMaterializedView(ctx, drop), failure)
+	lock.Return(&materializedViewTestBroadcast{}, nil)
 	targetErr = failure
 	_, err = c.createMaterializedView(ctx, req)
 	require.ErrorIs(t, err, failure)
@@ -334,4 +336,65 @@ func TestMaterializedViewBindingAdmissionAndRecovery(t *testing.T) {
 	t.Cleanup(func() { Params.Save(cfg.Key, old) })
 	_, _, err = bindMaterializedView(source, req)
 	require.ErrorContains(t, err, "computed after WAL append")
+}
+
+func TestDropPartitionChecksInheritedIDs(t *testing.T) {
+	mt := newViewTestMetaTable(t, nil)
+	source := newViewTestCollection()
+	info, _, err := bindMaterializedView(source, &milvuspb.CreateMaterializedViewRequest{MaterializedViewName: "target", Query: &milvuspb.MaterializedViewQuery{OutputFields: []string{"pk"}}})
+	require.NoError(t, err)
+	info.Meta.MaterializedViewId = 200
+	target := model.CollectionFromMaterializedView(info)
+	target.State = etcdpb.CollectionState_CollectionCreated
+	mt.setCollectionLocked(target)
+	c := &Core{meta: mt}
+	var seen [][2]int64
+	c.SetPartitionLoadChecker(func(id, part int64) (bool, error) { seen = append(seen, [2]int64{id, part}); return false, nil })
+	require.ErrorContains(t, c.checkPartitionDrop(source, 7, "week"), "missing inherited partition")
+	info.Meta.Partitioning.GetInheritSource().Pairs = []*materializedviewpb.InheritedPartitionPair{{SourcePartitionId: 7, TargetPartitionId: 13}}
+	seen = nil
+	require.NoError(t, c.checkPartitionDrop(source, 7, "week"))
+	require.Equal(t, [][2]int64{{source.CollectionID, 7}, {200, 13}}, seen)
+	c.SetPartitionLoadChecker(func(id, part int64) (bool, error) { return id == 200, nil })
+	require.ErrorContains(t, c.checkPartitionDrop(source, 7, "week"), "target.week")
+	c.SetPartitionLoadChecker(func(int64, int64) (bool, error) { return false, context.Canceled })
+	require.ErrorIs(t, c.checkPartitionDrop(source, 7, "week"), context.Canceled)
+}
+
+func TestMaterializedViewLockRechecksAlias(t *testing.T) {
+	for _, op := range []string{"CreateMaterializedView", "DropPartition"} {
+		t.Run(op, func(t *testing.T) {
+			meta := newMockMetaTable()
+			core := &Core{meta: meta}
+			var attempts []string
+			meta.GetCollectionByNameFunc = func(_ context.Context, name string, _ Timestamp, _ bool) (*model.Collection, error) {
+				require.Equal(t, "alias", name)
+				if len(attempts) == 0 {
+					return &model.Collection{Name: "original"}, nil
+				}
+				return &model.Collection{Name: "replacement"}, nil
+			}
+			lock := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				require.Less(t, len(attempts), 2)
+				require.Equal(t, message.NewSharedDBNameResourceKey("db"), keys[0])
+				attempts = append(attempts, keys[1].Key)
+				if op == "CreateMaterializedView" {
+					require.Equal(t, message.NewExclusiveCollectionNameResourceKey("db", "target"), keys[2])
+				}
+				return &materializedViewTestBroadcast{}, nil
+			}).Build()
+			defer lock.UnPatch()
+			if op == "CreateMaterializedView" {
+				b, coll, err := core.lockMaterializedView(t.Context(), "db", "alias", "target")
+				require.NoError(t, err)
+				require.Equal(t, "replacement", coll.Name)
+				b.Close()
+			} else {
+				b, err := core.startBroadcastWithAliasOrCollectionLock(t.Context(), "db", "alias")
+				require.NoError(t, err)
+				b.Close()
+			}
+			require.Equal(t, []string{"db:original", "db:replacement"}, attempts)
+		})
+	}
 }

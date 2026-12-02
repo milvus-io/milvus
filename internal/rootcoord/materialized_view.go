@@ -11,6 +11,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	mv "github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
@@ -39,16 +41,11 @@ func (c *Core) createMaterializedView(ctx context.Context, r *milvuspb.CreateMat
 	if r.GetMaterializedViewName() == "" || r.GetQuery().GetCollectionName() == "" || len(r.GetQuery().GetOutputFields()) == 0 {
 		return 0, merr.WrapErrParameterInvalidMsg("materialized view name, source and output fields are required")
 	}
-	// The exclusive database lock also stabilizes source aliases and concurrent name creation.
-	b, err := startBroadcastWithDatabaseLock(ctx, r.DbName)
+	b, source, err := c.lockMaterializedView(ctx, r.DbName, r.Query.CollectionName, r.MaterializedViewName)
 	if err != nil {
 		return 0, err
 	}
 	defer b.Close()
-	source, err := c.meta.GetCollectionByName(ctx, r.DbName, r.Query.CollectionName, typeutil.MaxTimestamp, false)
-	if err != nil {
-		return 0, err
-	}
 	if source.MaterializedView != nil {
 		return 0, merr.WrapErrParameterInvalidMsg("a materialized view cannot source another materialized view")
 	}
@@ -108,6 +105,51 @@ func (c *Core) createMaterializedView(ctx context.Context, r *milvuspb.CreateMat
 		MustBuildBroadcast()
 	_, err = b.Broadcast(ctx, msg)
 	return id, err
+}
+
+// A create names its source (possibly by alias). A drop resolves the source
+// through the target's durable binding. The target key reserves its namespace.
+func (c *Core) lockMaterializedView(ctx context.Context, db, sourceName, targetName string) (broadcaster.BroadcastAPI, *model.Collection, error) {
+	resolve := func() (*model.Collection, string, error) {
+		name := sourceName
+		if name == "" {
+			name = targetName
+		}
+		coll, err := c.meta.GetCollectionByName(ctx, db, name, typeutil.MaxTimestamp, false)
+		if sourceName == "" && errors.Is(err, merr.ErrCollectionNotFound) {
+			return nil, targetName, nil
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if sourceName == "" && coll.MaterializedView != nil {
+			owner, err := c.meta.GetCollectionByID(ctx, db, coll.MaterializedView.Meta.SourceBinding.SourceCollectionId, typeutil.MaxTimestamp, false)
+			if err != nil {
+				return nil, "", merr.Wrap(err, "resolve source for materialized view lock")
+			}
+			return coll, owner.Name, nil
+		}
+		return coll, coll.Name, nil
+	}
+	for {
+		_, owner, err := resolve()
+		if err != nil {
+			return nil, nil, err
+		}
+		b, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(db), message.NewExclusiveCollectionNameResourceKey(db, owner), message.NewExclusiveCollectionNameResourceKey(db, targetName))
+		if err != nil {
+			return nil, nil, err
+		}
+		coll, current, err := resolve()
+		if err != nil {
+			b.Close()
+			return nil, nil, err
+		}
+		if current == owner {
+			return b, coll, nil
+		}
+		b.Close()
+	}
 }
 
 func bindMaterializedView(source *model.Collection, r *milvuspb.CreateMaterializedViewRequest) (*etcdpb.MaterializedViewInfo, *mv.ShardState, error) {
@@ -200,7 +242,8 @@ func (c *Core) dropMaterializedView(ctx context.Context, r *milvuspb.DropMateria
 	if r.GetMaterializedViewName() == "" {
 		return merr.WrapErrParameterInvalidMsg("materialized view name is required")
 	}
-	b, err := startBroadcastWithDatabaseLock(ctx, r.DbName)
+
+	b, coll, err := c.lockMaterializedView(ctx, r.DbName, "", r.MaterializedViewName)
 	if err != nil {
 		return err
 	}
@@ -208,12 +251,8 @@ func (c *Core) dropMaterializedView(ctx context.Context, r *milvuspb.DropMateria
 	if err := c.authorizeMaterializedView(ctx, r.DbName, r.MaterializedViewName, false); err != nil {
 		return err
 	}
-	coll, err := c.meta.GetCollectionByName(ctx, r.DbName, r.MaterializedViewName, typeutil.MaxTimestamp, false)
-	if errors.Is(err, merr.ErrCollectionNotFound) {
+	if coll == nil {
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	if coll.MaterializedView == nil || coll.Name != r.MaterializedViewName {
 		return merr.WrapErrParameterInvalidMsg("%s is not a materialized view's canonical name", r.MaterializedViewName)
