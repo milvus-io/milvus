@@ -365,7 +365,10 @@ func waitGateResolved(t *testing.T, c *confirmator) {
 
 // embedEtcdClientPort remembers the client port of the singleton embedded etcd
 // server, so later tests can point their own confirmator client at it.
-var embedEtcdClientPort int
+var (
+	embedEtcdClientPort int
+	embedEtcdDataDir    string
+)
 
 // setupEmbedEtcd starts the embedded etcd server (singleton) and returns a
 // client plus the client port. The server is stopped by TestMain after all
@@ -380,7 +383,8 @@ func setupEmbedEtcd(t *testing.T) (*clientv3.Client, int) {
 	clientPort, peerPort := freePort(t), freePort(t)
 	dataDir, err := os.MkdirTemp("", "test-versiongate-etcd-*")
 	require.NoError(t, err)
-	cfgFile, err := os.CreateTemp("", "test-versiongate-etcd-*.yaml")
+	embedEtcdDataDir = dataDir
+	cfgFile, err := os.CreateTemp(t.TempDir(), "config-*.yaml")
 	require.NoError(t, err)
 	_, err = fmt.Fprintf(cfgFile, `name: default
 data-dir: %s
@@ -393,10 +397,6 @@ initial-cluster-state: new
 `, dataDir, clientPort, clientPort, peerPort, peerPort, peerPort)
 	require.NoError(t, err)
 	require.NoError(t, cfgFile.Close())
-	t.Cleanup(func() {
-		os.RemoveAll(dataDir)
-		os.Remove(cfgFile.Name())
-	})
 
 	require.NoError(t, etcdkv.InitEtcdServer(true, cfgFile.Name(), dataDir, "stdout", "error"))
 	cli, err := etcdkv.GetEmbedEtcdClient()

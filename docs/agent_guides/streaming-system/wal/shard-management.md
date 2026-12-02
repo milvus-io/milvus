@@ -13,7 +13,9 @@ mask semantics. `collection.on.truncating` remains coordinator/DataCoord state.
 The CreateSegment append interceptor sets the encoding SchemaVersion and applies
 the schema's storage format requirements while holding the VChannel lock.
 An asynchronous allocation started before a schema DDL therefore uses the
-schema in effect when its CreateSegment enters the WAL.
+schema in effect when its CreateSegment enters the WAL. During writer handoff,
+Seal wakes inserts waiting for a growing segment. The writer drains appends
+already in the physical WAL before withdrawing its advertisement.
 
 ## Seal Policies
 

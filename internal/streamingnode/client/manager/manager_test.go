@@ -317,6 +317,36 @@ func TestCollectAllStatusWithResourceGroupFilter(t *testing.T) {
 	m.Close()
 }
 
+func TestReplicaSubscriberFindsSuccessorDuringSeal(t *testing.T) {
+	state := newVersionedStateWithRG(1, map[uint64]serverInfo{1: {stopping: true}, 2: {}})
+	nodes := state.Sessions()
+	prev, next := int64(7), int64(8)
+	nodes[1].WALReplicas = []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &prev}}
+	target, err := WriterFor(state, "p")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, target.Node.ServerID)
+
+	nodes[2].WALReplicas = []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 20, WriterTerm: &next}}
+	target, err = WriterFor(state, "p")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, target.Node.ServerID)
+	require.EqualValues(t, 8, target.Channel.Term)
+
+	nodes[1].WALReplicas[0].WriterTerm = &next
+	_, err = WriterFor(state, "p")
+	require.Error(t, err)
+}
+
+func TestApplyStableStoppingSession(t *testing.T) {
+	state := newVersionedStateWithRG(1, map[uint64]serverInfo{
+		7: {resourceGroup: "primary", stopping: true},
+		6: {resourceGroup: "backup"},
+	})
+	result := applyLatestSessionState(state, map[int64]*types.StreamingNodeStatus{7: {}, 6: {}})
+	require.ErrorIs(t, result[7].Err, types.ErrStopping)
+	require.NoError(t, result[6].Err)
+}
+
 func TestCollectAllStatusFallbackWhenHintUnavailable(t *testing.T) {
 	rb := mock_resolver.NewMockBuilder(t)
 	managerService := mock_lazygrpc.NewMockService[streamingpb.StreamingNodeManagerServiceClient](t)

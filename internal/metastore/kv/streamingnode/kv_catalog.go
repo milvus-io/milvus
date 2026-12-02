@@ -7,12 +7,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -55,6 +58,7 @@ func NewCataLog(metaKV kv.MetaKv) metastore.StreamingNodeCataLog {
 
 // catalog is a kv based catalog.
 type catalog struct {
+	writer *recoveryWriter
 	metaKV kv.MetaKv
 }
 
@@ -240,6 +244,23 @@ func (c *catalog) ListQueryViews(ctx context.Context, pChannelName string) ([]*v
 
 // SaveQueryViews persists Up views and removes recovery records in every other state.
 func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard) error {
+	return c.saveQueryViews(ctx, pChannelName, views)
+}
+
+// CommitReplicaQueryView checks the desired topology and catalog writer term
+// in the transaction publishing Up or removing its durable record.
+func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WALReplicaTopology, v *viewpb.QueryViewOfShard) error {
+	topo, err := proto.Marshal(t)
+	if err != nil {
+		return err
+	}
+	if c.writer == nil || c.writer.value != strconv.FormatInt(t.WriterTerm, 10) {
+		return metastore.ErrRecoveryWriterFenced
+	}
+	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.BuildPChannelInfoPath(t.Pchannel), string(topo)))
+}
+
+func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard, guards ...predicates.Predicate) error {
 	if len(views) == 0 {
 		return nil
 	}
@@ -264,13 +285,36 @@ func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views
 		delete(saves, key)
 		removals = append(removals, key)
 	}
-	return c.metaKV.MultiSaveAndRemove(ctx, saves, removals)
+	w, err := c.writable(pChannelName)
+	if err != nil {
+		return err
+	}
+	if len(guards) > 0 {
+		return w.MultiSaveAndRemove(ctx, saves, removals, guards...)
+	}
+	// Retrying an idempotent view write cannot consume its own term predicate.
+	policy := backoff.NewExponentialBackOff()
+	policy.MaxElapsedTime = 0
+	return backoff.Retry(func() error {
+		err := w.MultiSaveAndRemove(ctx, saves, removals)
+		if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, backoff.WithContext(policy, ctx))
 }
 
 // SaveSegmentAssignments saves the segment assignment info to meta storage.
 // GetConsumeCheckpoint gets the consuming checkpoint of the wal.
 func (c *catalog) GetConsumeCheckpoint(ctx context.Context, pchannelName string) (*streamingpb.WALCheckpoint, error) {
-	key := buildConsumeCheckpointKey(pchannelName)
+	return c.loadWALCheckpoint(ctx, buildConsumeCheckpointKey(pchannelName))
+}
+
+func (c *catalog) GetLegacyReplayAnchor(ctx context.Context, pchannelName string) (*streamingpb.WALCheckpoint, error) {
+	return c.loadWALCheckpoint(ctx, buildWALPrefix(pchannelName)+keyLegacyReplayAnchor)
+}
+
+func (c *catalog) loadWALCheckpoint(ctx context.Context, key string) (*streamingpb.WALCheckpoint, error) {
 	value, err := c.metaKV.Load(ctx, key)
 	if errors.Is(err, merr.ErrIoKeyNotFound) {
 		return nil, nil

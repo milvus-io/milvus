@@ -14,6 +14,6 @@ type interceptorBuilder struct{}
 func (b *interceptorBuilder) Build(param *interceptors.InterceptorBuildParam) interceptors.Interceptor {
 	return &redoAppendInterceptor{
 		shardManager: param.ShardManager,
-		gracefulStop: make(chan struct{}),
+		writerDone:   param.WriterDone,
 	}
 }

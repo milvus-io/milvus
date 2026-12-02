@@ -1,0 +1,47 @@
+# WAL replica workflows
+
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, WAL queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint and QueryView signals. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
+
+| Workflow | Inputs and completion conditions |
+| --- | --- |
+| Placement | Coord places one replica in each StreamingNode (SN) resource group and prefers `streaming.primaryResourceGroup` for the writer. It persists the desired topology, broadcasts it to all live SNs, and resends it after restart or while convergence is pending. Each SN publishes the routes it can serve. |
+| Cold RO startup | Wait for the writer's format-2 checkpoint, read the PChannel's persisted Up views from etcd and rebuild the buffer with a scanner opened at the safe MessageID. Load query metadata and objects for each view version and replay its missing tail. A persisted Up enters UpRecovering until local resources, catch-up and lease requirements are satisfied. Once a writer is available, reconcile the checkpoint and QueryView targets with it. |
+| Steady state | The RO buffers ordered WAL input and dispatches it to registered readers. The checkpoint persisted by the RW advances the buffer's release boundary. A new view loads the schemas, segment metadata, files and historical transforms it needs. |
+| Cold RW startup or failover | The instance granted the target writer term fences the old publisher. For initialization or format-1 migration, publish the format-2 checkpoint before creating the local scanner and buffer at its physical position. Recover writer metadata from etcd and the summary from S3, then replay the shared WAL from each component's boundary. Open and advertise write admission after backend fencing and observation of this term's RecoveryBarrier. Promotion requires a writer grant. |
+| Cooperative handoff | B samples the latest durable TimeTick from A. When its existing scanner observes that point, B asks A to pause and drain persistence. B claims the catalog term, rebuilds writer state and catches up while A still accepts appends. A then stops writes, acknowledges Seal after drain and reconciles its Session advertisement asynchronously. B verifies its grant, fences the backend, observes its own barrier, opens write admission and advertises. |
+
+If the successor exits mid-handoff, Coord uses SN sessions to select a writer, persists a higher-term topology and broadcasts Sync. Each SN converges on the latest target. The protocol relies on the underlying WAL fence to isolate the previous writer. [Successor failure](wal-replica-protocol.md#successor-exit-during-handoff)
+
+On a graceful node stop, the SN publishes Stopping and continues serving its advertised replicas. Coord removes it from placement candidates and includes its live registration in Sync. Each writer keeps serving until its own Seal. After the final local replica retires the SN closes its services and revokes the registration. If evacuation has not finished by `common.gracefulStopTimeout`, local shutdown takes over. A last SN with active replicas observes the same deadline even when no successor exists.
+
+If a reopen follows an explicit channel close, Coord first confirms that all live SNs have accepted the full Sync containing the empty topology and drained all instances and pending opens for that channel. It then allocates fresh IDs and a higher term. Other PChannels can converge independently. [Close and reopen](wal-replica-state-machine.md)
+
+## The outer WAL lifetime
+
+The original `walLifetime` orders assignments by term and availability and closes and reopens the entire WAL on a term change. Replica-aware WALManager reconciliation and admission preserve one read side per local PChannel and WALReplicaID. Moving to another node creates a new ID. The local lifetime serializes role changes on the same instance. Topology revisions discard stale targets. A repeated Sync or handoff for the same target reuses completed work. [WAL lifetime](../../../../internal/streamingnode/server/walmanager/wal_lifetime.go) · [Request admission](../../../../internal/streamingnode/server/walmanager/manager_impl.go)
+
+| Transition | Resource ownership and actions |
+| --- | --- |
+| New ID → RO or RW | Create the scanner, transaction assembler, buffer and query resource manager. Follow the corresponding cold-start sequence above. |
+| RO → RW | Keep the reader, QueryRuntime and in-flight queries. After Catchup, build writer-side RecoveryStorage from the stable baseline and replay the uncovered buffer tail only to the writer. Existing views receive each live event once from the original scanner. |
+| RW → RO | Catchup drains persistence. Seal closes Append and Strong admission and drains in-flight writes. If the replica remains a member, update its session entry to RO. Release writer-only state after relinquishing write ownership. The buffer has stayed active throughout the RW term, so the scanner, QueryRuntime and query references continue to work. |
+| RO or RW → Closed | On removal or replacement by a new ID, stop admission, withdraw the route and complete the old writer's handoff or fencing obligations. Cancel subscriptions, stop background work, drain references and close the instance. Report Closed while the target still names the ID. Omit it from the inventory once removed and drained. |
+
+All queries obtain their MVCC point from the current RW. ROs follow the WAL and prepare QueryViews. Routing queries to ROs is future work. The WAL portion of a query, including primary-key lookups, executes on the instance that supplied the MVCC point. Append and Strong also check writer admission and term. They can wait from A's Seal until B completes its barrier and clients discover it. Changing roles preserves an existing Up view. [Query discovery](../qviews/query/replica_discovery.md)
+
+On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Preparing protects the version as soon as its reference is registered. Dropped releases it. Both a cold writer and a promoted RO bind the writer to these references before starting background cleanup. RecoveryStorage consults the oldest local DataVersion in use before deleting segment metadata and checks for outstanding references before removing a dropped VChannel. The VChannel lock serializes reference admission and advancement of the version floor. Segment metadata deletion requires that floor to be durable. Demotion detaches the writer while the reader retains its references and QueryRuntime.
+
+## QueryView confirmation across replicas
+
+A logical view is identified by ShardID and QueryViewVersion. The RW obtains the reporting WALReplicaID from the current watch and matches the report to that view. Duplicate reports are idempotent. The RW coordinates Ready and Down across the current participants. ROs use the same state machine to prepare and drain local resources and report their state. When Coord requests Up and all participants are Ready, the RW persists Up, synchronizes it to the replicas and reports it to Coord. For Down, the RW first distributes the drain request. Each participant honors existing leases and operation references. After all have reported Down or safely exited, the RW deletes the durable Up and reports Down. Dropped follows the existing release path. After reconnect or writer change, the RW collects state on the new streams. Changes in membership use the new participant set, with each new member confirming independently. [QueryView state machine](../qviews/query_view_state_machine.md) · [Membership confirmation](wal-replica-protocol.md)
+
+## Runtime costs
+
+In steady state an RO needs neither a mirror of every segment nor a publishable summary. View loading and promotion incur metadata reads, object reads and tail replay. A stalled checkpoint or slow loader retains more local message references. A cooperative handoff can do most recovery work while the old writer is still available. During failover this work contributes to write recovery time.
+
+## Recovery boundaries
+
+| Scenario | Requirement |
+| --- | --- |
+| A view needs history earlier than the RO buffer floor | In-process references protect memory. Once historical deletes or segment versions have been removed from object storage, rereading metadata cannot recover them. Use the authoritative version and its existing retention window. Report the view as unready if the history is missing. Cross-node summary GC is a separate issue. [Summary retention](summary.md) |
+| Checkpoint notifications or new WAL input stop | After disconnect, on reconnect or under buffer pressure, reread the persisted checkpoint to distinguish a missed notification from a stalled publication. A genuine stall still requires memory budgeting and backpressure. A samples the latest durable confirmation retained by its write-ahead buffer and reuses it for retries in the same target term, including on an idle WAL. |

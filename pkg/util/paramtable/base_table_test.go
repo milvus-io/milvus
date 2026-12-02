@@ -46,6 +46,9 @@ func TestMain(m *testing.M) {
 	if etcdkv.HasServer() {
 		etcdkv.StopEtcdServer()
 	}
+	if err := os.RemoveAll(embedEtcdDataDir); err != nil {
+		panic(err)
+	}
 	os.Exit(code)
 }
 

@@ -41,6 +41,7 @@ type CurrentLayout struct {
 	Stats              map[channel.ChannelID]channel.PChannelStatsView
 	AllNodesInfo       map[int64]types.StreamingNodeStatus    // AllNodesInfo is the full information of all available streaming nodes and related pchannels (contain the node not assign anything on it).
 	ChannelsToNodes    map[types.ChannelID]int64              // ChannelsToNodes maps assigned channel name to node id.
+	PendingWriters     typeutil.Set[types.ChannelID]          // A healthy destination awaiting its first writer advertisement.
 	ExpectedAccessMode map[channel.ChannelID]types.AccessMode // ExpectedAccessMode is the expected access mode of all channel.
 }
 
@@ -76,7 +77,7 @@ func (layout *CurrentLayout) TotalNodes() int {
 
 // AllowRebalance returns true if the balance of the pchannel is allowed.
 func (layout *CurrentLayout) AllowRebalance(channelID channel.ChannelID) bool {
-	if !layout.Config.AllowRebalance {
+	if !layout.Config.AllowRebalance || layout.PendingWriters.Contain(channelID) {
 		// If rebalance is not allowed, return false directly.
 		return false
 	}

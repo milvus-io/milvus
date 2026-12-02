@@ -641,10 +641,8 @@ func (s *LoadTestSuite) TestDynamicUpdateLoadConfigs_WithRGLackOfNode() {
 		return len(resp3.GetReplicas()) == 5
 	}, 30*time.Second, 1*time.Second)
 
-	// add qn back,  expect each replica has shard leaders
-	for i := 0; i < len(rgs)+1; i++ {
-		s.Cluster.AddQueryNode(cluster.WithoutWaitForReady())
-	}
+	// Start the QNs together and wait for registration before timing shard recovery.
+	s.Cluster.AddQueryNodes(len(rgs) + 1)
 
 	s.Eventually(func() bool {
 		resp3, err := s.Cluster.MilvusClient.GetReplicas(ctx, &milvuspb.GetReplicasRequest{

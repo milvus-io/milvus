@@ -88,7 +88,6 @@ func initStreamingSystem(t *testing.T) {
 
 	registry.ResetRegistration()
 	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(funcutil.GetControlChannel("by-dev-rootcoord-dml_0")).Maybe()
 	streaming.SetWALForTest(wal)
 
 	bapi := mock_broadcaster.NewMockBroadcastAPI(t)

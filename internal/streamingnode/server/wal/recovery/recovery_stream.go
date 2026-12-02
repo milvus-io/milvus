@@ -47,8 +47,12 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 			r.Logger().Warn(context.TODO(), "recovery from wal stream failed", mlog.Err(err))
 		}
 	}()
-	tombstones := utility.NewTxnTombstones()
-	tombstones.Advance(lastTimeTickMessage.TimeTick())
+	replicaStream, fromReplica := rs.(ReplicaRecoveryStream)
+	var tombstones *utility.TxnTombstones
+	if !fromReplica {
+		tombstones = utility.NewTxnTombstones()
+		tombstones.Advance(lastTimeTickMessage.TimeTick())
+	}
 L:
 	for {
 		select {
@@ -63,20 +67,18 @@ L:
 			}
 			// Result recovery also uses complete transactions in the replayed prefix,
 			// even when their data effects are already checkpointed.
-			tombstones.Observe(msg)
+			if !fromReplica {
+				tombstones.Observe(msg)
+			}
 			// LastConfirmedMessageID can replay an already completed prefix.
 			// Filter after scanner ordering and transaction assembly so older txn
 			// fragments can still contribute to a commit beyond the checkpoint.
 			if msg.TimeTick() > recoveryTimeTick {
-				if msg.MessageType() == message.MessageTypeCreateSegment {
-					header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
-					if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
-						return nil, err
-					}
+				if err := r.observeRecoveryMessage(ctx, msg); err != nil {
+					return nil, err
 				}
-				r.observeMessage(ctx, msg)
 			}
-			if message.IsWALSwitch(msg) {
+			if !fromReplica && message.IsWALSwitch(msg) {
 				start, switchErr := message.WALSwitchStart(msg)
 				if switchErr != nil {
 					return nil, switchErr
@@ -103,8 +105,7 @@ L:
 					continue
 				}
 			}
-			if msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-				msg.TimeTick() == lastTimeTickMessage.TimeTick() && msg.WALName() == lastTimeTickMessage.WALName() && msg.MessageID().EQ(lastTimeTickMessage.MessageID()) {
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == lastTimeTickMessage.TimeTick() {
 				break L
 			}
 		}
@@ -112,6 +113,9 @@ L:
 	snapshot = r.buildInitialRecoverySnapshot()
 	snapshot.RecoveryBarrier = lastTimeTickMessage
 	snapshot.TxnBuffer = rs.TxnBuffer()
+	if fromReplica {
+		tombstones = replicaStream.TxnTombstones()
+	}
 	snapshot.TxnTombstones = tombstones
 	snapshot.SummaryRecovery, err = r.buildIdempotencySnapshots(ctx)
 	if err != nil {
@@ -131,6 +135,18 @@ L:
 	}
 	r.Logger().Info(context.TODO(), "recovery from wal stream done", logFields...)
 	return snapshot, nil
+}
+
+// observeRecoveryMessage validates replayed segment metadata before applying it.
+func (r *recoveryStorageImpl) observeRecoveryMessage(ctx context.Context, msg message.ImmutableMessage) error {
+	if msg.MessageType() == message.MessageTypeCreateSegment {
+		header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
+		if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
+			return err
+		}
+	}
+	r.observeMessage(ctx, msg)
+	return nil
 }
 
 func (r *recoveryStorageImpl) buildInitialRecoverySnapshot() *RecoverySnapshot {

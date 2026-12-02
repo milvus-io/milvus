@@ -76,10 +76,6 @@ func (*restoreAllocatorTarget) AllocN(int64) (int64, int64, error) {
 	panic("AllocN must be patched in tests")
 }
 
-type restoreWALAccesserTarget struct {
-	streaming.WALAccesser
-}
-
 // --- Test CreateSnapshot ---
 
 func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
@@ -1635,14 +1631,6 @@ func TestRestoreSnapshot_ValidationPassesThenBroadcastSucceeds(t *testing.T) {
 		return nil // validation passes
 	}
 
-	// Mock streaming.WAL().ControlChannel() since Broadcast builds a message using it
-	oldWAL := streaming.WAL()
-	mockWAL := &restoreWALAccesserTarget{}
-	mControl := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).Return("control_channel").Build()
-	defer mControl.UnPatch()
-	streaming.SetWALForTest(mockWAL)
-	defer streaming.SetWALForTest(oldWAL)
-
 	jobID, err := sm.RestoreSnapshot(ctx, int64(100), "snap1", "target", "default",
 		startRestoreLock, startBroadcaster, rollback, validateResources)
 
@@ -2206,13 +2194,6 @@ func TestRestoreSnapshot_StartBroadcasterFailureUnpinsAndRollsBack(t *testing.T)
 }
 
 func TestFinishRestoreSnapshot_BroadcastFailureRollbackBoundary(t *testing.T) {
-	oldWAL := streaming.WAL()
-	fakeWAL := &restoreWALAccesserTarget{}
-	mockControlChannel := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).
-		Return("control_channel").Build()
-	defer mockControlChannel.UnPatch()
-	streaming.SetWALForTest(fakeWAL)
-	defer streaming.SetWALForTest(oldWAL)
 
 	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
 	defer mockRestoreCollection.UnPatch()
@@ -5989,11 +5970,7 @@ func TestRestoreSnapshot_ConcurrentTargetAdmission(t *testing.T) {
 			mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).To(
 				func(*restoreAllocatorTarget, context.Context) (int64, error) { return int64(jobs.Add(1)), nil }).Build()
 			defer mAlloc.UnPatch()
-			oldWAL := streaming.WAL()
-			mControl := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).Return("control_channel").Build()
-			defer mControl.UnPatch()
-			streaming.SetWALForTest(&restoreWALAccesserTarget{})
-			defer streaming.SetWALForTest(oldWAL)
+
 			sm := &Manager{
 				Broker: &restoreBrokerTarget{}, meta: NewRestoreAbsentTargetMeta(),
 				Allocator: &restoreAllocatorTarget{}, snapshotMeta: &SnapshotMeta{},

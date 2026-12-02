@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	internalmetrics "github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -588,6 +589,13 @@ func (mr *MilvusRoles) Run() error {
 	// Initialize streaming service if enabled.
 	if mr.ServerType == typeutil.StandaloneRole || !mr.EnableDataNode {
 		// only datanode does not init streaming service
+		metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+		if err != nil {
+			return err
+		}
+		defer closeMetaKV()
+		stopCChannel := cchannel.Register(ctx, metaKV)
+		defer stopCChannel()
 		streaming.Init()
 		defer func() {
 			if err := streaming.Release(); err != nil {

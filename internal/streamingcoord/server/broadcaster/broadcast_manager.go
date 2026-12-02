@@ -7,9 +7,9 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -143,9 +143,10 @@ func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context
 
 // withResourceKeys acquires the resource keys, then checks the cluster with checkCluster.
 func (bm *broadcastTaskManager) withResourceKeys(ctx context.Context, checkCluster func(context.Context) error, unreplicable bool, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
-	// Resolved before any lock is taken: it blocks until the first assignment
-	// arrives, and it panics when the streaming client is closing.
-	controlChannel := streaming.WAL().ControlChannel()
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	startLockInstant := time.Now()
 	resourceKeys = bm.appendSharedClusterRK(resourceKeys...)
@@ -177,8 +178,10 @@ func (bm *broadcastTaskManager) withResourceKeys(ctx context.Context, checkClust
 // and verifies the cluster is secondary. Returns error if the cluster is primary.
 // This is used for force promote operations that should only be executed on secondary clusters.
 func (bm *broadcastTaskManager) WithSecondaryClusterResourceKey(ctx context.Context) (BroadcastAPI, error) {
-	// Resolved before any lock is taken, see WithResourceKeys.
-	controlChannel := streaming.WAL().ControlChannel()
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	id, err := resource.Resource().IDAllocator().Allocate(ctx)
 	if err != nil {

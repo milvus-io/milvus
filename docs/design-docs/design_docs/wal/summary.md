@@ -1255,7 +1255,7 @@ publishes a manifest.
 
 The earlier idempotency design published `pending_gc` before deleting exact
 `{generation, term}` objects and serialized manifest updates within a manager.
-Checkpoint term fencing prevents stale checkpoint advancement, but does not
+Catalog term fencing prevents stale checkpoint advancement, but does not
 fence S3 deletions or protect readers on another node.
 
 Its argument that an old owner's retention boundary is more conservative does
@@ -1310,6 +1310,6 @@ Key source files, relative to the repository root:
   `async_test.go`, `workflow_test.go` and `transform_test.go`.
 - `pkg/proto/streaming.proto`: authoritative manifest, coverage and section fields.
 - `internal/metastore/kv/streamingnode/update.go` and `checkpoint_cas_test.go`:
-  checkpoint CAS, term validation and ambiguous-write verification.
+  catalog writer-term predicates and idempotent retries.
 - [Idempotent Write](../20260604-idempotent_write.md#test-coverage): consumer/API
   tests and integration gaps.

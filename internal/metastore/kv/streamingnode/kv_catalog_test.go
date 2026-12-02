@@ -2,6 +2,7 @@ package streamingnode
 
 import (
 	"context"
+	"path"
 	"sync/atomic"
 	"testing"
 
@@ -16,9 +17,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
-	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -31,7 +32,9 @@ import (
 func newTestEtcdCatalog(t *testing.T, name string) metastore.StreamingNodeCataLog {
 	t.Helper()
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
-	return NewCataLog(etcdkv.NewEtcdKV(etcdCli, name+"-"+uuid.New().String()+"/meta"))
+	store := etcdkv.NewEtcdKV(etcdCli, name+"-"+uuid.NewString()+"/meta")
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	return claimWriter(t, NewCataLog(store), "p1", 1)
 }
 
 func TestCatalogConsumeCheckpoint(t *testing.T) {
@@ -132,7 +135,9 @@ func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 		StreamingNode: &viewpb.QueryViewOfStreamingNode{},
 	}
 
-	require.NoError(t, NewCataLog(metaKV).SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
+	c := mockWriter(metaKV)
+
+	require.NoError(t, c.SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
 	assert.Equal(t, int32(2), attempts.Load())
 }
 
@@ -282,9 +287,9 @@ func TestCatalogSaveRecoverySnapshotBaseMetaDoesNotRewriteSchemas(t *testing.T) 
 		return proto.Unmarshal([]byte(saved), loaded) == nil &&
 			len(loaded.GetCollectionInfo().GetSchemas()) == 0 &&
 			loaded.GetVchannel() == meta.GetVchannel()
-	}), mock.Anything).Return(nil)
+	}), mock.Anything, mock.Anything).Return(nil)
 
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 	require.NoError(t, catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		VChannelBaseMetas: map[string]*streamingpb.VChannelMeta{meta.GetVchannel(): meta},
 	}))
@@ -312,8 +317,10 @@ func TestCatalogListSegmentAssignmentRejectsMismatchedOwner(t *testing.T) {
 }
 
 func TestCatalogListRecoveryMetaWithRootPath(t *testing.T) {
-	kv := newRootedMemoryKV("by-dev/meta")
-	catalog := NewCataLog(kv)
+	client, root := kvfactory.GetEtcdAndPath()
+	kv := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	segment := &streamingpb.SegmentAssignmentMeta{SegmentId: 10}
@@ -350,7 +357,7 @@ func TestCatalogRetainsClosedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogRetainsClosedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -455,7 +462,7 @@ func TestCatalogRetainsTombstonedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogRetainsTombstonedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -516,7 +523,7 @@ func TestCatalogDropsTombstonedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogDropsTombstonedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -919,59 +926,110 @@ func TestBuildPrefixAndKey(t *testing.T) {
 	assert.Equal(t, "streamingnode-meta/wal/p1/qv/", buildQueryViewPrefix("p1"))
 }
 
-type rootedMemoryKV struct {
-	*memkv.MemoryKV
-	rootPath string
-}
-
-func newRootedMemoryKV(rootPath string) *rootedMemoryKV {
-	return &rootedMemoryKV{
-		MemoryKV: memkv.NewMemoryKV(),
-		rootPath: rootPath,
+func TestTombstoneGCRevisionChangeBetweenChunks(t *testing.T) {
+	const name = "p"
+	ctx := t.Context()
+	client, root := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	topology := streamingcoord.NewReplicaTopologyCatalog(store)
+	r7 := &streamingpb.WALReplicaTopology{Pchannel: name, Revision: 7, WriterTerm: 4, WriterReplicaId: 1}
+	require.NoError(t, topology.Save(ctx, nil, r7))
+	r8 := proto.CloneOf(r7)
+	r8.Revision++
+	catalog := claimWriter(t, NewCataLog(store), name, 4)
+	cp := &streamingpb.WALCheckpoint{Term: 4, TimeTick: 130}
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+	vc := &streamingpb.VChannelMeta{Vchannel: "v1", CheckpointTimeTick: 100, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{}, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED}
+	for tick := uint64(1); tick <= 6; tick++ {
+		vc.CollectionInfo.Schemas = append(vc.CollectionInfo.Schemas, &streamingpb.CollectionSchemaOfVChannel{CheckpointTimeTick: tick, Schema: &schemapb.CollectionSchema{}, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL})
 	}
+	vcs := map[string]*streamingpb.VChannelMeta{"v1": vc}
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp, VChannels: vcs}))
+	cleanup := &metastore.WALRecoverySnapshot{CleanupRevision: 7, ConsumeCheckpoint: cp, RemovedVChannels: vcs}
+	limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(2).Build()
+	defer limit.UnPatch()
+	// Interpose on the guarded writer only. The topology update remains a real
+	// etcd transaction, ordered after the first removal and before the second.
+	var write func(*recoverySnapshotKV, context.Context, map[string]string, []string, ...predicates.Predicate) error
+	chunks := 0
+	patch := mockey.Mock((*recoverySnapshotKV).MultiSaveAndRemove).Origin(&write).To(func(k *recoverySnapshotKV, ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+		err := write(k, ctx, saves, removals, preds...)
+		if len(removals) > 0 && err == nil {
+			chunks++
+			if chunks == 1 {
+				require.NoError(t, topology.Save(ctx, r7, r8))
+			}
+		}
+		return err
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, name, cleanup), metastore.ErrStaleCleanupRevision)
+	require.Equal(t, 1, chunks)
+	remaining, err := catalog.ListVChannel(ctx, name)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
+	require.Len(t, remaining[0].CollectionInfo.Schemas, 4)
+	// A fresh owner can finish from the surviving base without remembering the old batch.
+	cleanup.CleanupRevision = 8
+	cleanup.RemovedVChannels = map[string]*streamingpb.VChannelMeta{"v1": remaining[0]}
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, name, cleanup))
+	keys, _, err := store.LoadWithPrefix(ctx, buildVChannelPrefix(name))
+	require.NoError(t, err)
+	require.Empty(t, keys)
+	claimWriter(t, catalog, name, 5)
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, name, cleanup), metastore.ErrRecoveryWriterFenced)
 }
 
-func (kv *rootedMemoryKV) GetPath(key string) string {
-	return kv.rootPath + "/" + key
-}
-
-func (kv *rootedMemoryKV) LoadWithPrefix(ctx context.Context, key string) ([]string, []string, error) {
-	return kv.MemoryKV.LoadWithPrefix(ctx, kv.GetPath(key))
-}
-
-func (kv *rootedMemoryKV) Save(ctx context.Context, key, value string) error {
-	return kv.MemoryKV.Save(ctx, kv.GetPath(key), value)
-}
-
-func (kv *rootedMemoryKV) MultiSave(ctx context.Context, kvs map[string]string) error {
-	rooted := make(map[string]string, len(kvs))
-	for key, value := range kvs {
-		rooted[kv.GetPath(key)] = value
-	}
-	return kv.MemoryKV.MultiSave(ctx, rooted)
-}
-
-func (kv *rootedMemoryKV) MultiSaveAndRemove(
-	ctx context.Context,
-	saves map[string]string,
-	removals []string,
-	preds ...predicates.Predicate,
-) error {
-	rootedSaves := make(map[string]string, len(saves))
-	for key, value := range saves {
-		rootedSaves[kv.GetPath(key)] = value
-	}
-	rootedRemovals := make([]string, 0, len(removals))
-	for _, key := range removals {
-		rootedRemovals = append(rootedRemovals, kv.GetPath(key))
-	}
-	return kv.MemoryKV.MultiSaveAndRemove(ctx, rootedSaves, rootedRemovals, preds...)
-}
-
-func (kv *rootedMemoryKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
-	panic("unused")
-}
-
-func (kv *rootedMemoryKV) WalkWithPrefix(context.Context, string, int, func([]byte, []byte) error) error {
-	panic("unused")
+func TestReplicaGCRewritesEmbeddedTombstonesUnderRevision(t *testing.T) {
+	ctx := t.Context()
+	client, root := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	topo := streamingcoord.NewReplicaTopologyCatalog(store)
+	cp := &streamingpb.WALCheckpoint{TimeTick: 60, Term: 2}
+	catalog := NewCataLog(store)
+	gc := &metastore.WALRecoverySnapshot{CleanupRevision: 7, ConsumeCheckpoint: cp}
+	require.Error(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), "GC cannot establish writer ownership")
+	catalog = claimWriter(t, catalog, "p", 2)
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+	partition := &streamingpb.PartitionInfoOfVChannel{PartitionId: 10, CheckpointTimeTick: 25, State: streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED}
+	old := &streamingpb.CollectionSchemaOfVChannel{Schema: &schemapb.CollectionSchema{Version: 1}, CheckpointTimeTick: 5, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL}
+	latest := proto.CloneOf(old)
+	latest.CheckpointTimeTick = 30
+	latest.Schema.Version++
+	vc := &streamingpb.VChannelMeta{Vchannel: "v", CheckpointTimeTick: 50, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{Partitions: []*streamingpb.PartitionInfoOfVChannel{partition}, Schemas: []*streamingpb.CollectionSchemaOfVChannel{old, latest}}}
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp, VChannels: map[string]*streamingpb.VChannelMeta{"v": vc}}))
+	mark := proto.CloneOf(old)
+	mark.State = streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_DROPPED
+	next := proto.CloneOf(vc)
+	next.CollectionInfo.Partitions = nil
+	gc.MarkedSchemas = map[string][]*streamingpb.CollectionSchemaOfVChannel{"v": {mark}}
+	gc.VChannelBaseMetas = map[string]*streamingpb.VChannelMeta{"v": next}
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), metastore.ErrStaleCleanupRevision)
+	vcs, err := catalog.ListVChannel(ctx, "p")
+	require.NoError(t, err)
+	require.True(t, proto.Equal(vc, vcs[0]))
+	require.NoError(t, topo.Save(ctx, nil, &streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 7}))
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", gc))
+	next.CollectionInfo.Schemas[0] = mark
+	vcs, err = catalog.ListVChannel(ctx, "p")
+	require.NoError(t, err)
+	require.True(t, proto.Equal(next, vcs[0]))
+	gc.MarkedSchemas = nil
+	gc.VChannelBaseMetas = nil
+	gc.RemovedVChannelSchemas = map[string][]uint64{"v": {5}}
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", gc))
+	vcs, err = catalog.ListVChannel(ctx, "p")
+	require.NoError(t, err)
+	require.Len(t, vcs[0].CollectionInfo.Schemas, 1)
+	// Corrupt stored metadata and unserializable planned writes cannot be acknowledged.
+	gc.MarkedSchemas = map[string][]*streamingpb.CollectionSchemaOfVChannel{"v": {{Schema: &schemapb.CollectionSchema{Name: "\xff"}}}}
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), merr.ErrSerializationFailed)
+	gc.MarkedSchemas = nil
+	gc.VChannelBaseMetas = map[string]*streamingpb.VChannelMeta{"v": {Vchannel: "\xff", CollectionInfo: &streamingpb.CollectionInfoOfVChannel{}}}
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), merr.ErrSerializationFailed)
+	require.NoError(t, store.Save(ctx, buildConsumeCheckpointKey("p"), "\xff"))
+	gc.VChannelBaseMetas = nil
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), "GC depends only on topology and writer term")
 }

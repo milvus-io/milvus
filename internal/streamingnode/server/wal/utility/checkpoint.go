@@ -10,11 +10,8 @@ import (
 
 const (
 	RecoveryMagicStreamingInitialized int64 = 1 // the vchannel info is set into the catalog.
-	RecoveryMagicRecoveryStorageV2    int64 = 2 // recovery metadata uses one published global checkpoint.
-	// TODO(#40451): support mixed-version assignment and rollback after schema alignment;
-	// older StreamingNodes reject recovery magic 3.
-	RecoveryMagicSchemaMetadataAligned int64 = 3 // collection schema metadata was aligned with the coordinator.
-	RecoveryMagicHotWALSwitch          int64 = 4 // linked WAL readers are required before accepting a hot switch.
+	RecoveryMagicRecoveryStorageV2    int64 = 2 // published component snapshots, aligned schemas and linked-WAL replay.
+
 )
 
 // NewWALCheckpointFromProto creates a new WALCheckpoint from a protobuf message.
@@ -38,11 +35,7 @@ type WALCheckpoint struct {
 	MessageID message.MessageID // should always be not nil.
 	TimeTick  uint64
 	Magic     int64
-	// Term of the publisher that advanced this checkpoint. It fences the
-	// checkpoint advancement across term changes: a publisher whose term is
-	// older than the recorded one must never advance it (its takeover has been
-	// superseded), or WAL truncation would outrun the successor's inherited
-	// manifest coverage.
+	// Term of the writer that published this position.
 	Term int64
 	// ControlCheckpointTimeTick covers the embedded control effects, which may
 	// be ahead of the global replay position. It never authorizes WAL truncation.

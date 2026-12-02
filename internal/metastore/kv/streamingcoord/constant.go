@@ -5,7 +5,6 @@ const (
 	PChannelMetaPrefix  = MetaPrefix + "pchannel/"
 	BroadcastTaskPrefix = MetaPrefix + "broadcast-task/"
 	VersionKey          = MetaPrefix + "version"
-	CChannelMetaKey     = MetaPrefix + "cchannel"
 
 	// Replicate
 	ReplicatePChannelMetaPrefix = MetaPrefix + "replicating-pchannel/"

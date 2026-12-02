@@ -90,15 +90,6 @@ func (w *walAccesserImpl) Local() Local {
 	return localServiceImpl{w}
 }
 
-// ControlChannel returns the control channel name of the wal.
-func (w *walAccesserImpl) ControlChannel() string {
-	last, err := w.streamingCoordClient.Assignment().GetLatestAssignments(context.Background())
-	if err != nil {
-		panic(err)
-	}
-	return funcutil.GetControlChannel(last.PChannelOfCChannel())
-}
-
 // RawAppend writes a record to the log.
 func (w *walAccesserImpl) RawAppend(ctx context.Context, msg message.MutableMessage, opts ...AppendOption) (*types.AppendResult, error) {
 	assertValidMessage(msg)

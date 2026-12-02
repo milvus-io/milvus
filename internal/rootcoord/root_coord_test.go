@@ -55,6 +55,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -263,9 +264,11 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 	})
 
 	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(funcutil.GetControlChannel("by-dev-rootcoord-dml_0")).Maybe()
 	streaming.SetWALForTest(wal)
 
+	controlChannel := funcutil.GetControlChannel("by-dev-rootcoord-dml_0")
+	lookup := mockey.Mock(cchannel.Get).Return(controlChannel, nil).Build()
+	t.Cleanup(func() { lookup.UnPatch() })
 	core.session = sessionutil.NewSessionWithEtcd(t.Context(), path, kv)
 	var timeTickMu sync.Mutex
 	var lastTimeTick uint64
@@ -276,7 +279,7 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 		}
 		// Stamp the header the way the real broadcaster does, control channel included.
 		msg = msg.OverwriteBroadcastHeader(1)
-		msg = message.WithBroadcastControlChannel(msg, streaming.WAL().ControlChannel())
+		msg = message.WithBroadcastControlChannel(msg, controlChannel)
 		// A WAL assigns strictly increasing time ticks. Two broadcasts in the same
 		// millisecond would otherwise share one, and the second ALTER is then
 		// taken for a replay of the first and skipped.

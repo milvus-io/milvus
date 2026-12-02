@@ -47,36 +47,6 @@ type catalog struct {
 	metaKV kv.MetaKv
 }
 
-// GetCChannel returns the control channel
-func (c *catalog) GetCChannel(ctx context.Context) (*streamingpb.CChannelMeta, error) {
-	value, needRepair, found, err := c.loadMetaWithLegacyTrailingSlash(ctx, CChannelMetaKey)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, nil
-	}
-	info := &streamingpb.CChannelMeta{}
-	if err = proto.Unmarshal([]byte(value), info); err != nil {
-		return nil, errors.Wrapf(err, "unmarshal cchannel meta failed")
-	}
-	if needRepair {
-		if err = c.saveAndRemoveLegacyMeta(ctx, CChannelMetaKey, value); err != nil {
-			return nil, err
-		}
-	}
-	return info, nil
-}
-
-// SaveCChannel saves the control channel
-func (c *catalog) SaveCChannel(ctx context.Context, info *streamingpb.CChannelMeta) error {
-	v, err := proto.Marshal(info)
-	if err != nil {
-		return errors.Wrapf(err, "marshal cchannel meta failed")
-	}
-	return c.saveAndRemoveLegacyMeta(ctx, CChannelMetaKey, string(v))
-}
-
 // GetVersion returns the streaming version
 func (c *catalog) GetVersion(ctx context.Context) (*streamingpb.StreamingVersion, error) {
 	value, needRepair, found, err := c.loadMetaWithLegacyTrailingSlash(ctx, VersionKey)

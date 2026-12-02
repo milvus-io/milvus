@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -188,12 +189,12 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 	}
 
 	if funcutil.IsControlChannel(msg.VChannel()) {
-		assignments, err := s.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+		control, err := cchannel.Get(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(msg.VChannel(), assignments.PChannelOfCChannel()) {
-			return nil, status.NewReplicateViolation("invalid control channel %s, expected pchannel %s", msg.VChannel(), assignments.PChannelOfCChannel())
+		if msg.VChannel() != control {
+			return nil, status.NewReplicateViolation("invalid control channel %s, expected %s", msg.VChannel(), control)
 		}
 	}
 	return msg, nil
