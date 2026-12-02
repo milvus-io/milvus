@@ -520,7 +520,7 @@ func TestIndexInspector_ReloadFromMetaEnqueuesResumableBuilds(t *testing.T) {
 					indexState == commonpb.IndexState_InProgress || indexState == commonpb.IndexState_Retry
 				for _, indexID := range []UniqueID{vecIndexID, scalarIndexID, deletedIndexID, removedIndexID} {
 					built := addBuild(segID, collID, indexID, indexState, deleted)
-					if segmentCase.inMeta && resumable && !deleted && (indexID == vecIndexID || indexID == scalarIndexID) {
+					if segmentCase.inMeta && resumable && !deleted {
 						want[built] = indexID
 					}
 				}
@@ -544,14 +544,16 @@ func TestIndexInspector_ReloadFromMetaEnqueuesResumableBuilds(t *testing.T) {
 	}).Maybe()
 	NewIndexInspector(context.Background(), nil, m, im, scheduler, nil, nil, nil, nil).reloadFromMeta()
 
-	assert.Len(t, want, 19)
+	assert.Len(t, want, 37)
 	assert.ElementsMatch(t, lo.Keys(want), lo.Keys(got))
 	for id, buildTask := range got {
 		// A task owns a clone of the resident build.
 		resident, _ := im.SegmentBuildInfo.Get(id)
 		assert.Equal(t, model.CloneSegmentIndex(resident), buildTask.SegmentIndex)
 		assert.NotSame(t, resident, buildTask.SegmentIndex)
-		assert.Equal(t, wantSlot[want[id]], buildTask.GetTaskSlot())
+		if slot, liveIndex := wantSlot[want[id]]; liveIndex {
+			assert.Equal(t, slot, buildTask.GetTaskSlot())
+		}
 	}
 }
 

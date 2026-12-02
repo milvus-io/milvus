@@ -496,9 +496,8 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 }
 
 // reloadFromMeta re-enqueues the Unissued, Retry and InProgress builds of the
-// segments in meta, skipping deleted builds and the builds of deleted field
-// indexes as GetSegmentIndexes does. It filters the resident builds by state
-// before any lookup, so it clones only the builds it enqueues.
+// segments in meta. Builds for dropped field indexes also need to reach the
+// scheduler so it can cancel them and let GC reclaim their artifacts.
 func (i *IndexInspector) reloadFromMeta() {
 	i.indexMeta.rangeSegmentIndexesBySegment(func(segIndex *model.SegmentIndex) bool {
 		if segIndex.IsDeleted || (segIndex.IndexState != commonpb.IndexState_Unissued &&
@@ -508,7 +507,13 @@ func (i *IndexInspector) reloadFromMeta() {
 		}
 		// A segment in meta in any state, dropped included.
 		segment := i.meta.GetSegment(i.ctx, segIndex.SegmentID)
-		if segment == nil || !i.indexMeta.IsIndexExist(segment.CollectionID, segIndex.IndexID) {
+		if segment == nil {
+			return true
+		}
+		// Preserve the segment's collection lookup when the build record
+		// carries a different collection ID.
+		if segIndex.CollectionID != segment.CollectionID &&
+			!i.indexMeta.IsIndexExist(segment.CollectionID, segIndex.IndexID) {
 			return true
 		}
 
