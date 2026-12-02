@@ -86,7 +86,7 @@ func TestCoordinatorSkippedIndexManifestPublication(t *testing.T) {
 				// A failed catalog commit must neither expose the new revision nor
 				// silently finish the task in etcd. The coordinator retries it.
 				kv.FailAtomicUpdate = true
-				require.Equal(t, globalTask.LocalRetry, task.CompleteOnCoordinator(ctx))
+				require.Equal(t, globalTask.LocalRetry, task.CompleteOnCoordinator(ctx, nil))
 				require.Equal(t, original, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
 				require.False(t, m.GetSegment(ctx, meta.RestartSegID).GetManifestHasIndex())
 				rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
@@ -95,7 +95,7 @@ func TestCoordinatorSkippedIndexManifestPublication(t *testing.T) {
 				require.Equal(t, job.IndexState, rows[0].IndexState)
 				kv.FailAtomicUpdate = false
 			}
-			require.Equal(t, globalTask.LocalCompleted, task.CompleteOnCoordinator(ctx))
+			require.Equal(t, globalTask.LocalCompleted, task.CompleteOnCoordinator(ctx, nil))
 			require.Equal(t, taskcommon.Finished, task.GetTaskState())
 			require.True(t, task.IsSkippedBuild())
 

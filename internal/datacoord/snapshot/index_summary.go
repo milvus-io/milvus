@@ -25,15 +25,23 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func validateSummarySnapshot(ctx context.Context, mt *meta.Meta, snapshot *snapshotstorage.SnapshotData, foreignConfig *indexpb.StorageConfig) error {
 	liveIndexes := make(map[int64]struct{}, len(snapshot.Indexes))
 	for _, definition := range snapshot.Indexes {
-		if definition != nil {
-			liveIndexes[definition.GetIndexID()] = struct{}{}
+		if definition == nil {
+			continue
 		}
+		field := typeutil.GetFieldByID(snapshot.Collection.GetSchema(), definition.GetFieldID())
+		// Export retains logical JSON flat definitions without their artifacts.
+		if indexparams.IsJSONFlatIndex(field.GetDataType(), definition.GetIndexParams()) {
+			continue
+		}
+		liveIndexes[definition.GetIndexID()] = struct{}{}
 	}
 	type manifestCheck struct {
 		segmentID int64

@@ -592,8 +592,16 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
-	indexInfos := lo.FilterMap(indexes, func(idx *model.Index, _ int) (*indexpb.IndexInfo, bool) {
-		return &indexpb.IndexInfo{
+	summaryMode := h.s.indexMeta.UsesSegmentSummaries()
+	var indexDefinitions map[int64]*indexpb.IndexInfo
+	var physical func(*model.Index) bool
+	if summaryMode {
+		indexDefinitions = make(map[int64]*indexpb.IndexInfo, len(indexes))
+		physical = h.s.indexMeta.PhysicalIndexFilter(collectionID)
+	}
+	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))
+	for _, idx := range indexes {
+		info := &indexpb.IndexInfo{
 			IndexID:         idx.IndexID,
 			CollectionID:    idx.CollectionID,
 			FieldID:         idx.FieldID,
@@ -602,8 +610,12 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			IndexParams:     idx.IndexParams,
 			IsAutoIndex:     idx.IsAutoIndex,
 			UserIndexParams: idx.UserIndexParams,
-		}, true
-	})
+		}
+		indexInfos = append(indexInfos, info)
+		if summaryMode && physical(idx) {
+			indexDefinitions[idx.IndexID] = info
+		}
+	}
 
 	// get segment info
 	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
@@ -664,13 +676,6 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
 	})
 
-	summaryMode := h.s.indexMeta.UsesSegmentSummaries()
-	var indexDefinitions map[int64]*indexpb.IndexInfo
-	if summaryMode {
-		indexDefinitions = lo.SliceToMap(indexInfos, func(info *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
-			return info.GetIndexID(), info
-		})
-	}
 	var manifestBuildIDs []int64
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
 	for _, segInfo := range segmentInfos {
