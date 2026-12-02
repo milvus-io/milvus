@@ -92,10 +92,12 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 		collections.Ref(meta.GetCollectionId(), 1)
 	}
 	localCollection := collections.Get(meta.GetCollectionId())
+	schema := collection.CollectionSchema
 	var ccollection *segcore.CCollection
 	if localCollection != nil {
 		localCollection = localCollection.WithLoadScope(loadInfo.PartitionIDs, loadInfoFieldIDs(loadInfo), loadInfoHintIDs(loadInfo))
 		ccollection = localCollection.GetCCollection()
+		schema = localCollection.Schema()
 	}
 	return &queryViewCollectionRuntimeGuard{
 		manager:       m,
@@ -103,7 +105,7 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 		collection:    localCollection,
 		collectionID:  meta.GetCollectionId(),
 		databaseName:  collection.GetDbName(),
-		schema:        collection.CollectionSchema,
+		schema:        schema,
 		schemaVersion: int64(meta.GetSchemaVersion()),
 		ccollection:   ccollection,
 		indexes:       physicalIndexes,

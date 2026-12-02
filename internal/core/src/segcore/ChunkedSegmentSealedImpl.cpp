@@ -230,7 +230,7 @@ struct FieldDataPolicyDefaults {
 FieldDataPolicyDefaults
 CaptureFieldDataPolicyDefaults() {
     const auto policies =
-        TieredStorageConfig::GetInstance().GetSnapshot().warmup_policies;
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     const auto& config = SegcoreConfig::default_config();
     return {
         policies.scalarFieldCacheWarmupPolicy,
@@ -251,12 +251,13 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
         schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
     auto warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     if (in_load_list) {
-        warmup = warmup_setting.empty()
-                     ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
-                     : getCacheWarmupPolicy(warmup_setting,
-                                            is_vector,
-                                            /*is_index=*/false,
-                                            /*in_load_list=*/true);
+        warmup =
+            warmup_setting.empty()
+                ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+                : getCacheWarmupPolicy(warmup_setting,
+                                       is_vector,
+                                       /*is_index=*/false,
+                                       /*in_load_list=*/true);
     }
     return {warmup,
             has_setting ? evictable
@@ -277,7 +278,8 @@ AddFieldToPolicyTask(std::vector<ManifestLoadTask>& tasks,
             return task.eager_load == eager_load && task.policy == policy;
         });
     if (matching == tasks.end()) {
-        tasks.push_back({group_index, {field_id}, eager_load, false, policy, {}, {}});
+        tasks.push_back(
+            {group_index, {field_id}, eager_load, false, policy, {}, {}});
     } else {
         matching->field_ids.push_back(field_id);
     }
