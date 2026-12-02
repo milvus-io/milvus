@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 )
 
 // Executor runs the compaction tasks of this node. It owns the task
@@ -60,9 +61,14 @@ type Executor struct {
 	freeDisk func(path string) (uint64, error)
 	now      func() time.Time
 
-	mu     sync.Mutex
-	tasks  map[int64]*task
-	closed bool
+	// Lifecycle operations take taskLocks before mu. Execution never takes
+	// taskLocks; waiting for t.done must not hold mu.
+	taskLocks    *lock.KeyLock[int64]
+	mu           sync.Mutex
+	tasks        map[int64]*task
+	closed       bool
+	diskBudget   uint64
+	diskReserved uint64
 	// rootReady is true once prepareRoot has succeeded.
 	rootReady bool
 }
@@ -78,10 +84,11 @@ func New(ctx context.Context, cfg Config, store Store) (*Executor, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	return &Executor{
 		ctx: ctx, cancel: cancel, cfg: cfg, store: store,
-		sem:      make(chan struct{}, max(cfg.Parallelism, 1)),
-		freeDisk: freeDisk,
-		now:      time.Now,
-		tasks:    map[int64]*task{},
+		sem:       make(chan struct{}, max(cfg.Parallelism, 1)),
+		freeDisk:  freeDisk,
+		now:       time.Now,
+		tasks:     map[int64]*task{},
+		taskLocks: lock.NewKeyLock[int64](),
 	}, nil
 }
 
@@ -151,15 +158,15 @@ func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest,
 	for _, s := range req.GetInputs() {
 		inputBytes += s.GetSize()
 	}
-	// admitDisk calls disk.Usage on LocalRoot, which must already exist.
+	// Disk admission calls disk.Usage on LocalRoot, which must already exist.
 	if err := e.prepareRoot(); err != nil {
 		return err
 	}
-	if err := e.admitDisk(inputBytes); err != nil {
+	e.taskLocks.Lock(req.GetTaskId())
+	defer e.taskLocks.Unlock(req.GetTaskId())
+	if err := e.dropLocked(req.GetTaskId()); err != nil {
 		return err
 	}
-	e.Drop(req.GetTaskId())
-
 	tctx, cancel := context.WithCancel(e.ctx)
 	// The output id begin in the name keeps two attempts of one task id apart.
 	dir := filepath.Join(e.cfg.LocalRoot, strconv.FormatInt(req.GetTaskId(), 10)+"-"+strconv.FormatInt(req.GetOutputIdBegin(), 10))
@@ -171,6 +178,13 @@ func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest,
 		cancel()
 		return errors.Mark(errors.New("pkindex compaction executor is closed"), pkindex.ErrUnavailable)
 	}
+	diskBytes, err := e.reserveDiskLocked(inputBytes)
+	if err != nil {
+		e.mu.Unlock()
+		cancel()
+		return err
+	}
+	t.diskBytes = diskBytes
 	e.tasks[req.GetTaskId()] = t
 	e.mu.Unlock()
 	e.updateRunning()
@@ -223,19 +237,30 @@ func (e *Executor) prepareRoot() error {
 	return nil
 }
 
-// admitDisk returns an error marked ErrUnavailable when the free disk under
-// LocalRoot is below twice inputBytes plus Config.DiskMargin: the inputs and
-// the outputs are both on disk at the peak.
-func (e *Executor) admitDisk(inputBytes int64) error {
+// reserveDiskLocked checks and books the estimated input/output disk peak.
+// The caller holds mu through registration, so queued tasks reserve space too.
+// A pool starts with the free disk minus one margin and keeps that budget until
+// all its directories are removed. Subtracting full reservations from every
+// fresh free-disk sample would count already-written task files twice.
+// The additional instantaneous check rejects a task that cannot fit right now;
+// neither check bounds other disk users or SST size-estimation errors.
+func (e *Executor) reserveDiskLocked(inputBytes int64) (uint64, error) {
 	free, err := e.freeDisk(e.cfg.LocalRoot)
 	if err != nil {
-		return pkindex.MarkIO(err, "stat %s", e.cfg.LocalRoot)
+		return 0, pkindex.MarkIO(err, "stat %s", e.cfg.LocalRoot)
 	}
-	need := uint64(inputBytes*2 + e.cfg.DiskMargin)
-	if free < need {
-		return errors.Mark(errors.Newf("free disk %d is below the %d a compaction of %d input bytes needs", free, need, inputBytes), pkindex.ErrUnavailable)
+	need, margin := uint64(inputBytes)*2, uint64(e.cfg.DiskMargin)
+	if free < margin || need > free-margin {
+		return 0, errors.Mark(errors.Newf("free disk %d cannot fit %d compaction bytes plus margin %d", free, need, margin), pkindex.ErrUnavailable)
 	}
-	return nil
+	if e.diskReserved == 0 {
+		e.diskBudget = free - margin
+	}
+	if need > e.diskBudget-e.diskReserved {
+		return 0, errors.Mark(errors.Newf("disk budget %d has %d reserved, cannot reserve %d compaction bytes", e.diskBudget, e.diskReserved, need), pkindex.ErrUnavailable)
+	}
+	e.diskReserved += need
+	return need, nil
 }
 
 // Query returns the state of a task and refreshes its TTL. ok is false when
@@ -264,24 +289,34 @@ func (e *Executor) Query(taskID int64) (state taskcommon.State, reason string, r
 // Drop cancels a task, waits for it and deletes its directory. The outputs
 // already uploaded stay in object storage for the GC.
 func (e *Executor) Drop(taskID int64) {
+	e.taskLocks.Lock(taskID)
+	defer e.taskLocks.Unlock(taskID)
+	_ = e.dropLocked(taskID)
+}
+
+// dropLocked requires taskLocks for taskID. Failed cleanup leaves the task
+// tracked so a later Drop or the reaper can retry, and Create cannot reuse
+// the directory before cleanup succeeds.
+func (e *Executor) dropLocked(taskID int64) error {
 	e.mu.Lock()
 	t, ok := e.tasks[taskID]
 	e.mu.Unlock()
 	if !ok {
-		return
+		return nil
 	}
 	t.cancel()
 	// Keep the booking until execution and its deferred cleanup have ended.
 	<-t.done
-	e.mu.Lock()
-	if e.tasks[taskID] == t {
-		delete(e.tasks, taskID)
-	}
-	e.mu.Unlock()
 	if err := os.RemoveAll(t.dir); err != nil {
 		mlog.Warn(e.ctx, "pkindex compaction task directory is not deleted", mlog.FieldTaskID(taskID), mlog.String("dir", t.dir), mlog.Err(err))
+		return pkindex.MarkIO(err, "delete task directory %s", t.dir)
 	}
+	e.mu.Lock()
+	delete(e.tasks, taskID)
+	e.diskReserved -= t.diskBytes
+	e.mu.Unlock()
 	e.updateRunning()
+	return nil
 }
 
 // Resource reports the coordinator prices of all accepted, unfinished tasks,
@@ -325,15 +360,30 @@ func (e *Executor) updateRunning() {
 func (e *Executor) reap() {
 	cutoff := e.now().Add(-e.cfg.TerminalTaskTTL).UnixNano()
 	e.mu.Lock()
-	var stale []int64
-	for id, t := range e.tasks {
+	var stale []*task
+	for _, t := range e.tasks {
 		if state, _, _ := t.getState(); state != taskcommon.InProgress && t.lastQueried.Load() < cutoff {
-			stale = append(stale, id)
+			stale = append(stale, t)
 		}
 	}
 	e.mu.Unlock()
-	for _, id := range stale {
-		mlog.Info(e.ctx, "pkindex compaction task deleted: nobody queried it", mlog.FieldTaskID(id), mlog.Duration("ttl", e.cfg.TerminalTaskTTL))
-		e.Drop(id)
+	for _, t := range stale {
+		e.reapTask(t, cutoff)
+	}
+}
+
+func (e *Executor) reapTask(t *task, cutoff int64) {
+	id := t.req.GetTaskId()
+	e.taskLocks.Lock(id)
+	defer e.taskLocks.Unlock(id)
+	e.mu.Lock()
+	// A Create or Query may have replaced or refreshed this task since the
+	// scan. Never let a stale candidate delete the new attempt.
+	stale := e.tasks[id] == t && t.lastQueried.Load() < cutoff
+	e.mu.Unlock()
+	if stale {
+		if err := e.dropLocked(id); err == nil {
+			mlog.Info(e.ctx, "pkindex compaction task deleted: nobody queried it", mlog.FieldTaskID(id), mlog.Duration("ttl", e.cfg.TerminalTaskTTL))
+		}
 	}
 }

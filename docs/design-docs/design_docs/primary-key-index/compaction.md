@@ -330,6 +330,13 @@ A finished or failed task leaves the table, and the inspector marks its
 vchannel as changed. The inspector does not plan a failed vchannel again for
 600 seconds (`failureCooldown`).
 
+With empty outputs, an applied retry cannot be distinguished from a competing
+compaction that already replaced all inputs. This no-op success leaves the
+winning manifest intact, but `Finished` and the finished/input-byte metrics do
+not prove this task published an edit. The inspector reevaluates the vchannel.
+Exact attribution would require persisted edit identity or commit history;
+checking the base version alone cannot identify which writer advanced it.
+
 The inputs of a committed compaction stay in object storage for some time.
 The GC deletes them only after no retained manifest version lists them and
 they are older than `grace`.
@@ -393,11 +400,19 @@ message CompactionResult {
 
 ### Executor rules
 
-- **Disk admission.** `Create` accepts a task only when the free disk under
-  the local root is at least `2 × inputBytes + diskMargin`. Otherwise it
-  returns a retriable `ServiceUnavailable`, and the scheduler tries later. A
-  failure to read the free disk is `pkindex.ErrIO` (`IoFailed`). The check runs
-  before the executor drops an earlier attempt of the same task ID.
+- **Disk admission.** After removing the previous attempt of the same task ID,
+  `Create` atomically checks capacity and reserves `2 × inputBytes`. The first
+  reservation starts a pool with the current free disk minus one `diskMargin`.
+  Queued, running and terminal tasks retain their reservation until Drop or
+  the reaper successfully removes their directory. When the pool empties, the
+  next admission samples a new budget. Keeping the budget fixed while the pool
+  is in use avoids subtracting a task's full reservation from free disk that
+  already excludes its written files. Each admission also checks that current
+  free disk is at least `2 × inputBytes + diskMargin`. Insufficient capacity
+  returns retriable `ServiceUnavailable`; a disk query or cleanup failure is
+  `pkindex.ErrIO` (`IoFailed`). This pool coordinates this executor's estimates,
+  not other disk users. Concurrent external writes and underestimated SST sizes
+  can still exhaust disk; freed external space does not grow an existing pool.
 - **Parallelism.** At most `dataNode.pkindex.compaction.parallelism` tasks
   run at once. A value below 1 becomes 1. A waiting task is `InProgress` and
   holds a slot.
@@ -407,8 +422,12 @@ message CompactionResult {
   slot. `QuerySlot` subtracts this from the free slots of the node. The data
   node and DataCoord both raise a slot value below 1 to 1.
 - **Repeated task ID.** A request whose task ID is already on the node
-  replaces the earlier attempt. The executor cancels it and deletes its
-  directory.
+  replaces the earlier attempt. A per-task lock serializes Create and Drop
+  through cancellation, waiting for execution to exit, directory cleanup and
+  replacement registration. Different task IDs proceed independently. The
+  task-map lock is never held while waiting for execution. Cleanup failure
+  keeps the old task and its disk reservation tracked for retry and prevents
+  replacement, including retries using the same output ID range.
 - **Cancel.** A task that fails because a cancel stopped its context reports a
   retriable failure. A cancel is never the fault of the request.
 - **Unknown task.** The node reports `taskcommon.None` for a task that it does
@@ -419,6 +438,9 @@ message CompactionResult {
   finished or failed task that no one queries for `terminalTaskTTL` loses its
   task entry and its local directory. The reaper runs every TTL/4, so the
   deletion occurs between TTL and 1.25 × TTL. A running task does not expire.
+  Before deletion the reaper takes the per-task lock and rechecks candidate
+  identity and last query time, so it cannot delete a replacement or a task
+  refreshed since the scan. Cleanup failures retain the candidate for retry.
 
 ### Local directory
 

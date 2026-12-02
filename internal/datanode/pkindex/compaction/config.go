@@ -36,7 +36,8 @@ type Config struct {
 	TaskSlot int64
 	// Parallelism is the number of tasks that run at once.
 	Parallelism int
-	// DiskMargin is the free disk a task needs on top of twice its inputs.
+	// DiskMargin is kept outside the reservation pool and is also required
+	// by each instantaneous free-disk check on top of twice the task's inputs.
 	DiskMargin int64
 }
 

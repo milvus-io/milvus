@@ -34,11 +34,12 @@ import (
 
 // task is one compaction on this node, from Create until Drop or the TTL.
 type task struct {
-	resource taskcommon.Resource // the price selected by the coordinator
-	req      *pkindexpb.CompactionRequest
-	dir      string
-	cancel   context.CancelFunc
-	done     chan struct{}
+	resource  taskcommon.Resource // the price selected by the coordinator
+	diskBytes uint64              // reservation held until the task directory is removed
+	req       *pkindexpb.CompactionRequest
+	dir       string
+	cancel    context.CancelFunc
+	done      chan struct{}
 
 	mu        sync.Mutex
 	state     taskcommon.State

@@ -886,6 +886,19 @@ func TestCompactionRetryOfApplied(t *testing.T) {
 }
 
 // Every other mismatch of the inputs and the outputs is a stale edit.
+func TestEmptyCompactionRetryAfterCompetingReplacement(t *testing.T) {
+	base := &pkindexpb.Manifest{Version: 1, Vchannel: vch, Ssts: []*pkindexpb.SSTRef{sstRef(1, 0, "a", "z")}}
+	winner, err := applyCompaction(base, Compaction{Inputs: []int64{1}, Outputs: []*pkindexpb.SSTRef{sstRef(2, 20, "a", "z")}})
+	require.NoError(t, err)
+	before := proto.Clone(winner)
+	// Empty outputs carry no identity proving which edit removed the inputs.
+	// Preserve the current no-op success contract, including the winning SST.
+	next, err := applyCompaction(winner, Compaction{Inputs: []int64{1}})
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.True(t, proto.Equal(before, winner))
+}
+
 func TestCompactionMixedIsStale(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(1, 10, 4, 3, 2, 1))
 	require.NoError(t, err)

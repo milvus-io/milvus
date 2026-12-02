@@ -278,6 +278,11 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	_, err := t.committer.CommitCompaction(ctx, t.target.CollectionID, t.target.VChannel, manifest.Compaction{Inputs: inputs, Outputs: outputs})
 	switch {
 	case err == nil:
+		// With empty outputs the manager cannot distinguish our applied retry
+		// from another compaction replacing all inputs. Finished and its input
+		// byte metrics therefore do not prove this task published an edit.
+		// This no-op success leaves the winning manifest intact; onTerminal
+		// marks the vchannel for the Inspector to reevaluate.
 		t.mu.Lock()
 		t.state, t.outputs = taskcommon.Finished, outputs
 		t.mu.Unlock()
