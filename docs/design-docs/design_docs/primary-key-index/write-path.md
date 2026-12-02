@@ -136,7 +136,7 @@ The interceptor is the only place that knows both sides. The Decider only
 reads the engine of its vchannel. It does not own the engine: the Index
 creates it, and closes it after the Decider. The structure above the Decider,
 the handover of the index and its readiness are described in the
-[handover design](snapshot.md).
+[handover design](handover.md).
 
 The primary key payload of a message is read by `wal/utility/primarykey`. It
 checks the payload the way the write path needs it: a bad message gets an
