@@ -58,11 +58,17 @@ func TestReplicatedSwitchoverReplay(t *testing.T) {
 		return broadcast.SplitIntoMutableMessage()[0]
 	}
 	promotion := func() message.MutableMessage {
-		return change(config("B", "A")).WithReplicateHeader(&message.ReplicateHeader{
+		// The lock interceptor reads msg.TimeTick() after a durable exclusive
+		// append. In the real interceptor chain the downstream timetick
+		// interceptor assigns it by mutating the shared message properties;
+		// this test chain omits the timetick interceptor, so set it explicitly
+		// to mirror the post-timetick message state.
+		return change(config("B", "A")).WithTimeTick(100).WithReplicateHeader(&message.ReplicateHeader{
 			ClusterID: "A", VChannel: funcutil.GetControlChannel("a0"), MessageID: id, LastConfirmedMessageID: id, TimeTick: 100,
 		})
 	}
-	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) {
+	appendOK := func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		msg.WithTimeTick(101)
 		return walimplstest.NewTestMessageID(47), nil
 	}
 	startSecondary := func(t *testing.T) *replicateInterceptor {
