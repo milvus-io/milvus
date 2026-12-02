@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // MetaStore is the metadata store of the manifest pointers. It also holds the
@@ -160,9 +161,16 @@ func (m *Manager) CommitFlush(ctx context.Context, req *pkindexpb.CommitFlushReq
 }
 
 // CommitCompaction applies a compaction (see applyCompaction) and returns the
-// resulting version.
+// resulting version. A busy vchannel returns ErrUnavailable instead of waiting:
+// this call runs on the shared scheduler's polling path, which must not stall
+// behind a flush or GC holding the lock during remote I/O.
 func (m *Manager) CommitCompaction(ctx context.Context, collectionID int64, vchannel string, c Compaction) (*pkindexpb.Manifest, error) {
-	return m.commit(ctx, collectionID, vchannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+	key := PointerKey(collectionID, vchannel)
+	if !m.locks.TryLock(key) {
+		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
+	}
+	defer m.locks.Unlock(key)
+	return m.commitLocked(ctx, collectionID, vchannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
 		next, err := applyCompaction(cur, c)
 		if err != nil || next == nil {
 			return next, err
@@ -269,7 +277,14 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 	key := PointerKey(collectionID, vchannel)
 	m.locks.Lock(key)
 	defer m.locks.Unlock(key)
+	return m.commitLocked(ctx, collectionID, vchannel, preds, apply)
+}
 
+// commitLocked requires the vchannel lock through cache, body and pointer updates.
+func (m *Manager) commitLocked(ctx context.Context, collectionID int64, vchannel string, preds []predicates.Predicate,
+	apply func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error),
+) (*pkindexpb.Manifest, error) {
+	key := PointerKey(collectionID, vchannel)
 	cur, err := m.load(ctx, key)
 	if err != nil {
 		return nil, err

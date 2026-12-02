@@ -291,6 +291,11 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	case errors.Is(err, manifest.ErrSSTReclaimed):
 		mlog.Warn(t.ctx, "pkindex compaction outputs may be reclaimed, will dispatch with new IDs", t.logFields(mlog.Err(err))...)
 		t.reset(cluster)
+	case errors.Is(err, pkindex.ErrCorrupted):
+		// A missing manifest body also carries ErrUnavailable from the remote
+		// store wrapper. Corruption must win, as it does at the RPC boundary.
+		mlog.Error(t.ctx, "pkindex compaction commit found corrupt metadata", t.logFields(mlog.Err(err))...)
+		t.fail(err.Error())
 	case errors.Is(err, pkindex.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		t.mu.Lock()
 		if t.commitBackoff == 0 {

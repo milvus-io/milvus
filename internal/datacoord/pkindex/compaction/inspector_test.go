@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
@@ -66,11 +67,11 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 	// the outputs are protected once dispatched
 	ids, err := insp.InFlightOutputs(context.Background(), 1, "v")
 	require.NoError(t, err)
-	require.Nil(t, ids)
+	require.Equal(t, gc.OutputRange{}, ids)
 	enqueued.setOutputRange(500, 502)
 	ids, err = insp.InFlightOutputs(context.Background(), 1, "v")
 	require.NoError(t, err)
-	require.Equal(t, []int64{500, 501}, ids)
+	require.Equal(t, gc.OutputRange{Begin: 500, End: 502}, ids)
 
 	// after it ends, the vchannel is planned again
 	enqueued.mu.Lock()
@@ -80,7 +81,7 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 	require.Zero(t, insp.table.len())
 	ids, err = insp.InFlightOutputs(context.Background(), 1, "v")
 	require.NoError(t, err)
-	require.Nil(t, ids)
+	require.Equal(t, gc.OutputRange{}, ids)
 	sched.EXPECT().Enqueue(mock.Anything).Once()
 	insp.inspect(now.Add(2 * time.Second))
 }

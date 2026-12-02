@@ -105,6 +105,39 @@ func assigned(t *testing.T, term int64) (*Manager, *FakeMetaStore, *FakeObjectSt
 	return m, p, s
 }
 
+func TestCompactionBusyManifestReturnsUnavailable(t *testing.T) {
+	m, _, s := assigned(t, 1)
+	ctx := context.Background()
+	_, err := m.CommitFlush(ctx, flush(1, 1, 2, 1))
+	require.NoError(t, err)
+	edit := Compaction{Inputs: []int64{2, 1}, Outputs: []*pkindexpb.SSTRef{
+		{Id: 3, SortedRunId: 7, MinKey: []byte("a"), MaxKey: []byte("z")},
+	}}
+	key := PointerKey(1, vch)
+	func() {
+		// A slow flush/GC owns this same lock. Compaction must return while
+		// it is still held, rather than stall the scheduler's polling round.
+		m.locks.Lock(key)
+		defer m.locks.Unlock(key)
+		result := make(chan error, 1)
+		go func() {
+			_, err := m.CommitCompaction(ctx, 1, vch, edit)
+			result <- err
+		}()
+		select {
+		case err := <-result:
+			require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+			require.True(t, errors.Is(pkindex.ToMerr(err), merr.ErrServiceUnavailable))
+			require.Len(t, bodyKeys(t, s), 1, "busy commit writes nothing")
+		case <-time.After(time.Second):
+			t.Fatal("compaction waited for the held manifest lock")
+		}
+	}()
+	got, err := m.CommitCompaction(ctx, 1, vch, edit)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3}, sstIDs(got))
+}
+
 // A flush checks the pchannel meta but does not write it.
 func TestFlushDoesNotWritePChannelMeta(t *testing.T) {
 	m, p, _ := assigned(t, 3)
@@ -518,8 +551,8 @@ func TestBodyWriteFails(t *testing.T) {
 	assert.False(t, found)
 }
 
-// Edits on one manager from many goroutines apply one at a time: all succeed
-// and none is lost.
+// Edits on one manager apply one at a time. Compactions retry busy locks,
+// as the coordinator task does; every edit eventually succeeds and none is lost.
 func TestConcurrentEdits(t *testing.T) {
 	m, p, s := assigned(t, 1)
 	ctx := context.Background()
@@ -542,8 +575,13 @@ func TestConcurrentEdits(t *testing.T) {
 		wg.Add(1)
 		go func(id int64) {
 			defer wg.Done()
-			_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{500 + id}, Outputs: runOut(300+id, 1000+id)})
-			assert.NoError(t, err)
+			assert.Eventually(t, func() bool {
+				_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{500 + id}, Outputs: runOut(300+id, 1000+id)})
+				if errors.Is(err, pkindex.ErrUnavailable) {
+					return false
+				}
+				return assert.NoError(t, err)
+			}, time.Second, time.Millisecond)
 		}(int64(i))
 	}
 	// flushes need an increasing checkpoint, so one goroutine sends them in order

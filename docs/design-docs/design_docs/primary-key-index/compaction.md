@@ -293,9 +293,11 @@ retry never reuses an ID range, because the node of an earlier attempt can
 still write objects under the old IDs.
 
 `Inspector.InFlightOutputs` is the `gc.InFlightOutputs` source of the GC. It
-returns the current ID range of the task of the vchannel, if any. The GC reads
-this set before the pointer, so a commit between the two reads cannot lose its
-outputs. A task records its range only after the dispatch succeeds. Thus a
+returns a snapshot of the current half-open ID range of the task of the
+vchannel, or an empty range. GC tests each scanned SST ID against this range;
+it does not expand unused reserved IDs into a slice or live-map entries.
+The GC reads this range before the pointer, so a commit between the two reads
+cannot lose its outputs. A task records its range only after the dispatch succeeds. Thus a
 node can upload for a short time before the range is in the set. The `grace`
 of the GC covers this time. The range of an earlier attempt is not protected.
 The GC collects it as orphans.
@@ -309,10 +311,16 @@ of the scheduler, so each step has a bound:
    have the run ID of the task and an ID inside the current range. A result of
    an earlier attempt puts the task back to dispatch.
 2. It rejects an empty result when the task does not drop tombstones.
-3. It calls `CommitCompaction` with a deadline of 10 s.
+3. It calls `CommitCompaction` with a deadline of 10 s. Compaction uses
+   `TryLock` on the manager's existing vchannel lock. A busy lock returns
+   `ErrUnavailable` immediately, so a slow flush or GC cannot make this call
+   wait for the lock beyond its deadline and delay the next scheduler polling
+   round. Flush and GC keep their existing lock acquisition.
 4. On success, or an applied retry, the task finishes.
-5. On `pkindex.ErrUnavailable`, a deadline or a cancel, it waits with an
-   exponential backoff from 1 s to 60 s, then commits again. The task stays in
+5. It checks `pkindex.ErrCorrupted` first and fails the task. A missing
+   manifest body can also carry `ErrUnavailable`; corruption takes precedence.
+   Otherwise, on `pkindex.ErrUnavailable`, a deadline or a cancel, it waits
+   with an exponential backoff from 1 s to 60 s, then commits again. The task stays in
    the table, so the GC keeps its outputs. Each scheduler round still queries
    the node first. If the node is lost during the backoff, the task goes back
    to dispatch, and the outputs of the first attempt become orphans.
@@ -505,6 +513,23 @@ A failed task never deletes its outputs. The GC is the only delete path.
   Rejections are logged; scheduler pending-task counts and queueing latency
   expose tasks that cannot start. Terminal compaction failure counters do not
   count admission rejections.
+- **Open input files.** A merge keeps one reader per input SST until it exits.
+  Provision the process/container file-descriptor limit for all concurrently
+  executing compactions plus the other DataNode work, as well as memory for
+  their readers. Space-amplification merges have no input cap; the ordinary
+  merge rule caps bytes, not table count. File-open failures are logged and
+  retried, so an unchanged FD limit can cause repeated failures. Sequential
+  readers within a sorted run are follow-up work.
+- **Result size.** Query returns all output SST references in one response,
+  including each full min/max key. Keep `targetFileSize` in bytes (default
+  128 MiB), and provision supported merge sizes and PK lengths so the encoded
+  response fits both the DataNode server send limit and its DataCoord client's
+  receive limit (both default to 512 MiB). Smaller target files and longer
+  VARCHAR keys increase metadata size. There is no pagination or result-size
+  guard: an oversized response produces repeated query transport errors,
+  keeps refreshing the worker record's TTL, and retains the coordinator task
+  and disk reservation. Operators must correct the configuration/capacity and
+  retire the stuck attempt; waiting for another query alone does not recover it.
 - **Policy updates on quiet vchannels.** Threshold updates are read on the
   next evaluation; they do not mark all vchannels dirty. A quiet vchannel
   needs a newer manifest notification (for example, the next flush). A GC

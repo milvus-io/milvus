@@ -71,9 +71,9 @@ func newEnv(t *testing.T, cfg Config) *env {
 	e.store = manifest.NewFakeObjectStore()
 	e.store.Now = func() time.Time { return e.now }
 	e.mgr = manifest.New(e.pointers, e.store, testRoot)
-	g, err := New(e.pointers, e.store, testRoot, cfg, reclaimer{e}, func(ctx context.Context, collectionID int64, vchannel string) ([]int64, error) {
+	g, err := New(e.pointers, e.store, testRoot, cfg, reclaimer{e}, func(ctx context.Context, collectionID int64, vchannel string) (OutputRange, error) {
 		if e.inFlight == nil {
-			return nil, nil
+			return OutputRange{}, nil
 		}
 		return e.inFlight(ctx, collectionID, vchannel)
 	}, func(collectionID int64) bool { return e.paused != nil && e.paused(collectionID) })
@@ -174,7 +174,7 @@ func TestSSTSweep(t *testing.T) {
 	e.flush(t, "v", 10, 2, 1)
 	_, err := e.mgr.CommitCompaction(ctx, 1, "v", manifest.Compaction{Inputs: []int64{2, 1}, Outputs: runRefs(3)})
 	require.NoError(t, err)
-	e.inFlight = func(context.Context, int64, string) ([]int64, error) { return []int64{4}, nil }
+	e.inFlight = func(context.Context, int64, string) (OutputRange, error) { return OutputRange{Begin: 4, End: 5}, nil }
 
 	// within the grace window nothing is deleted
 	require.NoError(t, e.gc.RunOnce(ctx))
@@ -321,17 +321,42 @@ func TestCompactionCommittedBetweenReads(t *testing.T) {
 
 	// The compaction wrote its body before the grace window and swaps the
 	// pointer after the GC read the in-flight outputs.
-	e.inFlight = func(context.Context, int64, string) ([]int64, error) {
+	e.inFlight = func(context.Context, int64, string) (OutputRange, error) {
 		e.store.Now = func() time.Time { return t0 }
 		defer func() { e.store.Now = func() time.Time { return e.now } }()
 		_, err := e.mgr.CommitCompaction(ctx, 1, "v", manifest.Compaction{Inputs: []int64{2, 1}, Outputs: runRefs(3)})
 		require.NoError(t, err)
-		return nil, nil
+		return OutputRange{}, nil
 	}
 
 	require.NoError(t, e.gc.RunOnce(ctx))
 	assert.True(t, e.has(e.pointer(t, "v").GetBodyKey()))
 	assert.True(t, e.has(sstKey("v", 3)))
+}
+
+func TestInFlightRangeBoundariesAndSnapshot(t *testing.T) {
+	e := newEnv(t, testConfig)
+	ctx := context.Background()
+	e.create(t, "v")
+	const begin, end int64 = 100, 1 << 60
+	e.upload(t, "v", begin-1, begin, end-1, end)
+	e.now = e.now.Add(3 * time.Hour)
+	current := OutputRange{Begin: begin, End: end}
+	e.inFlight = func(context.Context, int64, string) (OutputRange, error) {
+		snapshot := current
+		// The task ends after the snapshot. This round must keep using the
+		// captured range; the following round may reclaim abandoned outputs.
+		current = OutputRange{}
+		return snapshot, nil
+	}
+	require.NoError(t, e.gc.RunOnce(ctx))
+	require.False(t, e.has(sstKey("v", begin-1)))
+	require.True(t, e.has(sstKey("v", begin)))
+	require.True(t, e.has(sstKey("v", end-1)))
+	require.False(t, e.has(sstKey("v", end)))
+	require.NoError(t, e.gc.RunOnce(ctx))
+	require.False(t, e.has(sstKey("v", begin)))
+	require.False(t, e.has(sstKey("v", end-1)))
 }
 
 func TestUnreadableCurrentBodySkipsVChannel(t *testing.T) {
@@ -569,8 +594,8 @@ func TestInFlightErrorIsUnavailable(t *testing.T) {
 	e.create(t, "v")
 	e.upload(t, "v", 9)
 	e.now = e.now.Add(3 * time.Hour)
-	e.inFlight = func(context.Context, int64, string) ([]int64, error) {
-		return nil, errors.New("task meta unavailable")
+	e.inFlight = func(context.Context, int64, string) (OutputRange, error) {
+		return OutputRange{}, errors.New("task meta unavailable")
 	}
 
 	err := e.gc.runVChannel(context.Background(), 1, "v")
@@ -585,10 +610,10 @@ func TestRunOnceStopsWhenContextDone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	calls := 0
-	e.inFlight = func(context.Context, int64, string) ([]int64, error) {
+	e.inFlight = func(context.Context, int64, string) (OutputRange, error) {
 		calls++
 		cancel()
-		return nil, nil
+		return OutputRange{}, nil
 	}
 
 	require.NoError(t, e.gc.RunOnce(ctx))

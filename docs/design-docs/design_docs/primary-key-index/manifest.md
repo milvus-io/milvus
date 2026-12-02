@@ -248,7 +248,10 @@ This is true only when compaction follows this contract:
 
 `internal/datacoord/pkindex/manifest` holds the only writer. It keeps
 one lock for each vchannel, so it applies the edits of one vchannel one at a
-time. Different vchannels commit at the same time.
+time. Different vchannels commit at the same time. Compaction tries this lock
+without waiting and returns `ErrUnavailable` when busy; its task retries with
+backoff. Flush keeps the blocking acquisition. This prevents a compaction on
+the shared scheduler's polling path from waiting behind slow flush or GC I/O.
 
 ```
 Manager (holds the vchannel lock)
@@ -508,7 +511,9 @@ write. Bodies do not record their parent, so GC cannot tell the winner from the
 loser in that range.
 
 SST files: the live set is the SSTs of all retained bodies plus the in-flight
-compaction outputs. GC selects an SST that is not in the live set and is older
+compaction output ID range. The range is snapshotted before reading the current
+pointer and checked against each scanned SST ID without enumerating reserved
+IDs. GC selects an SST that is in neither the live set nor the range and is older
 than `grace`. If GC cannot read a retained body, it selects no SST of that
 vchannel in that round. It still deletes the bodies outside the retention.
 

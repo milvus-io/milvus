@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -128,7 +129,7 @@ func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
 // its output range when the dispatch succeeds, so a node may upload for a
 // moment before its outputs are listed here; the grace window of the GC
 // covers that moment.
-func (i *Inspector) InFlightOutputs(_ context.Context, collectionID int64, vchannel string) ([]int64, error) {
+func (i *Inspector) InFlightOutputs(_ context.Context, collectionID int64, vchannel string) (gc.OutputRange, error) {
 	return i.table.inFlightOutputs(manifest.Target{CollectionID: collectionID, VChannel: vchannel}), nil
 }
 

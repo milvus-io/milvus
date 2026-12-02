@@ -19,6 +19,7 @@ package compaction
 import (
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 )
 
@@ -73,22 +74,15 @@ func (tb *taskTable) len() int {
 	return len(tb.byID)
 }
 
-// inFlightOutputs returns the IDs of the current output range of the task of
-// target, or nil.
-func (tb *taskTable) inFlightOutputs(target manifest.Target) []int64 {
+// inFlightOutputs snapshots the current output range of the task of target.
+// An absent or not-yet-dispatched task has an empty range.
+func (tb *taskTable) inFlightOutputs(target manifest.Target) gc.OutputRange {
 	tb.mu.RLock()
 	t, ok := tb.byVC[target]
 	tb.mu.RUnlock()
 	if !ok {
-		return nil
+		return gc.OutputRange{}
 	}
 	begin, end := t.outputRange()
-	if end <= begin {
-		return nil
-	}
-	ids := make([]int64, 0, end-begin)
-	for id := begin; id < end; id++ {
-		ids = append(ids, id)
-	}
-	return ids
+	return gc.OutputRange{Begin: begin, End: end}
 }

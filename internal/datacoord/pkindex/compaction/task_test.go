@@ -24,7 +24,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/pkindex"
@@ -71,7 +73,7 @@ func (c *fakeCommitter) CommitCompaction(_ context.Context, _ int64, _ string, c
 	return nil, c.err
 }
 
-func newTestTask(t *testing.T, committer *fakeCommitter, onTerminal func(*Task)) *Task {
+func newTestTask(t *testing.T, committer Committer, onTerminal func(*Task)) *Task {
 	t.Helper()
 	p := plan{
 		target: manifest.Target{CollectionID: 1, VChannel: "v"}, sstBasePath: "base", rule: ruleL0,
@@ -170,6 +172,124 @@ func TestTaskCommitDeadlineBacksOff(t *testing.T) {
 	task.QueryTaskOnWorker(cluster)
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
 	require.Equal(t, commitBackoffInitial, task.commitBackoff)
+}
+
+func TestTaskMissingManifestBodyFails(t *testing.T) {
+	ctx := context.Background()
+	meta, store := manifest.NewFakeMetaStore(), manifest.NewFakeObjectStore()
+	mgr := manifest.New(meta, store, "files")
+	meta.AssignPChannel("p", 1)
+	_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+		AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
+	})
+	require.NoError(t, err)
+	var bodies []string
+	require.NoError(t, store.Walk(ctx, pkindex.ManifestDir("files", 1, "p_1v0")+"/", func(key string, _ time.Time) bool {
+		bodies = append(bodies, key)
+		return true
+	}))
+	require.Len(t, bodies, 1)
+	require.NoError(t, store.MultiRemove(ctx, bodies))
+	// A cold manager forces the commit to reload the now-missing body, as
+	// happens after cache invalidation. Its error carries both category marks.
+	mgr = manifest.New(meta, store, "files")
+	target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+	_, err = mgr.Current(ctx, target)
+	require.True(t, errors.Is(err, pkindex.ErrCorrupted))
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	tbl := newTaskTable()
+	ended := false
+	task := newTestTask(t, mgr, func(tk *Task) {
+		ended = true
+		tbl.remove(tk.taskID)
+	})
+	task.target = target
+	require.True(t, tbl.add(task))
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+	finishWith(t, task, cluster, []*pkindexpb.SSTRef{ref(1000, 7, 1)})
+	require.Equal(t, taskcommon.Failed, task.GetTaskState())
+	require.True(t, ended)
+	require.Zero(t, tbl.len())
+	require.Zero(t, task.commitBackoff)
+}
+
+type blockingManifestStore struct {
+	*manifest.FakeObjectStore
+	beforeWrite func()
+}
+
+func (s *blockingManifestStore) Write(ctx context.Context, key string, body []byte) error {
+	if s.beforeWrite != nil {
+		s.beforeWrite()
+	}
+	return s.FakeObjectStore.Write(ctx, key, body)
+}
+
+func TestTaskBusyManifestBacksOffThenCommits(t *testing.T) {
+	ctx := context.Background()
+	meta := manifest.NewFakeMetaStore()
+	store := &blockingManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
+	mgr := manifest.New(meta, store, "files")
+	meta.AssignPChannel("p", 1)
+	_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+		AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
+	})
+	require.NoError(t, err)
+	ended := false
+	task := newTestTask(t, mgr, func(*Task) { ended = true })
+	task.target = manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+	clock := time.Unix(1000, 0)
+	task.now = func() time.Time { return clock }
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+	outputs := []*pkindexpb.SSTRef{ref(1000, 7, 1)}
+	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
+		&pkindexpb.CompactionResult{Outputs: outputs}, taskcommon.Finished, "", nil).Twice()
+
+	started, release := make(chan struct{}), make(chan struct{})
+	store.beforeWrite = func() { close(started); <-release }
+	flushDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+			CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+			AddSsts: []*pkindexpb.SSTRef{ref(10, 0, 100)},
+		})
+		flushDone <- err
+	}()
+	// Release the blocked flush on every test exit, including an assertion
+	// failure. The channel also synchronizes clearing its hook below.
+	func() {
+		defer func() {
+			close(release)
+			require.NoError(t, <-flushDone)
+		}()
+		<-started
+		queried := make(chan struct{})
+		go func() { task.QueryTaskOnWorker(cluster); close(queried) }()
+		select {
+		case <-queried:
+		case <-time.After(time.Second):
+			t.Fatal("finished worker polling blocked behind the flush")
+		}
+		require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+		require.Equal(t, commitBackoffInitial, task.commitBackoff)
+		require.False(t, ended)
+	}()
+	store.beforeWrite = nil
+	clock = clock.Add(commitBackoffInitial)
+	task.QueryTaskOnWorker(cluster)
+	require.Equal(t, taskcommon.Finished, task.GetTaskState())
+	require.True(t, ended)
+	current, err := mgr.Current(ctx, task.target)
+	require.NoError(t, err)
+	require.Len(t, current.GetSsts(), 2)
+	require.EqualValues(t, 10, current.GetSsts()[0].GetId(), "concurrent flush is preserved")
+	require.True(t, proto.Equal(outputs[0], current.GetSsts()[1]))
 }
 
 func finishWith(t *testing.T, task *Task, cluster *session.MockCluster, outputs []*pkindexpb.SSTRef) {
@@ -364,12 +484,19 @@ func TestTaskTableOneTaskPerVChannel(t *testing.T) {
 	require.False(t, tbl.add(b))
 	require.True(t, tbl.has(a.target))
 	require.Equal(t, 1, tbl.len())
-	require.Nil(t, tbl.inFlightOutputs(a.target)) // not dispatched yet
+	require.Equal(t, gc.OutputRange{}, tbl.inFlightOutputs(a.target)) // not dispatched yet
 	a.setOutputRange(1000, 1003)
-	require.Equal(t, []int64{1000, 1001, 1002}, tbl.inFlightOutputs(a.target))
+	require.Equal(t, gc.OutputRange{Begin: 1000, End: 1003}, tbl.inFlightOutputs(a.target))
+	// Even a huge reservation stays compact; an earlier GC snapshot is not
+	// changed by replacement of the attempt's range.
+	a.setOutputRange(2000, 1<<60)
+	snapshot := tbl.inFlightOutputs(a.target)
+	require.Equal(t, gc.OutputRange{Begin: 2000, End: 1 << 60}, snapshot)
+	a.setOutputRange(1<<60, 1<<60+10)
+	require.Equal(t, gc.OutputRange{Begin: 2000, End: 1 << 60}, snapshot)
 	tbl.remove(a.taskID)
 	require.False(t, tbl.has(a.target))
-	require.Nil(t, tbl.inFlightOutputs(a.target))
+	require.Equal(t, gc.OutputRange{}, tbl.inFlightOutputs(a.target))
 	require.Zero(t, tbl.len())
 	tbl.remove(a.taskID) // idempotent
 }

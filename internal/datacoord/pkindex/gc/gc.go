@@ -73,11 +73,18 @@ type Reclaimer interface {
 // the GC is never paused.
 type Paused func(collectionID int64) bool
 
-// InFlightOutputs returns the SST IDs that running compactions of a vchannel
-// may still commit. It must list an output from before its upload until its
-// commit takes effect or its task is abandoned for good. A nil function means
-// that no compaction runs.
-type InFlightOutputs func(ctx context.Context, collectionID int64, vchannel string) ([]int64, error)
+// OutputRange is a half-open range of reserved SST IDs. Its zero value is empty.
+// Each vchannel has at most one in-flight compaction attempt.
+type OutputRange struct {
+	Begin int64
+	End   int64
+}
+
+// InFlightOutputs snapshots the ID range of the current compaction attempt of
+// a vchannel. An empty range or nil function means no registered outputs.
+// GC reads it before the pointer; the reclaimed-ID fence protects against a
+// commit of outputs missed by this snapshot, including a later registration.
+type InFlightOutputs func(ctx context.Context, collectionID int64, vchannel string) (OutputRange, error)
 
 // GC deletes, for each vchannel that has a manifest pointer, the manifest
 // bodies outside the retention and the SSTs that no retained body references.
@@ -189,13 +196,12 @@ func (g *GC) RunOnce(ctx context.Context) error {
 // that succeeds.
 func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel string) error {
 	live := map[int64]struct{}{}
+	var outputs OutputRange
 	if g.inFlight != nil {
-		outputs, err := g.inFlight(ctx, collectionID, vchannel)
+		var err error
+		outputs, err = g.inFlight(ctx, collectionID, vchannel)
 		if err != nil {
 			return markUnavailable(err, "read in-flight compaction outputs of %s", vchannel)
-		}
-		for _, id := range outputs {
-			live[id] = struct{}{}
 		}
 	}
 	cur, curKey, pointer, err := g.current(ctx, collectionID, vchannel)
@@ -235,7 +241,7 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 		return markUnavailable(err, "walk manifest bodies of %s", vchannel)
 	}
 
-	ssts, err := g.selectSSTs(ctx, collectionID, vchannel, cur, pointer, kept, live, now)
+	ssts, err := g.selectSSTs(ctx, collectionID, vchannel, cur, pointer, kept, live, outputs, now)
 	if err != nil {
 		return err
 	}
@@ -263,11 +269,11 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 
 // selectSSTs returns the keys of the SSTs of a vchannel that GC can delete:
 // SSTs older than Grace that no retained body references and that are not in
-// live. Before it returns them, it raises the reclaimed SST ID of pointer to
-// the highest of their IDs. It returns no key when a retained body cannot be
-// read or the raise fails; the next round tries again.
+// live or the snapshotted output range. Before it returns them, it raises the
+// reclaimed SST ID of pointer to the highest of their IDs. It returns no key
+// when a retained body cannot be read or the raise fails; the next round tries again.
 func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string, cur *pkindexpb.Manifest,
-	pointer string, kept []string, live map[int64]struct{}, now time.Time,
+	pointer string, kept []string, live map[int64]struct{}, outputs OutputRange, now time.Time,
 ) ([]string, error) {
 	addSSTs(live, cur)
 	if err := g.addRetainedSSTs(ctx, live, kept); err != nil {
@@ -282,6 +288,11 @@ func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string
 	err := g.store.Walk(ctx, base+"/", func(key string, mod time.Time) bool {
 		id, ok := pkindex.ParseSSTKey(base, key)
 		if !ok {
+			return true
+		}
+		// Check only IDs of objects that exist; enumerating the reserved range
+		// can allocate far more memory than the actual output metadata needs.
+		if outputs.Begin <= id && id < outputs.End {
 			return true
 		}
 		if _, ok := live[id]; !ok && now.Sub(mod) > g.cfg.Grace {

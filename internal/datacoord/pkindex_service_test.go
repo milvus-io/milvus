@@ -257,5 +257,5 @@ func TestInitPKIndexWiresCompaction(t *testing.T) {
 	// the inspector has launched no task yet
 	ids, err := s.pkindexCompaction.InFlightOutputs(ctx, 1, vchannel)
 	require.NoError(t, err)
-	assert.Nil(t, ids)
+	assert.Zero(t, ids)
 }
