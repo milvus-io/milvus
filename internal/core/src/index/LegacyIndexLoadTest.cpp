@@ -34,6 +34,8 @@
 #include "common/OpContext.h"
 #include "common/Slice.h"
 #include "folly/ScopeGuard.h"
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/InlineExecutor.h>
 #include "index/IndexTypeAdapter.h"
 #include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/scalar/bitmap/BitmapIndexReader.h"
@@ -44,6 +46,7 @@
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorMemBuilder.h"
 #include "index/vector/VectorDiskLoader.h"
+#include "index/vector/VectorIndexValidDataUtils.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
 #include "index/Meta.h"
 #include "index/contracts/build/VectorBuildInput.h"
@@ -96,6 +99,20 @@ class LegacyTestFileSystem final : public arrow::fs::SubTreeFileSystem {
     std::atomic<size_t> opens{0};
 };
 
+// Opaque native bytes let estimation prove it never opens the main index.
+class ValidityEstimateArtifact final : public storage::Artifact {
+ public:
+    void
+    Serialize(storage::FileSink& sink) const override {
+        sink.WriteRawEntry("engine", arrow::Buffer::FromString("opaque"));
+        std::array<uint8_t, sizeof(uint64_t) + 1> validity{};
+        const uint64_t rows = 8;
+        std::memcpy(validity.data(), &rows, sizeof(rows));
+        validity.back() = 0x05;
+        sink.WriteEntry(VALID_DATA_KEY, validity.data(), validity.size());
+    }
+};
+
 class LegacyIndexLoadTest : public ::testing::Test {
  protected:
     void
@@ -105,10 +122,13 @@ class LegacyIndexLoadTest : public ::testing::Test {
         old_slots_ = admission.CapacitySlots();
         admission.SetCapacitySlots(4);
         old_slice_ = FILE_SLICE_SIZE.exchange(256);
-        storage::StorageConfig config;
-        config.storage_type = "local";
-        config.root_path = (root_.get() / "objects").string() + "/";
-        std::filesystem::create_directories(config.root_path);
+        auto config = std::make_shared<milvus_storage::api::Properties>();
+        (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*config)[PROPERTY_FS_ROOT_PATH] =
+            std::string((root_.get() / "objects").string() + "/");
+        std::filesystem::create_directories(
+            milvus::storage::GetStorageProperty<std::string>(
+                config, PROPERTY_FS_ROOT_PATH));
         context_ =
             storage::FileManagerContext({1, 2, 3, 100},
                                         {3,
@@ -388,6 +408,69 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
     std::atomic<size_t> size_calls{0};
     std::function<void(const std::string&)> after_read;
 };
+
+TEST_F(LegacyIndexLoadTest, SyncTransportAwaitYieldsAndDrainsCancellation) {
+    FILE_SLICE_SIZE.store(1024 * 1024);
+    context_.use_async_load = false;
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    storage::V1DiskSink sink(context_);
+    const std::vector<uint8_t> payload(64 * 1024, 17);
+    sink.WriteEntry("payload", payload.data(), payload.size());
+    const auto stats = sink.Finish();
+    ASSERT_EQ(stats.Files().size(), 1);
+    auto source = Run(storage::V1RemoteSource::OpenAsync(
+        context_,
+        {stats.Files()[0].file_name},
+        {},
+        storage::ArtifactStorageNamespace::Index,
+        storage::V1SourceLayout::MemoryEntries,
+        false));
+    folly::CPUThreadPoolExecutor caller(1);
+    for (const bool cancel_read : {false, true}) {
+        SCOPED_TRACE(cancel_read);
+        folly::CancellationSource cancel;
+        std::promise<void> entered, release;
+        auto released = release.get_future().share();
+        manager->after_read = [&](const std::string&) {
+            entered.set_value();
+            released.wait();
+        };
+        auto load = std::async(std::launch::async, [&] {
+            return folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(),
+                folly::coro::co_withExecutor(
+                    &caller, source->ReadEntryAsync("payload", false))));
+        });
+        bool resumed = false;
+        auto cleanup = folly::makeGuard([&] {
+            cancel.requestCancellation();
+            if (!resumed)
+                release.set_value();
+            if (load.valid())
+                load.wait();
+            manager->after_read = {};
+        });
+        ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        auto marker =
+            folly::via(&caller, [] {}).via(&folly::InlineExecutor::instance());
+        EXPECT_TRUE(marker.wait(std::chrono::seconds(2)).isReady());
+        if (cancel_read)
+            cancel.requestCancellation();
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(30)),
+                  std::future_status::timeout);
+        release.set_value();
+        resumed = true;
+        if (cancel_read) {
+            ExpectError(FollyCancel, [&] { load.get(); });
+        } else {
+            EXPECT_EQ(load.get(), payload);
+        }
+    }
+    sink.ReleaseLocalStaging();
+}
 
 TEST_F(LegacyIndexLoadTest, SyncUnslicedReadDownloadsOnceWithoutRemoteProbes) {
     FILE_SLICE_SIZE.store(1024 * 1024);
@@ -2118,6 +2201,63 @@ TEST_F(LegacyIndexLoadTest,
             EXPECT_FALSE(file->DirectReadCalls().empty());
         }
     }
+}
+
+TEST_F(LegacyIndexLoadTest, DiskValidityEstimateDoesNotInspectNativeMetadata) {
+    Persist(ValidityEstimateArtifact{});
+    auto adapted = AdaptIndexType({
+        .index_type = "DISKANN",
+        .field_type = DataType::VECTOR_FLOAT,
+        .element_type = DataType::NONE,
+        .index_engine_version =
+            knowhere::Version::GetMaximumVersion().VersionNumber(),
+        .params = {{METRIC_TYPE, "L2"},
+                   {DIM_KEY, 4},
+                   {INDEX_NUM_ROWS_KEY, 8},
+                   {"nullable", true},
+                   {DISK_ANN_LOAD_THREAD_NUM, 1}},
+    });
+    auto options = Options(adapted.params, false);
+    auto source = Run(storage::V1RemoteSource::OpenAsync(
+        context_,
+        paths_,
+        options,
+        storage::ArtifactStorageNamespace::Index,
+        storage::V1SourceLayout::DiskFiles));
+    auto handle = source->OpenDiskEngineFiles(
+        storage::DiskEngineFileMode::LocalFiles, {"engine"});
+    KnowhereEngine engine(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        "DISKANN",
+        "L2",
+        knowhere::Version::GetMaximumVersion().VersionNumber(),
+        handle,
+        knowhere::Pack(handle->Manager()),
+        true);
+    if (!engine.native_index.LoadIndexWithStream()) {
+        // Materialized backends still inspect every engine envelope.
+        EXPECT_EQ(VectorDiskLoader::AsyncEntryNames(*source, options),
+                  source->EntryNames());
+        return;
+    }
+    for (const auto& [path, file] : fs_->files) file->ResetCounters();
+    EXPECT_TRUE(VectorDiskLoader::AsyncEntryNames(*source, options).empty());
+    const auto estimated =
+        Run(LegacyVectorFileLoadResourceAsync({}, true, options, *source));
+    for (const auto& [path, file] : fs_->files) {
+        EXPECT_TRUE(file->DirectReadCalls().empty());
+        EXPECT_FALSE(file->WaitForSizeCall(std::chrono::milliseconds(1)));
+    }
+    // Without a row count, retain ordinary sidecar inspection. The estimate
+    // with known rows must cover that fixture's actual legacy buffers.
+    options.params.erase(INDEX_NUM_ROWS_KEY);
+    EXPECT_EQ(VectorDiskLoader::AsyncEntryNames(*source, options),
+              (std::vector<std::string>{VALID_DATA_KEY}));
+    const auto inspected =
+        Run(LegacyVectorFileLoadResourceAsync({}, true, options, *source));
+    EXPECT_GE(estimated.max_memory_cost, inspected.max_memory_cost);
+    EXPECT_GT(estimated.max_memory_cost, estimated.final_memory_cost);
 }
 
 TEST_F(LegacyIndexLoadTest, SliceMetadataCorruptionStopsBeforeEngineReads) {

@@ -20,15 +20,19 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -38,10 +42,13 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -200,12 +207,12 @@ func (s *SyncTaskSuite) getSuiteSyncTask(pack *SyncPack) *SyncTask {
 
 func (s *SyncTaskSuite) createSegment(storageVersion int64) *metacache.SegmentInfo {
 	bfs := pkoracle.NewBloomFilterSet()
-	fd, err := storage.NewFieldData(schemapb.DataType_Int64, &schemapb.FieldSchema{
+	fd, err := storage.NewFieldDataBuilder(schemapb.DataType_Int64, &schemapb.FieldSchema{
 		FieldID:      101,
 		Name:         "ID",
 		IsPrimaryKey: true,
 		DataType:     schemapb.DataType_Int64,
-	}, 16)
+	}).WithCapacity(16).Build()
 	s.Require().NoError(err)
 
 	ids := []int64{1, 2, 3, 4, 5, 6, 7}
@@ -243,6 +250,139 @@ func (s *SyncTaskSuite) TestRunNormalWithStorageV2() {
 
 func (s *SyncTaskSuite) TestRunNormalWithStorageV3() {
 	s.runTestRunNormal(storage.StorageV3)
+}
+
+type emptyUnsafeKeyCipher struct {
+	hook.Cipher
+	calls int
+	key   []byte
+}
+
+func (c *emptyUnsafeKeyCipher) GetUnsafeKey(ezID, collectionID int64) []byte {
+	c.calls++
+	if c.calls == 1 {
+		return nil
+	}
+	return c.key
+}
+
+func (s *SyncTaskSuite) TestEncryptedWriteRejectsMissingUnsafeKey() {
+	for _, tc := range []struct {
+		name           string
+		storageVersion int64
+	}{
+		{name: "StorageV2", storageVersion: storage.StorageV2},
+		{name: "StorageV3", storageVersion: storage.StorageV3},
+	} {
+		s.Run(tc.name, func() {
+			s.metacache.ExpectedCalls = nil
+			s.metacache.EXPECT().Collection().Return(s.collectionID).Maybe()
+			seg := s.createSegment(tc.storageVersion)
+			s.metacache.EXPECT().GetSegmentByID(s.segmentID).Return(seg, true)
+			s.metacache.EXPECT().GetSegmentsBy(mock.Anything, mock.Anything, mock.Anything).Return([]*metacache.SegmentInfo{seg}).Maybe()
+			s.metacache.EXPECT().UpdateSegments(mock.Anything, mock.Anything).Return().Maybe()
+
+			origSchema := s.schema
+			s.schema = &schemapb.CollectionSchema{
+				Name:       origSchema.GetName(),
+				Fields:     origSchema.GetFields(),
+				Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+			}
+			s.metacache.EXPECT().GetSchema(mock.Anything).Return(s.schema).Maybe()
+			defer func() { s.schema = origSchema }()
+
+			s.Run("missing_cipher_plugin", func() {
+				s.T().Cleanup(hookutil.SetTestCipher(nil))
+				pack := new(SyncPack).WithInsertData([]*storage.InsertData{s.getInsertBuffer()})
+				task := s.getSuiteSyncTask(pack).WithWriteRetryOptions(retry.AttemptAlways())
+				err := task.Run(context.Background())
+				s.ErrorIs(err, merr.ErrServiceUnavailable)
+			})
+
+			s.Run("empty_unsafe_key_retries_under_policy", func() {
+				cipher := &emptyUnsafeKeyCipher{}
+				s.T().Cleanup(hookutil.SetTestCipher(cipher))
+
+				pack := new(SyncPack).WithInsertData([]*storage.InsertData{s.getInsertBuffer()})
+				task := s.getSuiteSyncTask(pack).WithWriteRetryOptions(retry.Attempts(2), retry.Sleep(0))
+				err := task.Run(context.Background())
+				s.ErrorIs(err, merr.ErrServiceUnavailable)
+				s.Equal(2, cipher.calls)
+			})
+		})
+	}
+}
+
+func (s *SyncTaskSuite) TestImportWriterUsesTaskKeyset() {
+	seg := s.createSegment(storage.StorageV2)
+	s.metacache.EXPECT().GetSegmentByID(s.segmentID).Return(seg, true).Maybe()
+	task := s.getSuiteSyncTask(new(SyncPack).WithInsertData([]*storage.InsertData{s.getInsertBuffer()}))
+	target := &indexcgopb.StoragePluginContext{EncryptionZoneId: 17, CollectionId: s.collectionID, EncryptionKey: "bmV3"}
+	task.pack.WithPluginContext(target)
+	task.WithWriteRetryOptions(retry.Attempts(3))
+	var got *indexcgopb.StoragePluginContext
+	var attempts int
+	open := mockey.Mock(packed.NewPackedWriter).To(func(_ []string, _ *arrow.Schema, _, _ int64,
+		_ []storagecommon.ColumnGroup, _ *indexpb.StorageConfig, key *indexcgopb.StoragePluginContext,
+	) (*packed.PackedWriter, error) {
+		attempts++
+		got = key
+		return nil, merr.ErrSegcoreUnsupported
+	}).Build()
+	defer open.UnPatch()
+
+	s.Require().ErrorIs(task.Run(context.Background()), merr.ErrSegcoreUnsupported)
+	s.Require().Equal(1, attempts)
+	s.Require().Same(target, got)
+}
+
+func (s *SyncTaskSuite) TestBulkPackWriterRetriesTransientKeyLookup() {
+	schema := &schemapb.CollectionSchema{
+		Name: s.schema.GetName(), Fields: s.schema.GetFields(),
+		Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+	}
+	colGroups := storagecommon.SplitColumns(schema.GetFields(), map[int64]storagecommon.ColumnStats{}, storagecommon.NewSelectedDataTypePolicy())
+	retryOpts := []retry.Option{retry.Attempts(3), retry.Sleep(time.Millisecond), retry.MaxSleepTime(time.Millisecond)}
+	wantCtx := &indexcgopb.StoragePluginContext{EncryptionZoneId: 17, CollectionId: s.collectionID, EncryptionKey: "bmV3"}
+
+	for _, isV3 := range []bool{false, true} {
+		s.Run(lo.Ternary(isV3, "V3", "V2"), func() {
+			cipher := &emptyUnsafeKeyCipher{key: []byte("new")}
+			s.T().Cleanup(hookutil.SetTestCipher(cipher))
+			pack := new(SyncPack).WithCollectionID(s.collectionID).WithPartitionID(s.partitionID).
+				WithSegmentID(s.segmentID).WithChannelName(s.channelName).WithInsertData([]*storage.InsertData{s.getInsertBuffer()})
+			root := s.T().TempDir()
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+			var opened int
+			var err error
+			if !isV3 {
+				openMock := mockey.Mock(packed.NewPackedWriter).To(func(_ []string, _ *arrow.Schema, _, _ int64,
+					_ []storagecommon.ColumnGroup, _ *indexpb.StorageConfig, key *indexcgopb.StoragePluginContext,
+				) (*packed.PackedWriter, error) {
+					opened++
+					s.Require().Equal(wantCtx, key)
+					return nil, retry.Unrecoverable(merr.ErrSegcoreUnsupported)
+				}).Build()
+				defer openMock.UnPatch()
+				_, _, err = NewBulkPackWriterV2(s.metacache, schema, s.chunkManager, s.allocator, packed.DefaultWriteBufferSize, 0, cfg, colGroups, retryOpts...).writeInserts(context.Background(), pack)
+			} else {
+				openMock := mockey.Mock(packed.NewFFIPackedWriter).To(func(_ string, _ *arrow.Schema,
+					_ []storagecommon.ColumnGroup, _ *indexpb.StorageConfig, key *indexcgopb.StoragePluginContext, _ ...map[string]string,
+				) (*packed.FFIPackedWriter, error) {
+					opened++
+					s.Require().Equal(wantCtx, key)
+					return nil, merr.ErrSegcoreUnsupported
+				}).Build()
+				defer openMock.UnPatch()
+				basePath := path.Join(root, "insert_log/1/2/3")
+				_, _, _, err = NewBulkPackWriterV3(s.metacache, schema, s.chunkManager, s.allocator, packed.DefaultWriteBufferSize, 0, cfg, colGroups,
+					packed.MarshalManifestPath(basePath, packed.ManifestEarliest), retryOpts...).writeInserts(context.Background(), pack, basePath)
+			}
+			s.Require().ErrorIs(err, merr.ErrSegcoreUnsupported)
+			s.Require().Equal(2, cipher.calls)
+			s.Require().Equal(1, opened)
+		})
+	}
 }
 
 func (s *SyncTaskSuite) runTestRunNormal(storageVersion int64) {

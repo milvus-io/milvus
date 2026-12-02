@@ -209,6 +209,9 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 			mlog.String("bodyKey", curKey), mlog.String("sstBasePath", cur.GetSstBasePath()))
 		return nil
 	}
+	// Seed quiet vchannels after a DataCoord restart, even without new flushes.
+	// Notify before the object-store walk so a later scan or deletion failure
+	// cannot prevent compaction from being triggered.
 	if g.observer != nil {
 		g.observer.ManifestChanged(ctx, cur)
 	}

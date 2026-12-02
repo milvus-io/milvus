@@ -15,15 +15,18 @@
 package packed
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"strconv"
 	"strings"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // compoundStatsLogIdx is the log index that identifies compound stats format.
@@ -38,6 +41,7 @@ type StatsResolver struct {
 	// Manifest-based (V3)
 	manifestPath  string
 	storageConfig *indexpb.StorageConfig
+	talonStage    uint32
 
 	// Legacy (V2)
 	statslogs     []*datapb.FieldBinlog
@@ -49,6 +53,7 @@ type StatsResolver struct {
 	manifestStats  map[string]ManifestStat
 	manifestLoaded bool
 	manifestErr    error
+	manifestOrigin ManifestReadOrigin
 }
 
 // NewStatsResolver creates a StatsResolver. Pass a non-empty manifestPath
@@ -62,15 +67,32 @@ func NewStatsResolver(manifestPath string, storageConfig *indexpb.StorageConfig)
 
 // NewStatsResolverFromLoadInfo creates a fully-populated StatsResolver from a
 // SegmentLoadInfo. This is the preferred constructor for QueryNode call sites.
+// The Talon stage applies only to the manifest lookup, not the returned stats files.
 func NewStatsResolverFromLoadInfo(loadInfo *querypb.SegmentLoadInfo) *StatsResolver {
 	return &StatsResolver{
 		manifestPath:  loadInfo.GetManifestPath(),
 		storageConfig: CreateStorageConfig(),
+		talonStage:    common.TalonStageManifest,
 		statslogs:     loadInfo.GetStatslogs(),
 		bm25Logs:      loadInfo.GetBm25Logs(),
 		textStatsLogs: loadInfo.GetTextStatsLogs(),
 		jsonKeyStats:  loadInfo.GetJsonKeyStatsLogs(),
 	}
+}
+
+// WithLoadManifest reuses the stats decoded for this load operation.
+func (r *StatsResolver) WithLoadManifest(ctx context.Context) *StatsResolver {
+	return r.WithManifest(LoadManifestFromContext(ctx, r.manifestPath))
+}
+
+// WithManifest uses the provided revision if it matches the load info.
+func (r *StatsResolver) WithManifest(manifest *LoadManifest) *StatsResolver {
+	if manifest.Matches(r.manifestPath) {
+		r.manifestStats = manifest.stats
+		r.manifestErr = nil
+		r.manifestLoaded = true
+	}
+	return r
 }
 
 // NewStatsResolverFromSegmentInfo creates a fully-populated StatsResolver from a
@@ -88,6 +110,11 @@ func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
 
 func (r *StatsResolver) WithStatslogs(s []*datapb.FieldBinlog) *StatsResolver {
 	r.statslogs = s
+	return r
+}
+
+func (r *StatsResolver) WithManifestReadOrigin(origin ManifestReadOrigin) *StatsResolver {
+	r.manifestOrigin = origin
 	return r
 }
 
@@ -394,7 +421,9 @@ func (r *StatsResolver) loadManifest() error {
 	}
 	r.manifestLoaded = true
 
-	stats, err := GetManifestStats(r.manifestPath, r.storageConfig)
+	statsTimer := manifestStats.Begin()
+	stats, err := getManifestStats(r.manifestPath, r.storageConfig, r.manifestOrigin, r.talonStage)
+	statsTimer.End(err)
 	if err != nil {
 		r.manifestErr = merr.Wrap(err, "failed to get manifest stats")
 		return r.manifestErr
@@ -459,3 +488,5 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 	}
 	return result
 }
+
+var manifestStats = stage.New("storage", "manifest", "extract_stats_total")

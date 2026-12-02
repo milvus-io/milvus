@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,6 +58,10 @@ class SealedIndexLoader {
     Caps() const noexcept {
         return caps_;
     }
+    bool
+    IsSkipped() const noexcept {
+        return skipped_incompatible_nested_;
+    }
 
     cachinglayer::LoadingResourceUsage
     EstimatedResources() const;
@@ -88,7 +91,6 @@ class SealedIndexLoader {
         std::string mmap_dir_path;
         DataType field_type;
         DataType element_type;
-        std::map<std::string, std::string> index_params;
         int64_t index_size;
         int64_t index_engine_version;
         std::string index_id;
@@ -114,6 +116,7 @@ class SealedIndexLoader {
     // Consumed by the first index creation attempt.
     std::shared_ptr<storage::V1RemoteSource> prepared_legacy_source_;
     bool lazy_load_{false};
+    bool skipped_incompatible_nested_{false};
     milvus::cachinglayer::Meta meta_;
 };
 }  // namespace milvus::segcore

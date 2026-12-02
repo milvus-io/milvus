@@ -63,15 +63,15 @@ type Committer interface {
 // not block.
 type Task struct {
 	plan
-	ctx        context.Context
-	taskID     int64
-	runID      int64
-	cfg        Config
-	alloc      IDAllocator
-	committer  Committer
-	onTerminal func(*Task)
-	now        func() time.Time
-	times      *taskcommon.Times
+	ctx         context.Context
+	taskID      int64
+	sortedRunID int64
+	cfg         Config
+	alloc       IDAllocator
+	committer   Committer
+	onTerminal  func(*Task)
+	now         func() time.Time
+	times       *taskcommon.Times
 
 	mu        sync.Mutex
 	state     taskcommon.State
@@ -90,9 +90,9 @@ type Task struct {
 
 // newTask returns a task in Init with no node. See Task for the rules of
 // onTerminal.
-func newTask(ctx context.Context, p plan, taskID, runID int64, cfg Config, alloc IDAllocator, committer Committer, onTerminal func(*Task)) *Task {
+func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, onTerminal func(*Task)) *Task {
 	return &Task{
-		plan: p, ctx: ctx, taskID: taskID, runID: runID, cfg: cfg, alloc: alloc, committer: committer,
+		plan: p, ctx: ctx, taskID: taskID, sortedRunID: sortedRunID, cfg: cfg, alloc: alloc, committer: committer,
 		onTerminal: onTerminal, now: time.Now, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
 	}
 }
@@ -149,7 +149,7 @@ func (t *Task) logFields(fields ...mlog.Field) []mlog.Field {
 // failure leaves the task in Init and the scheduler tries again later. A
 // retry never reuses an ID range: the node of an earlier attempt may still
 // write objects under the old IDs.
-func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	n := outputIDCount(t.inputBytes, t.cfg.TargetFileSize)
 	begin, end, err := t.alloc.AllocN(n)
 	if err != nil {
@@ -158,10 +158,10 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
 	}
 	req := &pkindexpb.CompactionRequest{
 		TaskId: t.taskID, CollectionId: t.target.CollectionID, Vchannel: t.target.VChannel, SstBasePath: t.sstBasePath,
-		Inputs: t.inputs, RunId: t.runID, OutputIdBegin: begin, OutputIdEnd: end,
+		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
 	}
-	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot); err != nil {
+	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot, resource); err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot be created on the node", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
 	}
@@ -246,7 +246,7 @@ func (t *Task) reset(cluster session.Cluster) {
 func (t *Task) stale(outputs []*pkindexpb.SSTRef) bool {
 	begin, end := t.outputRange()
 	for _, o := range outputs {
-		if o.GetRunId() != t.runID || o.GetId() < begin || o.GetId() >= end {
+		if o.GetSortedRunId() != t.sortedRunID || o.GetId() < begin || o.GetId() >= end {
 			return true
 		}
 	}

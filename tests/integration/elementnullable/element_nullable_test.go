@@ -243,11 +243,9 @@ func (s *ElementNullableSuite) TestSchemaRejections() {
 		name, want string
 		change     func(*schemapb.CollectionSchema)
 	}{
-		{"top_level_nullable_element", "element_nullable is only supported", func(schema *schemapb.CollectionSchema) {
+		{"non_array_nullable_element", "element_nullable", func(schema *schemapb.CollectionSchema) {
 			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-				FieldID: 110, Name: "bad_array",
-				DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
-				ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{kv(common.MaxCapacityKey, "8")},
+				FieldID: 110, Name: "bad_scalar", DataType: schemapb.DataType_Int64, ElementNullable: true,
 			})
 		}},
 		{"top_level_nested", "nested array can only be in a struct array field", func(schema *schemapb.CollectionSchema) {
@@ -325,8 +323,8 @@ func (s *ElementNullableSuite) TestInsertValidationAndImport() {
 	}
 
 	// Binlog (backup) imports cannot fill element-nullable or nested Array
-	// sub-fields, and NumPy files cannot carry struct data: a file named after
-	// the struct is rejected before the job is created.
+	// sub-fields. A NumPy file named after the struct is rejected by the
+	// importer before it reads the file, so the job fails with that message.
 	resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		CollectionName: name, PartitionName: "_default",
 		Files:   []*internalpb.ImportFile{{Paths: []string{"backup/insert_log/", "backup/delta_log/"}}},
@@ -341,10 +339,9 @@ func (s *ElementNullableSuite) TestInsertValidationAndImport() {
 		CollectionName: name,
 		Files:          []*internalpb.ImportFile{{Paths: []string{"numpy/pk.npy", "numpy/embedding.npy", "numpy/" + structName + ".npy"}}},
 	})
-	s.Require().NoError(err)
-	err = merr.Error(resp.GetStatus())
-	s.Require().ErrorIs(err, merr.ErrImportFailed)
-	s.Contains(err.Error(), "numpy import does not support struct data: file 'numpy/"+structName+".npy' names struct field '"+structName+"'")
+	s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err))
+	s.Contains(s.waitImportFailed(ctx, resp.GetJobID()),
+		"numpy import does not support struct data: file 'numpy/"+structName+".npy' names struct field '"+structName+"'")
 
 	// A JSON import of the rows of insertFields reads back like the insert.
 	s.importJSON(ctx, name, importRows())
@@ -366,6 +363,25 @@ func importRows() []map[string]any {
 		},
 		{"pk": 2, "score": 20, "legacy": []int64{}, "embedding": vector(2), structName: []map[string]any{}},
 		{"pk": 3, "score": 30, "legacy": []int64{3}, "embedding": vector(3), structName: nil},
+	}
+}
+
+// waitImportFailed returns the reason of a job that must end in Failed.
+func (s *ElementNullableSuite) waitImportFailed(ctx context.Context, jobID string) string {
+	for {
+		progress, err := s.Cluster.ProxyClient.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{JobID: jobID})
+		s.Require().NoError(merr.CheckRPCCall(progress.GetStatus(), err))
+		switch progress.GetState() {
+		case internalpb.ImportJobState_Failed:
+			return progress.GetReason()
+		case internalpb.ImportJobState_Completed:
+			s.FailNow("import completed, want a failure", progress.GetReason())
+		}
+		select {
+		case <-ctx.Done():
+			s.FailNow("import did not fail before the deadline")
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -967,4 +983,44 @@ func (s *ElementNullableSuite) TestPathReplaceNestedArraySubField() {
 	})
 	s.Require().ErrorContains(merr.CheckRPCCall(result, err), "must contain exactly one element")
 	assertElementPath()
+}
+
+func (s *ElementNullableSuite) TestTopLevelArrayPathReplace() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	name := "nullable_array_" + funcutil.RandomString(8)
+	schema := collectionSchema(name)
+	schema.Fields[2].Nullable = true
+	schema.Fields[2].ElementNullable = true
+	s.Require().NoError(merr.Error(s.create(ctx, schema)))
+	s.indexAndLoad(ctx, name)
+	fields := insertFields()
+	fields[2] = scalarField("legacy", 102, longRow([]int64{7, 9}, false, true, true), longRow(nil))
+	typeutil.SetFieldDataValidData(fields[2], []bool{true, true, false})
+	s.Require().NoError(s.insert(ctx, name, fields))
+	replace := func(pk int64, path string, value *schemapb.ScalarField) error {
+		operand := scalarField("legacy", 102, value)
+		pkField := insertFields()[0]
+		pkField.GetScalars().GetLongData().Data = []int64{pk}
+		result, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+			CollectionName: name, NumRows: 1, PartialUpdate: true, HashKeys: integration.GenerateHashKeys(1),
+			FieldsData: []*schemapb.FieldData{pkField, operand},
+			FieldOps:   []*schemapb.FieldPartialUpdateOp{{FieldName: "legacy", Op: schemapb.FieldPartialUpdateOp_PATH_REPLACE, Path: path}},
+		})
+		return merr.CheckRPCCall(result, err)
+	}
+	assertRow := func(valid []bool, dense []int64) {
+		got := s.queryRow(ctx, name, 1)["legacy"].GetScalars().GetArrayData().GetData()[0]
+		s.Equal(valid, got.GetValidData())
+		s.Equal(dense, got.GetLongData().GetData())
+	}
+	assertRow([]bool{false, true, true}, []int64{0, 7, 9})
+	s.Require().NoError(replace(1, "[1]", longRow(nil, false)))
+	s.partialUpsertScore(ctx, name, []int64{1}, func(int64) int64 { return 42 })
+	assertRow([]bool{false, false, true}, []int64{0, 0, 9})
+	s.flushAndReload(ctx, name)
+	s.Require().NoError(replace(1, "[0]", longRow([]int64{5}, true)))
+	assertRow([]bool{true, false, true}, []int64{5, 0, 9})
+	s.Require().ErrorContains(replace(2, "[0]", longRow(nil, false)), "out of range")
+	s.Require().ErrorContains(replace(3, "[0]", longRow(nil, false)), "null parent")
 }

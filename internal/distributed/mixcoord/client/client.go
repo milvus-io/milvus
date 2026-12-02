@@ -1962,6 +1962,28 @@ func (c *Client) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearRe
 	})
 }
 
+func (c *Client) ListRunningRequests(ctx context.Context, req *milvuspb.ListRunningRequestsRequest, opts ...grpc.CallOption) (*milvuspb.ListRunningRequestsResponse, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*milvuspb.ListRunningRequestsResponse, error) {
+		return client.ListRunningRequests(ctx, req)
+	})
+}
+
+func (c *Client) CancelRequests(ctx context.Context, req *milvuspb.CancelRequestsRequest, opts ...grpc.CallOption) (*milvuspb.CancelRequestsResponse, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*milvuspb.CancelRequestsResponse, error) {
+		return client.CancelRequests(ctx, req)
+	})
+}
+
 func (c *Client) GetQueryNodeDistribution(ctx context.Context, req *querypb.GetQueryNodeDistributionRequest, opts ...grpc.CallOption) (*querypb.GetQueryNodeDistributionResponse, error) {
 	req = typeutil.Clone(req)
 	commonpbutil.UpdateMsgBase(
@@ -2410,5 +2432,17 @@ func (c *Client) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 func (c *Client) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest, opts ...grpc.CallOption) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 		return client.GetQueryViewSegmentLoadInfo(ctx, req, opts...)
+	})
+}
+
+func (c *Client) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest, opts ...grpc.CallOption) (*datapb.GetDataViewRetentionResponse, error) {
+	req = typeutil.Clone(req)
+	if req.Base == nil {
+		req.Base = commonpbutil.NewMsgBase()
+	}
+	req.Base = commonpbutil.UpdateMsgBase(req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.sess.ServerID)))
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*datapb.GetDataViewRetentionResponse, error) {
+		return client.GetDataViewRetention(ctx, req, opts...)
 	})
 }

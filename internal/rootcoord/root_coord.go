@@ -56,7 +56,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/internal/util/streamingutil"
 	tsoutil2 "github.com/milvus-io/milvus/internal/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -369,15 +368,13 @@ func (c *Core) startTimeTickLoop() {
 	streamingNotifier := snmanager.NewStreamingReadyNotifier()
 	defer streamingNotifier.Release()
 
-	if streamingutil.IsStreamingServiceEnabled() {
-		if err := snmanager.StaticStreamingNodeManager.RegisterStreamingEnabledListener(c.ctx, streamingNotifier); err != nil {
-			mlog.Info(context.TODO(), "register streaming enabled listener failed", mlog.Err(err))
-			return
-		}
-		if streamingNotifier.IsReady() {
-			mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should not start")
-			return
-		}
+	if err := snmanager.StaticStreamingNodeManager.RegisterStreamingEnabledListener(c.ctx, streamingNotifier); err != nil {
+		mlog.Info(context.TODO(), "register streaming enabled listener failed", mlog.Err(err))
+		return
+	}
+	if streamingNotifier.IsReady() {
+		mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should not start")
+		return
 	}
 
 	ticker := time.NewTicker(Params.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
@@ -1312,7 +1309,9 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 	resp.Aliases = aliases
 	resp.StartPositions = collInfo.StartPositions
 	resp.CollectionName = resp.Schema.Name
-	resp.Properties = collInfo.Properties
+	// Reuse the filtered slice from collectionSchemaPB so legacy create-only
+	// directives persisted on v3.0.0–v3.0.6 are never returned by DescribeCollection.
+	resp.Properties = resp.Schema.Properties
 	resp.NumPartitions = int64(len(collInfo.Partitions))
 	resp.DbId = collInfo.DBID
 	resp.UpdateTimestamp = collInfo.UpdateTimestamp
@@ -2995,6 +2994,68 @@ func (c *Core) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearRead
 	return resp, nil
 }
 
+// ListRunningRequests returns the requests every proxy is currently serving.
+//
+// The coordinator owns the fan-out because a client talks to one proxy but
+// asks about the cluster. Per-proxy results travel with the answer so that a
+// proxy that could not be reached is visible rather than silently missing.
+func (c *Core) ListRunningRequests(ctx context.Context, req *milvuspb.ListRunningRequestsRequest) (*milvuspb.ListRunningRequestsResponse, error) {
+	resp := &milvuspb.ListRunningRequestsResponse{Status: merr.Success()}
+	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+
+	requests, nodeResults, err := c.proxyClientManager.ListRunningRequests(ctx, req)
+	resp.Requests = requests
+	resp.NodeResults = nodeResults
+	if err != nil {
+		resp.Status = merr.Status(err)
+	}
+
+	mlog.Info(ctx, "listed running requests",
+		mlog.String("dbName", req.GetDbName()),
+		mlog.String("collectionName", req.GetCollectionName()),
+		mlog.String("user", req.GetUser()),
+		mlog.Int64("minElapsedMs", req.GetMinElapsedMs()),
+		mlog.Int("requests", len(requests)),
+		mlog.Int("nodes", len(nodeResults)),
+		mlog.Err(err))
+	return resp, nil
+}
+
+// CancelRequests cancels the given requests wherever they are running.
+//
+// The ids are broadcast to every proxy: a request id does not carry the proxy
+// that serves it, and the proxies are few. An id nobody claimed comes back in
+// NotFound when every proxy answered, and in Undetermined otherwise.
+func (c *Core) CancelRequests(ctx context.Context, req *milvuspb.CancelRequestsRequest) (*milvuspb.CancelRequestsResponse, error) {
+	resp := &milvuspb.CancelRequestsResponse{Status: merr.Success()}
+	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+
+	result, err := c.proxyClientManager.CancelRequests(ctx, req)
+	resp.Canceled = result.Canceled
+	resp.NotFound = result.NotFound
+	resp.Undetermined = result.Undetermined
+	resp.NodeResults = result.NodeResults
+	if err != nil {
+		resp.Status = merr.Status(err)
+	}
+
+	mlog.Info(ctx, "canceled running requests",
+		mlog.Strings("requestIDs", req.GetRequestIds()),
+		mlog.String("reason", req.GetReason()),
+		mlog.Int("canceled", len(result.Canceled)),
+		mlog.Int("notFound", len(result.NotFound)),
+		mlog.Int("undetermined", len(result.Undetermined)),
+		mlog.Int("nodes", len(result.NodeResults)),
+		mlog.Err(err))
+	return resp, nil
+}
+
 func (c *Core) CheckHealth(ctx context.Context, in *milvuspb.CheckHealthRequest) (*milvuspb.CheckHealthResponse, error) {
 	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
 		return &milvuspb.CheckHealthResponse{
@@ -3072,7 +3133,6 @@ func (c *Core) CreatePrivilegeGroup(ctx context.Context, in *milvuspb.CreatePriv
 	ctxLog.Info(ctx, method+" success")
 	metrics.RootCoordDDLReqCounter.WithLabelValues(method, metrics.SuccessLabel).Inc()
 	metrics.RootCoordDDLReqLatency.WithLabelValues(method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	metrics.RootCoordNumOfPrivilegeGroups.Inc()
 	return merr.Success(), nil
 }
 
@@ -3099,7 +3159,6 @@ func (c *Core) DropPrivilegeGroup(ctx context.Context, in *milvuspb.DropPrivileg
 	ctxLog.Info(ctx, method+" success")
 	metrics.RootCoordDDLReqCounter.WithLabelValues(method, metrics.SuccessLabel).Inc()
 	metrics.RootCoordDDLReqLatency.WithLabelValues(method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	metrics.RootCoordNumOfPrivilegeGroups.Desc()
 	return merr.Success(), nil
 }
 
@@ -3470,7 +3529,7 @@ func isVisibleCollectionForCurUser(collectionName string, visibleCollections typ
 }
 
 func (c *Core) GetQuotaMetrics(ctx context.Context, req *internalpb.GetQuotaMetricsRequest) (*internalpb.GetQuotaMetricsResponse, error) {
-	return c.quotaCenter.getQuotaMetrics(), nil
+	return c.quotaCenter.getQuotaMetrics(ctx), nil
 }
 
 // GetFeatureUsage computes the collection-derived groups of the feature usage

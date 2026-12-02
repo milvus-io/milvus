@@ -74,25 +74,25 @@ var (
 
 func TestMarshalStructArrayFieldModel(t *testing.T) {
 	ret := MarshalStructArrayFieldModel(structFieldModel)
-	assert.Equal(t, structFieldPb, ret)
+	assert.EqualExportedValues(t, structFieldPb, ret)
 	assert.Nil(t, MarshalStructArrayFieldModel(nil))
 }
 
 func TestMarshalStructArrayFieldModels(t *testing.T) {
 	ret := MarshalStructArrayFieldModels([]*StructArrayField{structFieldModel})
-	assert.Equal(t, []*schemapb.StructArrayFieldSchema{structFieldPb}, ret)
+	assert.EqualExportedValues(t, []*schemapb.StructArrayFieldSchema{structFieldPb}, ret)
 	assert.Nil(t, MarshalStructArrayFieldModels(nil))
 }
 
 func TestUnmarshalStructArrayFieldModel(t *testing.T) {
 	ret := UnmarshalStructArrayFieldModel(structFieldPb)
-	assert.Equal(t, structFieldModel, ret)
+	assert.EqualExportedValues(t, structFieldModel, ret)
 	assert.Nil(t, UnmarshalStructArrayFieldModel(nil))
 }
 
 func TestUnmarshalStructArrayFieldModels(t *testing.T) {
 	ret := UnmarshalStructArrayFieldModels([]*schemapb.StructArrayFieldSchema{structFieldPb})
-	assert.Equal(t, []*StructArrayField{structFieldModel}, ret)
+	assert.EqualExportedValues(t, []*StructArrayField{structFieldModel}, ret)
 	assert.Nil(t, UnmarshalStructArrayFieldModels(nil))
 }
 
@@ -243,10 +243,11 @@ func TestStructArrayField_Equal(t *testing.T) {
 
 func TestStructArrayField_NullableMarshalRoundTrip(t *testing.T) {
 	model := &StructArrayField{
-		FieldID:     100,
-		Name:        "nullable_struct",
-		Description: "test",
-		Nullable:    true,
+		FieldID:       100,
+		Name:          "nullable_struct",
+		Description:   "test",
+		Nullable:      true,
+		ExternalField: "raw_struct",
 		Fields: []*Field{
 			{
 				FieldID:  101,
@@ -259,10 +260,17 @@ func TestStructArrayField_NullableMarshalRoundTrip(t *testing.T) {
 	// Marshal → Unmarshal round-trip
 	pb := MarshalStructArrayFieldModel(model)
 	assert.True(t, pb.GetNullable())
+	assert.Equal(t, "raw_struct", pb.GetExternalField())
 
 	roundTripped := UnmarshalStructArrayFieldModel(pb)
 	assert.True(t, roundTripped.Nullable)
+	assert.Equal(t, "raw_struct", roundTripped.ExternalField)
 	assert.True(t, model.Equal(*roundTripped))
+
+	cloned := model.Clone()
+	assert.Equal(t, "raw_struct", cloned.ExternalField)
+	cloned.ExternalField = "other"
+	assert.False(t, model.Equal(*cloned))
 }
 
 func TestStructArrayField_NullableClone(t *testing.T) {

@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -233,10 +234,9 @@ func (s *Store) ReadIdempotencySection(
 //
 // A chunk is a pchannel-wide object carrying every vchannel written in the same
 // span, and the section refs only locate a slice inside a payload that is
-// fetched whole -- object storage here has no range read. Recovery reads one
-// vchannel at a time, so without this a chunk covering V vchannels would be
-// downloaded V times: on a pchannel near its retention budget with a dozen
-// vchannels that is gigabytes of transfer while the channel is unwritable.
+// fetched whole -- object storage here has no range read. Batch callers can
+// decode all requested vchannels after one download rather than downloading
+// the same object once per vchannel.
 func (s *Store) ReadIdempotencySectionsOfChunk(
 	ctx context.Context,
 	generation uint64,
@@ -272,7 +272,7 @@ func (s *Store) ReadIdempotencySectionsOfChunk(
 // object.
 func (s *Store) DeleteChunk(ctx context.Context, generation uint64, term int64) error {
 	key := buildChunkKey(s.chunkManager, s.pchannel, generation, term)
-	if err := s.chunkManager.Remove(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := s.chunkManager.Remove(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, merr.ErrIoKeyNotFound) {
 		return merr.Wrapf(err, "failed to delete summary chunk %s", key)
 	}
 	return nil
@@ -429,18 +429,29 @@ type ChunkRef struct {
 // belowTerm. Recovery adopts the highest term, even when empty, so once a manifest
 // at or above belowTerm holds the whole retained set, no recovery can reach an
 // older one.
-func (s *Store) DeleteManifestsBelowTerm(ctx context.Context, belowTerm int64) error {
-	terms, err := s.ListManifestTerms(ctx, belowTerm-1)
-	if err != nil {
-		return err
-	}
-	for _, term := range terms {
-		key := buildManifestKey(s.chunkManager, s.pchannel, term)
-		if err := s.chunkManager.Remove(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return merr.Wrapf(err, "failed to delete superseded summary manifest %s", key)
+func (s *Store) DeleteManifestsBelowTerm(ctx context.Context, belowTerm int64, cutoff time.Time) error {
+	prefix := buildManifestPrefix(s.chunkManager, s.pchannel)
+	var deleteErr error
+	err := s.chunkManager.WalkWithPrefix(ctx, prefix, false, func(info *storage.ChunkObjectInfo) bool {
+		term, err := strconv.ParseInt(strings.TrimPrefix(info.FilePath, prefix), 10, 64)
+		if err != nil || term < 0 || term >= belowTerm || !orphanOldEnough(info.ModifyTime, cutoff) {
+			return true
 		}
+		if err := s.chunkManager.Remove(ctx, info.FilePath); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, merr.ErrIoKeyNotFound) {
+			deleteErr = merr.Wrapf(err, "failed to delete superseded summary manifest %s", info.FilePath)
+			return false
+		}
+		return true
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return merr.Wrap(err, "failed to list superseded summary manifests")
 	}
-	return nil
+	return deleteErr
+}
+
+// Missing modification times cannot prove the object's retention has elapsed.
+func orphanOldEnough(modified, cutoff time.Time) bool {
+	return !modified.IsZero() && modified.Before(cutoff)
 }
 
 // parseChunkKey splits a chunk object's name (the key without the prefix) into
@@ -1094,13 +1105,13 @@ func transformRecordTimetickRange(records []*streamingpb.VChannelSummaryTransfor
 
 // sweepGarbage rediscovers unreferenced objects after a committed manifest.
 // It never touches later terms or the current term's recoverable upload tail.
-func (s *Store) sweepGarbage(ctx context.Context, term int64, coverage *streamingpb.SummaryCoverage, referenced map[ChunkRef]struct{}, budget int) (int, bool, error) {
+func (s *Store) sweepGarbage(ctx context.Context, term int64, coverage *streamingpb.SummaryCoverage, referenced map[ChunkRef]struct{}, cutoff time.Time, budget int) (int, bool, error) {
 	prefix := buildChunkPrefix(s.chunkManager, s.pchannel)
 	deleted, finished := 0, true
 	var deleteErr error
 	err := s.chunkManager.WalkWithPrefix(ctx, prefix, false, func(info *storage.ChunkObjectInfo) bool {
 		generation, keyTerm, ok := parseChunkKey(strings.TrimPrefix(info.FilePath, prefix))
-		if !ok || keyTerm > term || (keyTerm == term && (coverage == nil || generation > coverage.Generation)) {
+		if !ok || !orphanOldEnough(info.ModifyTime, cutoff) || keyTerm > term || (keyTerm == term && (coverage == nil || generation > coverage.Generation)) {
 			return true
 		}
 		if _, keep := referenced[ChunkRef{Generation: generation, Term: keyTerm}]; keep {

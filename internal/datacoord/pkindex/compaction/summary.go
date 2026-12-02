@@ -25,10 +25,10 @@ import (
 // group is one flushed table, or all the tables of one run, in the manifest
 // list. In identifiers, "L0" means a flushed table (run id 0).
 type group struct {
-	runID  int64 // 0: one flushed table
-	start  int   // index of the first table in the manifest list
-	tables int
-	bytes  int64
+	sortedRunID int64 // 0: one flushed table
+	start       int   // index of the first table in the manifest list
+	tables      int
+	bytes       int64
 }
 
 // groupSSTs splits the newest-first SST list into groups. The tables of one
@@ -36,13 +36,13 @@ type group struct {
 func groupSSTs(list []*pkindexpb.SSTRef) []group {
 	gs := make([]group, 0, len(list))
 	for i, s := range list {
-		if s.GetRunId() != 0 && len(gs) > 0 && gs[len(gs)-1].runID == s.GetRunId() {
+		if s.GetSortedRunId() != 0 && len(gs) > 0 && gs[len(gs)-1].sortedRunID == s.GetSortedRunId() {
 			g := &gs[len(gs)-1]
 			g.tables++
 			g.bytes += s.GetSize()
 			continue
 		}
-		gs = append(gs, group{runID: s.GetRunId(), start: i, tables: 1, bytes: s.GetSize()})
+		gs = append(gs, group{sortedRunID: s.GetSortedRunId(), start: i, tables: 1, bytes: s.GetSize()})
 	}
 	return gs
 }
@@ -51,7 +51,7 @@ func groupSSTs(list []*pkindexpb.SSTRef) []group {
 func l0Prefix(gs []group) int {
 	n := 0
 	for _, g := range gs {
-		if g.runID != 0 {
+		if g.sortedRunID != 0 {
 			break
 		}
 		n++

@@ -48,7 +48,7 @@ Out of scope: see "Known Limits and Follow-ups".
 ## Runs in the Manifest
 
 A **run** is a set of tables whose key ranges do not overlap. The proto field
-`SSTRef.run_id` in `pkg/proto/pkindex.proto` records it.
+`SSTRef.sorted_run_id` in `pkg/proto/pkindex.proto` records it.
 
 ```protobuf
 message SSTRef {
@@ -56,7 +56,7 @@ message SSTRef {
   // 0: the SST came from a flush and is a run of its own (an L0 table).
   // Otherwise the SSTs of one compaction share one run id; their key
   // ranges do not overlap and they are listed in ascending key order.
-  int64 run_id = 7;
+  int64 sorted_run_id = 7;
 }
 ```
 
@@ -162,8 +162,6 @@ corrections changes:
 | `maxInputBytes` | 0 or below | No cap |
 | `targetFileSize` | 0 or below | 128 MiB |
 | `maxConcurrent` | Below 1 | 1 |
-| `inspectInterval` | 0 or below | 10 s |
-| `failureCooldown` | Below 0 | 0 |
 | `dataCoord.slot.pkindexCompactionUsage` | Below 1 | 1 |
 
 ## Planning and Orchestration
@@ -198,7 +196,7 @@ manifest through the `manifest.Observer` interface from two sources:
   then learns only from commits.
 
 The inspector keeps the highest version per vchannel and marks the vchannel
-as changed. Every `inspectInterval`, it does these steps:
+as changed. Every 10 seconds (`inspectInterval`), it does these steps:
 
 1. It skips a changed vchannel that has a task or is in its failure cooldown.
 2. It scores the other changed vchannels. A vchannel with no rule that applies
@@ -218,8 +216,10 @@ inspection tries again. A vchannel has at most one task at a time.
 ### Task
 
 `Task` in `task.go` implements `task.Task` of the generic task scheduler of
-DataCoord. Its type is `taskcommon.PKIndexCompaction`. Its slot is
-`dataCoord.slot.pkindexCompactionUsage`. It calls the node through three
+DataCoord. Its type is `taskcommon.PKIndexCompaction`. It estimates CPU and
+memory for placement; `dataCoord.slot.pkindexCompactionUsage` remains for legacy
+workers. The scheduler passes its selected resource unchanged through
+`CreateTaskOnWorker` and the CreateTask properties to the executor. It calls the node through three
 wrappers in `internal/datacoord/session/cluster.go`:
 `CreatePKIndexCompaction`, `QueryPKIndexCompaction` and
 `DropPKIndexCompaction`. The contract of these wrappers:
@@ -230,6 +230,43 @@ wrappers in `internal/datacoord/session/cluster.go`:
   know the task.
 - A failed task carries its class in `CompactionResult.retriable` and its text
   in the reason.
+
+### Task resource estimate
+
+`Task.GetTaskResource` reads only the input SST references. Let N be the input
+count, S the sum of input sizes, E the sum of input entry counts, and T the
+configured target file size. The writers supply positive SST file sizes.
+
+```
+B = min(T, S)
+D = max(input.num_entries / input.size)
+K = min(E, ceil(B * D))
+memory = max(minTaskMemory,
+             2 * (N * 256 KiB + B + max(B, 16 MiB) + K * 8 bytes))
+CPU = defaultCPU
+```
+
+The per-reader allowance covers blocks, indexes and reader objects. B reserves
+writer index and encoding buffers; max(B, 16 MiB) reserves an upload buffer,
+including the local ChunkManager path that reads the whole file. Pebble retains
+4-byte filter hashes and creates a roughly 1.25-byte/key filter on close;
+8 bytes/key also allows for the filter in the concurrently uploaded table.
+The factor of two allows temporary buffers, growth and delayed garbage collection.
+The estimate saturates at MaxInt64 and uses the existing task resource floor.
+No new resource configuration is introduced.
+
+These are initial scheduling allowances, not measured peak-RSS bounds. Output
+compression, local key-density skew and oversized entries can exceed the
+estimate; using the densest input reduces dilution by less dense tables but does
+not bound output density. Streaming remote uploads can use less memory than the
+uniform upload allowance. For 64 inputs of 128 MiB at 16 bytes/entry and a
+128 MiB target, the estimate is 672 MiB.
+
+The executor records the supplied resource on the task. QuerySlot includes all
+accepted InProgress tasks, including those waiting for Parallelism, and excludes
+terminal tasks. Drop retains the booking until canceled execution and its deferred
+cleanup exit. Existing disk admission and the executor's parallelism limit remain;
+there is no second CPU/memory estimator or cross-executor memory budget on the worker.
 
 ### Task table in memory only
 
@@ -291,7 +328,7 @@ stores.
 
 A finished or failed task leaves the table, and the inspector marks its
 vchannel as changed. The inspector does not plan a failed vchannel again for
-`failureCooldown`.
+600 seconds (`failureCooldown`).
 
 The inputs of a committed compaction stay in object storage for some time.
 The GC deletes them only after no retained manifest version lists them and
@@ -312,7 +349,7 @@ message CompactionRequest {
   string vchannel = 3;
   string sst_base_path = 4;    // Manifest.sst_base_path
   repeated SSTRef inputs = 5;  // newest first, a contiguous slice of the list
-  int64 run_id = 6;            // the run id of every output
+  int64 sorted_run_id = 6;            // the run id of every output
   int64 output_id_begin = 7;   // outputs take IDs from [begin, end)
   int64 output_id_end = 8;
   int64 target_file_size = 9;
@@ -321,7 +358,7 @@ message CompactionRequest {
 
 message CompactionResult {
   common.Status status = 1;
-  repeated SSTRef outputs = 2;  // ascending key order, all with run_id
+  repeated SSTRef outputs = 2;  // ascending key order, all with sorted_run_id
   int64 entries_processed = 3;
   bool retriable = 4;           // set with a failed task
 }
@@ -364,7 +401,8 @@ message CompactionResult {
 - **Parallelism.** At most `dataNode.pkindex.compaction.parallelism` tasks
   run at once. A value below 1 becomes 1. A waiting task is `InProgress` and
   holds a slot.
-- **Slots.** `Executor.Slots` returns the `InProgress` tasks times
+- **Resources and slots.** `Executor.Resource` sums the supplied CPU/memory
+  prices of queued and running tasks for QuerySlot. `Executor.Slots` returns the `InProgress` tasks times
   `dataCoord.slot.pkindexCompactionUsage`. A finished or failed task holds no
   slot. `QuerySlot` subtracts this from the free slots of the node. The data
   node and DataCoord both raise a slot value below 1 to 1.
@@ -460,8 +498,6 @@ A failed task never deletes its outputs. The GC is the only delete path.
 | `dataCoord.pkindex.compaction.maxInputBytes` | 8 GiB | Input cap of the flushed-table and merge rules |
 | `dataCoord.pkindex.compaction.maxInputTables` | 64 | Flushed tables in one compaction, at most |
 | `dataCoord.pkindex.compaction.maxConcurrent` | 16 | Tasks in flight across all vchannels |
-| `dataCoord.pkindex.compaction.inspectInterval` | 10 s | Time between two inspections. Read once at start |
-| `dataCoord.pkindex.compaction.failureCooldown` | 600 s | Time a failed vchannel waits before the next plan |
 | `dataCoord.pkindex.compaction.targetFileSize` | 128 MiB | Size at which an output table closes |
 | `dataCoord.slot.pkindexCompactionUsage` | 4 | Slots of one task |
 | `dataNode.pkindex.compaction.terminalTaskTTL` | 600 s | Time a finished or failed task waits for a query before the node deletes it. A value of 0 or below gives 1 minute |

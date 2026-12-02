@@ -50,13 +50,20 @@ typedef struct {
 } MgGrepBytes;
 
 /**
- * Zero initialization means regex, sensitive, no boundary restriction.
+ * Zero initialization means regex, sensitive, no boundary or match-count restriction.
  * Unknown values are rejected. Unicode and LF line semantics are fixed.
  */
 typedef struct {
   uint32_t pattern_kind;
   uint32_t case_mode;
   uint32_t boundary;
+  /**
+   * 0: unlimited; 1: max_count is present (including zero).
+   */
+  uint32_t has_max_count;
+  uint64_t max_count;
+  uint64_t before_context;
+  uint64_t after_context;
 } MgGrepMatchOptions;
 
 /**
@@ -87,7 +94,7 @@ typedef struct {
 
 /**
  * UTF-8 byte interval [start,end) relative to the owning line.content.
- * Empty matches have start == end; endpoints are character boundaries.
+ * Empty matches have start == end; endpoints may lie inside UTF-8 code points.
  */
 typedef struct {
   uint64_t start;
@@ -95,8 +102,10 @@ typedef struct {
 } MgGrepSpan;
 
 /**
- * Complete matching line, minus only its terminal LF. Other bytes remain.
- * Every returned line has at least one span. Empty content is {NULL,0}.
+ * Complete matching or context line, minus only its terminal LF. Other bytes remain.
+ * Context lines have zero spans; matching spans are line-local and include
+ * zero-length matches at the end of the line. Selection depends on line_count.
+ * Empty content is {NULL,0}.
  */
 typedef struct {
   MgGrepBytes content;
@@ -110,6 +119,10 @@ typedef struct {
    * Zero-based UTF-8 byte offset in the original field, including preceding LFs.
    */
   uint64_t line_start_offset;
+  /**
+   * True for matching lines, even when span_count is zero.
+   */
+  bool is_match;
 } MgGrepLine;
 
 /**
@@ -169,9 +182,21 @@ MgGrepStatus mg_grep_compile(const MgGrepSpecView *spec,
 /**
  * NULL is a no-op. Existing Sessions retain the Plan. Does not wait.
  * # Safety
- * Own this live handle; no session_create may be using it concurrently.
+ * Own this live handle; no concurrent calls or readers of borrowed condition
+ * bytes may still be using it.
  */
 void mg_grep_plan_free(MgGrepPlan *plan);
+
+/**
+ * Required: plan, out. Borrows the immutable cached Protobuf condition bytes;
+ * repeated calls return the same view without encoding or allocating again.
+ * A valid out slot is cleared to {NULL, 0} on failure. error is optional.
+ * # Safety
+ * Pointers obey the header's memory/aliasing rules; out may be uninitialized.
+ * The Plan must remain alive while reading the returned bytes. Concurrent
+ * calls may share the Plan, but not output/error storage, and must not free it.
+ */
+MgGrepStatus mg_grep_plan_condition(const MgGrepPlan *plan, MgGrepBytes *out, MgGrepError *error);
 
 /**
  * Required: plan, out_session. A valid output slot is NULL on failure.

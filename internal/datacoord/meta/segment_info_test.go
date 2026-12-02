@@ -180,6 +180,25 @@ func TestCompactionTo(t *testing.T) {
 		assert.NotNil(t, compactTos)
 		assert.ElementsMatch(t, []int64{2, 3}, getCompactToIDs(compactTos))
 	})
+
+	t.Run("cluster_2_to_3_in_one_write", func(t *testing.T) {
+		segments := NewSegmentsInfo(metacache.NewMetaStore(nil))
+		segments.PublishSegments(lo.Map([]int64{10, 11, 12}, func(id int64, _ int) *SegmentInfo {
+			return NewSegmentInfo(&datapb.SegmentInfo{ID: id, CompactionFrom: []int64{1, 2}})
+		}))
+		for _, from := range []int64{1, 2} {
+			list, _ := segments.compactionTo.Get(from)
+			assert.Equal(t, []int64{10, 11, 12}, list)
+		}
+
+		// A later write builds a new list instead of appending into the array
+		// a reader may hold.
+		held, _ := segments.compactionTo.Get(1)
+		segments.SetSegment(13, NewSegmentInfo(&datapb.SegmentInfo{ID: 13, CompactionFrom: []int64{1}}))
+		list, _ := segments.compactionTo.Get(1)
+		assert.Equal(t, []int64{10, 11, 12, 13}, list)
+		assert.NotSame(t, &held[0], &list[0])
+	})
 }
 
 func TestGetSegmentSize(t *testing.T) {
@@ -684,4 +703,28 @@ func TestSetSegmentNormalizesRowCount(t *testing.T) {
 			assert.Equal(t, test.want, stored.GetNumOfRows())
 		})
 	}
+}
+
+// WithMinRowSize makes a copy charge at least that many bytes per row, which is
+// how a compaction planner applies a row cap through its byte based packing.
+// The segment it was copied from keeps reporting its stored bytes.
+func TestSegmentInfoMinRowSize(t *testing.T) {
+	segment := NewSegmentInfo(&datapb.SegmentInfo{
+		ID:        1,
+		NumOfRows: 1000,
+		Stats:     &datapb.Statistics{InsertBinlogSize: 12000, DeleteNumRows: 250},
+	})
+	assert.Equal(t, int64(12000), segment.GetSegmentSize())
+	assert.Equal(t, int64(9000), segment.GetResidualSegmentSize())
+
+	charged := segment.ShadowClone(WithMinRowSize(268.5))
+	assert.Equal(t, int64(268500), charged.GetSegmentSize())
+	assert.Equal(t, int64(201375), charged.GetResidualSegmentSize())
+	// copies of the copy keep the minimum
+	assert.Equal(t, int64(268500), charged.ShadowClone().GetSegmentSize())
+	assert.Equal(t, int64(268500), charged.Clone().GetSegmentSize())
+	// rows wider than the minimum keep their bytes
+	assert.Equal(t, int64(12000), segment.ShadowClone(WithMinRowSize(8)).GetSegmentSize())
+	// the source is untouched
+	assert.Equal(t, int64(12000), segment.GetSegmentSize())
 }

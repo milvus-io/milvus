@@ -36,7 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type collectionDataViewCreator interface {
@@ -44,7 +43,7 @@ type collectionDataViewCreator interface {
 }
 
 type collectionDataViewTransformCreator interface {
-	CreateCollectionDataViewWithTransformStarts(ctx context.Context, collectionID int64, vchannels []string, starts map[string]uint64) error
+	CreateCollectionDataViewWithTransformStarts(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1) error
 }
 
 func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.CreateCollectionRequest) error {
@@ -55,7 +54,12 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 	if req.GetShardsNum() <= 0 {
 		req.ShardsNum = common.DefaultShardsNum
 	}
-	if _, err := typeutil.GetPartitionKeyFieldSchema(schema); err == nil {
+	preserveFieldID, exist := funcutil.TryGetAttrByKeyFromRepeatedKV(util.PreserveFieldIdsKey, req.GetProperties())
+	if !exist {
+		preserveFieldID = "false"
+	}
+	preserveFieldIDs := preserveFieldID == "true"
+	if hasCreateCollectionPartitionKey(schema, req.GetProperties(), preserveFieldIDs) {
 		if req.GetNumPartitions() <= 0 {
 			req.NumPartitions = common.DefaultPartitionsWithPartitionKey
 		}
@@ -71,10 +75,6 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 	defer broadcaster.Close()
 
 	// prepare and validate the creation collection message.
-	preserveFieldID, exist := funcutil.TryGetAttrByKeyFromRepeatedKV(util.PreserveFieldIdsKey, req.GetProperties())
-	if !exist {
-		preserveFieldID = "false"
-	}
 	createCollectionTask := createCollectionTask{
 		Core:   c,
 		Req:    req,
@@ -84,7 +84,7 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 			CollectionName:   req.GetCollectionName(),
 			CollectionSchema: schema,
 		},
-		preserveFieldID: preserveFieldID == "true",
+		preserveFieldID: preserveFieldIDs,
 	}
 	if err := createCollectionTask.Prepare(ctx); err != nil {
 		createCollectionTask.releaseFileResources()
@@ -130,11 +130,7 @@ func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result messag
 	}
 	creator, ok := c.mixCoord.(collectionDataViewCreator)
 	if transformCreator, supportsTransform := c.mixCoord.(collectionDataViewTransformCreator); supportsTransform {
-		starts := make(map[string]uint64, len(body.VirtualChannelNames))
-		for _, vchannel := range body.VirtualChannelNames {
-			starts[vchannel] = result.Results[vchannel].TimeTick
-		}
-		if err := transformCreator.CreateCollectionDataViewWithTransformStarts(ctx, header.CollectionId, body.VirtualChannelNames, starts); err != nil {
+		if err := transformCreator.CreateCollectionDataViewWithTransformStarts(ctx, result); err != nil {
 			return merr.Wrap(err, "failed to create collection data view")
 		}
 	} else if !ok {
@@ -229,7 +225,7 @@ func newCollectionModel(header *message.CreateCollectionMessageHeader, body *mes
 		DBName:               body.DbName,
 		Description:          body.CollectionSchema.Description,
 		AutoID:               body.CollectionSchema.AutoID,
-		Fields:               model.UnmarshalFieldModels(body.CollectionSchema.Fields),
+		Fields:               model.CloneFields(body.CollectionSchema.Fields),
 		StructArrayFields:    model.UnmarshalStructArrayFieldModels(body.CollectionSchema.StructArrayFields),
 		Functions:            model.UnmarshalFunctionModels(body.CollectionSchema.Functions),
 		VirtualChannelNames:  body.VirtualChannelNames,
@@ -243,7 +239,7 @@ func newCollectionModel(header *message.CreateCollectionMessageHeader, body *mes
 		EnableDynamicField:   body.CollectionSchema.EnableDynamicField,
 		EnableNamespace:      body.CollectionSchema.EnableNamespace,
 		UpdateTimestamp:      ts,
-		SchemaVersion:        0,
+		SchemaVersion:        body.CollectionSchema.GetVersion(),
 		ShardInfos:           shardInfos,
 		FileResourceIds:      body.CollectionSchema.GetFileResourceIds(),
 		ExternalSource:       body.CollectionSchema.ExternalSource,

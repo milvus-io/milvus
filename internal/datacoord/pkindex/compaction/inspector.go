@@ -30,6 +30,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 )
 
+const (
+	inspectInterval = 10 * time.Second
+	failureCooldown = 600 * time.Second
+)
+
 // Inspector plans compactions. It keeps a summary of every manifest it was
 // told of, scores the ones that changed on every inspection, and puts the
 // best plans into the scheduler, at most Config.MaxConcurrent in flight and
@@ -68,16 +73,14 @@ func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, commi
 
 func (i *Inspector) config() Config { return i.loadConfig().normalized() }
 
-// Start runs one inspection every Config.InspectInterval until Close. The
-// interval is read once at start.
+// Start runs one inspection every inspectInterval until Close.
 func (i *Inspector) Start() {
-	interval := i.config().InspectInterval
 	i.wg.Add(1)
 	go func() {
 		defer i.wg.Done()
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(inspectInterval)
 		defer ticker.Stop()
-		mlog.Info(i.ctx, "pkindex compaction inspector started", mlog.Duration("interval", interval))
+		mlog.Info(i.ctx, "pkindex compaction inspector started", mlog.Duration("interval", inspectInterval))
 		for {
 			select {
 			case <-i.ctx.Done():
@@ -112,6 +115,8 @@ func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
 			return
 		}
 		if _, dirty := i.dirty[target]; dirty {
+			// Keep the first unplanned change: frequent flushes must not reset
+			// its age and starve this vchannel among equally scored candidates.
 			now = old.dirtyAt
 		}
 	}
@@ -204,7 +209,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot read the manifest", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 		i.mu.Lock()
-		i.cooldown[target] = now.Add(cfg.FailureCooldown)
+		i.cooldown[target] = now.Add(failureCooldown)
 		i.mu.Unlock()
 		return false
 	}
@@ -227,6 +232,9 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 		i.mu.Unlock()
 		return false
 	}
+	// Allocate the task ID and sorted run ID together. Both survive retries
+	// and redispatch; only the output SST ID range changes on each dispatch.
+	// stale checks the sorted run ID and that range to reject old attempts.
 	begin, _, err := i.alloc.AllocN(2)
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot allocate ids", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
@@ -250,15 +258,14 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 // onTerminal takes a finished or failed task out of the table and marks its
 // vchannel for inspection: a success changed the manifest, and after a
 // failure the same inputs are still there. A failed vchannel is not planned
-// again before Config.FailureCooldown. It runs under the scheduler's per-task
+// again before failureCooldown. It runs under the scheduler's per-task
 // lock (see Task), so it only touches the inspector's own state.
 func (i *Inspector) onTerminal(t *Task) {
 	state := t.GetTaskState()
-	cfg := i.config()
 	i.mu.Lock()
 	i.table.remove(t.taskID)
 	if state == taskcommon.Failed {
-		i.cooldown[t.target] = i.now().Add(cfg.FailureCooldown)
+		i.cooldown[t.target] = i.now().Add(failureCooldown)
 	}
 	i.dirty[t.target] = struct{}{}
 	i.mu.Unlock()

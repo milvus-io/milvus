@@ -734,12 +734,12 @@ func applyEditFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest) 
 }
 
 // runOut returns the outputs of one compaction: tables with the given IDs,
-// all in run runID, with ascending disjoint key ranges.
-func runOut(runID int64, ids ...int64) []*pkindexpb.SSTRef {
+// all in run sortedRunID, with ascending disjoint key ranges.
+func runOut(sortedRunID int64, ids ...int64) []*pkindexpb.SSTRef {
 	out := make([]*pkindexpb.SSTRef, 0, len(ids))
 	for i, id := range ids {
 		k := fmt.Sprintf("k%03d", i)
-		out = append(out, sstRef(id, runID, k, k))
+		out = append(out, sstRef(id, sortedRunID, k, k))
 	}
 	return out
 }
@@ -931,7 +931,7 @@ func TestFlushAndCompactCommute(t *testing.T) {
 		l0 := r.Intn(n + 1)
 		start = proto.Clone(start).(*pkindexpb.Manifest)
 		for i := l0; i < n; i++ {
-			start.Ssts[i].RunId = 500 + start.Ssts[i].GetId()
+			start.Ssts[i].SortedRunId = 500 + start.Ssts[i].GetId()
 		}
 
 		nextID, nextRun := int64(1000), int64(1000)
@@ -1162,8 +1162,8 @@ func TestAdvanceAndFlushOnTwoManagers(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrSSTReclaimed), "%v", err)
 }
 
-func sstRef(id, runID int64, minKey, maxKey string) *pkindexpb.SSTRef {
-	return &pkindexpb.SSTRef{Id: id, RunId: runID, Size: 10, MinKey: []byte(minKey), MaxKey: []byte(maxKey)}
+func sstRef(id, sortedRunID int64, minKey, maxKey string) *pkindexpb.SSTRef {
+	return &pkindexpb.SSTRef{Id: id, SortedRunId: sortedRunID, Size: 10, MinKey: []byte(minKey), MaxKey: []byte(maxKey)}
 }
 
 func manifestWith(ssts ...*pkindexpb.SSTRef) *pkindexpb.Manifest {
@@ -1173,8 +1173,8 @@ func manifestWith(ssts ...*pkindexpb.SSTRef) *pkindexpb.Manifest {
 func TestApplyCompactionRunRules(t *testing.T) {
 	// list (newest first): L0 9, L0 8, run 5 {7, 6}, run 4 {3}
 	cur := manifestWith(sstRef(9, 0, "a", "z"), sstRef(8, 0, "a", "z"), sstRef(7, 5, "a", "m"), sstRef(6, 5, "n", "z"), sstRef(3, 4, "a", "z"))
-	out := func(runID int64) []*pkindexpb.SSTRef {
-		return []*pkindexpb.SSTRef{sstRef(20, runID, "a", "k"), sstRef(21, runID, "l", "z")}
+	out := func(sortedRunID int64) []*pkindexpb.SSTRef {
+		return []*pkindexpb.SSTRef{sstRef(20, sortedRunID, "a", "k"), sstRef(21, sortedRunID, "l", "z")}
 	}
 
 	t.Run("l0 to run keeps the l0 prefix", func(t *testing.T) {
@@ -1214,7 +1214,7 @@ func TestApplyCompactionRunRules(t *testing.T) {
 		_, err = applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: out(5)})
 		require.ErrorIs(t, err, ErrStaleEdit)
 		mixed := out(6)
-		mixed[1].RunId = 7
+		mixed[1].SortedRunId = 7
 		_, err = applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: mixed})
 		require.ErrorIs(t, err, ErrStaleEdit)
 	})
@@ -1244,7 +1244,7 @@ func TestApplyFlushClearsRunID(t *testing.T) {
 	}
 	next, err := applyFlush(nil, req, "base", 0)
 	require.NoError(t, err)
-	require.Zero(t, next.GetSsts()[0].GetRunId())
+	require.Zero(t, next.GetSsts()[0].GetSortedRunId())
 }
 
 type recordingObserver struct {

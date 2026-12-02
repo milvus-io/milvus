@@ -142,7 +142,7 @@ var errInvalidRequest = errors.New("invalid pkindex compaction request")
 // returns an error marked pkindex.ErrUnavailable when the local disk has no
 // room for the task or the executor is closed, so that the scheduler tries
 // another node later; a malformed request returns an unmarked error.
-func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest) error {
+func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) error {
 	if len(req.GetInputs()) == 0 || req.GetOutputIdEnd() <= req.GetOutputIdBegin() || req.GetTargetFileSize() <= 0 || req.GetSstBasePath() == "" {
 		return errors.Wrapf(errInvalidRequest, "task %d: %d inputs, output ids [%d, %d), target file size %d, base path %q",
 			req.GetTaskId(), len(req.GetInputs()), req.GetOutputIdBegin(), req.GetOutputIdEnd(), req.GetTargetFileSize(), req.GetSstBasePath())
@@ -151,6 +151,7 @@ func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest)
 	for _, s := range req.GetInputs() {
 		inputBytes += s.GetSize()
 	}
+	// admitDisk calls disk.Usage on LocalRoot, which must already exist.
 	if err := e.prepareRoot(); err != nil {
 		return err
 	}
@@ -162,7 +163,7 @@ func (e *Executor) Create(ctx context.Context, req *pkindexpb.CompactionRequest)
 	tctx, cancel := context.WithCancel(e.ctx)
 	// The output id begin in the name keeps two attempts of one task id apart.
 	dir := filepath.Join(e.cfg.LocalRoot, strconv.FormatInt(req.GetTaskId(), 10)+"-"+strconv.FormatInt(req.GetOutputIdBegin(), 10))
-	t := &task{req: req, dir: dir, cancel: cancel, done: make(chan struct{}), state: taskcommon.InProgress}
+	t := &task{resource: resource, req: req, dir: dir, cancel: cancel, done: make(chan struct{}), state: taskcommon.InProgress}
 	t.lastQueried.Store(e.now().UnixNano())
 	e.mu.Lock()
 	if e.closed {
@@ -265,19 +266,36 @@ func (e *Executor) Query(taskID int64) (state taskcommon.State, reason string, r
 func (e *Executor) Drop(taskID int64) {
 	e.mu.Lock()
 	t, ok := e.tasks[taskID]
-	if ok {
-		delete(e.tasks, taskID)
-	}
 	e.mu.Unlock()
 	if !ok {
 		return
 	}
 	t.cancel()
+	// Keep the booking until execution and its deferred cleanup have ended.
 	<-t.done
+	e.mu.Lock()
+	if e.tasks[taskID] == t {
+		delete(e.tasks, taskID)
+	}
+	e.mu.Unlock()
 	if err := os.RemoveAll(t.dir); err != nil {
 		mlog.Warn(e.ctx, "pkindex compaction task directory is not deleted", mlog.FieldTaskID(taskID), mlog.String("dir", t.dir), mlog.Err(err))
 	}
 	e.updateRunning()
+}
+
+// Resource reports the coordinator prices of all accepted, unfinished tasks,
+// including those waiting for Parallelism. Terminal tasks retain no booking.
+func (e *Executor) Resource() taskcommon.Resource {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var used taskcommon.Resource
+	for _, t := range e.tasks {
+		if state, _, _ := t.getState(); state == taskcommon.InProgress {
+			used = used.Add(t.resource)
+		}
+	}
+	return used
 }
 
 // Slots is what the running tasks take from the node slots.

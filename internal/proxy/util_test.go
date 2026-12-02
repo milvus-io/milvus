@@ -19,7 +19,6 @@ package proxy
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +41,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -1552,167 +1550,6 @@ func TestGetCostValue(t *testing.T) {
 		})
 		assert.Equal(t, 100, cost)
 	})
-}
-
-func TestValidateLoadFieldsList(t *testing.T) {
-	type testCase struct {
-		tag       string
-		schema    *schemapb.CollectionSchema
-		expectErr bool
-	}
-
-	rowIDField := &schemapb.FieldSchema{
-		FieldID:  common.RowIDField,
-		Name:     common.RowIDFieldName,
-		DataType: schemapb.DataType_Int64,
-	}
-	timestampField := &schemapb.FieldSchema{
-		FieldID:  common.TimeStampField,
-		Name:     common.TimeStampFieldName,
-		DataType: schemapb.DataType_Int64,
-	}
-	pkField := &schemapb.FieldSchema{
-		FieldID:      common.StartOfUserFieldID,
-		Name:         "pk",
-		DataType:     schemapb.DataType_Int64,
-		IsPrimaryKey: true,
-	}
-	scalarField := &schemapb.FieldSchema{
-		FieldID:  common.StartOfUserFieldID + 1,
-		Name:     "text",
-		DataType: schemapb.DataType_VarChar,
-	}
-	partitionKeyField := &schemapb.FieldSchema{
-		FieldID:        common.StartOfUserFieldID + 2,
-		Name:           "part_key",
-		DataType:       schemapb.DataType_Int64,
-		IsPartitionKey: true,
-	}
-	vectorField := &schemapb.FieldSchema{
-		FieldID:  common.StartOfUserFieldID + 3,
-		Name:     "vector",
-		DataType: schemapb.DataType_FloatVector,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.DimKey, Value: "768"},
-		},
-	}
-	dynamicField := &schemapb.FieldSchema{
-		FieldID:   common.StartOfUserFieldID + 4,
-		Name:      common.MetaFieldName,
-		DataType:  schemapb.DataType_JSON,
-		IsDynamic: true,
-	}
-	clusteringKeyField := &schemapb.FieldSchema{
-		FieldID:         common.StartOfUserFieldID + 5,
-		Name:            common.MetaFieldName,
-		DataType:        schemapb.DataType_Int32,
-		IsClusteringKey: true,
-	}
-
-	addSkipLoadAttr := func(f *schemapb.FieldSchema, flag bool) *schemapb.FieldSchema {
-		result := typeutil.Clone(f)
-		result.TypeParams = append(f.TypeParams, &commonpb.KeyValuePair{
-			Key:   common.FieldSkipLoadKey,
-			Value: strconv.FormatBool(flag),
-		})
-		return result
-	}
-
-	testCases := []testCase{
-		{
-			tag: "default",
-			schema: &schemapb.CollectionSchema{
-				EnableDynamicField: true,
-				Fields: []*schemapb.FieldSchema{
-					rowIDField,
-					timestampField,
-					pkField,
-					scalarField,
-					partitionKeyField,
-					vectorField,
-					dynamicField,
-					clusteringKeyField,
-				},
-			},
-			expectErr: false,
-		},
-		{
-			tag: "pk_not_loaded",
-			schema: &schemapb.CollectionSchema{
-				EnableDynamicField: true,
-				Fields: []*schemapb.FieldSchema{
-					rowIDField,
-					timestampField,
-					addSkipLoadAttr(pkField, true),
-					scalarField,
-					partitionKeyField,
-					vectorField,
-					dynamicField,
-				},
-			},
-			expectErr: true,
-		},
-		{
-			tag: "part_key_not_loaded",
-			schema: &schemapb.CollectionSchema{
-				EnableDynamicField: true,
-				Fields: []*schemapb.FieldSchema{
-					rowIDField,
-					timestampField,
-					addSkipLoadAttr(pkField, true),
-					scalarField,
-					partitionKeyField,
-					vectorField,
-					dynamicField,
-				},
-			},
-			expectErr: true,
-		},
-		{
-			tag: "vector_not_loaded",
-			schema: &schemapb.CollectionSchema{
-				EnableDynamicField: true,
-				Fields: []*schemapb.FieldSchema{
-					rowIDField,
-					timestampField,
-					pkField,
-					scalarField,
-					partitionKeyField,
-					addSkipLoadAttr(vectorField, true),
-					dynamicField,
-				},
-			},
-			expectErr: true,
-		},
-		{
-			tag: "clustering_key_not_loaded",
-			schema: &schemapb.CollectionSchema{
-				EnableDynamicField: true,
-				Fields: []*schemapb.FieldSchema{
-					rowIDField,
-					timestampField,
-					pkField,
-					scalarField,
-					partitionKeyField,
-					vectorField,
-					dynamicField,
-					addSkipLoadAttr(clusteringKeyField, true),
-				},
-			},
-			expectErr: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.tag, func(t *testing.T) {
-			err := validateLoadFieldsList(tc.schema)
-			if tc.expectErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-		})
-	}
 }
 
 func TestValidateFunction(t *testing.T) {
@@ -4669,28 +4506,6 @@ func TestInjectVirtualPKForExternalCollection(t *testing.T) {
 		// FieldID should be 0 (assigned by RootCoord later)
 		assert.Equal(t, int64(0), schema.Fields[0].FieldID)
 	})
-}
-
-func TestFailMetricLabel(t *testing.T) {
-	assertLabels := func(wantCause string, err error) {
-		t.Helper()
-		status, cause := failMetricLabel(err)
-		// Every failure keeps the coarse status a pre-2.6.19 dashboard queries;
-		// only the cause tells the parties apart.
-		assert.Equal(t, metrics.FailLabel, status)
-		assert.Equal(t, wantCause, cause)
-	}
-
-	// untyped / nil errors must take the conservative system bucket
-	assertLabels(metrics.CauseSystem, nil)
-	assertLabels(metrics.CauseSystem, errors.New("plain error"))
-	assertLabels(metrics.CauseSystem, merr.WrapErrServiceInternalMsg("internal failure"))
-	// input-classified merr errors go to the user bucket, also through wrapping
-	assertLabels(metrics.CauseUser, merr.WrapErrParameterInvalidMsg("bad parameter"))
-	assertLabels(metrics.CauseUser, merr.Wrap(merr.WrapErrParameterInvalidMsg("bad parameter"), "context"))
-	// client cancellation is neither party's failure
-	assertLabels(metrics.CauseCancel, context.Canceled)
-	assertLabels(metrics.CauseCancel, errors.Wrap(context.Canceled, "rpc aborted"))
 }
 
 // newTestSchema builds a schema exercising every supported data type. It used

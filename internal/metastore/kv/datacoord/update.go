@@ -42,9 +42,26 @@ import (
 // when SegmentEntry.AlterEncoding is set. Entries this catalog does not own,
 // or Type/Entry combinations it does not implement, are a caller programming
 // error and are rejected with a ServiceInternal error and no write.
+//
+// An action's Condition guards its own record (model.go applyCondition);
+// only model type values accept one. An Update with a condition commits in
+// one txn, and an unmet condition fails it with an error matching
+// predicates.ErrNotMet.
 func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	_, revisioned := kc.MetaKv.(revisionLoader)
 	b := txn.New()
 	for _, action := range actions {
+		// Values of registered model types and subtrees are generic
+		// (model.go); only the types not migrated yet keep a case below.
+		if generic, err := applyGeneric(b, action, revisioned); generic {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if action.Cond.Kind != metastore.CondNone {
+			return merr.WrapErrServiceInternalMsg("datacoord catalog: entry %T takes no condition", action.Entry)
+		}
 		switch e := action.Entry.(type) {
 		case metastore.SegmentEntry:
 			if err := kc.applySegmentEntry(ctx, b, action.Type, e, publishesSegmentVersion(e.Segment, actions)); err != nil {
@@ -61,6 +78,12 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 				e.SegmentIndex.BuildID,
 			)
 			switch action.Type {
+			case metastore.ActionUpdate:
+				value, err := proto.Marshal(model.MarshalSegmentIndexModel(e.SegmentIndex))
+				if err != nil {
+					return merr.Wrap(err, "encode restored segment index")
+				}
+				b.Save(key, string(value))
 			case metastore.ActionDelete:
 				// Remove, not CommitRemove: an action set containing a segment
 				// index entry never takes the ordered fallback path (see
@@ -119,11 +142,6 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			default:
 				return unsupportedAction(action)
 			}
-		case metastore.AnalyzeTaskEntry:
-			if action.Type != metastore.ActionDelete {
-				return unsupportedAction(action)
-			}
-			b.Remove(buildAnalyzeTaskKey(e.TaskID))
 		case metastore.DataViewEntry:
 			if action.Type != metastore.ActionAdd {
 				return unsupportedAction(action)
@@ -145,14 +163,14 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			// marks the DataView key as the visibility point of the whole
 			// composite write: in the over-limit fallback, every SegmentMeta op
 			// recorded before it is flushed first and the DataView lands in the
-			// final guarded txn, so a visible DataView implies its SegmentMeta
+			// final txn, so a visible DataView implies its SegmentMeta
 			// is committed.
 			b.CommitSave(key, string(value))
 		case metastore.PartitionStatsVersionEntry:
 			if action.Type != metastore.ActionUpdate {
 				return unsupportedAction(action)
 			}
-			b.Save(buildCurrentPartitionStatsVersionPath(e.CollectionID, e.PartitionID, e.VChannel),
+			b.CommitSave(buildCurrentPartitionStatsVersionPath(e.CollectionID, e.PartitionID, e.VChannel),
 				strconv.FormatInt(e.Version, 10))
 		case metastore.PartitionStatsEntry:
 			if e.Info == nil {
@@ -161,11 +179,9 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			switch action.Type {
 			case metastore.ActionAdd:
 				// Same encoding as catalog.SavePartitionStatsInfo: clone, then
-				// buildPartitionStatsInfoKv. Paired with a trailing
-				// SavePartitionStatsVersion this is always two ops, so it
-				// always fits a single atomic txn - the chunked fallback (and
-				// thus the commit-marker ordering) never comes into play; the
-				// version pointer is still composed last as the logical marker.
+				// buildPartitionStatsInfoKv. In a clustering publication
+				// bundle the stats info is a preparatory write; the version
+				// pointer joins the group and DataView in the final commit set.
 				cloned := proto.Clone(e.Info).(*datapb.PartitionStatsInfo)
 				k, v, err := buildPartitionStatsInfoKv(cloned)
 				if err != nil {
@@ -175,45 +191,10 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			case metastore.ActionDelete:
 				// CommitRemove marks the partition-stats info removal as the
 				// visibility point for a partition-stats-and-analyze-task
-				// cleanup: the AnalyzeTaskEntry removal and any
+				// cleanup: the analyze task removal and any
 				// PartitionStatsVersionEntry rollback above must land before it
 				// on the ordered fallback path.
 				b.CommitRemove(buildPartitionStatsInfoPath(e.Info))
-			default:
-				return unsupportedAction(action)
-			}
-		case metastore.SegmentChangeGroupEntry:
-			switch action.Type {
-			case metastore.ActionUpdate:
-				// Same encoding as catalog.SaveSegmentChangeGroup.
-				if e.Group == nil {
-					return merr.WrapErrServiceInternalMsg("datacoord catalog: nil segment change group in UpdateAction")
-				}
-				value, err := model.MarshalSegmentChangeGroup(e.Group)
-				if err != nil {
-					return err
-				}
-				if e.Group.IsTerminal() {
-					// Terminal states (COMMITTED/FAILED/ABORTED) are the
-					// visibility marker of the composite write: CommitSave lands
-					// the record LAST in the chunked-fallback flush, so a visible
-					// terminal record implies every non-commit op (member flips,
-					// superseded retirement) already landed.
-					b.CommitSave(buildSegmentChangeGroupKey(e.Group.CollectionID, e.Group.GroupID), string(value))
-				} else {
-					// ALIVE states (STAGED/READY) are NOT a commit marker (C13):
-					// for STAGED creation the group record must land BEFORE its
-					// staged members in the fallback flush, otherwise a crash
-					// between the two leaves invisible members with no group
-					// record — unrecoverable without SegmentInfo.change_group_id.
-					// Plain in-order Save lets the caller control that ordering.
-					b.Save(buildSegmentChangeGroupKey(e.Group.CollectionID, e.Group.GroupID), string(value))
-				}
-			case metastore.ActionDelete:
-				// CommitRemove marks the group removal as the visibility point:
-				// the group must land last when its members/superseded
-				// retirement are composed before it on the ordered fallback path.
-				b.CommitRemove(buildSegmentChangeGroupKey(e.CollectionID, e.GroupID))
 			default:
 				return unsupportedAction(action)
 			}

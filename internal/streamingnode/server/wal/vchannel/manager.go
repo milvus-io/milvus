@@ -226,6 +226,15 @@ func (m *PChannelRecoveryManager) Module(vchannel string) *VChannelRecoveryModul
 // RequestPersistThrough schedules persistence for buffered data of one
 // VChannel through targetTimeTick.
 func (m *PChannelRecoveryManager) RequestPersistThrough(vchannel string, targetTimeTick uint64) {
+	m.requestPersistThrough(vchannel, targetTimeTick, false)
+}
+
+// RequestPersistThroughUnderPressure promotes persistence needed by the recovery tail.
+func (m *PChannelRecoveryManager) RequestPersistThroughUnderPressure(vchannel string, targetTimeTick uint64) {
+	m.requestPersistThrough(vchannel, targetTimeTick, true)
+}
+
+func (m *PChannelRecoveryManager) requestPersistThrough(vchannel string, targetTimeTick uint64, underPressure bool) {
 	if m == nil || vchannel == "" {
 		return
 	}
@@ -233,7 +242,7 @@ func (m *PChannelRecoveryManager) RequestPersistThrough(vchannel string, targetT
 	if module == nil {
 		return
 	}
-	module.RequestPersistThrough(targetTimeTick)
+	module.requestPersistThrough(targetTimeTick, underPressure)
 }
 
 // Start runs one shared L0 age check.
@@ -367,9 +376,8 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 		delete(m.cleanupModules, module.vchannel)
 	}
 	m.dirtyMu.Unlock()
-	// Report the GC boundary to the summary: the dropped vchannel's cleanup
-	// snapshot is durable, so its records — staged or already chunked — may
-	// be released by retention GC.
+	// VChannelMeta deletion is durable and Summary retirement already completed.
+	// Remove the lifetime's retention entry and query barriers from Summary.
 	if m.config.SummaryManager != nil {
 		m.config.SummaryManager.AdvanceGCTimeTick(module.vchannel, walsummary.DroppedVChannelTimeTick)
 	}

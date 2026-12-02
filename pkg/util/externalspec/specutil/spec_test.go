@@ -18,9 +18,12 @@ package specutil
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestParseExternalSpec(t *testing.T) {
@@ -83,34 +86,196 @@ func TestParseExternalSpec(t *testing.T) {
 			spec.Extfs[ExtfsKeyAzureCredentialEndpoint])
 	})
 
-	t.Run("snapshot id accepts string and number", func(t *testing.T) {
-		spec, err := ParseExternalSpec(`{"format":"iceberg-table","snapshot_id":"5320540205222981137"}`)
-		require.NoError(t, err)
-		require.NotNil(t, spec.SnapshotID)
-		require.Equal(t, int64(5320540205222981137), *spec.SnapshotID)
+	t.Run("table snapshot id accepts string and number", func(t *testing.T) {
+		for _, format := range []string{FormatIcebergTable, FormatPaimonTable} {
+			spec, err := ParseExternalSpec(fmt.Sprintf(`{"format":%q,"snapshot_id":"5320540205222981137"}`, format))
+			require.NoError(t, err)
+			require.NotNil(t, spec.SnapshotID)
+			require.Equal(t, int64(5320540205222981137), *spec.SnapshotID)
 
-		spec, err = ParseExternalSpec(`{"format":"iceberg-table","snapshot_id":5320540205222981137}`)
+			spec, err = ParseExternalSpec(fmt.Sprintf(`{"format":%q,"snapshot_id":5320540205222981137}`, format))
+			require.NoError(t, err)
+			require.NotNil(t, spec.SnapshotID)
+			require.Equal(t, int64(5320540205222981137), *spec.SnapshotID)
+		}
+	})
+
+	t.Run("paimon table with optional snapshot id", func(t *testing.T) {
+		spec, err := ParseExternalSpec(`{"format":"paimon-table"}`)
+		require.NoError(t, err)
+		require.Equal(t, FormatPaimonTable, spec.Format)
+		require.Nil(t, spec.SnapshotID)
+		require.Equal(t, "auto", spec.ScanMode)
+
+		spec, err = ParseExternalSpec(`{"format":"paimon-table","snapshot_id":7}`)
 		require.NoError(t, err)
 		require.NotNil(t, spec.SnapshotID)
-		require.Equal(t, int64(5320540205222981137), *spec.SnapshotID)
+		require.Equal(t, int64(7), *spec.SnapshotID)
+	})
+
+	t.Run("paimon scan mode", func(t *testing.T) {
+		for _, mode := range []string{"auto", "direct-file", "data-split"} {
+			spec, err := ParseExternalSpec(fmt.Sprintf(`{"format":"paimon-table","scan_mode":%q}`, mode))
+			require.NoError(t, err)
+			require.Equal(t, mode, spec.ScanMode)
+		}
+		_, err := ParseExternalSpec(`{"format":"paimon-table","scan_mode":"native"}`)
+		require.ErrorContains(t, err, "unsupported Paimon scan_mode")
+		_, err = ParseExternalSpec(`{"format":"iceberg-table","scan_mode":"auto"}`)
+		require.ErrorContains(t, err, "only supported")
+	})
+
+	t.Run("paimon scan mode defaults", func(t *testing.T) {
+		for _, value := range []string{`""`, "null"} {
+			spec, err := ParseExternalSpec(fmt.Sprintf(`{"format":"paimon-table","scan_mode":%s}`, value))
+			require.NoError(t, err)
+			require.Equal(t, "auto", spec.ScanMode)
+		}
+		for _, value := range []string{"true", "1", "{}", "[]"} {
+			_, err := ParseExternalSpec(fmt.Sprintf(`{"format":"paimon-table","scan_mode":%s}`, value))
+			require.Error(t, err)
+		}
 	})
 
 	t.Run("invalid snapshot id rejected", func(t *testing.T) {
-		_, err := ParseExternalSpec(`{"format":"iceberg-table","snapshot_id":"abc"}`)
-		require.ErrorContains(t, err, "invalid external spec JSON")
+		for _, format := range []string{FormatIcebergTable, FormatPaimonTable} {
+			_, err := ParseExternalSpec(fmt.Sprintf(`{"format":%q,"snapshot_id":"abc"}`, format))
+			require.ErrorContains(t, err, "invalid external spec JSON")
+		}
+	})
+
+	t.Run("legacy key spelling accepted", func(t *testing.T) {
+		for format := range supportedFormats {
+			t.Run(format, func(t *testing.T) {
+				for _, field := range []string{
+					`"SNAPSHOT_ID":1`, `"Snapshot_Id":"1"`,
+					`"ſnapshot_id":1`,
+					`"COLUMNS":["pk"]`,
+					`"EXTFS":{"anonymous":"true"}`,
+				} {
+					_, err := ParseExternalSpec(fmt.Sprintf(`{"format":%q,%s}`, format, field))
+					require.NoError(t, err, field)
+				}
+				spec, err := ParseExternalSpec(fmt.Sprintf(`{"FORMAT":%q}`, format))
+				require.NoError(t, err)
+				require.Equal(t, format, spec.Format)
+				_, err = ParseExternalSpec(fmt.Sprintf(`{"format":%q,"CUSTOM_OPTION":"unchanged"}`, format))
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("two spellings of one key rejected", func(t *testing.T) {
+		for format := range supportedFormats {
+			t.Run(format, func(t *testing.T) {
+				for _, field := range []string{
+					`"FORMAT":"paimon-table"`,
+					`"snapshot_id":1,"SNAPSHOT_ID":2`,
+				} {
+					_, err := ParseExternalSpec(fmt.Sprintf(`{"format":%q,%s}`, format, field))
+					require.ErrorIs(t, err, merr.ErrParameterInvalid, field)
+					require.ErrorContains(t, err, "differ only in case", field)
+				}
+			})
+		}
 	})
 }
 
-func TestExternalSpecMarshalJSON(t *testing.T) {
-	snapshotID := int64(5320540205222981137)
-	out, err := json.Marshal(ExternalSpec{
-		Format:     FormatIcebergTable,
-		SnapshotID: &snapshotID,
-	})
-	require.NoError(t, err)
-	require.Contains(t, string(out), `"snapshot_id":"5320540205222981137"`)
+// collidingKeySpecs set one key more than once. Each would pass the other
+// ParseExternalSpec checks if the second of the two keys were removed. The
+// first ten are the inputs that TestNormalizeExternalSpec merged before
+// collisions were rejected.
+var collidingKeySpecs = []struct {
+	name, spec, wantErr string
+}{
+	{"format then FORMAT", `{"format":"parquet","FORMAT":"vortex"}`, `external spec keys "format" and "FORMAT" differ only in case`},
+	{"FORMAT then format", `{"FORMAT":"vortex","format":"parquet"}`, `external spec keys "FORMAT" and "format" differ only in case`},
+	{"repeated format", `{"format":"vortex","format":"parquet"}`, `external spec key "format" appears more than once`},
+	{"format then FORMAT null", `{"format":"vortex","FORMAT":null}`, `external spec keys "format" and "FORMAT" differ only in case`},
+	{"snapshot_id then SNAPSHOT_ID null", `{"snapshot_id":7,"SNAPSHOT_ID":null}`, `external spec keys "snapshot_id" and "SNAPSHOT_ID" differ only in case`},
+	{"extfs then EXTFS", `{"extfs":{"region":"us-east-1"},"EXTFS":{"use_ssl":"true"}}`, `external spec keys "extfs" and "EXTFS" differ only in case`},
+	{"extfs then EXTFS null", `{"extfs":{"region":"us-east-1"},"EXTFS":null}`, `external spec keys "extfs" and "EXTFS" differ only in case`},
+	{"columns then COLUMNS", `{"columns":["a"],"COLUMNS":["b"]}`, `external spec keys "columns" and "COLUMNS" differ only in case`},
+	{"columns then COLUMNS null", `{"columns":["a"],"COLUMNS":null}`, `external spec keys "columns" and "COLUMNS" differ only in case`},
+	{"SCAN_MODE then scan_mode", `{"Format":"paimon-table","SCAN_MODE":"data-split","scan_mode":"direct-file"}`, `external spec keys "SCAN_MODE" and "scan_mode" differ only in case`},
+	{"Extfs then extfs", `{"Extfs":{"use_ssl":"true"},"extfs":{"region":"us-east-1"}}`, `external spec keys "Extfs" and "extfs" differ only in case`},
+	{"EXTFS then Extfs", `{"EXTFS":{"region":"us-east-1"},"Extfs":{"use_ssl":"true"}}`, `external spec keys "EXTFS" and "Extfs" differ only in case`},
+	{"extfs null then Extfs", `{"extfs":null,"Extfs":{"use_ssl":"true"}}`, `external spec keys "extfs" and "Extfs" differ only in case`},
+	{"Format then format", `{"Format":"vortex","format":"parquet"}`, `external spec keys "Format" and "format" differ only in case`},
+	{"scan_mode then Unicode fold", `{"format":"paimon-table","scan_mode":"direct-file","ſcan_mode":"data-split"}`, `external spec keys "scan_mode" and "ſcan_mode" differ only in case`},
+	{"cloud_extra then Cloud_Extra", `{"cloud_extra":{"volume_id":"v"},"Cloud_Extra":{"volume_id":"w"}}`, `external spec keys "cloud_extra" and "Cloud_Extra" differ only in case`},
+	{"repeated extfs", `{"extfs":{"region":"us-east-1"},"extfs":{"use_ssl":"true"}}`, `external spec key "extfs" appears more than once`},
+	{"repeated extfs via escape", `{"extfs":{"region":"us-east-1"},"\u0065xtfs":null}`, `external spec key "extfs" appears more than once`},
+	{"repeated unknown key", `{"custom":1,"custom":2}`, `external spec key "custom" appears more than once`},
+	{"repeated extfs key", `{"extfs":{"region":"us-east-1","region":"eu-west-1"}}`, `extfs key "region" appears more than once`},
+	{"extfs keys region then Region", `{"extfs":{"region":"us-east-1","Region":"eu-west-1"}}`, `extfs keys "region" and "Region" differ only in case`},
+	{"extfs keys in a lone EXTFS", `{"EXTFS":{"use_iam":"true","USE_IAM":"false"}}`, `extfs keys "use_iam" and "USE_IAM" differ only in case`},
+	{
+		// A layer in front of Milvus that replaces only the exact "extfs" key
+		// leaves the caller's "Extfs" in place; encoding/json would merge its
+		// keys into extfs.
+		"caller Extfs beside replaced extfs",
+		`{"Extfs":{"gcp_target_service_account":"other@project.iam.gserviceaccount.com"},"cloud_extra":{"volume_id":"v"},"extfs":{"cloud_provider":"gcp","use_iam":"true"}}`,
+		`external spec keys "Extfs" and "extfs" differ only in case`,
+	},
+}
 
-	out, err = json.Marshal(ExternalSpec{Format: FormatParquet})
+func TestParseExternalSpecRejectsCollidingKeys(t *testing.T) {
+	for _, tc := range collidingKeySpecs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseExternalSpec(tc.spec)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.wantErr)
+			err = ValidateExternalSpecKeys(tc.spec)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateExternalSpecKeysAcceptsOneSpellingPerKey(t *testing.T) {
+	for _, spec := range []string{
+		"", "null", "{}",
+		`{"format":"paimon-table","columns":["a"],"snapshot_id":"7","scan_mode":"data-split","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"},"cloud_extra":{"volume_id":"v"}}`,
+		// A lone other spelling of a known key is folded by encoding/json.
+		`{"Format":"paimon-table","COLUMNS":["a"],"Snapshot_Id":7,"ſcan_mode":"data-split","EXTFS":{"region":"us-east-1"},"Cloud_Extra":{}}`,
+		`{"format":"parquet","extfs":null}`,
+		// encoding/json does not fold unknown keys.
+		`{"CUSTOM":1,"custom":2}`,
+		// Nested values are not top-level keys.
+		`{"cloud_extra":{"Format":"x","format":"y","extfs":{},"Extfs":{}}}`,
+		// Other extfs keys are left to the extfs allowlist.
+		`{"extfs":{"credential_json":"{}","shell_command":"x"}}`,
+	} {
+		require.NoError(t, ValidateExternalSpecKeys(spec), spec)
+	}
+	for _, spec := range []string{"{", `{"format":"parquet"} {}`, " "} {
+		require.ErrorIs(t, ValidateExternalSpecKeys(spec), merr.ErrParameterInvalid, spec)
+	}
+}
+
+func TestCanonicalSpecKey(t *testing.T) {
+	for key, want := range map[string]string{
+		"format": "format", "Format": "format", "EXTFS": "extfs",
+		"ſnapshot_id": "snapshot_id", "Cloud_Extra": "cloud_extra",
+		"custom": "custom", "Custom": "Custom",
+	} {
+		require.Equal(t, want, CanonicalSpecKey(key), key)
+	}
+}
+
+func TestExternalSpecMarshalJSON(t *testing.T) {
+	for _, format := range []string{FormatIcebergTable, FormatPaimonTable} {
+		snapshotID := int64(5320540205222981137)
+		out, err := json.Marshal(ExternalSpec{
+			Format:     format,
+			SnapshotID: &snapshotID,
+		})
+		require.NoError(t, err)
+		require.Contains(t, string(out), `"snapshot_id":"5320540205222981137"`)
+	}
+
+	out, err := json.Marshal(ExternalSpec{Format: FormatParquet})
 	require.NoError(t, err)
 	require.NotContains(t, string(out), "snapshot_id")
 }
@@ -183,5 +348,38 @@ func TestBrokerQuerySyntaxAndExactIdentity(t *testing.T) {
 		require.Error(t, err, query)
 		_, err = NewBrokerPolicy([]string{endpoint})
 		require.Error(t, err, query)
+	}
+}
+
+func TestDeltaLakeSnapshotSelection(t *testing.T) {
+	for _, test := range []struct {
+		selector string
+		want     int64
+	}{
+		{"-1", -1},
+		{"0", 0},
+		{"42", 42},
+		{`"0"`, 0},
+		{`"9223372036854775807"`, 9223372036854775807},
+	} {
+		raw := `{"format":"deltalake-table","snapshot_id":` + test.selector + `}`
+		spec, err := ParseExternalSpec(raw)
+		require.NoError(t, err)
+		require.NotNil(t, spec.SnapshotID, test.selector)
+		require.Equal(t, test.want, *spec.SnapshotID, test.selector)
+		normalized, err := NormalizeExternalSpec(raw)
+		require.NoError(t, err)
+		roundTrip, err := ParseExternalSpec(normalized)
+		require.NoError(t, err)
+		require.Equal(t, spec, roundTrip)
+	}
+	for _, selector := range []string{"1.5", "9223372036854775808", `"1garbage"`, "true", "{}"} {
+		_, err := ParseExternalSpec(`{"format":"deltalake-table","snapshot_id":` + selector + `}`)
+		require.Error(t, err, selector)
+	}
+	for _, raw := range []string{`{"format":"deltalake-table"}`, `{"format":"deltalake-table","snapshot_id":null}`} {
+		spec, err := ParseExternalSpec(raw)
+		require.NoError(t, err)
+		require.Nil(t, spec.SnapshotID)
 	}
 }

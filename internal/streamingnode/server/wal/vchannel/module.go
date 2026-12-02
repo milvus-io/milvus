@@ -2,7 +2,6 @@ package vchannel
 
 import (
 	"context"
-	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -14,12 +13,14 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // ModuleConfig contains the initial state and dependencies for one vchannel
@@ -174,7 +175,7 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 		OnMaterialized:         module.markL0Materialized,
 		EarlierSegmentsFlushed: module.earlierSegmentsFlushed,
 	})
-	module.refreshQueryRetentionLocked()
+	module.initializeDataViewRetentionLocked()
 	return module, nil
 }
 
@@ -336,6 +337,15 @@ func (m *VChannelRecoveryModule) IsActive() bool {
 // RequestPersistThrough schedules persistence for buffered data observed by
 // this VChannel through targetTimeTick.
 func (m *VChannelRecoveryModule) RequestPersistThrough(targetTimeTick uint64) {
+	m.requestPersistThrough(targetTimeTick, false)
+}
+
+// RequestPersistThroughUnderPressure promotes persistence needed by the recovery tail.
+func (m *VChannelRecoveryModule) RequestPersistThroughUnderPressure(targetTimeTick uint64) {
+	m.requestPersistThrough(targetTimeTick, true)
+}
+
+func (m *VChannelRecoveryModule) requestPersistThrough(targetTimeTick uint64, underPressure bool) {
 	if m == nil {
 		return
 	}
@@ -345,21 +355,30 @@ func (m *VChannelRecoveryModule) RequestPersistThrough(targetTimeTick uint64) {
 		return
 	}
 	for _, view := range m.segments {
-		view.RequestPersistThrough(targetTimeTick)
+		if underPressure {
+			view.RequestPersistThroughUnderPressure(targetTimeTick)
+		} else {
+			view.RequestPersistThrough(targetTimeTick)
+		}
 	}
-	m.l0Materializer.RequestPersistThrough(targetTimeTick)
+	if underPressure {
+		m.l0Materializer.RequestPersistThroughUnderPressure(targetTimeTick)
+	} else {
+		m.l0Materializer.RequestPersistThrough(targetTimeTick)
+	}
 }
 
 func (m *VChannelRecoveryModule) handleCreateCollectionMessage(msg message.ImmutableCreateCollectionMessageV1) {
 	if m.vchannelView == nil {
 		m.vchannelView = NewVChannelViewFromCreateCollectionMessage(msg)
+		m.initializeDataViewRetentionLocked()
 	} else {
 		replacement, _ := m.vchannelView.ObserveCreateCollectionMessageV1(msg)
 		if replacement != nil {
 			m.vchannelView = replacement
+			m.initializeDataViewRetentionLocked()
 		}
 	}
-	m.refreshQueryRetentionLocked()
 }
 
 func (m *VChannelRecoveryModule) handleCreatePartitionMessage(msg message.ImmutableCreatePartitionMessageV1) {
@@ -455,7 +474,6 @@ func (m *VChannelRecoveryModule) handleCreateSegmentMessage(
 		}
 		view = segment.NewSegmentViewFromCreateSegmentMessageWithConfig(raw, schema, m.segmentViewConfig())
 		m.segments[id] = view
-		m.refreshQueryRetentionLocked()
 		created = true
 	}
 	if view.ObserveCreateSegmentMessageV2(ctx, msg) || created {
@@ -634,6 +652,10 @@ func (m *VChannelRecoveryModule) completeDropsLocked() []message.RetainedImmutab
 
 func releaseDropHandles(handles []message.RetainedImmutableMessage) {
 	for _, handle := range handles {
+		if msg := handle.Message(); msg.MessageType() == message.MessageTypeDropCollection {
+			drop := message.MustAsImmutableDropCollectionMessageV1(msg)
+			metrics.CleanupDataNodeWriteMetrics(paramtable.GetNodeID(), drop.Header().GetCollectionId())
+		}
 		handle.Release()
 	}
 }
@@ -706,10 +728,10 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		)
 		dropReady := dropSnapshot != nil && len(m.segments) == 0 && !queryReferenced
 		if dropReady && m.summaryManager != nil {
-			// A durable collection tombstone forbids new query references. All
-			// existing references and Segment recovery state are gone, so release
-			// the collection-origin pin before waiting for Summary retirement.
-			m.summaryManager.SetQueryRetention(m.vchannel, math.MaxUint64)
+			// The durable tombstone rejects new query references, and all existing
+			// references and Segment recovery state are gone. Release Summary's
+			// pin before waiting for SummaryRetired to avoid a cleanup cycle.
+			m.summaryManager.SetDataViewRetention(m.vchannel, walsummary.DroppedVChannelTimeTick)
 		}
 		if len(cleanupPartitions) > 0 {
 			vchannelChanged = m.vchannelView.ApplyPartitionCleanup(cleanupPartitions) || vchannelChanged
@@ -800,7 +822,6 @@ func (m *VChannelRecoveryModule) completeSegmentCleanup(segmentID int64, view *s
 	delete(m.pendingCleanup, segmentID)
 	delete(m.segments, segmentID)
 	delete(m.querySealed, segmentID)
-	m.refreshQueryRetentionLocked()
 	m.dirtyMu.Lock()
 	delete(m.dirtySegments, segmentID)
 	m.dirtyMu.Unlock()

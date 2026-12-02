@@ -9,28 +9,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-// DefaultBalancePolicy retains target layouts across batches. Actual facts and
-// row predictions remain in the cache and call-local planning context respectively.
+// DefaultBalancePolicy computes placements against the cache and its pinned planning state.
 type DefaultBalancePolicy struct {
-	mu      sync.Mutex
-	layouts layoutManager
-	fanouts map[qviews.ShardID]int
-	search  map[qviews.ShardID]*searchCursor
+	feedback ViewFeedbackReader
+	mu       sync.Mutex
 }
 
 // NewDefaultBalancePolicy creates the standard balance policy.
-func NewDefaultBalancePolicy() *DefaultBalancePolicy {
-	return &DefaultBalancePolicy{}
+func NewDefaultBalancePolicy(options ...PolicyOption) *DefaultBalancePolicy {
+	p := &DefaultBalancePolicy{}
+	for _, option := range options {
+		option(p)
+	}
+	return p
 }
 
 type balanceCandidate struct {
-	shardID qviews.ShardID
-	size    int64
+	shardID  qviews.ShardID
+	size     int64
+	optional bool
 }
 
-// Plan classifies dirty shards, orders mandatory work before optional
-// optimization, and allocates each accepted shard against a shared
-// steady-state row tracker.
+// Plan classifies dirty shards and allocates eligible placements against one
+// projected row tracker. Controller batches arrive in scheduling order.
 func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.ShardID) *BalancePlan {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -41,14 +42,11 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		return plan
 	}
 	snap := newPlanningContext(reader)
-	dirty = p.layouts.prepare(snap, dirty)
-	if p.fanouts == nil {
-		p.fanouts = make(map[qviews.ShardID]int)
-		p.search = make(map[qviews.ShardID]*searchCursor)
-	}
-	snap.fanouts, snap.search = p.fanouts, p.search
+	snap.feedback = p.feedback
+	dirty = prepareLayouts(snap, dirty)
+	plan.RescanCollections = snap.changedLayouts
 
-	var mandatory, optional []balanceCandidate
+	var candidates []balanceCandidate
 	seen := make(map[qviews.ShardID]struct{}, len(dirty))
 	for _, shardID := range dirty {
 		if _, ok := seen[shardID]; ok {
@@ -71,61 +69,39 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		switch action {
 		case actionRelease:
 			plan.Releases = append(plan.Releases, shardID)
-		case actionMust:
-			mandatory = append(mandatory, balanceCandidate{
-				shardID: shardID,
-				size:    shardTotalLoad(snap, shardID),
-			})
-		case actionMayOptimize:
-			if !snap.GetBalanceConfig().OptimizationEnabled {
+		case actionMust, actionMayOptimize:
+			optional := action == actionMayOptimize
+			if optional && (snap.deferOptimization || !snap.GetBalanceConfig().OptimizationEnabled) {
 				continue
 			}
-			optional = append(optional, balanceCandidate{
-				shardID: shardID,
-				size:    shardTotalLoad(snap, shardID),
-			})
+			candidate := balanceCandidate{shardID: shardID, optional: optional}
+			if !snap.boundedBatch {
+				candidate.size = shardTotalLoad(snap, shardID)
+			}
+			candidates = append(candidates, candidate)
 		}
 	}
-
-	sortCandidates(mandatory)
-	sortCandidates(optional)
+	if !snap.boundedBatch {
+		sortCandidates(candidates)
+	}
 
 	projectedRows := initialProjectedRows(snap.NodesMap())
-	for _, shardID := range plan.Releases {
-		projectedRows = withoutRows(projectedRows, currentShardRows(snap, shardID))
-		snap.acceptRows(shardID, nil)
-		delete(p.fanouts, shardID)
-		delete(p.search, shardID)
-	}
-
-	for _, candidate := range mandatory {
-		baseRows := withoutRows(projectedRows, currentShardRows(snap, candidate.shardID))
-		result := allocate(snap, candidate.shardID, baseRows, false)
+	for _, candidate := range candidates {
+		oldRows := currentShardRows(snap, candidate.shardID)
+		subtractRows(projectedRows, oldRows)
+		result := allocate(snap, candidate.shardID, projectedRows, candidate.optional)
 		if result == nil {
+			addRows(projectedRows, oldRows)
 			plan.Retries = append(plan.Retries, candidate.shardID)
 			continue
 		}
-		snap.acceptRows(candidate.shardID, result.rowsByNode)
-		plan.Prepares[candidate.shardID] = result.builder
-		projectedRows = withRows(baseRows, result.rowsByNode)
-	}
-
-	for _, candidate := range optional {
-		baseRows := withoutRows(projectedRows, currentShardRows(snap, candidate.shardID))
-		result := allocate(snap, candidate.shardID, baseRows, true)
-		if result == nil {
-			plan.Retries = append(plan.Retries, candidate.shardID)
-			continue
-		}
-		if result.more {
-			plan.Continues = append(plan.Continues, candidate.shardID)
-		}
-		if assignmentsEqual(currentSegmentNodes(snap, candidate.shardID), result.assignments) {
+		if candidate.optional && assignmentsEqual(currentSegmentNodes(snap, candidate.shardID), result.assignments) {
+			addRows(projectedRows, oldRows)
 			continue
 		}
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
-		plan.Prepares[candidate.shardID] = result.builder
-		projectedRows = withRows(baseRows, result.rowsByNode)
+		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
+		addRows(projectedRows, result.rowsByNode)
 	}
 
 	sort.Slice(plan.Releases, func(i, j int) bool {
@@ -156,34 +132,19 @@ func currentShardRows(snap balanceInput, shardID qviews.ShardID) map[int64]int64
 	return snap.CurrentSize(shardID)
 }
 
-func withoutRows(projected, remove map[int64]int64) map[int64]int64 {
-	result := cloneRows(projected)
-	for nodeID, rows := range remove {
-		if _, ok := result[nodeID]; !ok {
-			continue
-		}
-		result[nodeID] -= rows
-		if result[nodeID] < 0 {
-			result[nodeID] = 0
-		}
+// subtractRows mutates only the batch-owned prediction. Each shard is processed
+// once, and remove comes from the same pinned node versions as the baselines.
+// Rejected/failed allocations restore remove before planning the next shard.
+func subtractRows(projected, remove map[int64]int64) {
+	for node, rows := range remove {
+		projected[node] -= rows
 	}
-	return result
 }
 
-func withRows(base, add map[int64]int64) map[int64]int64 {
-	result := cloneRows(base)
-	for nodeID, rows := range add {
-		result[nodeID] += rows
+func addRows(projected, add map[int64]int64) {
+	for node, rows := range add {
+		projected[node] += rows
 	}
-	return result
-}
-
-func cloneRows(rows map[int64]int64) map[int64]int64 {
-	result := make(map[int64]int64, len(rows))
-	for nodeID, rowCount := range rows {
-		result[nodeID] = rowCount
-	}
-	return result
 }
 
 func assignmentsEqual(current, candidate map[int64]int64) bool {
@@ -200,6 +161,9 @@ func assignmentsEqual(current, candidate map[int64]int64) bool {
 
 func sortCandidates(candidates []balanceCandidate) {
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].optional != candidates[j].optional {
+			return !candidates[i].optional
+		}
 		if candidates[i].size != candidates[j].size {
 			return candidates[i].size > candidates[j].size
 		}

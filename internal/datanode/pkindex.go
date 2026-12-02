@@ -113,6 +113,14 @@ func (node *DataNode) pkindexCompactionSlots() int64 {
 	return node.pkindexCompaction.Slots()
 }
 
+// pkindexCompactionResource includes accepted tasks waiting for a worker.
+func (node *DataNode) pkindexCompactionResource() taskcommon.Resource {
+	if node.pkindexCompaction == nil {
+		return taskcommon.Resource{}
+	}
+	return node.pkindexCompaction.Resource()
+}
+
 func (node *DataNode) pkindexCompactionNotReady() error {
 	if node.pkindexCompaction == nil {
 		return merr.WrapErrServiceNotReady(paramtable.GetRole(), node.GetNodeID(), "pkindex compaction not initialized")
@@ -120,11 +128,11 @@ func (node *DataNode) pkindexCompactionNotReady() error {
 	return nil
 }
 
-func (node *DataNode) createPKIndexCompaction(ctx context.Context, req *pkindexpb.CompactionRequest) (*commonpb.Status, error) {
+func (node *DataNode) createPKIndexCompaction(ctx context.Context, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
 	if err := node.pkindexCompactionNotReady(); err != nil {
 		return merr.Status(err), nil
 	}
-	if err := node.pkindexCompaction.Create(ctx, req); err != nil {
+	if err := node.pkindexCompaction.Create(ctx, req, resource); err != nil {
 		mlog.Warn(ctx, "pkindex compaction task rejected", mlog.FieldTaskID(req.GetTaskId()), mlog.Err(err))
 		return merr.Status(pkindex.ToMerr(err)), nil
 	}

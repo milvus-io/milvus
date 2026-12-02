@@ -93,6 +93,10 @@ type RefreshExternalCollectionTask struct {
 
 	milvusTableSourcePKFieldMu sync.Mutex
 	milvusTableSourcePKField   *schemapb.FieldSchema
+	milvusTableSourceSchemaMu  sync.Mutex
+	milvusTableSourceSchema    *schemapb.CollectionSchema
+	milvusTableFieldIDMapping  map[string]string
+	milvusTableMissingBindings map[int64][]string
 
 	milvusTableSourceDeltalogsMu sync.Mutex
 	milvusTableSourceDeltalogs   map[string][]*datapb.FieldBinlog
@@ -156,6 +160,7 @@ func (t *RefreshExternalCollectionTask) Reset() {
 	t.tr = nil
 	t.keptSegmentIDs = nil
 	t.updatedSegments = nil
+	t.milvusTableMissingBindings = nil
 }
 
 func (t *RefreshExternalCollectionTask) PreExecute(ctx context.Context) error {
@@ -200,6 +205,13 @@ func (t *RefreshExternalCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	t.req.Schema = schema
 	t.columns = packed.GetColumnNamesFromSchema(schema)
+	if spec.Format == externalspec.FormatMilvusTable {
+		// Bind all task reads to the requested snapshot; the collection schema
+		// may still describe the preceding one.
+		schema.ExternalSource = t.req.GetExternalSource()
+		schema.ExternalSpec = t.req.GetExternalSpec()
+		return t.initializeMilvusTableFieldMapping()
+	}
 
 	return nil
 }
@@ -234,7 +246,7 @@ func (t *RefreshExternalCollectionTask) Execute(ctx context.Context) error {
 	}
 
 	// Build current segment -> fragments mapping
-	currentSegmentFragments, err := t.buildCurrentSegmentFragments()
+	currentSegmentFragments, err := t.buildCurrentSegmentFragments(ctx)
 	if err != nil {
 		return merr.Wrap(err, "failed to build current segment fragments")
 	}
@@ -261,7 +273,7 @@ func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx con
 		mlog.Int64("fileIndexBegin", t.req.GetFileIndexBegin()),
 		mlog.Int64("fileIndexEnd", t.req.GetFileIndexEnd()))
 
-	return packed.FetchFragmentsFromExternalSourceWithRange(
+	fragments, err := packed.FetchFragmentsFromExternalSourceWithRange(
 		ctx,
 		t.parsedSpec.Format,
 		t.columns,
@@ -276,6 +288,10 @@ func (t *RefreshExternalCollectionTask) fetchFragmentsFromExternalSource(ctx con
 			RowLimit:     t.req.GetTargetRowsPerSegment(),
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+	return t.bindMilvusTableFragments(fragments)
 }
 
 func (t *RefreshExternalCollectionTask) PostExecute(ctx context.Context) error {
@@ -304,14 +320,22 @@ func (t *RefreshExternalCollectionTask) GetKeptSegmentIDs() []int64 {
 // fragmentKey identifies the L1 data fragment. Delete overlays are handled as
 // manifest-only updates so L0 changes do not force a new target segment ID.
 // Existing file ranges are immutable by the external-table contract; overwrite
-// is unsupported. Properties are therefore not hashed to trigger segment rebuilds.
+// is unsupported. Paimon additionally keys on its snapshot/delete descriptor.
 func fragmentKey(f packed.Fragment) string {
 	return packed.FragmentIdentity(f)
 }
 
 // buildCurrentSegmentFragments builds segment to fragments mapping from current segments
-func (t *RefreshExternalCollectionTask) buildCurrentSegmentFragments() (packed.SegmentFragments, error) {
-	return packed.BuildCurrentSegmentFragments(t.req.GetCurrentSegments(), t.req.GetStorageConfig(), t.columns)
+func (t *RefreshExternalCollectionTask) buildCurrentSegmentFragments(ctx context.Context) (packed.SegmentFragments, error) {
+	if t.milvusTableFieldIDMapping == nil {
+		return packed.BuildCurrentSegmentFragments(t.req.GetCurrentSegments(), t.req.GetStorageConfig(), t.columns)
+	}
+	// Validate prior bindings before classifying any segment, even when new
+	// source fragments will replace it.
+	fragments, missing, err := packed.BuildCurrentMilvusTableSegmentFragments(
+		ctx, t.req.GetCurrentSegments(), t.req.GetStorageConfig(), t.columns, t.milvusTableFieldIDMapping)
+	t.milvusTableMissingBindings = missing
+	return fragments, err
 }
 
 // organizeSegments compares fragments and organizes them into segments
@@ -349,15 +373,15 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	usedFragments := make(map[string]bool)
 	var keptSegments []*datapb.SegmentInfo
 	var patchedSegments []*datapb.SegmentInfo
-	// Reason counters count baseline segments. A segment can increment both
-	// patch counters when deltalogs and missing columns are refreshed together.
+	// Reason counters count baseline segments. A segment can increment multiple
+	// counters when deltalogs and physical columns change together.
 	removedFragmentSegments := 0
 	missingFunctionOutputSegments := 0
 	deltalogRefreshedSegments := 0
 	missingColumnPatchedSegments := 0
 
 	var outputColumns []string
-	if t.hasFunctions() {
+	if t.hasFunctions() && (t.parsedSpec == nil || t.parsedSpec.Format != externalspec.FormatMilvusTable) {
 		var err error
 		outputColumns, err = functionOutputColumnNames(t.req.GetSchema())
 		if err != nil {
@@ -428,45 +452,33 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		if err != nil {
 			return nil, err
 		}
+		restoreMilvusTableColumns := len(missingColumns) > 0 && t.parsedSpec != nil &&
+			t.parsedSpec.Format == externalspec.FormatMilvusTable
 		var patchedSegment *datapb.SegmentInfo
-		if shouldRefreshDeltalogs {
-			if len(outputColumns) > 0 {
-				// ChildFields is sufficient for unchanged segments, but older refreshes
-				// could leave advertised Function outputs absent from the manifest.
-				// Check the pinned manifest before translating deletes or carrying its
-				// outputs. Only confirmed absence triggers a rebuild; read errors must
-				// fail the task rather than turn a storage fault into recomputation.
-				hasOutputs, err := packed.ManifestHasColumns(seg.GetManifestPath(), t.req.GetStorageConfig(), outputColumns)
-				if err != nil {
-					return nil, merr.Wrapf(err, "check retained function output columns for segment %d", seg.GetID())
-				}
-				if !hasOutputs {
-					missingFunctionOutputSegments++
-					taskLog.Info(ctx, "Segment invalidated due to missing retained function output columns",
-						mlog.FieldSegmentID(seg.GetID()),
-						mlog.String("updateReason", "missing_function_output_columns"),
-						mlog.String("manifestPath", seg.GetManifestPath()))
-					// Nothing has marked these fragments used or retained this segment.
-					// Rebuild from the latest orphan fragments below, with new segment
-					// IDs and freshly computed Function outputs. Publication of the
-					// replacement remains the existing job-level atomic update.
-					continue
-				}
-			}
-			updatedSegment, err := t.refreshMilvusTableSegmentManifest(ctx, seg, matchedNewFragments, outputColumns)
+		if shouldRefreshDeltalogs || restoreMilvusTableColumns {
+			updatedSegment, err := t.refreshMilvusTableSegmentManifest(ctx, seg, matchedNewFragments, shouldRefreshDeltalogs)
 			if err != nil {
 				return nil, err
 			}
 			patchedSegment = updatedSegment
-			deltalogRefreshedSegments++
-			taskLog.Info(ctx, "Segment kept with refreshed milvus-table deltalogs",
+			if shouldRefreshDeltalogs {
+				deltalogRefreshedSegments++
+			}
+			if restoreMilvusTableColumns {
+				missingColumnPatchedSegments++
+			}
+			taskLog.Info(ctx, "Segment kept with refreshed milvus-table manifest",
 				mlog.FieldSegmentID(seg.GetID()),
 				mlog.String("updateReason", "refreshed_milvus_table_deltalogs"),
+				mlog.Bool("deltalogsChanged", shouldRefreshDeltalogs),
+				mlog.Strings("restoredColumns", missingColumns),
 				mlog.String("oldManifestPath", seg.GetManifestPath()),
 				mlog.String("newManifestPath", updatedSegment.GetManifestPath()))
 		}
 
-		if len(missingColumns) > 0 {
+		// Milvus-table fragments contain source manifests, not data-file paths.
+		// The refresh above imports their physical groups and retains local artifacts.
+		if len(missingColumns) > 0 && !restoreMilvusTableColumns {
 			segmentToPatch := seg
 			patchFragments := fragments
 			if patchedSegment != nil {
@@ -485,10 +497,11 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 				mlog.Strings("missingColumns", missingColumns))
 		}
 
-		if patchedSegment != nil && len(patchedSegment.GetBinlogs()) == 0 {
+		if patchedSegment != nil && (len(patchedSegment.GetBinlogs()) == 0 || restoreMilvusTableColumns) {
 			// Catalog recovery omits V3 fake binlogs. Even when every physical
 			// column exists, DataCoord requires them on a same-ID manifest patch.
 			// Restore metadata from the final manifest without appending columns.
+			// Repaired columns also invalidate any pre-existing size/coverage estimate.
 			patchedSegment, err = t.rebuildSegmentFakeBinlogs(ctx, patchedSegment, patchedSegment.GetManifestPath())
 			if err != nil {
 				return nil, err
@@ -642,12 +655,33 @@ func coveredFieldsFromChildFields(seg *datapb.SegmentInfo) map[int64]struct{} {
 
 func (t *RefreshExternalCollectionTask) missingExternalColumns(seg *datapb.SegmentInfo) ([]string, error) {
 	schema := t.req.GetSchema()
+	if schema == nil {
+		return nil, nil
+	}
+	if t.milvusTableFieldIDMapping != nil && seg.GetManifestPath() != "" {
+		missing := t.milvusTableMissingBindings[seg.GetID()]
+		if len(missing) == 0 {
+			return nil, nil
+		}
+		names := make(map[string]string)
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			names[strconv.FormatInt(field.GetFieldID(), 10)] = field.GetExternalField()
+		}
+		columns := make([]string, 0, len(missing))
+		for _, id := range missing {
+			if name := names[id]; name != "" {
+				columns = append(columns, name)
+			} else {
+				columns = append(columns, id)
+			}
+		}
+		return columns, nil
+	}
 	resolver := typeutil.NewStorageColumnResolver(schema,
 		typeutil.WithStorageColumnExternalSpec(t.req.GetExternalSpec()))
 	coveredFields := coveredFieldsFromChildFields(seg)
 	var columns []string
-	externalNames := make(map[string]string)
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if field.GetExternalField() == "" {
 			continue
 		}
@@ -656,7 +690,6 @@ func (t *RefreshExternalCollectionTask) missingExternalColumns(seg *datapb.Segme
 		}
 		if column, ok := resolver.ManifestStoredColumnName(field); ok {
 			columns = append(columns, column)
-			externalNames[column] = field.GetExternalField()
 		}
 	}
 	missing := columns
@@ -671,11 +704,7 @@ func (t *RefreshExternalCollectionTask) missingExternalColumns(seg *datapb.Segme
 			return nil, merr.Wrapf(err, "check external columns for segment %d", seg.GetID())
 		}
 	}
-	var missingColumns []string
-	for _, column := range missing {
-		missingColumns = append(missingColumns, externalNames[column])
-	}
-	return missingColumns, nil
+	return missing, nil
 }
 
 func (t *RefreshExternalCollectionTask) patchSegmentForMissingColumns(
@@ -835,62 +864,117 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 			}
 		}
 	} else {
+		// DataCoord derives this target from the configured segment sizing policy
+		// and passes it with the refresh request.
 		targetRowsPerSegment := t.req.GetTargetRowsPerSegment()
+		if targetRowsPerSegment <= 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("external collection target rows per segment must be positive")
+		}
 		if totalRows < targetRowsPerSegment {
 			targetRowsPerSegment = totalRows
 		}
 
-		numSegments := (totalRows + targetRowsPerSegment - 1) / targetRowsPerSegment
-		if numSegments == 0 {
-			numSegments = 1
-		}
-
-		avgRowsPerSegment := totalRows / numSegments
-
-		taskLog.Info(ctx, "Balancing fragments to segments",
-			mlog.Int("numFragments", len(fragments)),
-			mlog.Int64("totalRows", totalRows),
-			mlog.Int64("numSegments", numSegments),
-			mlog.Int64("avgRowsPerSegment", avgRowsPerSegment))
-
-		// Sort fragments by row count descending for better bin-packing
-		sortedFragments := make([]packed.Fragment, len(fragments))
-		copy(sortedFragments, fragments)
-		sort.Slice(sortedFragments, func(i, j int) bool {
-			return sortedFragments[i].RowCount > sortedFragments[j].RowCount
-		})
-
-		// Initialize segment bins
-		type segmentBin struct {
-			fragments []packed.Fragment
-			rowCount  int64
-		}
-		bins := make([]segmentBin, numSegments)
-
-		// Greedy bin-packing: assign each fragment to the bin with lowest current row count
-		for _, f := range sortedFragments {
-			if err := ensureContext(ctx); err != nil {
-				return nil, err
+		isPaimonTask := t.parsedSpec != nil && t.parsedSpec.Format == externalspec.FormatPaimonTable
+		maxDataSplitsPerSegment := int64(len(fragments))
+		if isPaimonTask {
+			maxDataSplitsPerSegment = paramtable.Get().DataNodeCfg.ExternalCollectionPaimonMaxDataSplitsPerSegment.GetAsInt64()
+			if maxDataSplitsPerSegment <= 0 {
+				return nil, merr.WrapErrParameterInvalidMsg("Paimon max DataSplits per segment must be positive")
 			}
-			// Find bin with minimum row count
-			minIdx := 0
-			for i := 1; i < len(bins); i++ {
-				if bins[i].rowCount < bins[minIdx].rowCount {
-					minIdx = i
+		}
+
+		// Native Paimon DataSplits are independent merge domains. Preserve their
+		// bucket boundary while allowing several immutable DataSplits from one
+		// bucket to share a Milvus segment. Direct files keep the same global
+		// packing behavior as Iceberg and other file-based formats.
+		packingGroups := make(map[string][]packed.Fragment)
+		for _, fragment := range fragments {
+			group := ""
+			if isPaimonTask {
+				readPath, bucket, err := packed.PaimonRoutingMeta(fragment.Properties)
+				if err != nil {
+					return nil, err
+				}
+				if readPath == packed.PaimonDataSplitReadPath {
+					group = "paimon-bucket:" + strconv.FormatInt(int64(bucket), 10)
 				}
 			}
-			bins[minIdx].fragments = append(bins[minIdx].fragments, f)
-			bins[minIdx].rowCount += f.RowCount
+			packingGroups[group] = append(packingGroups[group], fragment)
+		}
+		groupNames := make([]string, 0, len(packingGroups))
+		for group := range packingGroups {
+			groupNames = append(groupNames, group)
+		}
+		sort.Strings(groupNames)
+
+		type segmentBin struct {
+			fragments  []packed.Fragment
+			rowCount   int64
+			dataSplits int64
+		}
+		for _, group := range groupNames {
+			groupFragments := packingGroups[group]
+			var groupRows int64
+			for _, fragment := range groupFragments {
+				groupRows += fragment.RowCount
+			}
+
+			numSegments := (groupRows + targetRowsPerSegment - 1) / targetRowsPerSegment
+			isDataSplitGroup := isPaimonTask && group != ""
+			if isDataSplitGroup {
+				dataSplits := int64(len(groupFragments))
+				bySplitLimit := (dataSplits + maxDataSplitsPerSegment - 1) / maxDataSplitsPerSegment
+				if bySplitLimit > numSegments {
+					numSegments = bySplitLimit
+				}
+			}
+			if numSegments == 0 {
+				numSegments = 1
+			}
+
+			sortedFragments := append([]packed.Fragment(nil), groupFragments...)
+			sort.SliceStable(sortedFragments, func(i, j int) bool {
+				return sortedFragments[i].RowCount > sortedFragments[j].RowCount
+			})
+			bins := make([]segmentBin, numSegments)
+			for _, fragment := range sortedFragments {
+				if err := ensureContext(ctx); err != nil {
+					return nil, err
+				}
+				minIdx := -1
+				for index := range bins {
+					if isDataSplitGroup && bins[index].dataSplits >= maxDataSplitsPerSegment {
+						continue
+					}
+					if minIdx < 0 || bins[index].rowCount < bins[minIdx].rowCount {
+						minIdx = index
+					}
+				}
+				if minIdx < 0 {
+					return nil, merr.WrapErrParameterInvalidMsg("cannot place Paimon DataSplit within per-segment limit %d", maxDataSplitsPerSegment)
+				}
+				bins[minIdx].fragments = append(bins[minIdx].fragments, fragment)
+				bins[minIdx].rowCount += fragment.RowCount
+				if isDataSplitGroup {
+					bins[minIdx].dataSplits++
+				}
+			}
+
+			for _, bin := range bins {
+				if len(bin.fragments) == 0 {
+					continue
+				}
+				if err := appendWork(bin.rowCount, bin.fragments); err != nil {
+					return nil, err
+				}
+			}
 		}
 
-		for _, bin := range bins {
-			if len(bin.fragments) == 0 {
-				continue
-			}
-			if err := appendWork(bin.rowCount, bin.fragments); err != nil {
-				return nil, err
-			}
-		}
+		taskLog.Info(ctx, "Balanced fragments to segments",
+			mlog.Int("numFragments", len(fragments)),
+			mlog.Int64("totalRows", totalRows),
+			mlog.Int("packingGroups", len(packingGroups)),
+			mlog.Int("numSegments", len(works)))
 	}
 
 	taskLog.Info(ctx, "Allocated segment IDs, starting manifest creation",
@@ -1098,6 +1182,7 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 			NumOfRows:      work.rowCount,
 			ManifestPath:   manifestPaths[i],
 			StorageVersion: storage.StorageV3,
+			SchemaVersion:  t.req.GetSchema().GetVersion(),
 			Level:          datapb.SegmentLevel_L1,
 			// Fake binlog so downstream treats external segments like normal
 			// StorageV3 segments. MemorySize is pre-computed from Take sampling
@@ -1161,6 +1246,9 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 	segmentID int64,
 	fragments []packed.Fragment,
 ) (string, error) {
+	if t.parsedSpec != nil && t.parsedSpec.Format == externalspec.FormatMilvusTable {
+		return "", merr.WrapErrParameterInvalidMsg("milvus-table external collection does not support function output fields")
+	}
 	basePath := storage.SegmentManifestBasePath(
 		t.req.GetStorageConfig().GetRootPath(),
 		t.req.GetCollectionID(),
@@ -1182,9 +1270,6 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 	if err != nil {
 		return "", err
 	}
-	if t.parsedSpec.Format == externalspec.FormatMilvusTable {
-		return t.postProcessMilvusTableDeltalogs(ctx, basePath, manifestPath, segmentID, fragments)
-	}
 	return manifestPath, nil
 }
 
@@ -1196,7 +1281,7 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 func buildFakeBinlogs(logID, numRows, memorySize int64, schema *schemapb.CollectionSchema, format string) []*datapb.FieldBinlog {
 	var childFields []int64
 	if schema != nil {
-		for _, field := range schema.GetFields() {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
 			childFields = append(childFields, field.GetFieldID())
 		}
 	}
@@ -1249,10 +1334,15 @@ func sumFieldSizes(fieldSizes map[string]int64, schema *schemapb.CollectionSchem
 	}
 	columnResolver := typeutil.NewStorageColumnResolver(schema)
 	var total int64
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		columnName, ok := columnResolver.SourceDataColumnName(field)
 		if !ok {
 			continue
+		}
+		if !columnResolver.IsMilvusTable() {
+			// Sampling reports each logical projection separately: sibling Struct
+			// children share a physical parent but have distinct decoded sizes.
+			columnName = field.GetExternalField()
 		}
 		if avgBytes, ok := fieldSizes[columnName]; ok && avgBytes > 0 {
 			total += avgBytes

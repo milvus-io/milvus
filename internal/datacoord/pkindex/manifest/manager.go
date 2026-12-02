@@ -495,7 +495,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	next.CheckpointTimeTick = req.GetCheckpointTimeTick()
 	added := cloneSSTs(req.GetAddSsts())
 	for _, s := range added {
-		s.RunId = 0 // a flush always creates L0 tables
+		s.SortedRunId = 0 // a flush always creates L0 tables
 	}
 	next.Ssts = append(added, next.GetSsts()...)
 	return next, nil
@@ -555,6 +555,10 @@ func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest
 
 // isAppliedCompaction reports whether the inputs of c are not empty, no input is
 // in present, and all outputs of c are in present.
+// With no outputs (all tombstones dropped), missing inputs cannot distinguish
+// this task's committed removal from another concurrent or active/standby task
+// replacing the same inputs. Convergence relies on the Inspector reevaluating
+// the current manifest after the task ends.
 func isAppliedCompaction(present map[int64]struct{}, c Compaction) bool {
 	if len(c.Inputs) == 0 {
 		return false
@@ -621,28 +625,28 @@ func checkRunEdit(vchannel string, list []*pkindexpb.SSTRef, start, n int, outpu
 	stale := func(format string, args ...any) error {
 		return errors.Wrapf(ErrStaleEdit, "vchannel %s: "+format, append([]any{vchannel}, args...)...)
 	}
-	if first := list[start]; first.GetRunId() != 0 && start > 0 && list[start-1].GetRunId() == first.GetRunId() {
-		return stale("input %d splits run %d", first.GetId(), first.GetRunId())
+	if first := list[start]; first.GetSortedRunId() != 0 && start > 0 && list[start-1].GetSortedRunId() == first.GetSortedRunId() {
+		return stale("input %d splits run %d", first.GetId(), first.GetSortedRunId())
 	}
 	end := start + n
-	if last := list[end-1]; last.GetRunId() != 0 && end < len(list) && list[end].GetRunId() == last.GetRunId() {
-		return stale("input %d splits run %d", last.GetId(), last.GetRunId())
+	if last := list[end-1]; last.GetSortedRunId() != 0 && end < len(list) && list[end].GetSortedRunId() == last.GetSortedRunId() {
+		return stale("input %d splits run %d", last.GetId(), last.GetSortedRunId())
 	}
 	if len(outputs) == 0 {
 		return nil
 	}
-	runID := outputs[0].GetRunId()
-	if runID == 0 {
+	sortedRunID := outputs[0].GetSortedRunId()
+	if sortedRunID == 0 {
 		return stale("outputs have no run id")
 	}
 	for _, s := range list {
-		if s.GetRunId() == runID {
-			return stale("run %d is already in the manifest", runID)
+		if s.GetSortedRunId() == sortedRunID {
+			return stale("run %d is already in the manifest", sortedRunID)
 		}
 	}
 	for i, o := range outputs {
-		if o.GetRunId() != runID {
-			return stale("output %d has run %d, the first output has run %d", o.GetId(), o.GetRunId(), runID)
+		if o.GetSortedRunId() != sortedRunID {
+			return stale("output %d has run %d, the first output has run %d", o.GetId(), o.GetSortedRunId(), sortedRunID)
 		}
 		if bytes.Compare(o.GetMinKey(), o.GetMaxKey()) > 0 {
 			return stale("output %d has min key above its max key", o.GetId())
@@ -659,7 +663,7 @@ func checkRunEdit(vchannel string, list []*pkindexpb.SSTRef, start, n int, outpu
 func checkL0Prefix(vchannel string, list []*pkindexpb.SSTRef) error {
 	seenRun := false
 	for _, s := range list {
-		if s.GetRunId() != 0 {
+		if s.GetSortedRunId() != 0 {
 			seenRun = true
 		} else if seenRun {
 			return errors.Wrapf(ErrStaleEdit, "vchannel %s: L0 table %d is behind a run", vchannel, s.GetId())

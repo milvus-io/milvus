@@ -54,6 +54,10 @@ import (
 // the CollectionSource. It shares its slices and maps with RootCoord's
 // model, which RootCoord replaces rather than modifies: callers must not
 // modify any field, and copy one before handing it to code that may.
+// Schema.Fields, and the Fields of each Schema.StructArrayFields entry,
+// hold RootCoord's own field schemas (model.Field), shared with its
+// model and with other views: clone the schema (typeutil.Clone) before
+// modifying any field in it.
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
@@ -70,10 +74,9 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
-	Properties         map[string]string
-	// PropertyPairs holds Properties in RootCoord's order, as describe
-	// reports them.
-	PropertyPairs  []*commonpb.KeyValuePair
+	// Properties holds the collection properties in RootCoord's order,
+	// as describe reports them.
+	Properties     []*commonpb.KeyValuePair
 	DatabaseName   string
 	DatabaseID     int64
 	StartPositions []*commonpb.KeyDataPair
@@ -139,10 +142,21 @@ type MetaView interface {
 type MetaStore interface {
 	MetaView
 
-	// Segments — write (in-memory only)
+	// Segments — write (in-memory only). Each top-level SegmentInfo handed
+	// to PutSegment, LoadSegments or ApplySegments must not be visible to
+	// readers yet: the store may rewrite its fields in place. Its nested
+	// messages may be shared and are never written.
 	PutSegment(segment *datapb.SegmentInfo)
 	RemoveSegment(segmentID int64)
 	LoadSegments(segments []*datapb.SegmentInfo)
+	// ApplySegments installs puts and removes removes as one write: a read of
+	// several segments observes all of it or none of it, and a point read sees
+	// the segments it keeps or adds before those it retires or removes. hook,
+	// if not nil, runs before the write becomes visible to such reads.
+	ApplySegments(puts []*datapb.SegmentInfo, removes []int64, hook func())
+	// ViewCollection runs read while no segment write of collectionID is in
+	// flight. read must only use GetSegment.
+	ViewCollection(collectionID int64, read func())
 
 	// Collections — write. Only while the store's own Collections
 	// is current (standalone DataCoord, tests); once SetCollectionSource
@@ -187,13 +201,11 @@ type MetaStore interface {
 }
 
 type metaStore struct {
+	// mu guards collections and checkpoints; segments has its own locking.
 	mu      sync.RWMutex
 	catalog metastore.DataCoordCatalog
 
-	// Segment storage + indexes
-	segments   map[int64]*datapb.SegmentInfo
-	segCollIdx map[int64]map[int64]struct{}
-	segChanIdx map[string]map[int64]struct{}
+	segments atomic.Pointer[segmentTable]
 
 	// Collection reads forward to source, without holding mu.
 	source atomic.Pointer[collectionSourceBox]
@@ -202,6 +214,10 @@ type metaStore struct {
 
 	// Channel checkpoints
 	checkpoints map[string]*msgpb.MsgPosition
+
+	// prunable caches the prunable null-count fields per collection (see
+	// prunableNullCountFields).
+	prunable typeutil.ConcurrentMap[int64, *prunableEntry]
 }
 
 // NewMetaStore creates an empty, ready-to-use MetaStore that owns the
@@ -211,11 +227,12 @@ type metaStore struct {
 func NewMetaStore(catalog metastore.DataCoordCatalog) MetaStore {
 	s := &metaStore{
 		catalog:     catalog,
-		segments:    make(map[int64]*datapb.SegmentInfo),
-		segCollIdx:  make(map[int64]map[int64]struct{}),
-		segChanIdx:  make(map[string]map[int64]struct{}),
 		checkpoints: make(map[string]*msgpb.MsgPosition),
 	}
+	s.segments.Store(newSegmentTable())
+	s.OnCollectionRemoved(func(collectionID int64) {
+		s.prunable.Remove(collectionID)
+	})
 	s.SetCollectionSource(NewCollections())
 	return s
 }
@@ -236,147 +253,61 @@ func (s *metaStore) InternalCatalog() metastore.DataCoordCatalog {
 // --- Segment read methods ---
 
 func (s *metaStore) GetSegment(segmentID int64) (*datapb.SegmentInfo, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	seg, ok := s.segments[segmentID]
-	return seg, ok
+	return s.segments.Load().get(segmentID)
 }
 
 func (s *metaStore) GetSegmentsByIDs(segmentIDs []int64) map[int64]*datapb.SegmentInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	result := make(map[int64]*datapb.SegmentInfo, len(segmentIDs))
-	for _, id := range segmentIDs {
-		if seg, ok := s.segments[id]; ok {
-			result[id] = seg
-		}
-	}
-	return result
+	return s.segments.Load().byIDs(segmentIDs)
 }
 
 func (s *metaStore) GetAllSegments() map[int64]*datapb.SegmentInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	result := make(map[int64]*datapb.SegmentInfo, len(s.segments))
-	for id, seg := range s.segments {
-		result[id] = seg
-	}
-	return result
+	return s.segments.Load().all()
 }
 
 func (s *metaStore) GetSegments(collectionID int64) map[int64]*datapb.SegmentInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ids, ok := s.segCollIdx[collectionID]
-	if !ok {
-		return nil
-	}
-	result := make(map[int64]*datapb.SegmentInfo, len(ids))
-	for id := range ids {
-		result[id] = s.segments[id]
-	}
-	return result
+	return s.segments.Load().collection(collectionID)
 }
 
 func (s *metaStore) GetSegmentsByChannel(channel string) map[int64]*datapb.SegmentInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ids, ok := s.segChanIdx[channel]
-	if !ok {
-		return nil
-	}
-	result := make(map[int64]*datapb.SegmentInfo, len(ids))
-	for id := range ids {
-		result[id] = s.segments[id]
-	}
-	return result
+	return s.segments.Load().channel(channel)
+}
+
+func (s *metaStore) ViewCollection(collectionID int64, read func()) {
+	s.segments.Load().view(collectionID, read)
 }
 
 // --- Segment write methods (in-memory) ---
 
 // PutSegment inserts or replaces a segment and emits the matching
-// DataCoordNumSegments change.
+// DataCoordNumSegments change. Like ApplySegments and LoadSegments, it
+// normalizes segment in place (see normalizeSegment), so segment must not be
+// visible to readers yet; its nested messages may be shared and are never
+// written.
 func (s *metaStore) PutSegment(segment *datapb.SegmentInfo) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.putSegmentLocked(segment)
+	s.normalizeSegment(segment)
+	s.segments.Load().apply([]*datapb.SegmentInfo{segment}, nil, nil, true)
 }
 
 // RemoveSegment deletes a segment and decrements DataCoordNumSegments.
 func (s *metaStore) RemoveSegment(segmentID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old, ok := s.segments[segmentID]
-	if !ok {
-		return
-	}
-	s.removeSegmentIndexes(segmentID, old)
-	delete(s.segments, segmentID)
-	labels := segMetricLabels(old)
-	metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Dec()
+	s.segments.Load().apply(nil, []int64{segmentID}, nil, true)
 }
 
-// putSegmentLocked is the single write path that keeps DataCoordNumSegments
-// in sync with the in-memory segments. Caller must hold s.mu.
-func (s *metaStore) putSegmentLocked(segment *datapb.SegmentInfo) {
-	id := segment.GetID()
-	if old, exists := s.segments[id]; exists {
-		s.emitSegmentMetricTransition(old, segment)
-		s.removeSegmentIndexes(id, old)
-	} else {
-		labels := segMetricLabels(segment)
-		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Inc()
+func (s *metaStore) ApplySegments(puts []*datapb.SegmentInfo, removes []int64, hook func()) {
+	for _, segment := range puts {
+		s.normalizeSegment(segment)
 	}
-	s.segments[id] = segment
-	s.addSegmentIndexes(id, segment)
+	s.segments.Load().apply(puts, removes, hook, true)
 }
 
 func (s *metaStore) LoadSegments(segments []*datapb.SegmentInfo) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, seg := range segments {
-		id := seg.GetID()
-		if old, exists := s.segments[id]; exists {
-			s.removeSegmentIndexes(id, old)
-		}
-		s.segments[id] = seg
-		s.addSegmentIndexes(id, seg)
+	for _, segment := range segments {
+		s.normalizeSegment(segment)
 	}
+	s.segments.Load().apply(segments, nil, nil, false)
 }
 
-func (s *metaStore) addSegmentIndexes(id int64, seg *datapb.SegmentInfo) {
-	collID := seg.GetCollectionID()
-	if s.segCollIdx[collID] == nil {
-		s.segCollIdx[collID] = make(map[int64]struct{})
-	}
-	s.segCollIdx[collID][id] = struct{}{}
-
-	ch := seg.GetInsertChannel()
-	if s.segChanIdx[ch] == nil {
-		s.segChanIdx[ch] = make(map[int64]struct{})
-	}
-	s.segChanIdx[ch][id] = struct{}{}
-}
-
-func (s *metaStore) removeSegmentIndexes(id int64, seg *datapb.SegmentInfo) {
-	collID := seg.GetCollectionID()
-	if ids, ok := s.segCollIdx[collID]; ok {
-		delete(ids, id)
-		if len(ids) == 0 {
-			delete(s.segCollIdx, collID)
-		}
-	}
-
-	ch := seg.GetInsertChannel()
-	if ids, ok := s.segChanIdx[ch]; ok {
-		delete(ids, id)
-		if len(ids) == 0 {
-			delete(s.segChanIdx, ch)
-		}
-	}
-}
-
-func (s *metaStore) emitSegmentMetricTransition(old, updated *datapb.SegmentInfo) {
+func segmentMetricTransition(old, updated *datapb.SegmentInfo) {
 	oldLabels := segMetricLabels(old)
 	newLabels := segMetricLabels(updated)
 	if oldLabels != newLabels {
@@ -709,8 +640,10 @@ func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typ
 
 // SegmentNormalizer validates and rewrites a segment loaded from the catalog
 // before it enters the store. It returns the segment to install, which may be
-// the input itself. It runs concurrently across collections, so it must be
-// safe for concurrent use.
+// the input itself. The store then rewrites the returned segment and its
+// nested messages in place, so they must not be shared with anything else.
+// It runs concurrently across collections, so it must be safe for concurrent
+// use.
 type SegmentNormalizer func(segment *datapb.SegmentInfo) (*datapb.SegmentInfo, error)
 
 // LoadFromCatalog loads segments and channel checkpoints. A non-nil normalize
@@ -724,10 +657,8 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 	// behind -- and if the catalog's collection set shrank in between, those
 	// orphans stay resolvable to QueryCoord forever. Start from empty so each
 	// attempt reflects exactly what the catalog holds now.
+	s.segments.Store(newSegmentTable())
 	s.mu.Lock()
-	s.segments = make(map[int64]*datapb.SegmentInfo)
-	s.segCollIdx = make(map[int64]map[int64]struct{})
-	s.segChanIdx = make(map[string]map[int64]struct{})
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
 
@@ -750,6 +681,22 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 					}
 				}
 			}
+			// Normalize here, in parallel and in place: the catalog
+			// decodes fresh protos for this load, and normalize must not
+			// return shared ones, so no one else sees these segments or
+			// their nested messages yet. The collection is looked up once,
+			// and its prunable fields on its first segment with null
+			// counts.
+			coll, _ := s.GetCollection(collID)
+			vchannels := vchannelsOf(coll)
+			var prunable map[int64]struct{}
+			prunableLoaded := false
+			for _, segment := range segments {
+				if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
+					prunable, prunableLoaded = s.prunableFieldsOf(collID, coll), true
+				}
+				normalizeWith(segment, vchannels, prunable, false)
+			}
 			collectionSegments[i] = segments
 			return nil, nil
 		}))
@@ -757,8 +704,9 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 	if err := conc.AwaitAll(futures...); err != nil {
 		return err
 	}
+	// Install without LoadSegments: the segments are normalized already.
 	for _, segments := range collectionSegments {
-		s.LoadSegments(segments)
+		s.segments.Load().apply(segments, nil, nil, false)
 	}
 
 	s.emitSegmentMetrics()
@@ -776,9 +724,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 
 	s.emitCheckpointMetrics()
 
-	s.mu.RLock()
-	numSegments := len(s.segments)
-	s.mu.RUnlock()
+	numSegments := s.segments.Load().len()
 
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
 		mlog.Int("numSegments", numSegments),
@@ -788,11 +734,8 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 }
 
 func (s *metaStore) emitSegmentMetrics() {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	metrics.DataCoordNumSegments.Reset()
-	for _, segment := range s.segments {
+	s.segments.Load().rangeAll(func(segment *datapb.SegmentInfo) {
 		labels := segMetricLabels(segment)
 		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Inc()
 
@@ -808,7 +751,7 @@ func (s *metaStore) emitSegmentMetrics() {
 
 			metrics.FlushedSegmentFileNum.WithLabelValues(metrics.DeleteFileLabel).Observe(float64(stats.GetDeltaBinlogCount()))
 		}
-	}
+	})
 }
 
 func (s *metaStore) emitCheckpointMetrics() {

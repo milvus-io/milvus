@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -35,9 +36,9 @@ import (
 
 // This file implements the meta-layer of SegmentChangeGroup, the atomic
 // publication unit of batch segment changes. The in-memory table lives on
-// `meta` and is guarded by segMu: the group record composes into the same
-// catalog txn as segment writes (see UpdateSegmentsInfoAndChangeGroups), so it
-// shares the segment lock. This is the layer that later batch pipelines
+// `meta` and is guarded by meta.groupMu: the group record composes into the
+// same composite write as segment writes (see UpdateSegmentsInfoAndChangeGroups),
+// which take it after the writer locks of their segments. This is the layer that later batch pipelines
 // (import, compaction, copy, ...) call to stage and publish their outputs, and
 // that the DataView integration (PR #52537) extends by composing a DataView
 // snapshot action into the same txn.
@@ -55,9 +56,18 @@ func WrapErrSegmentChangeGroupNotFound(groupID int64) error {
 // — is a data-integrity violation and is reported as an error so recovery can
 // fail closed instead of silently picking a winner.
 func (m *Meta) loadSegmentChangeGroups(ctx context.Context) (map[int64]*model.SegmentChangeGroup, map[int64]int64, map[int64]int64, error) {
-	groups, err := m.Catalog.ListSegmentChangeGroups(ctx)
+	// The catalog fails closed on a malformed record and names its key: a
+	// group record is the sole owner of its staged members' visibility
+	// (SegmentInfo has no change_group_id field), so skipping a bad key would
+	// orphan its members.
+	listed, err := m.Catalog.List(ctx, metastore.SegmentGroupType, nil, metastore.ListOptions{})
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	groups := make([]*model.SegmentChangeGroup, 0, len(listed.Values))
+	// List returns values of the type's Go type only.
+	for _, v := range listed.Values {
+		groups = append(groups, v.(*model.SegmentChangeGroup))
 	}
 	byID := make(map[int64]*model.SegmentChangeGroup, len(groups))
 	staged := make(map[int64]int64)
@@ -114,6 +124,15 @@ func (m *Meta) loadSegmentChangeGroups(ctx context.Context) (map[int64]*model.Se
 			superseded[id] = group.GroupID
 		}
 	}
+	for _, g := range byID {
+		if g.PreviousGroupID == 0 {
+			continue
+		}
+		previous := byID[g.PreviousGroupID]
+		if previous == nil || previous.CollectionID != g.CollectionID || previous.Source != g.Source || previous.SourceJobID != g.SourceJobID || previous.VChannel != g.VChannel || previous.SubgroupOrdinal+1 != g.SubgroupOrdinal {
+			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("invalid predecessor of segment change subgroup %d", g.GroupID)
+		}
+	}
 	return byID, staged, superseded, nil
 }
 
@@ -129,8 +148,9 @@ func (m *Meta) AddSegmentChangeGroup(ctx context.Context, group *model.SegmentCh
 	if err := group.Validate(); err != nil {
 		return err
 	}
-	m.SegMu.Lock()
-	defer m.SegMu.Unlock()
+	defer m.LockSegments(segmentChangeGroupSegmentIDs(group)...)()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	return m.addSegmentChangeGroupLocked(ctx, group)
 }
 
@@ -139,6 +159,9 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 	if existing := m.segmentChangeGroups[group.GroupID]; existing != nil {
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d already exists in collection %d", group.GroupID, group.CollectionID)
+	}
+	if err := validateSegmentChangePredecessor(group, m.segmentChangeGroups[group.PreviousGroupID]); err != nil {
+		return err
 	}
 	if err := m.validateSegmentChangeGroupOwnershipLocked(group); err != nil {
 		return err
@@ -150,6 +173,7 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 		return err
 	}
 	m.segmentChangeGroups[group.GroupID] = group.Clone()
+	m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
 	if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
 		for _, id := range group.NewSegmentIDs {
 			m.stagedSegmentToGroup[id] = group.GroupID
@@ -182,7 +206,7 @@ func containsInt64(list []int64, id int64) bool {
 // parent would, on double publish, expose two visible outputs covering the
 // same logical rows. L0 is the explicit exception (monotonic delta
 // application, absorbed by the DataView delta watermark), and groups never
-// stage L0. The caller holds segMu; it must be invoked for every group
+// stage L0. The caller holds groupMu; it must be invoked for every group
 // creation entry point — both the standalone AddSegmentChangeGroup and the
 // composite UpdateSegmentsInfoAndChangeGroups — so there is no defensive gap.
 func (m *Meta) validateSegmentChangeGroupOwnershipLocked(group *model.SegmentChangeGroup) error {
@@ -195,9 +219,12 @@ func (m *Meta) validateSegmentChangeGroupOwnershipLocked(group *model.SegmentCha
 // see claims staged by sibling group actions within the SAME txn (review N1) —
 // the in-memory indexes are only updated after the catalog write, so without
 // this a single txn carrying two conflicting new groups would both pass and
-// break the invariant at the persistence layer. The caller holds segMu.
+// break the invariant at the persistence layer. The caller holds groupMu.
 func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.SegmentChangeGroup, staged, superseded map[int64]int64) error {
 	for _, id := range group.NewSegmentIDs {
+		if seg := m.Segments.GetSegment(id); seg != nil && ((!seg.GetIsInvisible() && !seg.GetIsImporting() && !isEmptySegmentChangeOutput(seg)) || seg.GetCollectionID() != group.CollectionID || seg.GetLevel() == datapb.SegmentLevel_L0) {
+			return merr.WrapErrDataIntegrityMsg("segment change group %d cannot stage visible, foreign, or L0 member %d", group.GroupID, id)
+		}
 		if owner, ok := staged[id]; ok {
 			return merr.WrapErrDataIntegrityMsg(
 				"segment %d is already staged by segment change group %d", id, owner)
@@ -231,7 +258,7 @@ func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.Seg
 // ALREADY-REGISTERED group: the transition must be legal AND the member set
 // (NewSegmentIDs / SupersededSegmentIDs) must be unchanged — members are fixed
 // at registration, so a transition that smuggles in new references would
-// bypass the anti-duplication check. The caller holds segMu.
+// bypass the anti-duplication check. The caller holds groupMu.
 func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentChangeGroup) error {
 	current := m.segmentChangeGroups[group.GroupID]
 	if current == nil {
@@ -260,6 +287,16 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d member set changed during transition %s -> %s; members are fixed at registration",
 			group.GroupID, current.State, group.State)
+	}
+	if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
+		if groupHasCommittedImportFence(current) {
+			return merr.WrapErrDataIntegrityMsg("cannot abandon WAL-committed import group %d", group.GroupID)
+		}
+		for _, id := range current.NewSegmentIDs {
+			if seg := m.Segments.GetSegment(id); seg != nil && seg.GetState() != commonpb.SegmentState_Dropped && !seg.GetIsInvisible() {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d cannot fail or abort after member %d became visible", group.GroupID, id)
+			}
+		}
 	}
 	return nil
 }
@@ -297,8 +334,9 @@ func (m *Meta) UpdateSegmentChangeGroup(ctx context.Context, group *model.Segmen
 	if err := group.Validate(); err != nil {
 		return err
 	}
-	m.SegMu.Lock()
-	defer m.SegMu.Unlock()
+	defer m.LockSegments(segmentChangeGroupSegmentIDs(group)...)()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	m.ensureSegmentChangeGroupStoreLocked()
 	current := m.segmentChangeGroups[group.GroupID]
 	// chyezh#2a: COMMITTED is reachable ONLY through the composite publish path
@@ -346,8 +384,8 @@ func mergeTransitionOntoRecord(current, group *model.SegmentChangeGroup) *model.
 
 // GetSegmentChangeGroup returns a clone of the group, or nil when unknown.
 func (m *Meta) GetSegmentChangeGroup(ctx context.Context, collectionID, groupID int64) *model.SegmentChangeGroup {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
 	group := m.segmentChangeGroups[groupID]
 	if group == nil || (collectionID > 0 && group.CollectionID != collectionID) {
 		return nil
@@ -358,8 +396,8 @@ func (m *Meta) GetSegmentChangeGroup(ctx context.Context, collectionID, groupID 
 // GetSegmentChangeGroupsByCollection returns clones of all groups of a
 // collection, in unspecified order. collectionID <= 0 returns every group.
 func (m *Meta) GetSegmentChangeGroupsByCollection(ctx context.Context, collectionID int64) []*model.SegmentChangeGroup {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
 	groups := make([]*model.SegmentChangeGroup, 0, len(m.segmentChangeGroups))
 	for _, group := range m.segmentChangeGroups {
 		if collectionID > 0 && group.CollectionID != collectionID {
@@ -373,8 +411,8 @@ func (m *Meta) GetSegmentChangeGroupsByCollection(ctx context.Context, collectio
 // GetSegmentChangeGroupBySegmentID returns the group that currently stages
 // segmentID (STAGED/READY), or nil when the segment is not staged.
 func (m *Meta) GetSegmentChangeGroupBySegmentID(ctx context.Context, segmentID int64) *model.SegmentChangeGroup {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
 	groupID, ok := m.stagedSegmentToGroup[segmentID]
 	if !ok {
 		return nil
@@ -389,8 +427,12 @@ func (m *Meta) GetSegmentChangeGroupBySegmentID(ctx context.Context, segmentID i
 // HasStagedSegment reports whether segmentID is currently a STAGED/READY member
 // of a group in collectionID.
 func (m *Meta) HasStagedSegment(ctx context.Context, collectionID, segmentID int64) bool {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	return m.hasStagedSegmentLocked(collectionID, segmentID)
+}
+
+func (m *Meta) hasStagedSegmentLocked(collectionID, segmentID int64) bool {
 	groupID, ok := m.stagedSegmentToGroup[segmentID]
 	if !ok {
 		return false
@@ -399,30 +441,67 @@ func (m *Meta) HasStagedSegment(ctx context.Context, collectionID, segmentID int
 	return group != nil && (collectionID <= 0 || group.CollectionID == collectionID)
 }
 
-// aliveStagedMembers returns the set of segments currently staged by an ALIVE
-// (STAGED/READY) group of collectionID (collectionID <= 0 returns members of
-// every collection). The legacy view paths use it to exclude staged members
-// from every read surface — including ones that do not filter IsInvisible
-// (e.g. getEarliestSegmentDMLPos, design R10) — without per-segment locking.
-// Staged members are invisible by construction, but a view that only filters
-// IsImporting would otherwise leak their DML position / partition into the
-// read set.
-func (m *Meta) AliveStagedMembers(ctx context.Context, collectionID int64) typeutil.UniqueSet {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
-	members := typeutil.NewUniqueSet()
-	for _, g := range m.segmentChangeGroups {
-		if collectionID > 0 && g.CollectionID != collectionID {
-			continue
-		}
-		if g.State != model.SegmentChangeStateStaged && g.State != model.SegmentChangeStateReady {
-			continue
-		}
-		for _, id := range g.NewSegmentIDs {
-			members.Insert(id)
+// unpublishedSegmentMembers covers ALIVE and FAILED/ABORTED members awaiting
+// reclamation. Releasing ALIVE ownership must not expose such members as
+// growing segments in the legacy view during a cleanup retry.
+func (m *Meta) UnpublishedSegmentMembers(ctx context.Context, collectionID int64) typeutil.UniqueSet {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	return m.segmentChangeExclusionsLocked(collectionID, false)
+}
+
+// snapshotCandidateSegments reads the change-group exclusions and SegmentMeta
+// from one version. Otherwise a publish between two reads can retire parents
+// while the snapshot still excludes their newly committed replacements.
+func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
+	return m.Segments.GetSegmentsBySelector(WithCollection(collectionID), SegmentFilterFunc(func(info *SegmentInfo) bool {
+		return info.GetState() != commonpb.SegmentState_Dropped && !info.GetIsImporting() && !unpublished.Contain(info.GetID())
+	}))
+}
+
+// stagedSegmentMembers is the async-work set: terminal groups remain excluded
+// from queries, but must not acquire new stats work while awaiting reclamation.
+func (m *Meta) StagedSegmentMembers(collectionID int64) typeutil.UniqueSet {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	ids := typeutil.NewUniqueSet()
+	for id, groupID := range m.stagedSegmentToGroup {
+		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) {
+			ids.Insert(id)
 		}
 	}
-	return members
+	return ids
+}
+
+// segmentChangeExclusionsLocked optionally protects the still-visible parents
+// from a second compaction while their replacement is staged. The reservation
+// check under the segment writer locks and groupMu remains authoritative if
+// registration races selection.
+func (m *Meta) segmentChangeExclusionsLocked(collectionID int64, includeParents bool) typeutil.UniqueSet {
+	ids := typeutil.NewUniqueSet()
+	for _, g := range m.segmentChangeGroups {
+		if (collectionID > 0 && g.CollectionID != collectionID) || g.State == model.SegmentChangeStateCommitted {
+			continue
+		}
+		ids.Insert(g.UnpublishedSegmentIDs()...)
+		if includeParents && !g.IsTerminal() {
+			for _, id := range g.SupersededSegmentIDs {
+				if !containsInt64(g.SupersededL0SegmentIDs, id) {
+					ids.Insert(id)
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func (m *Meta) SegmentChangeCompactionExclusions(collectionID int64) typeutil.UniqueSet {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	return m.segmentChangeExclusionsLocked(collectionID, true)
 }
 
 // GetSegmentChangeGroupByReferencedSegment returns the ALIVE group that
@@ -433,8 +512,8 @@ func (m *Meta) AliveStagedMembers(ctx context.Context, collectionID int64) typeu
 // convergence) use; unlike GetSegmentChangeGroupBySegmentID it also covers
 // superseded-parent claims.
 func (m *Meta) GetSegmentChangeGroupByReferencedSegment(ctx context.Context, segmentID int64) *model.SegmentChangeGroup {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
 	groupID, ok := m.stagedSegmentToGroup[segmentID]
 	if !ok {
 		groupID, ok = m.supersededSegmentToGroup[segmentID]
@@ -452,8 +531,8 @@ func (m *Meta) GetSegmentChangeGroupByReferencedSegment(ctx context.Context, seg
 // HasReferencedSegment reports whether segmentID is claimed by an ALIVE group
 // in collectionID, as a staged member or a superseded parent.
 func (m *Meta) HasReferencedSegment(ctx context.Context, collectionID, segmentID int64) bool {
-	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
 	groupID, ok := m.stagedSegmentToGroup[segmentID]
 	if !ok {
 		groupID, ok = m.supersededSegmentToGroup[segmentID]
@@ -472,8 +551,11 @@ func (m *Meta) HasReferencedSegment(ctx context.Context, collectionID, segmentID
 // Callers must ensure the group's superseded segments are fully retired before
 // deleting it.
 func (m *Meta) DeleteSegmentChangeGroup(ctx context.Context, collectionID, groupID int64) error {
-	m.SegMu.Lock()
-	defer m.SegMu.Unlock()
+	if current := m.GetSegmentChangeGroup(ctx, 0, groupID); current != nil {
+		defer m.LockSegments(segmentChangeGroupSegmentIDs(current)...)()
+	}
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	m.ensureSegmentChangeGroupStoreLocked()
 	current := m.segmentChangeGroups[groupID]
 	if current == nil {
@@ -484,6 +566,9 @@ func (m *Meta) DeleteSegmentChangeGroup(ctx context.Context, collectionID, group
 		return merr.WrapErrDataIntegrityMsg(
 			"cannot delete non-terminal segment change group %d (state %s); abort or fail it first",
 			groupID, current.State)
+	}
+	if err := m.validateSegmentChangeGroupDeletionLocked(current, nil); err != nil {
+		return err
 	}
 	// C9: the delete key is derived from the RECORD's collectionID, not the
 	// caller's parameter, so a mismatched collectionID cannot strand the etcd
@@ -504,11 +589,13 @@ func (m *Meta) DeleteSegmentChangeGroup(ctx context.Context, collectionID, group
 
 // DropSegmentChangeGroupsOfCollection removes every group of one collection.
 // GC calls it once RootCoord has dropped the collection and all its segments
-// are recycled.
+// are recycled. It deletes the collection's subtree in the catalog, not the
+// groups in memory: a write that timed out but landed leaves a group only in
+// the catalog, and a corrupt record must not block the cleanup.
 func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collectionID int64) error {
-	m.SegMu.Lock()
-	defer m.SegMu.Unlock()
-	if err := m.Catalog.DropSegmentChangeGroups(ctx, collectionID); err != nil {
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
+	if err := m.Catalog.Update(ctx, metastore.DeleteSegmentChangeGroupsOfCollection(collectionID)); err != nil {
 		return err
 	}
 	for groupID, group := range m.segmentChangeGroups {
@@ -527,12 +614,14 @@ func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collecti
 		}
 		delete(m.segmentChangeGroups, groupID)
 	}
+	m.rebuildSegmentChangeSuccessorsLocked()
 	return nil
 }
 
 // UpdateSegmentsInfoAndChangeGroups applies segment operators and composes the
-// given group actions into the SAME catalog txn, then applies the memory
-// effects of both. This is the composite write of the batch publication
+// given group actions into the same write (terminal groups and group deletes
+// in a second Update after the rest), applying the memory effects of each
+// Update as it lands. This is the composite write of the batch publication
 // protocol (without a DataView snapshot):
 //
 //   - STAGED creation: create the staged members (IsInvisible=true,
@@ -552,31 +641,109 @@ func (m *Meta) UpdateSegmentsInfoAndChangeGroups(ctx context.Context, groupActio
 	return m.updateSegmentsInfoAndChangeGroups(ctx, nil, groupActions, operators...)
 }
 
-// UpdateSegmentsInfoAndChangeGroupsAndDataView is the batch atomic publication
-// write: SegmentMeta operators + group actions + a DataView snapshot all land
-// in the SAME catalog txn, so a group's members flip visible, its superseded
-// parents retire, the group record reaches COMMITTED, and the new DataView
-// snapshot (compact_version +1) become visible together — the view never
-// observes a half-published batch. The DataView action is commit-marked and
-// ordered with the terminal group actions, so on the over-limit fallback both
-// land in the final guarded txn after every member/superseded op. dataView may
+// UpdateSegmentsInfoAndChangeGroupsAndDataView is the batch publication
+// write: SegmentMeta operators, the DataView snapshot (compact_version +1)
+// and alive group actions land in one Update, so a group's members flip
+// visible and its superseded parents retire together with the new snapshot;
+// the terminal group record, the visibility marker of the publication, lands
+// in a second Update after it. A crash or failure between the two leaves an
+// interrupted publish that recovery completes. dataView may
 // be nil to commit SegmentMeta + groups alone (the dataview-less form).
 func (m *Meta) UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
 	return m.updateSegmentsInfoAndChangeGroups(ctx, dataView, groupActions, operators...)
 }
 
 func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
-	for _, action := range groupActions {
-		if _, ok := action.Entry.(metastore.SegmentChangeGroupEntry); !ok {
-			return merr.WrapErrServiceInternalMsg(
-				"UpdateSegmentsInfoAndChangeGroups only accepts segment change group actions, got %T", action.Entry)
+	return m.updateSegmentChanges(ctx, dataView, groupActions, false, operators...)
+}
+
+// updateSegmentsInfoAndChangeGroupsLocked is shared with compaction completion,
+// whose input validation and output registration already hold the segment
+// writer locks and groupMu.
+func (m *Meta) updateSegmentsInfoAndChangeGroupsLocked(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
+	return m.updateSegmentsInfoAndChangeGroupsMaterializedLocked(ctx, dataView, groupActions, nil, operators...)
+}
+
+// replacement is constructed only by completeGroupSortLocked after validating
+// the input claim and new output ownership. Public transitions cannot change
+// membership or the durable producer identity.
+func (m *Meta) updateSegmentsInfoAndChangeGroupsMaterializedLocked(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, replacement *model.SegmentChangeGroup, operators ...UpdateOperator) error {
+	return m.updateSegmentChangesLocked(ctx, dataView, groupActions, replacement, false, operators...)
+}
+
+// segmentChangeGroupSegmentIDs includes private sort inputs retained for replay.
+func segmentChangeGroupSegmentIDs(g *model.SegmentChangeGroup) []int64 {
+	ids := append([]int64(nil), g.NewSegmentIDs...)
+	ids = append(ids, g.SupersededSegmentIDs...)
+	ids = append(ids, g.InitialSegmentIDs...)
+	for _, job := range g.SortJobs {
+		ids = append(ids, job.InputSegmentID, job.OutputSegmentID)
+	}
+	return ids
+}
+
+// updateSegmentChanges takes segment writer locks before groupMu. Group-only
+// actions also lock their referenced segments, so registration cannot race an
+// ordinary segment write that has already checked its visibility.
+// recovery completes a publication before DataView recovery or workers start.
+func (m *Meta) updateSegmentChanges(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, recovery bool, operators ...UpdateOperator) error {
+	locks, pack, err := m.runOperators(append([]UpdateOperator{m.segmentChangeReferences(ctx, groupActions)}, operators...))
+	defer locks.release()
+	if err != nil {
+		return err
+	}
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
+	return m.applySegmentChangesLocked(ctx, dataView, groupActions, nil, recovery, pack)
+}
+
+func (m *Meta) segmentChangeReferences(ctx context.Context, groupActions []metastore.UpdateAction) UpdateOperator {
+	return func(pack *UpdateSegmentPack) bool {
+		for _, action := range groupActions {
+			entry, ok := action.Entry.(*model.SegmentChangeGroup)
+			if !ok {
+				continue // The common validator rejects foreign entries.
+			}
+			g := entry
+			if action.Type == metastore.ActionDelete {
+				g = m.GetSegmentChangeGroup(ctx, 0, entry.GroupID)
+			}
+			if g != nil {
+				for _, id := range sortedUniqueIDs(segmentChangeGroupSegmentIDs(g)) {
+					pack.Peek(id)
+				}
+			}
+		}
+		return true
+	}
+}
+
+// The caller already holds the segment writer locks and groupMu. Running the
+// operators without acquiring their locks again avoids reentering KeyLock.
+func (m *Meta) updateSegmentChangesLocked(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, replacement *model.SegmentChangeGroup, recovery bool, operators ...UpdateOperator) error {
+	pack := &UpdateSegmentPack{
+		Meta: m, Segments: make(map[int64]*SegmentInfo), Increments: make(map[int64]metastore.BinlogsIncrement),
+	}
+	for _, operator := range operators {
+		operator(pack)
+		if pack.err != nil {
+			return pack.err
 		}
 	}
-	m.SegMu.Lock()
-	defer m.SegMu.Unlock()
+	return m.applySegmentChangesLocked(ctx, dataView, groupActions, replacement, recovery, pack)
+}
+
+func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, replacement *model.SegmentChangeGroup, recovery bool, updatePack *UpdateSegmentPack) error {
+	for _, action := range groupActions {
+		if g, ok := action.Entry.(*model.SegmentChangeGroup); !ok || g == nil {
+			return merr.WrapErrServiceInternalMsg(
+				"UpdateSegmentsInfoAndChangeGroups only accepts non-nil segment change group actions, got %T",
+				action.Entry)
+		}
+	}
 	m.ensureSegmentChangeGroupStoreLocked()
 
-	// Semantic validation of every group action, under segMu, before any write.
+	// Semantic validation of every group action, under groupMu, before any write.
 	// A Save of an UNREGISTERED group is a creation and must pass the same
 	// anti-duplication checks as AddSegmentChangeGroup (F1: no defensive gap on
 	// the composite creation path). A Save of a REGISTERED group is a state
@@ -610,45 +777,49 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 	// group — not the original caller record.
 	normalized := make([]metastore.UpdateAction, 0, len(groupActions))
 	for _, action := range groupActions {
-		entry := action.Entry.(metastore.SegmentChangeGroupEntry)
+		entry := action.Entry.(*model.SegmentChangeGroup)
 		switch action.Type {
 		case metastore.ActionUpdate:
-			if entry.Group == nil {
+			if entry == nil {
 				return merr.WrapErrServiceInternalMsg("segment change group action carries a nil group")
 			}
-			if err := entry.Group.Validate(); err != nil {
+			if err := entry.Validate(); err != nil {
 				return err
 			}
-			if _, dup := seenGroupIDs[entry.Group.GroupID]; dup {
+			if _, dup := seenGroupIDs[entry.GroupID]; dup {
 				return merr.WrapErrDataIntegrityMsg(
-					"duplicate segment change group %d in one composite write", entry.Group.GroupID)
+					"duplicate segment change group %d in one composite write", entry.GroupID)
 			}
-			seenGroupIDs[entry.Group.GroupID] = struct{}{}
-			if m.segmentChangeGroups[entry.Group.GroupID] == nil {
-				if err := m.validateSegmentChangeGroupOwnershipAgainstLocked(entry.Group, claimedStaged, claimedSuperseded); err != nil {
+			seenGroupIDs[entry.GroupID] = struct{}{}
+			if m.segmentChangeGroups[entry.GroupID] == nil {
+				if err := m.validateSegmentChangeGroupOwnershipAgainstLocked(entry, claimedStaged, claimedSuperseded); err != nil {
 					return err
 				}
 				// Persist the L0-exemption decision (C11) and fold this group's
 				// claims so a sibling action in the same txn sees them.
-				m.stampSupersededL0ExemptionsLocked(entry.Group)
-				for _, id := range entry.Group.NewSegmentIDs {
-					claimedStaged[id] = entry.Group.GroupID
+				m.stampSupersededL0ExemptionsLocked(entry)
+				for _, id := range entry.NewSegmentIDs {
+					claimedStaged[id] = entry.GroupID
 				}
-				for _, id := range entry.Group.SupersededSegmentIDs {
-					if containsInt64(entry.Group.SupersededL0SegmentIDs, id) {
+				for _, id := range entry.SupersededSegmentIDs {
+					if containsInt64(entry.SupersededL0SegmentIDs, id) {
 						continue
 					}
-					claimedSuperseded[id] = entry.Group.GroupID
+					claimedSuperseded[id] = entry.GroupID
 				}
-			} else if err := m.validateSegmentChangeGroupTransitionLocked(entry.Group); err != nil {
+			} else if replacement != nil && replacement == entry {
+				// Validated by the sort materialization caller under groupMu
+				// and the input/output writer locks.
+			} else if err := m.validateSegmentChangeGroupTransitionLocked(entry); err != nil {
 				return err
 			} else {
 				// C25: merge the transition onto the stored record so a
 				// caller-rebuilt group cannot zero the record-owned immutable
 				// fields (PartitionID/SourceJobID/CreateTS/...).
-				entry.Group = mergeTransitionOntoRecord(m.segmentChangeGroups[entry.Group.GroupID], entry.Group)
+				entry = mergeTransitionOntoRecord(m.segmentChangeGroups[entry.GroupID], entry)
 			}
-			normalized = append(normalized, metastore.UpdateAction{Type: action.Type, Entry: entry})
+			action.Entry = entry
+			normalized = append(normalized, action)
 		case metastore.ActionDelete:
 			if current := m.segmentChangeGroups[entry.GroupID]; current != nil && !current.IsTerminal() {
 				return merr.WrapErrDataIntegrityMsg(
@@ -662,16 +833,74 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 		}
 	}
 	groupActions = normalized
-
-	updatePack := &UpdateSegmentPack{
-		Meta:       m,
-		Segments:   make(map[int64]*SegmentInfo),
-		Increments: make(map[int64]metastore.BinlogsIncrement),
+	// Validate the complete post-write chain. A predecessor may be saved in the
+	// same transaction, but must not be deleted there or already be missing.
+	savedGroups := make(map[int64]*model.SegmentChangeGroup)
+	deletedGroups := make(map[int64]struct{})
+	newPredecessors := make(map[int64]struct{})
+	for _, action := range groupActions {
+		entry := action.Entry.(*model.SegmentChangeGroup)
+		if action.Type == metastore.ActionUpdate {
+			savedGroups[entry.GroupID] = entry
+			if entry.PreviousGroupID != 0 {
+				newPredecessors[entry.PreviousGroupID] = struct{}{}
+			}
+		} else {
+			deletedGroups[entry.GroupID] = struct{}{}
+		}
 	}
-	for _, operator := range operators {
-		operator(updatePack)
-		if updatePack.err != nil {
-			return updatePack.err
+	for _, group := range savedGroups {
+		if group.PreviousGroupID == 0 {
+			continue
+		}
+		previous := savedGroups[group.PreviousGroupID]
+		if previous == nil {
+			previous = m.segmentChangeGroups[group.PreviousGroupID]
+		}
+		if _, deleted := deletedGroups[group.PreviousGroupID]; deleted {
+			previous = nil
+		}
+		if err := validateSegmentChangePredecessor(group, previous); err != nil {
+			return err
+		}
+	}
+	// Hold the segment writer locks and groupMu through the final catalog write.
+	// A snapshot that already set
+	// its pending marker wins; one that starts after this check waits for the
+	// write and selects the committed SegmentMeta state.
+	for _, action := range groupActions {
+		entry := action.Entry.(*model.SegmentChangeGroup)
+		if action.Type != metastore.ActionUpdate || entry == nil ||
+			entry.State != model.SegmentChangeStateCommitted {
+			continue
+		}
+		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
+			entry.Source == model.SegmentChangeSourceSortCompaction ||
+			entry.Source == model.SegmentChangeSourceClustering ||
+			entry.Source == model.SegmentChangeSourceBumpSchema) &&
+			m.IsCollectionCompactionBlocked(entry.CollectionID) {
+			return merr.WrapErrServiceUnavailableMsg("segment change group %d publish is waiting for collection snapshot protection", entry.GroupID)
+		}
+	}
+
+	if err := m.validateSegmentChangeVisibilityLocked(updatePack.Segments, groupActions); err != nil {
+		return err
+	}
+	for _, action := range groupActions {
+		entry := action.Entry.(*model.SegmentChangeGroup)
+		if action.Type == metastore.ActionDelete {
+			if _, referenced := newPredecessors[entry.GroupID]; referenced {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d cannot be deleted while a successor is saved in the same write", entry.GroupID)
+			}
+			if err := m.validateSegmentChangeGroupDeletionLocked(m.segmentChangeGroups[entry.GroupID], updatePack.Segments); err != nil {
+				return err
+			}
+		} else if m.segmentChangeGroups[entry.GroupID] == nil {
+			for _, id := range entry.NewSegmentIDs {
+				if seg := updatePack.Segments[id]; seg != nil && ((!seg.GetIsInvisible() && !isEmptySegmentChangeOutput(seg)) || seg.GetCollectionID() != entry.CollectionID || seg.GetLevel() == datapb.SegmentLevel_L0) {
+					return merr.WrapErrDataIntegrityMsg("segment change group %d registration must keep member %d invisible in its own collection", entry.GroupID, id)
+				}
+			}
 		}
 	}
 	if err := CommitL0ManifestUpdates(ctx, m.ManifestCommitExecutor, updatePack.l0ManifestUpdates); err != nil {
@@ -730,23 +959,56 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 	// write only SaveSegmentChangeGroup(COMMITTED): the group reaches a
 	// terminal state with no visible replacement. The design's failure matrix
 	// requires the caller to mark the group FAILED here.
+	viewMembers := make(map[int64]struct{})
+	if dataView != nil {
+		for _, shard := range dataView.GetShards() {
+			for _, partition := range shard.GetPartitions() {
+				for _, id := range partition.GetSegmentIds() {
+					viewMembers[id] = struct{}{}
+				}
+			}
+		}
+	}
 	for _, action := range groupActions {
-		entry, ok := action.Entry.(metastore.SegmentChangeGroupEntry)
-		if !ok || action.Type != metastore.ActionUpdate || entry.Group == nil ||
-			entry.Group.State != model.SegmentChangeStateCommitted {
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if !ok || action.Type != metastore.ActionUpdate || entry == nil ||
+			entry.State != model.SegmentChangeStateCommitted {
 			continue
 		}
-		for _, id := range entry.Group.NewSegmentIDs {
+		if dataView != nil && dataView.GetCollectionId() != entry.CollectionID {
+			return merr.WrapErrDataIntegrityMsg("segment change group %d publish: DataView belongs to another collection", entry.GroupID)
+		}
+		for _, id := range entry.NewSegmentIDs {
 			segment, ok := updatePack.Segments[id]
 			if !ok {
 				return merr.WrapErrDataIntegrityMsg(
 					"segment change group %d publish: member %d is absent from meta or was dropped by a stale operation (externally dropped?)",
-					entry.Group.GroupID, id)
+					entry.GroupID, id)
+			}
+			if segment.GetCollectionID() != entry.CollectionID || segment.GetLevel() == datapb.SegmentLevel_L0 {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d publish: member %d is not a loadable member of this collection", entry.GroupID, id)
+			}
+			if isEmptySegmentChangeOutput(segment) {
+				if segment.GetState() != commonpb.SegmentState_Dropped {
+					return merr.WrapErrDataIntegrityMsg("segment change group %d publish: zero-row output %d must be retired", entry.GroupID, id)
+				}
+				if _, present := viewMembers[id]; present {
+					return merr.WrapErrDataIntegrityMsg("segment change group %d publish: zero-row output %d must be absent from DataView", entry.GroupID, id)
+				}
+				continue
+			}
+			if segment.GetNumOfRows() <= 0 || segment.GetState() == commonpb.SegmentState_Dropped || segment.GetIsImporting() {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d publish: member %d is not a nonempty loadable output", entry.GroupID, id)
 			}
 			if segment.GetIsInvisible() {
 				return merr.WrapErrDataIntegrityMsg(
 					"segment change group %d publish: member %d is still invisible (no visibility flip in this write)",
-					entry.Group.GroupID, id)
+					entry.GroupID, id)
+			}
+			if dataView != nil {
+				if _, present := viewMembers[id]; !present || dataView.GetCollectionId() != entry.CollectionID {
+					return merr.WrapErrDataIntegrityMsg("segment change group %d publish: nonempty output %d must be present in its collection DataView", entry.GroupID, id)
+				}
 			}
 		}
 		// C (chyezh): a COMMITTED publish must also retire every superseded
@@ -754,7 +1016,10 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 		// the same rows, duplicating query results, and the terminal group can
 		// never repair it. Each parent must either already be Dropped in meta
 		// (the idempotent skip) or be dropped by this write's operators.
-		for _, id := range entry.Group.SupersededSegmentIDs {
+		for _, id := range entry.SupersededSegmentIDs {
+			if inMeta := m.Segments.GetSegment(id); inMeta != nil && inMeta.GetCollectionID() != entry.CollectionID {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d publish: superseded parent %d belongs to another collection", entry.GroupID, id)
+			}
 			// tedxu: a superseded parent that is gone from meta entirely — the
 			// drop/truncate + GC cycle ran while the group was STAGED/READY —
 			// is already retired; nil (GC'd) and Dropped are both idempotent
@@ -767,12 +1032,12 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 			if !ok || segment.GetState() != commonpb.SegmentState_Dropped {
 				return merr.WrapErrDataIntegrityMsg(
 					"segment change group %d publish: superseded parent %d must be retired (Dropped) by this write",
-					entry.Group.GroupID, id)
+					entry.GroupID, id)
 			}
 		}
 	}
 
-	// C2: deterministic action order. updatePack.segments is a Go map, so a
+	// C2: deterministic action order. updatePack.Segments is a Go map, so a
 	// direct iteration interleaves member flips and superseded retirements
 	// arbitrarily. Above MaxTxnOps, txn.Commit falls back to an ORDERED chunked
 	// flush, and a crash mid-flush with parents retired before replacements are
@@ -783,14 +1048,14 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 	memberIDs := make(map[int64]struct{})
 	supersededIDs := make(map[int64]struct{})
 	for _, action := range groupActions {
-		entry, ok := action.Entry.(metastore.SegmentChangeGroupEntry)
-		if !ok || action.Type != metastore.ActionUpdate || entry.Group == nil {
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if !ok || action.Type != metastore.ActionUpdate || entry == nil {
 			continue
 		}
-		for _, id := range entry.Group.NewSegmentIDs {
+		for _, id := range entry.NewSegmentIDs {
 			memberIDs[id] = struct{}{}
 		}
-		for _, id := range entry.Group.SupersededSegmentIDs {
+		for _, id := range entry.SupersededSegmentIDs {
 			supersededIDs[id] = struct{}{}
 		}
 	}
@@ -823,8 +1088,8 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 	// orphan group (recoverable as FAILED), never invisible members with no
 	// owner.
 	for _, action := range groupActions {
-		entry, ok := action.Entry.(metastore.SegmentChangeGroupEntry)
-		if !ok || action.Type != metastore.ActionUpdate || entry.Group == nil || entry.Group.IsTerminal() {
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if !ok || action.Type != metastore.ActionUpdate || entry == nil || entry.IsTerminal() {
 			continue
 		}
 		actions = append(actions, action)
@@ -839,33 +1104,53 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 			Entry: metastore.SegmentEntry{Segment: segment.SegmentInfo, Binlogs: binlogs, AlterEncoding: true},
 		})
 	}
-	// TERMINAL group actions (COMMITTED publish / FAILED / ABORTED) come LAST:
-	// the kv dispatch commit-marks them, so the fallback flush lands them after
-	// every non-commit op as the visibility marker.
+	var publishedStats []*datapb.PartitionStatsInfo
 	for _, action := range groupActions {
-		entry, ok := action.Entry.(metastore.SegmentChangeGroupEntry)
-		if !ok || action.Type != metastore.ActionUpdate || entry.Group == nil || !entry.Group.IsTerminal() {
-			continue
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if ok && entry != nil && entry.State == model.SegmentChangeStateCommitted && entry.PartitionStats != nil {
+			info := entry.Clone().PartitionStats
+			info.SegmentIDs = nil
+			for _, id := range entry.NewSegmentIDs {
+				if seg := updatePack.Segments[id]; seg != nil && !isEmptySegmentChangeOutput(seg) {
+					info.SegmentIDs = append(info.SegmentIDs, id)
+				}
+			}
+			publishedStats = append(publishedStats, info)
 		}
-		actions = append(actions, action)
 	}
-	// The DataView snapshot action is commit-marked (see kv_catalog.update.go)
-	// and belongs with the terminal group actions as the final visibility
-	// marker: on the over-limit fallback both land in the last guarded txn
-	// after every member/superseded op, so a visible snapshot implies the whole
-	// batch (SegmentMeta + group record) is committed. Order between the two
-	// commit-marked actions is irrelevant — the final txn applies them
-	// atomically.
+	if len(publishedStats) > 0 {
+		if m.PartitionStats == nil {
+			return merr.WrapErrServiceInternalMsg("partition stats metadata is unavailable for segment change publication")
+		}
+		m.PartitionStats.Lock()
+		defer m.PartitionStats.Unlock()
+		for _, info := range publishedStats {
+			actions = append(actions, metastore.AddPartitionStats(info), metastore.SavePartitionStatsVersion(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), info.GetVersion()))
+		}
+	}
+	// The DataView snapshot action is commit-marked (see kv_catalog.update.go):
+	// on the over-limit fallback it lands in the last txn of this Update,
+	// after every member/superseded op.
 	if dataView != nil {
 		actions = append(actions, metastore.SaveDataView(dataView))
 	}
-	// Deletes are commit-marked removals; append them last for a deterministic
-	// recorded order.
+	// TERMINAL group actions (COMMITTED publish / FAILED / ABORTED) and group
+	// deletes are the visibility marker of the whole write: they go in a
+	// second Update, after the first one landed. A crash between the two
+	// leaves an alive group whose members and DataView already landed; the
+	// reconciler completes it (a READY group with visible members is an
+	// interrupted publish).
+	var final []metastore.UpdateAction
 	for _, action := range groupActions {
-		if _, ok := action.Entry.(metastore.SegmentChangeGroupEntry); !ok || action.Type != metastore.ActionDelete {
-			continue
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if ok && action.Type == metastore.ActionUpdate && entry != nil && entry.IsTerminal() {
+			final = append(final, action)
 		}
-		actions = append(actions, action)
+	}
+	for _, action := range groupActions {
+		if _, ok := action.Entry.(*model.SegmentChangeGroup); ok && action.Type == metastore.ActionDelete {
+			final = append(final, action)
+		}
 	}
 
 	// The composite write must keep retrying: catalog.Update is an idempotent
@@ -874,57 +1159,85 @@ func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *
 	// effects — same as the flush semantics (UpdateSegmentsInfoAndDataView).
 	// retry.Do short-circuits InputError-typed errors unless an explicit
 	// RetryErr predicate is supplied, so AttemptAlways alone is not enough.
-	if err := retry.Do(ctx, func() error {
-		return m.Catalog.Update(ctx, actions...)
-	}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
-		retry.RetryErr(func(error) bool { return true })); err != nil {
-		mlog.Error(ctx, "meta update: update segments info and segment change groups failed",
-			mlog.Int("segments", len(updatePack.Segments)),
-			mlog.Int("groupActions", len(groupActions)),
-			mlog.Err(err))
+	update := func(batch []metastore.UpdateAction) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := retry.Do(ctx, func() error {
+			return m.Catalog.Update(ctx, batch...)
+		}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
+			retry.RetryErr(func(error) bool { return true }))
+		if err != nil {
+			mlog.Error(ctx, "meta update: update segments info and segment change groups failed",
+				mlog.Int("segments", len(updatePack.Segments)),
+				mlog.Int("groupActions", len(groupActions)),
+				mlog.Err(err))
+		}
 		return err
 	}
-	// Apply memory status after a successful meta update; the MetaStore
-	// emits segment metrics as segments are installed.
-	for id, s := range updatePack.Segments {
-		m.Segments.SetSegment(id, s)
+	// Memory follows each Update as it lands, so a failure of the second one
+	// leaves memory where the catalog is: an interrupted publish, as recovery
+	// would load it. The MetaStore emits segment metrics as segments are
+	// installed.
+	if err := update(actions); err != nil {
+		return err
 	}
-	for _, action := range groupActions {
+	m.Segments.PublishSegments(lo.Values(updatePack.Segments))
+	for _, info := range publishedStats {
+		m.PartitionStats.ApplySavedPartitionStatsLocked(info, info.GetVersion())
+	}
+	for _, action := range actions {
+		m.applySegmentChangeGroupActionMemoryLocked(action)
+	}
+	if err := update(final); err != nil {
+		return err
+	}
+	for _, action := range final {
 		m.applySegmentChangeGroupActionMemoryLocked(action)
 	}
 	return nil
 }
 
 // applySegmentChangeGroupActionMemoryLocked folds one group action into the
-// in-memory table and the staged-member reverse index. The caller holds segMu.
+// in-memory table and the staged-member reverse index. The caller holds groupMu.
 func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.UpdateAction) {
-	entry, ok := action.Entry.(metastore.SegmentChangeGroupEntry)
+	entry, ok := action.Entry.(*model.SegmentChangeGroup)
 	if !ok {
 		return
 	}
 	m.ensureSegmentChangeGroupStoreLocked()
 	switch action.Type {
 	case metastore.ActionUpdate:
-		if entry.Group == nil {
+		if entry == nil {
 			return
 		}
-		m.dropGroupReferencesLocked(entry.Group.GroupID)
-		m.segmentChangeGroups[entry.Group.GroupID] = entry.Group.Clone()
-		if entry.Group.State == model.SegmentChangeStateStaged || entry.Group.State == model.SegmentChangeStateReady {
-			for _, id := range entry.Group.NewSegmentIDs {
-				m.stagedSegmentToGroup[id] = entry.Group.GroupID
+		previous := m.segmentChangeGroups[entry.GroupID]
+		if previous == nil || previous.PreviousGroupID != entry.PreviousGroupID {
+			if previous != nil {
+				m.changeGroupPredecessorReferenceLocked(previous.PreviousGroupID, -1)
 			}
-			for _, id := range entry.Group.SupersededSegmentIDs {
+			m.changeGroupPredecessorReferenceLocked(entry.PreviousGroupID, 1)
+		}
+		m.dropGroupReferencesLocked(entry.GroupID)
+		m.segmentChangeGroups[entry.GroupID] = entry.Clone()
+		if entry.State == model.SegmentChangeStateStaged || entry.State == model.SegmentChangeStateReady {
+			for _, id := range entry.NewSegmentIDs {
+				m.stagedSegmentToGroup[id] = entry.GroupID
+			}
+			for _, id := range entry.SupersededSegmentIDs {
 				// C11: skip L0-exempt superseded parents using the PERSISTED
 				// decision, not a live segment-level lookup (the segment may
 				// already be GC'd).
-				if containsInt64(entry.Group.SupersededL0SegmentIDs, id) {
+				if containsInt64(entry.SupersededL0SegmentIDs, id) {
 					continue
 				}
-				m.supersededSegmentToGroup[id] = entry.Group.GroupID
+				m.supersededSegmentToGroup[id] = entry.GroupID
 			}
 		}
 	case metastore.ActionDelete:
+		if previous := m.segmentChangeGroups[entry.GroupID]; previous != nil {
+			m.changeGroupPredecessorReferenceLocked(previous.PreviousGroupID, -1)
+		}
 		m.dropGroupReferencesLocked(entry.GroupID)
 		delete(m.segmentChangeGroups, entry.GroupID)
 	}
@@ -932,7 +1245,7 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 
 // dropGroupReferencesLocked removes every referenced segment (staged members
 // and superseded parents) of a group from the reverse indexes. The caller
-// holds segMu.
+// holds groupMu.
 func (m *Meta) dropGroupReferencesLocked(groupID int64) {
 	group := m.segmentChangeGroups[groupID]
 	if group == nil {
@@ -951,8 +1264,7 @@ func (m *Meta) dropGroupReferencesLocked(groupID int64) {
 }
 
 // isL0SegmentLocked reports whether segmentID exists in meta and is an L0 delta
-// segment. The caller holds segMu (reads the shared SegmentsInfo map, no further
-// locking needed).
+// segment. The caller holds groupMu; the segment is read without a lock.
 func (m *Meta) isL0SegmentLocked(segmentID int64) bool {
 	segment := m.Segments.GetSegment(segmentID)
 	return segment != nil && segment.GetLevel() == datapb.SegmentLevel_L0
@@ -962,7 +1274,7 @@ func (m *Meta) isL0SegmentLocked(segmentID int64) bool {
 // the anti-duplication invariant: it is either an L0 delta segment in live meta
 // NOW, or another ALIVE group already persisted it as L0-exempt (so the
 // decision is monotonic once any owner recorded it, independent of later GC of
-// the segment). The caller holds segMu.
+// the segment). The caller holds groupMu.
 func (m *Meta) isSupersededExemptLocked(segmentID int64) bool {
 	if m.isL0SegmentLocked(segmentID) {
 		return true
@@ -984,7 +1296,7 @@ func (m *Meta) isSupersededExemptLocked(segmentID int64) bool {
 // parents are exempt from the anti-duplication invariant, persisting the
 // decision on the group (C11): recovery must not re-derive the exemption from
 // live SegmentMeta, or a GC'd L0 parent would flip identical persisted bytes
-// into a startup conflict. The caller holds segMu; group is mutated in place.
+// into a startup conflict. The caller holds groupMu; group is mutated in place.
 func (m *Meta) stampSupersededL0ExemptionsLocked(group *model.SegmentChangeGroup) {
 	group.SupersededL0SegmentIDs = group.SupersededL0SegmentIDs[:0]
 	for _, id := range group.SupersededSegmentIDs {
@@ -996,7 +1308,7 @@ func (m *Meta) stampSupersededL0ExemptionsLocked(group *model.SegmentChangeGroup
 
 // ensureSegmentChangeGroupStoreLocked lazily initializes the group table for a
 // `meta` constructed directly (unit tests) rather than via newMeta. The caller
-// holds segMu.
+// holds groupMu.
 func (m *Meta) ensureSegmentChangeGroupStoreLocked() {
 	if m.segmentChangeGroups == nil {
 		m.segmentChangeGroups = make(map[int64]*model.SegmentChangeGroup)
@@ -1006,5 +1318,42 @@ func (m *Meta) ensureSegmentChangeGroupStoreLocked() {
 	}
 	if m.supersededSegmentToGroup == nil {
 		m.supersededSegmentToGroup = make(map[int64]int64)
+	}
+	if m.segmentChangeSuccessors == nil {
+		m.rebuildSegmentChangeSuccessorsLocked()
+	}
+}
+
+func validateSegmentChangePredecessor(group, previous *model.SegmentChangeGroup) error {
+	if group.PreviousGroupID == 0 {
+		return nil
+	}
+	if previous == nil || previous.CollectionID != group.CollectionID || previous.Source != group.Source ||
+		previous.SourceJobID != group.SourceJobID || previous.VChannel != group.VChannel ||
+		previous.SubgroupOrdinal+1 != group.SubgroupOrdinal {
+		return merr.WrapErrDataIntegrityMsg("segment change subgroup %d has missing or invalid predecessor %d", group.GroupID, group.PreviousGroupID)
+	}
+	return nil
+}
+
+// The predecessor index includes terminal successors: deleting a predecessor
+// while even a COMMITTED successor remains makes startup's chain validation
+// reject the persisted group table.
+func (m *Meta) rebuildSegmentChangeSuccessorsLocked() {
+	m.segmentChangeSuccessors = make(map[int64]int)
+	for _, group := range m.segmentChangeGroups {
+		m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
+	}
+}
+
+func (m *Meta) changeGroupPredecessorReferenceLocked(previousGroupID int64, delta int) {
+	if previousGroupID == 0 {
+		return
+	}
+	count := m.segmentChangeSuccessors[previousGroupID] + delta
+	if count == 0 {
+		delete(m.segmentChangeSuccessors, previousGroupID)
+	} else {
+		m.segmentChangeSuccessors[previousGroupID] = count
 	}
 }

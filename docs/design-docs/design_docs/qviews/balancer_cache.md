@@ -33,9 +33,10 @@ reconciliation does not pull manager snapshots or rebuild the row-count ledger.
 
 The consistency contract is object-local:
 
-- A published object and everything reachable through its read API are
-  immutable. Readers may retain it without holding a lock and must not mutate
-  it. Writers replace objects using copy-on-write and structural sharing.
+- Published collection, shard and node facts are immutable. Readers can retain
+  them without holding a lock. Writers replace facts using copy-on-write and
+  structural sharing. A collection also pins a separately synchronized planning
+  handle for its load membership.
 - One `Get` returns a complete object version. Separate reads may observe
   different publication times, including different fields' source versions in
   a Collection entry. There is no global version barrier or global transaction.
@@ -235,7 +236,18 @@ starting any prediction.
 The first version does not lazily introduce new node baselines after accepting
 candidates; doing so would require rebasing all earlier accepted replacements.
 The cache refactor eliminates repeated actual-state aggregation and deep
-copies, not segment sorting, candidate scoring, or all shard-by-node traversal.
+copies. Candidate scoring and shard-by-node traversal remain on the planning path.
+
+The collection counts desired shards whose latest Up matches the current load
+and schema versions and covers the current DataVersion. Config and DataView
+publication rebuild the count during the existing target scan. Each shard
+publication adjusts only its own contribution. Completing the desired set
+wakes the collection if removed replicas still have resident views. Before
+retirement, the Balancer checks live node membership against the aggregate Up
+footprints. The manager rechecks the public schema and the Balancer's live
+readiness predicate under its lock. Source replay rebuilds the count after a
+restart.
+
 
 ## 5. Source hooks and publication
 
@@ -341,11 +353,17 @@ treated as released. Removal or update callbacks from a retired manager must
 not erase a new manager with the same key. Reclamation checks instance identity.
 
 After cache publication, notifications coalesce affected keys. An update that
-arrives while a key is being processed must schedule a successor pass. Sources
-need not trigger expensive optimization for every progress report:
+requires a new plan and arrives while a key is being processed must schedule a
+successor pass. Sources need not trigger expensive optimization for every
+progress report:
 
 - Desired config or DataView changes enqueue the collection.
 - Preparing completion and Unrecoverable transitions enqueue the shard.
+- For an existing shard with no desired replica, losing its last Up/Preparing
+  view updates the cache without enqueuing another release. Its manager and
+  syncer already drive teardown. Initial discovery, final removal, late
+  Up/Preparing publications and desired-config changes still notify, preserving
+  recovery and release/reload reconciliation.
 - Node loss/Stopping enqueues its placed shards and the affected RG collections,
   including collections without placements on that node.
 - Node addition/recovery enqueues its RG's desired collections; RG migration
@@ -471,7 +489,7 @@ planner comparison.
 
 ## Replica placement facts
 
-See [Replica Placement](replica_placement.md). Collection entries additionally maintain immutable per-node replica footprints and reference-counted ready-resource indexes. Shard statistics retain Up/Preparing node footprints and resident nodes through durable deletion. Node loss, stopping, addition and RG changes all invalidate the affected RG collections. Actual row accounting remains logical per-shard accounting; it is not physical resource deduplication. Desired target layouts are owned by the default policy, never published as actual cache facts.
+See [Replica Placement](replica_placement.md). Collection entries additionally maintain immutable per-node replica footprints and reference-counted ready-resource indexes. Shard statistics retain Up/Preparing node footprints and resident nodes through durable deletion. Node loss, stopping, addition and RG changes all invalidate the affected RG collections. Actual row accounting remains logical per-shard accounting; it is not physical resource deduplication. The cache owns a separate planning handle for each load. Its RG layouts and per-replica fanout history are updated without publishing new collection facts. Removing a replica detaches its history. Releasing a collection detaches the entire handle, so in-flight planners can finish on the old load.
 
 ## Selected target and reuse accounting
 
@@ -489,9 +507,15 @@ N eligible nodes a bucket contributes `rows * min(replicas, N)`; unplaced demand
 is included and excess suspended replicas are excluded without scanning all
 collection segments during reconcile.
 
-Per-view publication, LoadConfig, DataView, and node eligibility changes refresh
-selected targets synchronously. Node changes revisit affected RG collections;
-this shifts aggregation to publication but does not make topology updates O(1).
+Per-view, LoadConfig and DataView publications refresh their selected targets
+synchronously. Node changes publish eligibility and RG membership immediately.
+During initial replay, the cache refreshes resident target contributions inline.
+Once the controller is attached, its topology producer refreshes each resident
+using current state under the collection lock before submitting that shard.
+Other producers can submit in parallel. While node walks are pending, the worker
+repairs its selected shards before pinning inputs and defers optional movement
+until a later evaluation with settled load totals. Discovery separately walks the old and new RG
+collection indexes in bounded slices, including collections without placements.
 Failed Preparing removes that target or falls back to Up. It does not release
 resources. The Resources index retains confirmed individual ready segments in
 Preparing/Unrecoverable until teardown, in addition to whole Up/Ready resources.
@@ -502,3 +526,22 @@ Source publication, readiness gating, immutable Get, and copy-on-write remain
 required. Concrete sharing and reference handover still require the resource
 manager integration described in
 [QueryViewHandler](query_view_handler.md#7-partial-resource-handover).
+
+### Allocation ownership during planning and target refresh
+
+Planning initializes the batch's node-load map once. For each shard it subtracts
+that shard's contribution from the same pinned NodeEntry versions, allocates
+against the private map, and either adds the accepted candidate's contribution
+or restores the removed contribution on failure or optional rejection. Releases
+only subtract. No candidate retains the batch map after allocation, and no
+speculative update touches a published cache object.
+
+An allocation result references the shard's published size-ordered segment index or a filtered slice for a partial load. Only admitted candidates materialize builder assignments and native Manifest/partition-stats metadata. Optional rollback uses private assignment state.
+
+Target refresh reuses one call-local contribution map while visiting resident
+shards. An unchanged target pointer and equal contribution map preserve the old
+ShardEntry and its immutable index path. Changed results copy the temporary map
+before publication. The temporary map is discarded when refresh returns; it is
+never pooled or retained by a published object. Eligibility, partition scope,
+unknown-stat fallback, node totals and collection-replica totals retain the same
+selection and replacement rules.

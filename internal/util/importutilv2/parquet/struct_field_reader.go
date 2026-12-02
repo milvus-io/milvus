@@ -20,6 +20,7 @@ import (
 	"context"
 	"math"
 	"strings"
+	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -489,6 +490,47 @@ func appendArrowScalar(row *schemapb.ScalarField, field *schemapb.FieldSchema, e
 	return nil
 }
 
+// stringRowArena holds one row's string elements in a single buffer. Copying
+// element by element would cost one heap object per element; not copying would
+// make the row alias the arrow value buffer, where one retained element keeps
+// the whole buffer alive. One buffer per row keeps both the object count and
+// the retained bytes minimal.
+type stringRowArena struct {
+	buf []byte
+}
+
+// reset sizes the arena for the elements [start, end) of values. The value
+// buffer holds the elements back to back, so the offsets give the size without
+// walking the row a second time.
+func (a *stringRowArena) reset(values *array.String, start, end int64) {
+	size := 0
+	if start < end {
+		offsets := values.ValueOffsets()
+		if span := int(offsets[end]) - int(offsets[start]); span > 0 {
+			size = span
+		}
+	}
+	a.buf = make([]byte, 0, size)
+}
+
+// appendString copies value i of values into the arena and appends it to row.
+// The buffer is sized from the offsets, so append only grows when a null slot
+// carries bytes of its own; a string handed out earlier keeps pointing into the
+// buffer that already holds it, which stays alive with the string.
+func (a *stringRowArena) appendString(row *schemapb.ScalarField, field *schemapb.FieldSchema,
+	maxLength int64, values *array.String, i int,
+) error {
+	value := values.Value(i)
+	off := len(a.buf)
+	a.buf = append(a.buf, value...)
+	value = unsafe.String(unsafe.SliceData(a.buf[off:]), len(value))
+	if err := common.CheckValidString(value, maxLength, field); err != nil {
+		return err
+	}
+	row.GetStringData().Data = append(row.GetStringData().Data, value)
+	return nil
+}
+
 // checkStructSlots rejects a null struct element in the slots [start, end) of
 // one row.
 func (r *StructFieldReader) checkStructSlots(structArray *array.Struct, start, end int64) error {
@@ -506,20 +548,25 @@ func (r *StructFieldReader) checkStructSlots(structArray *array.Struct, start, e
 // valid_data of the full row length; a legacy sub-field rejects null elements
 // and carries no valid_data.
 func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, error) {
+	return readScalarArrayRows(chunked, r.field, r)
+}
+
+// readScalarArrayRows preserves the list and child validity independently.
+func readScalarArrayRows(chunked *arrow.Chunked, field *schemapb.FieldSchema, parent *StructFieldReader) (any, any, error) {
 	result := make([]*schemapb.ScalarField, 0)
 	var validData []bool
-	if r.field.GetNullable() {
+	if field.GetNullable() {
 		validData = make([]bool, 0)
 	}
-	elementType := r.field.GetElementType()
-	elementNullable := r.field.GetElementNullable()
-	maxCapacity, err := parameterutil.GetMaxCapacity(r.field)
+	elementType := field.GetElementType()
+	elementNullable := field.GetElementNullable()
+	maxCapacity, err := parameterutil.GetMaxCapacity(field)
 	if err != nil {
 		return nil, nil, err
 	}
 	var maxLength int64
 	if typeutil.IsStringType(elementType) {
-		maxLength, err = parameterutil.GetMaxLength(r.field)
+		maxLength, err = parameterutil.GetMaxLength(field)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -536,27 +583,43 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 	}
 
 	for _, chunk := range chunked.Chunks() {
-		switch listArray := chunk.(type) {
+		switch chunk.(type) {
 		case *array.Null:
-			if !r.field.GetNullable() {
-				return nil, nil, WrapNullRowErr(r.field)
+			if !field.GetNullable() {
+				return nil, nil, WrapNullRowErr(field)
 			}
-			for i := 0; i < listArray.Len(); i++ {
+			for i := 0; i < chunk.Len(); i++ {
 				if err := appendNullRow(); err != nil {
 					return nil, nil, err
 				}
 			}
-		case *array.List:
-			if !r.field.GetNullable() && listArray.NullN() > 0 {
-				return nil, nil, WrapNullRowErr(r.field)
+		case *array.List, *array.FixedSizeList:
+			listArray, err := newListLikeArray(chunk, field)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !field.GetNullable() && chunk.NullN() > 0 {
+				return nil, nil, WrapNullRowErr(field)
 			}
 
-			structArray, ok := listArray.ListValues().(*array.Struct)
-			if !ok {
-				return nil, nil, merr.WrapErrImportFailed("expected struct in list")
+			fieldArray := listArray.ListValues()
+			var structArray *array.Struct
+			if parent != nil {
+				var ok bool
+				structArray, ok = fieldArray.(*array.Struct)
+				if !ok {
+					return nil, nil, merr.WrapErrImportFailed("expected struct in list")
+				}
+				fieldArray = structArray.Field(parent.fieldIndex)
 			}
-
-			fieldArray := structArray.Field(r.fieldIndex)
+			// Only the element types the string data path supports go through the
+			// arena; a null-typed or mistyped child keeps the error from
+			// appendArrowScalar.
+			var strValues *array.String
+			if elementType == schemapb.DataType_String || elementType == schemapb.DataType_VarChar {
+				strValues, _ = fieldArray.(*array.String)
+			}
+			var arena stringRowArena
 
 			for i := 0; i < listArray.Len(); i++ {
 				if listArray.IsNull(i) {
@@ -567,10 +630,12 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				}
 
 				startIdx, endIdx := listArray.ValueOffsets(i)
-				if err := r.checkStructSlots(structArray, startIdx, endIdx); err != nil {
-					return nil, nil, err
+				if parent != nil {
+					if err := parent.checkStructSlots(structArray, startIdx, endIdx); err != nil {
+						return nil, nil, err
+					}
 				}
-				if err := common.CheckArrayCapacity(int(endIdx-startIdx), maxCapacity, r.field); err != nil {
+				if err := common.CheckArrayCapacity(int(endIdx-startIdx), maxCapacity, field); err != nil {
 					return nil, nil, err
 				}
 
@@ -582,16 +647,24 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				if elementNullable {
 					elementValid = make([]bool, 0, endIdx-startIdx)
 				}
+				if strValues != nil {
+					arena.reset(strValues, startIdx, endIdx)
+				}
 				for structIdx := startIdx; structIdx < endIdx; structIdx++ {
 					if isArrowNull(fieldArray, int(structIdx)) {
 						if !elementNullable {
-							return nil, nil, WrapNullElementErr(r.field)
+							return nil, nil, WrapNullElementErr(field)
 						}
 						appendZeroScalar(row)
 						elementValid = append(elementValid, false)
 						continue
 					}
-					if err := appendArrowScalar(row, r.field, elementType, maxLength, fieldArray, int(structIdx)); err != nil {
+					if strValues != nil {
+						err = arena.appendString(row, field, maxLength, strValues, int(structIdx))
+					} else {
+						err = appendArrowScalar(row, field, elementType, maxLength, fieldArray, int(structIdx))
+					}
+					if err != nil {
 						return nil, nil, err
 					}
 					if elementNullable {
@@ -603,7 +676,7 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				}
 
 				result = append(result, row)
-				if r.field.GetNullable() {
+				if field.GetNullable() {
 					validData = append(validData, true)
 				}
 			}

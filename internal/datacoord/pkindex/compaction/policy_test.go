@@ -19,7 +19,6 @@ package compaction
 import (
 	"math"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -33,8 +32,8 @@ func testConfig() Config {
 	}
 }
 
-func ref(id, runID, size int64) *pkindexpb.SSTRef {
-	return &pkindexpb.SSTRef{Id: id, RunId: runID, Size: size, MinKey: []byte("a"), MaxKey: []byte("z")}
+func ref(id, sortedRunID, size int64) *pkindexpb.SSTRef {
+	return &pkindexpb.SSTRef{Id: id, SortedRunId: sortedRunID, Size: size, MinKey: []byte("a"), MaxKey: []byte("z")}
 }
 
 func TestGroupSSTs(t *testing.T) {
@@ -136,17 +135,16 @@ func TestDegenerateConfig(t *testing.T) {
 func TestConfigNormalized(t *testing.T) {
 	n := Config{
 		L0Trigger: -1, MinMergeRuns: 1, MaxInputTables: 0, SizeRatio: 0.5, SpaceAmpRatio: 0,
-		MaxInputBytes: 0, TargetFileSize: -5, MaxConcurrent: 0, InspectInterval: 0, FailureCooldown: -time.Second, TaskSlot: 0,
+		MaxInputBytes: 0, TargetFileSize: -5, MaxConcurrent: 0, TaskSlot: 0,
 	}.normalized()
 	require.Equal(t, Config{
 		L0Trigger: 2, MinMergeRuns: 2, MaxInputTables: 2, SizeRatio: 1, SpaceAmpRatio: 1,
 		MaxInputBytes: math.MaxInt64, TargetFileSize: 128 << 20, MaxConcurrent: 1,
-		InspectInterval: 10 * time.Second, FailureCooldown: 0, TaskSlot: 1,
+		TaskSlot: 1,
 	}, n)
 	// a valid config is unchanged
 	require.Equal(t, testConfig().normalized(), testConfig().normalized().normalized())
 	cfg := testConfig()
-	cfg.InspectInterval, cfg.FailureCooldown = time.Second, time.Minute
 	require.Equal(t, cfg, cfg.normalized())
 	// the clamps of a single value
 	require.Equal(t, 2, Config{L0Trigger: 1}.normalized().L0Trigger)

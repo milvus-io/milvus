@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/util/function"
@@ -20,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 var oracleRunnerGeneration atomic.Uint64
@@ -443,7 +445,9 @@ func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.Da
 	return r.commitDiff(ctx, diff)
 }
 
-func (r *oracleRuntime) ensureMaterialized(ctx context.Context) error {
+func (r *oracleRuntime) ensureMaterialized(ctx context.Context) (retErr error) {
+	timer := bm25Materialized.Begin()
+	defer timer.EndError(&retErr)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -459,6 +463,7 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) error {
 			return nil
 		}
 		call := r.materialization
+		shared := call != nil
 		if call == nil {
 			materializationCtx, cancel := context.WithCancel(r.ctx)
 			call = &materializationCall{
@@ -475,8 +480,14 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) error {
 		}
 		r.mu.Unlock()
 
+		// Only a caller joining another caller's materialization records a shared wait.
+		var waitTimer stage.Timer
+		if shared {
+			waitTimer = bm25SharedWait.Begin()
+		}
 		select {
 		case <-call.done:
+			waitTimer.End(call.err)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -488,6 +499,7 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) error {
 			}
 			return call.err
 		case <-ctx.Done():
+			waitTimer.End(ctx.Err())
 			return ctx.Err()
 		}
 	}
@@ -709,6 +721,21 @@ func (r *oracleRuntime) Close() {
 	})
 }
 
+// sameSealedResource reports whether two descriptors name the same sealed
+// statistics. Manifest paths compare by revision: DataCoord spells a revision
+// with its recorded manifest size only while it is the segment's current one.
+func sameSealedResource(a, b *datapb.StreamingNodeBM25Resource) bool {
+	if a == nil || b == nil || a.GetManifestPath() == b.GetManifestPath() {
+		return proto.Equal(a, b)
+	}
+	if !packed.SameManifestPath(a.GetManifestPath(), b.GetManifestPath()) {
+		return false
+	}
+	respelled := proto.Clone(b).(*datapb.StreamingNodeBM25Resource)
+	respelled.ManifestPath = a.GetManifestPath()
+	return proto.Equal(a, respelled)
+}
+
 func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersion) (*idfDiff, error) {
 	resources, err := r.provider.getSealedBM25Resources(ctx, r.collectionID, r.vchannel, target, r.partitionIDs, r.loadInfoVersion)
 	if err != nil {
@@ -723,12 +750,12 @@ func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersi
 	r.mu.RUnlock()
 	added, removed := make(map[int64]*datapb.StreamingNodeBM25Resource), make(map[int64]*datapb.StreamingNodeBM25Resource)
 	for id, resource := range current {
-		if !proto.Equal(resource, next[id]) {
+		if !sameSealedResource(resource, next[id]) {
 			removed[id] = resource
 		}
 	}
 	for id, resource := range next {
-		if !proto.Equal(resource, current[id]) {
+		if !sameSealedResource(resource, current[id]) {
 			added[id] = resource
 		}
 	}
@@ -865,3 +892,8 @@ func (p *Provider) fetchResources(ctx context.Context, collectionID int64, vchan
 	}
 	return response, nil
 }
+
+var (
+	bm25Materialized = stage.New("streamingNode", "bm25_stats", "ensure_materialized")
+	bm25SharedWait   = stage.New("streamingNode", "bm25_stats", "shared_wait")
+)

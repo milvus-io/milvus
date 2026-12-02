@@ -64,7 +64,7 @@ message SSTRef {
   bytes min_key = 4;
   bytes max_key = 5;
   int64 num_entries = 6;
-  int64 run_id = 7;        // 0: a flushed table; otherwise the run of a compaction
+  int64 sorted_run_id = 7;        // 0: a flushed table; otherwise the run of a compaction
 }
 
 message ManifestPointer {
@@ -198,8 +198,8 @@ Notes:
 
 A compaction replaces a contiguous range of SSTs (inputs) with merged SSTs
 (outputs). A **run** is a set of SSTs whose key ranges do not overlap. A
-flushed SST has `run_id` 0 and is a run of its own. All outputs of one
-compaction share one nonzero `run_id`. The flushed SSTs are always a prefix of
+flushed SST has `sorted_run_id` 0 and is a run of its own. All outputs of one
+compaction share one nonzero `sorted_run_id`. The flushed SSTs are always a prefix of
 the list. See [compaction.md](compaction.md).
 
 | Condition | Result |
@@ -208,11 +208,11 @@ the list. See [compaction.md](compaction.md).
 | Inputs are not empty, no input is in the list, and all outputs are in the list | No write. Return the current version |
 | Inputs are empty, or are not a contiguous range of the list in the same order | `ErrStaleEdit` |
 | An output ID is in the manifest, or is twice in the outputs | `ErrDuplicateSST` |
-| The inputs split a run: the SST before the first input or after the last input has the same nonzero `run_id` as that input | `ErrStaleEdit` |
-| The outputs are not one new run: an output has `run_id` 0, the outputs have different run ids, or the run id is already in the manifest | `ErrStaleEdit` |
+| The inputs split a run: the SST before the first input or after the last input has the same nonzero `sorted_run_id` as that input | `ErrStaleEdit` |
+| The outputs are not one new run: an output has `sorted_run_id` 0, the outputs have different run ids, or the run id is already in the manifest | `ErrStaleEdit` |
 | An output has a min key above its max key | `ErrStaleEdit` |
 | The key ranges of the outputs overlap or are not in ascending order | `ErrStaleEdit` |
-| After the edit, a flushed SST (`run_id` 0) is behind a run | `ErrStaleEdit` |
+| After the edit, a flushed SST (`sorted_run_id` 0) is behind a run | `ErrStaleEdit` |
 | Otherwise | New version: outputs take the place of the inputs. Checkpoint and `last_flush_term` do not change |
 
 The second row makes a compaction commit idempotent. If the pointer write of

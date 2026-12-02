@@ -500,6 +500,56 @@ func TestServer_CreateIndex(t *testing.T) {
 	})
 }
 
+func TestSortParamsByKey(t *testing.T) {
+	kv := func(k, v string) *commonpb.KeyValuePair { return &commonpb.KeyValuePair{Key: k, Value: v} }
+	tests := []struct {
+		name string
+		from []*commonpb.KeyValuePair
+		edit func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair
+		want []*commonpb.KeyValuePair
+	}{
+		{
+			name: "update",
+			from: []*commonpb.KeyValuePair{kv("M", "16"), kv("index_type", "HNSW"), kv("efConstruction", "200")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return UpdateParams(nil, from, []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")})
+			},
+			want: []*commonpb.KeyValuePair{kv("M", "16"), kv("efConstruction", "200"), kv("index_type", "HNSW"), kv(common.MmapEnabledKey, "true")},
+		},
+		{
+			name: "delete",
+			from: []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true"), kv("index_type", "HNSW"), kv("M", "16")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return index.DeleteParams(from, []string{common.MmapEnabledKey})
+			},
+			want: []*commonpb.KeyValuePair{kv("M", "16"), kv("index_type", "HNSW")},
+		},
+		{
+			name: "delete all",
+			from: []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return index.DeleteParams(from, []string{common.MmapEnabledKey})
+			},
+			want: []*commonpb.KeyValuePair{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Map iteration makes the rebuilt order random; repeat so an
+			// unsorted result would show up.
+			for i := 0; i < 20; i++ {
+				got := tt.edit(tt.from)
+				sortParamsByKey(got)
+				require.Len(t, got, len(tt.want))
+				for j := range got {
+					assert.Equal(t, tt.want[j].GetKey(), got[j].GetKey())
+					assert.Equal(t, tt.want[j].GetValue(), got[j].GetValue())
+				}
+			}
+		})
+	}
+}
+
 func TestServer_AlterIndex(t *testing.T) {
 	initStreamingSystem(t)
 	var (
@@ -1026,7 +1076,6 @@ func TestServer_GetIndexState(t *testing.T) {
 					Timestamp: createTS - 1,
 				},
 			},
-			Allocations:     nil,
 			LastFlushTime:   time.Time{},
 			IsCompacting:    false,
 			LastWrittenTime: time.Time{},
@@ -1086,7 +1135,6 @@ func TestServer_GetIndexState(t *testing.T) {
 					Timestamp: createTS - 1,
 				},
 			},
-			Allocations:     nil,
 			LastFlushTime:   time.Time{},
 			IsCompacting:    false,
 			LastWrittenTime: time.Time{},
@@ -1265,7 +1313,6 @@ func TestServer_GetSegmentIndexState(t *testing.T) {
 				PartitionID:   partID,
 				InsertChannel: "ch",
 			},
-			Allocations:     nil,
 			LastFlushTime:   time.Time{},
 			IsCompacting:    false,
 			LastWrittenTime: time.Time{},
@@ -1389,7 +1436,6 @@ func TestServer_GetIndexBuildProgress(t *testing.T) {
 					Timestamp: createTS,
 				},
 			},
-			Allocations:     nil,
 			LastFlushTime:   time.Time{},
 			IsCompacting:    false,
 			LastWrittenTime: time.Time{},
@@ -1436,7 +1482,6 @@ func TestServer_GetIndexBuildProgress(t *testing.T) {
 					Timestamp: createTS,
 				},
 			},
-			Allocations:     nil,
 			LastFlushTime:   time.Time{},
 			IsCompacting:    false,
 			LastWrittenTime: time.Time{},
@@ -2765,6 +2810,42 @@ func TestServer_GetIndexInfos(t *testing.T) {
 		assert.Equal(t, 1, len(resp.GetSegmentInfo()))
 	})
 
+	t.Run("get legacy row domain segment index infos", func(t *testing.T) {
+		segIdx1.Insert(indexID, &model.SegmentIndex{
+			SegmentID:       segID,
+			CollectionID:    collID,
+			PartitionID:     partID,
+			NumRows:         10000,
+			IndexID:         indexID,
+			BuildID:         buildID,
+			IndexVersion:    1,
+			IndexState:      commonpb.IndexState_Finished,
+			CreatedUTCTime:  createTS,
+			LegacyRowDomain: true,
+		})
+		defer segIdx1.Insert(indexID, &model.SegmentIndex{
+			SegmentID:           segID,
+			CollectionID:        collID,
+			PartitionID:         partID,
+			NumRows:             10000,
+			IndexID:             indexID,
+			BuildID:             buildID,
+			IndexVersion:        1,
+			IndexState:          commonpb.IndexState_Finished,
+			CreatedUTCTime:      createTS,
+			IndexFileKeys:       nil,
+			IndexSerializedSize: 0,
+			WriteHandoff:        false,
+		})
+		resp, err := s.GetIndexInfos(ctx, req)
+		assert.NoError(t, err)
+		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+		infos := resp.GetSegmentInfo()[segID].GetIndexInfos()
+		if assert.Len(t, infos, 1) {
+			assert.Contains(t, infos[0].GetIndexParams(), &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"})
+		}
+	})
+
 	for _, tc := range []struct {
 		name       string
 		version    indexpb.IndexStorePathVersion
@@ -2781,7 +2862,7 @@ func TestServer_GetIndexInfos(t *testing.T) {
 		{name: "v2 legacy base", version: 2, segment: &datapb.SegmentInfo{ManifestPath: packed.MarshalManifestPath("/data/legacy/insert_log/1/2/1000", 1)}, wantSuffix: "/data/legacy/insert_log/1/2/1000/_index/10000/1/index.bin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			segIdx := s.indexMeta.GetSegmentIndexes(collID, segID)[indexID]
+			segIdx := s.indexMeta.GetSegmentIndexTasks(collID, segID)[indexID]
 			segIdx.IndexStorePathVersion = tc.version
 			segIdx.IndexFileKeys = []string{"index.bin"}
 			segIdx1.Insert(indexID, segIdx)

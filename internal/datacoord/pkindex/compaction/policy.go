@@ -39,7 +39,9 @@ func (r rule) String() string {
 }
 
 // choice is what a rule picked on one group list: groups[first:last+1] are
-// the inputs.
+// the inputs. dropTombstones is safe only when last == len(gs)-1, at the
+// oldest end of the whole manifest. Otherwise a lookup could pass the merged
+// tables and find an older Insert, resurrecting a key whose tombstone was dropped.
 type choice struct {
 	rule           rule
 	score          float64
@@ -72,6 +74,9 @@ func pickL0(gs []group, cfg Config) (choice, bool) {
 	if l0 < cfg.L0Trigger {
 		return choice{}, false
 	}
+	// Start next to the run boundary and collect toward newer L0 tables.
+	// Merging the newest L0 tables would leave older L0 tables behind the new
+	// run, violating checkL0Prefix; moving that run past them would break LWW.
 	first := l0 - 1
 	bytes := gs[first].bytes
 	for first > 0 && l0-first < cfg.MaxInputTables && (l0-first < 2 || bytes+gs[first-1].bytes <= cfg.MaxInputBytes) {
@@ -109,6 +114,8 @@ func pickMerge(gs []group, cfg Config) (choice, bool) {
 			if n < cfg.MinMergeRuns {
 				continue
 			}
+			// Removing the most runs reduces read amplification first. For the
+			// same reduction, fewer rewritten bytes minimize write amplification.
 			if bestN == 0 || n > bestN || (n == bestN && total < bestBytes) {
 				best = choice{rule: ruleMerge, score: float64(n) / float64(cfg.MinMergeRuns), first: l0 + i, last: l0 + j, dropTombstones: j == len(runs)-1}
 				bestN, bestBytes = n, total

@@ -21,6 +21,21 @@ message Manifest {
   uint64 checkpoint_time_tick = 5;
   // Newest first. For one key, the first SST that holds the key has the
   // current value, including a tombstone.
+  //
+  //   Manifest.ssts (newest ------------------------------> oldest)
+  //
+  //   +------+------+------+   +-----------+   +-----------+   +-----------+
+  //   | L0_a | L0_b | L0_c |   | Run_3 50M |   | Run_2 40M |   |Run_1 200M |
+  //   |srid=0|srid=0|srid=0|   |  srid=3   |   |  srid=2   |   |  srid=1   |
+  //   +------+------+------+   +-----+-----+   +-----+-----+   +-----------+
+  //   L0 prefix: flushed SSTs        |               |
+  //   (each is a run; keys overlap)  v               v
+  //                            +-----+-----+   +-----+-----+
+  //                 Intra-run: |S_31 |S_32 |   |S_21 |S_22 |
+  //               (asc, non-   |1..50|51-99|   |3..40|41-98|
+  //               overlapping) +-----+-----+   +-----+-----+
+  //
+  // Here srid stands for sorted_run_id (0 = L0 flush; >0 = compacted run).
   repeated SSTRef ssts = 6;
   // Complete object key prefix of the SST files. The object key of an SST
   // is <sst_base_path>/<id>.sst.
@@ -39,7 +54,7 @@ message SSTRef {
   // 0: the SST came from a flush and is a run of its own (an L0 table).
   // Otherwise the SSTs of one compaction share one run id; their key
   // ranges do not overlap and they are listed in ascending key order.
-  int64 run_id = 7;
+  int64 sorted_run_id = 7;
 }
 
 // ManifestPointer is the etcd value of one vchannel.
@@ -103,7 +118,7 @@ message CompactionRequest {
   // Newest first, a contiguous slice of the manifest list.
   repeated SSTRef inputs = 5;
   // The run id of every output.
-  int64 run_id = 6;
+  int64 sorted_run_id = 6;
   // The outputs take their IDs from [output_id_begin, output_id_end).
   int64 output_id_begin = 7;
   int64 output_id_end = 8;
@@ -116,7 +131,7 @@ message CompactionRequest {
 // CompactionResult is the payload of a QueryTask of type PKIndexCompaction.
 message CompactionResult {
   common.Status status = 1;
-  // Ascending key order, all with run_id. Set when the task is finished.
+  // Ascending key order, all with sorted_run_id. Set when the task is finished.
   repeated SSTRef outputs = 2;
   int64 entries_processed = 3;
   // Set with a failed task: a retry on another node may succeed.

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestSearchTaskCheckNqMalformedPlaceholder(t *testing.T) {
@@ -101,6 +102,51 @@ func TestSearchTaskCheckNqCompatibility(t *testing.T) {
 			assert.Equal(t, nq, task.request.GetNq())
 		})
 	}
+}
+
+// A declared nq that disagrees with the placeholder group is refused by the
+// Proxy; it used to be forwarded and fail on a query node.
+func TestSearchTaskCheckNqMismatch(t *testing.T) {
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{
+		Placeholders: []*commonpb.PlaceholderValue{
+			{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}}},
+		},
+	})
+	require.NoError(t, err)
+	for _, advanced := range []bool{false, true} {
+		for _, nq := range []int64{1, 3} {
+			request := &milvuspb.SearchRequest{
+				Nq:          nq,
+				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+			}
+			if advanced {
+				request = ConvertHybridSearchToSearch(&milvuspb.HybridSearchRequest{
+					Requests: []*milvuspb.SearchRequest{request},
+				})
+			}
+			task := &SearchTask{
+				SearchRequest: &internalpb.SearchRequest{IsAdvanced: advanced},
+				request:       request,
+			}
+			_, err := task.checkNq(context.Background())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid, "advanced=%v nq=%d", advanced, nq)
+			assert.Contains(t, err.Error(), "does not match the 2 query rows")
+		}
+	}
+
+	// A group the row counter refuses is judged by proto.Unmarshal, with its
+	// error: the counter alone never turns a request away.
+	invalidTag := []byte{0x0a, 0x03, 0x0a, 0x01, 0xff}
+	_, err = resolveNq(1, invalidTag, "failed to unmarshal placeholder group")
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorIs(t, err, proto.Error)
+	_, _, convertErr := ConvertPlaceholderGroup(invalidTag, &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector})
+	require.Error(t, convertErr, "the pre-existing decode refuses the same bytes")
+
+	// Nothing to compare a declared nq with: left to the query nodes, as before.
+	nq, err := resolveNq(4, nil, "unused")
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), nq)
 }
 
 func TestConvertHybridSearchToSearchKeepsNamespace(t *testing.T) {
@@ -300,6 +346,15 @@ func TestSearchInfoDetermineSearchTypeWithPluralGroupByFieldIDs(t *testing.T) {
 	assert.Equal(t, internalpb.SearchType_DEFAULT, info.DetermineSearchType(false))
 }
 
+func TestSearchInfoDetermineSearchTypeWithOrderBy(t *testing.T) {
+	info := &SearchInfo{
+		planInfo:      &planpb.QueryInfo{},
+		orderByFields: []OrderByField{{FieldName: "price"}},
+	}
+
+	assert.Equal(t, internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER, info.DetermineSearchType(false))
+}
+
 func TestParseGroupByInfoLegacyFieldPrecedence(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "brand", DataType: schemapb.DataType_VarChar},
@@ -321,4 +376,30 @@ func TestParseGroupByInfoLegacyFieldPrecedence(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, []int64{101, 102}, info.groupByFieldIds)
 	assert.Equal(t, []string{"brand", "category"}, info.groupByFieldNames)
+}
+
+func TestRankParamsGetSubSearchGroupSize(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().ProxyCfg.HybridSearchGroupSizeFactor.Key
+	defer paramtable.Get().Reset(key)
+
+	var nilParams *rankParams
+	assert.Equal(t, int64(1), nilParams.GetSubSearchGroupSize())
+
+	params := &rankParams{groupByFieldIds: []int64{102}, groupSize: 3}
+	assert.Equal(t, int64(9), params.GetSubSearchGroupSize())
+	assert.Equal(t, int64(3), params.GetGroupSize())
+
+	// strict_group_size still fills groups to group_size; only the number of
+	// entities kept per group grows.
+	strict := &rankParams{groupByFieldIds: []int64{102}, groupSize: 3, strictGroupSize: true}
+	assert.Equal(t, int64(9), strict.GetSubSearchGroupSize())
+
+	paramtable.Get().Save(key, "4")
+	assert.Equal(t, int64(12), params.GetSubSearchGroupSize())
+
+	for _, factor := range []string{"1", "0", "-5"} {
+		paramtable.Get().Save(key, factor)
+		assert.Equal(t, int64(3), params.GetSubSearchGroupSize(), "factor %s", factor)
+	}
 }

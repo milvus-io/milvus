@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
+	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
@@ -66,6 +67,8 @@ func newPKIndexTestNode(t *testing.T, store pkcompaction.Store) *DataNode {
 	ctx := context.Background()
 	node := NewDataNode(ctx)
 	node.importScheduler = importv2.NewScheduler(importv2.NewTaskManager())
+	node.importV3Scheduler = importv3.NewScheduler(node.ctx, nodeTaskCapacity, importv3.NewMetrics(node.GetNodeID()))
+	t.Cleanup(node.importV3Scheduler.Close)
 	exec, err := pkcompaction.New(ctx, pkcompaction.Config{
 		LocalRoot:       filepath.Join(t.TempDir(), "pkc"),
 		TerminalTaskTTL: time.Hour,
@@ -88,6 +91,8 @@ func pkindexProps(taskID int64) map[string]string {
 	p.AppendClusterID("by-dev")
 	p.AppendTaskID(taskID)
 	p.AppendType(taskcommon.PKIndexCompaction)
+	p.AppendTaskSlot(4)
+	p.AppendTaskResource(taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	return p
 }
 
@@ -212,11 +217,23 @@ func TestPKIndexCompactionQuerySlot(t *testing.T) {
 	busy, err := node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, idle.GetAvailableSlots()-4, busy.GetAvailableSlots())
+	assert.Equal(t, idle.GetAvailableCpu()-3, busy.GetAvailableCpu())
+	assert.Equal(t, max(idle.GetAvailableMemory()-(99<<20), 0), busy.GetAvailableMemory())
+	assert.True(t, idle.GetIdle())
+	assert.False(t, busy.GetIdle())
+	// A second accepted task waits for Parallelism=1 but is already booked.
+	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(2))))
+	queued, err := node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, idle.GetAvailableCpu()-6, queued.GetAvailableCpu())
+	assert.Equal(t, max(idle.GetAvailableMemory()-(198<<20), 0), queued.GetAvailableMemory())
+	assert.False(t, queued.GetIdle())
 
 	close(gate)
 	assert.Eventually(t, func() bool {
 		resp, err := node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
-		return err == nil && resp.GetAvailableSlots() == idle.GetAvailableSlots()
+		return err == nil && resp.GetAvailableSlots() == idle.GetAvailableSlots() &&
+			resp.GetAvailableCpu() == idle.GetAvailableCpu() && resp.GetAvailableMemory() == idle.GetAvailableMemory() && resp.GetIdle()
 	}, 10*time.Second, 10*time.Millisecond)
 }
 
@@ -299,7 +316,7 @@ func TestPKIndexCompactionLazyStoreCompacts(t *testing.T) {
 
 	require.True(t, merr.Ok(pkindexCreate(t, node, &pkindexpb.CompactionRequest{
 		TaskId: 7, CollectionId: 1, Vchannel: "v", SstBasePath: base, Inputs: refs,
-		RunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
+		SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
 	})))
 	require.Eventually(t, func() bool {
 		state, _, _, _ := pkindexQuery(t, node, 7)

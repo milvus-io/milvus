@@ -46,7 +46,7 @@ type indexTaskStats struct {
 }
 
 // indexTaskCounts uses a short, memory-only lock independent of fieldIndexLock.
-// Manifest installs can update it under segMu without waiting for index DDL
+// Manifest installs can update it under a segment writer lock without waiting for index DDL
 // persistence. It adds no per-build objects or pointers.
 // Raw counts and sizes include orphaned/dropped field indexes; counts exclude
 // deleted tasks. Keeping them allows index DDL to adjust totals without visiting
@@ -89,16 +89,26 @@ func (c *indexTaskCounts) adjustTask(task *model.SegmentIndex, delta int64) {
 	if task == nil {
 		return
 	}
-	key := [2]int64{task.CollectionID, task.IndexID}
+	c.adjustIndex(task.CollectionID, task.IndexID, task.IndexState, task.IsDeleted, task.IndexSerializedSize, delta)
+}
+
+func (c *indexTaskCounts) adjustSummary(summary *model.SegmentIndexSummary, delta int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.adjustIndex(summary.CollectionID, summary.IndexID, summary.IndexState, summary.IsDeleted, summary.IndexSerializedSize, delta)
+}
+
+func (c *indexTaskCounts) adjustIndex(collectionID, indexID int64, state commonpb.IndexState, deleted bool, serializedSize uint64, delta int64) {
+	key := [2]int64{collectionID, indexID}
 	active := c.active[key]
 	stats := c.byIndex[key]
-	if slot := indexTaskStateSlot(task.IndexState); slot >= 0 && !task.IsDeleted {
+	if slot := indexTaskStateSlot(state); slot >= 0 && !deleted {
 		stats.counts[slot] += delta
 		if active {
 			c.total[slot] += delta
 		}
 	}
-	size := delta * int64(task.IndexSerializedSize)
+	size := delta * int64(serializedSize)
 	stats.size += size
 	if stats == (indexTaskStats{}) {
 		delete(c.byIndex, key)
@@ -109,7 +119,7 @@ func (c *indexTaskCounts) adjustTask(task *model.SegmentIndex, delta int64) {
 		c.byIndex[key] = stats
 	}
 	if active && size != 0 {
-		c.addActiveSize(task.CollectionID, size)
+		c.addActiveSize(collectionID, size)
 	}
 }
 
@@ -172,10 +182,10 @@ func (c *indexTaskCounts) replaceIndex(old, current *model.Index) {
 // publishStoredSizes writes the current stored size of every dirty collection,
 // deleting the series of one that has none, so a series deleted by collection
 // cleanup is rebuilt correctly by the next change. Callers run it after
-// releasing segMu and fieldIndexLock: creating or deleting a series waits for an
-// in-flight scrape of the gauge vector. publishMu orders publications and each
-// reads the totals while holding it, so an older total never overwrites a newer
-// one.
+// releasing the segment writer lock and fieldIndexLock: creating or deleting a
+// series waits for an in-flight scrape of the gauge vector. publishMu orders
+// publications and each reads the totals while holding it, so an older total
+// never overwrites a newer one.
 func (c *indexTaskCounts) publishStoredSizes() {
 	c.mu.RLock()
 	idle := len(c.dirtySizes) == 0

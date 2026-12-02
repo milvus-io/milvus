@@ -19,12 +19,14 @@ package dql
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
@@ -43,10 +45,105 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestProxyScorePipeline(t *testing.T) {
+	paramtable.Init()
+	makeChain := func(stage schemapb.FunctionChainStage) *schemapb.FunctionChain {
+		return &schemapb.FunctionChain{Stage: stage, Ops: []*schemapb.FunctionChainOp{{
+			Op: "map", Outputs: []string{"$score"},
+			Expr: &schemapb.FunctionChainExpr{
+				Name: "num_combine",
+				Args: []*schemapb.FunctionChainExprArg{
+					{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: "$score"}}},
+					{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: "$score"}}},
+				},
+				Params: map[string]*schemapb.FunctionParamValue{"mode": {Value: &schemapb.FunctionParamValue_StringValue{StringValue: "sum"}}},
+			},
+		}}}
+	}
+	l0 := makeChain(schemapb.FunctionChainStage_FunctionChainStageL0Rerank)
+	l2 := makeChain(schemapb.FunctionChainStage_FunctionChainStageL2Rerank)
+	l2.Ops = append(l2.Ops, &schemapb.FunctionChainOp{
+		Op: "sort", Inputs: []string{"$score", "$id"},
+		Params: map[string]*schemapb.FunctionParamValue{"desc": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}}},
+	})
+	task := &SearchTask{
+		ctx: t.Context(), SearchRequest: &internalpb.SearchRequest{Nq: 1, Topk: 3},
+		request: &milvuspb.SearchRequest{FunctionChains: []*schemapb.FunctionChain{l2, l0}},
+		schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		}}), queryInfos: []*planpb.QueryInfo{{}},
+	}
+	reduceOp, err := newSearchReduceOperator(task, nil)
+	require.NoError(t, err)
+	require.True(t, reduceOp.(*searchReduceOperator).scoreRewritten)
+	inputs := []*internalpb.SearchResults{
+		{MetricType: "L2", ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: testSearchResultIDs(3, 1), Scores: []float32{90, 30}}},
+		{MetricType: "L2", ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{1}, Ids: testSearchResultIDs(2), Scores: []float32{60}}},
+	}
+	span := trace.SpanFromContext(t.Context())
+	reduced, err := reduceOp.run(t.Context(), span, inputs)
+	require.NoError(t, err)
+	repr, err := chain.ProtoChainToRepr(l2)
+	require.NoError(t, err)
+	rerank := &rerankOperator{nq: 1, topK: 3, roundDecimal: -1, rerankMeta: &functionChainRerankMeta{repr: repr}}
+	outputs, err := rerank.run(t.Context(), span, reduced...)
+	require.NoError(t, err)
+	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	require.Equal(t, []int64{3, 2, 1}, result.GetIds().GetIntId().GetData())
+	require.Equal(t, []float32{180, 120, 60}, result.GetScores())
+
+	task.request.SubReqs = []*milvuspb.SubSearchRequest{{FunctionChains: []*schemapb.FunctionChain{l0}}, {}}
+	require.Equal(t, []bool{true, false}, task.subSearchScoresRewritten())
+	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2}, {Nq: 1, Topk: 2}}
+	task.queryInfos = []*planpb.QueryInfo{{}, {}}
+	hybridOp, err := newHybridSearchReduceOperator(task, nil)
+	require.NoError(t, err)
+	subResults := make([]*internalpb.SubSearchResults, 2)
+	for index := range subResults {
+		subResults[index] = &internalpb.SubSearchResults{
+			ReqIndex: int64(index), MetricType: "L2", NumQueries: 1, TopK: 2,
+			ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 2, Topks: []int64{2}, Ids: testSearchResultIDs(1, 2), Scores: []float32{-1, -2}},
+		}
+	}
+	hybridOutput, err := hybridOp.run(t.Context(), span, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: subResults}})
+	require.NoError(t, err)
+	hybridResults := hybridOutput[0].([]*milvuspb.SearchResults)
+	require.Equal(t, []float32{-1, -2}, hybridResults[0].GetResults().GetScores())
+	require.Equal(t, []float32{1, 2}, hybridResults[1].GetResults().GetScores())
+	require.Equal(t, []searchScoreInfo{newSearchScoreInfo("L2", true), newSearchScoreInfo("L2", false)}, hybridOutput[1])
+
+	mergeRepr, err := chain.ProtoChainToRepr(&schemapb.FunctionChain{
+		Stage: schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
+		Ops: []*schemapb.FunctionChainOp{{Op: "merge", Params: map[string]*schemapb.FunctionParamValue{
+			"strategy":   {Value: &schemapb.FunctionParamValue_StringValue{StringValue: "sum"}},
+			"norm_score": {Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}},
+		}}},
+	})
+	require.NoError(t, err)
+	task.IsAdvanced = true
+	task.rankParams = &rankParams{limit: 2, roundDecimal: -1}
+	for _, meta := range []rerankMeta{
+		&functionChainRerankMeta{repr: mergeRepr},
+		&legacyRerankMeta{legacyParams: []*commonpb.KeyValuePair{
+			{Key: "strategy", Value: "weighted"}, {Key: "params", Value: `{"weights":[1,1],"norm_score":true}`},
+		}},
+	} {
+		task.rerankMeta = meta
+		hybridRerank, err := newRerankOperator(task, nil)
+		require.NoError(t, err)
+		fused, err := hybridRerank.run(t.Context(), span, hybridOutput...)
+		require.NoError(t, err)
+		fusedData := fused[0].(*milvuspb.SearchResults).GetResults()
+		require.Equal(t, []int64{1, 2}, fusedData.GetIds().GetIntId().GetData())
+		require.InDeltaSlice(t, []float32{0.75, 1.5 - 3*float32(math.Atan(2))/math.Pi}, fusedData.GetScores(), 1e-6)
+	}
+}
 
 func TestSearchPipeline(t *testing.T) {
 	suite.Run(t, new(SearchPipelineSuite))
@@ -61,6 +158,14 @@ type searchPipelineTestOperator func(ctx context.Context, span trace.Span, input
 
 func (op searchPipelineTestOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 	return op(ctx, span, inputs...)
+}
+
+func testSearchScoreInfos(metrics ...string) []searchScoreInfo {
+	infos := make([]searchScoreInfo, len(metrics))
+	for i, metricType := range metrics {
+		infos[i] = newSearchScoreInfo(metricType, false)
+	}
+	return infos
 }
 
 func testSearchResultIDs(ids ...int64) *schemapb.IDs {
@@ -86,6 +191,49 @@ func (s *SearchPipelineSuite) SetupTest() {
 
 func (s *SearchPipelineSuite) TearDownTest() {
 	s.span.End()
+}
+
+func (s *SearchPipelineSuite) TestRunFromReducedSkipsReduceNode() {
+	reduceCalled := false
+	reduced := &milvuspb.SearchResults{
+		Status: merr.Success(),
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       1,
+			Topks:      []int64{1},
+			Ids:        testSearchResultIDs(10),
+			Scores:     []float32{0.5},
+		},
+	}
+	pipeline := &pipeline{
+		name: "from-reduced",
+		nodes: []*Node{
+			{
+				name:   "reduce",
+				opName: searchReduceOp,
+				op: searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
+					reduceCalled = true
+					return nil, fmt.Errorf("reduce node must be skipped")
+				}),
+			},
+			{
+				name:    "finish",
+				inputs:  []string{reducedMsgKey, "score_infos"},
+				outputs: []string{pipelineOutput},
+				op: searchPipelineTestOperator(func(_ context.Context, _ trace.Span, inputs ...any) ([]any, error) {
+					s.Require().Equal([]searchScoreInfo{newSearchScoreInfo("L2", false)}, inputs[1].([]searchScoreInfo))
+					return []any{inputs[0].([]*milvuspb.SearchResults)[0]}, nil
+				}),
+			},
+		},
+	}
+
+	storageCost := segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 20}
+	result, actualStorageCost, err := pipeline.RunFromReduced(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, []searchScoreInfo{newSearchScoreInfo("L2", false)}, storageCost)
+	s.Require().NoError(err)
+	s.False(reduceCalled)
+	s.Same(reduced, result)
+	s.Equal(storageCost, actualStorageCost)
 }
 
 func (s *SearchPipelineSuite) TestBuildChainFromFunctionChainRerankMeta() {
@@ -177,6 +325,7 @@ func (s *SearchPipelineSuite) TestSearchReduceOp() {
 	}
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "intField", 102, false)
 	op := searchReduceOperator{
+		false,
 		context.Background(),
 		pk,
 		nq,
@@ -221,6 +370,7 @@ func (s *SearchPipelineSuite) TestHybridSearchReduceOp() {
 	}
 
 	op := hybridSearchReduceOperator{
+		nil,
 		context.Background(),
 		subReqs,
 		pk,
@@ -267,6 +417,7 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 	offset := int64(0)
 
 	reduceOp := searchReduceOperator{
+		false,
 		context.Background(),
 		schema.Fields[0],
 		nq,
@@ -295,7 +446,7 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 		rerankMeta:   mustNewRerankMeta(s.T(), schema, funcScoreSchema),
 	}
 
-	_, err = op.run(context.Background(), s.span, reduced[0], []string{"IP"})
+	_, err = op.run(context.Background(), s.span, reduced[0], testSearchScoreInfos("IP"))
 	s.NoError(err)
 }
 
@@ -325,7 +476,7 @@ func (s *SearchPipelineSuite) TestRerankOpValidatesAllEmptyResults() {
 			},
 		},
 	}
-	metrics := []string{"IP", "COSINE"}
+	metrics := testSearchScoreInfos("IP", "COSINE")
 
 	functionRRF := func(weights string) rerankMeta {
 		return &funcScoreRerankMeta{
@@ -406,6 +557,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	limit := int64(3)
 
 	reduceOp := searchReduceOperator{
+		false,
 		context.Background(),
 		schema.Fields[0],
 		nq,
@@ -442,7 +594,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 		rerankMeta:   meta,
 	}
 
-	outputs, err := op.run(context.Background(), s.span, reduced[0], []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, reduced[0], testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
@@ -534,7 +686,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithJSONPathInput() {
 		rerankMeta:   meta,
 	}
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 	result := outputs[0].(*milvuspb.SearchResults).GetResults()
@@ -604,7 +756,7 @@ func (s *SearchPipelineSuite) TestRerankOpSortsByJSONArrayPath() {
 		rerankMeta:   meta,
 	}
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	result := outputs[0].(*milvuspb.SearchResults).GetResults()
 	s.Equal([]int64{2}, result.GetTopks())
@@ -677,7 +829,7 @@ func (s *SearchPipelineSuite) TestRerankOpPreservesJSONGroupByBesidePathInput() 
 		rerankMeta:       meta,
 	}
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	result := outputs[0].(*milvuspb.SearchResults).GetResults()
 	s.Require().Len(result.GetGroupByFieldValues(), 1)
@@ -734,7 +886,7 @@ func (s *SearchPipelineSuite) TestRerankOpPreservesGroupByFieldWithColumnPruning
 		rerankMeta:       mustNewRerankMeta(s.T(), schema, funcScore),
 	}
 
-	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
@@ -790,7 +942,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMerge() {
 			result([]int64{1, 2}, []float32{0.9, 0.8}),
 			result([]int64{2, 3}, []float32{0.95, 0.7}),
 		},
-		[]string{"IP", "COSINE"},
+		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
@@ -843,7 +995,7 @@ func (s *SearchPipelineSuite) TestRerankOpOrdinaryFunctionChainOwnsFinalWindow()
 		[]*milvuspb.SearchResults{
 			result([]float32{0.94, 0.84, 0.74}),
 		},
-		[]string{"IP"},
+		testSearchScoreInfos("IP"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
@@ -899,7 +1051,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMergeElementLevel() {
 			result([]int64{1, 1}, []int64{0, 1}, []float32{0.9, 0.8}),
 			result([]int64{1, 2}, []int64{1, 0}, []float32{0.95, 0.7}),
 		},
-		[]string{"IP", "COSINE"},
+		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
@@ -936,7 +1088,7 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMergeElementLevel() {
 				},
 			},
 		},
-		[]string{"IP", "COSINE"},
+		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
 	empty := emptyOutputs[0].(*milvuspb.SearchResults).GetResults()
@@ -978,7 +1130,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesElementLevelRes
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"IP"})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1028,7 +1180,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesEachQueryChunkI
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"IP"})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1061,7 +1213,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesStringPrimaryKe
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"IP"})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1089,7 +1241,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_PassesRowLevelResultsThr
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{""})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1122,7 +1274,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_AllowsEmptyElementLevelR
 			if test.config.Strategy != "" {
 				op.configs = []elementCollapseConfig{test.config}
 			}
-			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{""})
+			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
 			s.Require().NoError(err)
 
 			results := out[0].([]*milvuspb.SearchResults)
@@ -1156,7 +1308,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_DeduplicatesEqualScoreEl
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"IP"})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1195,7 +1347,7 @@ func (s *SearchPipelineSuite) TestHybridSearchPipe_RerankReceivesCollapsedRowLev
 
 	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
 		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			return []any{[]*milvuspb.SearchResults{input}, []string{"IP"}}, nil
+			return []any{[]*milvuspb.SearchResults{input}, testSearchScoreInfos("IP")}, nil
 		}), nil
 	}
 
@@ -1206,9 +1358,9 @@ func (s *SearchPipelineSuite) TestHybridSearchPipe_RerankReceivesCollapsedRowLev
 
 			collapsed, ok := inputs[0].([]*milvuspb.SearchResults)
 			s.Require().True(ok)
-			metrics, ok := inputs[1].([]string)
+			metrics, ok := inputs[1].([]searchScoreInfo)
 			s.Require().True(ok)
-			s.Equal([]string{"IP"}, metrics)
+			s.Equal(testSearchScoreInfos("IP"), metrics)
 			s.Require().Len(collapsed, 1)
 
 			data := collapsed[0].GetResults()
@@ -1282,7 +1434,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_UsesMetricDirection() {
 	}
 
 	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"L2"})
+	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
 	s.Require().NoError(err)
 
 	results := out[0].([]*milvuspb.SearchResults)
@@ -1353,7 +1505,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_UsesConfiguredCollapseSt
 	for _, test := range tests {
 		s.Run(test.name, func() {
 			op := &elementBestCollapseOperator{configs: []elementCollapseConfig{test.config}}
-			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{makeInput()}, []string{"IP"})
+			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{makeInput()}, testSearchScoreInfos("IP"))
 			s.Require().NoError(err)
 
 			result := out[0].([]*milvuspb.SearchResults)[0].GetResults()
@@ -1383,7 +1535,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsSumCollapseForNeg
 	}
 	op := &elementBestCollapseOperator{configs: []elementCollapseConfig{{Strategy: elementCollapseTopKSum, TopK: 2}}}
 
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"L2"})
+	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
 
 	s.Require().Error(err)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
@@ -1402,7 +1554,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsSumCollapseForNeg
 	}
 	op := &elementBestCollapseOperator{configs: []elementCollapseConfig{{Strategy: elementCollapseTopKSum, TopK: 2}}}
 
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{"L2"})
+	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
 
 	s.Require().Error(err)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
@@ -1504,7 +1656,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForEle
 	}
 
 	op := &elementBestCollapseOperator{}
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, []string{""})
+	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
 	s.Error(err)
 	s.Contains(err.Error(), "missing metric type")
 }
@@ -3764,7 +3916,7 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 
 	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
 		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			return []any{[]*milvuspb.SearchResults{input}, []string{"IP"}}, nil
+			return []any{[]*milvuspb.SearchResults{input}, testSearchScoreInfos("IP")}, nil
 		}), nil
 	}
 
@@ -6079,6 +6231,103 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithMissingJSONPath() {
 	}
 }
 
+func (s *SearchPipelineSuite) TestOrderByOperatorJSONNullsUseSecondaryKey() {
+	const groupFieldID = 102
+	rows := []struct {
+		id       int64
+		metadata string
+	}{
+		{3, `{}`},
+		{5, `{"price": 7}`},
+		{2, ""}, // SQL NULL
+		{4, `{"price": 0}`},
+		{1, `{"price": null}`},
+	}
+	orderings := []struct {
+		name       string
+		ascending  bool
+		nullsFirst bool
+		want       []int64
+	}{
+		{"asc_nulls_first", true, true, []int64{1, 2, 3, 4, 5}},
+		{"asc_nulls_last", true, false, []int64{4, 5, 1, 2, 3}},
+		{"desc_nulls_first", false, true, []int64{1, 2, 3, 5, 4}},
+		{"desc_nulls_last", false, false, []int64{5, 4, 1, 2, 3}},
+	}
+
+	for _, mode := range []struct {
+		name         string
+		rowsPerGroup int64
+	}{
+		{"regular", 1},
+		{"grouped", 2},
+	} {
+		s.Run(mode.name, func() {
+			var ids, groupKeys []int64
+			var scores []float32
+			var metadata [][]byte
+			var valid []bool
+			for _, row := range rows {
+				for member := range mode.rowsPerGroup {
+					// Group members have IDs that would be separated by a row sort.
+					ids = append(ids, row.id+100*member)
+					groupKeys = append(groupKeys, row.id)
+					scores = append(scores, -float32(len(ids)))
+					metadata = append(metadata, []byte(row.metadata))
+					valid = append(valid, row.metadata != "")
+				}
+			}
+			jsonField := &schemapb.FieldData{
+				Type:      schemapb.DataType_JSON,
+				FieldName: "metadata",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: metadata}},
+				}},
+			}
+			typeutil.SetFieldDataValidData(jsonField, valid)
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids:    testSearchResultIDs(ids...),
+				Scores: scores,
+				Topks:  []int64{int64(len(ids))},
+				FieldsData: []*schemapb.FieldData{
+					jsonField,
+					getFieldData("id", 101, schemapb.DataType_Int64, ids, 0),
+				},
+			}}
+			groupByFieldID := int64(-1)
+			if mode.rowsPerGroup > 1 {
+				groupByFieldID = groupFieldID
+				result.Results.GroupByFieldValues = []*schemapb.FieldData{
+					getFieldData("group_key", groupByFieldID, schemapb.DataType_Int64, groupKeys, 0),
+				}
+			}
+
+			for _, ordering := range orderings {
+				s.Run(ordering.name, func() {
+					op := &orderByOperator{
+						orderByFields: []OrderByField{
+							{FieldName: "metadata", JSONPath: "/price", Ascending: ordering.ascending, NullsFirst: ordering.nullsFirst},
+							{FieldName: "id", Ascending: true},
+						},
+						groupByFieldId: groupByFieldID,
+						groupSize:      mode.rowsPerGroup,
+					}
+					var want []int64
+					for _, id := range ordering.want {
+						for member := range mode.rowsPerGroup {
+							want = append(want, id+100*member)
+						}
+					}
+
+					outputs, err := op.run(context.Background(), s.span, proto.CloneOf(result))
+					s.Require().NoError(err)
+					s.Equal(want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+				})
+			}
+		})
+	}
+}
+
 func (s *SearchPipelineSuite) TestOrderByOperatorDynamicJSONNullOrdering() {
 	result := &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
@@ -7566,6 +7815,327 @@ func (s *SearchPipelineSuite) TestCompareOrderByFieldNullableJSON() {
 	s.Equal(1, cmp) // 150 > 100
 }
 
+// reorderFieldData must permute every scalar type a search can return, not only
+// the sortable ones: order_by reorders all output columns (issue #54921).
+func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryText() {
+	indices := []int{2, 0, 1}
+
+	tests := []struct {
+		name   string
+		field  *schemapb.FieldData
+		assert func(*schemapb.FieldData)
+	}{
+		{
+			name: "timestamptz",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: "created_at_tz",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_TimestamptzData{
+						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200, 300}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]int64{300, 100, 200}, f.GetScalars().GetTimestamptzData().GetData())
+				s.Empty(typeutil.GetFieldDataValidData(f))
+			},
+		},
+		{
+			name: "nullable_timestamptz",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: "updated_at_tz",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					ValidData: []bool{true, false, true}, // index 1 is null
+					Data: &schemapb.ScalarField_TimestamptzData{
+						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 0, 300}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]int64{300, 100, 0}, f.GetScalars().GetTimestamptzData().GetData())
+				s.Equal([]bool{true, true, false}, typeutil.GetFieldDataValidData(f))
+			},
+		},
+		{
+			name: "text",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Text,
+				FieldName: "doc",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{
+						StringData: &schemapb.StringArray{Data: []string{"a", "b", "c"}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]string{"c", "a", "b"}, f.GetScalars().GetStringData().GetData())
+			},
+		},
+		{
+			name: "geometry_wkb",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Geometry,
+				FieldName: "location",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_GeometryData{
+						GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}, {0x03}}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([][]byte{{0x03}, {0x01}, {0x02}}, f.GetScalars().GetGeometryData().GetData())
+			},
+		},
+		{
+			name: "geometry_wkt",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Geometry,
+				FieldName: "location",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_GeometryWktData{
+						GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)", "POINT (3 3)"}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]string{"POINT (3 3)", "POINT (1 1)", "POINT (2 2)"}, f.GetScalars().GetGeometryWktData().GetData())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.NoError(reorderFieldData(tt.field, indices))
+			tt.assert(tt.field)
+		})
+	}
+}
+
+// reorderFieldData: an index past the scalar payload is reported, not a panic.
+func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryTextOutOfBounds() {
+	oob := []int{0, 5}
+
+	fields := []*schemapb.FieldData{
+		{
+			Type:      schemapb.DataType_Timestamptz,
+			FieldName: "ts",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_TimestamptzData{
+					TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Text,
+			FieldName: "doc",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{
+					StringData: &schemapb.StringArray{Data: []string{"a", "b"}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Geometry,
+			FieldName: "wkb",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_GeometryData{
+					GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Geometry,
+			FieldName: "wkt",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_GeometryWktData{
+					GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)"}},
+				},
+			}},
+		},
+	}
+
+	for _, field := range fields {
+		err := reorderFieldData(field, oob)
+		s.Error(err, field.GetFieldName())
+		s.Contains(err.Error(), "out of bounds", field.GetFieldName())
+	}
+}
+
+// Issue #54921: ordering by a sortable field while a nullable TIMESTAMPTZ
+// column is among the output fields must reorder that column with the rows.
+func (s *SearchPipelineSuite) TestOrderByOperatorReturnsTimestamptzField() {
+	result := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
+				},
+			},
+			Scores: []float32{0.9, 0.8, 0.7, 0.6},
+			Topks:  []int64{4},
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{
+								LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
+							},
+						},
+					},
+				},
+				{
+					Type:      schemapb.DataType_Timestamptz,
+					FieldName: "created_at_tz",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							ValidData: []bool{true, false, true, true}, // id 2 is null
+							Data: &schemapb.ScalarField_TimestamptzData{
+								TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 0, 3000, 4000}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	op := &orderByOperator{
+		orderByFields: []OrderByField{
+			{FieldName: "id", Ascending: false},
+		},
+		groupByFieldId: -1,
+	}
+
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.NoError(err)
+	sortedResult := outputs[0].(*milvuspb.SearchResults)
+
+	s.Equal([]int64{4, 3, 2, 1}, sortedResult.Results.Ids.GetIntId().Data)
+	s.Equal([]float32{0.6, 0.7, 0.8, 0.9}, sortedResult.Results.Scores)
+
+	tsField := sortedResult.Results.FieldsData[1]
+	s.Equal([]int64{4000, 3000, 0, 1000}, tsField.GetScalars().GetTimestamptzData().Data)
+	s.Equal([]bool{true, true, false, true}, typeutil.GetFieldDataValidData(tsField))
+}
+
+// Group-by on a TIMESTAMPTZ field is allowed (checkGroupByFieldType), so the
+// order_by operator must both detect its groups and reorder the group-by column.
+func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
+	result := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
+				},
+			},
+			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7},
+			Topks:  []int64{5},
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "price",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{
+								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15}},
+							},
+						},
+					},
+				},
+			},
+			// Group 1000: ids [1,2], prices [30,25]
+			// Group 2000: ids [3], price [10]
+			// Group 3000: ids [4,5], prices [20,15]
+			GroupByFieldValues: []*schemapb.FieldData{{
+				Type: schemapb.DataType_Timestamptz,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 1000, 2000, 3000, 3000}},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	op := &orderByOperator{
+		orderByFields: []OrderByField{
+			{FieldName: "price", Ascending: true},
+		},
+		groupByFieldId: 100,
+		groupSize:      2,
+	}
+
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.NoError(err)
+	sortedResult := outputs[0].(*milvuspb.SearchResults)
+
+	// Groups sorted by their first row's price: 2000 (10) -> 3000 (20) -> 1000 (30).
+	// Rows of one group stay together; treating every row as its own group
+	// would give [3, 5, 4, 2, 1] instead.
+	s.Equal([]int64{3, 4, 5, 1, 2}, sortedResult.Results.Ids.GetIntId().Data)
+	s.Equal([]int64{2000, 3000, 3000, 1000, 1000},
+		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
+}
+
+func (s *SearchPipelineSuite) TestOrderByOperatorPaginatesNullGroupSeparately() {
+	tests := []struct {
+		dataType schemapb.DataType
+		zero     any
+	}{
+		{schemapb.DataType_Bool, false},
+		{schemapb.DataType_Int8, int32(0)},
+		{schemapb.DataType_Int16, int32(0)},
+		{schemapb.DataType_Int32, int32(0)},
+		{schemapb.DataType_Int64, int64(0)},
+		{schemapb.DataType_Timestamptz, int64(0)},
+		{schemapb.DataType_VarChar, ""},
+	}
+	for _, tt := range tests {
+		s.Run(tt.dataType.String(), func() {
+			groups, err := typeutil.NewFieldDataBuilder(tt.dataType, true, 3)
+			s.Require().NoError(err)
+			// The reducer emits two NULL rows followed by a valid zero-valued group.
+			groupValues := groups.Add(nil).Add(nil).Add(tt.zero).Build()
+			ids := []int64{1, 2, 3}
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: ids},
+				}},
+				Scores: []float32{0.9, 0.8, 0.7},
+				Topks:  []int64{3},
+				FieldsData: []*schemapb.FieldData{{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
+					}},
+				}},
+				GroupByFieldValues: []*schemapb.FieldData{groupValues},
+			}}
+
+			op := &orderByOperator{
+				orderByFields:  []OrderByField{{FieldName: "id", Ascending: true}},
+				groupByFieldId: 100,
+				groupSize:      2,
+				offset:         1,
+				limit:          1,
+			}
+			outputs, err := op.run(context.Background(), s.span, result)
+			s.Require().NoError(err)
+			page := outputs[0].(*milvuspb.SearchResults).GetResults()
+			s.Equal([]int64{3}, page.GetIds().GetIntId().GetData())
+			s.Equal([]int64{1}, page.GetTopks())
+			s.Equal([]bool{true}, typeutil.GetFieldDataValidData(page.GetGroupByFieldValues()[0]))
+		})
+	}
+}
+
 // Test reorderFieldData returns error for unhandled data type
 func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
 	// Create a field with an unhandled type (None type is not handled)
@@ -7848,7 +8418,7 @@ func (s *SearchPipelineSuite) TestAggregateOperatorRun() {
 	// aggregateOp consumes the single reduced *milvuspb.SearchResults produced
 	// upstream by searchReduceOp.
 	reduced := &milvuspb.SearchResults{Status: merr.Success(), Results: data}
-	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, []string{"IP"})
+	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, testSearchScoreInfos("IP"))
 	s.NoError(err)
 	s.Len(outputs, 1)
 
@@ -8139,7 +8709,7 @@ func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {
 					result.FieldsData = []*schemapb.FieldData{{FieldId: 101, FieldName: "price", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}}}}}}
 				}
 				op := rerankOperator{nq: 1, topK: 2, roundDecimal: -1, collSchema: schema, rerankMeta: meta}
-				outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{{Results: result}}, []string{"IP"})
+				outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{{Results: result}}, testSearchScoreInfos("IP"))
 				if ranker == "decay" {
 					s.ErrorIs(err, merr.ErrParameterInvalid)
 					s.ErrorContains(err, "requires exactly 1 input field")
@@ -8150,6 +8720,111 @@ func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {
 					s.Equal([]int64{rows}, outputs[0].(*milvuspb.SearchResults).GetResults().GetTopks())
 				}
 			})
+		}
+	}
+}
+
+// Exercise the real reduce -> collapse -> rerank path with one rewritten L2
+// element sub-search and one untouched L2 row sub-search.
+func TestHybridRewrittenScoreCollapse(t *testing.T) {
+	paramtable.Init()
+	for _, stage := range []schemapb.FunctionChainStage{
+		schemapb.FunctionChainStage_FunctionChainStageL0Rerank,
+		schemapb.FunctionChainStage_FunctionChainStageL1Rerank,
+	} {
+		t.Run(stage.String(), func(t *testing.T) {
+			task := &SearchTask{
+				ctx:           t.Context(),
+				SearchRequest: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3}, {Nq: 1, Topk: 2}}},
+				request: &milvuspb.SearchRequest{SubReqs: []*milvuspb.SubSearchRequest{
+					{FunctionChains: []*schemapb.FunctionChain{{Stage: stage, Ops: []*schemapb.FunctionChainOp{{Op: "map", Outputs: []string{"$score"}}}}}}, {},
+				}},
+				schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}}),
+				queryInfos: []*planpb.QueryInfo{{}, {}},
+			}
+			reduceOp, err := newHybridSearchReduceOperator(task, nil)
+			require.NoError(t, err)
+			inputs := []*internalpb.SearchResults{{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{
+				{ReqIndex: 0, MetricType: "L2", NumQueries: 1, TopK: 3, ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: testSearchResultIDs(2, 1), Scores: []float32{60, 10}, ElementIndices: &schemapb.LongArray{Data: []int64{0, 0}},
+				}},
+				{ReqIndex: 1, MetricType: "L2", NumQueries: 1, TopK: 2, ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 2, Topks: []int64{2}, Ids: testSearchResultIDs(1, 2), Scores: []float32{-1, -2},
+				}},
+			}}, {IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{
+				{ReqIndex: 0, MetricType: "L2", NumQueries: 1, TopK: 3, ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 3, Topks: []int64{1}, Ids: testSearchResultIDs(1), Scores: []float32{90}, ElementIndices: &schemapb.LongArray{Data: []int64{1}},
+				}},
+			}}}
+			span := trace.SpanFromContext(t.Context())
+			reduced, err := reduceOp.run(t.Context(), span, inputs)
+			require.NoError(t, err)
+			infos := reduced[1].([]searchScoreInfo)
+			require.Equal(t, []searchScoreInfo{newSearchScoreInfo("L2", true), newSearchScoreInfo("L2", false)}, infos)
+			collapse, err := newElementBestCollapseOperator(task, nil)
+			require.NoError(t, err)
+			collapsed, err := collapse.run(t.Context(), span, reduced...)
+			require.NoError(t, err)
+			results := collapsed[0].([]*milvuspb.SearchResults)
+			require.Equal(t, []int64{1, 2}, results[0].Results.GetIds().GetIntId().GetData())
+			require.Equal(t, []float32{90, 60}, results[0].Results.Scores)
+			require.Nil(t, results[0].Results.ElementIndices)
+			require.Equal(t, []float32{1, 2}, results[1].Results.Scores)
+
+			rerank := &rerankOperator{nq: 1, topK: 1, roundDecimal: -1, rerankMeta: &legacyRerankMeta{legacyParams: []*commonpb.KeyValuePair{
+				{Key: "strategy", Value: "weighted"}, {Key: "params", Value: `{"weights":[1,1],"norm_score":false}`},
+			}}}
+			fused, err := rerank.run(t.Context(), span, results, infos)
+			require.NoError(t, err)
+			result := fused[0].(*milvuspb.SearchResults).Results
+			require.Equal(t, []int64{1}, result.GetIds().GetIntId().GetData())
+			// Mixed directions convert the untouched L2 distance via 1 - 2*atan(d)/pi.
+			require.Equal(t, []float32{90.5}, result.Scores)
+		})
+	}
+}
+
+func TestElementCollapseSumEligibilityUsesOriginalMetric(t *testing.T) {
+	for _, strategy := range []string{elementCollapseSum, elementCollapseTopKSum} {
+		for _, rewritten := range []bool{false, true} {
+			for _, metricType := range []string{"L2", "IP"} {
+				for _, empty := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/rewritten=%v/empty=%v", strategy, metricType, rewritten, empty), func(t *testing.T) {
+						config := elementCollapseConfig{Strategy: strategy, TopK: 2}
+						if strategy == elementCollapseSum {
+							config.TopK = 0
+						}
+						// When the request and field omit the metric, PreExecute
+						// defers this check until QueryNode returns the metric.
+						require.NoError(t, validateElementCollapseMetricType(config, ""))
+						preExecuteErr := validateElementCollapseMetricType(config, metricType)
+						data := &schemapb.SearchResultData{
+							NumQueries: 1, TopK: 2, Topks: []int64{2},
+							Ids: testSearchResultIDs(1, 1), Scores: []float32{90, 10},
+							ElementIndices: &schemapb.LongArray{Data: []int64{0, 1}},
+						}
+						if empty {
+							data = &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{0}}
+						}
+						op := &elementBestCollapseOperator{configs: []elementCollapseConfig{config}}
+						out, err := op.run(t.Context(), trace.SpanFromContext(t.Context()),
+							[]*milvuspb.SearchResults{{Results: data}}, []searchScoreInfo{newSearchScoreInfo(metricType, rewritten)})
+						if metricType == "L2" {
+							require.ErrorIs(t, preExecuteErr, merr.ErrParameterInvalid)
+							require.ErrorIs(t, err, merr.ErrParameterInvalid)
+							require.EqualError(t, err, preExecuteErr.Error())
+						} else {
+							require.NoError(t, preExecuteErr)
+							require.NoError(t, err)
+							if !empty {
+								require.Equal(t, []float32{100}, out[0].([]*milvuspb.SearchResults)[0].Results.Scores)
+							}
+						}
+					})
+				}
+			}
 		}
 	}
 }

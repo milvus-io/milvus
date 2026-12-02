@@ -87,15 +87,18 @@ func TestTaskDispatchAndFinish(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 
 	var sent *pkindexpb.CompactionRequest
-	cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, int64(4)).RunAndReturn(
-		func(_ int64, req *pkindexpb.CompactionRequest, _ int64) error { sent = req; return nil }).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, int64(4), taskcommon.Resource{CPU: 3, Memory: 99 << 20}).RunAndReturn(
+		func(_ int64, req *pkindexpb.CompactionRequest, _ int64, _ taskcommon.Resource) error {
+			sent = req
+			return nil
+		}).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
 	require.EqualValues(t, 100, sent.GetTaskId())
 	require.EqualValues(t, 1, sent.GetCollectionId())
 	require.Equal(t, "v", sent.GetVchannel())
 	require.Equal(t, "base", sent.GetSstBasePath())
-	require.EqualValues(t, 7, sent.GetRunId())
+	require.EqualValues(t, 7, sent.GetSortedRunId())
 	require.EqualValues(t, 1000, sent.GetOutputIdBegin())
 	require.EqualValues(t, 1000+outputIDCount(200, 128<<20), sent.GetOutputIdEnd())
 	require.EqualValues(t, 128<<20, sent.GetTargetFileSize())
@@ -116,8 +119,8 @@ func TestTaskDispatchAndFinish(t *testing.T) {
 func TestTaskCreateFailureStaysInit(t *testing.T) {
 	task := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("rpc")).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("rpc")).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 	begin, end := task.outputRange()
 	require.Zero(t, begin)
@@ -130,8 +133,8 @@ func TestTaskCommitUnavailableBacksOff(t *testing.T) {
 	clock := time.Unix(1000, 0)
 	task.now = func() time.Time { return clock }
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
 		&pkindexpb.CompactionResult{Outputs: []*pkindexpb.SSTRef{ref(1000, 7, 1)}}, taskcommon.Finished, "", nil)
 	task.QueryTaskOnWorker(cluster)
@@ -160,8 +163,8 @@ func TestTaskCommitDeadlineBacksOff(t *testing.T) {
 	committer := &fakeCommitter{err: context.DeadlineExceeded}
 	task := newTestTask(t, committer, func(*Task) { t.Fatal("must not end") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
 		&pkindexpb.CompactionResult{Outputs: []*pkindexpb.SSTRef{ref(1000, 7, 1)}}, taskcommon.Finished, "", nil).Once()
 	task.QueryTaskOnWorker(cluster)
@@ -187,9 +190,9 @@ func TestTaskStaleResultResets(t *testing.T) {
 			committer := &fakeCommitter{}
 			task := newTestTask(t, committer, func(*Task) { t.Fatal("must not end") })
 			cluster := session.NewMockCluster(t)
-			cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+			cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 			cluster.EXPECT().DropPKIndexCompaction(mock.Anything, mock.Anything).Return(nil).Once()
-			task.CreateTaskOnWorker(5, cluster)
+			task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 			outputs := []*pkindexpb.SSTRef{out}
 			if out == nil {
 				outputs = []*pkindexpb.SSTRef{ref(1000, 7, 1), ref(5000, 7, 1)}
@@ -208,8 +211,8 @@ func TestTaskEmptyResult(t *testing.T) {
 		committer := &fakeCommitter{}
 		task := newTestTask(t, committer, func(tk *Task) { done = tk })
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		task.CreateTaskOnWorker(5, cluster)
+		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 		finishWith(t, task, cluster, nil)
 		require.Equal(t, taskcommon.Failed, task.GetTaskState())
 		require.Empty(t, committer.commits)
@@ -220,8 +223,8 @@ func TestTaskEmptyResult(t *testing.T) {
 		task := newTestTask(t, committer, nil)
 		task.dropTombstones = true
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		task.CreateTaskOnWorker(5, cluster)
+		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 		finishWith(t, task, cluster, nil)
 		require.Equal(t, taskcommon.Finished, task.GetTaskState())
 		require.Len(t, committer.commits, 1)
@@ -239,7 +242,7 @@ func TestTaskAllocFailureKeepsRange(t *testing.T) {
 	task.setOutputRange(1000, 1002)
 	task.alloc = failingAlloc{}
 	cluster := session.NewMockCluster(t) // no cluster call expected
-	task.CreateTaskOnWorker(5, cluster)
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 	begin, end := task.outputRange()
 	require.Equal(t, []int64{1000, 1002}, []int64{begin, end})
@@ -248,8 +251,8 @@ func TestTaskAllocFailureKeepsRange(t *testing.T) {
 func TestTaskResetKeepsRange(t *testing.T) {
 	task := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	begin, end := task.outputRange()
 
 	// the drop RPC fails inside reset: still back to Init with no node
@@ -262,8 +265,8 @@ func TestTaskResetKeepsRange(t *testing.T) {
 	require.Equal(t, []int64{begin, end}, []int64{b, e})
 
 	// a dispatch that fails after the reset keeps the old range
-	cluster.EXPECT().CreatePKIndexCompaction(int64(6), mock.Anything, mock.Anything).Return(errors.New("rpc")).Once()
-	task.CreateTaskOnWorker(6, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(int64(6), mock.Anything, mock.Anything, mock.Anything).Return(errors.New("rpc")).Once()
+	task.CreateTaskOnWorker(6, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 	b, e = task.outputRange()
 	require.Equal(t, []int64{begin, end}, []int64{b, e})
@@ -274,8 +277,8 @@ func TestTaskStaleEditFails(t *testing.T) {
 	committer := &fakeCommitter{err: manifest.ErrStaleEdit}
 	task := newTestTask(t, committer, func(tk *Task) { done = tk })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
 		&pkindexpb.CompactionResult{Outputs: []*pkindexpb.SSTRef{ref(1000, 7, 1)}}, taskcommon.Finished, "", nil).Once()
 	task.QueryTaskOnWorker(cluster)
@@ -287,8 +290,8 @@ func TestTaskPermanentFailure(t *testing.T) {
 	var done *Task
 	task := newTestTask(t, &fakeCommitter{}, func(tk *Task) { done = tk })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(int64(5), int64(100)).Return(
 		&pkindexpb.CompactionResult{Retriable: false}, taskcommon.Failed, "corrupt input", nil).Once()
 	task.QueryTaskOnWorker(cluster)
@@ -300,17 +303,17 @@ func TestTaskLostOrRetriableGoesBackToInit(t *testing.T) {
 	committer := &fakeCommitter{}
 	task := newTestTask(t, committer, func(*Task) { t.Fatal("must not end") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
 	cluster.EXPECT().DropPKIndexCompaction(mock.Anything, mock.Anything).Return(nil).Times(3)
 
 	// the node is gone
-	task.CreateTaskOnWorker(5, cluster)
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(int64(5), int64(100)).Return(nil, taskcommon.None, "", merr.ErrNodeNotFound).Once()
 	task.QueryTaskOnWorker(cluster)
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 
 	// the node does not know the task: a new ID range on the next dispatch
-	task.CreateTaskOnWorker(6, cluster)
+	task.CreateTaskOnWorker(6, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	begin2, _ := task.outputRange()
 	require.Greater(t, begin2, int64(1000))
 	cluster.EXPECT().QueryPKIndexCompaction(int64(6), int64(100)).Return(&pkindexpb.CompactionResult{}, taskcommon.None, "", nil).Once()
@@ -318,7 +321,7 @@ func TestTaskLostOrRetriableGoesBackToInit(t *testing.T) {
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 
 	// a retriable failure
-	task.CreateTaskOnWorker(7, cluster)
+	task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(int64(7), int64(100)).Return(
 		&pkindexpb.CompactionResult{Retriable: true}, taskcommon.Failed, "disk", nil).Once()
 	task.QueryTaskOnWorker(cluster)
@@ -329,8 +332,8 @@ func TestTaskLostOrRetriableGoesBackToInit(t *testing.T) {
 func TestTaskTransientQueryErrorKeepsRunning(t *testing.T) {
 	task := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(7, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().QueryPKIndexCompaction(int64(7), int64(100)).Return(nil, taskcommon.None, "", errors.New("timeout")).Once()
 	task.QueryTaskOnWorker(cluster)
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
@@ -345,8 +348,8 @@ func TestTaskDropOnWorker(t *testing.T) {
 	task := newTestTask(t, &fakeCommitter{}, nil)
 	cluster := session.NewMockCluster(t)
 	task.DropTaskOnWorker(cluster) // no node: nothing to drop
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	cluster.EXPECT().DropPKIndexCompaction(int64(5), int64(100)).Return(nil).Once()
 	task.DropTaskOnWorker(cluster)
 	task.DropTaskOnWorker(cluster) // already dropped: no call
@@ -375,14 +378,14 @@ func TestTaskReclaimedOutputsGetNewIDs(t *testing.T) {
 	committer := &fakeCommitter{err: manifest.ErrSSTReclaimed}
 	task := newTestTask(t, committer, func(*Task) { t.Fatal("must retry without ending the task") })
 	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil).Twice()
+	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Twice()
 	cluster.EXPECT().DropPKIndexCompaction(mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster)
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	oldBegin, oldEnd := task.idBegin, task.idEnd
 	finishWith(t, task, cluster, []*pkindexpb.SSTRef{ref(oldBegin, 7, 1)})
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
 	require.Equal(t, int64(nullNodeID), task.getNodeID())
-	task.CreateTaskOnWorker(5, cluster)
+	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.GreaterOrEqual(t, task.idBegin, oldEnd)
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
 	require.Len(t, committer.commits, 1)

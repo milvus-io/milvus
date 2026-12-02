@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -380,8 +381,8 @@ type Manager struct {
 	getChannelsByCollectionID func(context.Context, int64) ([]meta.RWChannel, error) // For channel mapping
 
 	// Concurrency control
-	// createSnapshotMu protects CreateSnapshot to prevent TOCTOU race on snapshot name uniqueness
-	createSnapshotMu sync.Mutex
+	// Serialize snapshot creation within each collection through pin publication.
+	createSnapshotLocks *lock.KeyLock[int64]
 
 	// Serialize all restores by target name without holding RootCoord's DDL lock.
 	restoreTargetLockOnce sync.Once
@@ -431,6 +432,7 @@ func NewSnapshotManager(
 		Broker:                    broker,
 		getChannelsByCollectionID: getChannelsFunc,
 		IndexEngineVersionManager: ievm,
+		createSnapshotLocks:       lock.NewKeyLock[int64](),
 	}
 }
 
@@ -447,14 +449,17 @@ func (sm *Manager) CreateSnapshot(
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
-	sm.createSnapshotMu.Lock()
-	defer sm.createSnapshotMu.Unlock()
+	sm.createSnapshotLocks.Lock(collectionID)
+	defer sm.createSnapshotLocks.Unlock(collectionID)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	mlog.Info(context.TODO(), "create snapshot request received",
 		mlog.String("description", description),
 		mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
 
-	// Validate snapshot name uniqueness within collection (protected by createSnapshotMu)
+	// Validate snapshot name uniqueness within the locked collection.
 	if _, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 	}
@@ -465,8 +470,17 @@ func (sm *Manager) CreateSnapshot(
 	// within the GenSnapshot → SaveSnapshot window, otherwise concurrent compaction
 	// could drop segments that the in-flight snapshot is about to reference, leaving
 	// the freshly-created snapshot immediately broken.
-	sm.snapshotMeta.SetSnapshotPending(collectionID)
+	drained := sm.snapshotMeta.SetSnapshotPending(collectionID)
 	defer sm.snapshotMeta.ClearSnapshotPending(collectionID)
+	if drained != nil {
+		select {
+		case <-ctx.Done():
+		case <-drained:
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 
 	// Allocate snapshot ID
 	snapshotID, err := sm.Allocator.AllocID(ctx)
@@ -789,6 +803,7 @@ func (sm *Manager) RestoreSnapshot(
 		false,
 		"",
 		"",
+		nil,
 		startBroadcaster,
 		rollback,
 		validateResources,
@@ -901,6 +916,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		true,
 		snapshotS3Location,
 		externalSpec,
+		resolved.ForeignStorageConfig,
 		startBroadcaster,
 		rollback,
 		validateResources,
@@ -919,10 +935,16 @@ func (sm *Manager) finishRestoreSnapshot(
 	external bool,
 	snapshotS3Location string,
 	externalSpec string,
+	foreignConfig *indexpb.StorageConfig,
 	startBroadcaster StartBroadcasterFunc,
 	rollback RollbackFunc,
 	validateResources ValidateResourcesFunc,
 ) (jobID int64, err error) {
+	if Params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
+		if err := validateSummarySnapshot(ctx, sm.meta, snapshotData, foreignConfig); err != nil {
+			return 0, err
+		}
+	}
 	if sm.CollectionRestorer != nil {
 		return sm.broadcastRestoreCollection(ctx, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, pinID, external, snapshotS3Location, externalSpec)
 	}

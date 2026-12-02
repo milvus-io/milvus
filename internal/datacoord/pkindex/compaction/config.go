@@ -22,7 +22,6 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -47,10 +46,6 @@ type Config struct {
 	MaxInputTables int
 	// MaxConcurrent bounds the tasks in flight across all vchannels.
 	MaxConcurrent int
-	// InspectInterval is how often the changed manifests are scored.
-	InspectInterval time.Duration
-	// FailureCooldown keeps a vchannel out of planning after a failure.
-	FailureCooldown time.Duration
 	// TargetFileSize is the size at which an output table is closed.
 	TargetFileSize int64
 	// TaskSlot is what one task takes from a node's slots.
@@ -105,14 +100,6 @@ func (c Config) normalize() (Config, []correction) {
 		fix("MaxConcurrent", true, c.MaxConcurrent, 1)
 		n.MaxConcurrent = 1
 	}
-	if n.InspectInterval <= 0 {
-		fix("InspectInterval", true, c.InspectInterval, 10*time.Second)
-		n.InspectInterval = 10 * time.Second
-	}
-	if n.FailureCooldown < 0 {
-		fix("FailureCooldown", true, c.FailureCooldown, 0)
-		n.FailureCooldown = 0
-	}
 	if n.TaskSlot < 1 {
 		fix("TaskSlot", true, c.TaskSlot, 1)
 		n.TaskSlot = 1
@@ -128,17 +115,15 @@ type correction struct{ field, from, to string }
 func ConfigFromParams(ctx context.Context) Config {
 	p := &paramtable.Get().DataCoordCfg
 	cfg, fixes := Config{
-		L0Trigger:       p.PKIndexCompactionL0Trigger.GetAsInt(),
-		MinMergeRuns:    p.PKIndexCompactionMinMergeRuns.GetAsInt(),
-		SizeRatio:       p.PKIndexCompactionSizeRatio.GetAsFloat(),
-		SpaceAmpRatio:   p.PKIndexCompactionSpaceAmpRatio.GetAsFloat(),
-		MaxInputBytes:   p.PKIndexCompactionMaxInputBytes.GetAsInt64(),
-		MaxInputTables:  p.PKIndexCompactionMaxInputTables.GetAsInt(),
-		MaxConcurrent:   p.PKIndexCompactionMaxConcurrent.GetAsInt(),
-		InspectInterval: p.PKIndexCompactionInspectInterval.GetAsDuration(time.Second),
-		FailureCooldown: p.PKIndexCompactionFailureCooldown.GetAsDuration(time.Second),
-		TargetFileSize:  p.PKIndexCompactionTargetFileSize.GetAsInt64(),
-		TaskSlot:        p.PKIndexCompactionSlotUsage.GetAsInt64(),
+		L0Trigger:      p.PKIndexCompactionL0Trigger.GetAsInt(),
+		MinMergeRuns:   p.PKIndexCompactionMinMergeRuns.GetAsInt(),
+		SizeRatio:      p.PKIndexCompactionSizeRatio.GetAsFloat(),
+		SpaceAmpRatio:  p.PKIndexCompactionSpaceAmpRatio.GetAsFloat(),
+		MaxInputBytes:  p.PKIndexCompactionMaxInputBytes.GetAsInt64(),
+		MaxInputTables: p.PKIndexCompactionMaxInputTables.GetAsInt(),
+		MaxConcurrent:  p.PKIndexCompactionMaxConcurrent.GetAsInt(),
+		TargetFileSize: p.PKIndexCompactionTargetFileSize.GetAsInt64(),
+		TaskSlot:       p.PKIndexCompactionSlotUsage.GetAsInt64(),
 	}.normalize()
 	logCorrections(ctx, fixes)
 	return cfg

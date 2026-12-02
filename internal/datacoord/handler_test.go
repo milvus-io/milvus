@@ -2005,7 +2005,7 @@ func TestGenSnapshot(t *testing.T) {
 	}).Build()
 	defer mock4.UnPatch()
 
-	mock5 := mockey.Mock((*meta.Meta).SelectSegments).To(func(m *meta.Meta, ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
+	mock5 := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).To(func(m *meta.Meta, collectionID int64) []*meta.SegmentInfo {
 		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID:               1001,
 			CollectionID:     200,
@@ -2049,7 +2049,7 @@ func TestGenSnapshot(t *testing.T) {
 	}).Build()
 	defer mock6.UnPatch()
 
-	mock7 := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+	mock7 := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 		return map[int64]*model.SegmentIndex{}
 	}).Build()
 	defer mock7.UnPatch()
@@ -2104,8 +2104,7 @@ func TestGenSnapshot_PreservesCollectionMetadata(t *testing.T) {
 		VChannelNames:      []string{"ch-1"},
 		Partitions:         []int64{0},
 		PartitionIDsByName: map[string]int64{"_default": 0},
-		Properties:         funcutil.KeyValuePair2Map(properties),
-		PropertyPairs:      properties,
+		Properties:         properties,
 	})
 
 	positions := []*msgpb.MsgPosition{
@@ -2117,7 +2116,7 @@ func TestGenSnapshot_PreservesCollectionMetadata(t *testing.T) {
 		Build()
 	defer mockIndexes.UnPatch()
 
-	mockSelectSegments := mockey.Mock((*meta.Meta).SelectSegments).
+	mockSelectSegments := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).
 		Return([]*meta.SegmentInfo{}).
 		Build()
 	defer mockSelectSegments.UnPatch()
@@ -2188,24 +2187,7 @@ func TestGenSnapshot_UsesPerChannelSeekPositions(t *testing.T) {
 		}).Build()
 	defer mockIndexes.UnPatch()
 
-	mockSelectSegments := mockey.Mock((*meta.Meta).SelectSegments).To(
-		func(m *meta.Meta, ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
-			candidates := []*meta.SegmentInfo{segCh1, segCh2}
-			var result []*meta.SegmentInfo
-			for _, seg := range candidates {
-				pass := true
-				for _, filter := range filters {
-					if !filter.Match(seg) {
-						pass = false
-						break
-					}
-				}
-				if pass {
-					result = append(result, seg)
-				}
-			}
-			return result
-		}).Build()
+	mockSelectSegments := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).Return([]*meta.SegmentInfo{segCh1, segCh2}).Build()
 	defer mockSelectSegments.UnPatch()
 
 	mockCompactionTo := mockey.Mock((*meta.Meta).GetCompactionTo).To(func(m *meta.Meta, segmentID int64) ([]*meta.SegmentInfo, bool) {
@@ -2213,7 +2195,7 @@ func TestGenSnapshot_UsesPerChannelSeekPositions(t *testing.T) {
 	}).Build()
 	defer mockCompactionTo.UnPatch()
 
-	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(
+	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(
 		func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
@@ -2307,6 +2289,8 @@ func TestHasCommittedManifest(t *testing.T) {
 // committed. A growing segment's earliest manifest is only a placeholder.
 func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	schema := meta.NewTestSchema()
+	fieldID := schema.GetFields()[0].GetFieldID()
+	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{fieldID: {}}}
 	// Committed V3 manifest with empty legacy arrays must be kept.
 	manifestSeg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:              2001,
@@ -2319,7 +2303,10 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		StorageVersion:  storage.StorageV3,
 		ManifestPath:    packed.MarshalManifestPath("/data/segments/2001", 3),
 		CommitTimestamp: 700,
+		NumOfRows:       sizes.RowCount,
+		Stats:           &datapb.Statistics{FieldLogicalSizes: sizes},
 	})
+	manifestSeg.FieldLogicalSizesManifest = manifestSeg.ManifestPath
 	// A growing V3 segment only has an allocation placeholder and must be dropped.
 	growingSeg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             2002,
@@ -2342,9 +2329,17 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		StartPosition: &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 500},
 		DmlPosition:   &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 600},
 	})
-	candidates := []*meta.SegmentInfo{manifestSeg, growingSeg, emptySeg}
-
+	stagedSeg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 2004, CollectionID: 200, PartitionID: 0, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
+		ManifestPath:  packed.MarshalManifestPath("/data/segments/2004", 3),
+		StartPosition: &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 500},
+		DmlPosition:   &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 600},
+	})
+	candidates := []*meta.SegmentInfo{manifestSeg, growingSeg, emptySeg, stagedSeg}
 	mockMeta := &meta.Meta{}
+	staged := mockey.Mock((*meta.Meta).UnpublishedSegmentMembers).Return(typeutil.NewUniqueSet(2004)).Build()
+	defer staged.UnPatch()
 	handler := &ServerHandler{
 		s: &Server{
 			broker:      broker.NewCoordinatorBroker(meta.NewMockMixCoord()),
@@ -2373,22 +2368,17 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		}).Build()
 	defer mockIndexes.UnPatch()
 
-	mockSelectSegments := mockey.Mock((*meta.Meta).SelectSegments).To(
-		func(m *meta.Meta, ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
-			var result []*meta.SegmentInfo
-			for _, seg := range candidates {
-				pass := true
-				for _, filter := range filters {
-					if !filter.Match(seg) {
-						pass = false
-						break
-					}
-				}
-				if pass {
-					result = append(result, seg)
+	mockSelectSegments := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).To(
+		func(m *meta.Meta, collectionID int64) []*meta.SegmentInfo {
+			unpublished := m.UnpublishedSegmentMembers(context.Background(), collectionID)
+			var selected []*meta.SegmentInfo
+			for _, segment := range candidates {
+				if segment.GetCollectionID() == collectionID && segment.GetState() != commonpb.SegmentState_Dropped &&
+					!segment.GetIsImporting() && !unpublished.Contain(segment.GetID()) {
+					selected = append(selected, segment)
 				}
 			}
-			return result
+			return selected
 		}).Build()
 	defer mockSelectSegments.UnPatch()
 
@@ -2397,7 +2387,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	}).Build()
 	defer mockCompactionTo.UnPatch()
 
-	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(
+	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(
 		func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
@@ -2410,6 +2400,21 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	assert.Equal(t, int64(2001), snapshotData.Segments[0].GetSegmentId())
 	assert.NotEmpty(t, snapshotData.Segments[0].GetManifestPath())
 	assert.EqualValues(t, 700, snapshotData.Segments[0].GetCommitTimestamp())
+	counts := snapshotData.Segments[0].GetFieldLogicalSizes()
+	require.Equal(t, sizes.RowCount, counts.GetRowCount())
+	require.NotNil(t, counts.GetFields()[fieldID])
+
+	manifestSeg.FieldLogicalSizesManifest = packed.MarshalManifestPath("/data/segments/2001", 2)
+	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
+	require.NoError(t, err)
+	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
+
+	manifestSeg.FieldLogicalSizesManifest = manifestSeg.ManifestPath
+	schema.Fields[0].ExternalField = "source_column"
+	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
+	require.NoError(t, err)
+	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
+	staged.UnPatch()
 
 	candidates = []*meta.SegmentInfo{meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             2004,
@@ -2466,7 +2471,7 @@ func TestGenSnapshotDependencyErrors(t *testing.T) {
 				Binlogs:      []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
 				JsonKeyStats: map[int64]*datapb.JsonKeyStats{101: {FieldID: 101}},
 			})
-			segments := mockey.Mock((*meta.Meta).SelectSegments).Return([]*meta.SegmentInfo{segment}).Build()
+			segments := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).Return([]*meta.SegmentInfo{segment}).Build()
 			defer segments.UnPatch()
 			decompress := mockey.Mock(binlog.DecompressMultiBinLogs).Return(errFor("decompress")).Build()
 			defer decompress.UnPatch()
@@ -2526,15 +2531,8 @@ func TestGenSnapshot_RejectsSegmentWithoutChannelSeekPosition(t *testing.T) {
 		}).Build()
 	defer mockIndexes.UnPatch()
 
-	mockSelectSegments := mockey.Mock((*meta.Meta).SelectSegments).To(
-		func(m *meta.Meta, ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
-			for _, filter := range filters {
-				if !filter.Match(seg) {
-					return nil
-				}
-			}
-			return []*meta.SegmentInfo{seg}
-		}).Build()
+	mockSelectSegments := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).To(
+		func(m *meta.Meta, collectionID int64) []*meta.SegmentInfo { return []*meta.SegmentInfo{seg} }).Build()
 	defer mockSelectSegments.UnPatch()
 
 	for _, test := range []struct {
@@ -2578,7 +2576,7 @@ func TestUncompressIndexFilesPreservesIndexStorePathVersion(t *testing.T) {
 		},
 	}
 
-	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 		return map[int64]*model.SegmentIndex{
 			10: {
 				CollectionID:          collectionID,
@@ -2649,6 +2647,55 @@ func TestUncompressIndexFilesPreservesIndexStorePathVersion(t *testing.T) {
 	indexFiles, err = uncompressIndexFiles(handler, segment)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.Empty(t, indexFiles)
+}
+
+func TestUncompressIndexFilesLegacyRowDomain(t *testing.T) {
+	handler := &ServerHandler{
+		s: &Server{
+			meta: &meta.Meta{
+				ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath("files")),
+			},
+			domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+		},
+	}
+
+	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+		return map[int64]*model.SegmentIndex{
+			10: {
+				CollectionID:          collectionID,
+				PartitionID:           20,
+				SegmentID:             segmentID,
+				IndexID:               10,
+				IndexType:             "BITMAP",
+				BuildID:               30,
+				IndexVersion:          40,
+				IndexState:            commonpb.IndexState_Finished,
+				IndexFileKeys:         []string{"index_data"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+				LegacyRowDomain:       true,
+			},
+		}
+	}).Build()
+	defer mockGetSegmentIndexes.UnPatch()
+
+	mockFieldID := mockey.Mock((*index.IndexMeta).GetFieldIDByIndexID).Return(int64(100)).Build()
+	defer mockFieldID.UnPatch()
+
+	mockIndexName := mockey.Mock((*index.IndexMeta).GetIndexNameByID).Return("sub_idx").Build()
+	defer mockIndexName.UnPatch()
+
+	mockIndexParams := mockey.Mock((*index.IndexMeta).GetIndexParams).To(func(*index.IndexMeta, UniqueID, UniqueID) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}
+	}).Build()
+	defer mockIndexParams.UnPatch()
+
+	mockTypeParams := mockey.Mock((*index.IndexMeta).GetTypeParams).Return(nil).Build()
+	defer mockTypeParams.UnPatch()
+
+	indexFiles, err := uncompressIndexFiles(handler, &datapb.SegmentInfo{CollectionID: 1, ID: 2})
+	require.NoError(t, err)
+	require.Len(t, indexFiles, 1)
+	assert.Contains(t, indexFiles[0].GetIndexParams(), &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"})
 }
 
 func TestUncompressJsonStatsForSnapshotPaths(t *testing.T) {
@@ -2747,23 +2794,11 @@ func TestGenSnapshot_CommitTimestamp(t *testing.T) {
 		}).Build()
 		mockers = append(mockers, m2)
 
-		m3 := mockey.Mock((*meta.Meta).SelectSegments).To(func(m *meta.Meta, ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
-			// Apply each filter to the candidate segment list.
-			candidates := []*meta.SegmentInfo{importSeg}
-			var result []*meta.SegmentInfo
-			for _, seg := range candidates {
-				pass := true
-				for _, f := range filters {
-					if !f.Match(seg) {
-						pass = false
-						break
-					}
-				}
-				if pass {
-					result = append(result, seg)
-				}
+		m3 := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).To(func(m *meta.Meta, collectionID int64) []*meta.SegmentInfo {
+			if importSeg.GetIsImporting() {
+				return nil
 			}
-			return result
+			return []*meta.SegmentInfo{importSeg}
 		}).Build()
 		mockers = append(mockers, m3)
 
@@ -2772,7 +2807,7 @@ func TestGenSnapshot_CommitTimestamp(t *testing.T) {
 		}).Build()
 		mockers = append(mockers, m4)
 
-		m5 := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+		m5 := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
 		mockers = append(mockers, m5)
@@ -2831,4 +2866,44 @@ func TestServerHandler_GetCollectionWaitsForApply(t *testing.T) {
 
 	_, err = h.GetCollection(context.Background(), 2)
 	assert.ErrorIs(t, err, merr.ErrCollectionNotFound)
+}
+
+func TestGenSnapshot_SummaryIndexesNeedNoManifestRead(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
+	seedCollections(handler.s, &meta.CollectionInfo{ID: 1, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 4, FieldID: 100, IndexName: "vector"}))
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "empty"}))
+
+	pinned := packed.MarshalManifestPath(t.TempDir(), 1)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, PartitionID: 2, InsertChannel: "ch-1", StorageVersion: storage.StorageV3,
+		State: commonpb.SegmentState_Flushed, ManifestPath: pinned, ManifestHasIndex: true, CommitTimestamp: 10,
+		IndexSummaries: []*datapb.SegmentIndexSummary{
+			{IndexId: 4, BuildId: 5, FieldId: 100, HasArtifact: true},
+			{IndexId: 6, BuildId: 7, FieldId: 101},
+			{IndexId: 8, BuildId: 9, FieldId: 102, HasArtifact: true},
+		},
+	})))
+	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer read.UnPatch()
+	tasks := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).Return(nil).Build()
+	defer tasks.UnPatch()
+
+	snapshot, err := handler.GenSnapshot(ctx, 1, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
+	require.NoError(t, err)
+	require.Zero(t, read.Times())
+	require.Zero(t, tasks.Times())
+	require.True(t, snapshot.IndexFilesFromManifest)
+	require.Equal(t, []int64{5}, snapshot.BuildIDs)
+	require.Len(t, snapshot.Segments, 1)
+	require.Equal(t, pinned, snapshot.Segments[0].GetManifestPath())
+	require.Len(t, snapshot.Segments[0].GetIndexFiles(), 1)
+	empty := snapshot.Segments[0].GetIndexFiles()[0]
+	require.EqualValues(t, 7, empty.GetBuildID())
+	require.Equal(t, "empty", empty.GetIndexName())
+	require.Empty(t, empty.GetIndexFilePaths())
 }

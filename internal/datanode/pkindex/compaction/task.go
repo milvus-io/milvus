@@ -34,10 +34,11 @@ import (
 
 // task is one compaction on this node, from Create until Drop or the TTL.
 type task struct {
-	req    *pkindexpb.CompactionRequest
-	dir    string
-	cancel context.CancelFunc
-	done   chan struct{}
+	resource taskcommon.Resource // the price selected by the coordinator
+	req      *pkindexpb.CompactionRequest
+	dir      string
+	cancel   context.CancelFunc
+	done     chan struct{}
 
 	mu        sync.Mutex
 	state     taskcommon.State
@@ -128,7 +129,7 @@ func (t *task) run(ctx context.Context, store Store) ([]*pkindexpb.SSTRef, error
 	for _, info := range infos {
 		outputs = append(outputs, &pkindexpb.SSTRef{
 			Id: int64(info.ID), TableFormat: uint32(info.TableFormat), Size: info.Size,
-			MinKey: info.MinKey, MaxKey: info.MaxKey, NumEntries: info.NumEntries, RunId: req.GetRunId(),
+			MinKey: info.MinKey, MaxKey: info.MaxKey, NumEntries: info.NumEntries, SortedRunId: req.GetSortedRunId(),
 		})
 	}
 	sort.Slice(outputs, func(a, b int) bool { return sst.Comparer.Compare(outputs[a].MinKey, outputs[b].MinKey) < 0 })

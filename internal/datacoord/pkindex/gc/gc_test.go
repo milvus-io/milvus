@@ -104,7 +104,7 @@ func refs(ids ...int64) []*pkindexpb.SSTRef {
 
 // runRefs returns one compaction output table in a new run.
 func runRefs(id int64) []*pkindexpb.SSTRef {
-	return []*pkindexpb.SSTRef{{Id: id, RunId: 7, MinKey: []byte("a"), MaxKey: []byte("z")}}
+	return []*pkindexpb.SSTRef{{Id: id, SortedRunId: 7, MinKey: []byte("a"), MaxKey: []byte("z")}}
 }
 
 func (e *env) upload(t *testing.T, vchannel string, ids ...int64) {

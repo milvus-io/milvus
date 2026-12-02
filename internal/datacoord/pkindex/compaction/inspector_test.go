@@ -56,7 +56,7 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 	require.NotNil(t, enqueued)
 	require.Equal(t, ruleL0, enqueued.rule)
 	require.EqualValues(t, 100, enqueued.taskID)
-	require.EqualValues(t, 101, enqueued.runID)
+	require.EqualValues(t, 101, enqueued.sortedRunID)
 	require.Equal(t, 1, insp.table.len())
 
 	// the vchannel is busy: no second task, even after another change
@@ -89,7 +89,6 @@ func TestInspectorCooldownAfterFailure(t *testing.T) {
 	committer := &fakeCommitter{current: fourL0()}
 	sched := task.NewMockGlobalScheduler(t)
 	cfg := testConfig()
-	cfg.FailureCooldown = time.Minute
 	insp := newTestInspector(t, cfg, committer, sched)
 
 	var tk *Task
@@ -103,9 +102,10 @@ func TestInspectorCooldownAfterFailure(t *testing.T) {
 	insp.now = func() time.Time { return now }
 	insp.onTerminal(tk)
 
-	insp.inspect(now.Add(30 * time.Second)) // in cooldown: nothing
+	require.Equal(t, now.Add(600*time.Second), insp.cooldown[tk.target])
+	insp.inspect(now.Add(failureCooldown - time.Nanosecond)) // still cooling down
 	sched.EXPECT().Enqueue(mock.Anything).Once()
-	insp.inspect(now.Add(2 * time.Minute))
+	insp.inspect(now.Add(failureCooldown))
 }
 
 func TestInspectorHonorsMaxConcurrentAndOrdersByScore(t *testing.T) {
@@ -181,7 +181,6 @@ func TestInspectorIgnoresStaleAndForgetsGone(t *testing.T) {
 
 func TestInspectorStartAndClose(t *testing.T) {
 	cfg := testConfig()
-	cfg.InspectInterval = 10 * time.Millisecond
 	committer := &fakeCommitter{current: fourL0()}
 	sched := task.NewMockGlobalScheduler(t)
 	insp := newTestInspector(t, cfg, committer, sched)
@@ -191,7 +190,7 @@ func TestInspectorStartAndClose(t *testing.T) {
 	insp.ManifestChanged(context.Background(), fourL0())
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * inspectInterval):
 		t.Fatal("the inspector did not plan")
 	}
 	insp.Close()
@@ -219,7 +218,6 @@ func TestInspectorKeepsDirtyMarkOfNewerSummary(t *testing.T) {
 func TestInspectorLaunchFailures(t *testing.T) {
 	target := manifest.Target{CollectionID: 1, VChannel: "v"}
 	cfg := testConfig()
-	cfg.FailureCooldown = time.Minute
 
 	t.Run("current fails", func(t *testing.T) {
 		committer := &fakeCommitter{currentErr: errors.New("store down")}
@@ -229,7 +227,7 @@ func TestInspectorLaunchFailures(t *testing.T) {
 		insp.inspect(now)
 		_, dirty := insp.dirty[target]
 		require.True(t, dirty)
-		require.Equal(t, now.Add(time.Minute), insp.cooldown[target])
+		require.Equal(t, now.Add(failureCooldown), insp.cooldown[target])
 	})
 	t.Run("nothing to plan", func(t *testing.T) {
 		quiet := fourL0()

@@ -507,6 +507,9 @@ func printStructArrayFieldsV2(structFields []*schemapb.StructArrayFieldSchema) [
 		if len(sf.GetTypeParams()) > 0 {
 			entry[Params] = sf.GetTypeParams()
 		}
+		if sf.GetExternalField() != "" {
+			entry["externalField"] = sf.GetExternalField()
+		}
 		res = append(res, entry)
 	}
 	return res
@@ -1310,7 +1313,19 @@ func checkAndSetData(body []byte, collSchema *schemapb.CollectionSchema, partial
 					}
 					reallyData[fieldName] = result
 				case schemapb.DataType_Array:
-					// A null element has nowhere to go: an array has no
+					if field.GetElementNullable() {
+						array := gjson.Parse(dataString)
+						if !array.IsArray() {
+							return reallyDataArray, validDataMap, merr.WrapErrParameterInvalidMsg("field %s requires an array", fieldName)
+						}
+						scalar, err := parseStructSubScalars(field, field.GetElementType(), array.Array(), true, compatibilityMode)
+						if err != nil {
+							return reallyDataArray, validDataMap, err
+						}
+						reallyData[fieldName] = scalar
+						break
+					}
+					// An array without element nullability has no
 					// element-level validity, so it can only be dropped into the
 					// element's zero value. sonic already refuses one for an
 					// integer or string element, but accepts it for a boolean or
@@ -1616,6 +1631,9 @@ func schemaForPathReplaceOperands(body []byte, collSchema *schemapb.CollectionSc
 			return nil, merr.WrapErrParameterInvalidMsg("data[%d] must be a JSON object", rowIndex)
 		}
 		for _, field := range arrayFields {
+			if field.GetElementNullable() {
+				continue
+			}
 			rawValue := gjson.Get(row.Raw, field.GetName())
 			if !rawValue.Exists() || rawValue.Type == gjson.Null {
 				continue
@@ -2850,6 +2868,9 @@ func buildStructArrayFieldDataInternal(structSchema *schemapb.StructArrayFieldSc
 }
 
 type structArrayRowAccessor struct {
+	vectorEncoding       floatVectorEncoding
+	vectorEncodingBuffer *[]byte
+
 	fieldData    *schemapb.FieldData
 	subFields    []*schemapb.FieldData
 	subAccessors []*fieldDataRowAccessor
@@ -2943,7 +2964,13 @@ func (accessor *structArrayRowAccessor) row(rowIdx int, enableInt64 bool) ([]map
 	}
 	for subIdx, sub := range subs {
 		short := structFieldShortName(sub.GetFieldName())
+		encodeFloatVector := accessor.vectorEncoding == "base64" &&
+			sub.GetType() == schemapb.DataType_ArrayOfVector &&
+			sub.GetVectors().GetVectorArray().GetElementType() == schemapb.DataType_FloatVector
 		for i, v := range columns[subIdx] {
+			if encodeFloatVector && v != nil {
+				v = accessor.vectorEncoding.floatVector(v.([]float32), accessor.vectorEncodingBuffer)
+			}
 			out[i][short] = v
 		}
 	}
@@ -3398,10 +3425,6 @@ func anyToColumns(rows []map[string]interface{}, validDataMap map[string][]bool,
 			IsDynamic: field.IsDynamic,
 		}
 	}
-	if len(typeutil.GetVectorFieldSchemas(sch)) == 0 && len(sch.Functions) == 0 && !partialUpdate {
-		return nil, merr.WrapErrParameterInvalidMsg("collection: %s has no vector field or functions", sch.Name)
-	}
-
 	dynamicCol := make([][]byte, 0, rowsLen)
 	fieldLen := make(map[string]int)
 	// Escape hatch for clients that relied on the previous value handling.
@@ -4344,7 +4367,11 @@ func legacyArrayValue(row *schemapb.ScalarField, enableInt64 bool) any {
 		if values := data.LongData.GetData(); len(values) > 0 {
 			inner["data"] = formatInt64(values)
 		}
-		return map[string]any{"Data": map[string]any{"LongData": inner}}
+		wrapper := map[string]any{"Data": map[string]any{"LongData": inner}}
+		if valid := typeutil.GetArrayElementValidData(row); len(valid) > 0 {
+			wrapper["valid_data"] = valid
+		}
+		return wrapper
 	case *schemapb.ScalarField_ArrayData:
 		inner := map[string]any{}
 		if elements := data.ArrayData.GetData(); len(elements) > 0 {
@@ -4395,6 +4422,10 @@ func scalarFieldToRESTAny(field *schemapb.ScalarField, enableInt64 bool) (any, e
 		return nil, nil
 	}
 
+	if valid := typeutil.GetArrayElementValidData(field); len(valid) > 0 {
+		return expandElementValidity(scalarArrayToInterfaces(field, enableInt64), valid)
+	}
+
 	switch data := field.GetData().(type) {
 	case nil:
 		// segcore emits a default-constructed ScalarField for an empty array whose
@@ -4432,9 +4463,15 @@ func scalarFieldToRESTAny(field *schemapb.ScalarField, enableInt64 bool) (any, e
 	}
 }
 
-//nolint:gosec // G602: slice indices are bounded by rowsNum which is derived from the data length
 func buildQueryResp(rowsNum int64, needFields []string, fieldDataList []*schemapb.FieldData, ids *schemapb.IDs,
 	scores []float32, enableInt64 bool, collectionSchema *schemapb.CollectionSchema,
+) ([]map[string]interface{}, error) {
+	return buildQueryRespWithEncoding(rowsNum, needFields, fieldDataList, ids, scores, enableInt64, collectionSchema, "")
+}
+
+//nolint:gosec // G602: slice indices are bounded by rowsNum which is derived from the data length
+func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataList []*schemapb.FieldData, ids *schemapb.IDs,
+	scores []float32, enableInt64 bool, collectionSchema *schemapb.CollectionSchema, vectorEncoding floatVectorEncoding,
 ) ([]map[string]interface{}, error) {
 	nativeJSON := paramtable.Get().HTTPCfg.NativeJSONResponse.GetAsBool()
 	jsonFieldNames := make(map[string]struct{})
@@ -4466,6 +4503,10 @@ func buildQueryResp(rowsNum int64, needFields []string, fieldDataList []*schemap
 	if rowsNum == int64(0) {
 		return []map[string]interface{}{}, nil
 	}
+	var vectorEncodingBuffer *[]byte
+	if vectorEncoding == "base64" {
+		vectorEncodingBuffer = new([]byte)
+	}
 	fieldDataAccessors := make([]*fieldDataRowAccessor, 0, columnNum)
 	structArrayAccessors := make([]*structArrayRowAccessor, columnNum)
 	for idx, fieldData := range fieldDataList {
@@ -4480,6 +4521,8 @@ func buildQueryResp(rowsNum int64, needFields []string, fieldDataList []*schemap
 				return nil, wrapOutputFieldErr(fieldData.GetFieldName(), err)
 			}
 			structArrayAccessors[idx] = structAccessor
+			structAccessor.vectorEncoding = vectorEncoding
+			structAccessor.vectorEncodingBuffer = vectorEncodingBuffer
 		}
 	}
 	queryResp := make([]map[string]interface{}, 0, rowsNum)
@@ -4541,7 +4584,8 @@ func buildQueryResp(rowsNum int64, needFields []string, fieldDataList []*schemap
 				case schemapb.DataType_BinaryVector:
 					row[fieldDataList[j].GetFieldName()] = fieldDataList[j].GetVectors().GetBinaryVector()[dataIdx*(fieldDataList[j].GetVectors().GetDim()/8) : (dataIdx+1)*(fieldDataList[j].GetVectors().GetDim()/8)]
 				case schemapb.DataType_FloatVector:
-					row[fieldDataList[j].GetFieldName()] = fieldDataList[j].GetVectors().GetFloatVector().GetData()[dataIdx*fieldDataList[j].GetVectors().GetDim() : (dataIdx+1)*fieldDataList[j].GetVectors().GetDim()]
+					vector := fieldDataList[j].GetVectors().GetFloatVector().GetData()[dataIdx*fieldDataList[j].GetVectors().GetDim() : (dataIdx+1)*fieldDataList[j].GetVectors().GetDim()]
+					row[fieldDataList[j].GetFieldName()] = vectorEncoding.floatVector(vector, vectorEncodingBuffer)
 				case schemapb.DataType_Float16Vector:
 					row[fieldDataList[j].GetFieldName()] = fieldDataList[j].GetVectors().GetFloat16Vector()[dataIdx*(fieldDataList[j].GetVectors().GetDim()*2) : (dataIdx+1)*(fieldDataList[j].GetVectors().GetDim()*2)]
 				case schemapb.DataType_BFloat16Vector:
@@ -5002,7 +5046,13 @@ func CheckLimiter(ctx context.Context, req interface{}, pxy types.ProxyComponent
 	metaCache := getProxyMetaCache(pxy)
 	dbID, collectionIDToPartIDs, rt, n, err := proxy.GetRequestInfo(ctx, metaCache(), request)
 	if err != nil {
-		return nil, err
+		// Failing to resolve the names in the request is not a rate limit
+		// decision. Let the request through, as the gRPC rate limit
+		// interceptor does, so that the Proxy method reports the real error
+		// (for example partition not found) instead of the caller reporting
+		// a rate limit rejection.
+		mlog.Warn(ctx, "failed to get request info when check limiter", mlog.Err(err))
+		return nil, nil
 	}
 	if n == 0 {
 		return nil, nil
@@ -5278,7 +5328,7 @@ func RequestHandlerFunc(c *gin.Context) {
 	}
 	c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 	c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-	c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, "+HTTPHeaderIdempotencyKey)
+	c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, "+HTTPHeaderIdempotencyKey+", "+HTTPHeaderFloatVectorEncoding)
 	c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH")
 	c.Writer.Header().Set("X-Content-Type-Options", "nosniff") // Prevents MIME sniffing
 
