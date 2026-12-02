@@ -699,6 +699,16 @@ CreateArrowBuilder(DataType data_type,
     }
 }
 
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value) {
+    if (!value.has_bytes_data()) {
+        ThrowInfo(
+            ErrorCode::DataFormatBroken,
+            "cannot backfill GEOMETRY field with an invalid stored default");
+    }
+    return value.bytes_data();
+}
+
 std::shared_ptr<arrow::Scalar>
 CreateArrowScalarFromDefaultValue(const FieldMeta& field_meta) {
     const auto& default_var = field_meta.default_value();
@@ -738,6 +748,9 @@ CreateArrowScalarFromDefaultValue(const FieldMeta& field_meta) {
         case DataType::JSON:
             return std::make_shared<arrow::BinaryScalar>(
                 default_value.bytes_data());
+        case DataType::GEOMETRY:
+            return std::make_shared<arrow::BinaryScalar>(
+                GetGeometryDefaultWkb(default_value));
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported default value data type {}",
@@ -1505,9 +1518,8 @@ CreateFieldDataFromDefaultValue(
                 type,
                 nullable,
                 element_count,
-                GetTypedDefaultValue<std::string>(
-                    default_value,
-                    [](const auto& value) { return value.string_data(); }));
+                GetTypedDefaultValue<std::string>(default_value,
+                                                  GetGeometryDefaultWkb));
         case DataType::ARRAY:
             AssertInfo(!default_value.has_value(),
                        "ARRAY default values are not supported");
