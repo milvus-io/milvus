@@ -255,9 +255,9 @@ live operation. There is no tail-query API or separate chain-discovery scan.
    local RecoveryBarrier through auto and rebuilds the recovery reader after S,
    with the new exact barrier as its startup pause point. Reallocate
    the barrier timestamp after acquiring that writer, and use target-local
-   LastConfirmed. Each leg's expected barrier is identified by its exact native
-   ID, WAL name and timestamp. The old leg stops at AlterWAL and does not consume
-   its later probe barrier. If the chain returns to that backend, the old probe
+   LastConfirmed. Each leg's expected RecoveryBarrier has its own TSO timestamp.
+   Physical retries keep its timestamp and may receive different native IDs.
+   The old leg stops at AlterWAL and does not consume its later probe barrier. If the chain returns to that backend, the old probe
    may appear after the return anchor; it is ordinary historical confirmation,
    never the new leg's completion marker.
 4. Repeat until the current leg reaches its own RecoveryBarrier. At an AlterWAL

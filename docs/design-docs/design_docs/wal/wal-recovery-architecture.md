@@ -160,7 +160,8 @@ AlterWAL records. Physical scanner legs change only after that ordered boundary;
 RecoveryStorage retains all component state and pending completion handles.
 The final leg receives its WAB only after bounded recovery succeeds.
 
-The startup boundary matches the exact RecoveryBarrier MessageID and TimeTick.
+The startup boundary matches a RecoveryBarrier with the exact expected TimeTick.
+A backend retry can persist the same barrier under more than one MessageID.
 Earlier barriers and TimeTicks cannot trigger the handoff. Before delivering the
 boundary, the scanner takes an independent snapshot of unfinished transaction
 builders, including their body slices. The live scanner retains its original

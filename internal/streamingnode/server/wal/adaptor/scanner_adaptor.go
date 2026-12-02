@@ -71,8 +71,7 @@ type scannerStartupBarrier struct {
 }
 
 func (b *scannerStartupBarrier) matches(msg message.ImmutableMessage) bool {
-	return msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-		msg.TimeTick() == b.message.TimeTick() && msg.WALName() == b.message.WALName() && msg.MessageID().EQ(b.message.MessageID())
+	return msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == b.message.TimeTick()
 }
 
 // newScannerAdaptor creates a new scanner adaptor.

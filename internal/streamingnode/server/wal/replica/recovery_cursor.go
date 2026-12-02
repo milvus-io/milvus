@@ -66,7 +66,7 @@ func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*ut
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if c.barrier == nil || c.barrier.TimeTick() != barrier.TimeTick() || c.barrier.WALName() != barrier.WALName() || !c.barrier.MessageID().EQ(barrier.MessageID()) {
+	if c.barrier == nil || c.barrier.TimeTick() != barrier.TimeTick() {
 		return nil, nil, false
 	}
 	txns, tombstones := c.txns, c.tombstones
@@ -79,36 +79,31 @@ func (c *RecoveryCursor) TakeAvailable() ([]message.ImmutableMessage, error) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.cursors[c]; !ok || b.closed {
+	if _, ok := b.cursors[c]; !ok {
 		return nil, io.EOF
 	}
-	batch := c.availableLocked()
-	c.advanceLocked(b.through)
-	return batch, nil
+	return c.takeAvailableLocked(), nil
 }
 
-func (c *RecoveryCursor) availableLocked() []message.ImmutableMessage {
+func (c *RecoveryCursor) takeAvailableLocked() []message.ImmutableMessage {
 	tail := c.buffer.tail
 	i := sort.Search(len(tail), func(i int) bool { return tail[i].TimeTick() > c.through })
-	return slices.Clone(tail[i:])
-}
-
-func (c *RecoveryCursor) advanceLocked(through uint64) {
-	c.through = through
+	batch := slices.Clone(tail[i:])
+	c.through = c.buffer.through
 	c.buffer.truncateLocked()
+	return batch
 }
 
 func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, error) {
 	b := c.buffer
 	for {
 		b.mu.Lock()
-		if _, ok := b.cursors[c]; !ok || b.closed {
+		if _, ok := b.cursors[c]; !ok {
 			b.mu.Unlock()
 			return nil, io.EOF
 		}
 		if b.through > c.through {
-			batch := c.availableLocked()
-			c.advanceLocked(b.through)
+			batch := c.takeAvailableLocked()
 			b.mu.Unlock()
 			return batch, nil
 		}
@@ -188,7 +183,7 @@ func (c *RecoveryCursor) WaitWriterBarrier(ctx context.Context, tick uint64, pro
 		}
 		observed, changed := c.barrier, b.changed
 		b.mu.Unlock()
-		if observed != nil && observed.TimeTick() == probe.TimeTick() && observed.WALName() == probe.WALName() && observed.MessageID().EQ(probe.MessageID()) {
+		if observed != nil && observed.TimeTick() == probe.TimeTick() {
 			return tick, nil, nil
 		}
 		select {
