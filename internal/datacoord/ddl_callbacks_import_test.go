@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1278,6 +1280,8 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 		DbName:         "test_db",
 		CollectionName: "test_collection",
 	}, nil)
+	// Only the commit checks that the collection still exists.
+	mockBroker.EXPECT().HasCollection(mock.Anything, int64(7)).Return(true, nil).Maybe()
 
 	capture := &meta.CaptureBroadcastAPI{}
 	mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
@@ -1344,6 +1348,152 @@ func TestBroadcastCommitImportMessage_RequiresVchannels(t *testing.T) {
 
 func TestBroadcastRollbackImportMessage_RequiresVchannels(t *testing.T) {
 	testBroadcastRequiresVchannels(t, (*Server).broadcastRollbackImportMessage)
+}
+
+// newDroppedCollectionBroker returns a broker for collection 7 as RootCoord
+// reports it: DescribeCollectionInternal also returns a Dropping collection,
+// HasCollection does not. dropped tells whether the collection is gone.
+func newDroppedCollectionBroker(t *testing.T, dropped func() bool, hasErr error) *broker.MockBroker {
+	mockBroker := broker.NewMockBroker(t)
+	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(7)).Return(&milvuspb.DescribeCollectionResponse{
+		DbName:         "test_db",
+		CollectionName: "test_collection",
+	}, nil).Maybe()
+	mockBroker.EXPECT().HasCollection(mock.Anything, int64(7)).RunAndReturn(func(context.Context, int64) (bool, error) {
+		if hasErr != nil {
+			return false, hasErr
+		}
+		return !dropped(), nil
+	}).Maybe()
+	return mockBroker
+}
+
+// DropCollection releases the collection lock only after its ack callback
+// marks the collection Dropping. A commit that acquires the lock afterwards
+// goes on only if the job is already Committing or Completed; any other job is
+// rejected without broadcasting.
+func TestBroadcastCommitImportRejectsDroppedCollection(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		droppedFirst bool // the collection is Dropping before the commit starts
+		dropOnLock   bool // DropCollection finishes while the commit waits for the lock
+		// stateOnLock, if set, is the job state another actor writes
+		// while the commit waits for the lock.
+		stateOnLock internalpb.ImportJobState
+		hasErr      error
+		wantErr     error
+	}{
+		{name: "created"},
+		{name: "dropping", droppedFirst: true, wantErr: merr.ErrCollectionNotFound},
+		{name: "dropped_while_waiting_for_lock", dropOnLock: true, wantErr: merr.ErrCollectionNotFound},
+		{name: "failed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Failed, wantErr: merr.ErrCollectionNotFound},
+		{name: "committing_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Committing},
+		{name: "completed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Completed},
+		{name: "existence_check_fails", hasErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			importMeta, _ := bulkimport.NewTestImportMeta(t)
+			job := &bulkimport.Job{
+				ImportJob: &datapb.ImportJob{
+					JobID: 8, CollectionID: 7, Vchannels: []string{"v1"},
+					State: internalpb.ImportJobState_Uncommitted,
+				},
+				Tr: timerecord.NewTimeRecorder("test"),
+			}
+			require.NoError(t, importMeta.AddJob(ctx, job))
+
+			dropped := tc.droppedFirst
+			server := &Server{
+				broker:     newDroppedCollectionBroker(t, func() bool { return dropped }, tc.hasErr),
+				importMeta: importMeta,
+			}
+			server.ddl = newDDLCallbacks(server)
+			capture := &meta.CaptureBroadcastAPI{}
+			patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+				func(ctx context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+					if tc.dropOnLock {
+						dropped = true
+					}
+					if tc.stateOnLock != internalpb.ImportJobState_None {
+						require.NoError(t, importMeta.UpdateJob(ctx, 8, bulkimport.UpdateJobState(tc.stateOnLock)))
+					}
+					return capture, nil
+				}).Build()
+			defer patch.UnPatch()
+
+			err := server.broadcastCommitImportMessage(ctx, job)
+			wantState := internalpb.ImportJobState_Uncommitted
+			if tc.stateOnLock != internalpb.ImportJobState_None {
+				wantState = tc.stateOnLock
+			}
+			require.Equal(t, wantState, importMeta.GetJob(ctx, 8).GetState())
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				require.NotNil(t, capture.Captured)
+				return
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Nil(t, capture.Captured)
+		})
+	}
+}
+
+// A 2PC job waits in Uncommitted, the user drops its collection, and then the
+// platform (manual) or the import checker (auto) commits it. The commit must
+// fail instead of reporting Completed for data no collection exposes, and the
+// checker then fails the job.
+func TestCommitImportAfterCollectionDrop(t *testing.T) {
+	capture := &meta.CaptureBroadcastAPI{}
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			return capture, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for _, autoCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto_commit_%t", autoCommit), func(t *testing.T) {
+			ctx := context.Background()
+			capture.Captured = nil
+			importMeta, _ := bulkimport.NewTestImportMeta(t)
+			require.NoError(t, importMeta.AddJob(ctx, &bulkimport.Job{
+				ImportJob: &datapb.ImportJob{
+					JobID: 8, CollectionID: 7, Vchannels: []string{"v1"},
+					State: internalpb.ImportJobState_Uncommitted, AutoCommit: autoCommit,
+				},
+				Tr: timerecord.NewTimeRecorder("test"),
+			}))
+			mockBroker := newDroppedCollectionBroker(t, func() bool { return true }, nil)
+			server := &Server{broker: mockBroker, importMeta: importMeta, importJobLock: lock.NewKeyLock[int64]()}
+			server.ddl = newDDLCallbacks(server)
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			var hookErr error
+			hookCalled := false
+			checker := bulkimport.NewImportChecker(ctx, nil, nil, mockBroker, nil, importMeta, nil, nil, nil, nil,
+				bulkimport.ImportCheckerHooks{CommitImport: func(ctx context.Context, job bulkimport.ImportJob) error {
+					hookCalled = true
+					hookErr = server.broadcastCommitImportMessage(ctx, job)
+					return hookErr
+				}}).(*bulkimport.Checker)
+
+			if autoCommit {
+				checker.CheckUncommittedJob(importMeta.GetJob(ctx, 8))
+				require.True(t, hookCalled, "the checker must attempt the auto-commit")
+				require.ErrorIs(t, hookErr, merr.ErrCollectionNotFound)
+			} else {
+				resp, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: 8})
+				require.NoError(t, err)
+				require.ErrorIs(t, merr.Error(resp), merr.ErrCollectionNotFound)
+			}
+			require.Nil(t, capture.Captured)
+			require.Equal(t, internalpb.ImportJobState_Uncommitted, importMeta.GetJob(ctx, 8).GetState())
+
+			checker.CheckCollection(7, importMeta.GetJobBy(ctx))
+			failed := importMeta.GetJob(ctx, 8)
+			require.Equal(t, internalpb.ImportJobState_Failed, failed.GetState())
+			require.Equal(t, "collection 7 dropped", failed.GetReason())
+		})
+	}
 }
 
 // buildUpdateImportBroadcastResult constructs a BroadcastResult for an
