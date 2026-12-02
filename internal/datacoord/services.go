@@ -3470,6 +3470,14 @@ func (s *Server) validateAndExecuteImportAction(
 // CommitImport commits a 2PC import job so that the imported data becomes visible.
 // It transitions the job from Uncommitted → Committing by broadcasting a CommitImport WAL message.
 // The call is idempotent: if the job is already Committing or Completed it returns success.
+//
+// A job whose collection has been dropped can never become visible: the commit
+// broadcast targets the collection's channels, which are gone. The dropped-collection
+// failure otherwise only happens on the import checker's collection pass, so commit
+// here can race ahead of it and report success for data that lands nowhere. Fail such
+// jobs instead, mirroring the checker's reason. A job whose commit broadcast may
+// already be durable (CommitBroadcastStarted) keeps the existing behavior: the
+// re-broadcast is the retry that lets its ack callback terminate the job.
 func (s *Server) CommitImport(ctx context.Context, req *datapb.CommitImportRequest) (*commonpb.Status, error) {
 	return s.validateAndExecuteImportAction(ctx, req.GetJobId(),
 		func(job bulkimport.ImportJob) *commonpb.Status {
@@ -3484,6 +3492,19 @@ func (s *Server) CommitImport(ctx context.Context, req *datapb.CommitImportReque
 			}
 		},
 		func(ctx context.Context, job bulkimport.ImportJob) error {
+			if !job.GetCommitBroadcastStarted() && s.meta != nil &&
+				!s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+				collectionID := job.GetCollectionID()
+				if err := bulkimport.ImportV3JobTransitTo(ctx, s.importMeta, job,
+					internalpb.ImportJobState_Failed,
+					bulkimport.UpdateJobReason(fmt.Sprintf("collection %d dropped", collectionID))); err != nil {
+					return err
+				}
+				mlog.Info(ctx, "failed uncommitted import job on commit: collection dropped",
+					mlog.FieldJobID(job.GetJobID()), mlog.Int64("collectionID", collectionID))
+				return merr.WrapErrImportFailed(
+					fmt.Sprintf("collection %d dropped, import job %d failed", collectionID, req.GetJobId()))
+			}
 			mlog.Info(context.TODO(), "committing import job via WAL broadcast")
 			return s.broadcastCommitImportMessage(ctx, job)
 		},

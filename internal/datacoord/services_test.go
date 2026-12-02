@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -7610,6 +7611,119 @@ func TestCommitImport_HappyPath(t *testing.T) {
 	defer broadcastMock.UnPatch()
 
 	resp, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: 1001})
+	assert.NoError(t, err)
+	assert.True(t, merr.Ok(resp))
+}
+
+func TestCommitImport_DroppedCollectionFailsJob(t *testing.T) {
+	ctx := context.Background()
+
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID:        1002,
+		CollectionID: 200,
+		State:        internalpb.ImportJobState_Uncommitted,
+		AutoCommit:   false,
+	}}
+
+	importMetaMock := bulkimport.NewMockImportMeta(t)
+	importMetaMock.EXPECT().GetJob(mock.Anything, int64(1002)).Return(job).Times(2)
+	// The dropped collection must fail the job instead of broadcasting. The
+	// actions carry the reason and the terminal state; applying them mirrors
+	// the catalog write so the job's final state can be asserted directly.
+	importMetaMock.EXPECT().UpdateJob(mock.Anything, int64(1002), mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ int64, actions ...bulkimport.UpdateJobAction) {
+			for _, action := range actions {
+				action(job)
+			}
+		}).Return(nil)
+
+	server := &Server{
+		importMeta:    importMetaMock,
+		importJobLock: lock.NewKeyLock[int64](),
+		meta:          &meta.Meta{Ctx: ctx, MetaStore: metacachetest.NewMetaStore()},
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+
+	broadcastCalled := false
+	broadcastMock := mockey.Mock((*Server).broadcastCommitImportMessage).
+		To(func(_ *Server, _ context.Context, _ bulkimport.ImportJob) error {
+			broadcastCalled = true
+			return nil
+		}).Build()
+	defer broadcastMock.UnPatch()
+
+	resp, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: 1002})
+	assert.NoError(t, err)
+	assert.False(t, merr.Ok(resp))
+	assert.False(t, broadcastCalled)
+	assert.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
+	assert.Equal(t, "collection 200 dropped", job.GetReason())
+}
+
+func TestCommitImport_StartedBroadcastStillCommitsWhenCollectionDropped(t *testing.T) {
+	ctx := context.Background()
+
+	// The commit broadcast may already be durable: re-broadcasting is the retry
+	// that lets the ack callback terminate the job, so the commit proceeds.
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID:                  1003,
+		CollectionID:           200,
+		State:                  internalpb.ImportJobState_Uncommitted,
+		AutoCommit:             false,
+		CommitBroadcastStarted: true,
+	}}
+
+	importMetaMock := bulkimport.NewMockImportMeta(t)
+	importMetaMock.EXPECT().GetJob(mock.Anything, int64(1003)).Return(job).Times(2)
+
+	server := &Server{
+		importMeta:    importMetaMock,
+		importJobLock: lock.NewKeyLock[int64](),
+		meta:          &meta.Meta{Ctx: ctx, MetaStore: metacachetest.NewMetaStore()},
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+
+	broadcastCalled := false
+	broadcastMock := mockey.Mock((*Server).broadcastCommitImportMessage).
+		To(func(_ *Server, _ context.Context, _ bulkimport.ImportJob) error {
+			broadcastCalled = true
+			return nil
+		}).Build()
+	defer broadcastMock.UnPatch()
+
+	resp, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: 1003})
+	assert.NoError(t, err)
+	assert.True(t, merr.Ok(resp))
+	assert.True(t, broadcastCalled)
+}
+
+func TestCommitImport_LiveCollectionCommits(t *testing.T) {
+	ctx := context.Background()
+
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID:        1004,
+		CollectionID: 200,
+		State:        internalpb.ImportJobState_Uncommitted,
+		AutoCommit:   false,
+	}}
+
+	importMetaMock := bulkimport.NewMockImportMeta(t)
+	importMetaMock.EXPECT().GetJob(mock.Anything, int64(1004)).Return(job).Times(2)
+
+	server := &Server{
+		importMeta:    importMetaMock,
+		importJobLock: lock.NewKeyLock[int64](),
+		meta: &meta.Meta{Ctx: ctx, MetaStore: metacachetest.NewMetaStore(
+			&metacache.CollectionInfo{ID: 200, State: etcdpb.CollectionState_CollectionCreated},
+		)},
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+
+	broadcastMock := mockey.Mock((*Server).broadcastCommitImportMessage).
+		Return(nil).Build()
+	defer broadcastMock.UnPatch()
+
+	resp, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: 1004})
 	assert.NoError(t, err)
 	assert.True(t, merr.Ok(resp))
 }
