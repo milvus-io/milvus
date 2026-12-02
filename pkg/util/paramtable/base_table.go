@@ -68,11 +68,6 @@ func globalConfigPrefixs() []string {
 	return []string{"metastore", "localStorage", "etcd", "tikv", "minio", "pulsar", "kafka", "rocksmq", "log", "grpc", "common", "quotaAndLimits", "trace", "queryView"}
 }
 
-// support read "milvus.yaml", "_test.yaml", "default.yaml", "user.yaml" as this order.
-// order: milvus.yaml < _test.yaml < default.yaml < user.yaml, do not change the order below.
-// Use _test.yaml only for test related purpose.
-var defaultYaml = []string{"milvus.yaml", "_test.yaml", "default.yaml", "user.yaml"}
-
 // BaseTable the basics of paramtable
 type BaseTable struct {
 	once   sync.Once
@@ -127,9 +122,16 @@ func NewBaseTableFromYamlOnly(yaml string) *BaseTable {
 }
 
 func NewBaseTable(opts ...Option) *BaseTable {
+	// Later files override earlier ones. Include the test layer only on opt-in.
+	yamlFiles := []string{"milvus.yaml"}
+	if os.Getenv("MILVUS_ENABLE_TEST_CONFIG") == "true" {
+		yamlFiles = append(yamlFiles, "_test.yaml")
+	}
+	yamlFiles = append(yamlFiles, "default.yaml", "user.yaml")
+
 	defaultConfig := &baseTableConfig{
 		configDir:       initConfPath(),
-		yamlFiles:       defaultYaml,
+		yamlFiles:       yamlFiles,
 		refreshInterval: defaultRefreshInterval,
 		skipRemote:      false,
 		skipEnv:         false,
