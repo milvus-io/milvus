@@ -39,6 +39,14 @@ protects group activation, selection and reservation. Consumers take reserved
 tasks from the FIFO outside that lock. The group registry holds weak references
 and removes groups when they are destroyed.
 
+Each group's FIFO uses `boost::lockfree::queue` of task pointers. The producer
+owns a task until the queue has allocated its node and published the pointer;
+only then are the ready state and wakeup count updated. Allocation failure
+releases the rejected task without publishing it. Consumers own and release
+popped tasks, and queue teardown drains queued callables before dropping group
+ownership to break adapter/group reference cycles. Boost recycles queue nodes
+until the group is destroyed; task objects are allocated and released individually.
+
 The executor adapter captures the sequence in Folly `RequestContext` before
 each submission, including resumption from an I/O completion thread. Executor
 switches bind the sequence from the currently awaited executor. Other executors

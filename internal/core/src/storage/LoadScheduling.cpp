@@ -25,13 +25,17 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <boost/lockfree/queue.hpp>
+
 #include "common/EasyAssert.h"
-#include "folly/concurrency/UnboundedQueue.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/io/async/Request.h"
+#include "folly/portability/Asm.h"
 #include "folly/synchronization/ThrottledLifoSem.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadAdmissionController.h"
@@ -178,6 +182,8 @@ struct LoadTaskGroup {
     }
 
     ~LoadTaskGroup() {
+        while (TryDequeue()) {
+        }
         std::lock_guard lock(registry->mutex);
         const auto it = registry->groups.find(key);
         // An expired entry may already have been replaced by a new binding.
@@ -186,10 +192,47 @@ struct LoadTaskGroup {
         }
     }
 
+    // Both allocations precede publication; retain ownership if push throws.
+    void
+    Enqueue(Task&& task) {
+        auto owned = std::make_unique<Task>(std::move(task));
+        if (!tasks_.push(owned.get())) {
+            throw std::bad_alloc();
+        }
+        owned.release();
+    }
+
+    // Call only after reserving a published task from this group.
+    Task
+    Dequeue() {
+        auto task = TryDequeue();
+        while (!task) {
+            folly::asm_volatile_pause();
+            task = TryDequeue();
+        }
+        return std::move(*task);
+    }
+
+    // Own the popped task so normal consumption and shutdown both release it.
+    std::unique_ptr<Task>
+    TryDequeue() {
+        Task* task = nullptr;
+        if (!tasks_.pop(task)) {
+            return nullptr;
+        }
+        return std::unique_ptr<Task>(task);
+    }
+
     const std::shared_ptr<LoadGroupRegistry> registry;
     const LoadGroupKey key;
-    // Small segments avoid reserving a default 256-task segment per idle load.
-    folly::UMPMCQueue<Task, true, 4> tasks;
+
+ private:
+    static_assert(std::is_nothrow_move_constructible_v<Task>);
+    // Boost requires a trivially assignable/destructible value; it owns nodes,
+    // while the group owns the pointed-to tasks. Only the dummy node is eager.
+    boost::lockfree::queue<Task*> tasks_{0};
+
+ public:
     // Upper bits count unreserved tasks; bit zero means present in ready_.
     std::atomic<size_t> state{0};
 };
@@ -226,7 +269,7 @@ class LoadTaskQueue final
         // dropping ready_ ownership, otherwise discarded work can form a cycle.
         for (const auto& heap : ready_) {
             for (const auto& group : heap) {
-                while (auto task = group->tasks.try_dequeue()) {
+                while (auto task = group->TryDequeue()) {
                 }
                 group->state.store(0, std::memory_order_relaxed);
             }
@@ -303,7 +346,7 @@ class LoadTaskQueue final
             group->key.priority != priority) {
             group = GetGroup(priority, sequence);
         }
-        group->tasks.enqueue(std::move(task));
+        group->Enqueue(std::move(task));
         const auto previous =
             group->state.fetch_add(Group::kTask, std::memory_order_acq_rel);
         if (!(previous & Group::kReady)) {
@@ -410,9 +453,8 @@ class LoadTaskQueue final
                 }
             }
         }
-        // A concurrent producer may still be publishing an earlier FIFO slot.
-        // Never wait for that slot or destroy a retired group under mutex_.
-        return group->tasks.dequeue();
+        // Release task storage and retired groups outside the scheduler lock.
+        return group->Dequeue();
     }
 
     const std::shared_ptr<LoadGroupRegistry> registry_ =
