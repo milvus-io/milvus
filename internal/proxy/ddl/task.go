@@ -1805,6 +1805,7 @@ func (t *DescribeCollectionTask) Execute(ctx context.Context) error {
 		t.result.CollectionName = result.GetCollectionName()
 	}
 
+	t.result.IsMaterializedView = result.GetIsMaterializedView()
 	t.result.Schema, err = ProjectDescribeCollectionSchema(result.GetSchema(), false)
 	if err != nil {
 		return err

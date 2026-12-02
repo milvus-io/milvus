@@ -55,6 +55,10 @@ func (t *dropCollectionTask) validate(ctx context.Context) error {
 		return err
 	}
 
+	if collMeta.MaterializedView != nil {
+		return merr.WrapErrParameterInvalidMsg("use DropMaterializedView to drop %s", collMeta.Name)
+	}
+
 	// meta cache of all aliases should also be cleaned.
 	aliases := t.meta.ListAliasesByID(ctx, collMeta.CollectionID)
 

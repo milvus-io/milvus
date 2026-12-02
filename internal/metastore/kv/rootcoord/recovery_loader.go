@@ -115,6 +115,20 @@ func (kc *Catalog) ListCollectionsForRecovery(
 		}
 	}
 
+	if err := walkRecoveryPrefixByID(ctx, walker, materializedViewPrefix+"/", func(dbID int64, value []byte) error {
+		if _, ok := collectionsByDB[dbID]; !ok {
+			return nil
+		}
+		view, err := decodeMaterializedView(value)
+		if err != nil {
+			return err
+		}
+		collectionsByDB[dbID] = append(collectionsByDB[dbID], view)
+		numCollections++
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	mlog.Info(ctx, "rootcoord collection metadata recovered with prefix scans",
 		mlog.Int("numDatabases", len(collectionsByDB)),
 		mlog.Int("numCollections", numCollections),

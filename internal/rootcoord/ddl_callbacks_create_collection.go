@@ -117,6 +117,10 @@ func (c *DDLCallback) createCollectionV1AckCallback(ctx context.Context, result 
 }
 
 func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1, state etcdpb.CollectionState) error {
+	return c.applyCollectionCreationWithDefinition(ctx, result, state, nil)
+}
+
+func (c *DDLCallback) applyCollectionCreationWithDefinition(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1, state etcdpb.CollectionState, definition *etcdpb.MaterializedViewInfo) error {
 	msg := result.Message
 	header := msg.Header()
 	body := msg.MustBody()
@@ -139,7 +143,12 @@ func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result messag
 	} else if err := creator.CreateCollectionDataView(ctx, header.CollectionId, body.VirtualChannelNames); err != nil {
 		return merr.Wrap(err, "failed to create collection data view")
 	}
-	newCollInfo := newCollectionModelWithMessage(header, body, result)
+	var newCollInfo *model.Collection
+	if definition != nil {
+		newCollInfo = model.CollectionFromMaterializedView(definition)
+	} else {
+		newCollInfo = newCollectionModelWithMessage(header, body, result)
+	}
 	newCollInfo.State = state
 	if err := c.meta.AddCollection(ctx, newCollInfo); err != nil {
 		return merr.Wrap(err, "failed to add collection to meta table")

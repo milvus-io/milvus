@@ -1531,3 +1531,11 @@ func (s *Server) GetRefreshExternalCollectionProgress(ctx context.Context, req *
 func (s *Server) ListRefreshExternalCollectionJobs(ctx context.Context, req *milvuspb.ListRefreshExternalCollectionJobsRequest) (*milvuspb.ListRefreshExternalCollectionJobsResponse, error) {
 	return s.proxy.ListRefreshExternalCollectionJobs(ctx, req)
 }
+
+func (s *Server) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return s.proxy.CreateMaterializedView(ctx, in)
+}
+
+func (s *Server) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	return s.proxy.DropMaterializedView(ctx, in)
+}

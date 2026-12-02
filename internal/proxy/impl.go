@@ -90,10 +90,13 @@ import (
 
 const moduleName = "Proxy"
 
-// checkExternalCollectionBlockedForWrite checks if the collection is external and returns error if so.
-// External collections do not support write operations (insert, delete, upsert, flush, etc).
-func checkExternalCollectionBlockedForWrite(ctx context.Context, metaCache Cache, dbName, collName, operation string) error {
+// Reject direct writes to external collections and materialized views.
+// A materialized view can flush its independently owned segments.
+func checkCollectionWriteOperation(ctx context.Context, metaCache Cache, dbName, collName, operation string) error {
 	collSchema, _ := metaCache.GetCollectionSchema(ctx, dbName, collName)
+	if collSchema != nil && collSchema.IsMaterializedView && operation != "flush" {
+		return merr.WrapErrParameterInvalidMsg("%s operation is not supported for materialized view %s", operation, collName)
+	}
 	if collSchema != nil && typeutil.IsExternalCollection(collSchema.CollectionSchema) {
 		return merr.WrapErrParameterInvalidMsg(
 			"%s operation is not supported for external collection %s", operation, collName)
@@ -1377,8 +1380,8 @@ func (node *Proxy) AlterCollectionField(ctx context.Context, request *milvuspb.A
 	method := "AlterCollectionField"
 	tr := timerecord.NewTimeRecorder(method)
 
-	// Check for external collection - alter field is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "alter field"); err != nil {
+	// Check whether this collection supports field changes.
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "alter field"); err != nil {
 		return merr.Status(err), nil
 	}
 
@@ -1426,7 +1429,7 @@ func (node *Proxy) CreatePartition(ctx context.Context, request *milvuspb.Create
 	}
 
 	// Check for external collection - create partition is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "create partition"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "create partition"); err != nil {
 		return merr.Status(err), nil
 	}
 
@@ -1478,7 +1481,7 @@ func (node *Proxy) DropPartition(ctx context.Context, request *milvuspb.DropPart
 	}
 
 	// Check for external collection - drop partition is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "drop partition"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "drop partition"); err != nil {
 		return merr.Status(err), nil
 	}
 
@@ -2331,7 +2334,7 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 	}
 
 	// Check for external collection - insert is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "insert"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "insert"); err != nil {
 		return &milvuspb.MutationResult{
 			Status: merr.Status(err),
 		}, nil
@@ -2441,7 +2444,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 	}
 
 	// Check for external collection - delete is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "delete"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "delete"); err != nil {
 		return &milvuspb.MutationResult{
 			Status: merr.Status(err),
 		}, nil
@@ -2529,7 +2532,7 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	}
 
 	// Check for external collection - upsert is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "upsert"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "upsert"); err != nil {
 		return &milvuspb.MutationResult{
 			Status: merr.Status(err),
 		}, nil
@@ -3539,7 +3542,7 @@ func (node *Proxy) Flush(ctx context.Context, request *milvuspb.FlushRequest) (*
 
 	// Check for external collection - flush is not supported
 	for _, collName := range request.GetCollectionNames() {
-		if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), collName, "flush"); err != nil {
+		if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), request.GetDbName(), collName, "flush"); err != nil {
 			resp.Status = merr.Status(err)
 			return resp, nil
 		}
@@ -6288,7 +6291,7 @@ func (node *Proxy) ImportV2(ctx context.Context, req *internalpb.ImportRequest) 
 	}
 
 	// Check for external collection - import is not supported
-	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), req.GetDbName(), req.GetCollectionName(), "import"); err != nil {
+	if err := checkCollectionWriteOperation(ctx, node.GetMetaCache(), req.GetDbName(), req.GetCollectionName(), "import"); err != nil {
 		return &internalpb.ImportResponse{Status: merr.Status(err)}, nil
 	}
 
@@ -7736,4 +7739,32 @@ func convertJobStateToExternalCollectionState(state indexpb.JobState) milvuspb.R
 	default:
 		return milvuspb.RefreshExternalCollectionState_RefreshPending
 	}
+}
+
+func (node *Proxy) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &milvuspb.CreateMaterializedViewResponse{Status: merr.Status(err)}, nil
+	}
+	in = proto.CloneOf(in)
+	if in.DbName == "" {
+		in.DbName = GetCurDBNameFromContextOrDefault(ctx)
+	}
+	if err := ValidateCollectionName(in.MaterializedViewName); err != nil {
+		return &milvuspb.CreateMaterializedViewResponse{Status: merr.Status(err)}, nil
+	}
+	return node.mixCoord.CreateMaterializedView(AppendUserInfoForRPC(describeCollectionMetadataContext(ctx)), in)
+}
+
+func (node *Proxy) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &milvuspb.DropMaterializedViewResponse{Status: merr.Status(err)}, nil
+	}
+	in = proto.CloneOf(in)
+	if in.DbName == "" {
+		in.DbName = GetCurDBNameFromContextOrDefault(ctx)
+	}
+	if err := ValidateCollectionName(in.MaterializedViewName); err != nil {
+		return &milvuspb.DropMaterializedViewResponse{Status: merr.Status(err)}, nil
+	}
+	return node.mixCoord.DropMaterializedView(AppendUserInfoForRPC(describeCollectionMetadataContext(ctx)), in)
 }

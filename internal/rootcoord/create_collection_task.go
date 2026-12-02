@@ -102,46 +102,40 @@ func (t *createCollectionTask) validate(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("shard num (%d) exceeds system limit (%d)", shardsNum, cfgShardLimit)
 	}
 
-	// 2. check db-collection capacity
-	dbCollectionCount, totalCollections, dbExists := t.meta.GetAvailableCollectionCount(ctx, t.header.DbId)
-	if err := t.checkMaxCollectionsPerDB(ctx, dbCollectionCount, dbExists); err != nil {
+	return t.validateCollectionCapacity(ctx, t.header.DbId, t.Req.GetDbName(), t.Req.GetCollectionName(), max(t.Req.GetNumPartitions(), 1), shardsNum)
+}
+
+func (c *Core) validateCollectionCapacity(ctx context.Context, dbID int64, dbName, name string, partitions int64, shards int32) error {
+	dbCollectionCount, totalCollections, dbExists := c.meta.GetAvailableCollectionCount(ctx, dbID)
+	if err := c.checkMaxCollectionsPerDB(ctx, dbName, name, dbCollectionCount, dbExists); err != nil {
 		return err
 	}
-
-	// 3. check total collection number
 	maxCollectionNum := Params.QuotaConfig.MaxCollectionNum.GetAsInt()
 	if totalCollections >= maxCollectionNum {
-		mlog.Warn(ctx, "unable to create collection because the number of collection has reached the limit", mlog.Int("max_collection_num", maxCollectionNum))
-		return merr.WrapErrCollectionNumLimitExceeded(t.Req.GetDbName(), maxCollectionNum)
+		return merr.WrapErrCollectionNumLimitExceeded(dbName, maxCollectionNum)
 	}
-
-	// 4. check collection * shard * partition
-	var newPartNum int64 = 1
-	if t.Req.GetNumPartitions() > 0 {
-		newPartNum = t.Req.GetNumPartitions()
-	}
-	return checkGeneralCapacity(ctx, 1, newPartNum, t.Req.GetShardsNum(), t.Core)
+	return checkGeneralCapacity(ctx, 1, partitions, shards, c)
 }
 
 // checkMaxCollectionsPerDB DB properties take precedence over quota configurations for max collections.
-func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, dbCollectionCount int, dbExists bool) error {
+func (c *Core) checkMaxCollectionsPerDB(ctx context.Context, dbName, name string, dbCollectionCount int, dbExists bool) error {
 	Params := paramtable.Get()
 
 	if !dbExists {
-		mlog.Warn(ctx, "can not found DB ID", mlog.String("collection", t.Req.GetCollectionName()), mlog.String("dbName", t.Req.GetDbName()))
-		return merr.WrapErrDatabaseNotFound(t.Req.GetDbName(), "failed to create collection")
+		mlog.Warn(ctx, "can not found DB ID", mlog.String("collection", name), mlog.String("dbName", dbName))
+		return merr.WrapErrDatabaseNotFound(dbName, "failed to create collection")
 	}
 
-	db, err := t.meta.GetDatabaseByName(ctx, t.Req.GetDbName(), typeutil.MaxTimestamp)
+	db, err := c.meta.GetDatabaseByName(ctx, dbName, typeutil.MaxTimestamp)
 	if err != nil {
-		mlog.Warn(ctx, "can not found DB ID", mlog.String("collection", t.Req.GetCollectionName()), mlog.String("dbName", t.Req.GetDbName()))
-		return merr.WrapErrDatabaseNotFound(t.Req.GetDbName(), "failed to create collection")
+		mlog.Warn(ctx, "can not found DB ID", mlog.String("collection", name), mlog.String("dbName", dbName))
+		return merr.WrapErrDatabaseNotFound(dbName, "failed to create collection")
 	}
 
 	check := func(maxColNumPerDB int) error {
 		if dbCollectionCount >= maxColNumPerDB {
 			mlog.Warn(ctx, "unable to create collection because the number of collection has reached the limit in DB", mlog.Int("maxCollectionNumPerDB", maxColNumPerDB))
-			return merr.WrapErrCollectionNumLimitExceeded(t.Req.GetDbName(), maxColNumPerDB)
+			return merr.WrapErrCollectionNumLimitExceeded(dbName, maxColNumPerDB)
 		}
 		return nil
 	}
@@ -882,6 +876,9 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
+		if existedCollInfo.MaterializedView != nil {
+			return merr.WrapErrParameterInvalidMsg("name %s is in use by a materialized view", t.Req.GetCollectionName())
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
 		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesPreUpgradePreservedCollection(existedCollInfo, newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())

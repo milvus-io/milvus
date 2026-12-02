@@ -204,6 +204,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 
 	t.Run("list collection with db", func(t *testing.T) {
 		kv := mocks.NewTxnKV(t)
+		kv.EXPECT().LoadWithPrefix(mock.Anything, materializedViewDatabasePrefix(testDb)).Return(nil, nil, nil).Once()
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll2)

@@ -140,6 +140,7 @@ func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 	require.NoError(t, err)
 
 	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().LoadWithPrefix(mock.Anything, materializedViewDatabasePrefix(testDb)).Return(nil, nil, nil).Once()
 	kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(bColl)}, nil)
 
@@ -171,6 +172,7 @@ func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 func TestCatalog_GetCollectionByID_TombstoneIsNotFound(t *testing.T) {
 	ctx := context.Background()
 	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().Load(mock.Anything, materializedViewKey(util.DefaultDBID, 99999)).Return("", merr.ErrIoKeyNotFound).Once()
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 99999)
 	// A tombstone is a logical deletion, not evidence that the modern key is
 	// absent. The legacy key must not be read.
@@ -253,6 +255,7 @@ func TestCatalog_GetCollectionByID_DefaultAndLegacyKeysNotFound(t *testing.T) {
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
 	legacyKey := BuildCollectionKey(util.NonDBID, 42)
 	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().Load(mock.Anything, materializedViewKey(util.DefaultDBID, 42)).Return("", merr.ErrIoKeyNotFound).Once()
 	kv.EXPECT().Load(mock.Anything, defaultKey).
 		Return("", merr.WrapErrIoKeyNotFound(defaultKey)).Once()
 	kv.EXPECT().Load(mock.Anything, legacyKey).

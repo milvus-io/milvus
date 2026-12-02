@@ -23,6 +23,8 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
+	RootCoord_CreateMaterializedView_FullMethodName        = "/milvus.proto.rootcoord.RootCoord/CreateMaterializedView"
+	RootCoord_DropMaterializedView_FullMethodName          = "/milvus.proto.rootcoord.RootCoord/DropMaterializedView"
 	RootCoord_GetComponentStates_FullMethodName            = "/milvus.proto.rootcoord.RootCoord/GetComponentStates"
 	RootCoord_GetTimeTickChannel_FullMethodName            = "/milvus.proto.rootcoord.RootCoord/GetTimeTickChannel"
 	RootCoord_GetStatisticsChannel_FullMethodName          = "/milvus.proto.rootcoord.RootCoord/GetStatisticsChannel"
@@ -118,6 +120,8 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type RootCoordClient interface {
+	CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error)
+	DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error)
 	GetComponentStates(ctx context.Context, in *milvuspb.GetComponentStatesRequest, opts ...grpc.CallOption) (*milvuspb.ComponentStates, error)
 	GetTimeTickChannel(ctx context.Context, in *internalpb.GetTimeTickChannelRequest, opts ...grpc.CallOption) (*milvuspb.StringResponse, error)
 	GetStatisticsChannel(ctx context.Context, in *internalpb.GetStatisticsChannelRequest, opts ...grpc.CallOption) (*milvuspb.StringResponse, error)
@@ -294,6 +298,24 @@ type rootCoordClient struct {
 
 func NewRootCoordClient(cc grpc.ClientConnInterface) RootCoordClient {
 	return &rootCoordClient{cc}
+}
+
+func (c *rootCoordClient) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error) {
+	out := new(milvuspb.CreateMaterializedViewResponse)
+	err := c.cc.Invoke(ctx, RootCoord_CreateMaterializedView_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *rootCoordClient) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error) {
+	out := new(milvuspb.DropMaterializedViewResponse)
+	err := c.cc.Invoke(ctx, RootCoord_DropMaterializedView_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *rootCoordClient) GetComponentStates(ctx context.Context, in *milvuspb.GetComponentStatesRequest, opts ...grpc.CallOption) (*milvuspb.ComponentStates, error) {
@@ -1101,6 +1123,8 @@ func (c *rootCoordClient) FetchFileResources(ctx context.Context, in *FetchFileR
 // All implementations should embed UnimplementedRootCoordServer
 // for forward compatibility
 type RootCoordServer interface {
+	CreateMaterializedView(context.Context, *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error)
+	DropMaterializedView(context.Context, *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error)
 	GetComponentStates(context.Context, *milvuspb.GetComponentStatesRequest) (*milvuspb.ComponentStates, error)
 	GetTimeTickChannel(context.Context, *internalpb.GetTimeTickChannelRequest) (*milvuspb.StringResponse, error)
 	GetStatisticsChannel(context.Context, *internalpb.GetStatisticsChannelRequest) (*milvuspb.StringResponse, error)
@@ -1275,6 +1299,12 @@ type RootCoordServer interface {
 type UnimplementedRootCoordServer struct {
 }
 
+func (UnimplementedRootCoordServer) CreateMaterializedView(context.Context, *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateMaterializedView not implemented")
+}
+func (UnimplementedRootCoordServer) DropMaterializedView(context.Context, *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DropMaterializedView not implemented")
+}
 func (UnimplementedRootCoordServer) GetComponentStates(context.Context, *milvuspb.GetComponentStatesRequest) (*milvuspb.ComponentStates, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetComponentStates not implemented")
 }
@@ -1552,6 +1582,42 @@ type UnsafeRootCoordServer interface {
 
 func RegisterRootCoordServer(s grpc.ServiceRegistrar, srv RootCoordServer) {
 	s.RegisterService(&RootCoord_ServiceDesc, srv)
+}
+
+func _RootCoord_CreateMaterializedView_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(milvuspb.CreateMaterializedViewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RootCoordServer).CreateMaterializedView(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RootCoord_CreateMaterializedView_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RootCoordServer).CreateMaterializedView(ctx, req.(*milvuspb.CreateMaterializedViewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RootCoord_DropMaterializedView_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(milvuspb.DropMaterializedViewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RootCoordServer).DropMaterializedView(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RootCoord_DropMaterializedView_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RootCoordServer).DropMaterializedView(ctx, req.(*milvuspb.DropMaterializedViewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _RootCoord_GetComponentStates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -3163,6 +3229,14 @@ var RootCoord_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "milvus.proto.rootcoord.RootCoord",
 	HandlerType: (*RootCoordServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "CreateMaterializedView",
+			Handler:    _RootCoord_CreateMaterializedView_Handler,
+		},
+		{
+			MethodName: "DropMaterializedView",
+			Handler:    _RootCoord_DropMaterializedView_Handler,
+		},
 		{
 			MethodName: "GetComponentStates",
 			Handler:    _RootCoord_GetComponentStates_Handler,

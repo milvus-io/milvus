@@ -216,6 +216,7 @@ func (node *CachedProxyServiceProvider) DescribeCollection(ctx context.Context,
 		resp.DbName = c.DBName
 	}
 	resp.DbId = c.DBID
+	resp.IsMaterializedView = c.Schema.IsMaterializedView
 	resp.CollectionID = c.CollID
 	resp.UpdateTimestamp = c.UpdateTimestamp
 	resp.UpdateTimestampStr = strconv.FormatUint(c.UpdateTimestamp, 10)

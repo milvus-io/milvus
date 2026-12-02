@@ -104,7 +104,7 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 	}
 	properties := updateMaxFieldIDProperty(coll.Properties, maxAssignedFieldIDFromSchema(schema))
 	schema.Properties = properties
-	if err := validateSchemaEvolution(coll, schema); err != nil {
+	if err := c.validateMaterializedSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 	if err := typeutil.ValidateExternalCollectionResolvedSchema(schema); err != nil {

@@ -2,7 +2,6 @@ package materializedview
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -14,9 +13,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	mv "github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -30,8 +26,7 @@ type WriteSuite struct{ integration.MiniClusterSuite }
 
 func TestMaterializedViewWrites(t *testing.T) { suite.Run(t, new(WriteSuite)) }
 
-// DDL enters at the WAL boundary of the write workstream. User inserts go
-// through Proxy; assertions read the actual DataCoord output after target Flush.
+// Public DDL and user writes go through Proxy. Check the durable DataCoord output after target Flush.
 func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -54,8 +49,6 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		s.Require().NoError(merr.CheckRPCCall(result, err))
 	}
 	write(100, 1) // A matching row before the create boundary.
-	ids, err := c.MixCoordClient.AllocID(ctx, &rootcoordpb.AllocIDRequest{Count: 4})
-	s.Require().NoError(merr.CheckRPCCall(ids, err))
 	channel := func(targetID int64) string {
 		p, _, n, err := funcutil.ParseVChannel(vc)
 		s.Require().NoError(err)
@@ -87,17 +80,30 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		s.Require().NoError(err)
 		return result
 	}
+	var ids []int64
+	partitions := make(map[int64]int64)
+	targetNames := []string{name + "A", name + "B"}
 	for i, expr := range []string{"score >= 5", "score < 0"} {
-		id := ids.ID + int64(i*2)
-		partition := id + 1
-		target := proto.CloneOf(desc.Schema)
-		target.Fields = slices.DeleteFunc(target.Fields, func(f *schemapb.FieldSchema) bool { return f.Name == "score" })
-		target.Name = name + string(rune('A'+i))
-		info := &etcdpb.MaterializedViewInfo{Schema: target, QueryDefinition: &mv.QueryDefinition{Filter: expr, OutputFields: []string{integration.Int64Field, integration.FloatVecField}}, Meta: &etcdpb.MaterializedViewMeta{MaterializedViewId: id, MaterializedViewName: target.Name, DbId: desc.DbId, Partitions: []*etcdpb.PartitionInfo{{PartitionID: partition, PartitionName: "_default"}}, SourceBinding: &mv.SourceBinding{SourceCollectionId: desc.CollectionID, SourceFieldIds: map[string]int64{}}, Partitioning: &mv.MaterializedViewPartitioning{Strategy: &mv.MaterializedViewPartitioning_InheritSource{InheritSource: &mv.InheritedPartitions{Pairs: []*mv.InheritedPartitionPair{{SourcePartitionId: parts.PartitionIDs[0], TargetPartitionId: partition}}}}}}}
-		for _, f := range desc.Schema.Fields {
-			info.Meta.SourceBinding.SourceFieldIds[f.Name] = f.FieldID
-		}
-		appendWAL(message.NewCreateMaterializedViewMessageBuilderV1().WithVChannel(vc).WithHeader(&message.CreateMaterializedViewMessageHeader{DbId: desc.DbId, MaterializedViewId: id}).WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info}).MustBuildMutable())
+		req := &milvuspb.CreateMaterializedViewRequest{MaterializedViewName: targetNames[i], Query: &milvuspb.MaterializedViewQuery{
+			CollectionName: name, Filter: expr, OutputFields: []string{integration.Int64Field, integration.FloatVecField},
+		}}
+		created, err := c.MilvusClient.CreateMaterializedView(ctx, req)
+		s.Require().NoError(merr.CheckRPCCall(created, err))
+		id := created.MaterializedViewId
+		again, err := c.MilvusClient.CreateMaterializedView(ctx, req)
+		s.Require().NoError(merr.CheckRPCCall(again, err))
+		s.Equal(id, again.MaterializedViewId)
+		target, err := c.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: targetNames[i]})
+		s.Require().NoError(merr.CheckRPCCall(target, err))
+		s.True(target.IsMaterializedView)
+		s.Equal(id, target.CollectionID)
+		s.Equal([]string{channel(id)}, target.VirtualChannelNames)
+		targetParts, err := c.MilvusClient.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{CollectionName: targetNames[i]})
+		s.Require().NoError(merr.CheckRPCCall(targetParts, err))
+		s.Require().Len(targetParts.PartitionIDs, 1)
+		partitions[id] = targetParts.PartitionIDs[0]
+		s.NotEqual(parts.PartitionIDs[0], partitions[id])
+		ids = append(ids, id)
 	}
 	flush := func(id int64) {
 		result := appendWAL(message.NewManualFlushMessageBuilderV2().WithVChannel(channel(id)).WithHeader(&message.ManualFlushMessageHeader{CollectionId: id}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable())
@@ -112,22 +118,23 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 			return proto.Unmarshal(r.Kvs[0].Value, &meta) == nil && meta.GetMaterializedView().GetSourceCollectionId() == desc.CollectionID && meta.TransformMaterializedTimeTick >= result.TimeTick
 		}, time.Minute, 200*time.Millisecond)
 	}
+	mixCoord := c.MixCoordClient
 	assertRows := func(id int64, n int64) {
 		s.Require().Eventually(func() bool {
-			fs, err := c.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: id, PartitionID: id + 1})
+			fs, err := mixCoord.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: id, PartitionID: partitions[id]})
 			if merr.CheckRPCCall(fs, err) != nil {
 				return false
 			}
 			if len(fs.Segments) == 0 {
 				return n == 0
 			}
-			si, err := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: fs.Segments})
+			si, err := mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: fs.Segments})
 			if merr.CheckRPCCall(si, err) != nil {
 				return false
 			}
 			var count int64
 			for _, seg := range si.Infos {
-				if seg.InsertChannel != channel(id) || seg.PartitionID != id+1 {
+				if seg.InsertChannel != channel(id) || seg.PartitionID != partitions[id] {
 					return false
 				}
 				if seg.GetLevel() != datapb.SegmentLevel_L0 {
@@ -137,18 +144,27 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 			return count == n
 		}, time.Minute, 200*time.Millisecond)
 	}
+	// Reissue public DDL after rebuilding the name and dependency indexes from the catalog.
+	c.DefaultMixCoord().Stop()
+	mixCoord = c.AddMixCoord().MustGetClient(ctx)
+	recovered, err := c.MilvusClient.CreateMaterializedView(ctx, &milvuspb.CreateMaterializedViewRequest{
+		MaterializedViewName: targetNames[0],
+		Query:                &milvuspb.MaterializedViewQuery{CollectionName: name, Filter: "score >= 5", OutputFields: []string{integration.Int64Field, integration.FloatVecField}},
+	})
+	s.Require().NoError(merr.CheckRPCCall(recovered, err))
+	s.Equal(ids[0], recovered.MaterializedViewId)
 	write(0, 10)
-	flush(ids.ID)
-	flush(ids.ID + 2)
-	assertRows(ids.ID, 5)
+	flush(ids[0])
+	flush(ids[1])
+	assertRows(ids[0], 5)
 	for _, sn := range c.GetAllStreamingNodes() {
 		sn.Stop()
 	}
 	c.AddStreamingNode()
 	write(10, 2)
-	flush(ids.ID)
-	assertRows(ids.ID, 7)
-	assertRows(ids.ID+2, 0)
+	flush(ids[0])
+	assertRows(ids[0], 7)
+	assertRows(ids[1], 0)
 
 	// Exercise all four membership transitions on existing source keys.
 	for _, change := range []struct{ key, score int64 }{{10, 9}, {11, 2}, {1, 6}, {2, 1}} {
@@ -163,20 +179,20 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 	}
 	deleted, err := c.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: integration.Int64Field + " in [11]"})
 	s.Require().NoError(merr.CheckRPCCall(deleted, err))
-	flush(ids.ID)
-	assertRows(ids.ID, 9)
+	flush(ids[0])
+	assertRows(ids[0], 9)
 	s.Require().Eventually(func() bool {
-		fs, err := c.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: ids.ID, PartitionID: -1})
+		fs, err := mixCoord.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: ids[0], PartitionID: -1})
 		if merr.CheckRPCCall(fs, err) != nil || len(fs.Segments) == 0 {
 			return false
 		}
-		si, err := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: fs.Segments})
+		si, err := mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: fs.Segments})
 		if merr.CheckRPCCall(si, err) != nil {
 			return false
 		}
 		var rows int64
 		for _, seg := range si.Infos {
-			if seg.GetLevel() == datapb.SegmentLevel_L0 && seg.InsertChannel == channel(ids.ID) {
+			if seg.GetLevel() == datapb.SegmentLevel_L0 && seg.InsertChannel == channel(ids[0]) {
 				for _, f := range seg.Deltalogs {
 					for _, b := range f.Binlogs {
 						rows += b.EntriesNum
@@ -186,10 +202,16 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		}
 		return rows == 5
 	}, time.Minute, 200*time.Millisecond)
-	appendWAL(message.NewDropMaterializedViewMessageBuilderV1().WithVChannel(vc).
-		WithHeader(&message.DropMaterializedViewMessageHeader{MaterializedViewId: ids.ID, DbId: desc.DbId}).
-		WithBody(&message.DropMaterializedViewMessageBody{}).MustBuildMutable())
+	for range 2 {
+		dropped, err := c.MilvusClient.DropMaterializedView(ctx, &milvuspb.DropMaterializedViewRequest{MaterializedViewName: targetNames[0]})
+		s.Require().NoError(merr.CheckRPCCall(dropped, err))
+	}
 	write(20, 1)
-	flush(ids.ID + 2)
-	assertRows(ids.ID+2, 0)
+	flush(ids[1])
+	assertRows(ids[1], 0)
+	dropped, err := c.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: name})
+	s.Require().NoError(merr.CheckRPCCall(dropped, err))
+	exists, err := c.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: targetNames[1]})
+	s.Require().NoError(merr.CheckRPCCall(exists, err))
+	s.False(exists.Value)
 }

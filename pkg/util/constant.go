@@ -92,6 +92,7 @@ var (
 
 	ObjectPrivileges = map[string][]string{
 		commonpb.ObjectType_Collection.String(): {
+			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeDropMaterializedView.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeLoad.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeRelease.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeCompaction.String()),
@@ -131,6 +132,7 @@ var (
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeListSnapshots.String()),
 		},
 		commonpb.ObjectType_Global.String(): {
+			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeCreateMaterializedView.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegePinSnapshotData.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeUnpinSnapshotData.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot.String()),
@@ -378,6 +380,7 @@ var (
 
 	CollectionAdminPrivileges = append(CollectionReadWritePrivileges,
 		ConvertPrivileges([]string{
+			commonpb.ObjectPrivilege_PrivilegeDropMaterializedView.String(),
 			commonpb.ObjectPrivilege_PrivilegeCreateAlias.String(),
 			commonpb.ObjectPrivilege_PrivilegeDropAlias.String(),
 			commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String(),
@@ -397,6 +400,7 @@ var (
 
 	DatabaseAdminPrivileges = append(DatabaseReadWritePrivileges,
 		ConvertPrivileges([]string{
+			commonpb.ObjectPrivilege_PrivilegeCreateMaterializedView.String(),
 			commonpb.ObjectPrivilege_PrivilegeCreateCollection.String(),
 			commonpb.ObjectPrivilege_PrivilegeDropCollection.String(),
 			// RenameCollection is a database-admin privilege: a same-db rename is
