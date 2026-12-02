@@ -108,11 +108,21 @@ configuration locks are released. Task submission does not read configuration.
 queryNode:
   segcore:
     load:
+      useSequenceQueue: true
       schedulingWeights: "32,8,1"
 ```
 
-This setting is not exported in the generated default YAML; add it manually
+These settings are not exported in the generated default YAML; add them manually
 when overriding the defaults.
+
+`useSequenceQueue` defaults to true and is read at startup before pool creation.
+False selects Folly's default two-priority queue for ASYNC_LOAD and LocalFileIOPool,
+and its default FIFO queue for MIDDLE. Urgent and High share the high class in
+the two-priority queues; weights do not apply to default CPU queues. Sequence and
+priority metadata remain available to admission, whose policy is unchanged.
+This is a CPU queue implementation fallback, not a full FIFO admission mode.
+Existing pools never switch implementations; restart QueryNode or standalone
+to apply a change. Task submission and dequeue do not read this configuration.
 
 The three positive integers control the `URGENT`, `HIGH` and `LOW` classes in
 that order. Invalid values fall back to `32,8,1`. The CPU scheduler counts

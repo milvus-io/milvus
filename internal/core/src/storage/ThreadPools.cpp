@@ -241,7 +241,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     auto factory = std::make_shared<folly::NamedThreadFactory>(name);
     ExecutorPtr pool(
         priority == MIDDLE
-            ? storage::MakeLoadPriorityExecutor(threads, factory).release()
+            ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()
             : new folly::CPUThreadPoolExecutor(threads, factory),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));

@@ -4981,6 +4981,7 @@ type queryNodeConfig struct {
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
 	LoadFieldDataReadWindowSizeBytes ParamItem `refreshable:"true"`
+	LoadSequenceQueueEnabled         ParamItem `refreshable:"false"`
 	LoadSchedulingWeights            ParamItem `refreshable:"false"`
 
 	EnableWorkerSQCostMetrics ParamItem `refreshable:"true"`
@@ -6526,6 +6527,15 @@ user-task-polling:
 		},
 	}
 	p.LoadExecutorThreads.Init(base.mgr)
+
+	p.LoadSequenceQueueEnabled = ParamItem{
+		Key:          "queryNode.segcore.load.useSequenceQueue",
+		Version:      "3.0.1",
+		DefaultValue: "true",
+		Doc:          "Use weighted sequence CPU queues for ASYNC_LOAD, MIDDLE and LocalFileIOPool. False uses Folly default queues (two priorities for ASYNC_LOAD/LocalFileIOPool, FIFO for MIDDLE). Admission scheduling is unchanged. Restart required.",
+		Export:       false,
+	}
+	p.LoadSequenceQueueEnabled.Init(base.mgr)
 
 	p.LoadSchedulingWeights = ParamItem{
 		Key:          "queryNode.segcore.load.schedulingWeights",

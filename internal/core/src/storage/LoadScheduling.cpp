@@ -426,27 +426,54 @@ class LoadTaskQueue final
     folly::ThrottledLifoSem available_;
 };
 
-// Each pool owns an independent priority queue and group registry.
+// Each pool fixes its queue implementation at construction.
 class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
  public:
     PriorityThreadPoolExecutor(std::pair<size_t, size_t> threads,
                                std::array<size_t, 3> weights,
-                               std::shared_ptr<folly::ThreadFactory> factory)
-        : folly::CPUThreadPoolExecutor(threads,
-                                       std::make_unique<LoadTaskQueue>(weights),
-                                       std::move(factory)) {
+                               std::shared_ptr<folly::ThreadFactory> factory,
+                               bool use_sequence_queue,
+                               uint8_t default_num_priorities)
+        : folly::CPUThreadPoolExecutor(
+              threads,
+              MakeQueue(use_sequence_queue, weights, default_num_priorities),
+              std::move(factory)),
+          use_sequence_queue_(use_sequence_queue) {
     }
 
     void
     SetWeights(std::array<size_t, 3> weights) {
-        static_cast<LoadTaskQueue*>(getTaskQueue())->SetWeights(weights);
+        if (use_sequence_queue_) {
+            static_cast<LoadTaskQueue*>(getTaskQueue())->SetWeights(weights);
+        }
     }
 
     std::shared_ptr<LoadTaskGroup>
     GetGroup(int8_t priority, uint64_t sequence) {
-        return static_cast<LoadTaskQueue*>(getTaskQueue())
-            ->GetGroup(priority, sequence);
+        return use_sequence_queue_ ? static_cast<LoadTaskQueue*>(getTaskQueue())
+                                         ->GetGroup(priority, sequence)
+                                   : nullptr;
     }
+
+    bool
+    UsesSequenceQueue() const noexcept {
+        return use_sequence_queue_;
+    }
+
+ private:
+    static std::unique_ptr<folly::BlockingQueue<CPUTask>>
+    MakeQueue(bool use_sequence_queue,
+              std::array<size_t, 3> weights,
+              uint8_t default_num_priorities) {
+        if (use_sequence_queue) {
+            return std::make_unique<LoadTaskQueue>(weights);
+        }
+        return default_num_priorities == 1
+                   ? makeDefaultQueue()
+                   : makeDefaultPriorityQueue(default_num_priorities);
+    }
+
+    const bool use_sequence_queue_;
 };
 
 // Bind the destination queue; unrelated executors retain only metadata.
@@ -470,6 +497,7 @@ LoadExecutor::Create(folly::Executor::KeepAlive<> executor,
 // Serialize updates separately from snapshots: never hold snapshot_mutex while
 // acquiring a pool's owner lock, since lazy pool creation reads this snapshot.
 struct SchedulingState {
+    bool use_sequence_queue = true;
     std::mutex update_mutex;
     std::mutex snapshot_mutex;
     std::array<size_t, 3> weights{32, 8, 1};
@@ -497,17 +525,31 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
 
 }  // namespace
 
+void
+SetLoadSequenceQueueEnabled(bool enabled) {
+    auto& state = GetSchedulingState();
+    std::lock_guard lock(state.snapshot_mutex);
+    state.use_sequence_queue = enabled;
+}
+
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
-                         std::shared_ptr<folly::ThreadFactory> thread_factory) {
+                         std::shared_ptr<folly::ThreadFactory> thread_factory,
+                         uint8_t default_num_priorities) {
     auto& state = GetSchedulingState();
     std::array<size_t, 3> weights;
+    bool use_sequence_queue;
     {
         std::lock_guard lock(state.snapshot_mutex);
         weights = state.weights;
+        use_sequence_queue = state.use_sequence_queue;
     }
     return std::make_unique<PriorityThreadPoolExecutor>(
-        threads, weights, std::move(thread_factory));
+        threads,
+        weights,
+        std::move(thread_factory),
+        use_sequence_queue,
+        default_num_priorities);
 }
 
 void
@@ -559,10 +601,13 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
         executor = GetDefaultAsyncLoadExecutor();
     }
     auto priority = ExecutorPriority(load_priority);
-    // External executors may only have two classes: preserve the old HIGH mapping.
-    if (load_priority == LoadSchedulingPriority::High &&
-        dynamic_cast<PriorityThreadPoolExecutor*>(executor.get()) == nullptr) {
-        priority = folly::Executor::HI_PRI;
+    // Default/external queues retain the original two-class HIGH mapping.
+    if (load_priority == LoadSchedulingPriority::High) {
+        const auto* pool =
+            dynamic_cast<PriorityThreadPoolExecutor*>(executor.get());
+        if (!pool || !pool->UsesSequenceQueue()) {
+            priority = folly::Executor::HI_PRI;
+        }
     }
     return LoadExecutor::Create(
         std::move(executor), priority, sequence_id, load_priority);
