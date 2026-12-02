@@ -44,6 +44,9 @@ Explore is a separate layout: local temporary manifests live under
   consuming boundary.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+- Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
+  sparse filesystem unlinks its pathname on release; retained readers and
+  buffers keep the open descriptor/mapping alive until their own release.
 
 ## Ordinary import source overrides
 
@@ -83,6 +86,13 @@ Readers and cleanup use each artifact's persisted version.
 DataCoord keeps file names in memory for every catalog-backed build. It can
 release them when the build is published to the segment manifest. Rollback
 restores the names to memory when it restores the catalog row.
+
+Index encryption state describes the completed artifact. Catalog records and
+segment summaries store its tri-state enum; manifest index properties store
+`milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown
+values retain conservative admission estimates. Copy/restore and metadata
+migration preserve this fact without inspecting file contents.
+
 Resolving v2 index files requires the owning segment's manifest base; load and
 snapshot consumers report missing or invalid metadata instead of guessing the
 canonical base. `SegmentInfo.ManifestPath` is the sole source of the published
