@@ -206,6 +206,28 @@ Projection tests must prove ordinary column values are not decoded. Encoding tes
 
 ### Recovery and admission failure boundaries
 
+Insert batch dispatch reads only assignment headers, row counts, byte counts
+and the outer TimeTick. It does not decode row selections before checking
+whether the segment is tracked. Persistence and query consumers select the
+target segment before decoding, and carry their caller context through row
+selection and materialization. L0 admission uses the observation context and
+does not mark cancellation as corruption or completed coverage.
+
+Unfinished replicated Insert V2/Upsert bodies are retained without decrypting
+them during idempotency-interceptor construction. Only a keyed replicated
+Commit reconstructs their retry results, using its append context and requiring
+a complete result. A keyless Commit does not decode them and releases them
+after successful append. Existing rollback, transaction cleanup and topology
+change cleanup also release deferred bodies. Permanent result errors retain
+the existing replicated-write behavior: do not record a partial retry result,
+and log why it was unavailable. Cancellation returns before Commit append.
+
+At write admission, permanent row-write decode/result errors carry a terminal
+streaming status so ResumableProducer does not resend the same invalid bytes.
+Transient cipher failures retain their existing context-bound retry behavior;
+cipher/plugin and result-contract failures use `Unrecoverable`, while malformed
+row-write protocol data uses `InvalidArgument`.
+
 L0 WAL materialization reads transform entries with the task context. Decode or
 decryption failure poisons the task and its pending handles without advancing the
 checkpoint. Caller cancellation leaves those handles with the owner for shutdown

@@ -247,7 +247,7 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
-	if err := m.l0Materializer.ObserveMessage(retained); err != nil {
+	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {
 		return true, merr.Wrap(err, "admit L0 materialization")
 	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())

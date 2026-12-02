@@ -32,20 +32,42 @@ type InsertBatch struct {
 
 func BuildInsertBatches(raw message.ImmutableMessage) (map[int64]InsertBatch, error) {
 	batches := make(map[int64]InsertBatch)
-	err := forEachSegmentInsertMessage(raw, 0, func(insert segmentInsertMessage) error {
-		segmentID := insert.Assignment.GetSegmentAssignment().GetSegmentId()
-		batch := batches[segmentID]
-		batch.timeTick = insert.TimeTick
-		batch.assignments = append(batch.assignments, insert.Assignment)
-		batch.rows += insert.Assignment.GetRows()
-		batch.binarySize += insert.Assignment.GetBinarySize()
-		batches[segmentID] = batch
+	// Assignment metadata is sufficient here. Row decoding belongs to the
+	// persistence consumer, after the target segment has been selected.
+	visit := func(inner message.ImmutableMessage) error {
+		_, assignments, ok := messageutil.AsInsertRowsReader(inner)
+		if !ok {
+			return nil
+		}
+		for _, assignment := range assignments {
+			segmentID := assignment.GetSegmentAssignment().GetSegmentId()
+			batch := batches[segmentID]
+			batch.timeTick = raw.TimeTick()
+			batch.assignments = append(batch.assignments, assignment)
+			batch.rows += assignment.GetRows()
+			batch.binarySize += assignment.GetBinarySize()
+			batches[segmentID] = batch
+		}
 		return nil
-	})
+	}
+	if raw == nil {
+		return nil, merr.WrapErrServiceInternalMsg("nil insert WAL message")
+	}
+	var err error
+	if raw.MessageType() == message.MessageTypeTxn {
+		txn := message.AsImmutableTxnMessage(raw)
+		if txn == nil {
+			return nil, merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+		}
+		err = txn.RangeOver(visit)
+	} else {
+		err = visit(raw)
+	}
 	return batches, err
 }
 
 func forEachSegmentInsertMessage(
+	ctx context.Context,
 	raw message.ImmutableMessage,
 	segmentID int64,
 	visit func(segmentInsertMessage) error,
@@ -56,6 +78,7 @@ func forEachSegmentInsertMessage(
 	switch raw.MessageType() {
 	case message.MessageTypeInsert, message.MessageTypeUpsert:
 		return forEachSegmentInsertMessageFromInsert(
+			ctx,
 			raw,
 			segmentID,
 			raw.TimeTick(),
@@ -68,6 +91,7 @@ func forEachSegmentInsertMessage(
 		}
 		return txn.RangeOver(func(inner message.ImmutableMessage) error {
 			return forEachSegmentInsertMessageFromInsert(
+				ctx,
 				inner,
 				segmentID,
 				raw.TimeTick(),
@@ -80,6 +104,7 @@ func forEachSegmentInsertMessage(
 }
 
 func forEachSegmentInsertMessageFromInsert(
+	ctx context.Context,
 	raw message.ImmutableMessage,
 	segmentID int64,
 	timeTick uint64,
@@ -89,7 +114,19 @@ func forEachSegmentInsertMessageFromInsert(
 	if !ok {
 		return nil
 	}
-	selections, err := messageutil.InsertSelections(context.Background(), raw)
+	if segmentID != 0 {
+		found := false
+		for _, assignment := range assignments {
+			if assignment.GetSegmentAssignment().GetSegmentId() == segmentID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	selections, err := messageutil.InsertSelections(ctx, raw)
 	if err != nil {
 		return err
 	}

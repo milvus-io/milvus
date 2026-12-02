@@ -60,15 +60,21 @@ func TestTxnInsertResultBuffersDropsEmptyVChannel(t *testing.T) {
 // answer a later retry with missing primary keys.
 func TestTxnInsertResultBuffersBuildIfCompleteRequiresEveryBody(t *testing.T) {
 	buffers := NewTxnInsertResultBuffers(nil, nil)
+	build := func(msg message.MutableMessage, count uint64) *messagespb.IdempotentInsertResult {
+		t.Helper()
+		result, err := buffers.BuildIfComplete(t.Context(), msg, count)
+		require.NoError(t, err)
+		return result
+	}
 	msg := newTestTxnMessage(t, "v1", 1)
 	buffers.Add(msg, intIDsResult([]uint32{0}, 100), 0)
 
-	require.Nil(t, buffers.BuildIfComplete(msg, 2), "one of two bodies is buffered")
-	require.Nil(t, buffers.BuildIfComplete(msg, 0), "an unknown body count cannot prove completeness")
-	require.Nil(t, buffers.BuildIfComplete(newTestTxnMessage(t, "v1", 2), 1), "nothing is buffered for this txn")
+	require.Nil(t, build(msg, 2), "one of two bodies is buffered")
+	require.Nil(t, build(msg, 0), "an unknown body count cannot prove completeness")
+	require.Nil(t, build(newTestTxnMessage(t, "v1", 2), 1), "nothing is buffered for this txn")
 
 	buffers.Add(msg, intIDsResult([]uint32{1}, 101), 0)
-	merged := buffers.BuildIfComplete(msg, 2)
+	merged := build(msg, 2)
 	require.NotNil(t, merged)
 	require.ElementsMatch(t, []int64{100, 101}, merged.GetIds().GetIntId().GetData())
 }
@@ -146,12 +152,16 @@ func TestTxnInsertResultBuffersReplicatedBodySurvivesAheadMVCC(t *testing.T) {
 
 	restored := replicatedTestTxnBody(t, "v1", 7).WithTimeTick(tsoutil.ComposeTS(0, 11))
 	buffers.Restore(restored.IntoImmutableMessage(walimplstest.NewTestMessageID(11)), intIDsResult([]uint32{0}, 100))
-	require.NotNil(t, buffers.BuildIfComplete(restored, 1),
+	restoredResult, err := buffers.BuildIfComplete(t.Context(), restored, 1)
+	require.NoError(t, err)
+	require.NotNil(t, restoredResult,
 		"a restored replicated body must not expire just because the recovery MVCC is ahead")
 
 	added := replicatedTestTxnBody(t, "v1", 8).WithTimeTick(tsoutil.ComposeTS(0, 11))
 	buffers.Add(added, intIDsResult([]uint32{0}, 200), tsoutil.ComposeTS(0, 11))
-	require.NotNil(t, buffers.BuildIfComplete(added, 1),
+	addedResult, err := buffers.BuildIfComplete(t.Context(), added, 1)
+	require.NoError(t, err)
+	require.NotNil(t, addedResult,
 		"a replicated body buffered live must also ignore a MVCC that moved ahead")
 }
 

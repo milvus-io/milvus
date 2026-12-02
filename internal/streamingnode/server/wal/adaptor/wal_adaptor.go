@@ -193,6 +193,10 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 
 	// Setup the term of wal.
 	msg = msg.WithWALTerm(w.Channel().Term)
+	if err := w.validateRecordProperties(msg); err != nil {
+		return nil, err
+	}
+	ctx = interceptors.WithRecordPropertiesCheck(ctx, w.validateRecordProperties)
 	ctx = redo.WithCallerContext(ctx)
 
 	// we need to promise the state of wal kept consistent with the memory state of streamingnode.
@@ -290,7 +294,10 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		return w.appendOne(ctx, msg)
 	}
 
-	chunkPayloadSize := w.chunkPayloadSize()
+	chunkPayloadSize, err := w.recordPayloadBudget(msg)
+	if err != nil {
+		return nil, err
+	}
 	if chunkPayloadSize <= 0 || len(msg.IntoMessageProto().GetPayload()) <= chunkPayloadSize {
 		return w.appendOne(ctx, msg)
 	}
@@ -328,8 +335,9 @@ const chunkPayloadSizeRefresh = time.Second
 
 // chunkPayloadSize reports the payload-size budget per WAL record: the active
 // backend's enforced limit, or Woodpecker's configured Milvus chunk threshold,
-// minus reserve headroom for properties, cipher metadata, and the backend
-// envelope. A zero value disables chunking because no limit/threshold is
+// minus reserve headroom for framing and bounded metadata added during append.
+// recordPayloadBudget separately charges the actual properties. A zero value
+// disables chunking because no limit/threshold is
 // configured (RocksMQ or an unrecognized WAL); bounded WAL configuration is
 // normalized to at least 256 KiB before reaching this path.
 //

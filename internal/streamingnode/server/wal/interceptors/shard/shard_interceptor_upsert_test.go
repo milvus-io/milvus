@@ -122,8 +122,8 @@ func TestMalformedUpsertContractIsTerminal(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-	require.True(t, status.AsStreamingError(insertOrUpsertBodyDecodeError(message.ErrMalformedBody)).IsUnrecoverable())
-	require.ErrorIs(t, insertOrUpsertBodyDecodeError(context.DeadlineExceeded), context.DeadlineExceeded)
+	require.True(t, status.AsStreamingError(insertOrUpsertBodyDecodeError(t.Context(), message.ErrMalformedBody)).IsUnrecoverable())
+	require.ErrorIs(t, insertOrUpsertBodyDecodeError(t.Context(), context.DeadlineExceeded), context.DeadlineExceeded)
 }
 
 func TestUpsertRejectsNamespaceCollectionBeforeAssignment(t *testing.T) {
@@ -208,6 +208,6 @@ func TestInsertOrUpsertColumnDecodeFailurePrecedesAccounting(t *testing.T) {
 		return nil, nil
 	})
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-	require.ErrorContains(t, err, "malformed row-write body")
+	require.ErrorContains(t, err, "invalid column encoding")
 	require.Zero(t, manager.deleteRows)
 }

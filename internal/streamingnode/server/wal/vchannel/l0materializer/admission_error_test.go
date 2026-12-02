@@ -82,7 +82,7 @@ func TestWALMaterializerAdmissionErrorDrainsQueuedHandles(t *testing.T) {
 			patch := mockey.Mock(message.ReadInsertOrUpsertProjection).To(func(context.Context, message.BasicMessage) (*message.InsertOrUpsertProjection, error) {
 				return nil, injected
 			}).Build()
-			err := m.ObserveMessage(retained)
+			err := m.ObserveMessage(context.Background(), retained)
 			patch.UnPatch()
 			require.ErrorIs(t, err, injected)
 			require.True(t, retained.IsPoisoned(), "caller still owns the dispatch handle")
@@ -107,7 +107,7 @@ func TestWALMaterializerAdmissionErrorDrainsQueuedHandles(t *testing.T) {
 			}
 			later := tracker.Track(walUpsert(140))
 			dispatch := later.Clone()
-			require.ErrorIs(t, m.ObserveMessage(dispatch), injected)
+			require.ErrorIs(t, m.ObserveMessage(context.Background(), dispatch), injected)
 			dispatch.Release()
 			later.Release()
 			require.True(t, finalized[140])
@@ -144,7 +144,7 @@ func TestWALMaterializerAdmissionErrorWhileCompletionWaits(t *testing.T) {
 	defer patch.UnPatch()
 	owner := tracker.Track(walUpsert(120))
 	dispatch := owner.Clone()
-	require.ErrorIs(t, m.ObserveMessage(dispatch), injected)
+	require.ErrorIs(t, m.ObserveMessage(context.Background(), dispatch), injected)
 	dispatch.Release()
 	owner.Release()
 	require.Empty(t, m.pending)
@@ -200,4 +200,38 @@ func TestWALMaterializerExecutionCancellationRetainsHandles(t *testing.T) {
 	patch.UnPatch()
 	require.NoError(t, (*tasks)[0].Execute(t.Context()))
 	require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
+}
+
+func TestWALMaterializerAdmissionCancellationPreservesPending(t *testing.T) {
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	walObserve(m, tracker, walUpsert(100))
+	previousBytes := m.pendingBytes
+	owner := tracker.Track(walUpsert(110))
+	retained := owner.Clone()
+	defer owner.Release()
+	defer retained.Release()
+	ctx, cancel := context.WithCancel(t.Context())
+	patch := mockey.Mock(message.ReadInsertOrUpsertProjection).To(func(got context.Context, _ message.BasicMessage) (*message.InsertOrUpsertProjection, error) {
+		require.Same(t, ctx, got)
+		cancel()
+		<-got.Done()
+		return nil, got.Err()
+	}).Build()
+	err := m.ObserveMessage(ctx, retained)
+	patch.UnPatch()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, m.terminalErr)
+	require.EqualValues(t, 100, m.observed)
+	require.Equal(t, previousBytes, m.pendingBytes)
+	require.Len(t, m.pending, 1)
+	require.False(t, retained.IsPoisoned())
+	require.False(t, m.pending[0].IsPoisoned())
+	// The same message can be observed by a live context; cancellation was not
+	// recorded as coverage or a permanent payload failure.
+	require.NoError(t, m.ObserveMessage(t.Context(), retained))
+	require.EqualValues(t, 110, m.observed)
+	m.RequestPersistThrough(110)
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
 }

@@ -127,7 +127,7 @@ func TestManagerQueuedMessageDoesNotRetainAck(t *testing.T) {
 
 			// Payload decoding and txn commit timestamps remain valid after Ack.
 			count := 0
-			require.NoError(t, walview.ForEachSegmentInsertMessage(queued, 1, func(selected walview.SegmentInsertMessage) error {
+			require.NoError(t, walview.ForEachSegmentInsertMessage(t.Context(), queued, 1, func(selected walview.SegmentInsertMessage) error {
 				count++
 				require.Equal(t, raw.TimeTick(), selected.TimeTick)
 				body, err := selected.RowsReader.ReadRows(context.Background(), nil, selected.Rows)

@@ -306,6 +306,12 @@ func TestTopologyChangeReclaimsReplicatedTxnBuffers(t *testing.T) {
 	txn := message.TxnContext{TxnID: 8, Keepalive: 10}
 	body := newReplicatedTxnBody(t, txn, 100, 0)
 	commit := newKeyedCommit(txn, 1)
+	build := func() *messagespb.IdempotentInsertResult {
+		t.Helper()
+		result, err := impl.txnInsertResultBuffers.BuildIfComplete(t.Context(), commit, 1)
+		require.NoError(t, err)
+		return result
+	}
 	ok := func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return newTestMessageID(1), nil
 	}
@@ -318,16 +324,16 @@ func TestTopologyChangeReclaimsReplicatedTxnBuffers(t *testing.T) {
 	}
 	_, err = impl.DoAppend(t.Context(), alter(true), ok)
 	require.NoError(t, err)
-	require.NotNil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.NotNil(t, build())
 	_, err = impl.DoAppend(t.Context(), alter(false), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return nil, context.Canceled
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, impl.topologyGeneration)
-	require.NotNil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.NotNil(t, build())
 	_, err = impl.DoAppend(t.Context(), alter(false), ok)
 	require.NoError(t, err)
-	require.Nil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.Nil(t, build())
 	require.EqualValues(t, 1, impl.topologyGeneration)
 }
 

@@ -66,10 +66,9 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
-	// The smallest budget a valid configuration can express: keep the WAL
-	// message-size limit at its supported minimum and reserve all but one byte.
+	// Leave room for properties as well as the chunk payload.
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
-	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-1)))
+	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-1024)))
 	t.Cleanup(func() {
 		assert.NoError(t, params.Reset(reserveSizeKey))
 		assert.NoError(t, params.Reset(maxMessageSizeKey))
@@ -103,7 +102,7 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 		writeMetrics:     writeMetrics,
 	}
 
-	msg := message.CreateTestEmptyInsertMesage(1, nil).
+	msg := newOversizedTestInsertMessage(t, 1024).
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), 1)

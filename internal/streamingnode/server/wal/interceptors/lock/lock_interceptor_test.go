@@ -463,3 +463,25 @@ func TestTopologyChangeAbortAfterAppend(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordPropertiesRecheckedUnderWALLock(t *testing.T) {
+	expected := errors.New("properties exceed the new backend budget")
+	interceptor := newRowLockTestInterceptor(testRowLock(func(context.Context, message.MutableMessage) (context.Context, func(), error) {
+		t.Fatal("budget rejection must precede row locks and CAS state")
+		return nil, nil, nil
+	}))
+	checked := false
+	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func(message.MutableMessage) error {
+		checked = true
+		require.False(t, interceptor.glock.TryLock(), "the backend cannot switch during validation")
+		return expected
+	})
+	_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("rejected properties reached append")
+		return nil, nil
+	})
+	require.True(t, checked)
+	require.ErrorIs(t, err, expected)
+	require.True(t, interceptor.glock.TryLock())
+	interceptor.glock.Unlock()
+}

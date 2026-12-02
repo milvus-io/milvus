@@ -598,7 +598,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
-		return nil, insertOrUpsertBodyDecodeError(err)
+		return nil, insertOrUpsertBodyDecodeError(ctx, err)
 	}
 	err = message.ValidateInsertOrUpsert(header, body, primary)
 	if err != nil {
@@ -633,7 +633,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if len(header.GetPartitions()) == 1 && !materialized {
 		size, exact, err := body.SinglePartitionBinarySize(primary)
 		if err != nil {
-			return nil, insertOrUpsertBodyDecodeError(err)
+			return nil, insertOrUpsertBodyDecodeError(ctx, err)
 		}
 		if exact {
 			sizes = []uint64{size}
@@ -642,7 +642,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if sizes == nil {
 		content, err := mutable.readRows(ctx)
 		if err != nil {
-			return nil, insertOrUpsertBodyDecodeError(err)
+			return nil, insertOrUpsertBodyDecodeError(ctx, err)
 		}
 		// Visit rows in source order so nullable-vector positions advance once
 		// across all partitions. Use columns after function materialization.
@@ -713,9 +713,6 @@ func insertOrUpsertSizingError(err error) error {
 	return errors.Join(status.NewUnrecoverableError("invalid row-write sizing data"), err)
 }
 
-func insertOrUpsertBodyDecodeError(err error) error {
-	if errors.Is(err, message.ErrMalformedBody) {
-		return status.NewUnrecoverableError("malformed row-write body: %v", err)
-	}
-	return err
+func insertOrUpsertBodyDecodeError(ctx context.Context, err error) error {
+	return status.RowWriteDecodeError(ctx, err)
 }

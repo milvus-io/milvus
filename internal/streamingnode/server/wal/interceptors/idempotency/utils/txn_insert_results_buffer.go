@@ -1,13 +1,82 @@
 package utils
 
 import (
+	"context"
 	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+// RestoreDeferred retains the already recovered body without decrypting it.
+// Only a keyed replicated Commit needs its result. The normal transaction
+// cleanup also releases these bodies on rollback, abort, expiry or role change.
+func (bs *TxnInsertResultBuffers) RestoreDeferred(body message.ImmutableMessage) {
+	txnCtx := body.TxnContext()
+	if txnCtx == nil {
+		return
+	}
+	vc := body.VChannel()
+	current, hasCurrent := bs.vchannelTimeTick(vc)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if bs.builders[vc] == nil {
+		bs.builders[vc] = make(map[message.TxnID]*txnInsertResultBuilder)
+	}
+	b := bs.builders[vc][txnCtx.TxnID]
+	if b == nil {
+		b = &txnInsertResultBuilder{}
+		bs.builders[vc][txnCtx.TxnID] = b
+	}
+	b.recoveredBodies = append(b.recoveredBodies, body)
+	b.keepalive(txnExpiredTimeTick(bufferTxnContext(txnCtx, true), body.TimeTick()))
+	bs.clearExpiredLocked(vc, current, hasCurrent)
+}
+
+// BuildIfComplete decodes recovered bodies outside the buffer mutex.
+// The replicated append lock serializes Commit with other replicated writes.
+func (bs *TxnInsertResultBuffers) BuildIfComplete(ctx context.Context, msg message.MutableMessage, bodyCnt uint64) (*messagespb.IdempotentInsertResult, error) {
+	key, ok := keyOfTxnMessage(msg)
+	if !ok || bodyCnt == 0 {
+		return nil, nil
+	}
+	current, hasCurrent := bs.vchannelTimeTick(key.vchannel)
+	bs.mu.Lock()
+	bs.clearExpiredLocked(key.vchannel, current, hasCurrent)
+	b := bs.builders[key.vchannel][key.txnID]
+	if b == nil || uint64(len(b.insertResults)+len(b.recoveredBodies)) != bodyCnt {
+		bs.mu.Unlock()
+		return nil, nil
+	}
+	snapshot := *b
+	snapshot.insertResults = append([]*messagespb.IdempotentInsertResult(nil), b.insertResults...)
+	bs.mu.Unlock()
+	for _, body := range snapshot.recoveredBodies {
+		result, err := message.BuildInsertOrUpsertResult(ctx, body)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
+			return nil, nil
+		}
+		header, err := message.ReadInsertOrUpsertHeader(body)
+		if err != nil {
+			return nil, err
+		}
+		var rows uint64
+		for _, partition := range header.GetPartitions() {
+			rows += partition.GetRows()
+		}
+		if rows > 0 && uint64(len(result.GetRowOffsets())) != rows {
+			return nil, merr.WrapErrServiceInternalMsg("recovered row mapping does not cover assigned rows")
+		}
+		snapshot.insertResults = append(snapshot.insertResults, result)
+	}
+	return snapshot.build(), nil
+}
 
 // CurrentTimeTickProvider returns the current MVCC timetick of a vchannel.
 // This retained write target can stay unchanged while the vchannel is idle; it
@@ -130,30 +199,6 @@ func (bs *TxnInsertResultBuffers) Build(msg message.MutableMessage) *messagespb.
 	bs.clearExpiredLocked(key.vchannel, currentTimeTick, hasCurrentTimeTick)
 	builder := bs.builders[key.vchannel][key.txnID]
 	if builder == nil {
-		return nil
-	}
-	return builder.build()
-}
-
-// BuildIfComplete merges buffered insert results for a txn commit message, but
-// only when every body of the transaction contributed one: the number of
-// buffered results must equal bodyCnt, the body count the commit carries. It
-// returns nil when bodyCnt is 0 (unknown) or when results are missing, for
-// example after a restart emptied the buffer while the transaction itself
-// survived. A caller that records the result must not record a partial one,
-// which would answer a later retry with missing primary keys.
-func (bs *TxnInsertResultBuffers) BuildIfComplete(msg message.MutableMessage, bodyCnt uint64) *messagespb.IdempotentInsertResult {
-	key, hasTxnKey := keyOfTxnMessage(msg)
-	if !hasTxnKey || bodyCnt == 0 {
-		return nil
-	}
-	currentTimeTick, hasCurrentTimeTick := bs.vchannelTimeTick(key.vchannel)
-
-	bs.mu.Lock()
-	defer bs.mu.Unlock()
-	bs.clearExpiredLocked(key.vchannel, currentTimeTick, hasCurrentTimeTick)
-	builder := bs.builders[key.vchannel][key.txnID]
-	if builder == nil || uint64(len(builder.insertResults)) != bodyCnt {
 		return nil
 	}
 	return builder.build()

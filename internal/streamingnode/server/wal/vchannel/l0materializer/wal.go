@@ -99,7 +99,7 @@ func (m *WALMaterializer) MaterializedTimeTick() uint64 {
 	return m.materialized
 }
 
-func (m *WALMaterializer) ObserveMessage(retained message.RetainedImmutableMessage) error {
+func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	flush := isL0FlushMessage(msg.MessageType())
 	deleted := messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete
@@ -116,16 +116,20 @@ func (m *WALMaterializer) ObserveMessage(retained message.RetainedImmutableMessa
 		m.mu.Unlock()
 		return nil
 	}
-	m.observed = msg.TimeTick()
 	if !deleted && !flush {
+		m.observed = msg.TimeTick()
 		m.mu.Unlock()
 		return nil
 	}
 	var charge uint64
 	if deleted {
 		var err error
-		charge, err = deleteBytes(msg)
+		charge, err = deleteBytes(ctx, msg)
 		if err != nil {
+			if ctx.Err() != nil {
+				m.mu.Unlock()
+				return ctx.Err()
+			}
 			m.terminalErr = err
 			pending := m.pending
 			m.pending = nil
@@ -141,6 +145,7 @@ func (m *WALMaterializer) ObserveMessage(retained message.RetainedImmutableMessa
 			return err
 		}
 	}
+	m.observed = msg.TimeTick()
 	if len(m.pending) == 0 {
 		m.pendingSince = time.Now()
 	}
@@ -167,9 +172,9 @@ func isL0FlushMessage(t message.MessageType) bool {
 	}
 }
 
-func deleteBytes(msg message.ImmutableMessage) (uint64, error) {
+func deleteBytes(ctx context.Context, msg message.ImmutableMessage) (uint64, error) {
 	var size uint64
-	err := messageutil.RangeDeleteEffects(context.Background(), msg, func(_ int64, keys *schemapb.IDs) {
+	err := messageutil.RangeDeleteEffects(ctx, msg, func(_ int64, keys *schemapb.IDs) {
 		size += uint64(proto.Size(keys) + 8*messageutil.PrimaryKeyCount(keys))
 	})
 	if err != nil {

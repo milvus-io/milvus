@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -199,6 +201,11 @@ func TestSummaryDeleteEffectReadFailureDoesNotPublishCoverage(t *testing.T) {
 	require.EqualValues(t, 10, manager.LastAcked())
 	require.Less(t, manager.readableThrough, uint64(20))
 	require.Less(t, manager.lastObserved, uint64(20))
+	for _, size := range []int{0, 1024} {
+		snapshot, err := manager.ReadIdempotencyRecovery(t.Context(), idempotencyview.RetentionConfig{MaxSize: size}, time.Now())
+		require.ErrorIs(t, err, injected)
+		require.Nil(t, snapshot, "a failed Summary cannot publish a partial recovery snapshot")
+	}
 }
 
 func BenchmarkUpsertSummaryDeleteEffects(b *testing.B) {

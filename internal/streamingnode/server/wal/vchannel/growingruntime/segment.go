@@ -196,7 +196,7 @@ func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.Im
 	if s == nil {
 		return nil
 	}
-	return walview.ForEachSegmentInsertMessage(raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachSegmentInsertMessage(ctx, raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
 		return s.applyInsert(ctx, insert)
 	})
 }
@@ -226,7 +226,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 	if s.collection == nil {
 		return nil
 	}
-	request, err := walview.MaterializeInsertRequest(s.encodingSchema, insert)
+	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
 	if err != nil {
 		return err
 	}

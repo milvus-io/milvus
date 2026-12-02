@@ -11,8 +11,8 @@ import (
 // MaterializeInsertRequest owns execution metadata, borrowing read-only columns.
 // RecoveryStorage may still retain text-only WAL inserts before its pack writer materializes
 // function outputs; querying that snapshot must not depend on writer timing.
-func MaterializeInsertRequest(schema *schemapb.CollectionSchema, insert SegmentInsertMessage) (*msgpb.InsertRequest, error) {
-	request, err := insert.RowsReader.ReadRows(context.Background(), schema, insert.Rows)
+func MaterializeInsertRequest(ctx context.Context, schema *schemapb.CollectionSchema, insert SegmentInsertMessage) (*msgpb.InsertRequest, error) {
+	request, err := insert.RowsReader.ReadRows(ctx, schema, insert.Rows)
 	if err != nil {
 		return nil, err
 	}

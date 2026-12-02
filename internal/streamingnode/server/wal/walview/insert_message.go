@@ -20,6 +20,7 @@ type SegmentInsertMessage struct {
 // ForEachSegmentInsertMessage expands Insert, Upsert, or Txn WAL messages and visits
 // only the insert assignments that belong to segmentID.
 func ForEachSegmentInsertMessage(
+	ctx context.Context,
 	raw message.ImmutableMessage,
 	segmentID int64,
 	visit func(SegmentInsertMessage) error,
@@ -30,6 +31,7 @@ func ForEachSegmentInsertMessage(
 	switch raw.MessageType() {
 	case message.MessageTypeInsert, message.MessageTypeUpsert:
 		return forEachSegmentInsertMessageFromInsert(
+			ctx,
 			raw,
 			segmentID,
 			raw.TimeTick(),
@@ -42,6 +44,7 @@ func ForEachSegmentInsertMessage(
 		}
 		return txn.RangeOver(func(inner message.ImmutableMessage) error {
 			return forEachSegmentInsertMessageFromInsert(
+				ctx,
 				inner,
 				segmentID,
 				raw.TimeTick(),
@@ -54,6 +57,7 @@ func ForEachSegmentInsertMessage(
 }
 
 func forEachSegmentInsertMessageFromInsert(
+	ctx context.Context,
 	raw message.ImmutableMessage,
 	segmentID int64,
 	timeTick uint64,
@@ -63,7 +67,19 @@ func forEachSegmentInsertMessageFromInsert(
 	if !ok {
 		return nil
 	}
-	selections, err := messageutil.InsertSelections(context.Background(), raw)
+	if segmentID != 0 {
+		found := false
+		for _, assignment := range assignments {
+			if assignment.GetSegmentAssignment().GetSegmentId() == segmentID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	selections, err := messageutil.InsertSelections(ctx, raw)
 	if err != nil {
 		return err
 	}

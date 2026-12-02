@@ -37,7 +37,7 @@ func TestMaterializeInsertPreservesWALAndExistingOutputs(t *testing.T) {
 	}
 	input := inputFor(body)
 	before := proto.Clone(body)
-	output, err := MaterializeInsertRequest(schema, input)
+	output, err := MaterializeInsertRequest(t.Context(), schema, input)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(before, body), "query materialization cannot mutate retained WAL")
 	require.Equal(t, int64(10), output.PartitionID)
@@ -49,16 +49,16 @@ func TestMaterializeInsertPreservesWALAndExistingOutputs(t *testing.T) {
 	materializedInput := inputFor(output)
 	cached, err := materializedInput.RowsReader.ReadRows(context.Background(), schema, nil)
 	require.NoError(t, err)
-	materialized, err := MaterializeInsertRequest(schema, materializedInput)
+	materialized, err := MaterializeInsertRequest(t.Context(), schema, materializedInput)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(output, materialized))
 	require.Same(t, cached.FieldsData[1].GetVectors().GetSparseFloatVector(), materialized.FieldsData[1].GetVectors().GetSparseFloatVector(), "materialized columns are borrowed read-only")
 	materialized.FieldsData[1].FieldName = "private"
 	require.True(t, proto.Equal(output, cached), "execution metadata belongs to the consumer")
 	require.Zero(t, patch.Times())
-	_, err = MaterializeInsertRequest(schema, input)
+	_, err = MaterializeInsertRequest(t.Context(), schema, input)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = MaterializeInsertRequest(nil, input)
+	_, err = MaterializeInsertRequest(t.Context(), nil, input)
 	require.Error(t, err)
 }
 
@@ -76,8 +76,8 @@ func TestInsertOrUpsertMinHashMaterializationAcrossPartitions(t *testing.T) {
 	insert := message.NewInsertMessageBuilderV2().WithVChannel(raw.VChannel()).WithHeader(&message.InsertMessageHeaderV2{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion}).WithBody(&message.InsertMessageBody{Rows: message.MustAsImmutableUpsertMessageV2(raw).MustBody().GetRows()}).MustBuildMutable().WithTimeTick(42).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(42))
 	seen := 0
 	for _, input := range []message.ImmutableMessage{raw, insert} {
-		require.NoError(t, ForEachSegmentInsertMessage(input, 0, func(selected SegmentInsertMessage) error {
-			row, err := MaterializeInsertRequest(schema, selected)
+		require.NoError(t, ForEachSegmentInsertMessage(t.Context(), input, 0, func(selected SegmentInsertMessage) error {
+			row, err := MaterializeInsertRequest(t.Context(), schema, selected)
 			if err != nil {
 				return err
 			}
@@ -116,8 +116,8 @@ func BenchmarkUpsertBM25Materialization(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := ForEachSegmentInsertMessage(raw, 20, func(selected SegmentInsertMessage) error {
-			_, err := MaterializeInsertRequest(schema, selected)
+		if err := ForEachSegmentInsertMessage(b.Context(), raw, 20, func(selected SegmentInsertMessage) error {
+			_, err := MaterializeInsertRequest(b.Context(), schema, selected)
 			return err
 		}); err != nil {
 			b.Fatal(err)

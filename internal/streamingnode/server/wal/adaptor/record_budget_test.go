@@ -1,0 +1,131 @@
+package adaptor
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func TestChunkBudgetAccountsForLargeProperties(t *testing.T) {
+	resource.InitForTest(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+	require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, "1024"))
+	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
+	defer params.Reset(params.PulsarCfg.MessageReserveSize.Key)
+	var chunks []message.ImmutableMessage
+	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		id := walimplstest.NewTestMessageID(int64(len(chunks) + 1))
+		chunks = append(chunks, msg.IntoImmutableMessage(id))
+		return id, nil
+	})}
+	w := newFenceTestWAL(t, backend)
+	raw := newOversizedTestInsertMessage(t, 130000).WithTimeTick(100).WithLastConfirmedUseMessageID()
+	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", 80000)
+	id, err := w.appendWithOptionalChunking(t.Context(), raw)
+	require.NoError(t, err)
+	require.Greater(t, len(chunks), 2)
+	var assembler message.ChunkAssembler
+	var assembled message.ImmutableMessage
+	for _, chunk := range chunks {
+		require.Less(t, len(chunk.Payload())+2*len(chunk.Properties().ToRawMap()["large-property"]), 262144-1024)
+		candidate, handled, err := assembler.Push(chunk)
+		require.NoError(t, err)
+		require.True(t, handled)
+		if candidate != nil {
+			assembled = candidate
+		}
+	}
+	require.NotNil(t, assembled)
+	require.True(t, id.EQ(assembled.MessageID()))
+	require.Equal(t, raw.Payload(), assembled.Payload())
+	require.Equal(t, raw.TimeTick(), assembled.TimeTick())
+	for _, key := range []string{"_h", "_v", "_vc", "large-property"} {
+		require.Equal(t, raw.Properties().ToRawMap()[key], assembled.Properties().ToRawMap()[key], key)
+	}
+}
+
+func TestPropertiesTooLargeRejectedBeforeInterceptors(t *testing.T) {
+	resource.InitForTest(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
+	gate := &fenceTestGateInterceptor{insertEntered: make(chan struct{}), releaseInsert: make(chan struct{})}
+	close(gate.releaseInsert)
+	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("must not reach backend")
+		return nil, nil
+	})}
+	w := newFenceTestWAL(t, backend, gate)
+	raw := newOversizedTestInsertMessage(t, 1)
+	raw.Properties().ToRawMap()["oversized"] = strings.Repeat("p", 262144)
+	_, err := w.Append(t.Context(), raw)
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	select {
+	case <-gate.insertEntered:
+		t.Fatal("must reject before interceptor state changes")
+	default:
+	}
+}
+
+func TestAdmissionBudgetsFinalPartitionAssignments(t *testing.T) {
+	resource.InitForTest(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
+	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("must not append")
+		return nil, nil
+	})}
+	w := newFenceTestWAL(t, backend)
+	partitions := make([]*message.PartitionSegmentAssignment, 3000)
+	for i := range partitions {
+		partitions[i] = &message.PartitionSegmentAssignment{PartitionId: int64(i + 1), Rows: 1}
+	}
+	for _, upsert := range []bool{false, true} {
+		var raw message.MutableMessage
+		if upsert {
+			raw = message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: partitions}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
+		} else {
+			raw = message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable()
+		}
+		_, err := w.recordPayloadBudget(raw)
+		require.NoError(t, err, "unassigned header itself fits")
+		before := raw.Properties().ToRawMap()["_h"]
+		err = w.validateRecordProperties(raw)
+		require.Error(t, err, "reserve assignment growth before changing shard state")
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.Equal(t, before, raw.Properties().ToRawMap()["_h"])
+	}
+}
+
+func TestAdmissionLeavesRoomForInterceptorProperties(t *testing.T) {
+	resource.InitForTest(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
+	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("must not append")
+		return nil, nil
+	})}
+	w := newFenceTestWAL(t, backend)
+	raw := newOversizedTestInsertMessage(t, 1)
+	// Leave a positive final payload budget, but not enough room for the
+	// properties that TimeTick adds after admission.
+	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", (w.chunkPayloadSize()-512)/2)
+	budget, err := w.recordPayloadBudget(raw)
+	require.NoError(t, err)
+	require.Positive(t, budget)
+	require.Less(t, budget, 1024)
+	_, err = w.Append(t.Context(), raw)
+	require.ErrorContains(t, err, "interceptor metadata")
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}

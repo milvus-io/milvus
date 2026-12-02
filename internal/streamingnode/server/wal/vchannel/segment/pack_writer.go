@@ -86,7 +86,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	if schema == nil {
 		return nil, retry.Unrecoverable(merr.WrapErrServiceInternalMsg("growing flush pack schema is nil"))
 	}
-	insertData, bm25Stats, err := buildGrowingInsertData(schema, pack)
+	insertData, bm25Stats, err := buildGrowingInsertData(ctx, schema, pack)
 	if err != nil {
 		return nil, err
 	}
@@ -162,15 +162,15 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	}, nil
 }
 
-func buildGrowingInsertData(schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
+func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
 	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
 	insertMessages := make([]*msgstream.InsertMsg, 0, len(pack.Inserts))
 	for _, raw := range pack.Inserts {
-		if err := forEachSegmentInsertMessage(raw, pack.SegmentID, func(insert segmentInsertMessage) error {
-			request, err := insert.RowsReader.ReadRows(context.Background(), schema, insert.Rows)
+		if err := forEachSegmentInsertMessage(ctx, raw, pack.SegmentID, func(insert segmentInsertMessage) error {
+			request, err := insert.RowsReader.ReadRows(ctx, schema, insert.Rows)
 			if err != nil {
 				return err
 			}

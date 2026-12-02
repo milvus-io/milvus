@@ -350,7 +350,7 @@ func (r *oracleRuntime) loadInitialGrowing(ctx context.Context, walView walview.
 			return err
 		}
 		for _, raw := range segment.Data.InsertMessages {
-			if err := walview.ForEachSegmentInsertMessage(raw, segment.SegmentID, func(insert walview.SegmentInsertMessage) error {
+			if err := walview.ForEachSegmentInsertMessage(ctx, raw, segment.SegmentID, func(insert walview.SegmentInsertMessage) error {
 				stats, err := r.collectInsertStatsForWriteSchema(segment.Schema, insert)
 				if err != nil {
 					return err
@@ -617,7 +617,7 @@ func (r *oracleRuntime) collectInsertStatsForWriteSchema(writeSchema *schemapb.C
 	return stats, nil
 }
 
-func (r *oracleRuntime) applyLiveMessage(_ context.Context, msg message.ImmutableMessage) error {
+func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.ImmutableMessage) error {
 	if msg == nil {
 		return nil
 	}
@@ -648,7 +648,7 @@ func (r *oracleRuntime) applyLiveMessage(_ context.Context, msg message.Immutabl
 		}
 		r.mu.Unlock()
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
-		return walview.ForEachSegmentInsertMessage(msg, 0, func(insert walview.SegmentInsertMessage) error {
+		return walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(insert walview.SegmentInsertMessage) error {
 			if !r.includesPartition(insert.Assignment.GetPartitionId()) {
 				return nil
 			}

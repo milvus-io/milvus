@@ -91,11 +91,11 @@ func extractPKsFromCASInsertWithContext(
 	case message.MessageTypeUpsert:
 		header, err := message.ReadInsertOrUpsertHeader(msg)
 		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", err
+			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
 		}
 		body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", err
+			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
 		}
 		keys, err := extractPKsFromInsertOrUpsertProjection(header, body, descriptorGetter)
 		if err != nil {
@@ -348,11 +348,11 @@ func extractDropCollectionID(msg message.BasicMessage) (int64, bool) {
 func extractPKsFromInsertOrUpsert(ctx context.Context, msg message.BasicMessage, getter primaryKeyDescriptorGetter) (primarykey.Keys, error) {
 	header, err := message.ReadInsertOrUpsertHeader(msg)
 	if err != nil {
-		return primarykey.Keys{}, err
+		return primarykey.Keys{}, status.RowWriteDecodeError(ctx, err)
 	}
 	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
-		return primarykey.Keys{}, err
+		return primarykey.Keys{}, status.RowWriteDecodeError(ctx, err)
 	}
 	return extractPKsFromInsertOrUpsertProjection(header, body, getter)
 }
@@ -364,7 +364,7 @@ func extractPKsFromInsertOrUpsertProjection(header *message.InsertOrUpsertHeader
 	}
 	result, err := primarykey.KeysOfDelete(&msgpb.DeleteRequest{PrimaryKeys: body.GetRows().GetPrimaryKeys()})
 	if err != nil {
-		return primarykey.Keys{}, err
+		return primarykey.Keys{}, errors.Join(status.NewUnrecoverableError("invalid row-write primary keys"), err)
 	}
 	if (descriptor.DataType == schemapb.DataType_Int64 && result.Kind != primarykey.KindInt64) || (descriptor.DataType == schemapb.DataType_VarChar && result.Kind != primarykey.KindString) {
 		return primarykey.Keys{}, status.NewUnrecoverableError("Upsert primary key type differs from schema")
@@ -373,7 +373,7 @@ func extractPKsFromInsertOrUpsertProjection(header *message.InsertOrUpsertHeader
 	for _, effect := range body.GetDeleteEffects() {
 		keys, err := primarykey.KeysOfDelete(&msgpb.DeleteRequest{PrimaryKeys: effect.GetPrimaryKeys()})
 		if err != nil {
-			return primarykey.Keys{}, err
+			return primarykey.Keys{}, errors.Join(status.NewUnrecoverableError("invalid row-write primary keys"), err)
 		}
 		if keys.Kind != result.Kind {
 			return primarykey.Keys{}, status.NewUnrecoverableError("Upsert delete primary key type differs from schema")

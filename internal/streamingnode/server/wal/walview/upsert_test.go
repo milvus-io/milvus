@@ -42,11 +42,11 @@ func TestWalkUpsertInsertPreservesBody(t *testing.T) {
 	before := proto.Clone(message.MustAsImmutableUpsertMessageV2(raw).MustBody())
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
 	calls := 0
-	require.NoError(t, ForEachSegmentInsertMessage(raw, 20, func(insert SegmentInsertMessage) error {
+	require.NoError(t, ForEachSegmentInsertMessage(t.Context(), raw, 20, func(insert SegmentInsertMessage) error {
 		calls++
 		require.Equal(t, uint64(30), insert.TimeTick)
 		require.Equal(t, int64(20), insert.Assignment.GetSegmentAssignment().GetSegmentId())
-		request, err := MaterializeInsertRequest(schema, insert)
+		request, err := MaterializeInsertRequest(t.Context(), schema, insert)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), request.PartitionID)
 		require.Equal(t, int64(20), request.SegmentID)
@@ -55,7 +55,7 @@ func TestWalkUpsertInsertPreservesBody(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 1, calls)
-	require.NoError(t, ForEachSegmentInsertMessage(raw, 99, func(SegmentInsertMessage) error {
+	require.NoError(t, ForEachSegmentInsertMessage(t.Context(), raw, 99, func(SegmentInsertMessage) error {
 		t.Fatal("an Upsert must not copy its rows into another segment")
 		return nil
 	}))

@@ -36,7 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestInsertDispatchErrorBlocksRecoveryCompletion(t *testing.T) {
+func TestInsertDispatchDoesNotDecodeUntrackedSegments(t *testing.T) {
 	for _, mode := range []string{"replicated", "summary-observed", "mixed-transaction"} {
 		t.Run(mode, func(t *testing.T) {
 			initial := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10}
@@ -79,16 +79,8 @@ func TestInsertDispatchErrorBlocksRecoveryCompletion(t *testing.T) {
 			}
 			injected := merr.Wrap(merr.ErrIoPermissionDenied, "dispatch decryption denied")
 			calls := 0
-			var original func(context.Context, message.ImmutableMessage) ([][]int64, error)
-			patch := mockey.Mock(messageutil.InsertSelections).Origin(&original).To(func(ctx context.Context, msg message.ImmutableMessage) ([][]int64, error) {
+			patch := mockey.Mock(messageutil.InsertSelections).To(func(context.Context, message.ImmutableMessage) ([][]int64, error) {
 				calls++
-				if mode == "mixed-transaction" && calls == 1 {
-					return original(ctx, msg)
-				}
-				// Summary has already installed readable coverage when dispatch begins.
-				batch, err := summary.ReadTransform(ctx, "v1", 0, raw.TimeTick(), walsummary.ReadLimits{})
-				require.NoError(t, err)
-				require.Equal(t, raw.TimeTick(), batch.CoveredThrough)
 				return nil, injected
 			}).Build()
 			defer patch.UnPatch()
@@ -99,18 +91,15 @@ func TestInsertDispatchErrorBlocksRecoveryCompletion(t *testing.T) {
 			}).Build()
 			defer ownership.UnPatch()
 			err = storage.observeMessage(t.Context(), raw)
-			require.ErrorIs(t, err, injected)
-			require.Equal(t, []bool{true}, finalizedPoison, "failed outer message must release its payload with poison, including a mixed transaction")
-			require.EqualValues(t, 10, storage.ackTracker.CompletedPoint().TimeTick)
-			// A later successful confirmation must not jump over the poisoned entry.
+			require.NoError(t, err)
+			require.Zero(t, calls, "untracked segments must not read/decrypt row selections")
+			require.NotContains(t, finalizedPoison, true)
 			require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 40, 40)))
-			require.EqualValues(t, 10, storage.ackTracker.CompletedPoint().TimeTick)
-			candidate, _ := storage.ackTracker.CheckpointThrough(40)
-			require.EqualValues(t, 10, candidate.TimeTick, "even fully persisted Summary must not bypass failed L1 dispatch")
-			if snapshot := storage.consumeDirtySnapshot(); snapshot != nil {
-				require.EqualValues(t, 10, snapshot.Checkpoint.TimeTick)
+			if mode != "mixed-transaction" {
+				require.EqualValues(t, 40, storage.ackTracker.CompletedPoint().TimeTick)
 			}
-			require.Positive(t, calls)
+			// The mixed transaction's independent Delete still belongs to L0;
+			// skipping untracked inserts does not claim its materialization done.
 		})
 	}
 }

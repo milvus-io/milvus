@@ -76,7 +76,7 @@ func TestBuildGrowingInsertDataUpsert(t *testing.T) {
 			require.Len(t, batches, 1)
 			require.Equal(t, uint64(1), batches[3].rows)
 			pack := crashTestPack(1, 2, 3, "v1", raw.TimeTick(), crashTestSchema(), raw)
-			data, _, err := buildGrowingInsertData(pack.Schema, pack)
+			data, _, err := buildGrowingInsertData(t.Context(), pack.Schema, pack)
 			require.NoError(t, err)
 			require.Len(t, data, 1)
 			timestamps, err := storage.GetTimestampFromInsertData(data[0])
@@ -85,7 +85,7 @@ func TestBuildGrowingInsertDataUpsert(t *testing.T) {
 			require.Equal(t, []int64{1}, data[0].Data[100].(*storage.Int64FieldData).Data)
 			require.Equal(t, []float32{1, 2, 3, 4, 5, 6, 7, 8}, data[0].Data[101].(*storage.FloatVectorFieldData).Data)
 			pack.SegmentID = 99
-			_, _, err = buildGrowingInsertData(pack.Schema, pack)
+			_, _, err = buildGrowingInsertData(t.Context(), pack.Schema, pack)
 			require.Error(t, err, "rows must not be copied to an unassigned segment")
 		})
 	}
@@ -105,11 +105,11 @@ type upsertPersistenceWriter struct {
 	write int
 }
 
-func (w *upsertPersistenceWriter) FlushInsertBuffer(_ context.Context, pack *flushPack) (*flushResult, error) {
+func (w *upsertPersistenceWriter) FlushInsertBuffer(ctx context.Context, pack *flushPack) (*flushResult, error) {
 	if w.fail {
 		return nil, context.DeadlineExceeded
 	}
-	data, _, err := buildGrowingInsertData(pack.Schema, pack)
+	data, _, err := buildGrowingInsertData(ctx, pack.Schema, pack)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +178,7 @@ func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.
 					batches, err := BuildInsertBatches(raw)
 					require.NoError(t, err)
 					view.ObserveInsert(ctx, retained, batches[3])
-					l0.ObserveMessage(retained)
+					l0.ObserveMessage(t.Context(), retained)
 					retained.Release()
 					owner.Release()
 				}

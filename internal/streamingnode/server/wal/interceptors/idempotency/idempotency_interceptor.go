@@ -95,7 +95,7 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
-		interceptor.restoreReplicatedTxnBuffers(param.Context, param.InitialRecoverSnapshot.TxnBuffer)
+		interceptor.restoreReplicatedTxnBuffers(param.InitialRecoverSnapshot.TxnBuffer)
 	}
 	return interceptor
 }
@@ -126,7 +126,7 @@ func newIdempotencyInterceptorWithRecovery(config WindowConfig, snapshot *idempo
 // and ignores the resent bodies it already holds, so those bodies never pass
 // through appendTxnBodyWithInsertResult again. Native transactions are skipped:
 // the producer rebuilds them under a new txnID instead of resending them.
-func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(ctx context.Context, txnBuffer *utility.TxnBuffer) {
+func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utility.TxnBuffer) {
 	if txnBuffer == nil {
 		return
 	}
@@ -137,10 +137,7 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(ctx context.Cont
 		}
 		for _, body := range bodies {
 			if message.IsInsertOrUpsertMessage(body) {
-				result, err := message.BuildInsertOrUpsertResult(ctx, body)
-				if err == nil {
-					impl.txnInsertResultBuffers.Restore(body, result)
-				}
+				impl.txnInsertResultBuffers.RestoreDeferred(body)
 				continue
 			}
 			if body.MessageType() != message.MessageTypeInsert {
@@ -258,7 +255,11 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 	// accepted the key, and refusing it here would reject the replicated write.
 	key := idempotencyKeyOf(msg)
 	if key == "" {
-		return append(ctx, msg)
+		id, err := append(ctx, msg)
+		if err == nil && msg.MessageType() == message.MessageTypeCommitTxn {
+			impl.txnInsertResultBuffers.Remove(msg)
+		}
+		return id, err
 	}
 	// Resolve the result before the append: a txn commit reads the buffer its
 	// bodies filled, and the append below does not change it.
@@ -268,9 +269,12 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 	isCommit := msg.MessageType() == message.MessageTypeCommitTxn
 	if isCommit {
 		bodyCnt = message.MustAsMutableCommitTxnMessageV2(msg).Header().BodyCnt
-		result = impl.txnInsertResultBuffers.BuildIfComplete(msg, bodyCnt)
+		result, resultErr = impl.txnInsertResultBuffers.BuildIfComplete(ctx, msg, bodyCnt)
 	} else {
 		result, resultErr = getInsertResultFromInsertMessage(ctx, msg)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	// Inserts with client-assigned primary keys can have a nil result.
 	recordable := resultErr == nil && (!isCommit || result != nil)
@@ -300,7 +304,7 @@ func (impl *idempotencyInterceptor) appendReplicatedMessage(ctx context.Context,
 		window.Forget(key)
 		if isCommit {
 			mlog.Warn(ctx, "replicated txn commit appended without a complete buffered insert result",
-				mlog.FieldVChannel(msg.VChannel()), mlog.Uint64("bodyCnt", bodyCnt))
+				mlog.FieldVChannel(msg.VChannel()), mlog.Uint64("bodyCnt", bodyCnt), mlog.Err(resultErr))
 		} else {
 			mlog.Warn(ctx, "replicated insert appended with a malformed idempotency insert result",
 				mlog.FieldVChannel(msg.VChannel()), mlog.Err(resultErr))
@@ -746,14 +750,5 @@ func fillDuplicateResult(ctx context.Context, entry *idempotencyview.Record) (me
 // getInsertOrUpsertResult preserves decode errors while reconstructing original IDs.
 func getInsertOrUpsertResult(ctx context.Context, msg message.BasicMessage) (*messagespb.IdempotentInsertResult, error) {
 	result, err := message.BuildInsertOrUpsertResult(ctx, msg)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, message.ErrMalformedBody) {
-			return nil, status.NewInvalidArgument("malformed row-write retry result")
-		}
-		return nil, err
-	}
-	return result, nil
+	return result, status.RowWriteDecodeError(ctx, err)
 }

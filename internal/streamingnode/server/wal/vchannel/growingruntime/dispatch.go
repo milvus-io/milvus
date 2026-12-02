@@ -141,7 +141,7 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 }
 
 func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
-	return walview.ForEachSegmentInsertMessage(raw, 0, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachSegmentInsertMessage(ctx, raw, 0, func(insert walview.SegmentInsertMessage) error {
 		assignment := insert.Assignment
 		if assignment == nil || assignment.GetSegmentAssignment() == nil {
 			return merr.WrapErrServiceInternalMsg("growing insert message has nil segment assignment")

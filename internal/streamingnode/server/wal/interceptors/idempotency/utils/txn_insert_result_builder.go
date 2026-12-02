@@ -6,6 +6,7 @@ import (
 )
 
 type txnInsertResultBuilder struct {
+	recoveredBodies  []message.ImmutableMessage
 	insertResults    []*messagespb.IdempotentInsertResult
 	hasMissingResult bool
 	expiredTimeTick  uint64

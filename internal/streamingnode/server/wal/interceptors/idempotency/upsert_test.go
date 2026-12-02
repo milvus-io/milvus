@@ -235,6 +235,7 @@ func TestInsertV2BoundedRetryReturnsOriginalResult(t *testing.T) {
 	mapUpsert(invalid, 0, 1)
 	_, err := interceptor.DoAppend(t.Context(), invalid, appendOp)
 	require.Error(t, err)
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	require.Equal(t, 1, calls)
 }
 
