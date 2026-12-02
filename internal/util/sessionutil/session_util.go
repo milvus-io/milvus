@@ -837,9 +837,6 @@ func (s *Session) SetWALAdvertisement(ctx context.Context, pchannel string, adve
 		return merr.WrapErrServiceInternalMsg("invalid WAL advertisement for channel %q", pchannel)
 	}
 	return s.updateWALRegistration(ctx, func(record *SessionRaw) (bool, error) {
-		if record.Stopping {
-			return false, merr.WrapErrServiceUnavailable("StreamingNode is stopping")
-		}
 		i := slices.IndexFunc(record.WALReplicas, func(a *streamingpb.WALAdvertisement) bool { return a.Pchannel == pchannel })
 		if i < 0 {
 			if advertisement == nil {

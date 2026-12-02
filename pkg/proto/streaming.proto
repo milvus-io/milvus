@@ -344,6 +344,7 @@ enum StreamingCode {
     STREAMING_CODE_RATE_LIMIT_REJECTED    = 16; // rate limit rejected
     STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE = 17; // Proxy must re-query, merge, and retry.
     STREAMING_CODE_TRANSACTION_NOT_FOUND = 18; // Transaction history is unavailable; does not authorize replay.
+    STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -986,12 +987,7 @@ message WALCheckpoint {
     common.ReplicateConfiguration replicate_config = 4;
     common.ReplicateCheckpoint replicate_checkpoint = 5;
     AlterWALState alter_wal_state = 6 [deprecated = true];
-    // Term of the publisher that last advanced this checkpoint. A publisher of
-    // an older term must never advance it past a newer takeover: WAL
-    // truncation follows the checkpoint, and the records it would remove are
-    // covered only by chunks the successor's manifest does not name. Combined
-    // with the compare-and-swap commit of SaveRecoverySnapshot, this fences
-    // checkpoint advancement across concurrent publishers.
+    // Writer term at publication. Catalog ownership is fenced by the separate recovery-writer-term key.
     int64 term = 7;
     // Applied-through local WAL timetick of the embedded control state.
     // Only filters control effects during replay; never advances WAL truncation.

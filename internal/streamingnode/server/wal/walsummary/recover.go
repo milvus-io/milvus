@@ -51,19 +51,6 @@ type Snapshot struct {
 	unchanged  bool
 }
 
-// Clone keeps an immutable copy of the recovery baseline while a candidate replays WAL.
-func (s *Snapshot) Clone() *Snapshot {
-	copy := *s
-	copy.manifest = proto.CloneOf(s.manifest)
-	return &copy
-}
-
-// Equal includes the source publication and the immutable chunks discovered after it.
-func (s *Snapshot) Equal(other *Snapshot) bool {
-	return s.sourceTerm == other.sourceTerm && s.published == other.published &&
-		s.unchanged == other.unchanged && proto.Equal(s.manifest, other.manifest)
-}
-
 // ReadSnapshot can run on the successor after Prepare drains the source.
 func ReadSnapshot(ctx context.Context, store *Store, term int64) (*Snapshot, error) {
 	terms, err := store.ListManifestTerms(ctx, math.MaxInt64)

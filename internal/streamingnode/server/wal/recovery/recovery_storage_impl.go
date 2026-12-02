@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
@@ -127,7 +128,7 @@ func WithNodeScheduler(scheduler nodescheduler.Scheduler) RecoveryStorageOption 
 }
 
 // WithWriterPersistence gates external side effects during cooperative handoff.
-func WithWriterPersistence(gate *replica.Admission) RecoveryStorageOption {
+func WithWriterPersistence(gate *replica.PersistenceAdmission) RecoveryStorageOption {
 	return func(r *recoveryStorageImpl) { r.persistence = gate }
 }
 
@@ -139,6 +140,10 @@ func WithReplicaCleanup(publisher *replica.Publisher, buffer *replica.Buffer) Re
 		}
 		r.cleanupChanged = publisher.CleanupChanged()
 	}
+}
+
+func WithWriterCatalog(c metastore.StreamingNodeCataLog) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) { r.writerCatalog = c }
 }
 
 func WithFrozenSnapshot(snapshot *FrozenSnapshot) RecoveryStorageOption {
@@ -218,8 +223,9 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
 // It will consume the message from the wal, consume the message in wal, and update the checkpoint for it.
 type recoveryStorageImpl struct {
+	writerCatalog           metastore.StreamingNodeCataLog
 	frozen                  *FrozenSnapshot
-	persistence             *replica.Admission
+	persistence             *replica.PersistenceAdmission
 	queryRetention          vchannel.QueryRetention
 	detachWriterQueries     func()
 	publishedCheckpoint     func(*utility.WALCheckpoint)

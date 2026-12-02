@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -43,6 +44,13 @@ type recordingRecoveryStreamBuilder struct {
 	stream RecoveryStream
 }
 
+// Some tests install the catalog fault injector after constructing the storage.
+type testRecoveryWriter struct{ metastore.StreamingNodeCataLog }
+
+func (testRecoveryWriter) SaveRecoverySnapshot(ctx context.Context, channel string, snapshot *metastore.WALRecoverySnapshot) error {
+	return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel, snapshot)
+}
+
 func newTestRecoveryStorage(t *testing.T, checkpoint *utility.WALCheckpoint) *recoveryStorageImpl {
 	t.Helper()
 	nodeScheduler := nodescheduler.New(4)
@@ -50,7 +58,7 @@ func newTestRecoveryStorage(t *testing.T, checkpoint *utility.WALCheckpoint) *re
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(nodeScheduler),
+		WithNodeScheduler(nodeScheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "test-pchannel",
@@ -1411,7 +1419,7 @@ func TestRecoverRecoveryStorageFailureReleasesResources(t *testing.T) {
 			TimeTick:  10,
 			Magic:     utility.RecoveryMagicRecoveryStorageV2,
 		},
-		WithNodeScheduler(nodeScheduler),
+		WithNodeScheduler(nodeScheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "test-pchannel",

@@ -140,7 +140,7 @@ RW startup is one logical replay:
 
 ```text
 open the checkpoint physical WAL and append RecoveryBarrier
-  -> load and claim checkpoint with the assignment term
+  -> claim the catalog writer term, then read the checkpoint
   -> load component snapshots and restore Summary plus L0 materialization cursors
   -> open the first physical scanner from the checkpoint
   -> observe messages with complete semantics

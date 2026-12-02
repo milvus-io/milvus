@@ -74,32 +74,17 @@ func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*ut
 	return txns, tombstones, true
 }
 
-// TakeAvailable transfers the confirmed suffix to a staged RecoveryStorage.
+// TakeAvailable transfers the pinned suffix to the writer after it fenced catalog publication.
 func (c *RecoveryCursor) TakeAvailable() ([]message.ImmutableMessage, error) {
-	batch, _, err := c.StageAvailable(false)
-	return batch, err
-}
-
-// StageAvailable transfers the current suffix. An unconfirmed writer keeps
-// it pinned until it adopts the staged state and calls the returned release.
-func (c *RecoveryCursor) StageAvailable(unconfirmed bool) ([]message.ImmutableMessage, func(), error) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.cursors[c]; !ok || b.closed {
-		return nil, nil, io.EOF
+		return nil, io.EOF
 	}
 	batch := c.availableLocked()
-	through := b.through
-	if !unconfirmed {
-		c.advanceLocked(through)
-		return batch, nil, nil
-	}
-	return batch, func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		c.advanceLocked(through)
-	}, nil
+	c.advanceLocked(b.through)
+	return batch, nil
 }
 
 func (c *RecoveryCursor) availableLocked() []message.ImmutableMessage {

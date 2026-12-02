@@ -28,13 +28,13 @@ import (
 
 type handoffTestWAL struct {
 	replicaTestWAL
-	reader *handoffTestWAL
-	syncs  int
+	reader  *handoffTestWAL
+	samples int
 }
 
-func (w *handoffTestWAL) SyncHandoffTimeTick(context.Context) (uint64, error) {
-	w.syncs++
-	if w.syncs == 1 {
+func (w *handoffTestWAL) PersistedTimeTick() (uint64, error) {
+	w.samples++
+	if w.samples == 1 {
 		return 0, context.DeadlineExceeded
 	}
 	return 100, nil
@@ -47,7 +47,7 @@ func (w *handoffTestWAL) WaitThrough(context.Context, uint64) error {
 	panic("unexpected catch-up")
 }
 
-func (w *handoffTestWAL) Promote(_ context.Context, _ types.PChannelInfo, _ bool, _ func(context.Context) error) (wal.WAL, error) {
+func (w *handoffTestWAL) Promote(_ context.Context, _ types.PChannelInfo, _ func(context.Context) error) (wal.WAL, error) {
 	panic("unexpected promotion")
 }
 
@@ -60,7 +60,8 @@ func TestHandoffSourceCompletesSealAfterCallerDisconnects(t *testing.T) {
 			Pchannel: "p", Revision: 2, WriterReplicaId: 20, WriterTerm: 8,
 			Members: []*streamingpb.WALReplicaPlacement{{NodeId: 1, WalReplicaId: 10}, {NodeId: 2, WalReplicaId: 20}},
 		}
-		r := &localReplica{instance: writer, target: replicaTarget{topology: authority}}
+		reader.channel = types.PChannelInfo{Name: "p", WALReplicaID: 10, AccessMode: types.AccessModeRO}
+		r := &localReplica{id: 10, instance: writer, target: replicaTarget{channel: reader.channel, topology: authority}}
 		caller, disconnect := context.WithCancel(context.Background())
 		defer disconnect()
 		seals := 0
@@ -70,8 +71,15 @@ func TestHandoffSourceCompletesSealAfterCallerDisconnects(t *testing.T) {
 			return ctx.Err()
 		}).Build()
 		publications := 0
+		publishing, release := make(chan struct{}), make(chan struct{})
 		control := newReplicaControl(1, nil, func(ctx context.Context, name string, advertisement *streamingpb.WALAdvertisement) error {
 			publications++
+			close(publishing)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			require.NoError(t, ctx.Err())
 			require.Equal(t, "p", name)
 			require.EqualValues(t, 10, advertisement.WalReplicaId)
@@ -93,13 +101,24 @@ func TestHandoffSourceCompletesSealAfterCallerDisconnects(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 100, tick)
 		}
-		require.Equal(t, 2, writer.syncs)
+		require.Equal(t, 2, writer.samples)
 		require.Error(t, control.SealHandoff(caller, req, 2))
 		require.NoError(t, control.CatchupHandoff(caller, req, 2))
 		require.NoError(t, control.CatchupHandoff(caller, req, 2))
 		require.NoError(t, control.SealHandoff(caller, req, 2))
 		require.ErrorIs(t, caller.Err(), context.Canceled)
-		require.NoError(t, control.SealHandoff(context.Background(), req, 2))
+		<-publishing
+		// A lost Seal reply can be replayed while session I/O is blocked.
+		replayed := make(chan error, 1)
+		go func() { replayed <- control.SealHandoff(t.Context(), req, 2) }()
+		select {
+		case err := <-replayed:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("Seal replay waited for the session update")
+		}
+		close(release)
+		control.wg.Wait()
 		require.Same(t, reader, r.instance)
 		require.Equal(t, 1, seals)
 		require.Equal(t, 1, publications)
@@ -170,8 +189,7 @@ func TestHandoffSuccessorRetriesSealWithoutNewTimeTick(t *testing.T) {
 			}
 			return nil
 		}).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
-			require.True(t, cooperative)
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 			if err := activate(ctx); err != nil {
 				return nil, err
 			}
@@ -187,6 +205,52 @@ func TestHandoffSuccessorRetriesSealWithoutNewTimeTick(t *testing.T) {
 		require.Equal(t, []string{"prepare", "observe", "observe", "catchup", "seal", "seal", "seal"}, calls)
 		require.True(t, h.sealed)
 	})
+}
+
+func TestHandoffForcedRecoveryWithOverlappingWriterAdvertisements(t *testing.T) {
+	for _, phase := range []string{"catchup", "seal"} {
+		t.Run(phase, func(t *testing.T) {
+			mockey.PatchConvey("a forced acknowledgement completes the phase in the same promotion", t, func() {
+				c := newTestSuccessor(t)
+				term := int64(7)
+				c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+					return map[string]*sessionutil.Session{
+						"A": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &term}}}},
+						"B": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}},
+					}, 1, nil
+				}
+				watchTestSessions(nil)
+				mockey.Mock((*handoffTestWAL).WaitThrough).Return(nil).Build()
+				forced := status.New(streamingpb.StreamingCode_STREAMING_CODE_HANDOFF_FORCED, "drained")
+				wire := status.ConvertStreamingError("handoff", status.NewGRPCStatusFromStreamingError(forced).Err())
+				var catchupResult, sealResult error
+				if phase == "catchup" {
+					catchupResult = wire
+				} else {
+					sealResult = wire
+				}
+				catchup := mockey.Mock((*clientmanager.WALReplicaClient).Catchup).Return(catchupResult).Build()
+				seal := mockey.Mock((*clientmanager.WALReplicaClient).Seal).Return(sealResult).Build()
+				reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
+				var promotions int
+				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+					promotions++
+					if err := activate(ctx); err != nil {
+						return nil, err
+					}
+					return writer, nil
+				}).Build()
+				h := &writerHandoff{control: c, source: writerRegistration{node: 1}, target: types.PChannelInfo{Name: "p", Term: 8, WALReplicaID: 20}, tick: 100}
+				w, err := h.promote(t.Context(), reader)
+				require.True(t, h.sealed)
+				require.Equal(t, 1, promotions, "each phase must finish in one promotion attempt")
+				require.NoError(t, err)
+				require.Same(t, writer, w)
+				require.EqualValues(t, 1, catchup.Times())
+				require.EqualValues(t, 1, seal.Times())
+			})
+		})
+	}
 }
 
 func TestHandoffRejectsStaleAuthorityAndReplacedSource(t *testing.T) {
@@ -249,13 +313,15 @@ func TestHandoffSourceRetriesRetirementFromSync(t *testing.T) {
 		})
 		defer control.Close()
 		target := replicaTarget{channel: reader.channel}
-		for range 2 {
-			w, err := control.reconcile(ctx, "p", r, writer, target)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Same(t, writer, w)
-			require.EqualValues(t, 8, r.sealing)
-		}
+		r.running = true // reconcile runs on the existing serialized worker
 		w, err := control.reconcile(ctx, "p", r, writer, target)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Same(t, writer, w)
+		require.EqualValues(t, 8, r.sealing)
+		w, err = control.reconcile(ctx, "p", r, writer, target)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Same(t, reader, w)
+		w, err = control.reconcile(ctx, "p", r, reader, target)
 		require.NoError(t, err)
 		require.Same(t, reader, w)
 		require.EqualValues(t, 0, r.sealing)
@@ -294,8 +360,7 @@ func TestFailoverWaitsForUnreachableWriterSession(t *testing.T) {
 			<-ctx.Done()
 			return 0, ctx.Err()
 		}).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
-			require.False(t, cooperative)
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 			require.True(t, time.Now().Before(*r.handoff.deadline.Load()))
 			err := activate(ctx)
 			require.False(t, time.Now().Before(*r.handoff.deadline.Load()))
@@ -443,8 +508,7 @@ func TestHandoffLeaseReplaced(t *testing.T) {
 				}).Build()
 				h := &writerHandoff{control: control, target: want, source: writerRegistration{node: 1, lease: 7}}
 				reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
-				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, drained bool, activate func(context.Context) error) (wal.WAL, error) {
-					require.Equal(t, stage == "seal", drained)
+				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 					require.NoError(t, activate(ctx))
 					require.False(t, time.Now().Before(*h.deadline.Load()))
 					return writer, nil

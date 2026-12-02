@@ -82,10 +82,15 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	a.WALReplicas[0].IsCchannel = true
 	s = at(put("a", a))
 	require.EqualValues(t, 7, s.Assignments[1].Channels["p"].Term)
-	// Conflicting writer claims cannot be resolved by map iteration or term comparison.
+	// B can publish before A withdraws its older writer advertisement.
 	b.WALReplicas[0].WriterTerm = proto.Int64(8)
 	b.WALReplicas[0].IsCchannel = true
 	s = at(put("b", b, clientv3.WithLease(lease.ID)))
+	require.Equal(t, "p", s.PChannelOfCChannel())
+	require.EqualValues(t, 8, s.Assignments[2].Channels["p"].Term)
+	require.Empty(t, s.Assignments[1].Channels)
+	a.WALReplicas[0].WriterTerm = proto.Int64(8)
+	s = at(put("a", a))
 	require.Empty(t, s.PChannelOfCChannel())
 	require.Empty(t, s.Assignments[1].Channels)
 	require.Empty(t, s.Assignments[2].Channels)
@@ -106,11 +111,12 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	require.Equal(t, "p", s.PChannelOfCChannel())
 	a.Stopping = true
 	s = at(put("a", a))
-	require.NotContains(t, s.Assignments, int64(1))
+	require.Empty(t, s.Assignments[1].Channels)
 	resp, err := etcd.Revoke(ctx, lease.ID)
 	require.NoError(t, err)
 	s = at(resp.Header.Revision)
-	require.Empty(t, s.Assignments)
+	require.Len(t, s.Assignments, 1)
+	require.Empty(t, s.Assignments[1].Channels)
 	require.Empty(t, s.PChannelOfCChannel())
 	latest, err := service.GetLatestAssignments(ctx)
 	require.NoError(t, err)

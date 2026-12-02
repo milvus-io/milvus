@@ -18,7 +18,7 @@ import (
 )
 
 // SaveRecoverySnapshot fences every component batch and checkpoint publication
-// with the captured checkpoint value, including component-only progress.
+// with the claimed writer term, including component-only progress.
 func (rs *recoveryStorageImpl) backgroundTask() {
 	ticker := time.NewTicker(rs.cfg.persistInterval)
 	defer func() {
@@ -35,18 +35,18 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 		case <-rs.cleanupChanged:
 		case <-ticker.C:
 		}
-		if rs.persistence != nil && !rs.persistence.Enter() {
+		ctx, done, admitted := rs.persistence.Begin(rs.backgroundTaskNotifier.Context())
+		if !admitted {
 			return
 		}
-		err := rs.persistDirtySnapshot(rs.backgroundTaskNotifier.Context(), mlog.DebugLevel)
+		err := rs.persistDirtySnapshot(ctx, mlog.DebugLevel)
 		if err == nil && rs.cleanupFloor != nil {
-			err = rs.gcReplicaTombstones(rs.backgroundTaskNotifier.Context())
+			err = rs.gcReplicaTombstones(ctx)
 		}
-		if rs.persistence != nil {
-			rs.persistence.Leave()
-		}
+		canceled := ctx.Err() != nil
+		done()
 		if err != nil {
-			if rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
+			if !errors.Is(err, metastore.ErrRecoveryWriterFenced) && !canceled && rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
 				rs.onFatal(merr.Wrap(err, "recovery snapshot persistence stopped"))
 			}
 			return
@@ -74,7 +74,7 @@ func (rs *recoveryStorageImpl) gcReplicaTombstones(ctx context.Context) error {
 		return err
 	}
 	snapshot.CleanupRevision = revision
-	err = resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+	err = rs.writerCatalog.SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
 	if errors.Is(err, metastore.ErrStaleCleanupRevision) {
 		rs.rejectedCleanupRevision = revision
 		return nil
@@ -275,14 +275,15 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 	if snapshot.SalvageCheckpoint != nil {
 		recoverySnapshot.SalvageCheckpoint = snapshot.SalvageCheckpoint.IntoProto()
 	}
-	// Even component-only progress belongs to this publisher's term.
-	recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+	if snapshot.CheckpointDirty {
+		recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+	}
 	return recoverySnapshot, nil
 }
 
 func (rs *recoveryStorageImpl) saveRecoverySnapshot(ctx context.Context, snapshot *metastore.WALRecoverySnapshot) error {
 	return retryOperationWithBackoff(ctx, rs.Logger().With(mlog.String("op", "persistRecoverySnapshot")), func(ctx context.Context) error {
-		return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+		return rs.writerCatalog.SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
 	})
 }
 
@@ -320,6 +321,9 @@ func retryOperationWithBackoff(ctx context.Context, logger *mlog.Logger, op func
 }
 
 func isRetryableRecoveryPersistError(err error) bool {
+	if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+		return false
+	}
 	if merr.IsRetryableErr(err) {
 		return true
 	}

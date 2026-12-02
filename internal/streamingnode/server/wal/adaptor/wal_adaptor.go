@@ -119,19 +119,20 @@ type walAdaptorImpl struct {
 }
 
 func (w *walAdaptorImpl) PrepareHandoff(ctx context.Context) error {
-	if w.replicaViews != nil {
+	err := w.writerPersistence.Drain(ctx, walCloseGrace)
+	if (err == nil || status.IsHandoffForced(err)) && w.replicaViews != nil {
 		w.replicaViews.Stop()
 	}
-	return w.writerPersistence.Drain(ctx)
+	return err
 }
 
 func (w *walAdaptorImpl) SealHandoff(ctx context.Context) error {
 	w.cancelWriter()
-	if err := w.writeAdmission.Drain(ctx); err != nil {
-		return err
+	err := w.writeAdmission.DrainWithGrace(ctx, walCloseGrace, w.availableCancel)
+	if err == nil || status.IsHandoffForced(err) {
+		w.replicaPublisher.Close()
 	}
-	w.replicaPublisher.Close()
-	return nil
+	return err
 }
 
 // ReadReplica stays available while writer admission and writer resources drain.
@@ -144,13 +145,8 @@ func (w *walAdaptorImpl) Demote() wal.WAL {
 	return reader
 }
 
-func (w *walAdaptorImpl) SyncHandoffTimeTick(ctx context.Context) (uint64, error) {
-	operator := resource.Resource().TimeTickInspector().MustGetOperator(w.Channel())
-	tick, err := operator.Sync(ctx, true)
-	if err == nil && tick == 0 {
-		return 0, status.NewIgnoreOperation("waiting for acknowledged WAL prefix on %s", w.Channel().Name)
-	}
-	return tick, err
+func (w *walAdaptorImpl) PersistedTimeTick() (uint64, error) {
+	return w.param.WriteAheadBuffer.PersistedTimeTick()
 }
 
 // ReplicaPublisher exposes writer signals only on the read-write adaptor.

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
@@ -57,6 +58,7 @@ func NewCataLog(metaKV kv.MetaKv) metastore.StreamingNodeCataLog {
 
 // catalog is a kv based catalog.
 type catalog struct {
+	writer *recoveryWriter
 	metaKV kv.MetaKv
 }
 
@@ -245,26 +247,17 @@ func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views
 	return c.saveQueryViews(ctx, pChannelName, views)
 }
 
-// CommitReplicaQueryView checks the desired topology and checkpoint ownership
+// CommitReplicaQueryView checks the desired topology and catalog writer term
 // in the transaction publishing Up or removing its durable record.
 func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WALReplicaTopology, v *viewpb.QueryViewOfShard) error {
 	topo, err := proto.Marshal(t)
 	if err != nil {
 		return err
 	}
-	key := buildConsumeCheckpointKey(t.Pchannel)
-	raw, err := c.metaKV.Load(ctx, key)
-	if err != nil {
-		return err
+	if c.writer == nil || c.writer.value != strconv.FormatInt(t.WriterTerm, 10) {
+		return metastore.ErrRecoveryWriterFenced
 	}
-	cp := &streamingpb.WALCheckpoint{}
-	if err := proto.Unmarshal([]byte(raw), cp); err != nil {
-		return err
-	}
-	if cp.Term != t.WriterTerm {
-		return merr.WrapErrServiceNotReadyMsg("checkpoint ownership changed for %s", t.Pchannel)
-	}
-	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.BuildPChannelInfoPath(t.Pchannel), string(topo)), predicates.ValueEqual(key, raw))
+	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.BuildPChannelInfoPath(t.Pchannel), string(topo)))
 }
 
 func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard, guards ...predicates.Predicate) error {
@@ -292,7 +285,23 @@ func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views
 		delete(saves, key)
 		removals = append(removals, key)
 	}
-	return c.metaKV.MultiSaveAndRemove(ctx, saves, removals, guards...)
+	w, err := c.writable(pChannelName)
+	if err != nil {
+		return err
+	}
+	if len(guards) > 0 {
+		return w.MultiSaveAndRemove(ctx, saves, removals, guards...)
+	}
+	// Retrying an idempotent view write cannot consume its own term predicate.
+	policy := backoff.NewExponentialBackOff()
+	policy.MaxElapsedTime = 0
+	return backoff.Retry(func() error {
+		err := w.MultiSaveAndRemove(ctx, saves, removals)
+		if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, backoff.WithContext(policy, ctx))
 }
 
 // SaveSegmentAssignments saves the segment assignment info to meta storage.

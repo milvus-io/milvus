@@ -33,7 +33,7 @@ import (
 // Concurrency and delayed retries are managed by the shared NodeScheduler.
 type scopedTaskScheduler struct {
 	staging   atomic.Bool
-	admission *replica.Admission
+	admission *replica.PersistenceAdmission
 	inner     nodescheduler.Scheduler
 
 	mu      sync.Mutex
@@ -203,13 +203,12 @@ func (t *trackedTask) Execute(ctx context.Context) error {
 	if t.owner.staging.Load() {
 		return nodescheduler.ErrDelay
 	}
-	if g := t.owner.admission; g != nil {
-		if !g.Enter() {
-			t.owner.finish(t.id)
-			return nil
-		}
-		defer g.Leave()
+	ctx, done, admitted := t.owner.admission.Begin(ctx)
+	if !admitted {
+		t.owner.finish(t.id)
+		return nil
 	}
+	defer done()
 	err := t.task.Execute(ctx)
 	if !errors.Is(err, nodescheduler.ErrDelay) {
 		t.owner.finish(t.id)

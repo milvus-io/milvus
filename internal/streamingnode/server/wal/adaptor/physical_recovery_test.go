@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -252,14 +253,14 @@ func TestReplicaPromotionReleasesPin(t *testing.T) {
 				const floor = 10
 				buffer := replica.NewBuffer(floor)
 				reader := &roWALAdaptorImpl{replicaBuffer: buffer}
-				checkpoint := &utility.WALCheckpoint{TimeTick: floor}
+				checkpoint := &streamingpb.WALCheckpoint{TimeTick: floor}
 				if staleCheckpoint {
 					checkpoint.TimeTick--
 				}
-				mockey.Mock(recovery.ReadFrozenSnapshot).Return(&recovery.FrozenSnapshot{Checkpoint: checkpoint}, nil).Build()
+				mockey.Mock(recovery.ClaimWriterSnapshot).Return(&recovery.FrozenSnapshot{Checkpoint: checkpoint}, nil).Build()
 				buffer.Observe(nil, floor+1)
 				var activated bool
-				writer, err := reader.Promote(t.Context(), types.PChannelInfo{}, true, func(context.Context) error {
+				writer, err := reader.Promote(t.Context(), types.PChannelInfo{}, func(context.Context) error {
 					activated = true
 					return context.Canceled
 				})

@@ -68,6 +68,11 @@ func (s *Server) init() {
 	mlog.Info(context.TODO(), "streamingnode server initialized")
 }
 
+// WaitForWALMigration lets Coord finish moving every local replica before shutdown.
+func (s *Server) WaitForWALMigration(ctx context.Context) error {
+	return s.replicaControl.WaitForMigration(ctx)
+}
+
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")

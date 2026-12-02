@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -23,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -212,26 +212,25 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	resources := &walOpenResources{roWAL: roWAL}
 	defer resources.Close()
 
-	cpProto, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, opt.Channel.Name)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get checkpoint from catalog")
-	}
-	if cpProto != nil && opt.Channel.WALReplicaID != 0 && cpProto.Term != opt.Channel.Term {
-		previous := cpProto
-		cpProto = proto.CloneOf(cpProto)
-		cpProto.Term = opt.Channel.Term
-		if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, opt.Channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cpProto, ExpectedCheckpoint: previous}); err != nil {
-			return nil, merr.Wrap(err, "claim consume checkpoint before writer barrier")
+	var catalog metastore.StreamingNodeCataLog
+	var cpProto *streamingpb.WALCheckpoint
+	var err error
+	if frozen != nil {
+		catalog, cpProto = frozen.WriterCatalog, frozen.Checkpoint
+	} else {
+		catalog, err = resource.Resource().StreamingNodeCatalog().ClaimRecoveryWriter(ctx, opt.Channel.Name, opt.Channel.Term)
+		if err != nil {
+			return nil, err
+		}
+		cpProto, err = catalog.GetConsumeCheckpoint(ctx, opt.Channel.Name)
+		if err != nil {
+			return nil, err
 		}
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
-	frozen, err = frozen.Confirm(ctx, opt.Channel, cp)
-	if err != nil {
-		return nil, err
-	}
 	if opt.Channel.WALReplicaID != 0 {
 		if readSide == nil {
-			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp)
+			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp, catalog)
 			if err != nil {
 				return nil, err
 			}
@@ -252,7 +251,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 				return nil, err
 			}
 		}
-		roWAL.writerPersistence = &replica.Admission{}
+		roWAL.writerPersistence = replica.NewPersistenceAdmission(roWAL.availableCtx)
 
 		roWAL.replicaPublisher = replica.NewPublisher(cp.IntoProto())
 	}
@@ -262,8 +261,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		firstPosition = cp.MessageID
 	}
 	var param *interceptors.InterceptorBuildParam
-	queryViewCatalog := resource.Resource().StreamingNodeCatalog()
-	persistedViews, err := queryViewCatalog.ListQueryViews(ctx, opt.Channel.Name)
+	persistedViews, err := catalog.ListQueryViews(ctx, opt.Channel.Name)
 	if err != nil {
 		return nil, merr.Wrap(err, "load streaming node query views")
 	}
@@ -294,6 +292,12 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	if err != nil {
 		return nil, err
 	}
+	if cp == nil {
+		cp, err = publishInitialCheckpoint(ctx, catalog, opt.Channel, firstBarrier)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var streamBuilder recovery.RecoveryStreamBuilder = builder
 	if cursor != nil {
 		streamBuilder = &replicaRecoveryBuilder{WALImpls: l, cursor: cursor, ready: liveReady, onFatal: roWAL.markUnavailable}
@@ -303,6 +307,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		retention = readSide.readQueries
 	}
 	opts := []recovery.RecoveryStorageOption{
+		recovery.WithWriterCatalog(catalog),
 		recovery.WithWriterPersistence(roWAL.writerPersistence),
 		recovery.WithQueryRetention(retention),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
@@ -330,7 +335,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			if readSide != nil {
 				return readSide.readQueries.BindWriter(manager)
 			}
-			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, queryViewCatalog, manager, persistedViews)
+			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, catalog, manager, persistedViews)
 			return nil
 		}),
 	}
@@ -385,7 +390,8 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		readSide.stopFollowing()
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
-		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews)
+		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
+		wal.replicaViews.persistence = roWAL.writerPersistence
 		wal.replicaViews.seed(opt.Channel.Name, desired)
 	}
 	close(liveReady)
@@ -409,17 +415,21 @@ func determineLastConfirmedMessageID(lastTimeTickMessageID message.MessageID, tx
 }
 
 // coldReplicaCheckpoint establishes the published baseline before opening any replica scanner.
-func coldReplicaCheckpoint(ctx context.Context, l walimpls.WALImpls, channel types.PChannelInfo, cp *utility.WALCheckpoint) (*utility.WALCheckpoint, error) {
+func coldReplicaCheckpoint(ctx context.Context, l walimpls.WALImpls, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
 	if cp != nil {
-		return recovery.MigrateReplicaCheckpoint(ctx, channel, cp)
+		return recovery.MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	}
 	barrier, err := sendFirstTimeTick(ctx, l, nil)
 	if err != nil {
 		return nil, err
 	}
-	cp = recovery.InitialCheckpointFromBarrier(barrier)
+	return publishInitialCheckpoint(ctx, catalog, channel, barrier)
+}
+
+func publishInitialCheckpoint(ctx context.Context, catalog metastore.StreamingNodeCataLog, channel types.PChannelInfo, barrier message.ImmutableMessage) (*utility.WALCheckpoint, error) {
+	cp := recovery.InitialCheckpointFromBarrier(barrier)
 	cp.Term = channel.Term
-	if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
+	if err := catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: cp.IntoProto(), CreateOnly: true,
 	}); err != nil {
 		return nil, err
@@ -529,7 +539,7 @@ func (o *openerAdaptorImpl) Close() {
 
 // Promote installs a writer beside the long-lived read side. The source
 // persistence fence is already in effect when seal is supplied by the caller.
-func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
+func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 	cursor, floor, err := r.replicaBuffer.Pin(true)
 	if err != nil {
 		return nil, err
@@ -540,7 +550,7 @@ func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInf
 			cursor.Close()
 		}
 	}()
-	snapshot, err := recovery.PrepareWriterSnapshot(ctx, target, cursor, floor, r.readQueries, cooperative)
+	snapshot, err := recovery.PrepareWriterSnapshot(ctx, target, cursor, floor, r.readQueries)
 	if err != nil {
 		return nil, err
 	}
@@ -548,10 +558,7 @@ func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInf
 	if err := activate(ctx); err != nil {
 		return nil, err
 	}
-	name, err := r.replicaOpener.determineWALName(ctx, &wal.OpenOption{Channel: target})
-	if err != nil {
-		return nil, err
-	}
+	name := message.MustUnmarshalMessageID(snapshot.Checkpoint.MessageId).WALName()
 	if _, start := r.replicaBuffer.WriterPosition(); start != nil {
 		name = start.WALName()
 	}

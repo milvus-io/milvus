@@ -601,7 +601,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 	}
 	live := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
 	eligible := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
-	writers := make(map[string]types.PChannelInfoAssigned)
+	ads := make(discoverer.WALWriters)
 	for _, s := range sessions {
 		rg := s.GetResourceGroupName()
 		if rg == "" {
@@ -609,21 +609,17 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		}
 		node := &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: s.ServerID, Address: s.Address}, ResourceGroup: rg}
 		live[s.ServerID] = node
-		if s.Stopping {
-			continue
-		}
-		if !b.freezeNodes.Contain(s.ServerID) {
+		ads.Observe(&s.SessionRaw)
+		if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
 			eligible[s.ServerID] = node
 		}
-		for _, ad := range s.WALReplicas {
-			if ad.GetWriterTerm() <= 0 {
-				continue
-			}
-			if _, exists := writers[ad.Pchannel]; exists {
-				return false, status.NewInner("multiple active writer sessions for %s", ad.Pchannel)
-			}
-			writers[ad.Pchannel] = types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: ad.Pchannel, Term: ad.GetWriterTerm(), WALReplicaID: ad.WalReplicaId, AccessMode: types.AccessModeRW}, Node: node.StreamingNodeInfo}
+	}
+	writers := make(map[string]types.PChannelInfoAssigned, len(ads))
+	for name, w := range ads {
+		if w.Session == nil {
+			return false, status.NewInner("multiple writers at term %d for %s", w.Ad.GetWriterTerm(), name)
 		}
+		writers[name] = w.Assignment()
 	}
 	b.channelMetaManager.ObserveWriters(writers)
 	reports := b.peers.Reports()

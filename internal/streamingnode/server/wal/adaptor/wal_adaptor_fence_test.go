@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
@@ -95,6 +96,27 @@ func TestSealHandoffWaitsForPhysicalAppend(t *testing.T) {
 	close(release)
 	require.NoError(t, waitFenceTestError(t, appended))
 	require.NoError(t, waitFenceTestError(t, sealed))
+}
+
+func TestSealHandoffCancelsStalledPhysicalAppend(t *testing.T) {
+	entered := make(chan struct{})
+	w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}))
+	w.writerCtx, w.cancelWriter = context.WithCancel(w.availableCtx)
+	w.replicaPublisher = replica.NewPublisher(nil)
+	appended := make(chan error, 1)
+	go func() {
+		_, err := w.Append(t.Context(), message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(1).WithLastConfirmedUseMessageID())
+		appended <- err
+	}()
+	waitFenceTestSignal(t, entered)
+	ctx, cancel := context.WithTimeout(t.Context(), fenceTestTimeout)
+	defer cancel()
+	require.True(t, status.IsHandoffForced(w.SealHandoff(ctx)))
+	require.ErrorIs(t, waitFenceTestError(t, appended), context.Canceled)
 }
 
 func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *testing.T) {

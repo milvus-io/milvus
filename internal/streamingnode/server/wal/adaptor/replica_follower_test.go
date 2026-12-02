@@ -59,7 +59,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	client, root := kvfactory.GetEtcdAndPath()
 	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	snCatalog := streamingnode.NewCataLog(store)
+	snCatalog := claimTestWriter(t, streamingnode.NewCataLog(store), "p", 7)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(snCatalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 
@@ -100,7 +100,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	local := &roWALAdaptorImpl{readViews: snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, newQueryShutdownTestResMgr(nil), durable)}
 	defer local.readViews.CloseForHandoff()
 	local.follower = newFollower("p", local.readViews, durable)
-	control := newWriterViewControl(ctx, local, writer, durable)
+	control := newWriterViewControl(ctx, local, writer, durable, snCatalog)
 	defer control.Stop()
 	view.Meta.State = down
 	coordReport := make(chan qviews.QueryViewState, 1)
@@ -190,6 +190,7 @@ func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
 	t.Cleanup(resource.Resource().ReplicaClient().Close)
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	channel := types.PChannelInfo{Name: t.Name(), AccessMode: types.AccessModeRO, WALReplicaID: 2}
+	catalog = claimTestWriter(t, catalog, channel.Name, 1)
 	view := newQueryShutdownTestView(channel.Name+"_1v0", 1, viewpb.QueryViewState_QueryViewStateUp)
 	require.NoError(t, catalog.SaveQueryViews(ctx, channel.Name, []*viewpb.QueryViewOfShard{view}))
 	acquired := newQueryShutdownTestResMgr(nil)
@@ -308,6 +309,9 @@ func TestSealHandoffDrainsInsertWaitingForSegment(t *testing.T) {
 	instance, err := opener.Open(ctx, &wal.OpenOption{Channel: channel, DisableFlusher: true})
 	require.NoError(t, err)
 	w := instance.(*walAdaptorImpl)
+	tick, err := w.PersistedTimeTick()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, tick, w.param.LastTimeTickMessage.TimeTick())
 	waiting, ready := make(chan struct{}), make(chan struct{})
 	// Keep the allocating worker from completing CreateSegment before Seal.
 	defer close(ready)
@@ -360,7 +364,8 @@ func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	defer next.Close()
 	after, err := catalog.GetConsumeCheckpoint(ctx, name)
 	require.NoError(t, err)
-	require.EqualValues(t, 5, after.Term)
+	_, err = catalog.ClaimRecoveryWriter(ctx, name, 4)
+	require.ErrorIs(t, err, metastore.ErrRecoveryWriterFenced)
 	actual, _ := next.(*walAdaptorImpl).ReplicaPublisher().CleanupFloor(after.TimeTick)
 	require.Zero(t, actual)
 }
@@ -382,6 +387,7 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	require.NoError(t, err)
 	raw.Close()
 	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: utility.RecoveryMagicStreamingInitialized, Term: channel.Term}).IntoProto()
+	catalog = claimTestWriter(t, catalog, channel.Name, channel.Term)
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
 	// The catalog crash test covers how a split write retains this input.
 	anchor := (&utility.WALCheckpoint{MessageID: first.MessageID(), TimeTick: first.TimeTick()}).IntoProto()
@@ -410,14 +416,13 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 	for _, tc := range []struct {
-		name                                        string
-		checkpointed, promote, unconfirmed, advance bool
+		name                           string
+		checkpointed, promote, advance bool
 	}{
 		{name: "cold open with checkpointed commit", checkpointed: true},
 		{name: "commit first confirmed by writer startup barrier"},
 		{name: "promotion with commit in staged suffix", promote: true},
-		{name: "lease loss before Catchup with unchanged metadata", promote: true, unconfirmed: true},
-		{name: "lease loss before Catchup with late durable control update", promote: true, unconfirmed: true, advance: true},
+		{name: "lease loss before Catchup with late durable control update", promote: true, advance: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -444,7 +449,8 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 			if tc.checkpointed {
 				cp.TimeTick = confirmed.TimeTick()
 			}
-			require.NoError(t, resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}))
+			oldWriter := claimTestWriter(t, resource.Resource().StreamingNodeCatalog(), channel.Name, channel.Term)
+			require.NoError(t, oldWriter.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}))
 			channel.Term++
 			var writer wal.WAL
 			if !tc.promote {
@@ -456,15 +462,21 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 				require.NoError(t, openErr)
 				ro := reader.(*roWALAdaptorImpl)
 				require.NoError(t, ro.WaitThrough(ctx, confirmed.TimeTick()))
-				writer, err = ro.Promote(ctx, channel, !tc.unconfirmed, func(ctx context.Context) error {
+				var listSegments *mockey.Mocker
+				writer, err = ro.Promote(ctx, channel, func(ctx context.Context) error {
+					// This PChannel has no segments. Count catalog reads after staging
+					// to distinguish adoption from recovery at the claimed checkpoint.
+					listSegments = mockey.Mock(mockey.GetMethod(resource.Resource().StreamingNodeCatalog(), "ListSegmentAssignment")).Return(nil, nil).Build()
+					t.Cleanup(func() { listSegments.UnPatch() })
 					if tc.advance {
-						// Same WAL position, newer component publication. The pinned
-						// suffix must still reconstruct the committed transaction.
+						// The physical position stays fixed while embedded control advances.
 						cp.ControlCheckpointTimeTick = confirmed.TimeTick()
-						return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()})
+						require.ErrorIs(t, oldWriter.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}), metastore.ErrRecoveryWriterFenced)
 					}
 					return nil
 				})
+				require.NoError(t, err)
+				require.Zero(t, listSegments.Times())
 			}
 			require.NoError(t, err)
 			defer writer.Close()
@@ -517,15 +529,13 @@ func TestColdReplicaOpenFailures(t *testing.T) {
 				hook = mockey.Mock(mockey.GetMethod(catalog, "GetConsumeCheckpoint")).Return(nil, context.DeadlineExceeded).Build()
 			case "initial barrier":
 				hook = mockey.Mock(sendFirstTimeTick).Return(nil, context.DeadlineExceeded).Build()
-			case "writer term claim", "initial checkpoint":
-				if scenario == "writer term claim" {
-					cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: utility.RecoveryMagicStreamingInitialized, Term: 1}).IntoProto()
-					require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
-				}
+			case "writer term claim":
+				hook = mockey.Mock(mockey.GetMethod(catalog, "ClaimRecoveryWriter")).Return(nil, context.DeadlineExceeded).Build()
+			case "initial checkpoint":
 				hook = mockey.Mock(mockey.GetMethod(catalog, "SaveRecoverySnapshot")).Return(context.DeadlineExceeded).Build()
 			case "RO local views", "RW local views", "RW desired views":
 				cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: channel.Term}).IntoProto()
-				require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+				require.NoError(t, claimTestWriter(t, catalog, channel.Name, 1).SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
 				if scenario == "RW desired views" {
 					hook = mockey.Mock(mockey.GetMethod(queryCatalog, "ListQueryViews")).Return(nil, context.DeadlineExceeded).Build()
 				} else {
@@ -543,4 +553,11 @@ func TestColdReplicaOpenFailures(t *testing.T) {
 	opener.Close()
 	_, err := opener.Open(t.Context(), &wal.OpenOption{})
 	require.Error(t, err)
+}
+
+func claimTestWriter(t *testing.T, c metastore.StreamingNodeCataLog, ch string, term int64) metastore.StreamingNodeCataLog {
+	t.Helper()
+	writer, err := c.ClaimRecoveryWriter(t.Context(), ch, term)
+	require.NoError(t, err)
+	return writer
 }

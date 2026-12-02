@@ -195,7 +195,7 @@ func TestReplicaPromotionResults(t *testing.T) {
 		mockey.Mock((*replicaTestOpener).Open).Return(reader, nil).Build()
 
 		var promotions atomic.Int32
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, target types.PChannelInfo, _ bool, activate func(context.Context) error) (wal.WAL, error) {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, target types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 			promotions.Add(1)
 			if target.Term == 7 {
 				return nil, wal.ErrWriterTermConsumed
@@ -468,10 +468,9 @@ func TestReplicaLocallyReplacesWriterTerm(t *testing.T) {
 		})
 		defer c.Close()
 		mockey.Mock((*ReplicaControl).writerSource).Return(writerRegistration{}, nil, nil).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(side *handoffTestWAL, ctx context.Context, grant types.PChannelInfo, cooperative bool, activate func(context.Context) error) (wal.WAL, error) {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(side *handoffTestWAL, ctx context.Context, grant types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
 			require.Same(t, reader, side)
 			require.Equal(t, want, grant)
-			require.False(t, cooperative)
 			require.NoError(t, activate(ctx))
 			return next, nil
 		}).Build()
@@ -493,4 +492,28 @@ func TestReplicaLocallyReplacesWriterTerm(t *testing.T) {
 		require.Nil(t, roles[0].WriterTerm)
 		require.False(t, reader.closed.Load())
 	})
+}
+
+// Until the last local replica retires the control stream and WAL stay usable.
+func TestWaitForMigration(t *testing.T) {
+	c := newReplicaControl(1, nil, func(context.Context, string, *streamingpb.WALAdvertisement) error { return nil })
+	defer c.Close()
+	w := &replicaTestWAL{channel: types.PChannelInfo{Name: "p", WALReplicaID: 10, AccessMode: types.AccessModeRO}}
+	c.locals["p"] = &localReplica{id: 10, instance: w, target: replicaTarget{channel: w.channel}, state: streamingpb.LocalWALReplica_RO}
+	s, err := c.Connect()
+	require.NoError(t, err)
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, c.WaitForMigration(expired), context.Canceled)
+	require.Same(t, w, c.lookup("p"))
+	require.False(t, w.closed.Load())
+
+	_, err = s.Sync(&streamingpb.SyncWALReplicasRequest{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, c.WaitForMigration(ctx))
+	require.True(t, w.closed.Load())
+	_, err = c.Connect()
+	require.Error(t, err)
 }

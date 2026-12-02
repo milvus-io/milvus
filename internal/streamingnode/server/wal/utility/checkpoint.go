@@ -35,11 +35,7 @@ type WALCheckpoint struct {
 	MessageID message.MessageID // should always be not nil.
 	TimeTick  uint64
 	Magic     int64
-	// Term of the publisher that advanced this checkpoint. It fences the
-	// checkpoint advancement across term changes: a publisher whose term is
-	// older than the recorded one must never advance it (its takeover has been
-	// superseded), or WAL truncation would outrun the successor's inherited
-	// manifest coverage.
+	// Term of the writer that published this position.
 	Term int64
 	// ControlCheckpointTimeTick covers the embedded control effects, which may
 	// be ahead of the global replay position. It never authorizes WAL truncation.

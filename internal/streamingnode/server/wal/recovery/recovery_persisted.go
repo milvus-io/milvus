@@ -42,9 +42,6 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if r.checkpoint == nil {
 		return merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
-	if err := r.fenceConsumeCheckpoint(ctx, channelInfo.Term); err != nil {
-		return err
-	}
 	if r.ackTracker == nil {
 		r.installCheckpoint(r.checkpoint)
 	}
@@ -89,7 +86,7 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 }
 
 // MigrateReplicaCheckpoint prepares the cold writer's durable baseline before pinning a scanner.
-func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint) (*utility.WALCheckpoint, error) {
+func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
 	if cp.Magic == utility.RecoveryMagicRecoveryStorageV2 {
 		return cp, nil
 	}
@@ -100,7 +97,7 @@ func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, c
 	if err != nil {
 		return nil, err
 	}
-	r := newRecoveryStorage(channel, cp)
+	r := newRecoveryStorage(channel, cp, WithWriterCatalog(catalog))
 	defer r.closeRecoveryResources()
 	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", channel.String())))
 	if _, err := r.migrateLegacyRecoveryInfo(ctx, vchannels, segments); err != nil {
@@ -112,17 +109,19 @@ func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, c
 // FrozenSnapshot contains the durable writer baseline read while the old writer
 // continues serving appends. Ownership transfers to one RecoveryStorage.
 type FrozenSnapshot struct {
-	staged       *recoveryStorageImpl
-	unconfirmed  bool
-	commitReplay func()
-	Checkpoint   *utility.WALCheckpoint
-	vchannels    map[string]*streamingpb.VChannelMeta
-	segments     map[int64]*streamingpb.SegmentAssignmentMeta
-	summary      *walsummary.Snapshot
+	staged        *recoveryStorageImpl
+	WriterCatalog metastore.StreamingNodeCataLog
+	Checkpoint    *streamingpb.WALCheckpoint
+	vchannels     map[string]*streamingpb.VChannelMeta
+	segments      map[int64]*streamingpb.SegmentAssignmentMeta
+	summary       *walsummary.Snapshot
 }
 
-func ReadFrozenSnapshot(ctx context.Context, target types.PChannelInfo) (*FrozenSnapshot, error) {
-	catalog := resource.Resource().StreamingNodeCatalog()
+func ClaimWriterSnapshot(ctx context.Context, target types.PChannelInfo) (*FrozenSnapshot, error) {
+	catalog, err := resource.Resource().StreamingNodeCatalog().ClaimRecoveryWriter(ctx, target.Name, target.Term)
+	if err != nil {
+		return nil, err
+	}
 	checkpoint, err := catalog.GetConsumeCheckpoint(ctx, target.Name)
 	if err != nil {
 		return nil, err
@@ -136,73 +135,26 @@ func ReadFrozenSnapshot(ctx context.Context, target types.PChannelInfo) (*Frozen
 	if err != nil {
 		return nil, err
 	}
-	return &FrozenSnapshot{Checkpoint: utility.NewWALCheckpointFromProto(checkpoint), vchannels: vchannels, segments: segments, summary: summary}, nil
+	return &FrozenSnapshot{WriterCatalog: catalog, Checkpoint: checkpoint, vchannels: vchannels, segments: segments, summary: summary}, nil
 }
 
-// PrepareWriterSnapshot stages the local suffix before opening the writer. If
-// the source may still be persisting, a failed speculative load can be retried
-// with the same pinned suffix once the new writer has claimed the checkpoint.
-func PrepareWriterSnapshot(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, floor uint64, retention vchannel.QueryRetention, sourceDrained bool) (*FrozenSnapshot, error) {
-	s, err := ReadFrozenSnapshot(ctx, target)
-	if err == nil {
-		if s.Checkpoint != nil && floor > s.Checkpoint.TimeTick {
-			return nil, merr.WrapErrServiceUnavailable("replica buffer no longer covers writer recovery checkpoint")
-		}
-		s.unconfirmed = !sourceDrained
-		if err = s.Prepare(ctx, target, cursor, retention); err == nil {
-			return s, nil
-		}
-		s.Close()
-	}
-	if sourceDrained || ctx.Err() != nil {
-		return nil, err
-	}
-	return nil, nil
-}
-
-func cloneProtoMap[K comparable, V proto.Message](src map[K]V) map[K]V {
-	cloned := make(map[K]V, len(src))
-	for k, v := range src {
-		cloned[k] = proto.CloneOf(v)
-	}
-	return cloned
-}
-
-func equalProtoMap[K comparable, V proto.Message](a, b map[K]V) bool {
-	return maps.EqualFunc(a, b, func(x, y V) bool { return proto.Equal(x, y) })
-}
-
-// Confirm returns the writer's authoritative recovery input. On a change the
-// original cursor still covers the entire suffix for ordinary bounded recovery.
-func (s *FrozenSnapshot) Confirm(ctx context.Context, target types.PChannelInfo, cp *utility.WALCheckpoint) (*FrozenSnapshot, error) {
-	if s == nil || !s.unconfirmed {
-		return s, nil
-	}
-	actual, err := ReadFrozenSnapshot(ctx, target)
+// PrepareWriterSnapshot pins the source baseline under the successor's catalog term.
+func PrepareWriterSnapshot(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, floor uint64, retention vchannel.QueryRetention) (*FrozenSnapshot, error) {
+	s, err := ClaimWriterSnapshot(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	claimed := cp.IntoProto()
-	if !proto.Equal(claimed, actual.Checkpoint.IntoProto()) {
-		return nil, merr.WrapErrServiceUnavailable("writer checkpoint changed during recovery")
+	if s.Checkpoint == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("missing recovery checkpoint for open replica %s", target.Name)
 	}
-	expected := s.Checkpoint.IntoProto()
-	if expected != nil && cp != nil {
-		expected.Term = cp.Term
+	if floor > s.Checkpoint.TimeTick {
+		return nil, merr.WrapErrServiceUnavailable("replica buffer no longer covers writer recovery checkpoint")
 	}
-	matches := proto.Equal(expected, claimed) && equalProtoMap(s.vchannels, actual.vchannels) &&
-		equalProtoMap(s.segments, actual.segments) && s.summary.Equal(actual.summary)
-	if s.staged != nil {
-		// The staged modules own their copies. Release the comparison inputs
-		// before waiting for the new writer's WAL barrier.
-		s.vchannels, s.segments, s.summary = nil, nil, nil
+	if err := s.Prepare(ctx, target, cursor, retention); err != nil {
+		s.Close()
+		return nil, err
 	}
-	if matches {
-		s.unconfirmed = false
-		return s, nil
-	}
-	s.Close()
-	return actual, nil
+	return s, nil
 }
 
 // Prepare reconstructs writer modules and applies the local confirmed suffix
@@ -210,36 +162,28 @@ func (s *FrozenSnapshot) Confirm(ctx context.Context, target types.PChannelInfo,
 // side effects before activation. An older metadata format needs the existing
 // exclusive migration path and is restored after ownership changes.
 func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, retention vchannel.QueryRetention) error {
-	if s.Checkpoint == nil || s.Checkpoint.Magic != utility.RecoveryMagicRecoveryStorageV2 {
+	if s.Checkpoint.GetRecoveryMagic() != utility.RecoveryMagicRecoveryStorageV2 {
 		return nil
 	}
-	// The recovery modules take ownership of these values and may mutate them.
-	vchannels, segments, manifest := s.vchannels, s.segments, s.summary
-	if s.unconfirmed {
-		vchannels = cloneProtoMap(vchannels)
-		segments = cloneProtoMap(segments)
-		manifest = manifest.Clone()
-	}
-	r := newRecoveryStorage(target, s.Checkpoint, WithQueryRetention(retention))
+	r := newRecoveryStorage(target, utility.NewWALCheckpointFromProto(s.Checkpoint), WithQueryRetention(retention))
 	s.staged = r
 	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", target.String())))
 	r.taskScheduler.staging.Store(true)
-	if err := validateRecoveredViewMeta(vchannels, segments, true); err != nil {
+	if err := validateRecoveredViewMeta(s.vchannels, s.segments, true); err != nil {
 		return err
 	}
 	summary, err := r.newSummaryManager(moduleapi.Runtime{Scheduler: r.taskScheduler, Notifier: r})
 	if err != nil {
 		return err
 	}
-	summary.RestoreSnapshot(manifest)
-	if err := r.initRecoveryModules(ctx, vchannels, segments, summary); err != nil {
+	summary.RestoreSnapshot(s.summary)
+	if err := r.initRecoveryModules(ctx, s.vchannels, s.segments, summary); err != nil {
 		return err
 	}
-	batch, release, err := cursor.StageAvailable(s.unconfirmed)
+	batch, err := cursor.TakeAvailable()
 	if err != nil {
 		return err
 	}
-	s.commitReplay = release
 	for _, msg := range batch {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -266,11 +210,7 @@ func (s *FrozenSnapshot) Recover(ctx context.Context, builder RecoveryStreamBuil
 	if s == nil || s.staged == nil {
 		return RecoverRecoveryStorage(ctx, builder, cp, barrier, append(opts, WithFrozenSnapshot(s))...)
 	}
-	if s.commitReplay != nil {
-		s.commitReplay()
-	}
 	r := s.staged
-	r.checkpoint.Term = cp.Term
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -840,7 +780,7 @@ func (r *recoveryStorageImpl) persistLegacyRecoveryMigration(
 	if err := r.alignCollectionSchema(ctx, migration.vchannels); err != nil {
 		return err
 	}
-	return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
+	return r.writerCatalog.SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
 		LegacyReplayAnchor: migration.replayAnchor.IntoProto(),
 		VChannels:          migration.vchannels,
 		SegmentAssignments: migration.segments,
@@ -1032,27 +972,4 @@ func segmentInPartition(
 ) bool {
 	return segmentInVChannel(segment, vchannel) &&
 		segment.GetPartitionId() == partition.GetPartitionId()
-}
-
-func (r *recoveryStorageImpl) fenceConsumeCheckpoint(ctx context.Context, term int64) error {
-	if r.checkpoint == nil || r.checkpoint.MessageID == nil {
-		// Unreachable: the checkpoint is loaded or initialized above.
-		return nil
-	}
-	if r.checkpoint.Term == term {
-		// Already claimed by this term: a reopen with no ownership change.
-		return nil
-	}
-	stamped := r.checkpoint.Clone()
-	stamped.Term = term
-	if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: stamped.IntoProto(),
-	}); err != nil {
-		return err
-	}
-	// Every snapshot the background persist builds clones this, so the term
-	// rides along with each later advancement.
-	r.checkpoint = stamped
-	r.Logger().Info(ctx, "consume checkpoint claimed", mlog.Int64("term", term))
-	return nil
 }

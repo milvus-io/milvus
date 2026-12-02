@@ -33,7 +33,7 @@ Resource ownership determines the outcome of a failure. A cold Open owns everyth
 | First RO open | The current registration receives the new ID. Read the etcd checkpoint and durable views, open the shared WAL at the safe position, establish the reader and advertise RO. | Report RO when the reader is usable. Views recover individually. Transient read failures leave the instance Opening. Report Closed only after abandoning and cleaning up the attempt. |
 | First RW(t) open | Verify the grant. With a predecessor, use a temporary reader to catch up and cooperate. Otherwise recover from durable state. Fence the old writer, finish recovery through the term's RecoveryBarrier, open write admission and advertise RW(t). | Report RW(t) on success. On terminal cold-open failure, drain the write side, close the temporary reader and withdraw any possibly published route before reporting Closed. A previously installed and advertised RO follows the promotion rule below. |
 | Promote RO to RW(t) | Keep the established reader, pin a recovery cursor, build writer-side RecoveryStorage and complete handoff or failover before enabling writes. | Report RW(t) on success. On terminal failure stop the new writer's external effects, release temporary resources, confirm the RO advertisement and report RO. The reader retains its ID even if the attempt consumed the term. |
-| Demote RW(t) to RO | After accepting the target, continue serving until the successor catches up. Catchup stops new persistence and drains in-flight commits. Seal stops Append and Strong admission, drains writes, updates the route and releases writer resources. | Report RO when complete. Report Preparing while an RPC has timed out, the drain is incomplete or the advertisement outcome is unknown. Once admission closes, draining must run to completion. |
+| Demote RW(t) to RO | After accepting the target, continue serving until the successor catches up. Catchup stops new persistence and drains in-flight commits. Seal stops Append and Strong admission, drains writes and releases writer resources. Local reconciliation updates the route independently of the Seal reply. | Report RO when complete. Report Preparing while an RPC has timed out, the drain is incomplete or the advertisement outcome is unknown. Once admission closes, draining must run to completion. |
 | Remove or close | Removing the ID, closing the whole PChannel or an independent instance-wide failure transfers cleanup to Closing. Stop admission, drain writer and query references, stop background work and withdraw the route. | Keep the old ID in the inventory as Preparing during cleanup, then enter Closed. Future placement on the same node requires a new ID. |
 | Retain the target | The ID, actual role and writer term match. Update QueryView participants after membership changes and the advertisement after CChannel changes. | Reuse the WAL. Retry an advertisement I/O failure independently and report the existing role after publication. |
 
@@ -55,11 +55,11 @@ sequenceDiagram
     B->>B: Observe T on the existing scanner
     B->>A: WALHandoffCatchup(8)
     A-->>B: Persistence drained, appends still open
-    B->>B: Stage writer from frozen baseline and follow tail
+    B->>B: CAS catalog term 7 to 8, stage writer from frozen baseline and follow tail
     B->>A: SealWALHandoff(8)
-    A-->>B: Writes drained and old RW route withdrawn
+    A-->>B: Writes drained (including forced completion)
     A-->>C: RO under original ID
-    B->>B: Verify grant, fence old writer and observe own barrier
+    B->>B: Verify grant, fence old WAL writer and observe own barrier
     B-->>C: RW(8) advertised under original ID
 ```
 
@@ -67,9 +67,9 @@ Coord can receive the final reports in either order. B requires a writer grant, 
 
 | Interruption | What A can still do | How B and Coord proceed |
 | --- | --- | --- |
-| Preparing or waiting for the TimeTick | A retains full RW(7) capability. | B asks A to persist a TimeTick and waits for its scanner to observe it. A returns the same point on a retry for that term. If A's registration disappears, B verifies its grant and takes the failover path. |
+| Preparing or waiting for the TimeTick | A retains full RW(7) capability. | B samples A's persisted TimeTick and waits for its scanner to observe it. A returns the same point on a retry for that term. If A's registration disappears, B verifies its grant and takes the failover path. |
 | Catchup started, before Seal | Persistence admission is closed and work may still be draining. Appends remain open. | Confirm or retry the same Catchup if its outcome is unknown. If B abandons promotion it reports RO. Coord grants a higher term for the next attempt. A can hand off to that successor or change term locally if reselected. |
-| Seal started, reply lost or RO advertisement unconfirmed | Write admission is closed. Outstanding writes and route publication may still be in flight. | A finishes draining and updating the route. B retries Seal or verifies its effect without requiring A to produce another TimeTick. A replacement successor C waiting to catch up must resolve the writer again when A's route changes or the wait times out. Stale RPCs cannot change admission for a newer term. |
+| Seal started, reply lost or RO advertisement unconfirmed | Write admission is closed. Outstanding writes and route publication may still be in flight. | A finishes draining and updates the route asynchronously. B retries Seal or verifies retirement on the original lease. A replacement successor C waiting to catch up must resolve the writer again when A's route changes or the wait times out. Stale RPCs cannot change admission for a newer term. |
 | A sealed, B's activation unpublished | A can operate only as a reader. | B completes recovery. If the writer exists but the session PUT outcome is unknown, read back that registration, retry publication and report Preparing. If B ultimately abandons the writer, it releases write-side state and reports RO, allowing Coord to grant a higher term. |
 | A or B crashes | The lost registration cannot report. A surviving A retains its current drain stage. | If A exits, authorized B takes over from etcd, object storage and the WAL. If B exits, Coord selects a successor using current resource-group placement and raises the term. It cooperates with A if A can still write, or recovers from durable state if A has sealed. If both exit, cold-start newly allocated IDs. |
 
