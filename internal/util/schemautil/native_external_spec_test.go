@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package indexcgowrapper
+package schemautil
 
 import (
 	"testing"
@@ -29,7 +29,7 @@ import (
 func TestMarshalBuildIndexInfoNormalizesHistoricalSpec(t *testing.T) {
 	info := &indexcgopb.BuildIndexInfo{CollectionID: 42, ExternalSpec: `{"Format":"paimon-table","Snapshot_Id":9007199254740993,"Scan_Mode":"data-split","custom":{"n":9007199254740993}}`}
 	original := proto.Clone(info)
-	encoded, err := marshalBuildIndexInfo(info)
+	encoded, err := MarshalBuildIndexInfoForNative(info)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(original, info))
 	var decoded indexcgopb.BuildIndexInfo
@@ -40,10 +40,10 @@ func TestMarshalBuildIndexInfoNormalizesHistoricalSpec(t *testing.T) {
 }
 
 func TestMarshalBuildIndexInfoRejectsInvalidSpec(t *testing.T) {
-	_, err := marshalBuildIndexInfo(&indexcgopb.BuildIndexInfo{ExternalSpec: `{"Scan_Mode":true}`})
+	_, err := MarshalBuildIndexInfoForNative(&indexcgopb.BuildIndexInfo{ExternalSpec: `{"Scan_Mode":true}`})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-	_, err = marshalBuildIndexInfo(&indexcgopb.BuildIndexInfo{ExternalSpec: `{"extfs":{"region":"us-east-1"},"EXTFS":{"use_ssl":"true"}}`})
+	_, err = MarshalBuildIndexInfoForNative(&indexcgopb.BuildIndexInfo{ExternalSpec: `{"extfs":{"region":"us-east-1"},"EXTFS":{"use_ssl":"true"}}`})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, `external spec keys "extfs" and "EXTFS" differ only in case`)
 }
