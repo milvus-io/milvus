@@ -373,6 +373,39 @@ TEST(AsyncLoadExecutorTest, QueuedTaskKeepsBoundExecutorAlive) {
     EXPECT_TRUE(ran);
 }
 
+// Draining a group must release callable captures even while its adapter lives.
+TEST(AsyncLoadExecutorTest, DrainedGroupReleasesTaskCaptures) {
+    auto pool = MakeLoadPriorityExecutor(
+        {1, 1}, std::make_shared<folly::NamedThreadFactory>("load-lifetime"));
+    auto bound = ResolveLoadExecutor(
+        folly::getKeepAliveToken(pool.get()), LoadSchedulingPriority::High, 42);
+    for (int round = 0; round < 2; ++round) {
+        std::promise<void> started, release, drained;
+        auto gate = release.get_future().share();
+        bound->add([&] {
+            started.set_value();
+            gate.wait();
+        });
+        started.get_future().wait();
+        auto unblock = folly::makeGuard([&] { release.set_value(); });
+        auto payload = std::make_shared<int>(round);
+        std::weak_ptr<int> released = payload;
+        for (int i = 0; i < 64; ++i) {
+            bound->add([payload] {});
+        }
+        payload.reset();
+        EXPECT_FALSE(released.expired());
+        bound->add([&] { drained.set_value(); });
+        release.set_value();
+        unblock.dismiss();
+        drained.get_future().wait();
+        EXPECT_TRUE(released.expired());
+        EXPECT_EQ(GetLoadSequence(bound.get()), 42);
+    }
+    bound.reset();
+    pool->join();
+}
+
 // One worker makes task reservations observable in execution order. Keep all
 // classes backlogged for two complete rounds, then verify empty-class skipping.
 TEST(AsyncLoadExecutorTest, WeightedPrioritiesKeepSequenceAndMakeProgress) {
