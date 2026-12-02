@@ -221,6 +221,7 @@ func (s *mixCoordImpl) initInternal() error {
 		s.datacoordServer.SetTiKVClient(s.tikvCli)
 	}
 
+	s.rootcoordServer.SetPartitionLoadChecker(s.queryCoordServer.PartitionInUse)
 	s.rootcoordServer.SetMixCoord(s)
 	s.datacoordServer.SetMixCoord(s)
 	s.queryCoordServer.SetMixCoord(s)

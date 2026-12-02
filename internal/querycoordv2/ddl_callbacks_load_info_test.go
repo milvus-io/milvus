@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -276,6 +277,12 @@ func (suite *ServiceSuite) TestDDLCallbacksLoadPartition() {
 			continue
 		}
 
+		original, ok := suite.metaStore.GetCollection(collection)
+		suite.Require().True(ok)
+		updated := *original
+		updated.Partitions = append(slices.Clone(original.Partitions), 200)
+		suite.metaStore.PutCollection(&updated)
+
 		req := &querypb.LoadPartitionsRequest{
 			CollectionID:  collection,
 			PartitionIDs:  append(suite.partitions[collection], 200),
@@ -312,7 +319,7 @@ func (suite *ServiceSuite) TestDDLCallbacksLoadPartition() {
 	suite.meta.AddResourceGroup(ctx, "rg3", cfg)
 
 	// An existing collection that is not loaded.
-	suite.metaStore.PutCollection(&metacache.CollectionInfo{ID: 999, Schema: &schemapb.CollectionSchema{}})
+	suite.metaStore.PutCollection(&metacache.CollectionInfo{ID: 999, Schema: &schemapb.CollectionSchema{}, Partitions: []int64{888}})
 	// test load 3 replica in 1 rg, should pass rg check
 	req := &querypb.LoadPartitionsRequest{
 		CollectionID:   999,

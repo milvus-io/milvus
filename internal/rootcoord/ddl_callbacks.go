@@ -199,9 +199,23 @@ func waitUntilSchemaDropReady(ctx context.Context) error {
 // Some API like AlterCollection can be called with alias or collection name,
 // so we need to get the real collection name to add resource key lock.
 func (c *Core) startBroadcastWithAliasOrCollectionLock(ctx context.Context, dbName string, collectionNameOrAlias string) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, true)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to get collection by name")
+	for {
+		coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, true)
+		if err != nil {
+			return nil, merr.Wrap(err, "failed to get collection by name")
+		}
+		b, err := c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
+		if err != nil {
+			return nil, err
+		}
+		current, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, true)
+		if err != nil {
+			b.Close()
+			return nil, err
+		}
+		if current.Name == coll.Name {
+			return b, nil
+		}
+		b.Close()
 	}
-	return c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
 }

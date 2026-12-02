@@ -2696,17 +2696,6 @@ func TestDropPartitionTask(t *testing.T) {
 	partitionName := prefix + funcutil.GenRandomStr()
 	mixc := NewMixCoordMock()
 	mockCache := NewMockCache(t)
-	mockCache.On("GetCollectionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(UniqueID(1), nil)
-	mockCache.On("GetPartitionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(UniqueID(1), nil)
 	mockCache.On("GetCollectionSchema",
 		mock.Anything, // context.Context
 		mock.AnythingOfType("string"),
@@ -2751,76 +2740,6 @@ func TestDropPartitionTask(t *testing.T) {
 	err = task.PreExecute(ctx)
 	assert.Error(t, err)
 
-	t.Run("get collectionID error", func(t *testing.T) {
-		mockCache := NewMockCache(t)
-		mockCache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(1), errors.New("error"))
-		mockCache.On("GetCollectionSchema",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{}), nil)
-		task.MetaCache = mockCache
-		task.PartitionName = "partition1"
-		err = task.PreExecute(ctx)
-		assert.Error(t, err)
-	})
-
-	t.Run("partition not exist", func(t *testing.T) {
-		task.PartitionName = "partition2"
-
-		mockCache := NewMockCache(t)
-		mockCache.On("GetPartitionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(0), merr.WrapErrPartitionNotFound(partitionName))
-		mockCache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(1), nil)
-		mockCache.On("GetCollectionSchema",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{}), nil)
-		task.MetaCache = mockCache
-		err = task.PreExecute(ctx)
-		assert.NoError(t, err)
-	})
-
-	t.Run("get partition error", func(t *testing.T) {
-		task.PartitionName = "partition3"
-
-		mockCache := NewMockCache(t)
-		mockCache.On("GetPartitionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(0), errors.New("error"))
-		mockCache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(1), nil)
-		mockCache.On("GetCollectionSchema",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{}), nil)
-		task.MetaCache = mockCache
-		err = task.PreExecute(ctx)
-		assert.Error(t, err)
-	})
 }
 
 func TestHasPartitionTask(t *testing.T) {

@@ -2,6 +2,7 @@ package materializedview
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,11 +14,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
 )
@@ -214,4 +217,53 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 	exists, err := c.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: targetNames[1]})
 	s.Require().NoError(merr.CheckRPCCall(exists, err))
 	s.False(exists.Value)
+}
+
+// LoadPartitions carries IDs resolved at Proxy before QueryCoord takes the DDL
+// lock. Recreating the same partition name must not revive an old ID.
+func (s *WriteSuite) TestDropInheritedLoadedPartition() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	client := s.Cluster.MilvusClient
+	source := "partition_" + funcutil.GenRandomStr()
+	target := source + "_mv"
+	schema, err := proto.Marshal(integration.ConstructSchema(source, 4, false))
+	s.Require().NoError(err)
+	s.Require().NoError(merr.CheckRPCCall(client.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{CollectionName: source, Schema: schema, ShardsNum: 1})))
+	defer client.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: source})
+	const name = "victim"
+	part := &milvuspb.CreatePartitionRequest{CollectionName: source, PartitionName: name}
+	s.Require().NoError(merr.CheckRPCCall(client.CreatePartition(ctx, part)))
+	mv, err := client.CreateMaterializedView(ctx, &milvuspb.CreateMaterializedViewRequest{
+		MaterializedViewName: target,
+		Query: &milvuspb.MaterializedViewQuery{
+			CollectionName: source, OutputFields: []string{integration.Int64Field, integration.FloatVecField},
+		},
+	})
+	s.Require().NoError(merr.CheckRPCCall(mv, err))
+	targetPartitionID := func() int64 {
+		parts, err := client.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{CollectionName: target})
+		s.Require().NoError(merr.CheckRPCCall(parts, err))
+		i := slices.Index(parts.PartitionNames, name)
+		s.Require().NotEqual(-1, i)
+		return parts.PartitionIDs[i]
+	}
+	oldID := targetPartitionID()
+	index := &milvuspb.CreateIndexRequest{
+		CollectionName: target, FieldName: integration.FloatVecField,
+		ExtraParams: integration.ConstructIndexParam(4, integration.IndexFaissIDMap, metric.L2),
+	}
+	s.Require().NoError(merr.CheckRPCCall(client.CreateIndex(ctx, index)))
+	load := &milvuspb.LoadPartitionsRequest{CollectionName: target, PartitionNames: []string{name}}
+	s.Require().NoError(merr.CheckRPCCall(client.LoadPartitions(ctx, load)))
+	drop := &milvuspb.DropPartitionRequest{CollectionName: source, PartitionName: name}
+	s.Require().ErrorContains(merr.CheckRPCCall(client.DropPartition(ctx, drop)), target+"."+name)
+	s.Require().Equal(oldID, targetPartitionID())
+	s.Require().NoError(merr.CheckRPCCall(client.ReleasePartitions(ctx, &milvuspb.ReleasePartitionsRequest{CollectionName: target, PartitionNames: []string{name}})))
+	s.Require().NoError(merr.CheckRPCCall(client.DropPartition(ctx, drop)))
+	s.Require().NoError(merr.CheckRPCCall(client.CreatePartition(ctx, part)))
+	s.Require().NotEqual(oldID, targetPartitionID())
+	stale := &querypb.LoadPartitionsRequest{CollectionID: mv.MaterializedViewId, PartitionIDs: []int64{oldID}}
+	s.Require().ErrorIs(merr.CheckRPCCall(s.Cluster.MixCoordClient.LoadPartitions(ctx, stale)), merr.ErrPartitionNotFound)
+	s.Require().NoError(merr.CheckRPCCall(client.LoadPartitions(ctx, load)))
 }
