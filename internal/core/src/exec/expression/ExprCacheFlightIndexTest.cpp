@@ -202,11 +202,11 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
         field = schema->AddDebugField("value", type, true);
         FieldDataPtr data;
         if (json) {
-            data = expr_index::JsonField({R"({"a": 1})",
-                                          R"({"a": [1, 2]})",
-                                          R"({"a": 3})",
-                                          R"({"a": "x"})",
-                                          R"({"a": null})",
+            data = expr_index::JsonField({R"({"a": 1, "items": [1, 2]})",
+                                          R"({"a": [1, 2], "items": [2, 1]})",
+                                          R"({"a": 3, "items": [3]})",
+                                          R"({"a": "x", "items": "x"})",
+                                          R"({"a": null, "items": null})",
                                           R"({})"},
                                          true);
         } else {
@@ -224,7 +224,7 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
             type,
             index::INVERTED_INDEX_TYPE,
             {data},
-            json ? Config{{JSON_PATH, ""}, {JSON_CAST_TYPE, "JSON"}}
+            json ? Config{{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}
                  : Config::object());
         if (!json) {
             expr_index::DecorateIndex(opened, [g = gate](auto reader) {
@@ -232,6 +232,16 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
             });
         }
         expr_index::InstallIndex(*segment, field, type, std::move(opened));
+        if (json) {
+            // Typed path indexes replace the retired physical JSON flat index.
+            auto arrays = expr_index::BuildIndex(
+                field,
+                type,
+                index::INVERTED_INDEX_TYPE,
+                {data},
+                {{JSON_PATH, "/items"}, {JSON_CAST_TYPE, "ARRAY_DOUBLE"}});
+            expr_index::InstallIndex(*segment, field, type, std::move(arrays));
+        }
     }
     void
     LoadArray() {
@@ -291,7 +301,7 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
     ExprCacheFlightCoordinator::Key
     Key(const expr::TypedExprPtr& expr) {
         return {{segment->get_segment_id(),
-                 expr->ToString(),
+                 expr->CacheSignature(),
                  segment->CaptureReadSnapshot()->GetExprCacheGeneration()},
                 rows,
                 manager.ConfigEpoch()};
@@ -355,7 +365,7 @@ TEST_P(ExprCacheFlightIndexTest, JsonRowPredicatesAndExistsJoinFlights) {
     expr::ColumnInfo column(field, DataType::JSON, {"a"});
     predicates.push_back(std::make_shared<expr::ExistsExpr>(column));
     predicates.push_back(std::make_shared<expr::JsonContainsExpr>(
-        column,
+        expr::ColumnInfo(field, DataType::JSON, {"items"}),
         proto::plan::JSONContainsExpr_JSONOp_ContainsAll,
         true,
         std::vector{Int(1), Int(2)}));
@@ -386,7 +396,7 @@ TEST_P(ExprCacheFlightIndexTest, JsonRowPredicatesAndExistsJoinFlights) {
         EXPECT_EQ(actual.batch_sizes, expected.batch_sizes);
         ExpectSame(actual.result, expected.result);
         EXPECT_EQ(manager.GetEntryCount(), 0);
-        // Real producer, including nested JSON validity-cache computation.
+        // Real producer must cache the complete typed-path result and validity.
         ExpectSame(EvalExprInBatches(expr, segment.get(), rows).result,
                    expected.result);
         EXPECT_GT(manager.GetEntryCount(), 0);

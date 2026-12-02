@@ -47,7 +47,8 @@ class ExprCacheGeneration {
     // Call under the manager's shared state lock, before creating any backend
     // entries or per-generation metadata. First use and retirement share one
     // atomic modification order: either retirement rejects the write, or it
-    // observes kBackendUsed and drains this writer using the exclusive lock.
+    // observes kBackendUsed and excludes metadata publication with the exclusive
+    // lock. Already-owned disk files may finish I/O after detachment.
     bool
     TryUseBackend() noexcept {
         auto state = state_.load(std::memory_order_acquire);

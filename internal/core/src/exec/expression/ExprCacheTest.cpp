@@ -5469,7 +5469,7 @@ TEST_P(ExprCacheGenerationTest, DisabledCacheStillDetachesUsedGeneration) {
 TEST_P(ExprCacheGenerationTest,
        UnusedPublicationAndDestructionDoNotWaitForUnrelatedDiskIO) {
     if (GetParam() != milvus::exec::CacheMode::Disk) {
-        GTEST_SKIP() << "Disk lookups retain the manager lock during I/O";
+        GTEST_SKIP() << "Uses a blocked disk read";
     }
     using namespace milvus;
     using namespace milvus::segcore;

@@ -148,6 +148,46 @@ class ExprCacheFlightTest : public ::testing::TestWithParam<CacheMode> {
     }
 };
 
+TEST_P(ExprCacheFlightTest, CanonicalIdentityAndDomainsSurviveHashCollisions) {
+    auto first = flights.TryJoin(Key());
+    ASSERT_TRUE(first.IsLeader());
+    auto same = flights.TryJoin(Key());
+    ASSERT_TRUE(same);
+    EXPECT_FALSE(same.IsLeader());
+
+    auto different = Key("different predicate");
+    different.cache_key.signature.hash = Key().cache_key.signature.hash;
+    auto collision = flights.TryJoin(different);
+    ASSERT_TRUE(collision.IsLeader());
+
+    auto derived = Key();
+    derived.cache_key.signature = derived.cache_key.signature.Derive(1);
+    derived.cache_key.signature.hash = Key().cache_key.signature.hash;
+    auto domain = flights.TryJoin(derived);
+    ASSERT_TRUE(domain.IsLeader());
+    EXPECT_EQ(flights.GetStats().flights, 3);
+    EXPECT_EQ(flights.GetStats().waiters, 1);
+}
+
+TEST_P(ExprCacheFlightTest, MovedFollowerOutputRetainsMaterializationLease) {
+    auto producer = flights.TryJoin(Key());
+    ASSERT_TRUE(producer.IsLeader());
+    flights.Complete(producer, Bits());
+    auto follower = Compute([] {
+        ADD_FAILURE() << "ready flight should supply the result";
+        return Full();
+    });
+    producer.Reset();
+    const auto retained = manager.GetMaterializationBytes();
+    ASSERT_GT(retained, 0);
+    auto column = ExprCacheHelper::MoveToColumn(std::move(follower.result),
+                                                std::move(follower.valid));
+    EXPECT_EQ(column->size(), rows);
+    EXPECT_EQ(manager.GetMaterializationBytes(), retained);
+    column.reset();
+    EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+}
+
 TEST_P(ExprCacheFlightTest, ReadyBeforeWaitAndReaderOutlivesMapEntry) {
     flight_config.max_flights = 1;
     flights.Configure(flight_config);

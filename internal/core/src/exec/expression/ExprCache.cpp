@@ -215,8 +215,8 @@ ExprResCacheManager::RetireGeneration(
     if (!generation->Retire()) {
         return retired;
     }
-    // Drain puts that passed the token check before retirement. Later puts
-    // still check the token under this lock and cannot recreate the entries.
+    // Exclude metadata publication and drain memory puts. Disk I/O already
+    // holding a file owner can finish after detachment without republishing.
     std::unique_lock state_lock(state_mutex_);
     const ExprCacheSegmentKey key{segment_id, generation->id};
     if (entry_pool_) {

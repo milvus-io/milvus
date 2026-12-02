@@ -203,7 +203,7 @@ through `Flights()`.
 `const ExprCacheFlightOptions*`, containing the request cancellation token.
 Passing a non-null options pointer explicitly declares that the compute lambda
 independently produces a complete row-level result/validity pair. The default
-is no coordination; `GetOrComputeBitmap` does not opt in internal artifacts.
+is no coordination; only complete expression results opt in.
 
 ## Design Details
 
@@ -1090,19 +1090,19 @@ complete computation boundaries pass `ExprCacheFlightOptions` to the helper:
 Element-domain results are excluded even when their element count happens to
 equal the segment row count. Array contains projects each term's hits to rows
 before combining them. Indexed array equality completes candidate projection
-and raw-array verification before sharing the result. Neither intermediate
-candidates nor internal `json-flat-validity:*` artifacts join a flight.
+and raw-array verification before sharing the result. Intermediate candidates
+do not join a flight. Physical JSON flat index paths and their internal validity
+artifacts have been removed.
 
 Other JSON statistics paths with separate `TryCacheGet` and `CachePut` calls,
 passive RawData capture, PK/NGRAM/GIS paths, whole-filter caching, and logical
 `AND`/`OR`/`NOT` results do not participate. Arithmetic or other expression
 paths are not implicitly enabled by their use of the result cache. Growing
-segments remain excluded even when memory-mode growing caching is enabled.
+segments remain excluded in both backends.
 
 A final slice or gather is allowed when the coordinated computation is still
-independent of request masks and offsets. In particular, the JSON flat binary
-range full-bitmap-and-gather path uses the common index entry point. Each
-request prepares its arguments and reader selection before coordination, then
+independent of request masks and offsets. Each request prepares its arguments
+and reader selection before coordination, then
 stores the returned bitmaps and advances its own cursor as it would on a cache
 hit. The coordinator never retains a physical expression, reader, `EvalCtx`,
 or callback that borrows another request's state.
@@ -1272,8 +1272,8 @@ instance therefore does not retire another instance's cache generation.
 All online state publications pass through `PublishStateOnline`. After acquiring
 the exclusive `PublishLease` and draining old readers, it retires the previous
 token with an atomic flag and publishes the new state before releasing the
-lease. Backend detachment happens after releasing the lease, because acquiring
-backend cleanup must not hold a segment publication lease. This post-publication
+lease. Backend detachment happens after releasing the lease: backend cleanup
+must not hold a segment publication lease. This post-publication
 cleanup is best effort: cache initialization or detachment exceptions cannot
 turn an already committed publication into a reported failure. Gate acquisition failures
 and cancellation leave the previous token and
@@ -1297,7 +1297,9 @@ Retirement and first backend use share one atomic token state. After admission,
 memory entry, disk file, Clock record, or ineligible-segment metadata. If
 retirement wins, registration rejects the write. If registration wins,
 retirement observes the sticky backend-use bit and takes the exclusive manager
-lock to drain the writer. A retired token with no backend use returns without
+lock to exclude metadata publication and drain memory writes. Disk I/O already
+holding a file owner may finish after detachment without republishing.
+A retired token with no backend use returns without
 acquiring that lock, including during sealed publication and destruction.
 The bit is never reset by eviction, Clear, or disable/re-enable; the current
 enabled flag is not evidence that a generation needs no cleanup. Misses,

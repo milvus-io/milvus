@@ -69,7 +69,7 @@ TEST(ExprCacheFlightTextTest,
 
     auto snapshot = segment->CaptureReadSnapshot();
     ExprCacheFlightCoordinator::Key key{{segment->get_segment_id(),
-                                         phrase->filter()->ToString(),
+                                         phrase->filter()->CacheSignature(),
                                          snapshot->GetExprCacheGeneration()},
                                         4,
                                         manager.ConfigEpoch()};
@@ -124,7 +124,8 @@ TEST(ExprCacheFlightTextTest,
     auto cancelled_phrase =
         GetMatchExpr(schema, "green blue", OpType::PhraseMatch, 0);
     auto cancel_key = key;
-    cancel_key.cache_key.signature = cancelled_phrase->filter()->ToString();
+    cancel_key.cache_key.signature =
+        cancelled_phrase->filter()->CacheSignature();
     auto cancel_producer = flights.TryJoin(cancel_key);
     folly::CancellationSource cancellation;
     auto cancelled = std::async(std::launch::async, [&] {
@@ -154,7 +155,7 @@ TEST(ExprCacheFlightTextTest,
     for (auto op : {OpType::TextMatch, OpType::TextMatchFuzzy}) {
         auto text_match = GetMatchExpr(schema, "red", op, 0);
         auto text_key = key;
-        text_key.cache_key.signature = text_match->filter()->ToString();
+        text_key.cache_key.signature = text_match->filter()->CacheSignature();
         auto text_producer = flights.TryJoin(text_key);
         auto text_follower = std::async(std::launch::async, [&] {
             return ExecuteQueryExpr(
