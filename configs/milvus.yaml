@@ -1715,6 +1715,11 @@ quotaAndLimits:
       dataNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in DataNodes
       queryNodeMemoryLowWaterLevel: 0.85 # (0, 1], memoryLowWaterLevel in QueryNodes
       queryNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in QueryNodes
+      # (0, 1], low water level of the average memory usage over the QueryNodes
+      # that serve a collection, weighted by node memory.
+      # queryNodeMemoryLowWaterLevel/HighWaterLevel still apply to each QueryNode.
+      queryNodeMemoryAvgLowWaterLevel: 0.85
+      queryNodeMemoryAvgHighWaterLevel: 0.95 # (0, 1], high water level of the average memory usage over the QueryNodes that serve a collection
     growingSegmentsSizeProtection:
       # No action will be taken if the growing segments size is less than the low watermark.
       # When the growing segments size exceeds the low watermark, the dml rate will be reduced,
@@ -1877,6 +1882,8 @@ streaming:
     concurrencyRatio: 4 # The concurrency ratio based on number of CPU for wal broadcaster, 4 by default.
   txn:
     defaultKeepaliveTimeout: 10s # The default keepalive timeout for wal txn, 10s by default
+    tombstoneMaxCount: 1024 # Maximum retained entries per WAL in each of the successful and expired transaction caches; zero disables retention.
+    tombstoneMaxLifetime: 1m # Maximum transaction result retention relative to WAL TimeTick; capacity eviction may shorten this window.
   walWriteAheadBuffer:
     capacity: 64m # WAB cache capacity. Capacity/keepalive eviction only removes records consumed by RecoveryStorage and preserves the durable catchup anchor. Also scales walRateLimit.writeAheadBuffer.slowdownRatio.
     keepalive: 30s # WAB cache TTL. Expired records are evictable only after RecoveryStorage consumes them; the durable catchup anchor is retained.
@@ -1913,6 +1920,10 @@ streaming:
       # If the binary size of l0 segment is greater than this size, it will be flushed.
       maxSize: 32m
   summary:
+    maxRetentionBytes: 4GB # Retained WALSummary object capacity per PChannel. Regular GC runs only above this size and never removes a whole chunk if the remaining size would fall below it. Nonnegative integer with optional binary K/KB, M/MB or G/GB suffix. Zero disables only the capacity floor; invalid values prevent WAL opening. Applied when the WAL opens.
+    maxRetentionDuration: 24h # Minimum age of Summary history for regular GC and of object modification time for orphan GC. DataView and idempotency recovery dependencies remain protected. Applied when the WAL opens.
+    gcIntervalDuration: 10m # Regular WALSummary GC interval. Nonpositive values disable regular GC. Applied when the WAL opens.
+    orphanGCIntervalDuration: 24h # Orphan WALSummary chunk and obsolete manifest GC interval. Nonpositive values disable orphan GC. Applied when the WAL opens.
     cacheBytesPerPChannel: 64MB # Encoded WALSummary chunk cache budget per PChannel. Zero disables residency. Indexes, in-flight reads and decoded delivery batches are accounted separately. Applied when the WAL opens.
   walRecovery:
     # The interval of persist recovery info, 10s by default. 

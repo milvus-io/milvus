@@ -497,7 +497,12 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				assert.Equal(t, physical, len(im.GetSegmentsIndexTasks(1, []int64{100})[100]) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
 				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100})
-				assert.Equal(t, physical, len(defs) == 1)
+				if physical {
+					require.Len(t, defs, 1)
+					assert.Same(t, im.Indexes[1][definition.IndexID], defs[0])
+				} else {
+					assert.Empty(t, defs)
+				}
 				assert.Equal(t, physical, len(records[100]) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentsIndexStates(1, []int64{100})[100]) == 1)
 				assert.Equal(t, visible || !candidate, len(im.GetUnindexedSegments(1, []int64{100})) == 0)
