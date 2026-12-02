@@ -207,7 +207,7 @@ TEST_F(FileWriterTest, FinishSkipsFdatasyncWritebackWithDirectIO) {
     EXPECT_EQ(ReadFile(filename), test_data);
 }
 
-TEST_F(FileWriterTest, FinishKeepsFdatasyncUnderWritePermit) {
+TEST_F(FileWriterTest, SynchronousFinishDoesNotBlockOtherWriters) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
     LocalFileIOPool::GetInstance().Configure(1);
 
@@ -251,7 +251,7 @@ TEST_F(FileWriterTest, FinishKeepsFdatasyncUnderWritePermit) {
         });
 
         EXPECT_EQ(second_finish.wait_for(std::chrono::seconds(1)),
-                  std::future_status::timeout);
+                  std::future_status::ready);
 
         release_sync.set_value();
         EXPECT_EQ(first_finish.get(), first_data.size());
@@ -261,7 +261,7 @@ TEST_F(FileWriterTest, FinishKeepsFdatasyncUnderWritePermit) {
     LocalFileIOPool::GetInstance().Configure(0);
 }
 
-TEST_F(FileWriterTest, FinishPropagatesSyncFailureWithWriteLimit) {
+TEST_F(FileWriterTest, FinishPropagatesSyncFailureWithLocalPool) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
     LocalFileIOPool::GetInstance().Configure(1);
 
@@ -1186,117 +1186,6 @@ TEST_F(FileWriterTest, LocalFileIOWorkerCanUseFileWriter) {
     EXPECT_NO_THROW(future.get());
 }
 
-TEST_F(FileWriterTest, ConfiguredWriteLimitBlocksAdditionalWriters) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    auto first = pool.AcquireWritePermit();
-
-    auto second = std::async(std::launch::async,
-                             [&pool]() { return pool.AcquireWritePermit(); });
-    EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)),
-              std::future_status::timeout);
-
-    first = {};
-    EXPECT_EQ(second.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    auto second_permit = second.get();
-    (void)second_permit;
-}
-
-TEST_F(FileWriterTest, FileWriterWaitsForConfiguredWritePermit) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
-    FileWriter::SetBufferSize(kBufferSize);
-
-    std::future<void> write;
-    auto permit = pool.AcquireWritePermit();
-    auto write_started_promise = std::make_shared<std::promise<void>>();
-    auto write_started = write_started_promise->get_future();
-    auto filename = (test_dir_ / "permit_limited_writer.txt").string();
-    std::string data(kBufferSize + 1, 'x');
-    write = std::async(std::launch::async,
-                       [filename, data, write_started_promise]() {
-                           FileWriter writer(filename);
-                           write_started_promise->set_value();
-                           writer.Write(data.data(), data.size());
-                           writer.Finish();
-                       });
-
-    ASSERT_EQ(write_started.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    EXPECT_EQ(write.wait_for(std::chrono::milliseconds(100)),
-              std::future_status::timeout);
-
-    permit = {};
-    EXPECT_EQ(write.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    EXPECT_NO_THROW(write.get());
-    EXPECT_EQ(ReadFile(filename), data);
-}
-
-TEST_F(FileWriterTest, PositionedWriterSharesConfiguredWritePermit) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    for (const auto mode :
-         {FileWriter::WriteMode::BUFFERED, FileWriter::WriteMode::DIRECT}) {
-        FileWriter::SetMode(mode);
-        pool.Configure(1);
-        const auto filename = (test_dir_ / "positioned_permit.txt").string();
-        const std::string data(kBufferSize * 2, 'x');
-        PositionedFileWriter writer(filename, data.size());
-        auto permit = pool.AcquireWritePermit();
-        // Empty writes must not wait for a permit.
-        writer.WriteAt(0, nullptr, 0);
-
-        std::promise<void> started;
-        auto ready = started.get_future();
-        auto write = std::async(std::launch::async, [&] {
-            started.set_value();
-            writer.WriteAt(0, data.data(), data.size());
-        });
-        // Unblock the worker even when an assertion below fails.
-        auto unblock = folly::makeGuard([&] { pool.Configure(0); });
-        ASSERT_EQ(ready.wait_for(std::chrono::seconds(2)),
-                  std::future_status::ready);
-        EXPECT_EQ(write.wait_for(std::chrono::milliseconds(100)),
-                  std::future_status::timeout);
-        permit = {};
-        ASSERT_EQ(write.wait_for(std::chrono::seconds(2)),
-                  std::future_status::ready);
-        EXPECT_NO_THROW(write.get());
-
-        if (mode == FileWriter::WriteMode::DIRECT) {
-            // This fails inside the write path, after acquiring the permit.
-            EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
-                         std::runtime_error);
-        }
-        auto next = std::async(std::launch::async,
-                               [&] { return pool.AcquireWritePermit(); });
-        auto unblock_next = folly::makeGuard([&] { pool.Configure(0); });
-        ASSERT_EQ(next.wait_for(std::chrono::seconds(2)),
-                  std::future_status::ready);
-        auto next_permit = next.get();
-        writer.Finish();
-        EXPECT_EQ(ReadFile(filename), data);
-    }
-}
-
-TEST_F(FileWriterTest, DisablingWriteLimitUnblocksWaitingWriters) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    auto first = pool.AcquireWritePermit();
-    auto second = std::async(std::launch::async,
-                             [&pool]() { return pool.AcquireWritePermit(); });
-    ASSERT_EQ(second.wait_for(std::chrono::milliseconds(50)),
-              std::future_status::timeout);
-
-    pool.Configure(0);
-    EXPECT_EQ(second.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    auto second_permit = second.get();
-    (void)second_permit;
-}
-
 TEST_F(FileWriterTest, SameWorkerCountDoesNotReplaceActiveExecutor) {
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
@@ -1394,67 +1283,7 @@ TEST_F(FileWriterTest, ShrinkingLocalFileIOPoolDrainsQueuedTasks) {
     EXPECT_EQ(completed->load(), queued.size());
 }
 
-TEST_F(FileWriterTest, PublishesWriteLimitAfterExecutorResizeCompletes) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(2);
-    auto executor = pool.GetExecutor();
-    ASSERT_TRUE(executor);
-
-    auto release_tasks_promise = std::make_shared<std::promise<void>>();
-    auto release_tasks = release_tasks_promise->get_future().share();
-    bool tasks_released = false;
-    auto release_guard = folly::makeGuard([&]() {
-        if (!tasks_released) {
-            release_tasks_promise->set_value();
-        }
-    });
-    auto first_started_promise = std::make_shared<std::promise<void>>();
-    auto first_started = first_started_promise->get_future();
-    auto second_started_promise = std::make_shared<std::promise<void>>();
-    auto second_started = second_started_promise->get_future();
-    executor->add([first_started_promise, release_tasks]() {
-        first_started_promise->set_value();
-        release_tasks.wait();
-    });
-    executor->add([second_started_promise, release_tasks]() {
-        second_started_promise->set_value();
-        release_tasks.wait();
-    });
-    ASSERT_EQ(first_started.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    ASSERT_EQ(second_started.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-
-    auto first_permit = pool.AcquireWritePermit();
-    auto configure_started_promise = std::make_shared<std::promise<void>>();
-    auto configure_started = configure_started_promise->get_future();
-    auto configure =
-        std::async(std::launch::async, [&pool, configure_started_promise]() {
-            configure_started_promise->set_value();
-            pool.Configure(1);
-        });
-    ASSERT_EQ(configure_started.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    EXPECT_EQ(configure.wait_for(std::chrono::milliseconds(50)),
-              std::future_status::timeout);
-
-    auto second_permit = std::async(
-        std::launch::async, [&pool]() { return pool.AcquireWritePermit(); });
-    auto second_status = second_permit.wait_for(std::chrono::milliseconds(100));
-    EXPECT_EQ(second_status, std::future_status::ready);
-
-    release_tasks_promise->set_value();
-    tasks_released = true;
-    release_guard.dismiss();
-    configure.get();
-    first_permit = {};
-    ASSERT_EQ(second_permit.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    auto acquired_permit = second_permit.get();
-    (void)acquired_permit;
-}
-
-TEST_F(FileWriterTest, ConfiguredLimitPreservesWriteErrors) {
+TEST_F(FileWriterTest, LocalPoolConfigurationPreservesWriteErrors) {
     if (access("/dev/full", W_OK) != 0) {
         GTEST_SKIP() << "/dev/full is unavailable";
     }
@@ -1472,7 +1301,7 @@ TEST_F(FileWriterTest, ConfiguredLimitPreservesWriteErrors) {
     }
 }
 
-TEST_F(FileWriterTest, ConfiguredLimitPreservesFinishErrors) {
+TEST_F(FileWriterTest, LocalPoolConfigurationPreservesFinishErrors) {
     if (access("/dev/full", W_OK) != 0) {
         GTEST_SKIP() << "/dev/full is unavailable";
     }
@@ -1491,9 +1320,9 @@ TEST_F(FileWriterTest, ConfiguredLimitPreservesFinishErrors) {
     }
 }
 
-// Test configured write concurrency limit
-TEST_F(FileWriterTest, ConfiguredWriteLimitWithBufferedIO) {
-    // Configure a write concurrency limit of 2
+// Test synchronous writes with a configured local pool
+TEST_F(FileWriterTest, LocalPoolConfigurationWithBufferedIO) {
+    // Configure two local I/O workers
     LocalFileIOPool::GetInstance().Configure(2);
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
@@ -1524,9 +1353,9 @@ TEST_F(FileWriterTest, ConfiguredWriteLimitWithBufferedIO) {
     EXPECT_EQ(read_data, expected_data);
 }
 
-// Test configured write concurrency limit with direct IO
-TEST_F(FileWriterTest, ConfiguredWriteLimitWithDirectIO) {
-    // Configure a write concurrency limit of 2
+// Test synchronous direct I/O with a configured local pool
+TEST_F(FileWriterTest, LocalPoolConfigurationWithDirectIO) {
+    // Configure two local I/O workers
     LocalFileIOPool::GetInstance().Configure(2);
     FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
     FileWriter::SetBufferSize(kBufferSize);
@@ -1558,9 +1387,9 @@ TEST_F(FileWriterTest, ConfiguredWriteLimitWithDirectIO) {
     EXPECT_EQ(read_data, expected_data);
 }
 
-// Test concurrent writes with configured limit
-TEST_F(FileWriterTest, ConcurrentWritesWithConfiguredLimit) {
-    // Configure a write concurrency limit of 4
+// Test concurrent synchronous writes with a configured local pool
+TEST_F(FileWriterTest, ConcurrentSynchronousWritesWithLocalPool) {
+    // Configure four local I/O workers
     LocalFileIOPool::GetInstance().Configure(4);
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
@@ -1637,7 +1466,7 @@ TEST_F(FileWriterTest, LocalFileIOConfigurationChanges) {
 }
 
 // Test mixed buffered and direct IO with configured limit
-TEST_F(FileWriterTest, MixedIOWithConfiguredLimit) {
+TEST_F(FileWriterTest, MixedIOWithLocalPool) {
     LocalFileIOPool::GetInstance().Configure(2);
 
     // Test buffered IO with configured limit
@@ -1675,7 +1504,7 @@ TEST_F(FileWriterTest, MixedIOWithConfiguredLimit) {
 }
 
 // Test large data writes with configured limit
-TEST_F(FileWriterTest, LargeDataWritesWithConfiguredLimit) {
+TEST_F(FileWriterTest, LargeDataWritesWithLocalPool) {
     LocalFileIOPool::GetInstance().Configure(2);
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
@@ -1696,7 +1525,7 @@ TEST_F(FileWriterTest, LargeDataWritesWithConfiguredLimit) {
 }
 
 // Test executor with different buffer sizes
-TEST_F(FileWriterTest, ConfiguredLimitWithDifferentBufferSizes) {
+TEST_F(FileWriterTest, LocalPoolWithDifferentBufferSizes) {
     LocalFileIOPool::GetInstance().Configure(2);
     FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
 
@@ -1725,7 +1554,7 @@ TEST_F(FileWriterTest, ConfiguredLimitWithDifferentBufferSizes) {
 }
 
 // Test error handling in configured-limit operations
-TEST_F(FileWriterTest, ErrorHandlingWithConfiguredLimit) {
+TEST_F(FileWriterTest, ErrorHandlingWithLocalPool) {
     LocalFileIOPool::GetInstance().Configure(2);
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 

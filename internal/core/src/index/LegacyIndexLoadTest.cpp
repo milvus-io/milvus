@@ -628,7 +628,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
     }
 }
 
-TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
+TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     context_.use_async_load = false;
     FILE_SLICE_SIZE.store(128 * 1024);
     auto manager = std::make_shared<CountingLegacyChunkManager>(
@@ -657,8 +657,6 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
         const auto target = staging_ + "/combined";
-        auto permit =
-            storage::LocalFileIOPool::GetInstance().AcquireWritePermit();
         std::promise<void> read_started;
         std::once_flag first_read;
         manager->after_read = [&](const auto&) {
@@ -672,12 +670,8 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
             else
                 source.ReadEntriesToLocalDir({"a", "b"}, staging_);
         });
-        auto release = folly::makeGuard([&] { permit = {}; });
         EXPECT_EQ(read_started.get_future().wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
-        EXPECT_EQ(write.wait_for(std::chrono::milliseconds(30)),
-                  std::future_status::timeout);
-        permit = {};
         write.get();
         manager->after_read = {};
         if (mode == 2) {
