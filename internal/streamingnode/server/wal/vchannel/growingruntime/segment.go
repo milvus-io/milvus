@@ -498,13 +498,6 @@ func repeatedTimeTicks(timeTick uint64, n int) []typeutil.Timestamp {
 	return timestamps
 }
 
-func deleteTimestampsFromRequest(timeTick uint64, request *msgpb.DeleteRequest) []typeutil.Timestamp {
-	if request == nil {
-		return nil
-	}
-	return repeatedTimeTicks(timeTick, primaryKeyCount(request.GetPrimaryKeys()))
-}
-
 func deleteTimestampsFromTransformLogBlock(timeTick uint64, block *streamingpb.TransformDeleteBlock) []typeutil.Timestamp {
 	if block == nil {
 		return nil

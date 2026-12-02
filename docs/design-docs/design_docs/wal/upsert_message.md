@@ -147,6 +147,13 @@ Native consumers obtain an `InsertRowsReader` through `AsInsertRowsReader`. It r
 
 Growing and Transform progress are independent. A row-only autocommit Upsert and an insert-only transaction require no new Transform work. Delete effects and explicit barriers retain their Transform semantics. Write-side QueryMVCC, TransformLog classification, and runtime publication use the same distinction.
 
+Live growing Delete execution borrows read-only PKs and partition scopes through
+`RangeDeleteEffects`, validates each body's complete effects before applying
+them, and creates execution timestamps once per effect using the outer message's
+TimeTick (Commit for transactions). It does not clone DeleteRequest bodies or
+build temporary request timestamps. Transaction bodies remain applied in order;
+an apply error stops subsequent effects and bodies without rollback.
+
 L1 and L0 persistence can finish at different times. Completion and checkpoint publication must account for both required effects. Recovery compares each side's snapshot independently: a completed L1 must not suppress missing L0 work, and a completed L0 must not suppress missing L1 work. Replay uses the durable assignments of the receiving cluster and the final transaction visibility.
 
 There is no whole-unit predecode or native rollback. Body decoding, decryption, materialization, conversion, and native apply errors propagate through the actual execution path. Live native apply failure stops with the existing panic before applied-frontier publication. Other consumer paths retain their error and completion handling. A later message cannot conceal a failed operation by advancing its completion or visibility frontier.

@@ -78,6 +78,23 @@ appends may fail, wait or time out until the owner upgrades or moves. No automat
 target negotiation or retained-history downgrade guarantee is provided.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
+### Deployment-managed message size budget
+
+Deployment management must keep primary and secondary size-limit configurations
+consistent and provision the secondary Proxy's `proxy.grpc.serverMaxRecvSize`
+for the complete serialized `ReplicateRequest`. WAL backend chunking does not
+split CDC transport messages: CDC sends the reassembled logical record.
+
+Equal configuration alone does not prove that every record fits. Proxy's
+`quotaAndLimits.limits.maxInsertSize` bounds the materialized InsertRequest at
+that stage, not the final replication envelope. The transport budget must also
+cover later function outputs, encoded delete effects, encryption, message
+properties and the envelope. Disabling the write limit or setting it close to
+the receive limit removes that headroom. Milvus does not negotiate a target
+receive limit or automatically adapt to mismatched deployment configurations.
+An oversized record cannot advance replication while the receive limit remains
+too small; reconnect replays the pending record rather than dropping it.
+
 ## Recovery
 
 On WAL open, `RecoverReplicateManager` loads the `ReplicateConfig` and `ReplicateCheckpoint` from the [RecoveryStorage](../wal/recovery-storage.md) snapshot. For SECONDARY clusters, it also recovers in-progress transaction state from the `TxnBuffer` (uncommitted replicated transactions), so that the secondary can continue receiving body/commit messages for the interrupted transaction.

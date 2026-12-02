@@ -477,31 +477,6 @@ func TestInsertTimestampsFromRequestUsesMessageTimeTick(t *testing.T) {
 	require.Equal(t, []uint64{100, 100, 100}, insertTimestampsFromRequest(100, request))
 }
 
-func TestDeleteTimestampsFromRequestUsesMessageTimeTick(t *testing.T) {
-	request := &msgpb.DeleteRequest{
-		PrimaryKeys: &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-			},
-		},
-		Timestamps: []uint64{11, 12, 13},
-	}
-
-	require.Equal(t, []uint64{100, 100, 100}, deleteTimestampsFromRequest(100, request))
-}
-
-func TestDeleteTimestampsFromRequestFallsBackToMessageTimeTick(t *testing.T) {
-	request := &msgpb.DeleteRequest{
-		PrimaryKeys: &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: []int64{1, 2}},
-			},
-		},
-	}
-
-	require.Equal(t, []uint64{100, 100}, deleteTimestampsFromRequest(100, request))
-}
-
 func TestDeleteTimestampsFromTransformLogBlockUsesEntryTimeTick(t *testing.T) {
 	block := &streamingpb.TransformDeleteBlock{
 		PrimaryKeys: &schemapb.IDs{

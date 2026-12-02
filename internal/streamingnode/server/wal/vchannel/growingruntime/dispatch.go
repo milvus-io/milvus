@@ -3,7 +3,7 @@ package growingruntime
 import (
 	"context"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -157,12 +157,24 @@ func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableM
 
 func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.ImmutableMessage) error {
 	apply := func(inner message.ImmutableMessage) error {
-		requests, err := messageutil.DeleteRequests(ctx, inner)
+		type deleteEffect struct {
+			partitionID int64
+			keys        *schemapb.IDs
+		}
+		var effects []deleteEffect
+		// Validation can fail after visiting effects. Borrow their keys, but
+		// apply nothing from this body until all its effects are validated.
+		err := messageutil.RangeDeleteEffects(ctx, inner, func(partitionID int64, keys *schemapb.IDs) {
+			effects = append(effects, deleteEffect{partitionID: partitionID, keys: keys})
+		})
 		if err != nil {
 			return err
 		}
-		for _, request := range requests {
-			if err := r.applyDeleteRequest(ctx, msg.TimeTick(), request); err != nil {
+		for _, effect := range effects {
+			keys := storage.ParseIDs2PrimaryKeysBatch(effect.keys)
+			// Transaction bodies share the outer Commit visibility timestamp.
+			timestamps := repeatedTimeTicks(msg.TimeTick(), keys.Len())
+			if err := r.deleteFromSegments(ctx, effect.partitionID, keys, timestamps); err != nil {
 				return err
 			}
 		}
@@ -176,13 +188,6 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 		return txn.RangeOver(apply)
 	}
 	return apply(msg)
-}
-
-func (r *Runtime) applyDeleteRequest(ctx context.Context, timeTick uint64, request *msgpb.DeleteRequest) error {
-	if request == nil {
-		return nil
-	}
-	return r.deleteFromSegments(ctx, request.GetPartitionID(), storage.ParseIDs2PrimaryKeysBatch(request.GetPrimaryKeys()), deleteTimestampsFromRequest(timeTick, request))
 }
 
 func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb.TransformLogEntry) error {
