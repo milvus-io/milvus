@@ -105,8 +105,7 @@ L:
 					continue
 				}
 			}
-			if msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-				msg.TimeTick() == lastTimeTickMessage.TimeTick() && msg.WALName() == lastTimeTickMessage.WALName() && msg.MessageID().EQ(lastTimeTickMessage.MessageID()) {
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == lastTimeTickMessage.TimeTick() {
 				break L
 			}
 		}

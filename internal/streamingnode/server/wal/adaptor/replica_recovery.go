@@ -51,7 +51,7 @@ func (s *replicaRecoveryStream) consume(b *replicaRecoveryBuilder, barrier messa
 			return err
 		}
 		for _, msg := range batch {
-			cut := msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == barrier.TimeTick() && msg.WALName() == barrier.WALName() && msg.MessageID().EQ(barrier.MessageID())
+			cut := msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == barrier.TimeTick()
 			if cut {
 				var ok bool
 				if s.transactions, s.tombstones, ok = b.cursor.TakeTransactions(barrier); !ok {

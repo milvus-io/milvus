@@ -416,12 +416,13 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 	for _, tc := range []struct {
-		name                           string
-		checkpointed, promote, advance bool
+		name                                           string
+		checkpointed, promote, advance, loseBarrierAck bool
 	}{
 		{name: "cold open with checkpointed commit", checkpointed: true},
 		{name: "commit first confirmed by writer startup barrier"},
 		{name: "promotion with commit in staged suffix", promote: true},
+		{name: "promotion after lost recovery barrier acknowledgement", promote: true, loseBarrierAck: true},
 		{name: "lease loss before Catchup with late durable control update", promote: true, advance: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -462,6 +463,21 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 				require.NoError(t, openErr)
 				ro := reader.(*roWALAdaptorImpl)
 				require.NoError(t, ro.WaitThrough(ctx, confirmed.TimeTick()))
+				if tc.loseBarrierAck {
+					// Persist the first physical copy, then make auto retry the same logical barrier.
+					var appendPhysical func(context.Context, message.MutableMessage) (message.MessageID, error)
+					var lost atomic.Bool
+					hook := mockey.Mock(mockey.GetMethod(raw, "Append")).Origin(&appendPhysical).
+						When(func(_ context.Context, msg message.MutableMessage) bool {
+							return msg.MessageType() == message.MessageTypeRecoveryBarrier && !lost.Swap(true)
+						}).To(func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+						_, err := appendPhysical(ctx, msg)
+						require.NoError(t, err)
+						return nil, context.DeadlineExceeded
+					}).Build()
+					defer hook.UnPatch()
+					defer func() { require.True(t, lost.Load()) }()
+				}
 				var listSegments *mockey.Mocker
 				writer, err = ro.Promote(ctx, channel, func(ctx context.Context) error {
 					// This PChannel has no segments. Count catalog reads after staging
