@@ -67,7 +67,7 @@ type failingQueryViewMetaKV struct {
 	once    sync.Once
 }
 
-func (*failingQueryViewMetaKV) Load(context.Context, string) (string, error) { return "1", nil }
+func (f *failingQueryViewMetaKV) Load(context.Context, string) (string, error) { return "1", nil }
 
 func (f *failingQueryViewMetaKV) MultiSaveAndRemove(
 	ctx context.Context,
@@ -224,8 +224,7 @@ func TestWALDemotePreservesReaderQueryAcquisition(t *testing.T) {
 func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 	mockey.PatchConvey("stalled SaveQueryViews under shard lock cannot prevent forced cancellation", t, func() {
 		metaKV := &failingQueryViewMetaKV{entered: make(chan struct{})}
-		catalog, err := streamingnode.NewCataLog(metaKV).ClaimRecoveryWriter(t.Context(), "first-time-tick-test", 1)
-		require.NoError(t, err)
+		catalog := claimTestWriter(t, streamingnode.NewCataLog(metaKV), "first-time-tick-test", 1)
 		var released atomic.Int32
 		resMgr := newQueryShutdownTestResMgr(func(snview.ReleaseResource) {
 			released.Add(1)

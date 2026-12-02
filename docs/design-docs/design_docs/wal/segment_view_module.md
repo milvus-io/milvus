@@ -245,7 +245,7 @@ DataCoord segments require no more insert-tail recovery.
 
 The migration records its conservative physical replay position and inclusive
 seek timestamp under the temporary PChannel key `legacy-replay-anchor`. Every
-component batch is fenced by the original V1 checkpoint value. A successor can
+component batch is fenced by the claimed catalog writer term. A successor can
 retry from that checkpoint and cap its seek at the retained anchor even after an
 allocation was removed. The final transaction publishes V2 and removes the
 temporary key.

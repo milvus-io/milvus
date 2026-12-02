@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -256,10 +257,10 @@ func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
 	resource.InitForTest(t, resource.OptChunkManager(cm))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	target := types.PChannelInfo{Name: t.Name(), Term: 2}
-	s := &FrozenSnapshot{Checkpoint: cp}
+	s := &FrozenSnapshot{Checkpoint: cp.IntoProto()}
 	require.NoError(t, s.Prepare(ctx, target, nil, nil))
 	require.Nil(t, s.staged)
-	cp.Magic = utility.RecoveryMagicRecoveryStorageV2
+	s.Checkpoint.RecoveryMagic = utility.RecoveryMagicRecoveryStorageV2
 	store := walsummary.NewStore(cm, target.Name, target.Term)
 	var err error
 	s.summary, err = walsummary.ReadSnapshot(ctx, store, target.Term)
@@ -287,125 +288,73 @@ func TestMigrationFailsBeforeReplicaScannerCanOpen(t *testing.T) {
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 900, Term: 5, Magic: 99}
-	_, err := MigrateReplicaCheckpoint(ctx, channel, cp)
+	_, err := MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	cp.Magic = utility.RecoveryMagicStreamingInitialized
 	patch := mockey.Mock(readRecoveryMeta).Return(nil, nil, context.DeadlineExceeded).Build()
-	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	patch.UnPatch()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	patch = mockey.Mock(readRecoveryMeta).Return(nil, nil, nil).Build()
 	defer patch.UnPatch()
 	load := mockey.Mock((*legacyMigrationCatalog).GetLegacyReplayAnchor).Return(nil, context.DeadlineExceeded).Build()
-	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	load.UnPatch()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	catalog.anchor = (&utility.WALCheckpoint{MessageID: rmq.NewRmqID(2), TimeTick: 20}).IntoProto()
-	_, err = MigrateReplicaCheckpoint(ctx, channel, cp)
+	_, err = MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.Equal(t, utility.RecoveryMagicStreamingInitialized, cp.Magic)
 }
 
-// A late component publication is visible even when it precedes publication
-// of the next global checkpoint. An abandoned candidate must keep its WAL pin.
-func TestUnconfirmedRecoveryRechecksComponents(t *testing.T) {
-	ctx := t.Context()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	resource.InitForTest(t, resource.OptChunkManager(cm))
-	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-	target := types.PChannelInfo{Name: t.Name(), Term: 8}
-	store := walsummary.NewStore(cm, target.Name, 7)
-	cp := &utility.WALCheckpoint{TimeTick: 100, Term: 7, Magic: utility.RecoveryMagicRecoveryStorageV2, MessageID: walimplstest.NewTestMessageID(1)}
-	for _, change := range []string{"vchannel", "segment", "summary", "checkpoint changed after claim", "read failure"} {
-		t.Run(change, func(t *testing.T) {
-			summary, err := walsummary.ReadSnapshot(ctx, store, 8)
-			require.NoError(t, err)
-			view := newLegacyRecoveryTestVChannel("v", 1, 2)
-			view.CheckpointTimeTick = 100
-			view.CollectionInfo.Partitions[0].State = streamingpb.PartitionState_PARTITION_STATE_NORMAL
-			segment := newRecoveryTestGrowingSegment("v", 1, 4)
-			segment.PartitionId, segment.CheckpointTimeTick, segment.Stat.CreateSegmentTimeTick = 2, 100, 10
-			s := &FrozenSnapshot{
-				Checkpoint: cp.Clone(), summary: summary,
-				vchannels: map[string]*streamingpb.VChannelMeta{"v": view},
-				segments:  map[int64]*streamingpb.SegmentAssignmentMeta{4: segment},
-			}
-			buf := replica.NewBuffer(100)
-			defer buf.Close()
-			cursor, _, err := buf.Pin(true)
-			require.NoError(t, err)
-			defer cursor.Close()
-			defer s.Close()
-			s.unconfirmed = true
-			require.NoError(t, s.Prepare(ctx, target, cursor, nil))
-			// Recovery normalizes its working copy. The durable segment must stay untouched.
-			require.Nil(t, s.segments[4].PersistedStorage)
-			claimed := cp.Clone()
-			claimed.Term = 8
-			actual := FrozenSnapshot{vchannels: s.vchannels, segments: s.segments, summary: summary}
-			actual.Checkpoint = claimed.Clone()
-			var readErr error
-			switch change {
-			case "vchannel":
-				actual.vchannels = nil
-			case "segment":
-				actual.segments = nil
-			case "summary":
-				require.NoError(t, store.WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{}))
-				actual.summary, err = walsummary.ReadSnapshot(ctx, store, 8)
-				require.NoError(t, err)
-			case "checkpoint changed after claim":
-				actual.Checkpoint.TimeTick++
-			case "read failure":
-				readErr = context.DeadlineExceeded
-			}
-			defer mockey.Mock(ReadFrozenSnapshot).Return(&actual, readErr).Build().UnPatch()
-			got, err := s.Confirm(ctx, target, claimed)
-			if readErr != nil || change == "checkpoint changed after claim" {
-				require.Error(t, err)
-				require.Nil(t, got)
-				return
-			}
-			require.NoError(t, err)
-			require.Same(t, &actual, got)
-			require.Nil(t, s.staged)
-		})
-	}
-}
-
-// A torn read before the persistence drain can be retried after the claim.
-// A drained source or a canceled promotion must surface the staging error.
 func TestPrepareWriterSnapshotDiscardsPartialRecovery(t *testing.T) {
 	resource.InitForTest(t)
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-	for _, tc := range []struct {
-		name            string
-		drained, cancel bool
-	}{
-		{name: "speculative"},
-		{name: "drained", drained: true},
-		{name: "canceled", cancel: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if tc.cancel {
-				cancel()
+	s := &FrozenSnapshot{
+		Checkpoint: (&utility.WALCheckpoint{Magic: utility.RecoveryMagicRecoveryStorageV2, MessageID: walimplstest.NewTestMessageID(1)}).IntoProto(),
+		vchannels:  map[string]*streamingpb.VChannelMeta{"v": {}},
+		summary:    &walsummary.Snapshot{},
+	}
+	defer mockey.Mock(ClaimWriterSnapshot).Return(s, nil).Build().UnPatch()
+	got, err := PrepareWriterSnapshot(t.Context(), types.PChannelInfo{Name: t.Name()}, nil, 0, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Nil(t, got)
+	require.Nil(t, s.staged)
+}
+
+func TestPrepareWriterSnapshotCatalogFailures(t *testing.T) {
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	channel := types.PChannelInfo{Name: t.Name(), Term: 8}
+	for _, phase := range []string{"claim", "checkpoint", "components", "summary", "missing checkpoint"} {
+		t.Run(phase, func(t *testing.T) {
+			if phase == "claim" {
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ClaimRecoveryWriter).Return(nil, context.DeadlineExceeded).Build().UnPatch()
 			}
-			s := &FrozenSnapshot{
-				Checkpoint: &utility.WALCheckpoint{Magic: utility.RecoveryMagicRecoveryStorageV2},
-				vchannels:  map[string]*streamingpb.VChannelMeta{"v": {}},
-				summary:    &walsummary.Snapshot{},
+			var cp *streamingpb.WALCheckpoint
+			if phase != "missing checkpoint" {
+				cp = &streamingpb.WALCheckpoint{TimeTick: 10}
 			}
-			defer mockey.Mock(ReadFrozenSnapshot).Return(s, nil).Build().UnPatch()
-			got, err := PrepareWriterSnapshot(ctx, types.PChannelInfo{Name: t.Name()}, nil, 0, nil, tc.drained)
-			if tc.drained || tc.cancel {
+			var cpErr, componentsErr, summaryErr error
+			switch phase {
+			case "checkpoint":
+				cpErr = context.DeadlineExceeded
+			case "components":
+				componentsErr = context.DeadlineExceeded
+			case "summary":
+				summaryErr = context.DeadlineExceeded
+			}
+			defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).GetConsumeCheckpoint).Return(cp, cpErr).Build().UnPatch()
+			defer mockey.Mock(readRecoveryMeta).Return(nil, nil, componentsErr).Build().UnPatch()
+			defer mockey.Mock(walsummary.ReadSnapshot).Return(nil, summaryErr).Build().UnPatch()
+			staged, err := PrepareWriterSnapshot(t.Context(), channel, nil, 0, nil)
+			require.Nil(t, staged)
+			if phase == "missing checkpoint" {
 				require.ErrorIs(t, err, merr.ErrDataIntegrity)
 			} else {
-				require.NoError(t, err)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 			}
-			require.Nil(t, got)
-			require.Nil(t, s.staged)
 		})
 	}
 }

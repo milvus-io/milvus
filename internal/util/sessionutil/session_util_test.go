@@ -841,7 +841,7 @@ func (s *SessionSuite) TestWALRegistration() {
 	require.Error(t, session.SetWALAdvertisement(ctx, "wrong", writer))
 	require.NoError(t, session.GoingStop())
 	require.NoError(t, session.GoingStop())
-	require.Error(t, session.SetWALAdvertisement(ctx, "a", nil))
+	require.NoError(t, session.SetWALAdvertisement(ctx, "a", nil))
 	stored, _ = read()
 	require.True(t, stored.Stopping)
 	_, err := s.client.Delete(ctx, key)

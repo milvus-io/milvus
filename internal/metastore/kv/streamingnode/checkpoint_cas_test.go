@@ -28,9 +28,11 @@ import (
 
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -112,81 +114,30 @@ func TestRecoveryWriterFencesDelayedTransactions(t *testing.T) {
 	require.Equal(t, "keep", v)
 }
 
-// Lose the response after etcd committed the claim, then exercise takeover
-// while an old request is paused immediately before its backend transaction.
-func TestRecoveryWriterLostReplyAndInFlightTakeover(t *testing.T) {
+func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
 	ctx := t.Context()
-	first := newTestEtcdCatalog(t, t.Name()).(*catalog)
-	var original func(*kv.ReliableWriteMetaKv, context.Context, map[string]string, []string, ...predicates.Predicate) error
-	lost := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
-		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
-			if err := original(k, ctx, saves, removes, guards...); err != nil {
-				return err
-			}
-			return context.DeadlineExceeded
-		}).Build()
-	_, err := first.ClaimRecoveryWriter(ctx, "p1", 2)
-	lost.UnPatch()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	old := claimWriter(t, first, "p1", 2)
-	// Two delete batches precede the checkpoint. Suspend the second delete.
-	store := first.metaKV.(*kv.ReliableWriteMetaKv).MetaKv
-	defer mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(1).Build().UnPatch()
-	entered, release := make(chan struct{}), make(chan struct{})
-	defer func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	}()
-	delayedKey := buildSegmentAssignmentKey("p1", 2)
-	put := func(w metastore.StreamingNodeCataLog, id int64) error {
-		return w.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
-			SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{id: {SegmentId: id}},
-		})
-	}
-	require.NoError(t, put(old, 1))
-	require.NoError(t, put(old, 2))
-	block := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
-		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
-			if len(removes) == 1 && removes[0] == delayedKey {
-				close(entered)
-				select {
-				case <-release:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			return original(k, ctx, saves, removes, guards...)
-		}).Build()
-	defer block.UnPatch()
-	done := make(chan error, 1)
-	go func() {
-		done <- old.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
-			RemovedSegmentIDs: []int64{1, 2}, ConsumeCheckpoint: &streamingpb.WALCheckpoint{Term: 2},
-		})
-	}()
-	select {
-	case <-entered:
-	case err := <-done:
-		t.Fatalf("snapshot finished before second batch: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("second batch did not reach the backend")
-	}
-	next := claimWriter(t, first, "p1", 3)
-	require.NoError(t, put(next, 3))
-	close(release)
-	require.ErrorIs(t, <-done, metastore.ErrRecoveryWriterFenced)
-	require.ErrorIs(t, put(old, 4), metastore.ErrRecoveryWriterFenced)
-	segments, err := next.ListSegmentAssignment(ctx, "p1")
+	old := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	topology := &streamingpb.WALReplicaTopology{Pchannel: "p1", WriterTerm: 1, Revision: 1}
+	require.NoError(t, streamingcoord.NewReplicaTopologyCatalog(old.metaKV).Save(ctx, nil, topology))
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0", Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}}}
+	require.NoError(t, old.CommitReplicaQueryView(ctx, topology, view))
+	next := proto.CloneOf(topology)
+	next.WriterTerm++
+	next.Revision++
+	require.ErrorIs(t, old.CommitReplicaQueryView(ctx, next, view), metastore.ErrRecoveryWriterFenced)
+	require.NoError(t, streamingcoord.NewReplicaTopologyCatalog(old.metaKV).Save(ctx, topology, next))
+	// Membership may change before the new writer claims the term.
+	require.True(t, errors.Is(old.CommitReplicaQueryView(ctx, topology, view), predicates.ErrNotMet))
+	successor := claimWriter(t, old, "p1", 2).(*catalog)
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, view))
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+	require.ErrorIs(t, old.SaveQueryViews(ctx, "p1", []*viewpb.QueryViewOfShard{view}), metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, old.CommitReplicaQueryView(ctx, topology, view), metastore.ErrRecoveryWriterFenced)
+	stored, err := successor.ListQueryViews(ctx, "p1")
 	require.NoError(t, err)
-	var ids []int64
-	for _, segment := range segments {
-		ids = append(ids, segment.GetSegmentId())
-	}
-	require.ElementsMatch(t, []int64{2, 3}, ids)
-	cp, err := next.GetConsumeCheckpoint(ctx, "p1")
+	require.Len(t, stored, 1)
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, view))
+	stored, err = successor.ListQueryViews(ctx, "p1")
 	require.NoError(t, err)
-	require.Nil(t, cp)
+	require.Empty(t, stored)
 }

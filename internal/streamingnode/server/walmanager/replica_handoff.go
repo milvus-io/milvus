@@ -18,33 +18,31 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// finishSeal runs under the replica's operations lock. The source keeps the
-// intent until both write admission and the leased writer advertisement are gone.
-func (c *ReplicaControl) finishSeal(ctx context.Context, name string, r *localReplica, current wal.WAL) (wal.WAL, error) {
-	reader, err := c.sealWriter(ctx, name, current)
-	if err != nil {
+// finishSeal installs the local RO under the operations lock. The regular
+// reconciliation worker publishes the current role, including after a lost reply.
+func (c *ReplicaControl) finishSeal(ctx context.Context, r *localReplica, current wal.WAL) (wal.WAL, error) {
+	reader, err := c.drainWriter(ctx, current)
+	if err != nil && !status.IsHandoffForced(err) {
 		return current, err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	r.instance = reader
-	c.mu.Unlock()
-	r.sealed, r.sealing = r.sealing, 0
-	return reader, nil
+	r.sealed, r.sealing, r.sealResult = r.sealing, 0, err
+	r.state = streamingpb.LocalWALReplica_PREPARING
+	return reader, err
 }
 
-func (c *ReplicaControl) sealWriter(ctx context.Context, name string, current wal.WAL) (wal.WAL, error) {
+func (c *ReplicaControl) drainWriter(ctx context.Context, current wal.WAL) (wal.WAL, error) {
 	writer := current.(interface {
 		SealHandoff(context.Context) error
 		Demote() wal.WAL
 	})
-	if err := writer.SealHandoff(ctx); err != nil {
+	err := writer.SealHandoff(ctx)
+	if err != nil && !status.IsHandoffForced(err) {
 		return current, err
 	}
-	ad := &streamingpb.WALAdvertisement{Pchannel: name, WalReplicaId: current.Channel().WALReplicaID}
-	if err := c.advertise(ctx, name, ad); err != nil {
-		return current, err
-	}
-	return writer.Demote(), nil
+	return writer.Demote(), err
 }
 
 type writerRegistration struct {
@@ -66,7 +64,8 @@ type writerHandoff struct {
 	source          writerRegistration
 	tick            uint64
 	drained, sealed bool
-	deadline        atomic.Pointer[time.Time]
+
+	deadline atomic.Pointer[time.Time]
 }
 
 func (c *ReplicaControl) writerHandoff(ctx context.Context, r *localReplica, want types.PChannelInfo) (*writerHandoff, error) {
@@ -194,7 +193,7 @@ func (h *writerHandoff) activate(ctx context.Context) error {
 		}
 	}
 	source, _, err := h.control.writerSource(ctx, h.target)
-	if err == nil && source.node != 0 {
+	if err == nil && source.node != 0 && (!h.sealed || h.source != source) {
 		return status.NewIgnoreOperation("waiting for writer on node %d to seal %s", source.node, h.target.Name)
 	}
 	return err
@@ -203,7 +202,7 @@ func (h *writerHandoff) activate(ctx context.Context) error {
 func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, error) {
 	reader := current.(interface {
 		WaitThrough(context.Context, uint64) error
-		Promote(context.Context, types.PChannelInfo, bool, func(context.Context) error) (wal.WAL, error)
+		Promote(context.Context, types.PChannelInfo, func(context.Context) error) (wal.WAL, error)
 	})
 	peer, stop := h.watchSource(ctx)
 	defer stop()
@@ -215,7 +214,7 @@ func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, 
 	}
 	activate := func(ctx context.Context) error {
 		if h.drained && !h.sealed {
-			confirmed, err := h.call(peer, h.control.peers.Seal)
+			confirmed, err := h.callPhase(peer, h.control.peers.Seal)
 			h.sealed = h.sealed || confirmed
 			if err != nil {
 				return err
@@ -223,11 +222,22 @@ func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, 
 		}
 		return h.activate(ctx)
 	}
-	writer, err := reader.Promote(ctx, h.target, h.drained, activate)
+	writer, err := reader.Promote(ctx, h.target, activate)
 	if err != nil {
 		return current, err
 	}
 	return writer, nil
+}
+
+// A forced drain completes the phase. The catalog term fences pending metadata writes.
+func (h *writerHandoff) callPhase(peer context.Context, rpc func(context.Context, int64, int64, *streamingpb.WALHandoffRequest) error) (bool, error) {
+	return h.call(peer, func(ctx context.Context, source, caller int64, req *streamingpb.WALHandoffRequest) error {
+		err := rpc(ctx, source, caller, req)
+		if status.IsHandoffForced(err) {
+			return nil
+		}
+		return err
+	})
 }
 
 func (h *writerHandoff) catchUp(peer context.Context, waitThrough func(context.Context, uint64) error) error {
@@ -254,23 +264,23 @@ func (h *writerHandoff) catchUp(peer context.Context, waitThrough func(context.C
 	}
 	mlog.Info(peer, "successor observed handoff TimeTick", mlog.String("channel", h.target.Name), mlog.Int64("targetTerm", h.target.Term), mlog.Uint64("timeTick", h.tick))
 	var err error
-	h.drained, err = h.call(peer, h.control.peers.Catchup)
+	h.drained, err = h.callPhase(peer, h.control.peers.Catchup)
 	return err
 }
 
 func (c *ReplicaControl) PreparingHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest, caller int64) (uint64, error) {
 	var tick uint64
-	err := c.withHandoff(ctx, req, caller, func(ctx context.Context, r *localReplica, current wal.WAL) error {
+	err := c.withHandoff(ctx, req, caller, false, func(ctx context.Context, r *localReplica, current wal.WAL) error {
 		if r.handoffTickTerm != req.TargetTerm {
 			writer := current.(interface {
-				SyncHandoffTimeTick(context.Context) (uint64, error)
+				PersistedTimeTick() (uint64, error)
 			})
-			persisted, err := writer.SyncHandoffTimeTick(ctx)
+			persisted, err := writer.PersistedTimeTick()
 			if err != nil {
 				return err
 			}
 			r.handoffTick, r.handoffTickTerm = persisted, req.TargetTerm
-			mlog.Info(ctx, "writer persisted handoff TimeTick", mlog.String("channel", req.Pchannel), mlog.Int64("targetTerm", req.TargetTerm), mlog.Uint64("timeTick", persisted))
+			mlog.Info(ctx, "sampled persisted handoff TimeTick", mlog.String("channel", req.Pchannel), mlog.Int64("targetTerm", req.TargetTerm), mlog.Uint64("timeTick", persisted))
 		}
 		tick = r.handoffTick
 		return nil
@@ -279,33 +289,41 @@ func (c *ReplicaControl) PreparingHandoff(ctx context.Context, req *streamingpb.
 }
 
 func (c *ReplicaControl) CatchupHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest, caller int64) error {
-	return c.withHandoff(ctx, req, caller, func(ctx context.Context, r *localReplica, current wal.WAL) error {
+	return c.withHandoff(ctx, req, caller, false, func(ctx context.Context, r *localReplica, current wal.WAL) error {
 		if r.prepared == req.TargetTerm {
-			return nil
+			return r.catchupResult
 		}
 		if r.handoffTickTerm != req.TargetTerm {
 			return status.NewIgnoreOperation("WAL handoff requires a persisted catch-up TimeTick")
 		}
 		writer := current.(interface{ PrepareHandoff(context.Context) error })
-		if err := writer.PrepareHandoff(ctx); err != nil {
+		err := writer.PrepareHandoff(ctx)
+		if err != nil && !status.IsHandoffForced(err) {
 			return err
 		}
-		r.prepared = req.TargetTerm
-		return nil
+		r.prepared, r.catchupResult = req.TargetTerm, err
+		return err
 	})
 }
 
 func (c *ReplicaControl) SealHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest, caller int64) error {
-	return c.withHandoff(ctx, req, caller, func(_ context.Context, r *localReplica, current wal.WAL) error {
+	return c.withHandoff(ctx, req, caller, true, func(_ context.Context, r *localReplica, current wal.WAL) error {
 		if r.sealed == req.TargetTerm {
-			return nil
+			return r.sealResult
 		}
 		if r.prepared != req.TargetTerm {
 			return status.NewIgnoreOperation("WAL handoff requires a completed catch-up")
 		}
 		// Once admitted the source finishes draining even if the caller disconnects.
 		r.sealing = req.TargetTerm
-		_, err := c.finishSeal(c.ctx, req.Pchannel, r, current)
+		_, err := c.finishSeal(c.ctx, r, current)
+		if err == nil || status.IsHandoffForced(err) {
+			c.mu.Lock()
+			if !r.running && !c.closed {
+				c.startLocked(req.Pchannel, r)
+			}
+			c.mu.Unlock()
+		}
 		return err
 	})
 }

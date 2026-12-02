@@ -35,18 +35,18 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 		case <-rs.cleanupChanged:
 		case <-ticker.C:
 		}
-		if rs.persistence != nil && !rs.persistence.Enter() {
+		ctx, done, admitted := rs.persistence.Begin(rs.backgroundTaskNotifier.Context())
+		if !admitted {
 			return
 		}
-		err := rs.persistDirtySnapshot(rs.backgroundTaskNotifier.Context(), mlog.DebugLevel)
+		err := rs.persistDirtySnapshot(ctx, mlog.DebugLevel)
 		if err == nil && rs.cleanupFloor != nil {
-			err = rs.gcReplicaTombstones(rs.backgroundTaskNotifier.Context())
+			err = rs.gcReplicaTombstones(ctx)
 		}
-		if rs.persistence != nil {
-			rs.persistence.Leave()
-		}
+		canceled := ctx.Err() != nil
+		done()
 		if err != nil {
-			if rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
+			if !errors.Is(err, metastore.ErrRecoveryWriterFenced) && !canceled && rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
 				rs.onFatal(merr.Wrap(err, "recovery snapshot persistence stopped"))
 			}
 			return
@@ -74,7 +74,7 @@ func (rs *recoveryStorageImpl) gcReplicaTombstones(ctx context.Context) error {
 		return err
 	}
 	snapshot.CleanupRevision = revision
-	err = resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+	err = rs.writerCatalog.SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
 	if errors.Is(err, metastore.ErrStaleCleanupRevision) {
 		rs.rejectedCleanupRevision = revision
 		return nil

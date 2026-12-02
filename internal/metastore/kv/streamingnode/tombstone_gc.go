@@ -11,35 +11,21 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// The writer checkpoint guards ownership. The revision guards the membership
+// The writer term guards ownership. The revision guards the membership
 // whose replay floors authorized this scan. Neither key is changed by GC.
 func (c *catalog) gcReplicaTombstones(ctx context.Context, channel string, s *metastore.WALRecoverySnapshot) error {
-	key := buildConsumeCheckpointKey(channel)
-	raw, err := c.metaKV.Load(ctx, key)
+	guarded, err := c.writable(channel)
 	if err != nil {
 		return err
 	}
-	cp := &streamingpb.WALCheckpoint{}
-	if err := proto.Unmarshal([]byte(raw), cp); err != nil {
-		return merr.WrapErrSerializationFailed(err, "decode consume checkpoint for %s", channel)
-	}
-	if s.ConsumeCheckpoint == nil || cp.Term != s.ConsumeCheckpoint.Term {
-		return merr.WrapErrServiceInternalMsg("tombstone GC of %s lost writer ownership", channel)
-	}
 	revisionKey := streamingcoord.TopologyRevisionKey(channel)
 	revision := streamingcoord.TopologyRevisionValue(s.CleanupRevision)
-	guarded := &recoverySnapshotKV{TxnKV: c.metaKV, guards: []predicates.Predicate{
-		predicates.ValueEqual(key, raw), predicates.ValueEqual(revisionKey, revision),
-	}}
+	guarded.guards = []predicates.Predicate{predicates.ValueEqual(revisionKey, revision)}
 	if err := commitTombstones(ctx, guarded, channel, s); err != nil {
-		// An I/O error or a lost checkpoint CAS can also reject a batch.
-		// Suspend this revision only if the topology comparison is stale.
-		value, readErr := c.metaKV.Load(ctx, revisionKey)
-		if errors.Is(readErr, merr.ErrIoKeyNotFound) || (readErr == nil && value != revision) {
+		if errors.Is(err, predicates.ErrNotMet) {
 			return metastore.ErrStaleCleanupRevision
 		}
 		return err

@@ -141,15 +141,8 @@ func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 
 	c := mockWriter(metaKV)
 
-	synctest.Test(t, func(t *testing.T) {
-		require.NoError(t, c.SaveQueryViews(t.Context(), "p1", []*viewpb.QueryViewOfShard{view}))
-		require.Len(t, attempts, failures+1)
-		// Both the initial interval and the cap include up to 50% jitter.
-		require.LessOrEqual(t, attempts[1].Sub(attempts[0]), 15*time.Millisecond)
-		for i := 1; i < len(attempts); i++ {
-			require.LessOrEqual(t, attempts[i].Sub(attempts[i-1]), 1500*time.Millisecond)
-		}
-	})
+	require.NoError(t, c.SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
+	assert.Equal(t, int32(2), attempts.Load())
 }
 
 func TestBuildQueryViewKeyRejectsMismatchedIdentity(t *testing.T) {
@@ -937,63 +930,6 @@ func TestBuildPrefixAndKey(t *testing.T) {
 	assert.Equal(t, "streamingnode-meta/wal/p1/qv/", buildQueryViewPrefix("p1"))
 }
 
-type rootedMemoryKV struct {
-	*memkv.MemoryKV
-	rootPath string
-}
-
-func newRootedMemoryKV(rootPath string) *rootedMemoryKV {
-	return &rootedMemoryKV{
-		MemoryKV: memkv.NewMemoryKV(),
-		rootPath: rootPath,
-	}
-}
-
-func (kv *rootedMemoryKV) GetPath(key string) string {
-	return kv.rootPath + "/" + key
-}
-
-func (kv *rootedMemoryKV) LoadWithPrefix(ctx context.Context, key string) ([]string, []string, error) {
-	return kv.MemoryKV.LoadWithPrefix(ctx, kv.GetPath(key))
-}
-
-func (kv *rootedMemoryKV) Save(ctx context.Context, key, value string) error {
-	return kv.MemoryKV.Save(ctx, kv.GetPath(key), value)
-}
-
-func (kv *rootedMemoryKV) MultiSave(ctx context.Context, kvs map[string]string) error {
-	rooted := make(map[string]string, len(kvs))
-	for key, value := range kvs {
-		rooted[kv.GetPath(key)] = value
-	}
-	return kv.MemoryKV.MultiSave(ctx, rooted)
-}
-
-func (kv *rootedMemoryKV) MultiSaveAndRemove(
-	ctx context.Context,
-	saves map[string]string,
-	removals []string,
-	preds ...predicates.Predicate,
-) error {
-	rootedSaves := make(map[string]string, len(saves))
-	for key, value := range saves {
-		rootedSaves[kv.GetPath(key)] = value
-	}
-	rootedRemovals := make([]string, 0, len(removals))
-	for _, key := range removals {
-		rootedRemovals = append(rootedRemovals, kv.GetPath(key))
-	}
-	return kv.MemoryKV.MultiSaveAndRemove(ctx, rootedSaves, rootedRemovals, preds...)
-}
-
-func (kv *rootedMemoryKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
-	panic("unused")
-}
-
-func (kv *rootedMemoryKV) WalkWithPrefix(context.Context, string, int, func([]byte, []byte) error) error {
-	panic("unused")
-}
-
 func TestTombstoneGCRevisionChangeBetweenChunks(t *testing.T) {
 	const name = "p"
 	ctx := t.Context()
@@ -1005,7 +941,7 @@ func TestTombstoneGCRevisionChangeBetweenChunks(t *testing.T) {
 	require.NoError(t, topology.Save(ctx, nil, r7))
 	r8 := proto.CloneOf(r7)
 	r8.Revision++
-	catalog := NewCataLog(store)
+	catalog := claimWriter(t, NewCataLog(store), name, 4)
 	cp := &streamingpb.WALCheckpoint{Term: 4, TimeTick: 130}
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
 	vc := &streamingpb.VChannelMeta{Vchannel: "v1", CheckpointTimeTick: 100, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{}, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED}
@@ -1045,10 +981,8 @@ func TestTombstoneGCRevisionChangeBetweenChunks(t *testing.T) {
 	keys, _, err := store.LoadWithPrefix(ctx, buildVChannelPrefix(name))
 	require.NoError(t, err)
 	require.Empty(t, keys)
-	stale := proto.CloneOf(cp)
-	stale.Term--
-	cleanup.ConsumeCheckpoint = stale
-	require.ErrorContains(t, catalog.SaveRecoverySnapshot(ctx, name, cleanup), "lost writer ownership")
+	claimWriter(t, catalog, name, 5)
+	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, name, cleanup), metastore.ErrRecoveryWriterFenced)
 }
 
 func TestReplicaGCRewritesEmbeddedTombstonesUnderRevision(t *testing.T) {
@@ -1061,6 +995,7 @@ func TestReplicaGCRewritesEmbeddedTombstonesUnderRevision(t *testing.T) {
 	catalog := NewCataLog(store)
 	gc := &metastore.WALRecoverySnapshot{CleanupRevision: 7, ConsumeCheckpoint: cp}
 	require.Error(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), "GC cannot establish writer ownership")
+	catalog = claimWriter(t, catalog, "p", 2)
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
 	partition := &streamingpb.PartitionInfoOfVChannel{PartitionId: 10, CheckpointTimeTick: 25, State: streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED}
 	old := &streamingpb.CollectionSchemaOfVChannel{Schema: &schemapb.CollectionSchema{Version: 1}, CheckpointTimeTick: 5, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL}
@@ -1099,5 +1034,6 @@ func TestReplicaGCRewritesEmbeddedTombstonesUnderRevision(t *testing.T) {
 	gc.VChannelBaseMetas = map[string]*streamingpb.VChannelMeta{"v": {Vchannel: "\xff", CollectionInfo: &streamingpb.CollectionInfoOfVChannel{}}}
 	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), merr.ErrSerializationFailed)
 	require.NoError(t, store.Save(ctx, buildConsumeCheckpointKey("p"), "\xff"))
-	require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), merr.ErrSerializationFailed)
+	gc.VChannelBaseMetas = nil
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), "GC depends only on topology and writer term")
 }

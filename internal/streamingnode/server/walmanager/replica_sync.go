@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -31,6 +32,7 @@ type ReplicaControl struct {
 	cancel     context.CancelFunc
 	mu         sync.Mutex
 	wg         sync.WaitGroup
+	stopping   bool
 	closed     bool
 	nodeID     int64
 	revision   int64
@@ -58,6 +60,7 @@ type localReplica struct {
 	handoffTickTerm           int64
 	handoffTick               uint64
 	prepared, sealing, sealed int64
+	catchupResult, sealResult error
 	// Progress for the current outbound handoff, owned by operations.
 	handoff  *writerHandoff
 	target   replicaTarget
@@ -257,6 +260,9 @@ func (c *ReplicaControl) startLocked(name string, r *localReplica) {
 		default:
 			r.state = streamingpb.LocalWALReplica_RO
 		}
+		if c.stopping && len(c.locals) == 0 {
+			c.stopLocked()
+		}
 		if c.connection != nil {
 			select {
 			case c.connection.changed <- struct{}{}:
@@ -286,10 +292,14 @@ func replicaAvailable(w wal.WAL) bool {
 
 func (c *ReplicaControl) demote(ctx context.Context, name string, current wal.WAL) (wal.WAL, error) {
 	writer := current.(interface{ PrepareHandoff(context.Context) error })
-	if err := writer.PrepareHandoff(ctx); err != nil {
+	if err := writer.PrepareHandoff(ctx); err != nil && !status.IsHandoffForced(err) {
 		return current, err
 	}
-	return c.sealWriter(ctx, name, current)
+	reader, err := c.drainWriter(ctx, current)
+	if err != nil && !status.IsHandoffForced(err) {
+		return current, err
+	}
+	return reader, c.advertise(ctx, name, &streamingpb.WALAdvertisement{Pchannel: name, WalReplicaId: current.Channel().WALReplicaID})
 }
 
 func (c *ReplicaControl) handleUnavailable(ctx context.Context, name string, r *localReplica, current wal.WAL) (wal.WAL, error) {
@@ -310,8 +320,8 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 		return c.retire(ctx, name, r, current)
 	}
 	if r.sealing != 0 {
-		reader, err := c.finishSeal(ctx, name, r, current)
-		if err != nil {
+		reader, err := c.finishSeal(ctx, r, current)
+		if err != nil && !status.IsHandoffForced(err) {
 			return current, err
 		}
 		current = reader
@@ -326,7 +336,7 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 		// A successor may have lost its lease before sealing this writer.
 		reader, err := c.demote(ctx, name, current)
 		if err != nil {
-			return current, err
+			return reader, err
 		}
 		current = reader
 	}
@@ -335,6 +345,18 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 		h, err := c.writerHandoff(ctx, r, want)
 		if err != nil {
 			return current, err
+		}
+		if h.source.node == c.nodeID {
+			// A sealed reader may be selected again before publishing its RO
+			// advertisement. Reconcile that local entry before source discovery.
+			if current == nil || current.Channel().AccessMode != types.AccessModeRO {
+				return current, status.NewIgnoreOperation("waiting for local writer retirement")
+			}
+			if err := c.advertise(ctx, name, &streamingpb.WALAdvertisement{Pchannel: name, WalReplicaId: r.id}); err != nil {
+				return current, err
+			}
+			r.handoff = nil
+			return current, status.NewIgnoreOperation("refreshing WAL handoff source")
 		}
 		if current == nil && (h.source.node != 0 || want.Term > 1) {
 			read := want
@@ -416,20 +438,25 @@ func (c *ReplicaControl) writerSource(ctx context.Context, want types.PChannelIn
 		return writerRegistration{}, nil, err
 	}
 	registered := false
-	var source writerRegistration
+	var advertised discoverer.WALWriter
 	for _, session := range sessions {
 		if session.ServerID == c.nodeID {
-			registered = !session.Stopping
+			// An existing grant may still need its first advertisement before Coord can move it.
+			registered = true
 		}
-		// Stopping removes a node from client routing, but its writer can
-		// still be draining. Only a sealed route or lease loss permits takeover.
 		for _, ad := range session.WALReplicas {
-			if ad.Pchannel == want.Name && ad.WriterTerm != nil && (ad.WalReplicaId != want.WALReplicaID || ad.GetWriterTerm() != want.Term) {
-				if source.node != 0 && source.node != session.ServerID {
-					return writerRegistration{}, nil, status.NewIgnoreOperation("multiple writers draining WAL %s", want.Name)
-				}
-				source = registrationOf(&session.SessionRaw)
+			if ad.GetPchannel() == want.Name {
+				advertised.Observe(&session.SessionRaw, ad)
 			}
+		}
+	}
+	var source writerRegistration
+	if ad := advertised.Ad; ad != nil {
+		if advertised.Session == nil || ad.GetWriterTerm() > want.Term || (ad.GetWriterTerm() == want.Term && (ad.WalReplicaId != want.WALReplicaID || advertised.Session.ServerID != c.nodeID)) {
+			return source, nil, status.NewIgnoreOperation("conflicting writer grant for %s", want.Name)
+		}
+		if ad.GetWriterTerm() < want.Term {
+			source = registrationOf(advertised.Session)
 		}
 	}
 	if !registered {
@@ -459,13 +486,34 @@ func (c *ReplicaControl) lookup(name string) wal.WAL {
 	return nil
 }
 
-func (c *ReplicaControl) Close() {
+// WaitForMigration keeps handoff and data RPCs live while Coord evacuates this
+// node. Once empty, seal the inventory under the same lock used to accept Sync.
+func (c *ReplicaControl) WaitForMigration(ctx context.Context) error {
 	c.mu.Lock()
+	c.stopping = true
+	if len(c.locals) == 0 {
+		c.stopLocked()
+	}
+	c.mu.Unlock()
+	select {
+	case <-c.ctx.Done():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *ReplicaControl) stopLocked() {
 	c.closed = true
 	c.cancel()
 	if c.connection != nil {
 		c.disconnectLocked()
 	}
+}
+
+func (c *ReplicaControl) Close() {
+	c.mu.Lock()
+	c.stopLocked()
 	c.mu.Unlock()
 	c.wg.Wait()
 
@@ -478,7 +526,7 @@ func (c *ReplicaControl) Close() {
 
 // withHandoff serializes a source-side step with reconciliation and checks the
 // current successor authorization even when replaying a successful response.
-func (c *ReplicaControl) withHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest, caller int64, step func(context.Context, *localReplica, wal.WAL) error) error {
+func (c *ReplicaControl) withHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest, caller int64, seal bool, step func(context.Context, *localReplica, wal.WAL) error) error {
 	if req.GetPchannel() == "" || req.GetTargetTerm() <= 0 || caller <= 0 || caller == c.nodeID {
 		return status.NewInvalidArgument("missing or invalid WAL handoff endpoint")
 	}
@@ -488,6 +536,8 @@ func (c *ReplicaControl) withHandoff(ctx context.Context, req *streamingpb.WALHa
 		c.mu.Unlock()
 		return status.NewChannelNotExist(req.Pchannel)
 	}
+	replaySeal := seal && r.sealed == req.TargetTerm
+	sealResult := r.sealResult
 	c.wg.Add(1)
 	c.mu.Unlock()
 	defer c.wg.Done()
@@ -495,8 +545,10 @@ func (c *ReplicaControl) withHandoff(ctx context.Context, req *streamingpb.WALHa
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
-	r.operations.Lock()
-	defer r.operations.Unlock()
+	if !replaySeal {
+		r.operations.Lock()
+		defer r.operations.Unlock()
+	}
 	t, err := c.authority(ctx, req.Pchannel)
 	if err != nil {
 		return err
@@ -519,6 +571,9 @@ func (c *ReplicaControl) withHandoff(ctx context.Context, req *streamingpb.WALHa
 	c.mu.Unlock()
 	if accepted == nil || accepted.Revision != t.Revision {
 		return status.NewIgnoreOperation("waiting for local WAL handoff topology")
+	}
+	if replaySeal {
+		return sealResult
 	}
 	if r.sealed != req.TargetTerm && (current == nil || current.Channel().AccessMode != types.AccessModeRW || current.Channel().Term >= req.TargetTerm) {
 		return status.NewChannelNotExist(req.Pchannel)

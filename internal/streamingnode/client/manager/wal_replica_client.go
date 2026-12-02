@@ -6,6 +6,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -35,25 +36,19 @@ func (c *WALReplicaClient) WatchSessions(ctx context.Context, changed func(resol
 }
 
 func WriterFor(state resolver.VersionedState, pchannel string) (*types.PChannelInfoAssigned, error) {
-	var writer *types.PChannelInfoAssigned
-	for node, session := range state.Sessions() {
-		if session.Stopping {
-			continue
-		}
-		for _, ad := range session.WALReplicas {
-			if ad.Pchannel != pchannel || ad.GetWriterTerm() <= 0 {
-				continue
+	var w discoverer.WALWriter
+	for _, s := range state.Sessions() {
+		for _, ad := range s.WALReplicas {
+			if ad.GetPchannel() == pchannel {
+				w.Observe(s, ad)
 			}
-			if writer != nil {
-				return nil, status.NewChannelNotExist(pchannel)
-			}
-			writer = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: pchannel, WALReplicaID: ad.WalReplicaId, Term: ad.GetWriterTerm(), AccessMode: types.AccessModeRW}, Node: types.StreamingNodeInfo{ServerID: node, Address: session.Address}}
 		}
 	}
-	if writer == nil {
+	if w.Session == nil {
 		return nil, status.NewChannelNotExist(pchannel)
 	}
-	return writer, nil
+	writer := w.Assignment()
+	return &writer, nil
 }
 
 func (c *WALReplicaClient) Watch(ctx context.Context, target *types.PChannelInfoAssigned, subscriber int64) (streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateClient, error) {

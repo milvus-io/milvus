@@ -34,7 +34,8 @@ func TestReplicaTombstoneGCWithConcurrentJoin(t *testing.T) {
 	topology := streamingcoord.NewReplicaTopologyCatalog(store)
 	r7 := &streamingpb.WALReplicaTopology{Pchannel: name, Revision: 7, WriterReplicaId: 1, WriterTerm: 4, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}
 	require.NoError(t, topology.Save(ctx, nil, r7))
-	catalog := streamingnode.NewCataLog(store)
+	catalog, err := streamingnode.NewCataLog(store).ClaimRecoveryWriter(ctx, name, 4)
+	require.NoError(t, err)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	cp := &utility.WALCheckpoint{TimeTick: 130, Term: 4, MessageID: walimplstest.NewTestMessageID(130)}

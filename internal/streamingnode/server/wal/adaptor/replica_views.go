@@ -6,9 +6,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -91,22 +92,24 @@ func (op *viewOperation) observe(result qviews.QueryViewAtWorkNode) {
 // Shard locks only cover the local machine. Waiting for votes and catalog I/O
 // runs independently so existing leases can keep serving while another RO loads.
 type writerViewControl struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	wg     sync.WaitGroup
+	catalog metastore.StreamingNodeCataLog
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	wg      sync.WaitGroup
 
-	publisher  *replica.Publisher
-	operations map[qviews.QueryViewKey]*viewOperation
+	persistence *replica.PersistenceAdmission
+	publisher   *replica.Publisher
+	operations  map[qviews.QueryViewKey]*viewOperation
 	// An entry tracks a published or in-flight Up until its fenced deletion.
 	// A failed RPC can leave the catalog outcome unknown.
 	up       map[qviews.QueryViewKey]bool
 	readSide *roWALAdaptorImpl
 }
 
-func newWriterViewControl(ctx context.Context, r *roWALAdaptorImpl, p *replica.Publisher, durable []*viewpb.QueryViewOfShard) *writerViewControl {
+func newWriterViewControl(ctx context.Context, r *roWALAdaptorImpl, p *replica.Publisher, durable []*viewpb.QueryViewOfShard, catalog metastore.StreamingNodeCataLog) *writerViewControl {
 	ctx, cancel := context.WithCancel(ctx)
-	h := &writerViewControl{ctx: ctx, cancel: cancel, publisher: p, readSide: r, operations: make(map[qviews.QueryViewKey]*viewOperation), up: make(map[qviews.QueryViewKey]bool)}
+	h := &writerViewControl{catalog: catalog, ctx: ctx, cancel: cancel, publisher: p, readSide: r, operations: make(map[qviews.QueryViewKey]*viewOperation), up: make(map[qviews.QueryViewKey]bool)}
 	for _, v := range durable {
 		h.up[viewKey(v)] = true
 	}
@@ -294,11 +297,16 @@ func (h *writerViewControl) publishDown(op *viewOperation) {
 }
 
 func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, v *viewpb.QueryViewOfShard) bool {
-	catalog := resource.Resource().StreamingNodeCatalog().(interface {
+	catalog := h.catalog.(interface {
 		CommitReplicaQueryView(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error
 	})
 	for ctx.Err() == nil {
 		err := h.publisher.WithReports(ctx, key, want, func(t *streamingpb.WALReplicaTopology) error {
+			ctx, done, admitted := h.persistence.Begin(ctx)
+			if !admitted {
+				return context.Canceled
+			}
+			defer done()
 			attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			return catalog.CommitReplicaQueryView(attempt, t, v)
@@ -316,6 +324,9 @@ func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey
 			}
 			h.mu.Unlock()
 			return true
+		}
+		if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+			return false
 		}
 		mlog.RatedWarn(ctx, 5, "retrying WAL replica QueryView commit", mlog.String("view", key.String()), mlog.Err(err))
 		select {

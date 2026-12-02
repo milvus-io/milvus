@@ -34,7 +34,7 @@ type roWALAdaptorImpl struct {
 	followDone        chan struct{}
 	closeOnce         sync.Once
 	replicaOpener     *openerAdaptorImpl
-	writerPersistence *replica.Admission
+	writerPersistence *replica.PersistenceAdmission
 	replicaPublisher  *replica.Publisher
 	replicaBuffer     *replica.Buffer
 	replicaScanner    *scannerAdaptorImpl
@@ -221,12 +221,14 @@ func (w *roWALAdaptorImpl) closeReader() {
 	w.WALRateLimitComponent.Close()
 }
 
+const walCloseGrace = 3 * time.Second
+
 // forceCancelAfterGracefulTimeout forces to cancel the context after the graceful timeout.
 func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() {
 	if w.availableCtx.Err() != nil {
 		return
 	}
-	time.AfterFunc(3*time.Second, func() {
+	time.AfterFunc(walCloseGrace, func() {
 		// perform a force cancel to avoid resource leak.
 		w.availableCancel()
 	})

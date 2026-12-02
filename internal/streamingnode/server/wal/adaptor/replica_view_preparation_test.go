@@ -188,7 +188,7 @@ func newReplicaPreparationTest(t *testing.T) *replicaPreparationTest {
 	client, root := kvfactory.GetEtcdAndPath()
 	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	catalog := streamingnode.NewCataLog(store)
+	catalog := claimTestWriter(t, streamingnode.NewCataLog(store), "p", 8)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 
@@ -221,7 +221,7 @@ func newReplicaPreparationTest(t *testing.T) *replicaPreparationTest {
 	recovered, ok := resources.getAcquired(viewKey(v1))
 	require.True(t, ok)
 	recovered.OnReady()
-	control := newWriterViewControl(ctx, local, publisher, durable)
+	control := newWriterViewControl(ctx, local, publisher, durable, catalog)
 	t.Cleanup(control.Stop)
 	f := &replicaPreparationTest{
 		t: t, ctx: ctx, control: control, views: local.readViews, catalog: catalog,
@@ -499,7 +499,7 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	require.NoError(t, err)
 	publisher := replica.NewPublisher(nil)
 	defer publisher.Close()
-	promoted := newWriterViewControl(f.ctx, &roWALAdaptorImpl{readViews: reader.handler, follower: reader}, publisher, persisted)
+	promoted := newWriterViewControl(f.ctx, &roWALAdaptorImpl{readViews: reader.handler, follower: reader}, publisher, persisted, f.catalog)
 	defer promoted.Stop()
 	promoted.seed("p", desired)
 

@@ -150,12 +150,15 @@ func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {
 			client, _ := kvfactory.GetEtcdAndPath()
 			store := etcdkv.NewEtcdKV(client, "legacy-migration-"+uuid.NewString())
 			t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-			catalog := NewCataLog(store)
 			old := &streamingpb.WALCheckpoint{TimeTick: 900, Term: 1, RecoveryMagic: 1}
-			create := &metastore.WALRecoverySnapshot{ConsumeCheckpoint: old, CreateOnly: true}
-			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", create))
-			require.ErrorIs(t, catalog.SaveRecoverySnapshot(ctx, "p", create), merr.ErrServiceUnavailable)
-			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: old, SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{1: {SegmentId: 1}}}))
+			// Pre-migration metadata exists without a writer-term key.
+			segment, err := proto.Marshal(&streamingpb.SegmentAssignmentMeta{SegmentId: 1})
+			require.NoError(t, err)
+			require.NoError(t, store.MultiSave(ctx, map[string]string{
+				buildConsumeCheckpointKey("p"):    checkpointBytesOf(t, old),
+				buildSegmentAssignmentKey("p", 1): string(segment),
+			}))
+			catalog := claimWriter(t, NewCataLog(store), "p", 1)
 			limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(2).Build()
 			defer limit.UnPatch()
 			snapshot := &metastore.WALRecoverySnapshot{
@@ -174,9 +177,9 @@ func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {
 				return original(k, ctx, saves, removes, guards...)
 			}).Build()
 			defer patch.UnPatch()
-			err := catalog.SaveRecoverySnapshot(ctx, "p", snapshot)
+			err = catalog.SaveRecoverySnapshot(ctx, "p", snapshot)
 			patch.UnPatch()
-			reopened := NewCataLog(store)
+			reopened := claimWriter(t, NewCataLog(store), "p", 2)
 			cp, readErr := reopened.GetConsumeCheckpoint(ctx, "p")
 			require.NoError(t, readErr)
 			anchor, readErr := reopened.GetLegacyReplayAnchor(ctx, "p")
