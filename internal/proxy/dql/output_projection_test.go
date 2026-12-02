@@ -17,17 +17,23 @@
 package dql
 
 import (
+	"context"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func projectionTestSchema(dynamic bool) *schemaInfo {
@@ -83,12 +89,8 @@ func TestBindOutputFields_Aliases(t *testing.T) {
 			[]string{"title"}, []string{"t1", "t2"}, nil, []outputAlias{{"title", "t1"}, {"title", "t2"}}, nil},
 		{"same alias item twice", []string{"title AS t", " title  AS  t "}, false,
 			[]string{"title"}, []string{"t"}, nil, []outputAlias{{"title", "t"}}, nil},
-		{"alias equals a field that is not returned", []string{"title AS price"}, false,
-			[]string{"title"}, []string{"price"}, nil, []outputAlias{{"title", "price"}}, nil},
-		{"swap", []string{"title AS price", "price AS title"}, false,
-			[]string{"price", "title"}, []string{"price", "title"}, nil, []outputAlias{{"title", "price"}, {"price", "title"}}, nil},
-		{"keyword names", []string{"as AS as2", "count AS as"}, false,
-			[]string{"as", "count"}, []string{"as", "as2"}, nil, []outputAlias{{"as", "as2"}, {"count", "as"}}, nil},
+		{"keyword names", []string{"as AS as2", "count AS iso"}, false,
+			[]string{"as", "count"}, []string{"as2", "iso"}, nil, []outputAlias{{"as", "as2"}, {"count", "iso"}}, nil},
 		{"vector alias", []string{"vec AS embedding"}, false,
 			[]string{"vec"}, []string{"embedding"}, nil, []outputAlias{{"vec", "embedding"}}, nil},
 		{"dynamic key forms share one output name", []string{"color", `$meta["color"]`}, false,
@@ -133,10 +135,11 @@ func TestBindOutputFields_Star(t *testing.T) {
 	require.True(t, b.projection.keepSource["title"])
 	require.Empty(t, b.userDynamicFields)
 
-	// "*" returns "price" under its own name, so the alias is not unique.
+	// An alias equal to a field name is rejected whether "*" returns the
+	// field or not.
 	for _, in := range [][]string{{"*", "title AS price"}, {"title AS price", "*"}} {
 		_, err = bindOutputFields(in, schema, false)
-		require.ErrorContains(t, err, "duplicate output field name price")
+		require.ErrorContains(t, err, "alias price is the name of a field")
 	}
 
 	b, err = bindOutputFields([]string{"$meta", "title AS t"}, schema, false)
@@ -159,13 +162,24 @@ func TestBindOutputFields_Errors(t *testing.T) {
 		want   string
 	}{
 		{"two fields one alias", dyn, []string{"title AS x", "price AS x"}, false, "duplicate output field name x"},
-		{"alias equals returned field", dyn, []string{"title", "price AS title"}, false, "duplicate output field name title"},
-		{"alias equals returned field, reversed", dyn, []string{"price AS title", "title"}, false, "duplicate output field name title"},
+		{"alias equals returned field", dyn, []string{"title", "price AS title"}, false, "alias title is the name of a field"},
+		{"alias equals returned field, reversed", dyn, []string{"price AS title", "title"}, false, "alias title is the name of a field"},
+		{"alias equals a field that is not returned", dyn, []string{"title AS price"}, false, "alias price is the name of a field"},
+		{"alias equals a field that is not returned, search", dyn, []string{"title AS price"}, true, "alias price is the name of a field"},
+		{"alias equals its own field", dyn, []string{"title AS title"}, false, "alias title is the name of a field"},
+		{"swap", dyn, []string{"title AS price", "price AS title"}, false, "alias price is the name of a field"},
+		{"alias equals a vector field", dyn, []string{"title AS vec"}, true, "alias vec is the name of a field"},
+		{"alias equals a struct array field", dyn, []string{"title AS st"}, false, "alias st is the name of a field"},
+		{"alias equals a field named like a keyword", dyn, []string{"count AS as"}, false, "alias as is the name of a field"},
+		{"aggregate alias equals a field", dyn, []string{"count(*) AS price"}, false, "alias price is the name of a field"},
+		{"virtual column alias equals a field", dyn, []string{"$score AS price"}, true, "alias price is the name of a field"},
+		{"placement column alias equals a field", dyn, []string{"$seg_id AS title"}, false, "alias title is the name of a field"},
+		{"static schema", static, []string{"title AS price"}, false, "alias price is the name of a field"},
 		{"alias equals explicit dynamic key", dyn, []string{"title AS c", "c"}, false, "duplicate output field name c"},
 		{"alias equals explicit dynamic key, path form", dyn, []string{`$meta["c"]`, "title AS c"}, false, "duplicate output field name c"},
 		{"alias equals aggregate name", dyn, []string{"count(*)", "price AS x", "sum(price) AS x"}, false, "duplicate output field name x"},
-		{"alias is pk, query", dyn, []string{"title AS id"}, false, "primary key field name"},
-		{"alias is pk, search", dyn, []string{"title AS id"}, true, "primary key field name"},
+		{"alias is pk, query", dyn, []string{"title AS id"}, false, "alias id is the name of a field"},
+		{"alias is pk, search", dyn, []string{"title AS id"}, true, "alias id is the name of a field"},
 		{"search alias distance", dyn, []string{"title AS distance"}, true, "reserved in search results"},
 		{"search alias score", dyn, []string{"price AS score"}, true, "reserved in search results"},
 		{"dynamic key alias", dyn, []string{"color AS c"}, false, "dynamic field key color cannot take an alias"},
@@ -199,6 +213,40 @@ func TestBindOutputFields_Errors(t *testing.T) {
 	// In a Query the alias names "distance" and "score" are ordinary names.
 	_, err := bindOutputFields([]string{"title AS distance", "price AS score"}, dyn, false)
 	require.NoError(t, err)
+}
+
+func TestBindOutputFields_AliasNameChecks(t *testing.T) {
+	withStruct := projectionTestSchema(true)
+	noStruct := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name:   "projection_test_flat",
+		Fields: withStruct.CollectionSchema.GetFields(),
+	})
+
+	// The length limit of field names applies: 255 by default.
+	_, err := bindOutputFields([]string{"title AS " + strings.Repeat("a", 255)}, noStruct, false)
+	require.NoError(t, err)
+	_, err = bindOutputFields([]string{"title AS " + strings.Repeat("a", 256)}, noStruct, false)
+	require.ErrorContains(t, err, "longer than 255 characters")
+
+	// Keywords rejected for field names are rejected for aliases, in every
+	// casing the field-name check rejects.
+	for _, alias := range []string{"Like", "NULL", "And", "Or", "Not", "In"} {
+		_, err = bindOutputFields([]string{"title AS " + alias}, noStruct, false)
+		require.ErrorContains(t, err, "is a keyword in milvus", alias)
+	}
+	// Contextual keywords stay usable, as they are for field names.
+	_, err = bindOutputFields([]string{"title AS iso", "price AS interval"}, noStruct, false)
+	require.NoError(t, err)
+
+	// "offset" is reserved only where element-level results are possible.
+	for _, search := range []bool{false, true} {
+		_, err = bindOutputFields([]string{"title AS offset"}, withStruct, search)
+		require.ErrorContains(t, err, "alias offset is reserved in collections with struct array fields")
+		_, err = bindOutputFields([]string{"$seg_offset AS offset"}, withStruct, search)
+		require.ErrorContains(t, err, "alias offset is reserved")
+		_, err = bindOutputFields([]string{"title AS offset"}, noStruct, search)
+		require.NoError(t, err)
+	}
 }
 
 func TestBindOutputFields_Aggregates(t *testing.T) {
@@ -235,13 +283,14 @@ func TestBindOutputFields_Aggregates(t *testing.T) {
 
 func TestResolveOrderByAliases(t *testing.T) {
 	schema := projectionTestSchema(true)
-	b, err := bindOutputFields([]string{"title AS t", "price AS title", "count(*) AS n"}, schema, false)
+	b, err := bindOutputFields([]string{"title AS t", "price AS p", "count(*) AS n"}, schema, false)
 	require.NoError(t, err)
 
-	got, err := resolveOrderByAliases([]string{"t:desc", " title ", "price:asc", "other"}, b.projection)
+	got, err := resolveOrderByAliases([]string{"t:desc", " p ", "price:asc", " title ", "other"}, b.projection)
 	require.NoError(t, err)
-	// "title" is an alias of price here, and the alias wins over the field.
-	require.Equal(t, []string{"title:desc", "price", "price:asc", "other"}, got)
+	// An alias is replaced by its field; a field name is never an alias and
+	// stays as written.
+	require.Equal(t, []string{"title:desc", "price", "price:asc", " title ", "other"}, got)
 
 	// Alias lookup is case-sensitive.
 	got, err = resolveOrderByAliases([]string{"T:desc"}, b.projection)
@@ -334,10 +383,10 @@ func TestOutputProjectionApply(t *testing.T) {
 		}
 	})
 
-	t.Run("swap", func(t *testing.T) {
-		out := apply(t, []string{"title AS as", "as AS title"},
+	t.Run("two renamed fields", func(t *testing.T) {
+		out := apply(t, []string{"title AS t", "as AS a"},
 			stringColumn("title", 101, "T"), stringColumn("as", 105, "A"))
-		require.Equal(t, []string{"as", "title"}, columnNames(out))
+		require.Equal(t, []string{"t", "a"}, columnNames(out))
 		require.Equal(t, []string{"T"}, out[0].GetScalars().GetStringData().GetData())
 		require.Equal(t, []string{"A"}, out[1].GetScalars().GetStringData().GetData())
 	})
@@ -761,6 +810,33 @@ func floatColumn(id int64, values ...float32) *schemapb.FieldData {
 	}
 }
 
+// TestBindOutputFields_AggregateFunctions: the selectItem rule accepts the
+// aggregate functions of internal/agg, and a repeated expression is planned
+// once whatever its aliases are.
+func TestBindOutputFields_AggregateFunctions(t *testing.T) {
+	schema := projectionTestSchema(true)
+	states := map[string]int{
+		"count": 1, "sum": 1, "avg": 2, "min": 1, "max": 1,
+		"var_pop": 3, "var_samp": 3, "stddev_pop": 3, "stddev_samp": 3,
+	}
+	for name, columns := range states {
+		for _, op := range []string{name, strings.ToUpper(name)} {
+			source := op + "(price)"
+			isAgg, _, _ := agg.MatchAggregationExpression(source)
+			require.True(t, isAgg, source)
+
+			b, err := bindOutputFields([]string{source, source + " AS a", source + " AS b", source + " AS a"}, schema, false)
+			require.NoError(t, err, source)
+			require.Len(t, b.aggregates, columns, source)
+			require.Equal(t, []outputAlias{{source: source, alias: "a"}, {source: source, alias: "b"}}, b.projection.aliases)
+			require.Equal(t, []string{source}, b.sourceOutputFields)
+			fieldMap, err := agg.NewAggregationFieldMap(b.sourceOutputFields, nil, b.aggregates)
+			require.NoError(t, err, source)
+			require.Len(t, fieldMap.IndexesAt(0), columns, source)
+		}
+	}
+}
+
 func TestSubRequestColumns(t *testing.T) {
 	schema := projectionTestSchema(true)
 	items := []string{"$score(vec)", "$score(1) AS s1", "$distance(0) AS d0", "$distance(1)", "$rank(vec)", "$rank(1) AS r1", "$score"}
@@ -848,6 +924,152 @@ func TestSubRequestColumns(t *testing.T) {
 	require.Empty(t, out)
 }
 
+// TestSubRequestColumnsWithGroupBy runs the hybrid reranker with a group-by
+// field. Sub-requests group before the fusion, and the fusion adds scores per
+// primary key, so a row has NULL for a sub-request that kept other rows of its
+// group, and $score is always the fusion of the non-NULL columns. The second
+// half of that statement ties the column lookup to the key of the fusion.
+func TestSubRequestColumnsWithGroupBy(t *testing.T) {
+	const (
+		a1, a2, b1 = int64(1), int64(2), int64(3)
+		rrfK       = 60
+	)
+	type hit struct {
+		pk    int64
+		group string
+		score float32
+	}
+	type row struct {
+		pk             int64
+		rank0, rank1   int64   // 0 means NULL
+		score0, score1 float32 // 0 means NULL
+	}
+	subResult := func(hits ...hit) *milvuspb.SearchResults {
+		data := &schemapb.SearchResultData{NumQueries: 1, TopK: int64(len(hits)), Topks: []int64{int64(len(hits))}}
+		var pks []int64
+		var groups []string
+		for _, h := range hits {
+			pks, groups = append(pks, h.pk), append(groups, h.group)
+			data.Scores = append(data.Scores, h.score)
+		}
+		data.Ids = intIDs(pks...)
+		data.GroupByFieldValues = []*schemapb.FieldData{{
+			Type: schemapb.DataType_VarChar, FieldName: "title", FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: groups}},
+			}},
+		}}
+		return &milvuspb.SearchResults{Status: merr.Success(), Results: data}
+	}
+	reranker := func(params ...string) rerankMeta {
+		fn := &schemapb.FunctionSchema{Type: schemapb.FunctionType_Rerank}
+		for i := 0; i < len(params); i += 2 {
+			fn.Params = append(fn.Params, &commonpb.KeyValuePair{Key: params[i], Value: params[i+1]})
+		}
+		return &funcScoreRerankMeta{funcScore: &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{fn}}}
+	}
+	rrf := reranker("reranker", "rrf", "k", strconv.Itoa(rrfK))
+	weighted := reranker("reranker", "weighted", "weights", "[0.5, 0.5]", "norm_score", "false")
+
+	// Group A holds a1 and a2, each the best row of one sub-request.
+	kept1 := [][]hit{
+		{{a1, "A", 0.95}, {b1, "B", 0.80}},
+		{{a2, "A", 0.95}, {b1, "B", 0.80}},
+	}
+	keptAll := [][]hit{
+		{{a1, "A", 0.95}, {a2, "A", 0.90}, {b1, "B", 0.80}},
+		{{a2, "A", 0.95}, {a1, "A", 0.90}, {b1, "B", 0.80}},
+	}
+	allRows := []row{
+		{a1, 1, 2, 0.95, 0.90},
+		{a2, 2, 1, 0.90, 0.95},
+		{b1, 3, 3, 0.80, 0.80},
+	}
+	cases := []struct {
+		name      string
+		subs      [][]hit
+		groupSize int64
+		want      []row
+	}{
+		{"each sub-request kept another row of the group", kept1, 1, []row{
+			{b1, 2, 2, 0.80, 0.80},
+			{a1, 1, 0, 0.95, 0},
+		}},
+		{"each sub-request kept another row of the group, two rows per group", kept1, 2, []row{
+			{b1, 2, 2, 0.80, 0.80},
+			{a1, 1, 0, 0.95, 0},
+			{a2, 0, 1, 0, 0.95},
+		}},
+		// A sub-request may keep more rows per group than the final result
+		// returns; the ranks count all of them, as the fusion does.
+		{"sub-requests kept all rows", keptAll, 1, []row{allRows[0], allRows[2]}},
+		{"sub-requests kept all rows, two rows per group", keptAll, 2, allRows},
+	}
+	for _, ranker := range []struct {
+		name string
+		meta rerankMeta
+		fuse func(r row) float64
+	}{
+		{"rrf", rrf, func(r row) float64 {
+			sum := 0.0
+			for _, rank := range []int64{r.rank0, r.rank1} {
+				if rank > 0 {
+					sum += 1 / float64(rrfK+rank)
+				}
+			}
+			return sum
+		}},
+		{"weighted", weighted, func(r row) float64 { return 0.5*float64(r.score0) + 0.5*float64(r.score1) }},
+	} {
+		for _, tc := range cases {
+			t.Run(ranker.name+"/"+tc.name, func(t *testing.T) {
+				schema := projectionTestSchema(true)
+				b, err := bindOutputFields([]string{"$score(0)", "$score(1)", "$rank(0)", "$rank(1)", "$score"}, schema, true)
+				require.NoError(t, err)
+				p := b.projection
+				require.NoError(t, p.resolveSubRequests([]subRequestTarget{{annsField: "vec"}, {annsField: "vec2"}}))
+
+				reduced := []*milvuspb.SearchResults{subResult(tc.subs[0]...), subResult(tc.subs[1]...)}
+				infos := []searchScoreInfo{{MetricType: "IP"}, {MetricType: "IP"}}
+				stash := newVirtualColumnStash(p.queryNodeItemIDs(true), true)
+				stash.capture(reduced, infos)
+
+				op := rerankOperator{
+					nq: 1, topK: 10, roundDecimal: -1, groupByFieldName: "title", groupSize: tc.groupSize,
+					collSchema: schema.CollectionSchema, rerankMeta: ranker.meta,
+				}
+				outputs, err := op.run(context.Background(), trace.SpanFromContext(context.Background()), reduced, infos)
+				require.NoError(t, err)
+				result := outputs[0].(*milvuspb.SearchResults).GetResults()
+				require.NoError(t, p.appendSubRequestColumns(result, stash))
+				p.appendSearchScoreColumns(result)
+
+				cols := map[string]*schemapb.FieldData{}
+				for _, fd := range result.GetFieldsData() {
+					cols[fd.GetFieldName()] = fd
+				}
+				rank := func(name string, i int) int64 {
+					v := cols[name].GetScalars().GetLongData().GetData()[i]
+					require.Equal(t, cols[name].GetValidData()[i], v > 0)
+					return v
+				}
+				score := func(name string, i int) float32 {
+					v := cols[name].GetScalars().GetFloatData().GetData()[i]
+					require.Equal(t, cols[name].GetValidData()[i], v > 0)
+					return v
+				}
+				got := make([]row, 0, len(tc.want))
+				for i, pk := range result.GetIds().GetIntId().GetData() {
+					r := row{pk, rank("$rank(0)", i), rank("$rank(1)", i), score("$score(0)", i), score("$score(1)", i)}
+					got = append(got, r)
+					require.InDelta(t, ranker.fuse(r), cols["$score"].GetScalars().GetFloatData().GetData()[i], 1e-6)
+				}
+				require.Equal(t, tc.want, got)
+			})
+		}
+	}
+}
+
 func TestResolveSubRequests(t *testing.T) {
 	schema := projectionTestSchema(true)
 	bind := func(items ...string) *outputProjection {
@@ -910,11 +1132,11 @@ func TestBindOutputFields_PlainItemsSharingAName(t *testing.T) {
 	// With an alias on either side the name is chosen by the request, and the
 	// clash is an error in both orders.
 	for _, in := range [][]string{
-		{"price AS title", `$meta["title"]`},
-		{`$meta["title"]`, "price AS title"},
-		{"title", `$meta["title"]`, "price AS title"},
+		{"price AS color", `$meta["color"]`},
+		{`$meta["color"]`, "price AS color"},
+		{"color", `$meta["color"]`, "price AS color"},
 	} {
 		_, err := bindOutputFields(in, schema, false)
-		require.ErrorContains(t, err, "duplicate output field name title", in)
+		require.ErrorContains(t, err, "duplicate output field name color", in)
 	}
 }

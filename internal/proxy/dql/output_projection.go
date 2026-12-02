@@ -29,8 +29,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -464,14 +466,50 @@ const (
 	searchBuiltinScoreName    = "score"
 )
 
-func validateOutputAlias(item planparserv2.SelectItem, primaryFieldName string, isSearch bool) error {
+// elementOffsetName is the key under which the REST API and pymilvus return
+// the matched element's offset in each row of an element-level result.
+const elementOffsetName = "offset"
+
+// aliasChecks is what the alias of an output item is checked against.
+type aliasChecks struct {
+	// fieldNames holds every field name of the collection schema, struct
+	// array fields included.
+	fieldNames map[string]bool
+	// hasStructArrayField is true when the schema has a struct array field.
+	// Only such a collection can return element-level results.
+	hasStructArrayField bool
+	isSearch            bool
+}
+
+// validateOutputAlias checks the name an output item chooses with AS.
+func validateOutputAlias(item planparserv2.SelectItem, checks aliasChecks) error {
 	alias := item.Alias
-	// The primary key is part of every result, so an alias equal to its name
-	// can never be unique.
-	if alias == primaryFieldName {
-		return merr.WrapErrParameterInvalidMsg("alias %s is the primary key field name, which is always returned", alias)
+	// The grammar already limits an alias to the characters of a field name
+	// and to a letter or "_" in front. The length limit and the keywords
+	// follow the field-name check of collection creation.
+	if maxLen := paramtable.Get().ProxyCfg.MaxNameLength.GetAsInt(); len(alias) > maxLen {
+		return merr.WrapErrParameterInvalidMsg(
+			"alias %s is longer than %d characters, the limit for field names", alias, maxLen)
 	}
-	if !isSearch || (alias != searchBuiltinDistanceName && alias != searchBuiltinScoreName) {
+	if common.IsFieldNameKeyword(alias) {
+		return merr.WrapErrParameterInvalidMsg("alias %s is a keyword in milvus", alias)
+	}
+	// An alias may not equal the name of any field, returned or not. The
+	// filter reads stored fields only, while order_by and post_filter look up
+	// aliases first, so such an alias would make one name denote two columns
+	// in the same request.
+	if checks.fieldNames[alias] {
+		return merr.WrapErrParameterInvalidMsg(
+			"alias %s is the name of a field in the collection; an alias must differ from every field name", alias)
+	}
+	// The REST API and pymilvus put the element offset of an element-level
+	// result in the same row as the output columns, under elementOffsetName,
+	// where it would replace or hide a column of that name.
+	if checks.hasStructArrayField && alias == elementOffsetName {
+		return merr.WrapErrParameterInvalidMsg(
+			"alias %s is reserved in collections with struct array fields: element-level results return the matched element's offset under this name", alias)
+	}
+	if !checks.isSearch || (alias != searchBuiltinDistanceName && alias != searchBuiltinScoreName) {
 		return nil
 	}
 	if item.Kind == planparserv2.SelectItemVirtualColumn && item.VirtualArgKind == planparserv2.VirtualColumnNoArg {
