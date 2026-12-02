@@ -380,6 +380,13 @@ class SegmentInterface {
         return IsIndexRefineEnabled(nullptr, field_id);
     }
 
+    virtual bool
+    SupportsDeferredFilter(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::DeferredFilterStrategy strategy) const {
+        return false;
+    }
+
     virtual void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) = 0;
 

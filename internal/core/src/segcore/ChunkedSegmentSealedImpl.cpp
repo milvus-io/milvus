@@ -7415,6 +7415,27 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabled(milvus::OpContext* op_ctx,
         op_ctx, field_id, CaptureRuntimeResourceState());
 }
 
+bool
+ChunkedSegmentSealedImpl::SupportsDeferredFilter(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    knowhere::DeferredFilterStrategy strategy) const {
+    std::shared_lock vector_state_lck(mutex_);
+    auto snapshot = CapturePublishedState();
+    if (!snapshot->system_field_ready ||
+        get_bit(snapshot->binlog_index_bitset, field_id) ||
+        !get_bit(snapshot->index_ready_bitset, field_id)) {
+        return false;
+    }
+    auto index_reader = CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+    if (index_reader == nullptr) {
+        return false;
+    }
+    const auto* reader =
+        dynamic_cast<const index::IVectorReader*>(index_reader.get());
+    return reader != nullptr && reader->SupportsDeferredFilter(strategy);
+}
+
 DataType
 ChunkedSegmentSealedImpl::GetFieldDataType(milvus::FieldId field_id) const {
     auto schema_snapshot = CaptureFieldLayout();

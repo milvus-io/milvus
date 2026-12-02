@@ -70,6 +70,11 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
+		var autoIterative bool
+		var autoSampleRows int32
+		if !isSecondStageSearch {
+			autoIterative, autoSampleRows = parseAutoIterativeFlags(queryInfo.GetSearchParams())
+		}
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
 			estSegmentNum := numSegments * int(channelNum)
@@ -77,19 +82,20 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 
 			withFilter := (plan.GetVectorAnns().GetPredicates() != nil)
 			params = map[string]any{
-				common.TopKKey:         queryInfo.GetTopk(),
-				common.SearchParamKey:  queryInfo.GetSearchParams(),
-				common.SegmentNumKey:   estSegmentNum,
-				common.WithFilterKey:   withFilter && !isSecondStageSearch,
-				common.DataTypeKey:     int32(plan.GetVectorAnns().GetVectorType()),
-				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
-				common.CollectionKey:   req.GetReq().GetCollectionID(),
-				common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
+				common.TopKKey:                queryInfo.GetTopk(),
+				common.SearchParamKey:         queryInfo.GetSearchParams(),
+				common.SegmentNumKey:          estSegmentNum,
+				common.WithFilterKey:          withFilter && !isSecondStageSearch,
+				common.DataTypeKey:            int32(plan.GetVectorAnns().GetVectorType()),
+				common.WithOptimizeKey:        paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
+				common.CollectionKey:          req.GetReq().GetCollectionID(),
+				common.RecallEvalKey:          req.GetReq().GetIsRecallEvaluation(),
+				common.AutoIterativeFilterKey: autoIterative,
 			}
 			if withFilter && channelNum > 1 {
 				params[common.ChannelNumKey] = channelNum
 			}
-			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool()
+			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool() && !autoIterative
 			// Only check dim threshold and other conditions when global refine is enabled to reduce overhead
 			if globalRefineEnable && (req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER || req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER) {
 				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector
@@ -136,12 +142,19 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
+		if autoIterative {
+			updatedSearchParams, err := setAutoIterativeFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
+			if err != nil {
+				return nil, err
+			}
+			queryInfo.SearchParams = updatedSearchParams
+		}
 
 		changed, err := applyStrictGroupSettings(ctx, queryInfo)
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed {
+		if useQueryHook || useKnowhereDefaults || changed || autoIterative {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))
@@ -174,7 +187,10 @@ func ShouldUseTwoStageSearch(req *querypb.SearchRequest, effectiveSegmentNum int
 	if effectiveSegmentNum < paramtable.Get().AutoIndexConfig.TwoStageSearchMinNumSegments.GetAsInt() || req.GetReq().GetTopk() < paramtable.Get().AutoIndexConfig.TwoStageSearchMinTopk.GetAsInt64() {
 		return false
 	}
-	return req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
+	if req.GetReq().GetSearchType() != internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER {
+		return false
+	}
+	return !hasIterativeFilterSelection(req)
 }
 
 // applyStrictGroupSettings runs after the hook, including when it is disabled.

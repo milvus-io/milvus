@@ -54,6 +54,11 @@ class BitsetView : public knowhere::BitsetView {
     // Return whether all bits are set (vacuously true when empty).
     bool
     all() const {
+        if (!is_bitmap()) {
+            return mandatory_data() != nullptr && num_bits() != 0 &&
+                   bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_all(
+                       mandatory_data(), 0, num_bits());
+        }
         if (empty()) {
             return true;
         }
@@ -72,6 +77,9 @@ class BitsetView : public knowhere::BitsetView {
     // Return whether no bit is set (vacuously true when empty).
     bool
     none() const {
+        if (!is_bitmap()) {
+            return false;
+        }
         if (empty()) {
             return true;
         }
@@ -89,6 +97,7 @@ class BitsetView : public knowhere::BitsetView {
 
     BitsetView
     subview(size_t offset, size_t size) const {
+        AssertInfo(is_bitmap(), "deferred filter bitset cannot be subviewed");
         if (empty()) {
             return {};
         }

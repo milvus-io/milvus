@@ -385,6 +385,9 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoIterativeFilterKey     = "__auto_iterative_filter"
+	AutoIterativeSampleRowsKey = "__auto_iterative_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
 	MetricTypeKey  = "metric_type"

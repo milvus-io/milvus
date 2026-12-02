@@ -11,12 +11,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -497,4 +502,109 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			require.Equal(t, []int32{2, 2, 2}, counts)
 		})
 	}
+}
+
+type testFilterPolicyHook struct {
+	gotInput  extension.FilterStrategyInput
+	decision  bool
+	runCalled bool
+}
+
+func (h *testFilterPolicyHook) Run(params map[string]any) error {
+	h.runCalled = true
+	params["search_param"] = `{"level":5,"ef":301}`
+	return nil
+}
+func (*testFilterPolicyHook) Init(string) error                        { return nil }
+func (*testFilterPolicyHook) InitTuningConfig(map[string]string) error { return nil }
+func (*testFilterPolicyHook) DeleteTuningConfig(string) error          { return nil }
+func (*testFilterPolicyHook) CalculateEffectiveSegmentNum([]int64, int64) int {
+	return 1
+}
+func (*testFilterPolicyHook) InitFilterPolicy(string) error { return nil }
+func (h *testFilterPolicyHook) ShouldUseAutoIterative(in extension.FilterStrategyInput) (bool, int32) {
+	h.gotInput = in
+	return h.decision, 20
+}
+func (*testFilterPolicyHook) DecideSegmentIterative(extension.SegmentFilterSampleInput) extension.SegmentFilterDecision {
+	return extension.SegmentFilterDecision{}
+}
+
+func TestTwoStageSearchResolvesScalarAndVectorIndexFromLoadInfo(t *testing.T) {
+	enableTwoStageSearch(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := paramtable.Get().GetWithDefault(cfg.Enable.Key, "")
+	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "true"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, oldEnable)) })
+
+	serializedPlan, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:         100,
+					SearchParams: `{"level":1}`,
+				},
+				Predicates: &planpb.Expr{
+					Expr: &planpb.Expr_UnaryRangeExpr{
+						UnaryRangeExpr: &planpb.UnaryRangeExpr{
+							ColumnInfo: &planpb.ColumnInfo{
+								FieldId:  103,
+								DataType: schemapb.DataType_VarChar,
+							},
+							Op:    planpb.OpType_Match,
+							Value: &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "%d_%_"}},
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	planResponse := &viewpb.GetQueryPlanResponse{
+		Plan: &viewpb.QueryPlan{
+			ShardId: id.IntoProto(),
+			Request: &viewpb.QueryPlan_LegacySearchRequest{
+				LegacySearchRequest: &internalpb.SearchRequest{
+					CollectionID:       77,
+					FieldId:            101,
+					Topk:               100,
+					SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+					SerializedExprPlan: serializedPlan,
+				},
+			},
+		},
+	}
+
+	hook := &testFilterPolicyHook{decision: false}
+	client := newShardViewQueryClient(1, nil, nil)
+	client.queryHook = hook
+	client.loadChecks = patchLoadCheck(t, func(_ context.Context, req *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
+		require.EqualValues(t, 77, req.GetCollectionID())
+		return &querypb.GetQueryViewLoadInfoResponse{
+			Status:       merr.Success(),
+			CollectionID: 77,
+			IndexInfoList: []*indexpb.IndexInfo{
+				{
+					FieldID:     101,
+					IndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "HNSW"}},
+				},
+				{
+					FieldID:     103,
+					IndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "STL_SORT"}},
+				},
+			},
+		}, nil
+	})
+
+	var stage twoStageSearch
+	require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse, id, 1, &stage))
+	require.Equal(t, "HNSW", hook.gotInput.IndexType)
+	require.NotNil(t, hook.gotInput.Anns)
+	require.NotNil(t, hook.gotInput.ScalarIndexTypeFunc)
+	require.Equal(t, "STL_SORT", hook.gotInput.ScalarIndexTypeFunc(103))
+	require.True(t, hook.runCalled)
 }

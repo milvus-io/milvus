@@ -344,6 +344,26 @@ SegcoreEnableKnowhereScoreConsistency() {
     milvus::config::EnableKnowhereScoreConsistency();
 }
 
+namespace {
+std::atomic<CSegmentFilterDecisionFn> g_iterative_decision_hook{nullptr};
+}  // namespace
+
+extern "C" void
+SegcoreRegisterIterativeDecisionHook(CSegmentFilterDecisionFn fn) {
+    g_iterative_decision_hook.store(fn, std::memory_order_release);
+}
+
+extern "C" bool
+SegcoreEvaluateIterativeDecision(CSegmentFilterSampleInput input,
+                                 CSegmentFilterDecision* out) {
+    auto fn = g_iterative_decision_hook.load(std::memory_order_acquire);
+    if (fn == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = fn(input);
+    return true;
+}
+
 extern "C" void
 SegcoreCloseGlog() {
     std::call_once(close_glog_once, [&]() {

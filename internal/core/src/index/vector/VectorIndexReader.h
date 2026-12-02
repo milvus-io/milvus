@@ -141,6 +141,10 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     RefineEnabled() const override;
 
     bool
+    SupportsDeferredFilter(
+        knowhere::DeferredFilterStrategy strategy) const override;
+
+    bool
     HasRawData() const override;
 
     std::vector<uint8_t>

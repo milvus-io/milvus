@@ -146,8 +146,40 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     ParseStrictGroupSettings(search_info);
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
-    // currently, iterative filter does not support range search
-    if (!search_info.search_params_.contains(RADIUS)) {
+    auto& params = search_info.search_params_;
+    bool auto_iterative = false;
+    int32_t configured_sample_rows = 20;
+    if (params.contains("__auto_iterative_filter")) {
+        if (params["__auto_iterative_filter"].is_boolean()) {
+            auto_iterative = params["__auto_iterative_filter"].get<bool>();
+        }
+        params.erase("__auto_iterative_filter");
+    }
+    if (params.contains("__auto_iterative_sample_rows")) {
+        if (params["__auto_iterative_sample_rows"].is_number_integer()) {
+            const auto sample_rows =
+                params["__auto_iterative_sample_rows"].get<int64_t>();
+            if (sample_rows > 0 &&
+                sample_rows <= std::numeric_limits<int32_t>::max()) {
+                configured_sample_rows = static_cast<int32_t>(sample_rows);
+            }
+        }
+        params.erase("__auto_iterative_sample_rows");
+    }
+    auto hint = query_info_proto.hints();
+    if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
+        hint = params[HINTS].get<std::string>();
+    }
+    if (hint == INNER_ITERATIVE_FILTER) {
+        if (params.contains(RADIUS)) {
+            ThrowInfo(ConfigInvalid,
+                      "deferred filtering does not support range searches");
+        }
+        search_info.inner_iterative_filter = true;
+    } else if (hint.empty() && auto_iterative && !params.contains(RADIUS)) {
+        search_info.inner_iterative_filter = true;
+        search_info.auto_iterative_sample_rows = configured_sample_rows;
+    } else if (!params.contains(RADIUS)) {
         if (query_info_proto.hints() != "") {
             if (query_info_proto.hints() == "disable") {
                 search_info.iterative_filter_execution = false;
