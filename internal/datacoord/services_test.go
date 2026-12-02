@@ -4600,7 +4600,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		wal := mock_streaming.NewMockWALAccesser(t)
-		wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
 		streaming.SetWALForTest(wal)
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -6508,7 +6507,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 
 		// Mock WAL
 		wal := mock_streaming.NewMockWALAccesser(t)
-		wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
 		streaming.SetWALForTest(wal)
 
 		// Mock broadcaster
@@ -6545,7 +6543,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 
 		// Mock WAL
 		wal := mock_streaming.NewMockWALAccesser(t)
-		wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
 		streaming.SetWALForTest(wal)
 
 		// Mock broadcaster

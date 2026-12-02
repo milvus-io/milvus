@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 
@@ -23,6 +24,7 @@ import (
 	coretypes "github.com/milvus-io/milvus/internal/types"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -96,8 +98,7 @@ func TestBalancerFreezeNodeInOtherResourceGroup(t *testing.T) {
 		resource.OptTopologyCatalog(catalogkv.NewReplicaTopologyCatalog(etcdkv.NewEtcdKV(etcdClient, paramtable.Get().EtcdCfg.MetaRootPath.GetValue()))),
 		resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()),
 	)
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveCChannel(mock.Anything, mock.Anything).Return(nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "initial-channel"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Return(nil).Maybe()
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
@@ -207,7 +208,7 @@ func TestBalancerWaitUntilSchemaDropReady(t *testing.T) {
 		resource.OptTopologyCatalog(catalogkv.NewReplicaTopologyCatalog(etcdkv.NewEtcdKV(etcdClient, paramtable.Get().EtcdCfg.MetaRootPath.GetValue()))),
 		resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()),
 	)
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "schema-drop-ready-channel"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "schema-drop-ready-channel"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	savedVersions := make(chan int64, 4)
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Run(func(_ context.Context, version *streamingpb.StreamingVersion) {
@@ -292,7 +293,7 @@ func TestBalancerWaitUntilSchemaDropReadySkipsAfterPersistedVersion(t *testing.T
 		resource.OptTopologyCatalog(catalogkv.NewReplicaTopologyCatalog(etcdkv.NewEtcdKV(etcdClient, paramtable.Get().EtcdCfg.MetaRootPath.GetValue()))),
 		resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()),
 	)
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "schema-drop-ready-skip-channel"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "schema-drop-ready-skip-channel"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: channel.StreamingVersion300}, nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
 

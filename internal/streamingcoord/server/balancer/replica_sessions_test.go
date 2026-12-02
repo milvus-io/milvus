@@ -23,6 +23,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -108,7 +109,6 @@ func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
 			if m.WalReplicaId == t.WriterReplicaId {
 				local.State, local.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(t.WriterTerm)
 				a.WriterTerm = proto.Int64(t.WriterTerm)
-				a.IsCchannel = t.Pchannel == req.Cchannel.GetPchannel()
 			}
 			ads = append(ads, a)
 			response.Replicas = append(response.Replicas, local)
@@ -149,6 +149,8 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		client, _ := kvfactory.GetEtcdAndPath()
 		meta := etcdkv.NewEtcdKV(client, path.Join("test-wal-balancer", fmt.Sprint(time.Now().UnixNano())))
 		defer func() { require.NoError(t, meta.RemoveWithPrefix(context.Background(), catalogkv.MetaPrefix)) }()
+		stopCChannel := cchannel.Register(t.Context(), meta)
+		defer stopCChannel()
 		catalog := catalogkv.NewCataLog(meta)
 		require.NoError(t, catalog.SaveVersion(t.Context(), &streamingpb.StreamingVersion{Version: channel.StreamingVersion300}))
 		topologies := catalogkv.NewReplicaTopologyCatalog(meta)

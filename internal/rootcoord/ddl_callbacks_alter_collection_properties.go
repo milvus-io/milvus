@@ -11,11 +11,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -545,6 +545,10 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	for _, fieldIndex := range boundFieldIndexes {
 		indexInfo := fieldIndex.GetIndexInfo()
@@ -565,12 +569,12 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: fieldIndex,
 			}).
-			WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+			WithBroadcast([]string{controlChannel}).
 			MustBuildBroadcast().
 			WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 		if err := registry.CallMessageAckCallback(ctx, createIndexMsg, map[string]*message.AppendResult{
-			streaming.WAL().ControlChannel(): controlChannelResult,
+			controlChannel: controlChannelResult,
 		}); err != nil {
 			return merr.Wrap(err, "failed to apply bound field index")
 		}
@@ -619,6 +623,10 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	dropIndexMsg := message.NewDropIndexMessageBuilderV2().
 		WithHeader(&message.DropIndexMessageHeader{
@@ -626,12 +634,12 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 			IndexIds:     indexIDs,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
-		WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+		WithBroadcast([]string{controlChannel}).
 		MustBuildBroadcast().
 		WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 	if err := registry.CallMessageAckCallback(ctx, dropIndexMsg, map[string]*message.AppendResult{
-		streaming.WAL().ControlChannel(): controlChannelResult,
+		controlChannel: controlChannelResult,
 	}); err != nil {
 		return errors.Wrap(err, "failed to cascade drop field indexes")
 	}

@@ -3,7 +3,6 @@ package assignment
 import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -15,7 +14,6 @@ func sessionAssignments(state resolver.VersionedState) *types.VersionedStreaming
 		Assignments: make(map[int64]types.StreamingNodeAssignment),
 	}
 	writers := make(discoverer.WALWriters)
-	var controls []string
 	for id, s := range state.Sessions() {
 		node := types.StreamingNodeAssignment{
 			NodeInfo: types.StreamingNodeInfo{ServerID: id, Address: s.Address},
@@ -30,12 +28,6 @@ func sessionAssignments(state resolver.VersionedState) *types.VersionedStreaming
 		}
 		route := w.Assignment()
 		result.Assignments[route.Node.ServerID].Channels[name] = route.Channel
-		if w.Ad.IsCchannel {
-			controls = append(controls, name)
-		}
-	}
-	if len(controls) == 1 {
-		result.CChannel = &streamingpb.CChannelAssignment{Meta: &streamingpb.CChannelMeta{Pchannel: controls[0]}}
 	}
 	return result
 }

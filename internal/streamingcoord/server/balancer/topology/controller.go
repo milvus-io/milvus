@@ -187,11 +187,11 @@ func (c *Controller) observe(live map[int64]*types.StreamingNodeInfoWithResource
 
 // Request confirms membership once every current registration has accepted this
 // full revision and its inventory has no retiring instance of the PChannel.
-func (c *Controller) Request(control *streamingpb.CChannelMeta, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) *streamingpb.SyncWALReplicasRequest {
+func (c *Controller) Request(live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) *streamingpb.SyncWALReplicasRequest {
 	if c.desired == nil {
 		return nil
 	}
-	req := &streamingpb.SyncWALReplicasRequest{Cchannel: control}
+	req := &streamingpb.SyncWALReplicasRequest{}
 	for _, name := range slices.Sorted(maps.Keys(c.desired)) {
 		req.Topologies = append(req.Topologies, c.desired[name])
 	}

@@ -188,12 +188,12 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 	}
 
 	if funcutil.IsControlChannel(msg.VChannel()) {
-		control, err := controlPChannel(ctx, s.streamingCoordClient.Assignment())
+		control, err := cchannel.Get(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if funcutil.ToPhysicalChannel(msg.VChannel()) != control {
-			return nil, status.NewReplicateViolation("invalid control channel %s, expected pchannel %s", msg.VChannel(), control)
+		if msg.VChannel() != control {
+			return nil, status.NewReplicateViolation("invalid control channel %s, expected %s", msg.VChannel(), control)
 		}
 	}
 	return msg, nil

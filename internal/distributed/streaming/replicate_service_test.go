@@ -1254,6 +1254,8 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		as.EXPECT().GetReplicateConfiguration(mock.Anything).Return(replicateutil.MustNewConfigHelper(
 			"by-dev", replicateConfig,
 		), nil)
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
+
 		rs := newReplicateService(t, c, h)
 		defer mockey.Mock((*cchannel.Loader).Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
 
@@ -1276,6 +1278,8 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 			"by-dev", replicateConfig,
 		), nil)
 		// Return a different pchannel than expected
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_99_vcchan", nil).Build().UnPatch()
+
 		rs := newReplicateService(t, c, h)
 		defer mockey.Mock((*cchannel.Loader).Get).Return("by-dev-rootcoord-dml_99_vcchan", nil).Build().UnPatch()
 
@@ -1285,7 +1289,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid control channel")
 	})
 
-	t.Run("control_channel_get_binding_error", func(t *testing.T) {
+	t.Run("control_channel_binding_error", func(t *testing.T) {
 		c := mock_client.NewMockClient(t)
 		as := mock_client.NewMockAssignmentService(t)
 		c.EXPECT().Assignment().Return(as).Maybe()
@@ -1294,13 +1298,15 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		as.EXPECT().GetReplicateConfiguration(mock.Anything).Return(replicateutil.MustNewConfigHelper(
 			"by-dev", replicateConfig,
 		), nil)
+		defer mockey.Mock(cchannel.Get).Return("", errors.New("binding unavailable")).Build().UnPatch()
+
 		rs := newReplicateService(t, c, h)
 		defer mockey.Mock((*cchannel.Loader).Get).Return("", errors.New("catalog unavailable")).Build().UnPatch()
 
 		replicateMsgs := createReplicateControlChannelMessages()
 		_, err := rs.Append(context.Background(), replicateMsgs[0])
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "catalog unavailable")
+		assert.Contains(t, err.Error(), "binding unavailable")
 	})
 }
 

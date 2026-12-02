@@ -33,7 +33,7 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 		defer cancel()
 		_, _ = etcd.Delete(cleanup, prefix, clientv3.WithPrefix())
 	})
-	a := &sessionutil.SessionRaw{ServerID: 1, Address: "localhost:1", Version: "3.0.0", WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 11, WriterTerm: proto.Int64(7), IsCchannel: true}}}
+	a := &sessionutil.SessionRaw{ServerID: 1, Address: "localhost:1", Version: "3.0.0", WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 11, WriterTerm: proto.Int64(7)}}}
 	b := &sessionutil.SessionRaw{ServerID: 2, Address: "localhost:2", Version: "3.0.0", WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 22}}}
 	put := func(key string, s *sessionutil.SessionRaw, opts ...clientv3.OpOption) int64 {
 		raw, e := json.Marshal(s)
@@ -68,47 +68,36 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 		}
 	}
 	s := at(revision)
-	require.Equal(t, "p", s.PChannelOfCChannel())
 	require.EqualValues(t, 7, s.Assignments[1].Channels["p"].Term)
 	require.Empty(t, s.Assignments[2].Channels)
 	// Across Seal the only live advertisements can be read-only.
 	a.WALReplicas[0].WriterTerm = nil
-	a.WALReplicas[0].IsCchannel = false
 	s = at(put("a", a))
 	require.Empty(t, s.Assignments[1].Channels)
 	require.Empty(t, s.Assignments[2].Channels)
-	require.Empty(t, s.PChannelOfCChannel())
 	a.WALReplicas[0].WriterTerm = proto.Int64(7)
-	a.WALReplicas[0].IsCchannel = true
 	s = at(put("a", a))
 	require.EqualValues(t, 7, s.Assignments[1].Channels["p"].Term)
 	// B can publish before A withdraws its older writer advertisement.
 	b.WALReplicas[0].WriterTerm = proto.Int64(8)
-	b.WALReplicas[0].IsCchannel = true
 	s = at(put("b", b, clientv3.WithLease(lease.ID)))
-	require.Equal(t, "p", s.PChannelOfCChannel())
 	require.EqualValues(t, 8, s.Assignments[2].Channels["p"].Term)
 	require.Empty(t, s.Assignments[1].Channels)
 	a.WALReplicas[0].WriterTerm = proto.Int64(8)
 	s = at(put("a", a))
-	require.Empty(t, s.PChannelOfCChannel())
 	require.Empty(t, s.Assignments[1].Channels)
 	require.Empty(t, s.Assignments[2].Channels)
 	a.WALReplicas[0].WriterTerm = nil
-	a.WALReplicas[0].IsCchannel = false
 	s = at(put("a", a))
 	require.Empty(t, s.Assignments[1].Channels)
 	require.EqualValues(t, 8, s.Assignments[2].Channels["p"].Term)
-	require.Equal(t, "p", s.PChannelOfCChannel())
 	malformed, err := etcd.Put(ctx, prefix+"b", "{", clientv3.WithLease(lease.ID))
 	require.NoError(t, err)
 	s = at(malformed.Header.Revision)
 	require.NotContains(t, s.Assignments, int64(2))
-	require.Empty(t, s.PChannelOfCChannel())
 	b.WALReplicas = append(b.WALReplicas, nil, &streamingpb.WALAdvertisement{Pchannel: "invalid", WalReplicaId: 23, WriterTerm: proto.Int64(0)})
 	s = at(put("b", b, clientv3.WithLease(lease.ID)))
 	require.Len(t, s.Assignments[2].Channels, 1)
-	require.Equal(t, "p", s.PChannelOfCChannel())
 	a.Stopping = true
 	s = at(put("a", a))
 	require.Empty(t, s.Assignments[1].Channels)
@@ -117,7 +106,6 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	s = at(resp.Header.Revision)
 	require.Len(t, s.Assignments, 1)
 	require.Empty(t, s.Assignments[1].Channels)
-	require.Empty(t, s.PChannelOfCChannel())
 	latest, err := service.GetLatestAssignments(ctx)
 	require.NoError(t, err)
 	require.Equal(t, s, latest)
