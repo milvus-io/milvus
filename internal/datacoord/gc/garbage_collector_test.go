@@ -5043,9 +5043,10 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		require.NoError(t, catalog.SaveSnapshot(ctx, info))
 		manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+		manifestPath2 := snapshotstorage.GetSegmentManifestPath(manifestDir, 1001)
 		neighborManifestDir, neighborMetadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
 		neighborManifestPath := snapshotstorage.GetSegmentManifestPath(neighborManifestDir, 1000)
-		for _, file := range []string{manifestPath, metadataPath, neighborManifestPath, neighborMetadataPath} {
+		for _, file := range []string{manifestPath, manifestPath2, metadataPath, neighborManifestPath, neighborMetadataPath} {
 			require.NoError(t, cm.Write(ctx, file, []byte("data")))
 		}
 		failedFile := metadataPath
@@ -5067,11 +5068,16 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Len(t, rows, 1, "a failed object deletion must retain the durable retry marker")
 		assert.FileExists(t, failedFile)
+		if failManifest {
+			assert.NoFileExists(t, manifestPath2, "partial manifest removal leaves remaining manifest and marker for retry")
+			assert.FileExists(t, metadataPath)
+		}
 		gc.recycleSnapshots(ctx, nil)
 		rows, err = catalog.ListSnapshots(ctx)
 		assert.NoError(t, err)
 		assert.Empty(t, rows, "remove the marker only after all objects have been deleted")
 		assert.NoFileExists(t, manifestPath)
+		assert.NoFileExists(t, manifestPath2)
 		assert.NoFileExists(t, metadataPath)
 		assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive")
 		assert.FileExists(t, neighborMetadataPath)
@@ -5123,4 +5129,64 @@ func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T
 	rows, err = catalog.ListSnapshots(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, rows, "a missing metadata object must not prevent retry completion")
+}
+
+func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+	defer gc.Close()
+	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
+	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	for _, file := range []string{manifestPath, metadataPath} {
+		require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	}
+
+	metadataRemoved := false
+	var removeOrigin func(*storage.LocalChunkManager, context.Context, string) error
+	removePatch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&removeOrigin).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, file string) error {
+			if file == metadataPath {
+				if metadataRemoved {
+					return merr.WrapErrIoKeyNotFound(file)
+				}
+				if err := removeOrigin(cm, ctx, file); err != nil {
+					return err
+				}
+				metadataRemoved = true
+				return nil
+			}
+			return removeOrigin(cm, ctx, file)
+		}).Build()
+	defer removePatch.UnPatch()
+
+	cleanupFailedOnce := false
+	var cleanupOrigin func(*snapshot.SnapshotMeta, context.Context, *datapb.SnapshotInfo) error
+	cleanupPatch := mockey.Mock((*snapshot.SnapshotMeta).CleanupDeletingSnapshot).Origin(&cleanupOrigin).To(
+		func(sm *snapshot.SnapshotMeta, ctx context.Context, snap *datapb.SnapshotInfo) error {
+			if !cleanupFailedOnce {
+				cleanupFailedOnce = true
+				return assert.AnError
+			}
+			return cleanupOrigin(sm, ctx, snap)
+		}).Build()
+	defer cleanupPatch.UnPatch()
+
+	gc.recycleSnapshots(ctx, nil)
+	rows, err := sm.GetDeletingSnapshots(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "retain the marker when catalog cleanup fails")
+	assert.NoFileExists(t, manifestPath)
+	assert.NoFileExists(t, metadataPath)
+
+	gc.recycleSnapshots(ctx, nil)
+	rows, err = catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, rows, "retry must remove the marker even when metadata is already gone")
 }
