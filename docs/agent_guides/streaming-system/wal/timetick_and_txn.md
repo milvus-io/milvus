@@ -96,7 +96,7 @@ body appends can be concurrent even though replicated appends are serialized.
 ### Successful Commit result retention
 
 Native Commit retries consult a bounded tombstone cache before allocating another
-TimeTick or looking up the active session. A hit returns the original MessageID,
+TimeTick or looking up the active session. A hit returns the cached MessageID,
 TimeTick, LCMID and transaction context without appending or advancing MVCC. Commits
 of the same TxnID are serialized through result publication. Only successful appends
 publish results; session cleanup and scoped abort do not remove committed results.
@@ -109,6 +109,15 @@ not pin LCMID. Startup recovery reconstructs native Commit results from complete
 transactions in its replay range, preserving their original age. Records before
 the replay floor are not restored: this is best-effort retention, not a durable
 exactly-once window. CDC keeps its source-checkpoint deduplication.
+
+The live cache retains the MessageID returned by the successful backend append.
+If a backend attempt persisted a Commit but lost its acknowledgment, retries can
+leave multiple physical records for the same logical Commit. Recovery retains the
+MessageID of the Commit used by the scanner to assemble the transaction; it need
+not equal the live cache's MessageID. The TxnID, TimeTick and LCMID remain the same.
+LCMID defines the safe replay start and TimeTick defines visibility, so physical
+MessageID equality across recovery is not required. Later copies of that Commit
+do not assemble another transaction after its builder has been removed.
 
 ### Definite pre-commit outcome retention
 
@@ -152,6 +161,11 @@ system error `ErrServiceWriteOutcomeUnknown` (public code 13), telling the calle
 that the write result is unknown, the write may have succeeded, and retrying may
 result in duplicate data. The error includes the VChannel of the corresponding
 failed append response, using the original message order preserved by AppendMessages.
+For conditional Upsert with a WriteCondition, this unknown-outcome error after a
+write attempt is wrapped as `ErrCollectionConditionalUpsertExecution` (public code 112), with the
+message `conditional upsert may have partially committed; automatic replay is unsafe`.
+The response remains non-retriable and preserves the inner unknown-outcome message
+and its VChannel. Thus clients may receive code 112 rather than code 13 on this path.
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
 transport errors and explicit expiration are not reclassified based on text or
