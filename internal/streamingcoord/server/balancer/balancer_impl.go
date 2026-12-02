@@ -627,7 +627,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 			delete(nodeStatus, id)
 		}
 	}
-	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, types.AccessModeRW)
+	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, b.controller.WriterNodes(), types.AccessModeRW)
 	next, err := b.policy.Balance(layout)
 	if err == nil {
 		targets := make(map[string]int64, len(next.ChannelAssignment))
@@ -692,14 +692,24 @@ func (b *balancerImpl) fetchStreamingNodeStatus(ctx context.Context, rgName stri
 }
 
 // generateCurrentLayout combines leased writer locations with node capacity and WAL metrics.
-func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]*types.StreamingNodeStatus, accessMode types.AccessMode) (layout CurrentLayout) {
+func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]*types.StreamingNodeStatus, desiredWriters map[string]int64, accessMode types.AccessMode) CurrentLayout {
 	channelsToNodes := make(map[types.ChannelID]int64, len(view.Channels))
 	channels := make(map[channel.ChannelID]types.PChannelInfo, len(view.Channels))
 	expectedAccessMode := make(map[types.ChannelID]types.AccessMode, len(view.Channels))
+	pending := typeutil.NewSet[types.ChannelID]()
 
 	for id, meta := range view.Channels {
 		expectedAccessMode[id] = accessMode
 		channels[id] = meta.ChannelInfo()
+		// Count a handoff against its destination while the old writer is still
+		// advertised or neither node has a route. Other channels may still move.
+		if target := desiredWriters[id.Name]; target != 0 && (!meta.IsAssigned() || target != meta.CurrentServerID()) {
+			if node := allNodesStatus[target]; node != nil && node.IsHealthy() {
+				channelsToNodes[id] = target
+				pending.Insert(id)
+				continue
+			}
+		}
 		if !meta.IsAssigned() {
 			// dead or expired relationship.
 			mlog.Warn(context.TODO(), "channel is not assigned to any server",
@@ -735,6 +745,7 @@ func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]
 		Stats:              view.Stats,
 		AllNodesInfo:       allNodesInfo,
 		ChannelsToNodes:    channelsToNodes,
+		PendingWriters:     pending,
 		ExpectedAccessMode: expectedAccessMode,
 	}
 }
