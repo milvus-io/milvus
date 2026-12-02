@@ -542,8 +542,11 @@ ID below it gets `ErrSSTReclaimed` even when GC did not delete that SST. This
 can happen when a new owner uses IDs from an old local batch of the ID
 allocator. The caller then sends the tables again under new IDs.
 
-A compaction is not checked. Its outputs are in the in-flight set until their
-commit takes effect, so GC never selects them.
+A compaction also checks new output IDs against `max_reclaimed_sst_id` and
+rejects IDs at or below it with `ErrSSTReclaimed`. An applied retry adds no
+reference and bypasses this check. The in-flight set alone is insufficient:
+GC may have read it before the task registered its output range. On rejection,
+the task dispatches again with a fresh output ID range.
 
 ### Grace window
 
@@ -555,9 +558,11 @@ uploads its tables again. GC rejects a `grace` below `MinGrace`
 the parameter is seconds. A duration string such as `"1h"` reads as 0, so GC
 does not start. `Inspector.InFlightOutputs` of the compaction task is the
 in-flight source. A task registers the output range of its current attempt
-when the dispatch succeeds. After that, the range is protected until the task
-ends. `grace` covers the moment before the registration. The ranges of
-earlier attempts are not protected.
+when the dispatch succeeds. GC rounds that observe this range protect it until
+the task ends. A round that read the in-flight set before registration can
+miss the range; `grace` normally covers this window, while the reclaimed SST ID
+check prevents an unsafe commit if the scan outlasts it. The ranges of earlier
+attempts are not protected.
 
 ### Enable and pause
 
