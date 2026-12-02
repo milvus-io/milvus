@@ -278,6 +278,19 @@ func rawProducer(t *testing.T, ctx context.Context, c *cluster.MiniClusterV3, vc
 	return wrapped
 }
 
+// Fresh appends leave Extra unset; only duplicates carry the original row result.
+func (s *upsertWALFixture) assertDuplicateAppendResult(original, duplicate *types.AppendResult, keys []int64, offsets []uint32) {
+	s.T().Helper()
+	s.Require().True(original.MessageID.EQ(duplicate.MessageID))
+	s.Require().Equal(original.TimeTick, duplicate.TimeTick)
+	s.Require().True(original.LastConfirmedMessageID.EQ(duplicate.LastConfirmedMessageID))
+	s.Require().Nil(duplicate.TxnCtx)
+	var result messagespb.IdempotentInsertResult
+	s.Require().NoError(duplicate.GetExtra(&result))
+	s.Require().Equal(keys, result.GetIds().GetIntId().GetData())
+	s.Require().Equal(offsets, result.GetRowOffsets())
+}
+
 func (s *upsertWALFixture) restartStreamingNode(collections ...collection) {
 	nodes := s.Cluster.GetAllStreamingNodes()
 	s.Require().Len(nodes, 1)

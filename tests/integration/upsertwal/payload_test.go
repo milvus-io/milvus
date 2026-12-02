@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -571,10 +570,10 @@ func (s *UpsertWALSuite) TestOneMessagePlacesRowsInMultiplePartitions() {
 			}
 			original, err := producer.Append(ctx, raw)
 			s.Require().NoError(err)
-			var retryResult messagespb.IdempotentInsertResult
-			s.Require().NoError(original.GetExtra(&retryResult))
-			s.Require().Equal([]int64{11, 12}, retryResult.Ids.GetIntId().Data)
-			s.Require().Equal([]uint32{0, 1}, retryResult.RowOffsets)
+			s.Require().Nil(original.Extra)
+			duplicate, err := producer.Append(ctx, message.CloneMutableMessage(raw))
+			s.Require().NoError(err)
+			s.assertDuplicateAppendResult(original, duplicate, []int64{11, 12}, []uint32{0, 1})
 			oldRows := 0
 			if kind == "InsertV2" {
 				oldRows = 1
@@ -597,10 +596,9 @@ func (s *UpsertWALSuite) TestOneMessagePlacesRowsInMultiplePartitions() {
 			check()
 			producer = rawProducer(s.T(), ctx, s.Cluster, c.vchannel)
 			defer producer.Close()
-			duplicate, err := producer.Append(ctx, raw)
+			duplicate, err = producer.Append(ctx, raw)
 			s.Require().NoError(err)
-			s.Require().True(original.MessageID.EQ(duplicate.MessageID))
-			s.Require().True(proto.Equal(original.Extra, duplicate.Extra))
+			s.assertDuplicateAppendResult(original, duplicate, []int64{11, 12}, []uint32{0, 1})
 			s.assertPhysicalRows(ctx, c, 3)
 		})
 	}
