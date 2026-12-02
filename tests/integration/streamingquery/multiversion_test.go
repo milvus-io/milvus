@@ -93,7 +93,7 @@ func verifyConcurrentSNViews(t *testing.T, ctx, rpcctx context.Context, proxy mi
 			require.NotContains(t, ids, int64(3))
 		}
 	}
-	emptySearch, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{ShardId: newPlan.ShardId, Version: newPlan.Version, Mvcc: newPlan.Mvcc, LegacyReq: searchReq})
+	emptySearch, err := queries.SearchOnView(rpcctx, growingSearchRequest(newPlan, searchReq))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(emptySearch.GetLegacyResults().GetStatus()))
 	require.Empty(t, emptySearch.GetLegacyResults().GetSlicedBlob())

@@ -774,8 +774,7 @@ func collectSnapshotIndexSummaries(segment *datapb.SegmentInfo, definitions map[
 			continue
 		}
 		definition := definitions[id]
-		params := common.CloneKeyValuePairs(definition.GetIndexParams())
-		params = append(params, common.CloneKeyValuePairs(definition.GetTypeParams())...)
+		params := segmentIndexParams(definition.GetIndexParams(), definition.GetTypeParams(), record.IndexType)
 		info := indexFilePathInfo(segment.GetID(), record, definition, params)
 		info.IndexName = definition.GetIndexName()
 		info.IndexFilePaths, err = meta.SegmentIndexFilePaths(rootPath, record, segment)

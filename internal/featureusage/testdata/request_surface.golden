@@ -50,7 +50,9 @@ enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
+enum	milvus.proto.plan.AggregateOp.m2
 enum	milvus.proto.plan.AggregateOp.max
+enum	milvus.proto.plan.AggregateOp.mean
 enum	milvus.proto.plan.AggregateOp.min
 enum	milvus.proto.plan.AggregateOp.sum
 enum	milvus.proto.plan.ArithOpType.Add
