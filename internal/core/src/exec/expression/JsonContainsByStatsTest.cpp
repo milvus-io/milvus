@@ -1517,16 +1517,17 @@ TEST(ScalarJsonStatsPlanTest,
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("json", DataType::JSON, true);
     auto segment = segcore::CreateSealedSegment(schema);
-    const std::vector<std::string> documents{R"({"n": 1, "rare": 12, "flag": true})",
-                                             R"({"n": 12, "flag": false})",
-                                             R"({"n": 12.5})",
-                                             R"({"n": "12"})",
-                                             R"({"n": null})",
-                                             R"({})",
-                                             R"({"n": 99})",
-                                             R"({"n": 9007199254740993})",
-                                             R"({"n": 18446744073709551615})",
-                                             R"({"n": -3})"};
+    const std::vector<std::string> documents{
+        R"({"n": 1, "rare": 12, "flag": true})",
+        R"({"n": 12, "flag": false})",
+        R"({"n": 12.5})",
+        R"({"n": "12"})",
+        R"({"n": null})",
+        R"({})",
+        R"({"n": 99})",
+        R"({"n": 9007199254740993})",
+        R"({"n": 18446744073709551615})",
+        R"({"n": -3})"};
     const std::vector<uint8_t> valid{0b10111111, 0b00000011};
     auto built = BuildJsonStatsIndex(documents,
                                      field,

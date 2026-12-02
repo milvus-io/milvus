@@ -94,7 +94,10 @@ class ScalarExecutionPerformanceAccess {
     }
 
     static void
-    CheckSingle(const PhyFilterBitsNode& node, bool scalar, int layout) {
+    CheckSingle(const PhyFilterBitsNode& node,
+                bool scalar,
+                int layout,
+                bool expected_whole_segment) {
         ASSERT_EQ(bool(node.scalar_filter_), scalar) << "unexpected fallback";
         ASSERT_EQ(bool(node.exprs_), !scalar);
         EXPECT_FALSE(node.enable_expr_cache_);
@@ -103,7 +106,7 @@ class ScalarExecutionPerformanceAccess {
                                             : "raw";
         const auto actual = Describe(node, scalar);
         EXPECT_EQ(actual.at("granularity"),
-                  layout >= 2 ? "whole_segment" : "batch");
+                  expected_whole_segment ? "whole_segment" : "batch");
         if (layout >= 2)
             EXPECT_FALSE(actual.at("backends").empty());
         for (const auto& backend : actual.at("backends"))
@@ -1129,12 +1132,16 @@ class ScalarExecutionPerformanceTest : public ::testing::TestWithParam<int> {
                                std::make_shared<::milvus::plan::FilterBitsNode>(
                                    "filter", predicate_));
         if (IsStructured() || IsTyped()) {
-            ScalarExecutionPerformanceAccess::CheckSingle(
-                node,
-                scalar,
+            const auto layout =
                 !scalar && shape_ == "json_arith" && GetParam() == 3
                     ? 0
-                    : GetParam());
+                    : GetParam();
+            // Legacy sealed ARRAY length reads chunk metadata in one pass,
+            // even though its backend remains raw rather than an index.
+            const bool legacy_array_length =
+                !scalar && shape_ == "array_length";
+            ScalarExecutionPerformanceAccess::CheckSingle(
+                node, scalar, layout, layout >= 2 || legacy_array_length);
         } else
             ScalarExecutionPerformanceAccess::Check(
                 node,

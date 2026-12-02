@@ -1634,7 +1634,8 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     explicit SealedReadSnapshot(
         std::shared_ptr<const PublishedSegmentState> state, bool sorted_by_pk)
         : state_(std::move(state)), sorted_by_pk_(sorted_by_pk) {
-        AssertInfo(state_ != nullptr && state_->fields != nullptr && state_->runtime != nullptr,
+        AssertInfo(state_ != nullptr && state_->fields != nullptr &&
+                       state_->runtime != nullptr,
                    "sealed read snapshot must hold a published state with a "
                    "non-null field layout and runtime");
     }
@@ -1721,7 +1722,8 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     }
 
     index::IndexPtr
-    GetVectorIndexResource(FieldId field, OpContext* context = nullptr) const override {
+    GetVectorIndexResource(FieldId field,
+                           OpContext* context = nullptr) const override {
         for (const auto& entry : state_->runtime->indexes.SnapshotEntries()) {
             if (entry->registration().key.field_id == field &&
                 entry->registration().kind == IndexKind::Vector)
@@ -1731,7 +1733,8 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     }
 
     index::IndexPtr
-    GetScalarIndexResource(FieldId field, const IndexType& type,
+    GetScalarIndexResource(FieldId field,
+                           const IndexType& type,
                            OpContext* context = nullptr) const override {
         static const std::unordered_map<std::string, std::string> families{
             {"STL_SORT", "sort"},
@@ -1742,14 +1745,18 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
             {"NGRAM", "ngram"},
             {"RTREE", "rtree"}};
         auto expected = families.find(type);
-        if (expected == families.end()) return nullptr;
+        if (expected == families.end())
+            return nullptr;
         for (const auto& entry : state_->runtime->indexes.SnapshotEntries()) {
             const auto& registration = entry->registration();
-            if (registration.key.field_id != field || !registration.json_path.empty() ||
-                registration.kind == IndexKind::Vector || registration.kind == IndexKind::Text)
+            if (registration.key.field_id != field ||
+                !registration.json_path.empty() ||
+                registration.kind == IndexKind::Vector ||
+                registration.kind == IndexKind::Text)
                 continue;
             const auto& resolved = entry->Resolve(context);
-            if (resolved.family == expected->second) return resolved.index;
+            if (resolved.family == expected->second)
+                return resolved.index;
         }
         return nullptr;
     }
@@ -1762,11 +1769,13 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     }
 
     index::IndexPtr
-    GetNgramResource(FieldId field, const std::string& pointer,
+    GetNgramResource(FieldId field,
+                     const std::string& pointer,
                      OpContext* context = nullptr) const override {
         for (const auto& entry : state_->runtime->indexes.SnapshotEntries()) {
             const auto& registration = entry->registration();
-            if (registration.key.field_id == field && registration.json_path == pointer &&
+            if (registration.key.field_id == field &&
+                registration.json_path == pointer &&
                 registration.kind == IndexKind::Ngram)
                 return entry->Resolve(context).index;
         }
@@ -1774,8 +1783,10 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     }
 
     index::IndexPtr
-    GetJsonPredicateResource(FieldId field, const std::string& pointer,
-                             DataType type, bool allow_numeric_cast,
+    GetJsonPredicateResource(FieldId field,
+                             const std::string& pointer,
+                             DataType type,
+                             bool allow_numeric_cast,
                              OpContext* context = nullptr) const override {
         for (const auto& entry : state_->runtime->indexes.SnapshotEntries()) {
             const auto& registration = entry->registration();
@@ -1788,21 +1799,29 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                     JsonCastType::DataType::UNKNOWN)
                 continue;
             const auto& resolved = entry->Resolve(context);
-            if (resolved.caps.predicate && resolved.caps.exact && !resolved.caps.nested &&
-                (type == DataType::NONE || index::json::IsDataTypeSupported(registration.json_cast_type, type, false)) &&
-                (registration.json_cast_type.ToMilvusDataType() != DataType::DOUBLE || allow_numeric_cast))
+            if (resolved.caps.predicate && resolved.caps.exact &&
+                !resolved.caps.nested &&
+                (type == DataType::NONE ||
+                 index::json::IsDataTypeSupported(
+                     registration.json_cast_type, type, false)) &&
+                (registration.json_cast_type.ToMilvusDataType() !=
+                     DataType::DOUBLE ||
+                 allow_numeric_cast))
                 return resolved.index;
         }
         return nullptr;
     }
 
     TextIndexLoader
-    GetTextIndexResource(FieldId field, OpContext* context = nullptr) const override {
+    GetTextIndexResource(FieldId field,
+                         OpContext* context = nullptr) const override {
         for (const auto& entry : state_->runtime->indexes.SnapshotEntries()) {
             if (entry->registration().key.field_id != field ||
-                entry->registration().kind != IndexKind::Text) continue;
+                entry->registration().kind != IndexKind::Text)
+                continue;
             auto resource = entry->Resolve(context).index;
-            return [resource](OpContext* context) -> std::shared_ptr<const index::IIndexReaderBase> {
+            return [resource](OpContext* context)
+                       -> std::shared_ptr<const index::IIndexReaderBase> {
                 return resource->CreateReader(context);
             };
         }

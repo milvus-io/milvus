@@ -1054,7 +1054,12 @@ TEST(test_chunk_segment,
     auto field = schema->AddDebugVectorArrayField(
         "items[vector]", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2, true);
     constexpr int64_t rows = 5;
-    auto data = segcore::DataGen(schema, rows, 42, 0, 1, 2);
+    constexpr int64_t elements_per_row = 2;
+    auto data = segcore::DataGen(schema, rows, 42, 0, 1, elements_per_row);
+    const auto old_validity = data.get_col_valid(field);
+    const auto expected_old_elements =
+        std::count(old_validity.begin(), old_validity.end(), true) *
+        elements_per_row;
     auto segment = CreateSealedWithFieldDataLoaded(schema, data);
     auto* sealed =
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
@@ -1063,7 +1068,7 @@ TEST(test_chunk_segment,
     auto read = segment->CaptureReadSnapshot();
     auto old_offsets = read->GetStructElementOffsets(field);
     ASSERT_NE(old_offsets, nullptr);
-    EXPECT_EQ(old_offsets->GetTotalElementCount(), rows * 2);
+    EXPECT_EQ(old_offsets->GetTotalElementCount(), expected_old_elements);
     current->runtime->fields.at(field)->ManualEvictCache();
     auto probe = std::make_shared<OffsetsPreparationProbe>();
     std::vector<std::vector<char>> buffers;
@@ -1131,8 +1136,10 @@ TEST(test_chunk_segment,
     EXPECT_NE(offsets, old_offsets);
     EXPECT_EQ(offsets->GetTotalElementCount(), 3);
     EXPECT_EQ(read->GetStructElementOffsets(field), old_offsets);
-    EXPECT_EQ(old_offsets->GetTotalElementCount(), rows * 2);
-    EXPECT_TRUE(old_offsets->IsRowValid(0));
+    EXPECT_EQ(old_offsets->GetTotalElementCount(), expected_old_elements);
+    for (int64_t row = 0; row < rows; ++row) {
+        EXPECT_EQ(old_offsets->IsRowValid(row), old_validity[row]);
+    }
     EXPECT_FALSE(offsets->IsRowValid(0));
     EXPECT_TRUE(offsets->IsRowValid(2));  // valid empty array
     EXPECT_EQ(probe->calls, 4);

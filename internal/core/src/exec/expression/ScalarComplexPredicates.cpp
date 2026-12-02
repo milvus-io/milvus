@@ -384,7 +384,8 @@ MakeArrayMatch(ExprPtr anchor,
                             else
                                 // ColumnarArrayChunk has validity for array
                                 // nodes; its scalar leaf chunks are non-nullable.
-                                values.Set<Array>(i, Array(child.output_data()));
+                                values.Set<Array>(i,
+                                                  Array(child.output_data()));
                         }
                         elements.BindValues(slot,
                                             std::move(values).Finish(

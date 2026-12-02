@@ -1030,8 +1030,9 @@ class VirtualPKOffsetMap : public OffsetMap {
         // to the only offsets relevant to this segment (including sentinels).
         const auto delta = static_cast<__int128>(target) - base;
         int64_t target_offset = delta < 0 ? -1
-                               : delta >= num_rows_ ? num_rows_
-                                                    : static_cast<int64_t>(delta);
+                                : delta >= num_rows_
+                                    ? num_rows_
+                                    : static_cast<int64_t>(delta);
 
         switch (op) {
             case proto::plan::OpType::Equal: {

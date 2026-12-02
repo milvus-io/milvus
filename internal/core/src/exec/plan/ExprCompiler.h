@@ -59,7 +59,8 @@ struct CompileResult {
 // ordinary scalar tree. nullptr is a capability miss, without evaluating it.
 expr::TypedExprPtr
 LowerElementPredicate(const expr::TypedExprPtr& root,
-                      const Schema& schema, const std::string& structure);
+                      const Schema& schema,
+                      const std::string& structure);
 
 // Existing logical Expr tree -> new scalar calculation + automatic input slots.
 // No TTL injection, QueryContext, resource binding, reading, or fallback.

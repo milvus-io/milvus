@@ -378,9 +378,11 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
         const auto width = static_cast<uint64_t>(span.element_sizeof());
         const bool full_storage = width != 0 && chunk->Size() >= null_bytes &&
                                   rows <= (chunk->Size() - null_bytes) / width;
-        out->integer_null_payload_readable = full_storage &&
-            (target_type_ == TargetType::Int8 || target_type_ == TargetType::Int16 ||
-             target_type_ == TargetType::Int32 || target_type_ == TargetType::Int64);
+        out->integer_null_payload_readable =
+            full_storage && (target_type_ == TargetType::Int8 ||
+                             target_type_ == TargetType::Int16 ||
+                             target_type_ == TargetType::Int32 ||
+                             target_type_ == TargetType::Int64);
         out->floating_null_payload_readable =
             full_storage && (target_type_ == TargetType::Float ||
                              target_type_ == TargetType::Double);

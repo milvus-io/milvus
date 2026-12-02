@@ -29,14 +29,17 @@
 
 namespace milvus {
 
-namespace exec { class CandidateFilter; }
+namespace exec {
+class CandidateFilter;
+}
 
 class ElementFilterIterator : public VectorIterator {
  public:
-    ElementFilterIterator(std::shared_ptr<VectorIterator> base_iterator,
-                          exec::ExecContext* exec_context,
-                          exec::ExprSet* expr_set,
-                          std::shared_ptr<exec::CandidateFilter> scalar_filter = {});
+    ElementFilterIterator(
+        std::shared_ptr<VectorIterator> base_iterator,
+        exec::ExecContext* exec_context,
+        exec::ExprSet* expr_set,
+        std::shared_ptr<exec::CandidateFilter> scalar_filter = {});
 
     bool
     HasNext() override;

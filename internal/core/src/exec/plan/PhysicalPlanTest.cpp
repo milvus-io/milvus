@@ -140,8 +140,9 @@ Indexed(std::shared_ptr<Data> data) {
         std::make_shared<milvus::segcore::reader::TestScalarIndex<int64_t>>();
     sorted->Build(6, data->values, data->valid);
     return {
-        true, [data, sorted](const PredicatePlan& predicate)
-                  -> std::optional<PreparedIndex> {
+        true,
+        [data, sorted](
+            const PredicatePlan& predicate) -> std::optional<PreparedIndex> {
             // This fixture only owns the INT64 index on field 100.
             if (predicate.field.field_id != 100 || predicate.typed_query)
                 return std::nullopt;

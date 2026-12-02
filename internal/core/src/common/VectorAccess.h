@@ -738,8 +738,11 @@ class BitmapResultBuilder {
     void
     EvaluateRange(size_t begin, size_t count, const Test& test) {
         CheckRange(begin, count);
-        bitset::detail::ElementWiseBitsetPolicy<TargetBitmap::data_type>::op_func(
-            values_.data(), begin, count, test);
+        bitset::detail::ElementWiseBitsetPolicy<
+            TargetBitmap::data_type>::op_func(values_.data(),
+                                              begin,
+                                              count,
+                                              test);
         valid_.view(begin, count).set();
     }
 

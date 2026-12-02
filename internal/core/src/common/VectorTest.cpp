@@ -51,7 +51,8 @@ TEST(RowVectorTest, ExplicitRowCountChecksEveryChild) {
     EXPECT_EQ(rows.child(0), a);
     EXPECT_EQ(rows.child(1), b);
     EXPECT_THROW((RowVector(3, std::vector<VectorPtr>{a, b})), SegcoreError);
-    EXPECT_THROW((RowVector(4, std::vector<VectorPtr>{a, nullptr})), SegcoreError);
+    EXPECT_THROW((RowVector(4, std::vector<VectorPtr>{a, nullptr})),
+                 SegcoreError);
     auto short_column = std::make_shared<ColumnVector>(DataType::INT64, 3);
     EXPECT_THROW((RowVector(4, std::vector<VectorPtr>{a, short_column})),
                  SegcoreError);

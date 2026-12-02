@@ -41,6 +41,7 @@ namespace milvus {
 // type only as a tag and store VectorArrayViews.
 class VectorArray : public milvus::VectorTrait {
     friend class VectorArrayView;
+
  public:
     VectorArray() = default;
 

@@ -104,8 +104,8 @@ using TextIndexLoader =
 
 // A loader owns one published PK generation. Loading is deferred until Eval;
 // the returned lookup owns any pins for the duration of one predicate query.
-using PrimaryKeyLookup = std::function<void(
-    const PkType&, proto::plan::OpType, BitsetTypeView&)>;
+using PrimaryKeyLookup =
+    std::function<void(const PkType&, proto::plan::OpType, BitsetTypeView&)>;
 using PrimaryKeyLookupLoader = std::function<PrimaryKeyLookup(OpContext*)>;
 
 class SegmentReadSnapshot {
@@ -147,12 +147,15 @@ class SegmentReadSnapshot {
     // only when the returned owner creates a reader and evaluates it.
 
     virtual index::IndexPtr
-    GetVectorIndexResource(FieldId field_id, OpContext* context = nullptr) const {
+    GetVectorIndexResource(FieldId field_id,
+                           OpContext* context = nullptr) const {
         return nullptr;
     }
 
     virtual index::IndexPtr
-    GetScalarIndexResource(FieldId field_id, const IndexType& type, OpContext* context = nullptr) const {
+    GetScalarIndexResource(FieldId field_id,
+                           const IndexType& type,
+                           OpContext* context = nullptr) const {
         return nullptr;
     }
 
@@ -162,13 +165,18 @@ class SegmentReadSnapshot {
     }
 
     virtual index::IndexPtr
-    GetNgramResource(FieldId field_id, const std::string& pointer, OpContext* context = nullptr) const {
+    GetNgramResource(FieldId field_id,
+                     const std::string& pointer,
+                     OpContext* context = nullptr) const {
         return nullptr;
     }
 
     virtual index::IndexPtr
-    GetJsonPredicateResource(FieldId field_id, const std::string& pointer,
-                             DataType type, bool allow_numeric_cast, OpContext* context = nullptr) const {
+    GetJsonPredicateResource(FieldId field_id,
+                             const std::string& pointer,
+                             DataType type,
+                             bool allow_numeric_cast,
+                             OpContext* context = nullptr) const {
         return nullptr;
     }
 
@@ -191,7 +199,9 @@ class SegmentReadSnapshot {
     // Returns nullptr when this field has no struct mapping in the captured
     // state. Consumers that require element-to-row conversion must check it.
     virtual std::shared_ptr<const IStructElementOffsets>
-    GetStructElementOffsets(FieldId field_id) const { return nullptr; }
+    GetStructElementOffsets(FieldId field_id) const {
+        return nullptr;
+    }
 };
 
 // common interface of SegmentSealed and SegmentGrowing used by C API

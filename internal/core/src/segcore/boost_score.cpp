@@ -235,7 +235,8 @@ ComputeScorerScoresOnPreparedChunks(
             output_score_chunks[chunk_idx],
             output_has_score_chunks[chunk_idx],
             filter_bitset.has_value() ? &filter_bitset.value() : nullptr,
-            filter_expr_set.get(), scalar_filter.get());
+            filter_expr_set.get(),
+            scalar_filter.get());
     }
 }
 
