@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -89,7 +90,8 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			return nil, err
 		}
 	} else {
-		requests[0] = proto.CloneOf(input)
+		// The optimizer and pinned timestamp use private fields; vectors and plan bytes are read-only.
+		requests[0] = shallowcopy.Message(input)
 	}
 	results := make([]*internalpb.SearchResults, len(requests))
 	pruned := make([][]int64, len(requests))

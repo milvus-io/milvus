@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -87,13 +88,13 @@ func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchem
 				return nil
 			}
 		}
-		// req is a private clone. Omit vectors before cloning the signature.
-		blob := in.PlaceholderGroup
-		in.PlaceholderGroup = nil
-		sig := proto.CloneOf(req)
-		in.PlaceholderGroup = blob
-		if base := sig.Req.GetBase(); base != nil {
-			base.MsgID, base.Timestamp = 0, 0
+		// Normalize only private message headers. Plan and segment data stay read-only.
+		sig := shallowcopy.Message(req)
+		sig.Req = shallowcopy.Message(in)
+		sig.Req.PlaceholderGroup = nil
+		if base := in.GetBase(); base != nil {
+			sig.Req.Base = shallowcopy.Message(base)
+			sig.Req.Base.MsgID, sig.Req.Base.Timestamp = 0, 0
 		}
 		sig.Req.ReqID, sig.Req.TimeoutTimestamp, sig.Req.Nq = 0, 0, 0
 		return sig

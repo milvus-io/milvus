@@ -70,12 +70,28 @@ func TestSQSchedulerCompatibility(t *testing.T) {
 		search.prepare(schema)
 		require.Nil(t, search.compat)
 	}
+	t.Run("partially overlapping reads stay separate", func(t *testing.T) {
+		a, b := makeReq(), makeReq()
+		a.entries = append(a.entries, &stageTask{request: a, index: 1})
+		b.entries = append(b.entries, &stageTask{request: b, index: 1})
+		a.entries[0].identity, b.entries[0].identity = 1, 1
+		a.entries[1].identity, b.entries[1].identity = 2, 3
+		require.False(t, canBatch([]*stageRequest{a}, b, 1, 1))
+		b.entries[1].identity = 2
+		require.True(t, canBatch([]*stageRequest{a}, b, 1, 1))
+	})
 	t.Run("request identity belongs to the member", func(t *testing.T) {
 		req := proto.CloneOf(owner.search.req)
 		req.Req.Base = &commonpb.MsgBase{MsgID: 42, Timestamp: 123}
+		req.Req.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 1})
+		original := proto.CloneOf(req)
 		search := &scheduledSearch{req: req}
 		search.prepare(schema)
 		require.NotNil(t, search.compat)
+		require.True(t, proto.Equal(original, req))
+		require.Nil(t, search.compat.Req.PlaceholderGroup)
+		require.Equal(t, req.Req.ProtoReflect().GetUnknown(), search.compat.Req.ProtoReflect().GetUnknown())
+		require.Same(t, &req.Req.SerializedExprPlan[0], &search.compat.Req.SerializedExprPlan[0])
 		require.Zero(t, search.compat.Req.Base.MsgID)
 		require.Zero(t, search.compat.Req.Base.Timestamp)
 		require.EqualValues(t, 42, req.Req.Base.MsgID)
