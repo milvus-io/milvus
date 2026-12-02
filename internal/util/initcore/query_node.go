@@ -34,7 +34,6 @@ import "C"
 import (
 	"context"
 	"path"
-	"strconv"
 	"sync"
 	"unsafe"
 
@@ -182,14 +181,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	useSequenceQueue := paramtable.Get().QueryNodeCfg.LoadSequenceQueueEnabled.GetAsBool()
 	C.SetLoadSequenceQueueEnabled(C.bool(useSequenceQueue))
-	weights := paramtable.Get().QueryNodeCfg.LoadSchedulingWeights.GetAsStrings()
-	urgent, _ := strconv.Atoi(weights[0]) // ParamItem validates all three positive int32 values.
-	high, _ := strconv.Atoi(weights[1])
-	low, _ := strconv.Atoi(weights[2])
-	C.SetLoadSchedulingWeights(C.int(urgent), C.int(high), C.int(low))
-	mlog.Info(ctx, "Load scheduling configured (restart required)",
-		mlog.Bool("useSequenceQueue", useSequenceQueue),
-		mlog.Int("urgent", urgent), mlog.Int("high", high), mlog.Int("low", low))
+	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
+	mlog.Info(ctx, "Load CPU queue configured (restart required)",
+		mlog.Bool("useSequenceQueue", useSequenceQueue))
 
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
