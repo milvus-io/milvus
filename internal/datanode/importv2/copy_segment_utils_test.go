@@ -3235,8 +3235,10 @@ func TestCopySegmentAndIndexFiles_WithManifest_NoPbBinlogs(t *testing.T) {
 		ManifestPath:   manifestPath,
 		InsertBinlogs:  []*datapb.FieldBinlog{},
 		NumOfRows:      3,
-		FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3,
-			Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 24}, 101: {}}},
+		FieldLogicalSizes: &datapb.FieldLogicalSizes{
+			Version: 1, RowCount: 3,
+			Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 24}, 101: {}},
+		},
 	}
 
 	target := &datapb.CopySegmentTarget{
