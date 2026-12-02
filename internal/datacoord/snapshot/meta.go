@@ -1283,9 +1283,13 @@ type indexGCGroup struct {
 // TryGuardIndexGC admits a deletion only when no snapshot is pending for the
 // collection. The caller must still check the pins for the objects it deletes.
 func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok bool) {
+	if collectionID < 0 {
+		collectionID = -1
+	}
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
-	if sm.SnapshotPendingCollections.Contain(collectionID) {
+	if sm.SnapshotPendingCollections.Contain(collectionID) ||
+		(collectionID < 0 && sm.SnapshotPendingCollections.Len() > 0) {
 		return nil, false
 	}
 	if sm.activeIndexGC == nil {
@@ -1319,15 +1323,33 @@ func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) <-chan struct{} {
 	sm.SnapshotPendingCollections.Insert(collectionID)
 	mlog.Info(context.TODO(), "collection marked as snapshot pending, compaction blocked",
 		mlog.Int64("collectionID", collectionID))
-	group, active := sm.activeIndexGC[collectionID]
-	if !active {
-		return nil
+	drain := func(id int64) <-chan struct{} {
+		group, active := sm.activeIndexGC[id]
+		if !active {
+			return nil
+		}
+		if group.drained == nil {
+			group.drained = make(chan struct{})
+			sm.activeIndexGC[id] = group
+		}
+		return group.drained
 	}
-	if group.drained == nil {
-		group.drained = make(chan struct{})
-		sm.activeIndexGC[collectionID] = group
+	local, orphan := drain(collectionID), drain(-1)
+	if local == nil {
+		return orphan
 	}
-	return group.drained
+	if orphan == nil {
+		return local
+	}
+	// Legacy index paths omit the collection. Drain those deletions too before
+	// selecting a snapshot, even when collection-scoped GC is also active.
+	drained := make(chan struct{})
+	go func() {
+		<-local
+		<-orphan
+		close(drained)
+	}()
+	return drained
 }
 
 // ClearSnapshotPending removes the pending snapshot mark for a collection.
@@ -1370,11 +1392,11 @@ func (sm *SnapshotMeta) IsSegmentCompactionProtected(segmentID int64) bool {
 // references, without requiring a separate "is loaded" check by the caller.
 //
 // Fail-closed semantics, layered from coarse to precise:
-//  1. If collectionID is non-negative and that collection is in gcBlockedCollections
-//     (some snapshot's RefIndex has not been loaded from S3 yet), return true — we
+//  1. If collectionID is non-negative and that collection has a pending snapshot
+//     or an unloaded RefIndex, return true — we
 //     cannot know the precise referenced set, so we keep the segment.
 //  2. If collectionID is negative (orphan file walk with no collection context), any
-//     unloaded RefIndex in any collection triggers a fail-closed return.
+//     pending snapshot or unloaded RefIndex triggers a fail-closed return.
 //  3. Otherwise, return whether the segment is in segmentReferencedByGC.
 //
 // collectionID == 0 takes the non-negative branch (same as any positive ID). Since
@@ -1391,10 +1413,10 @@ func (sm *SnapshotMeta) IsSegmentGCBlocked(collectionID, segmentID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
 	if collectionID < 0 {
-		if sm.gcBlockedCollections.Len() > 0 {
+		if sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
 			return true
 		}
-	} else if sm.gcBlockedCollections.Contain(collectionID) {
+	} else if sm.gcBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
 		return true
 	}
 	return sm.segmentReferencedByGC.Contain(segmentID)
@@ -1416,10 +1438,10 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
 	if collectionID < 0 {
-		if sm.gcBlockedCollections.Len() > 0 {
+		if sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
 			return true
 		}
-	} else if sm.gcBlockedCollections.Contain(collectionID) {
+	} else if sm.gcBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
 		return true
 	}
 	return sm.buildIDReferencedByGC.Contain(buildID)

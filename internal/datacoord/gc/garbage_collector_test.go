@@ -1218,176 +1218,57 @@ func TestGetAllIndexFilesOfIndex_PathVersions(t *testing.T) {
 	})
 }
 
-func TestGarbageCollector_recycleUnusedIndexFilesV0_TreatsMatchingV1CollectionIDAsBuildID(t *testing.T) {
-	// V1 indexes use a separate root, so a first-level dir under index_files/
-	// is always a legacy buildID candidate even if it numerically equals a v1 collectionID.
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
-
-	store := metacache.NewMetaStore(nil)
-	im := &index.IndexMeta{
-		Catalog:          catalog,
-		SegmentIndexes:   segIndexes,
-		Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
-		SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
-		KeyLock:          lock.NewKeyLock[UniqueID](),
+func TestGarbageCollector_recycleUnusedIndexFilesV0_PathOwnership(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	t.Cleanup(dm.SnapshotMeta.Close)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+	t.Cleanup(gc.Close)
+	for _, idx := range []*model.SegmentIndex{
+		{
+			BuildID: 2000, CollectionID: 100, PartitionID: 200, SegmentID: 300, IndexVersion: 1,
+			IndexStorePathVersion: 0, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"live"},
+		},
+		{
+			BuildID: 3000, CollectionID: 100, PartitionID: 200, SegmentID: 301, IndexVersion: 1,
+			IndexStorePathVersion: 1, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"live"},
+		},
+	} {
+		dm.IndexMeta.SegmentBuildInfo.Add(idx)
 	}
-	mt := &meta.Meta{
-		MetaStore: store,
-		Segments:  meta.NewSegmentsInfo(store),
+	tests := []struct {
+		file  string
+		fresh bool
+		keep  bool
+	}{
+		{file: "index_files/100/1/200/300/orphan"}, // Build ID equals a V1 collection ID.
+		{file: "index_files/999/1/200/300/orphan"},
+		{file: "index_files/2000/1/200/300/live", keep: true},
+		{file: "index_files/2000/0/200/300/old"},
+		{file: "index_files/3000/1/200/301/live"}, // V1 metadata does not retain V0 objects.
+		{file: "index_v1/100/200/301/3000/1/live", keep: true},
+		{file: "index_files/999/1/200/300/fresh", fresh: true, keep: true},
+		{file: "index_files/invalid/1/200/300/file", keep: true},
+		{file: "index_files/999/1/200/file", keep: true},
 	}
-	sm := &snapshot.SnapshotMeta{}
-	mt.CompactionProtection = sm
-
-	// Add a v1 index for collection 100
-	im.SegmentBuildInfo.Add(&model.SegmentIndex{
-		BuildID:               2000,
-		CollectionID:          100,
-		PartitionID:           200,
-		SegmentID:             300,
-		IndexVersion:          1,
-		IndexStorePathVersion: 1,
-		IndexState:            commonpb.IndexState_Finished,
-		IndexFileKeys:         []string{"file1"},
-	})
-
-	removedPrefixes := make([]string, 0)
-	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().RootPath().Return("root")
-	// Walk returns "100/" as a first-level entry (this is the collectionID dir)
-	cm.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, s string, b bool, cowf storage.ChunkObjectWalkFunc) error {
-			if !b {
-				// Non-recursive walk (depth=1) — return first-level dirs
-				cowf(&storage.ChunkObjectInfo{FilePath: "root/index_files/100/"})
-			}
-			return nil
-		})
-	cm.EXPECT().RemoveWithPrefix(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, s string) error {
-			removedPrefixes = append(removedPrefixes, s)
-			return nil
-		}).Maybe()
-
-	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, GcOption{Cli: cm}))
-	gc.RecycleUnusedIndexFilesV0(context.TODO())
-
-	assert.Equal(t, []string{"root/index_files/100/"}, removedPrefixes)
-}
-
-func TestGarbageCollector_recycleUnusedIndexFilesV0_OnlyWalksLegacyPrefix(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
-
-	store := metacache.NewMetaStore(nil)
-	im := &index.IndexMeta{
-		Catalog:          catalog,
-		SegmentIndexes:   segIndexes,
-		Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
-		SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
-		KeyLock:          lock.NewKeyLock[UniqueID](),
+	for _, tc := range tests {
+		file := path.Join(cm.RootPath(), tc.file)
+		require.NoError(t, cm.Write(ctx, file, []byte("data")))
+		if !tc.fresh {
+			old := time.Now().Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(file, old, old))
+		}
 	}
-	mt := &meta.Meta{
-		MetaStore: store,
-		Segments:  meta.NewSegmentsInfo(store),
+	gc.RecycleUnusedIndexFilesV0(ctx)
+	for _, tc := range tests {
+		if tc.keep {
+			assert.FileExists(t, path.Join(cm.RootPath(), tc.file))
+		} else {
+			assert.NoFileExists(t, path.Join(cm.RootPath(), tc.file))
+		}
 	}
-	sm := &snapshot.SnapshotMeta{}
-	mt.CompactionProtection = sm
-
-	im.SegmentBuildInfo.Add(&model.SegmentIndex{
-		BuildID:               2000,
-		CollectionID:          100,
-		PartitionID:           200,
-		SegmentID:             300,
-		IndexVersion:          1,
-		IndexStorePathVersion: 0,
-		IndexState:            commonpb.IndexState_Finished,
-		IndexFileKeys:         []string{"v0-file"},
-	})
-	im.SegmentBuildInfo.Add(&model.SegmentIndex{
-		BuildID:               3000,
-		CollectionID:          100,
-		PartitionID:           200,
-		SegmentID:             301,
-		IndexVersion:          1,
-		IndexStorePathVersion: 1,
-		IndexState:            commonpb.IndexState_Finished,
-		IndexFileKeys:         []string{"v1-file"},
-	})
-
-	removedPrefixes := make([]string, 0)
-	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().RootPath().Return("root")
-	cm.EXPECT().WalkWithPrefix(mock.Anything, "root/index_files/", false, mock.Anything).RunAndReturn(
-		func(ctx context.Context, s string, b bool, cowf storage.ChunkObjectWalkFunc) error {
-			cowf(&storage.ChunkObjectInfo{FilePath: "root/index_files/100/"})
-			cowf(&storage.ChunkObjectInfo{FilePath: "root/index_files/999/"})
-			return nil
-		})
-	cm.EXPECT().RemoveWithPrefix(mock.Anything, "root/index_files/100/").RunAndReturn(
-		func(ctx context.Context, s string) error {
-			removedPrefixes = append(removedPrefixes, s)
-			return nil
-		})
-	cm.EXPECT().RemoveWithPrefix(mock.Anything, "root/index_files/999/").RunAndReturn(
-		func(ctx context.Context, s string) error {
-			removedPrefixes = append(removedPrefixes, s)
-			return nil
-		})
-
-	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, GcOption{Cli: cm}))
-	gc.RecycleUnusedIndexFilesV0(context.TODO())
-
-	assert.ElementsMatch(t, []string{"root/index_files/100/", "root/index_files/999/"}, removedPrefixes)
-}
-
-func TestGarbageCollector_recycleUnusedIndexFilesV0_IgnoresV1MetadataUnderSeparatePrefix(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
-
-	store := metacache.NewMetaStore(nil)
-	im := &index.IndexMeta{
-		Catalog:          catalog,
-		SegmentIndexes:   segIndexes,
-		Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
-		SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
-		KeyLock:          lock.NewKeyLock[UniqueID](),
-	}
-	mt := &meta.Meta{
-		MetaStore: store,
-		Segments:  meta.NewSegmentsInfo(store),
-	}
-	sm := &snapshot.SnapshotMeta{}
-	mt.CompactionProtection = sm
-
-	removedPrefixes := make([]string, 0)
-	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().RootPath().Return("root")
-	cm.EXPECT().WalkWithPrefix(mock.Anything, "root/index_files/", false, mock.Anything).RunAndReturn(
-		func(ctx context.Context, s string, b bool, cowf storage.ChunkObjectWalkFunc) error {
-			im.SegmentBuildInfo.Add(&model.SegmentIndex{
-				BuildID:               3000,
-				CollectionID:          100,
-				PartitionID:           200,
-				SegmentID:             300,
-				IndexVersion:          1,
-				IndexStorePathVersion: 1,
-				IndexState:            commonpb.IndexState_Finished,
-				IndexFileKeys:         []string{"file1"},
-			})
-			cowf(&storage.ChunkObjectInfo{FilePath: "root/index_files/100/"})
-			return nil
-		})
-	cm.EXPECT().RemoveWithPrefix(mock.Anything, "root/index_files/100/").RunAndReturn(
-		func(ctx context.Context, s string) error {
-			removedPrefixes = append(removedPrefixes, s)
-			return nil
-		})
-
-	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, GcOption{Cli: cm}))
-	gc.RecycleUnusedIndexFilesV0(context.TODO())
-
-	assert.Equal(t, []string{"root/index_files/100/"}, removedPrefixes)
 }
 
 func TestGarbageCollector_recycleUnusedIndexFilesV1(t *testing.T) {
@@ -5027,4 +4908,187 @@ func TestGarbageCollectorIsPaused(t *testing.T) {
 	_, err = gc.pauseUntil.Insert("t", time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	assert.True(t, gc.IsPaused(2), "a global pause covers every collection")
+}
+
+func TestGarbageCollector_SnapshotImportGCProtection(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name      string
+		state     commonpb.SegmentState
+		importing bool
+		pending   bool
+	}{
+		{name: "importing flag", state: commonpb.SegmentState_Flushed, importing: true},
+		{name: "importing state", state: commonpb.SegmentState_Importing},
+		{name: "pending snapshot", state: commonpb.SegmentState_Flushed, pending: true},
+	} {
+		mt, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		t.Cleanup(dm.SnapshotMeta.Close)
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1000, CollectionID: 100, PartitionID: 10,
+			State: tc.state, IsImporting: tc.importing,
+		})))
+		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+		t.Cleanup(gc.Close)
+		files := []string{
+			"insert_log/100/10/1000/101/1",
+			"stats_log/100/10/1000/101/2",
+			"bm25_stats/100/10/1000/101/3",
+			"delta_log/100/10/1000/4",
+			"text_log/5000/1/100/10/1000/101/file",
+			"json_key_index_log/5001/1/100/10/1000/101/file",
+			"json_stats/2/5002/1/100/10/1000/101/file",
+			"index_files/5003/1/10/1000/file",
+		}
+		for i, key := range files {
+			files[i] = path.Join(cm.RootPath(), key)
+			require.NoError(t, cm.Write(ctx, files[i], []byte("data")))
+			old := time.Now().Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(files[i], old, old))
+		}
+		if tc.pending {
+			dm.SnapshotMeta.SetSnapshotPending(100)
+		}
+		gc.RecycleUnusedBinlogFiles(ctx)
+		gc.RecycleUnusedIndexFilesV0(ctx)
+		for _, file := range files {
+			assert.FileExists(t, file, "%s must retain %s", tc.name, file)
+		}
+
+		dm.SnapshotMeta.ClearSnapshotPending(100)
+		require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+			meta.UpdateIsImporting(1000, false),
+			meta.UpdateStatusOperator(1000, commonpb.SegmentState_Flushed)))
+		gc.RecycleUnusedBinlogFiles(ctx)
+		gc.RecycleUnusedIndexFilesV0(ctx)
+		for _, file := range files[1:] {
+			assert.NoFileExists(t, file, "unreferenced file should be reclaimed after %s ends", tc.name)
+		}
+		gc.Close()
+	}
+
+	// An older format is not globally obsolete merely because another segment
+	// publishes a newer one. Exercise the global scan with real object paths.
+	for _, tc := range []struct {
+		name      string
+		pending   bool
+		pinned    bool
+		paused    bool
+		importing bool
+		live      bool
+		fresh     bool
+		format    int64
+		keep      bool
+	}{
+		{name: "snapshot reference", pinned: true, format: 2, keep: true},
+		{name: "pending snapshot", pending: true, format: 2, keep: true},
+		{name: "paused collection", paused: true, format: 2, keep: true},
+		{name: "importing", importing: true, format: 2, keep: true},
+		{name: "live older format", live: true, format: 2, keep: true},
+		{name: "fresh orphan", fresh: true, format: 2, keep: true},
+		{name: "old orphan", format: 2},
+		{name: "prefix boundary", format: 10, keep: true},
+	} {
+		mt, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		t.Cleanup(dm.SnapshotMeta.Close)
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		stats := map[int64]*datapb.JsonKeyStats(nil)
+		if tc.live {
+			stats = map[int64]*datapb.JsonKeyStats{101: {
+				FieldID: 101, BuildID: 5000, Version: 1, JsonKeyStatsDataFormat: 2, Files: []string{"file"},
+			}}
+		}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1000, CollectionID: 100, PartitionID: 10, State: commonpb.SegmentState_Flushed,
+			IsImporting: tc.importing, JsonKeyStats: stats,
+		})))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2000, CollectionID: 200, PartitionID: 20, State: commonpb.SegmentState_Flushed,
+			JsonKeyStats: map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 6000, Version: 1, JsonKeyStatsDataFormat: 3}},
+		})))
+		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+		t.Cleanup(gc.Close)
+		file := path.Join(metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), tc.format, 5000, 1, 100, 10, 1000, 101), "file")
+		require.NoError(t, cm.Write(ctx, file, []byte("data")))
+		if !tc.fresh {
+			old := time.Now().Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(file, old, old))
+		}
+		if tc.pending {
+			dm.SnapshotMeta.SetSnapshotPending(100)
+		}
+		if tc.pinned {
+			dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, []int64{5000})
+		}
+		if tc.paused {
+			records := NewGCPauseRecords()
+			_, err := records.Insert("snapshot-test", time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			gc.PausedCollection.Insert(100, records)
+		}
+		gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+		if tc.keep {
+			assert.FileExists(t, file, tc.name)
+		} else {
+			assert.NoFileExists(t, file, tc.name)
+		}
+		gc.Close()
+	}
+}
+
+func TestGarbageCollector_SnapshotWaitsForBinlogDeletion(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	t.Cleanup(dm.SnapshotMeta.Close)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	file := path.Join(cm.RootPath(), "delta_log/100/10/1000/4")
+	require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+	defer gc.Close()
+	entered, proceed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(proceed) })
+	defer unblock()
+	var remove func(*storage.LocalChunkManager, context.Context, string) error
+	patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, key string) error {
+			if key == file {
+				close(entered)
+				<-proceed
+			}
+			return remove(cm, ctx, key)
+		}).Build()
+	defer patch.UnPatch()
+	go func() {
+		gc.RecycleUnusedBinlogFiles(ctx)
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("GC did not reach deletion")
+	}
+	drained := dm.SnapshotMeta.SetSnapshotPending(100)
+	assert.NotNil(t, drained, "snapshot selection must wait for the admitted binlog deletion")
+	select {
+	case <-drained:
+		t.Error("GC admission was released before deletion finished")
+	default:
+	}
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("GC did not finish")
+	}
+	if drained != nil {
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			t.Fatal("snapshot did not observe the finished deletion")
+		}
+	}
 }
