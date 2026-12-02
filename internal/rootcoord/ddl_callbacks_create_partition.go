@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -42,12 +43,16 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 	if err != nil {
 		return 0, err
 	}
-	if err := checkGeneralCapacity(ctx, 0, 1, 0, c); err != nil {
-		return 0, err
+	if collMeta.MaterializedView != nil {
+		return 0, merr.WrapErrParameterInvalidMsg("materialized view partitions are inherited")
 	}
 	// idempotency check using partition name index (O(1) instead of O(n))
 	if partitionID, exists := c.meta.GetPartitionIDByName(collMeta.CollectionID, in.GetPartitionName()); exists {
 		return partitionID, errIgnoerdCreatePartition
+	}
+	targets := c.meta.ListMaterializedViewsBySource(collMeta.CollectionID, false)
+	if err := checkGeneralCapacity(ctx, 0, int64(1+len(targets))*int64(collMeta.ShardsNum), 0, c); err != nil {
+		return 0, err
 	}
 	cfgMaxPartitionNum := Params.RootCoordCfg.MaxPartitionNum.GetAsInt()
 	partitionNum := collMeta.GetPartitionNum(true)
@@ -65,10 +70,18 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 	for i := 0; i < int(collMeta.ShardsNum); i++ {
 		channels = append(channels, collMeta.VirtualChannelNames[i])
 	}
+	var pairs []*messagespb.MaterializedViewPartitionCreation
+	for _, target := range targets {
+		pid, err := c.idAllocator.AllocOne()
+		if err != nil {
+			return 0, err
+		}
+		pairs = append(pairs, &messagespb.MaterializedViewPartitionCreation{MaterializedViewId: target.CollectionID, TargetPartitionId: pid})
+	}
 	msg := message.NewCreatePartitionMessageBuilderV1().
 		WithHeader(&message.CreatePartitionMessageHeader{
 			CollectionId: collMeta.CollectionID,
-			PartitionId:  partID,
+			PartitionId:  partID, MaterializedViewPartitions: pairs,
 		}).
 		WithBody(&message.CreatePartitionRequest{
 			Base:           commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_CreatePartition)),
@@ -100,6 +113,17 @@ func (c *DDLCallback) createPartitionV1AckCallback(ctx context.Context, result m
 	}
 	if err := qvresource.Resource().AddPartition(ctx, header.CollectionId, header.PartitionId); err != nil {
 		return merr.Wrap(err, "when publishing new partition to QueryViews")
+	}
+	for _, pair := range header.MaterializedViewPartitions {
+		if err := c.meta.UpdateInheritedPartition(ctx, pair.MaterializedViewId, header.PartitionId, pair.TargetPartitionId, body.PartitionName, true, result.GetControlChannelResult().TimeTick, result.Results); err != nil {
+			return err
+		}
+		if err := qvresource.Resource().AddPartition(ctx, pair.MaterializedViewId, pair.TargetPartitionId); err != nil {
+			return err
+		}
+		if err := c.ExpireCaches(ctx, ce.NewBuilder().WithLegacyProxyCollectionMetaCache(ce.OptLPCMDBName(body.DbName), ce.OptLPCMPartitionName(body.PartitionName), ce.OptLPCMCollectionID(pair.MaterializedViewId), ce.OptLPCMMsgType(commonpb.MsgType_CreatePartition))); err != nil {
+			return err
+		}
 	}
 	return c.ExpireCaches(ctx, ce.NewBuilder().
 		WithLegacyProxyCollectionMetaCache(

@@ -31,12 +31,18 @@ func Bind(info *etcdpb.MaterializedViewInfo, source *schemapb.CollectionSchema) 
 	}
 	boundSchema := &schemapb.CollectionSchema{Name: source.Name}
 	for name, id := range binding.GetSourceFieldIds() {
-		f, err := helper.GetFieldFromName(name)
-		if err != nil || f.FieldID != id {
+		f, err := helper.GetFieldFromID(id)
+		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg("source field %s no longer binds to %d", name, id)
 		}
 		if common.IsSystemField(id) || f.IsDynamic {
 			return nil, merr.WrapErrParameterInvalidMsg("cannot bind internal source field %s", name)
+		}
+		// The persisted DSL uses the names in effect at creation. A source rename
+		// preserves the binding even if another field later reuses that name.
+		if f.Name != name {
+			f = proto.CloneOf(f)
+			f.Name = name
 		}
 		boundSchema.Fields = append(boundSchema.Fields, f)
 	}
@@ -78,7 +84,7 @@ func Bind(info *etcdpb.MaterializedViewInfo, source *schemapb.CollectionSchema) 
 		if err != nil {
 			return nil, err
 		}
-		if seen[id] || targetIDs[target.FieldID] || target.ElementType != field.ElementType || !common.KeyValuePairs(target.TypeParams).Equal(field.TypeParams) || target.Name != q.OutputFields[i] || target.DataType != field.DataType || target.Nullable != field.Nullable || target.IsPrimaryKey != field.IsPrimaryKey {
+		if seen[id] || targetIDs[target.FieldID] || target.Name != q.OutputFields[i] || !AcceptsSourceField(target, field) {
 			return nil, merr.WrapErrParameterInvalidMsg("incompatible materialized view projection for source field %s", field.Name)
 		}
 		seen[id] = true
@@ -88,6 +94,13 @@ func Bind(info *etcdpb.MaterializedViewInfo, source *schemapb.CollectionSchema) 
 		return nil, merr.WrapErrParameterInvalidMsg("materialized view must retain the primary key %s", pk.Name)
 	}
 	return state, nil
+}
+
+// AcceptsSourceField checks that a source column can still supply the persisted target column.
+func AcceptsSourceField(target, source *schemapb.FieldSchema) bool {
+	return target.DataType == source.DataType && target.ElementType == source.ElementType &&
+		target.IsPrimaryKey == source.IsPrimaryKey && (target.Nullable || !source.Nullable) &&
+		common.KeyValuePairs(target.TypeParams).Equal(source.TypeParams)
 }
 
 type Projection struct {

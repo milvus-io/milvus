@@ -46,7 +46,7 @@ func TestNullableVectorProjection(t *testing.T) {
 
 func TestRejectInvalidMaterializedViewDefinitions(t *testing.T) {
 	pk := &schemapb.FieldSchema{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
-	tag := &schemapb.FieldSchema{FieldID: 101, Name: "tag", DataType: schemapb.DataType_VarChar}
+	tag := &schemapb.FieldSchema{FieldID: 101, Name: "tag", DataType: schemapb.DataType_VarChar, Nullable: true}
 	source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk, tag}}
 	info := &etcdpb.MaterializedViewInfo{
 		Schema:          proto.CloneOf(source),
@@ -61,7 +61,7 @@ func TestRejectInvalidMaterializedViewDefinitions(t *testing.T) {
 		func(d *etcdpb.MaterializedViewInfo) { d.Meta.SourceBinding.SourceFieldIds["tag"] = 999 },
 		func(d *etcdpb.MaterializedViewInfo) { delete(d.Meta.SourceBinding.SourceFieldIds, "tag") },
 		func(d *etcdpb.MaterializedViewInfo) { d.Schema.Fields[1].FieldID = 100 },
-		func(d *etcdpb.MaterializedViewInfo) { d.Schema.Fields[1].Nullable = true },
+		func(d *etcdpb.MaterializedViewInfo) { d.Schema.Fields[1].Nullable = false },
 		func(d *etcdpb.MaterializedViewInfo) { d.QueryDefinition.Filter = "missing == 99" },
 		func(d *etcdpb.MaterializedViewInfo) { d.QueryDefinition.Filter = "tag like 'a%'" },
 		func(d *etcdpb.MaterializedViewInfo) {

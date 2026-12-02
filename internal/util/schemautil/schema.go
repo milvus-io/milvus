@@ -14,6 +14,7 @@ import (
 // SchemaInfo is a helper function wraps *schemapb.CollectionSchema
 // with extra fields mapping and methods
 type SchemaInfo struct {
+	IsMaterializedView bool
 	*schemapb.CollectionSchema
 	HasPartitionKeyField  bool
 	PkField               *schemapb.FieldSchema
