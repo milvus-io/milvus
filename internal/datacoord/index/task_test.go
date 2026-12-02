@@ -839,10 +839,10 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 
 func (s *indexTaskSuite) TestPrepareJobRequestFiltersRuntimeOnlyBuildParams() {
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	mt := &meta{
-		indexMeta: createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID),
-	}
-	index := mt.indexMeta.indexes[s.collID][s.indexID]
+	mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+	im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+	mt.IndexCatalog = im
+	index := im.Indexes[s.collID][s.indexID]
 	index.TypeParams = []*commonpb.KeyValuePair{
 		{Key: common.DimKey, Value: "128"},
 		{Key: common.MmapEnabledKey, Value: "true"},
@@ -863,10 +863,10 @@ func (s *indexTaskSuite) TestPrepareJobRequestFiltersRuntimeOnlyBuildParams() {
 		{Key: common.EvictableKey, Value: "false"},
 	}
 
-	segIndex, ok := mt.indexMeta.segmentBuildInfo.Get(s.taskID)
+	segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
 	s.True(ok)
-	handler := NewNMockHandler(s.T())
-	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&collectionInfo{
+	handler := meta.NewNMockHandler(s.T())
+	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
 		ID: s.collID,
 		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
 			FieldID:  s.fieldID,
@@ -880,13 +880,13 @@ func (s *indexTaskSuite) TestPrepareJobRequestFiltersRuntimeOnlyBuildParams() {
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().RootPath().Return("root")
 
-	it := newIndexBuildTask(segIndex, 1, mt, handler, cm, newIndexEngineVersionManager())
-	req, err := it.prepareJobRequest(context.Background(), &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+	req, err := it.prepareJobRequest(context.Background(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		ID:           s.segID,
 		CollectionID: s.collID,
 		PartitionID:  s.partID,
 		NumOfRows:    100,
-	}}, segIndex, mt.indexMeta.GetIndexParams(s.collID, s.indexID), "HNSW")
+	}}, segIndex, im.GetIndexParams(s.collID, s.indexID), "HNSW")
 
 	s.NoError(err)
 	requestIndexParams := funcutil.KeyValuePair2Map(req.GetIndexParams())

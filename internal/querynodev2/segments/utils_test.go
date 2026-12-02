@@ -373,7 +373,15 @@ func TestIsIndexEvictableEnable(t *testing.T) {
 		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.SwapTempValue("true")
 		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_Int64}, &querypb.FieldIndexInfo{
 			IndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
-		})
+		}, &commonpb.KeyValuePair{Key: common.EvictableScalarIndexKey, Value: "true"})
+		assert.False(t, enable)
+	})
+
+	t.Run("collection property takes priority over node config", func(t *testing.T) {
+		paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("true")
+		defer paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("true")
+		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector},
+			&querypb.FieldIndexInfo{}, &commonpb.KeyValuePair{Key: common.EvictableVectorIndexKey, Value: "false"})
 		assert.False(t, enable)
 	})
 

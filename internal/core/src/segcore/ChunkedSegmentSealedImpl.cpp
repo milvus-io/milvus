@@ -221,7 +221,7 @@ struct FieldDataPolicyDefaults {
 FieldDataPolicyDefaults
 CaptureFieldDataPolicyDefaults() {
     const auto policies =
-        TieredStorageConfig::GetInstance().GetSnapshot().warmup_policies;
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     const auto& config = SegcoreConfig::default_config();
     return {
         policies.scalarFieldCacheWarmupPolicy,
@@ -242,12 +242,13 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
         schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
     auto warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     if (in_load_list) {
-        warmup = warmup_setting.empty()
-                     ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
-                     : getCacheWarmupPolicy(warmup_setting,
-                                            is_vector,
-                                            /*is_index=*/false,
-                                            /*in_load_list=*/true);
+        warmup =
+            warmup_setting.empty()
+                ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+                : getCacheWarmupPolicy(warmup_setting,
+                                       is_vector,
+                                       /*is_index=*/false,
+                                       /*in_load_list=*/true);
     }
     return {warmup,
             has_setting ? evictable
@@ -268,7 +269,8 @@ AddFieldToPolicyTask(std::vector<ManifestLoadTask>& tasks,
             return task.eager_load == eager_load && task.policy == policy;
         });
     if (matching == tasks.end()) {
-        tasks.push_back({group_index, {field_id}, eager_load, false, policy, {}, {}});
+        tasks.push_back(
+            {group_index, {field_id}, eager_load, false, policy, {}, {}});
     } else {
         matching->field_ids.push_back(field_id);
     }
@@ -561,7 +563,8 @@ ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
         const auto field_metas =
             schema_snapshot->get_field_metas(task.field_ids);
         task.lazy_materialization =
-            task.policy.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
+            task.policy.warmup ==
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
             CanUseLazyManifestColumnGroup(
                 field_metas, segment_load_info, schema_snapshot);
     }
@@ -2950,12 +2953,12 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                     field_id, segment_load_info, schema_snapshot),
                 /*in_load_list=*/true,
                 policy_defaults);
-            const bool force_eager = pk_field_id.has_value() &&
-                                     *pk_field_id == field_id &&
-                                     schema_snapshot->IsExternalDataField(field_id);
-            const bool eager = force_eager ||
-                               policy.warmup !=
-                                   CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+            const bool force_eager =
+                pk_field_id.has_value() && *pk_field_id == field_id &&
+                schema_snapshot->IsExternalDataField(field_id);
+            const bool eager =
+                force_eager ||
+                policy.warmup != CacheWarmupPolicy::CacheWarmupPolicy_Disable;
             if (eager) {
                 eager_fields.push_back(field_id);
             } else {

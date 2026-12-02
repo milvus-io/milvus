@@ -55,6 +55,7 @@ func TestQueryViewCollectionRuntimeManager_AcquireRefsCollectionAndReleaseUnrefs
 	assert.Equal(t, int64(1), guard.CollectionID())
 	assert.Equal(t, "db", guard.DatabaseName())
 	assert.Equal(t, "coll", guard.Schema().GetName())
+	assert.Same(t, guard.Collection().Schema(), guard.Schema())
 	assert.Zero(t, guard.SchemaVersion())
 	assert.Equal(t, int64(1), collection.putCollectionID)
 	assert.Equal(t, "coll", collection.putSchema.GetName())

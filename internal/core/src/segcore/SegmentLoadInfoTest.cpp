@@ -370,12 +370,12 @@ TEST_F(SegmentLoadInfoTest,
 
     config.set_evictable_defaults(true, true, true, false);
     auto before_refresh = info.ConvertFieldIndexInfoToLoadIndexInfo(
-        index_info, proto_.segmentid());
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
     EXPECT_FALSE(before_refresh.support_eviction);
 
     config.set_evictable_defaults(true, true, true, true);
     auto after_refresh = info.ConvertFieldIndexInfoToLoadIndexInfo(
-        index_info, proto_.segmentid());
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
     EXPECT_TRUE(after_refresh.support_eviction);
     EXPECT_FALSE(before_refresh.support_eviction);
 
@@ -383,7 +383,7 @@ TEST_F(SegmentLoadInfoTest,
     explicit_setting->set_key(EVICTABLE_KEY);
     explicit_setting->set_value("false");
     auto explicit_override = info.ConvertFieldIndexInfoToLoadIndexInfo(
-        index_info, proto_.segmentid());
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
     EXPECT_FALSE(explicit_override.support_eviction);
 
     config.set_evictable_defaults(

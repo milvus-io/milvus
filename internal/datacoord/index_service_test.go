@@ -1995,7 +1995,7 @@ func TestServer_DescribeIndex(t *testing.T) {
 	})
 
 	t.Run("preserve evictable metadata", func(t *testing.T) {
-		index := s.meta.indexMeta.indexes[collID][indexID]
+		index := s.indexMeta.Indexes[collID][indexID]
 		originalTypeParams := index.TypeParams
 		originalIndexParams := index.IndexParams
 		originalUserIndexParams := index.UserIndexParams
@@ -2199,7 +2199,7 @@ func TestServer_ListIndexes(t *testing.T) {
 	})
 
 	t.Run("preserve evictable metadata", func(t *testing.T) {
-		index := s.meta.indexMeta.indexes[collID][indexID]
+		index := s.indexMeta.Indexes[collID][indexID]
 		originalTypeParams := index.TypeParams
 		originalIndexParams := index.IndexParams
 		originalUserIndexParams := index.UserIndexParams

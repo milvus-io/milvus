@@ -139,9 +139,9 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     load_index_info.field_type = field_meta.get_data_type();
     load_index_info.element_type = field_meta.get_element_type();
     auto [has_evictable_setting, evictable_enabled] =
-        schema_->EvictableEnabled(field_id,
-                                  IsVectorDataType(field_meta.get_data_type()),
-                                  /*is_index=*/true);
+        fields->EvictableEnabled(field_id,
+                                 IsVectorDataType(field_meta.get_data_type()),
+                                 /*is_index=*/true);
     load_index_info.support_eviction =
         has_evictable_setting
             ? evictable_enabled
@@ -271,7 +271,7 @@ SegmentLoadInfo::ConvertTextIndexStatsToLoadTextIndexInfo(
         info->set_warmup_policy(field_warmup_policy);
     }
     auto [field_has_evictable, field_evictable_enabled] =
-        schema_->EvictableEnabled(
+        fields->EvictableEnabled(
             field_id, /*is_vector=*/false, /*is_index=*/false);
     info->set_support_eviction(
         field_has_evictable
@@ -319,7 +319,7 @@ SegmentLoadInfo::ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
         info->set_warmup_policy(field_warmup_policy);
     }
     auto [field_has_evictable, field_evictable_enabled] =
-        schema_->EvictableEnabled(
+        fields->EvictableEnabled(
             field_id, /*is_vector=*/false, /*is_index=*/false);
     info->set_support_eviction(
         field_has_evictable

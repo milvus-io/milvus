@@ -216,7 +216,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				fieldIndexInfo.GetBuildID())
 		}
 		usage := &inevictable
-		if IndexEvictionEnabled(fieldSchema, fieldIndexInfo) {
+		if IndexEvictionEnabled(fieldSchema, fieldIndexInfo, schema.GetProperties()...) {
 			usage = &evictable
 		}
 		usage.MemoryBytes += estimate.FinalMemoryBytes
@@ -398,7 +398,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 					fieldIndexInfo.GetBuildID())
 			}
 
-			if !options.TieredEvictionEnabled || !IndexEvictionEnabled(fieldSchema, fieldIndexInfo) {
+			if !options.TieredEvictionEnabled || !IndexEvictionEnabled(fieldSchema, fieldIndexInfo, schema.GetProperties()...) {
 				indexMemorySize += estimateResult.MaxMemoryBytes
 				segDiskLoadingSize += estimateResult.MaxDiskBytes
 			}
@@ -671,14 +671,19 @@ func DataEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
 	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
 }
 
-// IndexEvictionEnabled reports whether this asset can be evicted.
-func IndexEvictionEnabled(fieldSchema *schemapb.FieldSchema, indexInfo *querypb.FieldIndexInfo) bool {
-	enableEvictable, exist := common.IsEvictableEnabled(indexInfo.GetIndexParams()...)
-	if exist {
-		return enableEvictable
+// IndexEvictionEnabled resolves an explicit index setting before collection and node defaults.
+func IndexEvictionEnabled(fieldSchema *schemapb.FieldSchema, indexInfo *querypb.FieldIndexInfo, properties ...*commonpb.KeyValuePair) bool {
+	if enabled, exists := common.IsEvictableEnabled(indexInfo.GetIndexParams()...); exists {
+		return enabled
 	}
 	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		if enabled, exists := common.GetEvictableByKey(common.EvictableVectorIndexKey, properties...); exists {
+			return enabled
+		}
 		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool()
+	}
+	if enabled, exists := common.GetEvictableByKey(common.EvictableScalarIndexKey, properties...); exists {
+		return enabled
 	}
 	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool()
 }
