@@ -4527,14 +4527,16 @@ SegmentGrowingImpl::LoadColumnGroup(
             }
         };
     if (enable_async_load) {
-        co_await storagev2translator::ReadCellsAsync(
-            nullptr,
-            id_,
-            std::move(cells),
-            std::move(chunk_reader),
-            std::move(consume_cell),
-            {.read_window_bytes = window_bytes,
-             .executor = std::move(load_executor)});
+        // Avoid duplicate KeepAlive destruction in a co_await aggregate temporary.
+        storagev2translator::AsyncLoadPipelineOptions options;
+        options.read_window_bytes = window_bytes;
+        options.executor = std::move(load_executor);
+        co_await storagev2translator::ReadCellsAsync(nullptr,
+                                                     id_,
+                                                     std::move(cells),
+                                                     std::move(chunk_reader),
+                                                     std::move(consume_cell),
+                                                     std::move(options));
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         auto& admission = storage::LoadAdmissionController::GetInstance();
