@@ -1463,6 +1463,7 @@ func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *
 		NumRows:                   record.NumRows,
 		CurrentIndexVersion:       record.CurrentIndexVersion,
 		CurrentScalarIndexVersion: record.CurrentScalarIndexVersion,
+		EncryptionState:           record.EncryptionState,
 		IndexStorePathVersion:     record.IndexStorePathVersion,
 	}
 }

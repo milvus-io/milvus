@@ -44,6 +44,9 @@ Explore is a separate layout: local temporary manifests live under
   consuming boundary.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+- Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
+  sparse filesystem unlinks its pathname on release; retained readers and
+  buffers keep the open descriptor/mapping alive until their own release.
 
 ## Ordinary import source overrides
 
@@ -80,10 +83,18 @@ traversal and external namespaces are errors. Existing entries are not migrated.
 Builds retain their creation-time publication mode across switch changes and
 restarts: version 2 finishes in the manifest, while version 0/1 finishes in etcd.
 Readers and cleanup use each artifact's persisted version.
+
 Copy-result admission retains ownership for every verified artifact already
 published in the target manifest, including historical JSON flat builds. Query
 load filtering must not remove those records: orphan GC needs them until the
 artifact is retired, and restart can recover them from the manifest.
+
+Index encryption state describes the completed artifact. Catalog records and
+segment summaries store its tri-state enum; manifest index properties store
+`milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown
+values retain conservative admission estimates. Copy/restore and metadata
+migration preserve this fact without inspecting file contents.
+
 Resolving v2 index files requires the owning segment's manifest base; load and
 snapshot consumers report missing or invalid metadata instead of guessing the
 canonical base. Snapshot generation uses its selected segment metadata.

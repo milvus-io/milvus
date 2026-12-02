@@ -72,6 +72,12 @@ EvaluateShreddedArrayExists(const std::string_view* values,
 }  // namespace
 
 void
+PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                                           const std::string& pointer) const {
+    stats.PrefetchExistsColumns(op_ctx_, pointer);
+}
+
+void
 PhyExistsFilterExpr::DetermineExecPath() {
     // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
     // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
@@ -245,7 +251,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
     auto pointer = milvus::index::JsonPointer(expr_->column_.nested_path_);
     if (cached_index_chunk_id_ != 0 &&
-        segment_->type() == SegmentType::Sealed) {
+        segment_->type() == SegmentType::Sealed &&
+        !TryUseCachedIndexBitmaps(std::move(prefetched_json_stats_cache_))) {
         cached_index_chunk_id_ = 0;
 
         auto cached = ExprCacheHelper::GetOrCompute(

@@ -265,6 +265,7 @@ func appendSegmentIndexInfos(indexes map[int64][]*querypb.FieldIndexInfo, segmen
 				NumRows:                   info.GetNumRows(),
 				CurrentIndexVersion:       info.GetCurrentIndexVersion(),
 				CurrentScalarIndexVersion: info.GetCurrentScalarIndexVersion(),
+				EncryptionState:           info.GetEncryptionState(),
 				IndexStorePathVersion:     info.GetIndexStorePathVersion(),
 				HasArtifact:               info.HasArtifact,
 			})
