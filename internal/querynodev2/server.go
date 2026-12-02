@@ -505,8 +505,8 @@ func (node *QueryNode) Start() error {
 // non-stopping query node, including one embedded in a streaming node. While one
 // exists the cluster is still serving, and the data can be migrated to it or to
 // a replacement node. An error means the answer is unknown.
-func (node *QueryNode) hasOtherActiveQueryNode() (bool, error) {
-	ctx, cancel := context.WithTimeout(node.ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
+func (node *QueryNode) hasOtherActiveQueryNode(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond))
 	defer cancel()
 	sessions, _, err := node.session.GetSessions(ctx, typeutil.QueryNodeRole)
 	if err != nil {
@@ -534,21 +534,22 @@ func (node *QueryNode) Stop() error {
 			cancelMigration()
 		}
 		handler := node.queryViewHandler.Load()
-		queryViewClosed := make(chan struct{})
+		viewMigrationCtx, finishViews := context.WithCancel(migrationCtx)
+		var queryViews sync.WaitGroup
 		if handler == nil {
-			close(queryViewClosed)
+			finishViews()
 		} else {
 			// Share the migration deadline with the legacy path. The handler owns
 			// preparation rejection, migration waiting, and physical resource drain.
-			go func() {
-				defer close(queryViewClosed)
+			queryViews.Go(func() {
+				defer finishViews()
 				if err := handler.Close(migrationCtx); err != nil {
 					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
 					// Cancellation ends migration, not native ownership. Join the
 					// same cleanup before allowing segcore to be destroyed.
 					_ = handler.Close(context.WithoutCancel(node.ctx))
 				}
-			}()
+			})
 		}
 		if err != nil {
 			mlog.Warn(node.ctx, "session fail to go stopping state", mlog.Err(err))
@@ -560,8 +561,7 @@ func (node *QueryNode) Stop() error {
 			migrateDeadline := time.Now().Add(migrateTimeout)
 
 		outer:
-			for (node.manager != nil && !node.manager.Segment.Empty()) ||
-				(node.pipelineManager != nil && node.pipelineManager.Num() != 0) {
+			for {
 				var (
 					sealedSegments  = []segments.Segment{}
 					growingSegments = []segments.Segment{}
@@ -574,7 +574,12 @@ func (node *QueryNode) Stop() error {
 				if node.pipelineManager != nil {
 					channelNum = node.pipelineManager.Num()
 				}
+				waitCtx := migrationCtx
 				if len(sealedSegments) == 0 && len(growingSegments) == 0 && channelNum == 0 {
+					// Only QueryViews remain. Their completion also interrupts a pending peer lookup.
+					waitCtx = viewMigrationCtx
+				}
+				if waitCtx.Err() != nil {
 					break outer
 				}
 
@@ -583,7 +588,10 @@ func (node *QueryNode) Stop() error {
 				// to take the data. A failed lookup keeps waiting, so a transient etcd
 				// error never skips migration.
 				if time.Now().After(migrateDeadline) {
-					hasOther, err := node.hasOtherActiveQueryNode()
+					hasOther, err := node.hasOtherActiveQueryNode(waitCtx)
+					if waitCtx.Err() != nil {
+						break outer
+					}
 					if err != nil {
 						mlog.Warn(node.ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
 					} else if !hasOther {
@@ -604,7 +612,10 @@ func (node *QueryNode) Stop() error {
 				}
 
 				select {
-				case <-migrationCtx.Done():
+				case <-waitCtx.Done():
+					if migrationCtx.Err() == nil {
+						break outer
+					}
 					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()),
 						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
 							return s.ID()
@@ -635,9 +646,8 @@ func (node *QueryNode) Stop() error {
 			metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
 		}
 
-		// Legacy resources may be empty while QueryViews are still migrating.
-		// Let Close finish with the original deadline before stopping queries.
-		<-queryViewClosed
+		// Local drain can outlive migration while queries still hold resources.
+		queryViews.Wait()
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
 		if node.scheduler != nil {
