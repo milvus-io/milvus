@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
@@ -106,6 +107,10 @@ func (s *Server) validateImportRequest(ctx context.Context, files []*msgpb.Impor
 	// execute under another.
 	if err := importutilv2.ValidateNoDuplicateKeys(options); err != nil {
 		return err
+	}
+
+	if ezk, _ := importutilv2.GetEZK(options); ezk != "" && !hookutil.IsClusterEncryptionEnabled() {
+		return merr.WrapErrOperationNotSupportedMsg("import with encrypted backup (ezk) requires cluster encryption plugin")
 	}
 
 	// Validate timeout

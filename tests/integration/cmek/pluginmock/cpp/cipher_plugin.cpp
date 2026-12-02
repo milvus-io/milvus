@@ -319,6 +319,30 @@ class FixtureCipherPlugin final : public ICipherPlugin {
         auto dek = deriveDataKey(ezk, decoded.nonce, ez_id, coll_id);
         return std::make_shared<FixtureDecryptor>(std::move(dek));
     }
+
+    std::pair<std::shared_ptr<IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string& key) override {
+        Update(ez_id, coll_id, key);
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string& key,
+                          const std::string& safe_key) const override {
+        if (!key.empty()) {
+            auto expected_key = base64Encode(deriveEZKey(ez_id));
+            if (!constantTimeEqual(key, expected_key)) {
+                throw std::runtime_error(
+                    "fixture cipher received an unexpected EZ key for EZ " +
+                    std::to_string(ez_id));
+            }
+        }
+        return GetDecryptor(ez_id, coll_id, safe_key);
+    }
 };
 
 }  // namespace

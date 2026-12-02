@@ -39,6 +39,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
@@ -192,6 +194,69 @@ func (s *ImportCallbacksSuite) TestValidateImportRequest_ReplicatingClusterRetur
 	s.Error(err)
 	s.True(errors.Is(err, merr.ErrOperationNotSupported))
 	s.Contains(err.Error(), "replicating cluster")
+}
+
+func (s *ImportCallbacksSuite) TestValidateImportRequest_EncryptedBackupWithoutCipherPluginReturnsError() {
+	paramtable.Init()
+	s.T().Cleanup(hookutil.SetTestCipher(nil))
+
+	ctx := context.Background()
+	server := &Server{}
+
+	files := []*msgpb.ImportFile{
+		{Id: 1, Paths: []string{"/test/file1.json"}},
+	}
+	options := []*commonpb.KeyValuePair{
+		{Key: importutilv2.EZK, Value: "eyJlel9pZCI6MTIzfQ=="},
+		{Key: "timeout", Value: "300s"},
+	}
+
+	err := server.validateImportRequest(ctx, files, options)
+	s.ErrorIs(err, merr.ErrOperationNotSupported)
+	s.False(merr.IsRetryableErr(err))
+	s.Contains(err.Error(), "ezk")
+
+	// Also verify broadcastImport fails synchronously with ErrOperationNotSupported before reaching broker/broadcaster.
+	_, _, err = server.broadcastImport(
+		ctx,
+		100,
+		[]int64{1},
+		[]*internalpb.ImportFile{{Id: 1, Paths: []string{"/test/file1.json"}}},
+		options,
+		1000,
+		[]string{"v1"},
+		"",
+	)
+	s.ErrorIs(err, merr.ErrOperationNotSupported)
+	s.False(merr.IsRetryableErr(err))
+
+	// When cluster encryption is enabled, non-empty ezk passes the encryption gate.
+	hookutil.InitTestCipher()
+	mockCount := mockey.Mock((*importMeta).CountJobBy).To(func(_ *importMeta, _ context.Context, _ ...ImportJobFilter) int {
+		return 1
+	}).Build()
+	defer mockCount.UnPatch()
+
+	mockBalancer := &mockBalancerImpl{}
+	mockBalance := mockey.Mock(balance.GetWithContext).To(func(ctx context.Context) (balancer.Balancer, error) {
+		return mockBalancer, nil
+	}).Build()
+	defer mockBalance.UnPatch()
+
+	mockAssignment := mockey.Mock((*mockBalancerImpl).GetLatestChannelAssignment).To(
+		func(_ *mockBalancerImpl) (*channel.WatchChannelAssignmentsCallbackParam, error) {
+			return &channel.WatchChannelAssignmentsCallbackParam{
+				ReplicateConfiguration: nil,
+			}, nil
+		}).Build()
+	defer mockAssignment.UnPatch()
+
+	serverWithDeps := &Server{
+		importMeta: &importMeta{},
+		meta:       newTestMetaWithChunkManager(s.T()),
+	}
+	err = serverWithDeps.validateImportRequest(ctx, files, options)
+	s.NoError(err)
 }
 
 func (s *ImportCallbacksSuite) TestValidateImportRequest_SuccessWithValidInput() {

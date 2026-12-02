@@ -489,7 +489,9 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *Segmen
 		Manifest:                  segment.GetManifestPath(),
 	}
 
-	WrapPluginContext(segment.GetCollectionID(), schema.GetProperties(), req)
+	if err := WrapPluginContext(segment.GetCollectionID(), schema.GetProperties(), req); err != nil {
+		return nil, err
+	}
 
 	return req, nil
 }
