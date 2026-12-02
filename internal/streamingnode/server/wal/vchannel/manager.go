@@ -66,8 +66,9 @@ type PChannelRecoveryManager struct {
 	pendingTargets          map[pendingTarget]int
 	bindingMu               sync.RWMutex
 	inputs                  map[string][]boundInput
+	inputSources            map[string]boundInput
 	queryDispatcher         *queryresource.Dispatcher
-	queryTransformLogStream *walsummary.Stream
+	queryTransformLogStream wal.TransformLogStream
 
 	pchannel string
 	modules  *typeutil.ConcurrentMap[string, *VChannelRecoveryModule]
@@ -100,7 +101,8 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	manager.observedTimeTick.Store(config.InitialObservedTimeTick)
 	if config.QueryRetention == nil {
 		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
-		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
+
+		manager.queryTransformLogStream = &materializedTransformStream{TransformLogStream: walsummary.NewStream(config.SummaryManager), manager: manager}
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
 		module, err := manager.newModule(vchannel)
@@ -235,6 +237,20 @@ func (m *PChannelRecoveryManager) dispatchMessage(ctx context.Context, retained 
 			continue
 		}
 		m.markModuleUpdated(module)
+		// Sealing either layout publishes on the shared clock. Notify readers only
+		// after the target has consumed the entire prefix, including this boundary.
+		if msg.MessageType() != message.MessageTypeDelete && msg.MessageType() != message.MessageTypeUpsert && messageutil.AdvancesQueryTransformMVCC(msg) {
+			source := m.QueryMVCCChannel(msg.VChannel())
+			if source != msg.VChannel() {
+				if src := m.Module(source); src != nil {
+					if m.config.SummaryManager != nil {
+						m.config.SummaryManager.ObserveQueryBarrier(source, msg.TimeTick())
+					}
+					src.ObserveQueryBarrier(ctx, msg.TimeTick())
+				}
+			}
+			m.ObserveBoundQueryBarrier(ctx, source, msg.TimeTick())
+		}
 		return nil
 	}
 }
@@ -598,7 +614,7 @@ func (m *PChannelRecoveryManager) AcquireStream(ctx context.Context, pchannel st
 		}
 		_ = stream.Close()
 	}()
-	return stream, nil
+	return &materializedTransformStream{TransformLogStream: stream, manager: m}, nil
 }
 
 func (m *PChannelRecoveryManager) GetQueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {

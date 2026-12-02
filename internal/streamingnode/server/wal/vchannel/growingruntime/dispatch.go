@@ -225,6 +225,9 @@ func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb
 		return nil
 	}
 	for _, block := range entry.GetDelete().GetBlocks() {
+		if primaryKeyCount(block.GetPrimaryKeys()) == 0 {
+			continue
+		}
 		if err := r.deleteFromSegments(ctx, block.GetPartitionId(), storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys()), deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)); err != nil {
 			return err
 		}

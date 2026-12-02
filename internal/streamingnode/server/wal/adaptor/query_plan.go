@@ -60,6 +60,7 @@ func (w *walAdaptorImpl) admitQuery(ctx context.Context) (context.Context, func(
 }
 
 func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel string) (*viewpb.QueryPlanMVCC, error) {
+	vchannel = w.viewResourceManager.QueryMVCCChannel(vchannel)
 	manager := w.param.MVCCManager.QueryMVCC()
 	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
@@ -386,6 +387,7 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 	if barrier == 0 {
 		return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
 	}
+	vchannel = w.viewResourceManager.QueryMVCCChannel(vchannel)
 	current, ready := w.param.MVCCManager.QueryMVCC().SnapshotAt(vchannel, barrier)
 	if ready {
 		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
