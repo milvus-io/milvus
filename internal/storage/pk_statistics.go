@@ -84,11 +84,13 @@ func (st *PkStatistics) UpdatePKRange(ids FieldData) error {
 
 func (st *PkStatistics) PkExist(pk PrimaryKey) bool {
 	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
+	if st.PkFilter == nil {
 		return false
 	}
-	// check pk range first, ugly but key it for now
-	if st.MinPK.GT(pk) || st.MaxPK.LT(pk) {
+	// check pk range first, ugly but key it for now.
+	// a nil bound means the bound is absent from the serialized stats
+	// (e.g. a VarChar record without maxPk) and must never exclude a key.
+	if (st.MinPK != nil && st.MinPK.GT(pk)) || (st.MaxPK != nil && st.MaxPK.LT(pk)) {
 		return false
 	}
 
@@ -128,7 +130,7 @@ func Locations(pk PrimaryKey, k uint, bfType bloomfilter.BFType) []uint64 {
 
 func (st *PkStatistics) TestLocationCache(lc *LocationsCache) bool {
 	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
+	if st.PkFilter == nil {
 		return false
 	}
 
@@ -137,13 +139,13 @@ func (st *PkStatistics) TestLocationCache(lc *LocationsCache) bool {
 		return false
 	}
 
-	// check pk range after
-	return st.MinPK.LE(lc.pk) && st.MaxPK.GE(lc.pk)
+	// check pk range after, a nil bound is unbounded
+	return (st.MinPK == nil || st.MinPK.LE(lc.pk)) && (st.MaxPK == nil || st.MaxPK.GE(lc.pk))
 }
 
 func (st *PkStatistics) BatchPkExist(lc *BatchLocationsCache, hits []bool) []bool {
 	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
+	if st.PkFilter == nil {
 		return hits
 	}
 
@@ -151,7 +153,9 @@ func (st *PkStatistics) BatchPkExist(lc *BatchLocationsCache, hits []bool) []boo
 	locations := lc.Locations(st.PkFilter.K(), st.PkFilter.Type())
 	pks := lc.PKs()
 	for i, hit := range hits {
-		hits[i] = hit || st.PkFilter.TestLocations(locations[i]) && st.MinPK.LE(pks[i]) && st.MaxPK.GE(pks[i])
+		// a nil bound is unbounded and never excludes a key
+		inRange := (st.MinPK == nil || st.MinPK.LE(pks[i])) && (st.MaxPK == nil || st.MaxPK.GE(pks[i]))
+		hits[i] = hit || st.PkFilter.TestLocations(locations[i]) && inRange
 	}
 
 	return hits

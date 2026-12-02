@@ -456,3 +456,62 @@ func TestBM25DeserializeTruncatedBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestVarCharStatsMissingBounds(t *testing.T) {
+	buildStats := func(t *testing.T) *PrimaryKeyStats {
+		stats, err := NewPrimaryKeyStats(1, int64(schemapb.DataType_VarChar), 100)
+		require.NoError(t, err)
+		stats.Update(NewVarCharPrimaryKey("alice"))
+		return stats
+	}
+
+	stripField := func(t *testing.T, stats *PrimaryKeyStats, field string) []byte {
+		b, err := json.Marshal(stats)
+		require.NoError(t, err)
+		var m map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(b, &m))
+		delete(m, field)
+		b, err = json.Marshal(m)
+		require.NoError(t, err)
+		return b
+	}
+
+	decode := func(t *testing.T, raw []byte) *PrimaryKeyStats {
+		var stats PrimaryKeyStats
+		require.NoError(t, json.Unmarshal(raw, &stats))
+		return &stats
+	}
+
+	membership := func(t *testing.T, stats *PrimaryKeyStats, pk string) bool {
+		pkStat := &PkStatistics{PkFilter: stats.BF, MinPK: stats.MinPk, MaxPK: stats.MaxPk}
+		hits := pkStat.BatchPkExist(NewBatchLocationsCache([]PrimaryKey{NewVarCharPrimaryKey(pk)}), make([]bool, 1))
+		return hits[0]
+	}
+
+	t.Run("missing maxPk keeps the bound nil and still forwards bloom hits", func(t *testing.T) {
+		stats := decode(t, stripField(t, buildStats(t), "maxPk"))
+		assert.Nil(t, stats.MaxPk)
+		assert.NotNil(t, stats.MinPk)
+		// regression for #56295: a buffered delete for "alice" used to be
+		// dropped because the absent bound decoded as the empty string.
+		assert.True(t, membership(t, stats, "alice"))
+		assert.False(t, membership(t, stats, "bob"))
+	})
+
+	t.Run("explicit empty-string maxPk stays restrictive", func(t *testing.T) {
+		stats := buildStats(t)
+		stats.MaxPk = NewVarCharPrimaryKey("")
+		raw, err := json.Marshal(stats)
+		require.NoError(t, err)
+		decoded := decode(t, raw)
+		require.NotNil(t, decoded.MaxPk)
+		assert.False(t, membership(t, decoded, "alice"))
+	})
+
+	t.Run("missing minPk keeps the bound nil", func(t *testing.T) {
+		stats := decode(t, stripField(t, buildStats(t), "minPk"))
+		assert.Nil(t, stats.MinPk)
+		assert.NotNil(t, stats.MaxPk)
+		assert.True(t, membership(t, stats, "alice"))
+	})
+}

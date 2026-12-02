@@ -110,13 +110,18 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	case schemapb.DataType_VarChar:
-		stats.MaxPk = &VarCharPrimaryKey{}
-		stats.MinPk = &VarCharPrimaryKey{}
+		// Bounds are optional in serialized stats. Keep them nil when the
+		// corresponding fields are absent so that a missing bound is
+		// distinguishable from an explicitly stored empty-string bound and
+		// can be treated as unbounded during membership checks.
 	default:
 		return merr.WrapErrServiceInternalMsg("Invalid PK Data Type")
 	}
 
 	if maxPkMessage, ok := messageMap["maxPk"]; ok && maxPkMessage != nil {
+		if stats.MaxPk == nil {
+			stats.MaxPk = &VarCharPrimaryKey{}
+		}
 		err = json.Unmarshal(*maxPkMessage, stats.MaxPk)
 		if err != nil {
 			return err
@@ -124,6 +129,9 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 	}
 
 	if minPkMessage, ok := messageMap["minPk"]; ok && minPkMessage != nil {
+		if stats.MinPk == nil {
+			stats.MinPk = &VarCharPrimaryKey{}
+		}
 		err = json.Unmarshal(*minPkMessage, stats.MinPk)
 		if err != nil {
 			return err
