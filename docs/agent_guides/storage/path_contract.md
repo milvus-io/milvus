@@ -87,6 +87,11 @@ DataCoord keeps file names in memory for every catalog-backed build. It can
 release them when the build is published to the segment manifest. Rollback
 restores the names to memory when it restores the catalog row.
 
+Copy-result admission retains ownership for every verified artifact already
+published in the target manifest, including historical JSON flat builds. Query
+load filtering must not remove those records: orphan GC needs them until the
+artifact is retired, and restart can recover them from the manifest.
+
 Index encryption state describes the completed artifact. Catalog records and
 segment summaries store its tri-state enum; manifest index properties store
 `milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown

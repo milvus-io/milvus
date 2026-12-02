@@ -249,6 +249,13 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 	mt.IndexCatalog = indexCatalog
 	if indexCatalog != nil {
 		indexCatalog.SetIndexFileResolver(mt)
+		indexCatalog.SetCollectionSchemaGetter(func(collectionID UniqueID) *schemapb.CollectionSchema {
+			collection := mt.GetCollection(collectionID)
+			if collection == nil {
+				return nil
+			}
+			return collection.Schema
+		})
 	}
 	if protection != nil {
 		mt.CompactionProtection = protection
