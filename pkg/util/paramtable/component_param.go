@@ -4982,7 +4982,7 @@ type queryNodeConfig struct {
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
 	LoadFieldDataReadWindowSizeBytes ParamItem `refreshable:"true"`
 	LoadSequenceQueueEnabled         ParamItem `refreshable:"false"`
-	LoadSchedulingWeights            ParamItem `refreshable:"false"`
+	LoadSchedulingWeights            ParamItem `refreshable:"true"`
 
 	EnableWorkerSQCostMetrics ParamItem `refreshable:"true"`
 
@@ -6542,7 +6542,7 @@ user-task-polling:
 		FallbackKeys: []string{"queryNode.segcore.storageV2.asyncLoadSchedulingWeights"},
 		Version:      "3.0.1",
 		DefaultValue: "32,8,1",
-		Doc:          "CPU task-count and admission request-count weights in URGENT,HIGH,LOW order. Three positive int32 values; restart QueryNode to apply.",
+		Doc:          "CPU task-count and admission request-count weights in URGENT,HIGH,LOW order. Three positive int32 values; dynamically applied to existing pools and admission.",
 		Export:       false,
 		Formatter: func(v string) string {
 			parts := strings.Split(v, ",")

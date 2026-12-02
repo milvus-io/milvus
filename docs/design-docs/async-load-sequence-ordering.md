@@ -135,9 +135,10 @@ to apply a change. Task submission and dequeue do not read this configuration.
 The three positive integers control the `URGENT`, `HIGH` and `LOW` classes in
 that order. Invalid values fall back to `32,8,1`. The CPU scheduler counts
 reserved tasks and admission counts admitted requests. The two rounds are
-independent. The setting applies at startup. Restart QueryNode or standalone
-after changing it. `queryNode.segcore.storageV2.asyncLoadSchedulingWeights`
-remains a fallback for the earlier configuration key.
+independent. The setting applies at startup and refreshes dynamically for existing
+pools and admission. Updates affect subsequent scheduling decisions without
+interrupting running tasks; the pools do not switch weights atomically.
+`queryNode.segcore.storageV2.asyncLoadSchedulingWeights` remains a fallback for the earlier configuration key.
 
 This design uses the [`OpContext` sequence API][common-sequence] in
 `milvus-common/1.0.0-9c892db`.
