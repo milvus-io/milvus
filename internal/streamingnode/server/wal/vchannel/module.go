@@ -247,10 +247,12 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
+	if err := m.l0Materializer.ObserveMessage(retained); err != nil {
+		return true, merr.Wrap(err, "admit L0 materialization")
+	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
 	m.observeQueryResourceEvent(ctx, walview.VChannelResourceEvent{Message: msg})
 	m.queryResources.TryBuildLocked(m.queryWALViewLocked)
-	m.l0Materializer.ObserveMessage(retained)
 	return true, nil
 }
 

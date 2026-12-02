@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -28,8 +29,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestUpsertTxnSummaryRequiresEveryInsertedResult(t *testing.T) {
@@ -178,5 +181,49 @@ func TestReplicatedRowWriteSummaryRestoresOriginalResult(t *testing.T) {
 			require.Len(t, retained.Inserts, 1)
 			require.Equal(t, []int64{7}, retained.Inserts[0].GetIds().GetIntId().GetData())
 		})
+	}
+}
+
+func TestSummaryDeleteEffectReadFailureDoesNotPublishCoverage(t *testing.T) {
+	var fatal error
+	manager := NewManager(ManagerConfig{OnFatal: func(err error) { fatal = err }})
+	manager.InitLastAcked(10)
+	injected := merr.Wrap(merr.ErrIoPermissionDenied, "delete effects denied")
+	// Unlike result decoding, this runs for keyless writes too.
+	patch := mockey.Mock(messageutil.RangeDeleteEffects).Return(injected).Build()
+	defer patch.UnPatch()
+	raw := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{DeleteRows: 1}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(20).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(20))
+	manager.ObserveMessage(t.Context(), raw)
+	require.ErrorIs(t, fatal, injected)
+	require.Empty(t, manager.pending)
+	require.EqualValues(t, 10, manager.LastAcked())
+	require.Less(t, manager.readableThrough, uint64(20))
+	require.Less(t, manager.lastObserved, uint64(20))
+}
+
+func BenchmarkUpsertSummaryDeleteEffects(b *testing.B) {
+	const count = 100000
+	keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: make([]int64, count)}}}
+	rowIDs := make([]int64, count)
+	for i := range rowIDs {
+		rowIDs[i] = int64(i + 1)
+		keys.GetIntId().Data[i] = int64(i % 50000)
+	}
+	raw := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, DeleteRows: count}).WithBody(&message.UpsertMessageBody{
+		Rows:          &message.InsertRows{PrimaryKeys: keys, RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: rowIDs}}},
+		DeleteEffects: []*messagespb.UpsertDeleteEffect{{Scope: &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}, KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: keys}}},
+	}).MustBuildMutable().WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(100))
+	// Measure conversion with a warm projection, independently of column decode.
+	if _, err := message.ReadInsertOrUpsertProjection(b.Context(), raw); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		manager := NewManager(ManagerConfig{})
+		manager.ObserveMessage(b.Context(), raw)
+		if manager.terminalErr != nil || len(manager.pending) != 1 {
+			b.Fatalf("Summary did not stage the replacement: %v", manager.terminalErr)
+		}
 	}
 }

@@ -219,45 +219,85 @@ func DeleteRequests(ctx context.Context, msg message.ImmutableMessage) ([]*msgpb
 	if msg.MessageType() != message.MessageTypeUpsert {
 		return nil, nil
 	}
-	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]*msgpb.DeleteRequest, 0, len(body.GetDeleteEffects()))
-	for _, effect := range body.GetDeleteEffects() {
-		partition := int64(-1)
-		switch scope := effect.GetScope().(type) {
-		case *messagespb.UpsertDeleteEffect_AllPartitions:
-			if scope.AllPartitions == nil {
-				return nil, merr.WrapErrServiceInternalMsg("missing Upsert delete scope")
-			}
-		case *messagespb.UpsertDeleteEffect_PartitionId:
-			partition = scope.PartitionId
-			if partition <= 0 {
-				return nil, merr.WrapErrServiceInternalMsg("invalid Upsert delete partition")
-			}
-		default:
-			return nil, merr.WrapErrServiceInternalMsg("missing Upsert delete scope")
-		}
-		keys := effect.GetPrimaryKeys()
+	var result []*msgpb.DeleteRequest
+	err := rangeUpsertDeleteEffects(ctx, msg, func(partition int64, keys *schemapb.IDs) {
 		count := PrimaryKeyCount(keys)
-		if count == 0 {
-			return nil, merr.WrapErrServiceInternalMsg("empty Upsert delete keys")
-		}
 		times := make([]uint64, count)
 		for i := range times {
 			times[i] = msg.TimeTick()
 		}
 		result = append(result, &msgpb.DeleteRequest{CollectionID: message.MustAsImmutableUpsertMessageV2(msg).Header().GetCollectionId(), PartitionID: partition, PrimaryKeys: keys, NumRows: int64(count), Timestamps: times, ShardName: msg.VChannel()})
-	}
-	var deleted uint64
-	for _, request := range result {
-		deleted += uint64(request.GetNumRows())
-	}
-	if deleted != message.MustAsImmutableUpsertMessageV2(msg).Header().GetDeleteRows() {
-		return nil, merr.WrapErrServiceInternalMsg("Upsert delete row count differs from explicit effects")
+	})
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+// RangeDeleteEffects visits borrowed, read-only PKs without constructing execution
+// requests or per-row timestamps. A transaction visits all its bodies in order.
+// The caller must discard any accumulated output if validation returns an error.
+func RangeDeleteEffects(ctx context.Context, msg message.ImmutableMessage, visit func(int64, *schemapb.IDs)) error {
+	if msg == nil {
+		return nil
+	}
+	switch msg.MessageType() {
+	case message.MessageTypeTxn:
+		return message.AsImmutableTxnMessage(msg).RangeOver(func(inner message.ImmutableMessage) error {
+			return RangeDeleteEffects(ctx, inner, visit)
+		})
+	case message.MessageTypeDelete:
+		typed, err := message.AsImmutableDeleteMessageV1(msg)
+		if err != nil {
+			return err
+		}
+		body, err := typed.Body(ctx)
+		if err != nil {
+			return err
+		}
+		if body.GetNumRows() < 0 {
+			return merr.WrapErrServiceInternalMsg("WAL delete row count is negative")
+		}
+		visit(body.GetPartitionID(), body.GetPrimaryKeys())
+	case message.MessageTypeUpsert:
+		return rangeUpsertDeleteEffects(ctx, msg, visit)
+	}
+	return nil
+}
+
+func rangeUpsertDeleteEffects(ctx context.Context, msg message.ImmutableMessage, visit func(int64, *schemapb.IDs)) error {
+	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
+	if err != nil {
+		return err
+	}
+	var deleted uint64
+	for _, effect := range body.GetDeleteEffects() {
+		partition := int64(-1)
+		switch scope := effect.GetScope().(type) {
+		case *messagespb.UpsertDeleteEffect_AllPartitions:
+			if scope.AllPartitions == nil {
+				return merr.WrapErrServiceInternalMsg("missing Upsert delete scope")
+			}
+		case *messagespb.UpsertDeleteEffect_PartitionId:
+			partition = scope.PartitionId
+			if partition <= 0 {
+				return merr.WrapErrServiceInternalMsg("invalid Upsert delete partition")
+			}
+		default:
+			return merr.WrapErrServiceInternalMsg("missing Upsert delete scope")
+		}
+		keys := effect.GetPrimaryKeys()
+		count := PrimaryKeyCount(keys)
+		if count == 0 {
+			return merr.WrapErrServiceInternalMsg("empty Upsert delete keys")
+		}
+		deleted += uint64(count)
+		visit(partition, keys)
+	}
+	if deleted != message.MustAsImmutableUpsertMessageV2(msg).Header().GetDeleteRows() {
+		return merr.WrapErrServiceInternalMsg("Upsert delete row count differs from explicit effects")
+	}
+	return nil
 }
 
 // AsDeleteRequest preserves the historical independent Delete projection.

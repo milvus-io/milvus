@@ -58,9 +58,9 @@ policy before fencing the surviving partitions. Flush metrics are recorded only
 when a growing segment first becomes flushed; a later fence/drop also removes
 segments with pending async Flush messages without recording them again.
 
-Proxy incrementally calculates per-partition logical size during row packing,
-then finalizes protobuf framing without another row scan or sizing selections. Insert V2/Upsert
-admission independently verifies/recomputes size: unchanged single-partition
+Proxy packs row identities, partition routing and row counts without computing
+per-partition logical sizes. Insert V2/Upsert admission supplies authoritative
+`BinarySize` values before segment allocation: unchanged single-partition
 writes use projection column framing plus logical PK/RowID sizes; sparse-vector and nullable-mask
 normalization, multi-partition writes and changed function outputs retain exact
 decoded sizing. When decoding is needed, admission reuses one body within each

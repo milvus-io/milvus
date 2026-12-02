@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -44,7 +43,7 @@ func upsertPackingSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "part", DataType: schemapb.DataType_Int64, IsPartitionKey: true}, {FieldID: 102, Name: "payload", DataType: schemapb.DataType_VarChar}}}
 }
 
-func TestPackInsertRowsSizesOriginalPartitionSelections(t *testing.T) {
+func TestPackInsertRowsPreservesOriginalPartitionSelections(t *testing.T) {
 	source, result := newIdempotentRepackInsertMsg(10)
 	selected := []int{1, 4, 7, 9}
 	for _, test := range []struct {
@@ -59,9 +58,7 @@ func TestPackInsertRowsSizesOriginalPartitionSelections(t *testing.T) {
 		{"one routed partition", []uint32{0, 2, 0, 0, 2, 0, 0, 2, 0, 2}, []int64{302}, nil, [][]int64{{1, 4, 7, 9}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			rows, assignments, err := packInsertRows(source, result.IDs, selected, "key", []int64{300, 301, 302}, test.indexes, source.InsertRequest)
-			require.NoError(t, err)
-			sizes, err := fastpb.UpsertPartitionSizes(source.InsertRequest, test.selections)
+			rows, assignments, err := packInsertRows(source, result.IDs, selected, "key", []int64{300, 301, 302}, test.indexes)
 			require.NoError(t, err)
 			require.Equal(t, test.local, rows.PartitionIndexes)
 			require.Equal(t, []uint32{1, 4, 7, 9}, rows.RequestRowMapping.RowOffsets)
@@ -70,7 +67,7 @@ func TestPackInsertRowsSizesOriginalPartitionSelections(t *testing.T) {
 			for index, assignment := range assignments {
 				require.Equal(t, test.partitions[index], assignment.PartitionId)
 				require.Equal(t, uint64(len(test.selections[index])), assignment.Rows)
-				require.Equal(t, sizes[index], assignment.BinarySize)
+				require.Zero(t, assignment.BinarySize, "receiver supplies logical size")
 			}
 		})
 	}
@@ -97,21 +94,8 @@ func TestInsertOrUpsertPackingMultiplePartitionsAndOriginalOffsets(t *testing.T)
 			require.Len(t, msgs, 1, "partitions must not split a VChannel write")
 			accountingHeader, err := message.ReadInsertOrUpsertHeader(msgs[0])
 			require.NoError(t, err)
-			accountingProjection, err := message.ReadInsertOrUpsertProjection(t.Context(), msgs[0])
-			require.NoError(t, err)
-			accountingSelections, err := message.ValidateInsertOrUpsertWithSelections(accountingHeader, accountingProjection, upsertPackingSchema().Fields[0])
-			require.NoError(t, err)
-			var accountingRows *message.InsertRows
-			if typ == message.MessageTypeInsert {
-				accountingRows = message.MustAsMutableInsertMessageV2(msgs[0]).MustBody().Rows
-			} else {
-				accountingRows = message.MustAsMutableUpsertMessageV2(msgs[0]).MustBody().Rows
-			}
-			accountingFields := append(append([]*schemapb.FieldData(nil), accountingRows.Columns...), message.UpsertPrimaryKeyColumn(upsertPackingSchema().Fields[0], accountingRows.PrimaryKeys))
-			expectedSizes, err := fastpb.UpsertPartitionSizes(&msgpb.InsertRequest{NumRows: uint64(len(accountingRows.GetRowIds().Data)), RowIDs: accountingRows.GetRowIds().Data, Timestamps: make([]uint64, len(accountingRows.GetRowIds().Data)), FieldsData: accountingFields}, accountingSelections)
-			require.NoError(t, err)
-			for index, partition := range accountingHeader.Partitions {
-				require.Equal(t, expectedSizes[index], partition.BinarySize)
+			for _, partition := range accountingHeader.Partitions {
+				require.Zero(t, partition.BinarySize, "receiver supplies logical size")
 			}
 
 			require.Equal(t, typ, msgs[0].MessageType())

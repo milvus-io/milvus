@@ -60,7 +60,7 @@ func upsertFunctionFixture() (message.MutableMessage, *schemapb.CollectionSchema
 	body.Rows.Columns = append(body.Rows.Columns, &schemapb.FieldData{FieldId: 101, FieldName: "text", Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"new row"}}}}}})
 	typed.OverwriteBody(body)
 	header := typed.Header()
-	header.Partitions[0].BinarySize = 1
+	header.Partitions[0].BinarySize = 0
 	header.Partitions[0].SegmentAssignment = &message.SegmentAssignment{SegmentId: 999}
 	typed.OverwriteHeader(header)
 	schema := &schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{

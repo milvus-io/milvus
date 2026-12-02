@@ -161,21 +161,8 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	}
 	var entry *streamingpb.TransformLogEntry
 	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
-		// Result and delete projections skip ordinary columns. Validate all
-		// explicit effects before publishing either Summary record.
-		decode := func(inner message.ImmutableMessage) error {
-			if inner.MessageType() != message.MessageTypeUpsert {
-				return nil
-			}
-			_, err := messageutil.DeleteRequests(ctx, inner)
-			return err
-		}
 		var err error
-		if txn := message.AsImmutableTxnMessage(msg); txn != nil {
-			err = txn.RangeOver(decode)
-		} else {
-			err = decode(msg)
-		}
+		entry, err = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
 		if err != nil {
 			m.mu.Lock()
 			failed := m.setTerminalErrorLocked(err)
@@ -185,7 +172,6 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 			}
 			return
 		}
-		entry = messageutil.BuildTransformLogEntry(msg, messageutil.TransformEntryOption{})
 	}
 
 	m.mu.Lock()

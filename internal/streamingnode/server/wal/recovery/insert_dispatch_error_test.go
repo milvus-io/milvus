@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
@@ -115,6 +116,7 @@ func TestInsertDispatchErrorBlocksRecoveryCompletion(t *testing.T) {
 }
 
 func TestDispatchErrorStopsStartupAndLiveRecovery(t *testing.T) {
+	resource.InitForTest(t)
 	for _, live := range []bool{false, true} {
 		t.Run(map[bool]string{false: "startup", true: "live"}[live], func(t *testing.T) {
 			storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
@@ -148,6 +150,56 @@ func TestDispatchErrorStopsStartupAndLiveRecovery(t *testing.T) {
 				require.Nil(t, snapshot)
 			}
 			require.Equal(t, 1, calls, "must stop before observing the next message")
+		})
+	}
+}
+
+func TestL0AdmissionErrorStopsRecovery(t *testing.T) {
+	resource.InitForTest(t)
+	for _, mode := range []string{"dispatch", "startup", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+			t.Cleanup(storage.metrics.Close)
+			t.Cleanup(storage.broadcastAck.Close)
+			t.Cleanup(storage.taskScheduler.Close)
+			manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+				PChannel:      storage.channel.Name,
+				VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": {Vchannel: "v1"}},
+			})
+			require.NoError(t, err)
+			t.Cleanup(manager.Close)
+			storage.vchannelManager = manager
+			injected := merr.Wrap(merr.ErrIoPermissionDenied, "L0 admission projection")
+			patch := mockey.Mock(messageutil.RangeDeleteEffects).Return(injected).Build()
+			defer patch.UnPatch()
+			raw := newRecoveryTestDeleteMessage(t, "v1", 20)
+			barrier := newAckTestRecoveryBarrier(t, 30, 3)
+			stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 2), closed: make(chan struct{})}
+			stream.ch <- raw
+			stream.ch <- barrier
+			t.Cleanup(func() { _ = stream.Close() })
+			switch mode {
+			case "dispatch":
+				require.ErrorIs(t, storage.observeMessage(t.Context(), raw), injected)
+				require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 40, 4)))
+			case "startup":
+				snapshot, err := storage.runBoundedRecovery(t.Context(), &recordingRecoveryStreamBuilder{stream: stream}, barrier)
+				require.ErrorIs(t, err, injected)
+				require.Nil(t, snapshot)
+			case "live":
+				var fatal error
+				storage.onFatal = func(err error) { fatal = err }
+				storage.runLiveScanner(stream)
+				require.ErrorIs(t, fatal, injected)
+				select {
+				case <-stream.closed:
+				default:
+					t.Fatal("fatal recovery must close the scanner")
+				}
+			}
+			require.Equal(t, 1, patch.Times(), "failure must stop before the next message")
+			candidate, _ := storage.ackTracker.CheckpointThrough(40)
+			require.EqualValues(t, 10, candidate.TimeTick)
 		})
 	}
 }

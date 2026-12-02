@@ -30,7 +30,12 @@ publication bridge, and reconnect the Summary consumer.
 - Ordinary single-Segment Flush only flushes that Segment, matching master.
 
 Each VChannel has an ordered pending buffer and at most one active serial task.
-The buffer holds immutable WAL handles, not another durable record store.
+The buffer holds immutable WAL handles and their admission byte charges, not
+another durable record store. Scheduling sums those charges without decoding
+messages again. Admission read errors poison and release queued clones and
+return to the recovery dispatcher, stopping startup or the live scanner. The
+failed message remains an incomplete checkpoint blocker. An earlier active
+batch retains its task ownership and may complete its preceding prefix.
 Mixed transactions count only their Delete payloads for capacity admission;
 all Delete children use the outer commit TimeTick and complete together.
 
