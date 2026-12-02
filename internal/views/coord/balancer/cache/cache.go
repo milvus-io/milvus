@@ -773,10 +773,8 @@ func (c *Cache) RefreshShardTarget(shard qviews.ShardID) {
 	if !ok {
 		return
 	}
-	// Cold and already removed shards have no published target to repair.
-	if entry := c.GetCollection(collectionID); entry == nil || entry.GetShard(shard) == nil {
-		return
-	}
+	// A node's contribution can be visible before PublishShard stores the
+	// collection snapshot. Check for the shard under the same writer lock.
 	s := c.lockCollection(collectionID)
 	defer c.finishCollection(collectionID, s)
 	entry := *s.value.Load()
