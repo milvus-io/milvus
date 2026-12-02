@@ -11,11 +11,14 @@
 
 #include <arrow/builder.h>
 #include <fmt/core.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -28,6 +31,7 @@
 #include "bitset/detail/element_vectorized.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Translator.h"
+#include "common/Common.h"
 #include "common/Consts.h"
 #include "common/ChunkWriter.h"
 #include "common/FieldData.h"
@@ -45,6 +49,8 @@
 #include "index/Meta.h"
 #include "exec/expression/TermExpr.h"
 #include "exec/expression/UnaryExpr.h"
+#include "exec/operator/FilterBitsNode.h"
+#include "exec/Task.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
@@ -75,6 +81,7 @@
 #include "test_utils/Constants.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/GenExprProto.h"
+#include "test_utils/skip_metrics_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
@@ -90,6 +97,12 @@ class JsonStatsProjectionTestAccessor {
     static std::shared_ptr<ChunkedColumnInterface>&
     SharedColumn(JsonKeyStats& stats) {
         return stats.shared_column_;
+    }
+
+    static bool
+    FirstCellLoaded(const JsonKeyStats& stats, const std::string& field) {
+        const int64_t row = 0;
+        return stats.shredding_columns_.at(field)->CellsLoaded(&row, 1);
     }
 
     static bool
@@ -209,7 +222,15 @@ class CountingJsonStatsTranslator
     get_cells(milvus::OpContext* ctx,
               const std::vector<cachinglayer::cid_t>& cids) override {
         load_count_.fetch_add(1, std::memory_order_relaxed);
+        if (fail_loads_.load()) {
+            throw std::runtime_error("injected JSON stats load failure");
+        }
         return JsonStatsTranslator::get_cells(ctx, cids);
+    }
+
+    void
+    FailLoads(bool enabled) {
+        fail_loads_.store(enabled);
     }
 
     int64_t
@@ -219,6 +240,7 @@ class CountingJsonStatsTranslator
 
  private:
     std::atomic<int64_t> load_count_{0};
+    std::atomic_bool fail_loads_{false};
 };
 
 class TestJsonStatsTranslator
@@ -394,7 +416,7 @@ BuildJsonStatsIndex(const std::vector<std::string>& json_strings,
 
 struct CountedJsonStatsSlot {
     std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>> slot;
-    const CountingJsonStatsTranslator* translator;  // Owned by slot.
+    CountingJsonStatsTranslator* translator;  // Owned by slot.
 };
 
 CountedJsonStatsSlot
@@ -818,6 +840,377 @@ TEST(JsonStatsLazyInitializationTest, ConcurrentFirstUseSharesInitialization) {
     ASSERT_FALSE(field.empty());
 }
 
+namespace {
+enum class StatsLoadFailure { None, Transient, Persistent };
+
+class GatedPrefetchColumn : public TestMetricsColumn {
+ public:
+    GatedPrefetchColumn(std::shared_ptr<ChunkedColumnInterface> column,
+                        std::shared_future<void> release)
+        : TestMetricsColumn(std::move(column), {}),
+          release_(std::move(release)) {
+    }
+
+    void
+    PrefetchChunks(OpContext* ctx,
+                   const std::vector<int64_t>& cells) const override {
+        started.set_value();
+        release_.wait();
+        TestMetricsColumn::PrefetchChunks(ctx, cells);
+    }
+
+    mutable std::promise<void> started;
+
+ private:
+    std::shared_future<void> release_;
+};
+
+CountedJsonStatsSlot
+MakeColdEventStats(FieldId field, int64_t segment_id) {
+    auto built = BuildJsonStatsIndex(
+        {R"({"kind":"commit","commit":{"operation":"create"}})",
+         R"({"kind":"issue","commit":{"operation":"update"}})",
+         R"({"kind":"commit","commit":{"operation":"update"}})"},
+        field,
+        TestLocalPath,
+        1404,
+        2404,
+        segment_id,
+        field.get(),
+        5404,
+        1);
+    return MakeCountedJsonStatsSlot(built, field);
+}
+
+std::shared_ptr<expr::UnaryRangeFilterExpr>
+EventStringEquals(FieldId field,
+                  std::vector<std::string> path,
+                  const std::string& literal) {
+    proto::plan::GenericValue value;
+    value.set_string_val(literal);
+    return std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(field, DataType::JSON, std::move(path)),
+        proto::plan::Equal,
+        value,
+        std::vector<proto::plan::GenericValue>{});
+}
+
+void
+CheckStringPredicatePrefetch(StatsLoadFailure failure) {
+    const auto segment_id = 3404 + static_cast<int>(failure);
+    auto schema = std::make_shared<Schema>();
+    auto field = schema->AddDebugField("json", DataType::JSON);
+    auto counted = MakeColdEventStats(field, segment_id);
+    auto segment =
+        segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field, counted.slot);
+
+    auto logical = EventStringEquals(field, {"kind"}, "commit");
+    auto predicate = std::make_shared<exec::PhyUnaryRangeFilterExpr>(
+        std::vector<exec::ExprPtr>{},
+        logical,
+        "kind",
+        nullptr,
+        sealed,
+        3,
+        3,
+        0);
+    auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    ASSERT_EQ(counted.translator->LoadCount(), 0);
+    counted.translator->FailLoads(failure != StatsLoadFailure::None);
+    predicate->PrefetchAsync(workers);
+    ASSERT_NO_THROW(predicate->WaitPrefetch());
+    EXPECT_EQ(counted.translator->LoadCount(), 1);
+    if (failure == StatsLoadFailure::None) {
+        auto stats = sealed->GetJsonStats(nullptr, field);
+        auto kind = stats->GetShreddingField("/kind", JSONType::STRING);
+        auto op =
+            stats->GetShreddingField("/commit/operation", JSONType::STRING);
+        ASSERT_FALSE(kind.empty());
+        ASSERT_FALSE(op.empty());
+        EXPECT_TRUE(
+            JsonStatsProjectionTestAccessor::FirstCellLoaded(*stats, kind));
+        EXPECT_FALSE(
+            JsonStatsProjectionTestAccessor::FirstCellLoaded(*stats, op));
+    }
+    counted.translator->FailLoads(failure == StatsLoadFailure::Persistent);
+
+    exec::QueryContext query("kind", sealed, 3, MAX_TIMESTAMP);
+    exec::ExecContext exec_context(&query);
+    exec::EvalCtx context(&exec_context);
+    VectorPtr rows;
+    if (failure == StatsLoadFailure::Persistent) {
+        EXPECT_ANY_THROW(predicate->Eval(context, rows));
+        EXPECT_EQ(counted.translator->LoadCount(), 2);
+        return;
+    }
+    predicate->Eval(context, rows);
+    EXPECT_EQ(counted.translator->LoadCount(),
+              failure == StatsLoadFailure::None ? 1 : 2);
+    auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
+    ASSERT_NE(bitmap, nullptr);
+    ASSERT_EQ(bitmap->size(), 3);
+    TargetBitmapView matches(bitmap->GetRawData(), bitmap->size());
+    EXPECT_TRUE(matches[0]);
+    EXPECT_FALSE(matches[1]);
+    EXPECT_TRUE(matches[2]);
+}
+}  // namespace
+
+TEST(JsonStatsLazyInitializationTest,
+     StringPredicateWarmsOnlyItsOwnProjection) {
+    CheckStringPredicatePrefetch(StatsLoadFailure::None);
+}
+
+TEST(JsonStatsLazyInitializationTest,
+     CachedJsonStatsBitmapsSkipColdProjectionPrefetch) {
+    using exec::ExprResCacheManager;
+    auto& cache = ExprResCacheManager::Instance();
+    const auto was_enabled = ExprResCacheManager::IsEnabled();
+    auto restore = folly::makeGuard([&] {
+        cache.Clear();
+        ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+    ExprResCacheManager::SetEnabled(true);
+
+    constexpr int64_t segment_id = 3416;
+    constexpr int64_t row_count = 3;
+    auto schema = std::make_shared<Schema>();
+    const auto field = schema->AddDebugField("json", DataType::JSON);
+    auto built = BuildJsonStatsIndex(
+        {R"({"a":1,"tags":[1,2]})", R"({"a":9,"tags":[5]})", R"({})"},
+        field,
+        TestLocalPath,
+        1416,
+        2416,
+        segment_id,
+        field.get(),
+        5416,
+        1);
+    auto segment =
+        segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field,
+                                   MakeCountedJsonStatsSlot(built, field).slot);
+    auto snapshot = sealed->CaptureReadSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->GetExprCacheGeneration(), nullptr);
+    auto stats = sealed->GetJsonStats(nullptr, field);
+    ASSERT_NE(stats, nullptr);
+    auto a_projection = stats->GetShreddingField("/a", JSONType::INT64);
+    auto tags_projection = stats->GetShreddingField("/tags", JSONType::ARRAY);
+    ASSERT_FALSE(a_projection.empty());
+    ASSERT_FALSE(tags_projection.empty());
+
+    const expr::ColumnInfo a_column(field, DataType::JSON, {"a"});
+    const expr::ColumnInfo tags_column(field, DataType::JSON, {"tags"});
+    proto::plan::GenericValue lower;
+    lower.set_int64_val(0);
+    proto::plan::GenericValue one;
+    one.set_int64_val(1);
+    proto::plan::GenericValue two;
+    two.set_int64_val(2);
+    proto::plan::GenericValue upper;
+    upper.set_int64_val(5);
+    auto unary = std::make_shared<expr::UnaryRangeFilterExpr>(
+        a_column,
+        proto::plan::LessThan,
+        upper,
+        std::vector<proto::plan::GenericValue>{});
+    auto binary = std::make_shared<expr::BinaryRangeFilterExpr>(
+        a_column, lower, upper, true, false);
+    auto term = std::make_shared<expr::TermFilterExpr>(
+        a_column, std::vector<proto::plan::GenericValue>{one, two}, false);
+    auto contains = [&](proto::plan::JSONContainsExpr_JSONOp op,
+                        std::vector<proto::plan::GenericValue> values) {
+        return std::make_shared<expr::JsonContainsExpr>(
+            tags_column, op, true, std::move(values));
+    };
+    auto exists = std::make_shared<expr::ExistsExpr>(a_column);
+
+    struct Case {
+        expr::TypedExprPtr predicate;
+        std::string projection;
+        std::array<bool, row_count> matches;
+        std::array<bool, row_count> valid;
+    };
+    const std::vector<Case> cases = {
+        {unary, a_projection, {true, false, false}, {true, true, false}},
+        {binary, a_projection, {true, false, false}, {true, true, false}},
+        {term, a_projection, {true, false, false}, {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_Contains, {one}),
+         tags_projection,
+         {true, false, false},
+         {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                  {one, upper}),
+         tags_projection,
+         {true, true, false},
+         {true, true, false}},
+        {contains(proto::plan::JSONContainsExpr_JSONOp_ContainsAll, {one, two}),
+         tags_projection,
+         {true, false, false},
+         {true, true, false}},
+        {exists, a_projection, {true, true, false}, {true, true, true}},
+    };
+
+    auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    exec::QueryContext query("json_cache", sealed, row_count, MAX_TIMESTAMP);
+    query.set_read_snapshot(snapshot);
+    exec::ExecContext exec_context(&query);
+    exec::EvalCtx context(&exec_context);
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.predicate->ToString());
+        auto initial =
+            exec::CompileExpressions({test_case.predicate}, &exec_context)
+                .front();
+        initial->PrefetchAsync(workers);
+        initial->WaitPrefetch();
+        ASSERT_TRUE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
+            *stats, test_case.projection));
+        VectorPtr initial_rows;
+        initial->Eval(context, initial_rows);
+        ASSERT_NE(initial_rows, nullptr);
+
+        JsonStatsProjectionTestAccessor::ShreddingColumn(*stats,
+                                                         test_case.projection)
+            ->ManualEvictCache();
+        ASSERT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
+            *stats, test_case.projection));
+
+        auto cached =
+            exec::CompileExpressions({test_case.predicate}, &exec_context)
+                .front();
+        cached->PrefetchAsync(workers);
+        cached->WaitPrefetch();
+        EXPECT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
+            *stats, test_case.projection));
+        // Evict the cache entry after prefetch. Eval must use the bitmap
+        // retained by this predicate even if a second lookup would miss.
+        cache.Clear();
+        VectorPtr rows;
+        cached->Eval(context, rows);
+        EXPECT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
+            *stats, test_case.projection));
+
+        auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
+        ASSERT_NE(bitmap, nullptr);
+        ASSERT_EQ(bitmap->size(), row_count);
+        TargetBitmapView matches(bitmap->GetRawData(), row_count);
+        TargetBitmapView valid(bitmap->GetValidRawData(), row_count);
+        for (int64_t i = 0; i < row_count; ++i) {
+            EXPECT_EQ(bool(matches[i]), test_case.matches[i]) << i;
+            EXPECT_EQ(bool(valid[i]), test_case.valid[i]) << i;
+        }
+    }
+}
+
+TEST(JsonStatsLazyInitializationTest, DemandRetriesFailedSpeculativeStatsRead) {
+    CheckStringPredicatePrefetch(StatsLoadFailure::Transient);
+}
+
+TEST(JsonStatsLazyInitializationTest, DemandReportsPersistentStatsReadFailure) {
+    CheckStringPredicatePrefetch(StatsLoadFailure::Persistent);
+}
+
+TEST(JsonStatsLazyInitializationTest, ColdCompoundFilterUsesBothProjections) {
+    auto schema = std::make_shared<Schema>();
+    auto field = schema->AddDebugField("json", DataType::JSON);
+    auto filter = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And,
+        EventStringEquals(field, {"kind"}, "commit"),
+        EventStringEquals(field, {"commit", "operation"}, "update"));
+    auto plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, filter);
+    const bool saved_prefetch = ENABLE_DRIVER_PREFETCH.load();
+    auto restore = folly::makeGuard(
+        [saved_prefetch] { ENABLE_DRIVER_PREFETCH = saved_prefetch; });
+    for (const bool prefetch : {false, true}) {
+        SCOPED_TRACE(prefetch);
+        ENABLE_DRIVER_PREFETCH = prefetch;
+        const int64_t segment_id = prefetch ? 3409 : 3407;
+        auto counted = MakeColdEventStats(field, segment_id);
+        auto segment =
+            segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
+        auto* sealed =
+            dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        sealed->SetJsonStatsForTesting(field, counted.slot);
+        ASSERT_EQ(counted.translator->LoadCount(), 0);
+        auto matches = query::ExecuteQueryExpr(plan, sealed, 3, MAX_TIMESTAMP);
+        EXPECT_EQ(counted.translator->LoadCount(), 1);
+        ASSERT_EQ(matches.size(), 3);
+        EXPECT_FALSE(matches[0]);
+        EXPECT_FALSE(matches[1]);
+        EXPECT_TRUE(matches[2]);
+    }
+}
+
+TEST(JsonStatsLazyInitializationTest, FilterEvaluatesWhileProjectionIsLoading) {
+    constexpr int64_t segment_id = 3408;
+    auto schema = std::make_shared<Schema>();
+    const auto field = schema->AddDebugField("json", DataType::JSON);
+    auto segment =
+        segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field,
+                                   MakeColdEventStats(field, segment_id).slot);
+    auto stats = sealed->GetJsonStats(nullptr, field);
+    const auto kind = stats->GetShreddingField("/kind", JSONType::STRING);
+    auto& column =
+        JsonStatsProjectionTestAccessor::ShreddingColumn(*stats, kind);
+    std::promise<void> release;
+    auto gated = std::make_shared<GatedPrefetchColumn>(
+        column, release.get_future().share());
+    column = gated;
+
+    // No row has operation "delete", so this AND can finish while /kind is cold.
+    auto filter = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::And,
+        EventStringEquals(field, {"commit", "operation"}, "delete"),
+        EventStringEquals(field, {"kind"}, "commit"));
+    auto plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, filter);
+    auto query = std::make_shared<exec::QueryContext>(
+        "cold-sibling", sealed, 3, MAX_TIMESTAMP);
+    query->set_read_snapshot(sealed->CaptureReadSnapshot());
+    auto task =
+        exec::Task::Create("cold-sibling", plan::PlanFragment(plan), 0, query);
+    exec::DriverContext driver(task, 0, 0, 0, 0);
+    exec::PhyFilterBitsNode node(0, &driver, plan);
+    auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(2);
+    node.PrefetchAsync(workers);
+    EXPECT_EQ(gated->started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    auto output =
+        std::async(std::launch::async, [&] { return node.GetOutput(); });
+    const auto before_release = output.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    auto rows = output.get();
+    node.WaitPrefetch();
+
+    ASSERT_EQ(before_release, std::future_status::ready);
+    ASSERT_NE(rows, nullptr);
+    auto excluded = std::dynamic_pointer_cast<ColumnVector>(rows->child(0));
+    ASSERT_NE(excluded, nullptr);
+    ASSERT_EQ(excluded->size(), 3);
+    EXPECT_TRUE(TargetBitmapView(excluded->GetRawData(), 3).all());
+    EXPECT_TRUE(TargetBitmapView(excluded->GetValidRawData(), 3).all());
+    EXPECT_TRUE(JsonStatsProjectionTestAccessor::FirstCellLoaded(*stats, kind));
+}
+
 TEST(JsonContainsByStatsTest, BasicContainsAnyOnArray) {
     auto schema = std::make_shared<Schema>();
     auto json_fid = schema->AddDebugField("json", DataType::JSON);
@@ -1027,6 +1420,89 @@ TEST(JsonStatsAsyncLoadTest, UsesFullColumnGroupProjectionWithWarmup) {
     AssertJsonStatsProjectionMode("sync",
                                   /*id_offset=*/4,
                                   /*expect_multi_field_group=*/true);
+}
+
+TEST(JsonStatsUnaryRangeTest, PreservesObjectKeysAndArrayOffsets) {
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    auto segment = segcore::CreateSealedSegment(schema);
+    const std::vector<std::string> rows = {
+        R"({"1b":1,"2024-01-01":1,"outer":{"1b":1},"a/b":1,"a~b":1,"1/b":1,"outer/":{"~1b":1},"0":1,"arr":[1,2],"objects":[{"1b":1}]})",
+        R"({"1b":2,"2024-01-01":2,"outer":{"1b":2},"a/b":2,"a~b":2,"1/b":2,"outer/":{"~1b":2},"0":2,"arr":[2,1],"objects":[{"1b":2}]})",
+        R"({})",
+    };
+    auto stats = BuildAndLoadJsonKeyStats(rows,
+                                          json_fid,
+                                          TestLocalPath,
+                                          1190,
+                                          2190,
+                                          3190,
+                                          json_fid.get(),
+                                          5190,
+                                          1);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(json_fid,
+                                   MakeTestJsonStatsSlot(std::move(stats)));
+    auto field = milvus::test::expr_index::JsonField(rows);
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    segment->LoadFieldData(
+        PrepareSingleFieldInsertBinlog(0, 0, 0, json_fid.get(), {field}, cm));
+
+    const std::vector<std::pair<std::vector<std::string>, bool>> paths = {
+        {{"1b"}, true},
+        {{"2024-01-01"}, true},
+        {{"outer", "1b"}, true},
+        {{"a/b"}, true},
+        {{"a~b"}, true},
+        {{"1/b"}, true},
+        {{"outer/", "~1b"}, true},
+        {{"0"}, false},
+        {{"arr", "0"}, false},
+        {{"objects", "0", "1b"}, false},
+        {{"2missing"}, true},
+    };
+    proto::plan::GenericValue one;
+    one.set_int64_val(1);
+    for (const auto& [path, uses_stats] : paths) {
+        SCOPED_TRACE(milvus::Json::pointer(path));
+        for (auto op : {proto::plan::OpType::Equal,
+                        proto::plan::OpType::NotEqual,
+                        proto::plan::OpType::GreaterThan,
+                        proto::plan::OpType::LessEqual}) {
+            SCOPED_TRACE(static_cast<int>(op));
+            auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(json_fid, DataType::JSON, path),
+                op,
+                one,
+                std::vector<proto::plan::GenericValue>{});
+            exec::PhyUnaryRangeFilterExpr phy({},
+                                              expression,
+                                              "pointer-probe",
+                                              nullptr,
+                                              segment.get(),
+                                              rows.size(),
+                                              rows.size(),
+                                              0);
+            phy.EnsureExecPathDetermined();
+            EXPECT_EQ(phy.GetExecPath(),
+                      uses_stats ? exec::ExprExecPath::JsonStats
+                                 : exec::ExprExecPath::RawData);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expression);
+            auto result = query::ExecuteQueryExpr(
+                plan, segment.get(), rows.size(), MAX_TIMESTAMP);
+            ASSERT_EQ(result.size(), rows.size());
+            const bool missing = path[0] == "2missing";
+            const bool matches_one = op == proto::plan::OpType::Equal ||
+                                     op == proto::plan::OpType::LessEqual;
+            EXPECT_EQ(result[0], !missing && matches_one);
+            EXPECT_EQ(result[1], !missing && !matches_one);
+            EXPECT_FALSE(result[2]);
+        }
+    }
 }
 
 TEST(JsonStatsUnaryRangeTest, NotEqualKeepsJsonPathUnknownsAndMasksFieldNull) {
@@ -1845,74 +2321,6 @@ TEST(JsonStatsExecPathTest, PathIndexWinsOverJsonStats) {
         {}, string_expr, "string-probe", nullptr, segment.get(), N, N, 0);
     string_phy.EnsureExecPathDetermined();
     EXPECT_EQ(string_phy.GetExecPath(), exec::ExprExecPath::JsonStats);
-}
-
-// Every usable JSON index outranks the shredded scan, the flat one included:
-// JSON stats are the fallback for the paths no index serves.
-TEST(JsonStatsExecPathTest, FlatIndexWinsOverJsonStats) {
-    auto schema = std::make_shared<Schema>();
-    auto json_fid = schema->AddDebugField("json", DataType::JSON);
-    auto segment = segcore::CreateSealedSegment(schema);
-
-    const int N = 500;
-    std::vector<std::string> json_raw_data;
-    json_raw_data.reserve(N);
-    for (int i = 0; i < N; ++i) {
-        json_raw_data.emplace_back(fmt::format(R"({{"a": {}}})", i % 5));
-    }
-    auto stats = BuildAndLoadJsonKeyStats(json_raw_data,
-                                          json_fid,
-                                          TestLocalPath,
-                                          /*collection_id=*/1302,
-                                          /*partition_id=*/2302,
-                                          /*segment_id=*/3302,
-                                          json_fid.get(),
-                                          /*build_id=*/5302,
-                                          /*version_id=*/1);
-    auto* sealed =
-        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
-    ASSERT_NE(sealed, nullptr);
-    sealed->SetJsonStatsForTesting(json_fid,
-                                   MakeTestJsonStatsSlot(std::move(stats)));
-
-    auto json_field = milvus::test::expr_index::JsonField(json_raw_data);
-    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
-                  .GetRemoteChunkManager();
-    auto load_info = PrepareSingleFieldInsertBinlog(
-        0, 0, 0, json_fid.get(), {json_field}, cm);
-    segment->LoadFieldData(load_info);
-    milvus::test::expr_index::InstallIndex(
-        *segment,
-        json_fid,
-        DataType::JSON,
-        milvus::test::expr_index::BuildIndex(
-            json_fid,
-            DataType::JSON,
-            index::INVERTED_INDEX_TYPE,
-            {json_field},
-            {{JSON_PATH, ""}, {JSON_CAST_TYPE, "JSON"}}));
-
-    proto::plan::GenericValue three;
-    three.set_int64_val(3);
-    auto unary_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
-        expr::ColumnInfo(
-            json_fid, DataType::JSON, std::vector<std::string>{"a"}),
-        proto::plan::OpType::Equal,
-        three,
-        std::vector<proto::plan::GenericValue>{});
-    exec::PhyUnaryRangeFilterExpr phy(
-        {}, unary_expr, "unary-probe", nullptr, segment.get(), N, N, 0);
-    phy.EnsureExecPathDetermined();
-    EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::ScalarIndex);
-
-    auto plan =
-        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, unary_expr);
-    auto result =
-        query::ExecuteQueryExpr(plan, segment.get(), N, MAX_TIMESTAMP);
-    ASSERT_EQ(result.size(), N);
-    for (int i = 0; i < N; ++i) {
-        EXPECT_EQ(bool(result[i]), i % 5 == 3) << i;
-    }
 }
 
 // An NGRAM index on the path is a JSON index too, but it has no predicate

@@ -73,8 +73,7 @@ RawExprCacheAdapter::EnsureLookup() {
     std::call_once(lookup_once_, [this]() {
         state_.lookup_state = LookupState::Ineligible;
         try {
-            if (!ExprResCacheManager::IsEnabled() ||
-                !input_->SupportsRawExprCache() || !input_->IsCacheable() ||
+            if (!ExprResCacheManager::IsEnabled() || !input_->IsCacheable() ||
                 !input_->HasExprCacheIdentity() ||
                 input_->GetActiveCount() <= 0) {
                 return;
@@ -82,9 +81,11 @@ RawExprCacheAdapter::EnsureLookup() {
 
             const auto* segment = input_->GetSegment();
             auto& manager = ExprResCacheManager::Instance();
+            // Path selection publishes the reader inspected by SupportsRawExprCache().
             if (segment == nullptr ||
                 !manager.CanCacheSegment(segment->type()) ||
-                input_->GetExecPath() != ExprExecPath::RawData) {
+                input_->GetExecPath() != ExprExecPath::RawData ||
+                !input_->SupportsRawExprCache()) {
                 return;
             }
 
@@ -506,6 +507,11 @@ RawExprCacheAdapter::WaitPrefetch() {
     if (state_.lookup_state != LookupState::Hit) {
         input_->WaitPrefetch();
     }
+}
+
+double
+RawExprCacheAdapter::PrefetchWaitMicros() const {
+    return Expr::PrefetchWaitMicros() + input_->PrefetchWaitMicros();
 }
 
 void

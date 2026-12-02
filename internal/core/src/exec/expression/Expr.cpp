@@ -52,10 +52,93 @@
 #include "pb/plan.pb.h"
 #include "prometheus/histogram.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
+
+void
+Expr::WaitForPrefetches(const std::vector<ExprPtr>& exprs) {
+    std::exception_ptr first_error;
+    for (const auto& expr : exprs) {
+        try {
+            expr->WaitPrefetch();
+        } catch (...) {
+            // Other workers still borrow the request's OpContext.
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
+double
+Expr::PrefetchWaitMicros() const {
+    double total = prefetch_wait_us_;
+    for (const auto& input : inputs_) {
+        total += input->PrefetchWaitMicros();
+    }
+    return total;
+}
+
+void
+SegmentExpr::PrefetchJsonStats(OpContext* ctx) {
+    if (active_count_ == 0 || has_offset_input_ ||
+        segment_->type() != SegmentType::Sealed) {
+        return;
+    }
+    // Empty IN/CONTAINS has no typed value. EXISTS accepts any cast type.
+    if (value_type_ == DataType::NONE && !allow_any_json_cast_type_) {
+        return;
+    }
+    prefetched_json_stats_cache_ = LookupCachedIndexBitmaps();
+    if (prefetched_json_stats_cache_.result) {
+        return;
+    }
+    try {
+        auto stats = segment_->GetJsonStats(ctx, field_id_);
+        if (stats) {
+            PrefetchJsonStatsPath(
+                ctx, *stats, index::JsonPointer(nested_path_));
+        }
+    } catch (const std::exception& e) {
+        // This is speculative: a preceding predicate may short-circuit.
+        // The demand reader retries and reports its own error if used.
+        LOG_DEBUG("JSON stats prefetch for field {} failed: {}",
+                  field_id_.get(),
+                  e.what());
+    }
+}
+
+void
+SegmentExpr::PrefetchJsonStatsPath(OpContext* ctx,
+                                   index::JsonKeyStats& stats,
+                                   const std::string& pointer) const {
+    using index::JSONType;
+    switch (is_json_contains_ ? DataType::ARRAY : value_type_) {
+        case DataType::BOOL:
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::BOOL});
+            break;
+        case DataType::INT64:
+        case DataType::DOUBLE:
+            stats.PrefetchTypedColumns(
+                ctx, pointer, {JSONType::INT64, JSONType::DOUBLE});
+            break;
+        case DataType::VARCHAR:
+        case DataType::STRING:
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::STRING});
+            break;
+        case DataType::ARRAY:
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::ARRAY});
+            break;
+        default:
+            break;
+    }
+}
 
 SegmentExpr::~SegmentExpr() {
     // record accumulated json filter latencies as segment-level metrics.

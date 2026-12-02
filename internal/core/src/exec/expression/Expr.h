@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -538,9 +539,7 @@ class Expr : public std::enable_shared_from_this<Expr> {
 
     virtual void
     WaitPrefetch() {
-        for (const auto& input : inputs_) {
-            input->WaitPrefetch();
-        }
+        WaitForPrefetches(inputs_);
     }
 
     virtual void
@@ -557,14 +556,11 @@ class Expr : public std::enable_shared_from_this<Expr> {
         }
     }
 
+    static void
+    WaitForPrefetches(const std::vector<std::shared_ptr<Expr>>& exprs);
+
     virtual double
-    PrefetchWaitMicros() const {
-        double total = prefetch_wait_us_;
-        for (const auto& input : inputs_) {
-            total += input->PrefetchWaitMicros();
-        }
-        return total;
-    }
+    PrefetchWaitMicros() const;
 
     // Bind the request-scoped sealed read snapshot to this expression.
     // Called right after construction by the expression compiler; the pointer
@@ -1250,15 +1246,12 @@ class SegmentExpr : public Expr {
             segment_, snapshot_, std::move(signature));
     }
 
-    // Try to load the full bitset from ExprResCache.
-    // Returns true if cache hit (cached_index_chunk_res_ populated).
-    // Call at the top of ByStats / ByIndex methods to skip computation.
-    bool
-    TryCacheGet() {
+    ExprCacheHelper::CachedBitmaps
+    LookupCachedIndexBitmaps() const {
         if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
-            return false;
+            return {};
         }
-        bool cache_hit = false;
+        ExprCacheHelper::CachedBitmaps cached;
         RunExprCacheBestEffort([&]() {
             auto& manager = ExprResCacheManager::Instance();
             if (!manager.CanCacheSegment(segment_->type())) {
@@ -1268,16 +1261,30 @@ class SegmentExpr : public Expr {
             ExprResCacheManager::Value got;
             got.active_count = active_count_;
             if (manager.Get(key, got)) {
-                cached_index_chunk_res_ = got.result;
-                cached_index_chunk_valid_res_ = got.valid_result;
-                cached_index_chunk_id_ = 0;
-                cache_hit = true;
+                cached = {std::move(got.result), std::move(got.valid_result)};
             }
         });
-        if (cache_hit) {
-            MarkFeature(feature_recorder_, FeatureBit::ExprCacheHit);
+        return cached;
+    }
+
+    // Install the full cached bitmap pair on demand in ByStats / ByIndex.
+    bool
+    TryCacheGet() {
+        return TryUseCachedIndexBitmaps(
+                   std::move(prefetched_json_stats_cache_)) ||
+               TryUseCachedIndexBitmaps(LookupCachedIndexBitmaps());
+    }
+
+    bool
+    TryUseCachedIndexBitmaps(ExprCacheHelper::CachedBitmaps cached) {
+        if (!cached.result) {
+            return false;
         }
-        return cache_hit;
+        cached_index_chunk_res_ = std::move(cached.result);
+        cached_index_chunk_valid_res_ = std::move(cached.valid);
+        cached_index_chunk_id_ = 0;
+        MarkFeature(feature_recorder_, FeatureBit::ExprCacheHit);
+        return true;
     }
 
     // Put the current cached_index_chunk_res_ into ExprResCache.
@@ -3299,29 +3306,11 @@ class SegmentExpr : public Expr {
         return processed_size;
     }
 
-    enum class IndexValidityMode {
-        Default,
-        JsonExactPath,
-    };
-
     // ProcessIndexChunks: execute index query and batch results
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(
-            func, false, IndexValidityMode::Default, nullptr, values...);
-    }
-
-    // Execute an index query once for the whole segment and gather only the
-    // requested rows. JSON path readers also return a full bitmap in their
-    // declared coordinate domain.
-    template <typename T, typename FUNC, typename... ValTypes>
-    VectorPtr
-    ProcessIndexChunksAndGatherByOffsets(FUNC func,
-                                         const OffsetVector& offsets,
-                                         const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(
-            func, false, IndexValidityMode::Default, &offsets, values...);
+        return ProcessIndexChunksImpl<T>(func, false, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -3329,11 +3318,8 @@ class SegmentExpr : public Expr {
     //   (used when func already handles element-to-row conversion internally)
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
-    ProcessIndexChunksWithRowLevel(FUNC func,
-                                   IndexValidityMode validity_mode,
-                                   const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(
-            func, true, validity_mode, nullptr, values...);
+    ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
+        return ProcessIndexChunksImpl<T>(func, true, values...);
     }
 
     TargetBitmap
@@ -3385,8 +3371,6 @@ class SegmentExpr : public Expr {
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
                            bool func_returns_row_level,
-                           IndexValidityMode validity_mode,
-                           const OffsetVector* offsets,
                            const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
@@ -3395,9 +3379,6 @@ class SegmentExpr : public Expr {
 
         // Cache index result (execute only once)
         if (cached_index_chunk_id_ != 0) {
-            const auto json_pointer = field_type_ == DataType::JSON
-                                          ? milvus::Json::pointer(nested_path_)
-                                          : std::string();
             cached_is_nested_index_ = selected_element_level_result_;
 
             auto cached = ExprCacheHelper::GetOrCompute(
@@ -3409,77 +3390,7 @@ class SegmentExpr : public Expr {
                     TargetBitmap res = func(predicate, values...);
 
                     TargetBitmap valid_res;
-                    const bool multi_path_json =
-                        json_reader_ != nullptr &&
-                        selected_index_entry_.has_value() &&
-                        selected_index_entry_->caps.json_paths &&
-                        selected_index_entry_->value_type == DataType::JSON;
-                    if (multi_path_json) {
-                        const bool exact_path =
-                            validity_mode == IndexValidityMode::JsonExactPath;
-                        auto family = static_cast<unsigned int>(DataType::JSON);
-                        if (!exact_path) {
-                            if constexpr (std::is_same_v<T, bool>) {
-                                family =
-                                    static_cast<unsigned int>(DataType::BOOL);
-                            } else if constexpr (std::is_integral_v<T> ||
-                                                 std::is_floating_point_v<T>) {
-                                family =
-                                    static_cast<unsigned int>(DataType::DOUBLE);
-                            } else if constexpr (std::is_same_v<T,
-                                                                std::string> ||
-                                                 std::is_same_v<
-                                                     T,
-                                                     std::string_view>) {
-                                family = static_cast<unsigned int>(
-                                    DataType::VARCHAR);
-                            }
-                        }
-                        const auto signature = [&]() {
-                            return fmt::format(
-                                "json-flat-validity:field={}:path-length={}:"
-                                "path={}:family={}",
-                                field_id_.get(),
-                                json_pointer.size(),
-                                json_pointer,
-                                family);
-                        };
-                        const auto compute_validity = [&]() {
-                            if (!exact_path) {
-                                return null_reader_->IsNotNull();
-                            }
-                            // EXISTS includes descendants of an object path.
-                            // CONTAINS needs values at this exact path, of any
-                            // primitive family, independent of its literals.
-                            TargetBitmap validity(active_count_, false);
-                            for (const auto* cast :
-                                 {"BOOL", "DOUBLE", "VARCHAR"}) {
-                                auto resolved = json_reader_->Resolve(
-                                    json_pointer,
-                                    JsonCastType::FromString(cast));
-                                const auto* nulls =
-                                    dynamic_cast<const index::INullReader*>(
-                                        resolved.get());
-                                AssertInfo(nulls != nullptr,
-                                           "JSON flat path lacks {} validity",
-                                           cast);
-                                validity |= nulls->IsNotNull();
-                            }
-                            return validity;
-                        };
-                        if (ExprResCacheManager::IsEnabled()) {
-                            auto validity = ExprCacheHelper::GetOrComputeBitmap(
-                                segment_,
-                                snapshot_,
-                                signature,
-                                active_count_,
-                                compute_validity);
-                            valid_res = std::move(*validity);
-                        } else {
-                            valid_res = compute_validity();
-                        }
-                    } else if (cached_is_nested_index_ &&
-                               func_returns_row_level) {
+                    if (cached_is_nested_index_ && func_returns_row_level) {
                         valid_res = GetFieldRowValidity(active_count_);
                     } else {
                         AssertInfo(
@@ -3500,19 +3411,6 @@ class SegmentExpr : public Expr {
         const bool need_element_slicing =
             cached_is_nested_index_ && !func_returns_row_level;
 
-        if (offsets != nullptr) {
-            AssertInfo(!need_element_slicing,
-                       "cannot gather row offsets from an element-level "
-                       "index result");
-            AssertInfo(cached_index_chunk_res_->size() ==
-                           static_cast<size_t>(active_count_),
-                       "index result size {} does not match row count {}",
-                       cached_index_chunk_res_->size(),
-                       active_count_);
-            return GatherCachedResultByOffsets(*cached_index_chunk_res_,
-                                               *cached_index_chunk_valid_res_,
-                                               *offsets);
-        }
         return SliceCachedIndexResult(need_element_slicing);
     }
 
@@ -3818,9 +3716,6 @@ class SegmentExpr : public Expr {
             case DataType::TEXT:
                 cast = "VARCHAR";
                 break;
-            case DataType::JSON:
-                cast = "JSON";
-                break;
             default:
                 return std::nullopt;
         }
@@ -3993,11 +3888,6 @@ class SegmentExpr : public Expr {
                     exec_path_ = ExprExecPath::RawData;
                     return false;
                 }
-                // By design, JsonFlat indexes array elements at the same path
-                // as scalar values, so scalar predicates may match array
-                // elements (e.g. a == 1 matches {"a": [1, 2]}). Preserve this
-                // index behavior rather than forcing raw JSON evaluation to
-                // distinguish scalar and array shapes.
                 selected_json_view_ =
                     json_reader_->Resolve(req.json_path, *cast);
                 if (!selected_json_view_) {
@@ -4018,6 +3908,11 @@ class SegmentExpr : public Expr {
             index_path_detail::NeedsCandidateRefine(req.reader, reader_caps);
         selected_element_level_result_ =
             selected_reader_->CoordDomain() == index::Domain::Element;
+        if (req.require_nested && !selected_element_level_result_) {
+            ClearSelectedIndex();
+            exec_path_ = ExprExecPath::RawData;
+            return false;
+        }
         if (needs_refine && !req.accepts_candidates) {
             ClearSelectedIndex();
             exec_path_ = ExprExecPath::RawData;
@@ -4120,17 +4015,8 @@ class SegmentExpr : public Expr {
             .json_array_cast = is_json_contains_,
             .accepts_candidates = true,
             .has_offset_input = has_offset_input_,
+            .require_nested = IsElementLevelExpression(),
         };
-    }
-
-    bool
-    SelectedJsonIndexIsFlat() const {
-        // Typed projections also route paths, but retain their scalar value
-        // type. Only a field-level JSON reader exposes JsonFlat's numeric
-        // predicates for both int64 and double.
-        return field_type_ == DataType::JSON &&
-               selected_index_entry_.has_value() &&
-               index_path_detail::IsFlatJsonIndex(*selected_index_entry_);
     }
 
     static bool
@@ -4277,7 +4163,7 @@ class SegmentExpr : public Expr {
             if (!lock.try_lock()) {
                 const auto start = std::chrono::steady_clock::now();
                 lock.lock();
-                if (!speculative) {
+                if (!speculative && path_resolution_was_speculative_) {
                     prefetch_wait_us_ +=
                         std::chrono::duration<double, std::micro>(
                             std::chrono::steady_clock::now() - start)
@@ -4286,6 +4172,7 @@ class SegmentExpr : public Expr {
             }
             if (!exec_path_ready_.load(std::memory_order_relaxed)) {
                 auto* self = const_cast<SegmentExpr*>(this);
+                path_resolution_was_speculative_ = speculative != nullptr;
                 self->path_resolution_ctx_ =
                     speculative ? speculative : op_ctx_;
                 auto clear_context = folly::makeGuard(
@@ -4385,13 +4272,7 @@ class SegmentExpr : public Expr {
             if (field_type_ != DataType::JSON) {
                 return true;
             }
-            if (registration.json_cast_type.data_type() ==
-                    JsonCastType::DataType::JSON &&
-                index_path_detail::IsPathPrefix(registration.json_path, path)) {
-                return true;
-            }
-            if (!registration.json_path.empty() &&
-                registration.json_path == path) {
+            if (registration.json_path == path) {
                 return true;
             }
         }
@@ -4400,19 +4281,15 @@ class SegmentExpr : public Expr {
 
     // The family of the selected scalar index, from the segment's index
     // metadata rather than anything the user wrote. The family is the
-    // canonical registry key (index/Families.h): a JSON flat index is an
-    // INVERTED index underneath but registers as its own family, and the
-    // HYBRID selector has none, having resolved to bitmap or inverted at
-    // load.
+    // canonical registry key (index/Families.h). The HYBRID selector has
+    // resolved to a concrete family at load.
     void
     RecordScalarIndexFamily(FeatureRecorder* recorder) const {
         if (!selected_index_entry_.has_value()) {
             return;
         }
         const auto& family = selected_index_entry_->family;
-        if (family == index::families::kJsonFlat) {
-            recorder->Mark(FeatureBit::ScalarIndexJsonFlat);
-        } else if (family == index::families::kBitmap) {
+        if (family == index::families::kBitmap) {
             recorder->Mark(FeatureBit::ScalarIndexBitmap);
         } else if (family == index::families::kSort) {
             recorder->Mark(FeatureBit::ScalarIndexStlSort);
@@ -4526,7 +4403,8 @@ class SegmentExpr : public Expr {
     virtual bool
     MayBenefitFromPrefetch() const {
         return active_count_ > 0 &&
-               segment_->MayBenefitFromPrefetch(field_id_, false);
+               ((SupportsJsonStatsExecPath() && CanUseJsonStatsAtInit()) ||
+                segment_->MayBenefitFromPrefetch(field_id_, false));
     }
 
     void
@@ -4565,6 +4443,10 @@ class SegmentExpr : public Expr {
         if (ctx->cancellation_token.isCancellationRequested()) {
             return;
         }
+        if (exec_path_ == ExprExecPath::JsonStats) {
+            PrefetchJsonStats(ctx);
+            return;
+        }
         if (exec_path_ != ExprExecPath::RawData &&
             selected_reader_ != nullptr) {
             selected_reader_->Prefetch(ctx);
@@ -4586,6 +4468,14 @@ class SegmentExpr : public Expr {
             }
         }
     }
+
+    void
+    PrefetchJsonStats(OpContext* ctx);
+
+    virtual void
+    PrefetchJsonStatsPath(OpContext* ctx,
+                          index::JsonKeyStats& stats,
+                          const std::string& pointer) const;
 
     bool
     ShouldPrefetchRawDataEagerly() {
@@ -4729,6 +4619,8 @@ class SegmentExpr : public Expr {
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
     mutable std::mutex determine_exec_path_mutex_;
+    // Protected by determine_exec_path_mutex_.
+    mutable bool path_resolution_was_speculative_{false};
     OpContext* path_resolution_ctx_{
         nullptr};  // Borrowed while selecting a path under the mutex.
     mutable std::atomic<bool> exec_path_ready_{false};
@@ -4807,6 +4699,8 @@ class SegmentExpr : public Expr {
     bool cached_index_all_valid_{false};
 
     // Legacy cache fields — TODO: remove after all subclasses migrated to cached_result_.
+    // A speculative hit is installed by Eval only after joining prefetch.
+    ExprCacheHelper::CachedBitmaps prefetched_json_stats_cache_;
     int64_t cached_index_chunk_id_{-1};
     std::shared_ptr<TargetBitmap> cached_index_chunk_res_{nullptr};
     std::shared_ptr<TargetBitmap> cached_index_chunk_valid_res_{nullptr};
@@ -5056,9 +4950,7 @@ class ExprSet {
 
     void
     WaitPrefetch() {
-        for (const auto& expr : exprs_) {
-            expr->WaitPrefetch();
-        }
+        Expr::WaitForPrefetches(exprs_);
     }
 
  private:

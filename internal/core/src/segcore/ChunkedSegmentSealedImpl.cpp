@@ -1293,6 +1293,40 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
         return;
     }
 
+    if (info.skipped) {
+        LOG_INFO(
+            "skip incompatible legacy nested scalar index, fieldID:{}, "
+            "segmentID:{}",
+            info.field_id,
+            id_);
+        if (is_replace) {
+            std::unique_lock lck(mutex_);
+            if (target_runtime == nullptr) {
+                owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
+                target_runtime = owned_runtime.get();
+            }
+            for (auto& retired : erase_index_entries(
+                     target_runtime->indexes,
+                     field_id,
+                     [](const IndexRegistration& entry) {
+                         return !is_vector_registration(entry) &&
+                                !is_text_registration(entry);
+                     })) {
+                retire_indexing(std::move(retired));
+            }
+            lck.unlock();
+            if (staged_state != nullptr) {
+                DropIndexFromState(*staged_state, field_id);
+            } else if (owned_runtime != nullptr) {
+                auto published_runtime =
+                    ToConstRuntimeState(std::move(owned_runtime));
+                PublishIndexDroppedLocked(field_id, published_runtime, nullptr);
+                cancel_retired_indexings();
+            }
+        }
+        return;
+    }
+
     const auto& visible_state =
         staged_state != nullptr ? *staged_state : *snapshot;
     bool has_index =
@@ -7254,7 +7288,7 @@ ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
-    // JSON indexes (JsonFlatIndex + JSON-cast) remain distinct from the
+    // Typed JSON-path indexes remain distinct from the
     // scalar/vector/binlog readiness bitsets, but their ownership now follows
     // the published runtime snapshot.
     auto runtime = CaptureRuntimeResourceState();
@@ -9745,6 +9779,7 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
     const SealedFieldLayoutPtr& schema_snapshot,
     bool eager_load,
     const std::string& aggregated_warmup_policy,
+    bool use_mmap,
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer) {
@@ -9788,13 +9823,26 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
                              /*is_vector=*/false,
                              /*is_index=*/false,
                              /*in_load_list=*/eager_load);
+    VortexColumnGroup::Options vortex_options;
+    if (use_mmap) {
+        auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
+        vortex_options.sparse_file_backing = SparseVortexFileBacking::Mmap;
+        vortex_options.mmap_populate = mmap_config.GetMmapPopulate();
+        vortex_options.mmap_dir_path =
+            milvus::storage::LocalChunkManagerSingleton::GetInstance()
+                .GetChunkManager()
+                ->GetRootPath();
+        vortex_options.segment_id = get_segment_id();
+        vortex_options.column_group_index = index;
+    }
     auto vortex_column_group =
         std::make_shared<VortexColumnGroup>(vortex_files,
                                             properties,
                                             column_group->columns,
                                             milvus_field_ids.size(),
                                             group_cache_warmup_policy,
-                                            op_ctx);
+                                            op_ctx,
+                                            std::move(vortex_options));
 
     const auto expected_num_rows = segment_load_info.GetNumOfRows();
     if (vortex_column_group->num_rows() != expected_num_rows) {
@@ -9838,7 +9886,7 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
                                column,
                                expected_num_rows,
                                field_meta.get_data_type(),
-                               false,
+                               use_mmap,
                                true,
                                segment_load_info,
                                schema_snapshot,
@@ -9903,6 +9951,12 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
         mmap_enabled = mmap_enabled || field_mmap_enabled;
     }
 
+    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const bool global_use_mmap = is_vector
+                                     ? mmap_config.GetVectorFieldEnableMmap()
+                                     : mmap_config.GetScalarFieldEnableMmap();
+    const bool use_mmap = has_mmap_setting ? mmap_enabled : global_use_mmap;
+
     if (use_vortex) {
         LoadVortexColumnGroup(column_group,
                               properties,
@@ -9913,20 +9967,14 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                               schema_snapshot,
                               eager_load,
                               aggregated_warmup_policy,
+                              use_mmap,
                               op_ctx,
                               is_replace,
                               committer);
         return;
     }
 
-    const auto& mmap_config =
-        storage::MmapManager::GetInstance().GetMmapConfig();
     const auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-    const bool global_use_mmap = is_vector
-                                     ? mmap_config.GetVectorFieldEnableMmap()
-                                     : mmap_config.GetScalarFieldEnableMmap();
-    const bool use_mmap = has_mmap_setting ? mmap_enabled : global_use_mmap;
-
     if (lazy_materialization) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);

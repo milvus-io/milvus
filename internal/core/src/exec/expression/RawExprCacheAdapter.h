@@ -88,9 +88,7 @@ class RawExprCacheAdapter final : public Expr {
     }
 
     double
-    PrefetchWaitMicros() const override {
-        return prefetch_wait_us_ + input_->PrefetchWaitMicros();
-    }
+    PrefetchWaitMicros() const override;
 
     const std::shared_ptr<SegmentExpr>&
     wrapped_expr() const {
