@@ -59,10 +59,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -4426,187 +4424,57 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		}
 	})
 
-	t.Run("v3_prepared_revision_inventory", func(t *testing.T) {
+	t.Run("v3_prepared_revision_does_not_read_manifests", func(t *testing.T) {
 		ctx := t.Context()
 		mt, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
-		cfg := newAdoptionTestStorage(t, mt)
-		const good, missing, mismatch, empty, legacy, wrongType, sharedBuild = 1001, 1002, 1003, 1004, 1005, 1006, 1007
-		candidates := make(map[int64]string)
-		sources := make(map[int64]string)
-		for _, id := range []int64{good, missing, mismatch, empty, legacy, wrongType, sharedBuild} {
-			seed := seedAdoptionTestSegment(t, mt, cfg, id)
-			entry := packed.ManifestIndexInfo{
-				ColumnName: "100", FieldID: 100, IndexID: 10, IndexName: "scalar", IndexType: "INVERTED",
-				BuildID: id + 1000, IndexVersion: 1, Path: fmt.Sprintf("%d/1", id+1000),
-				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-				IndexFileKeys:         []string{"original"}, NumRows: 10,
-			}
-			source := seed
-			if id != empty {
-				source, err = packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
-				require.NoError(t, err)
-				require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(id, source), meta.UpdateManifestHasIndex(id)))
-			}
-			if id != legacy {
-				require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIndexSummaries(id, []*datapb.SegmentIndexSummary{{
-					IndexId: entry.IndexID, FieldId: entry.FieldID, BuildId: entry.BuildID, IndexVersion: entry.IndexVersion, HasArtifact: id != empty,
-				}})))
-			}
-			switch id {
-			case missing:
-				candidates[id], err = packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{
-					DropIndexes: []packed.DropIndexEntry{{IndexID: entry.IndexID, ExpectedBuildID: entry.BuildID}},
-				})
-			case mismatch:
-				entry.IndexFileKeys = []string{"different-file"}
-				candidates[id], err = packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
-			case wrongType, sharedBuild:
-				candidates[id] = writeAdoptionTestConflict(t, cfg, source, entry, id == sharedBuild)
-			default:
-				candidates[id] = addAdoptionTestColumn(t, cfg, source)
-			}
-			require.NoError(t, err)
-			sources[id] = source
-		}
+		const summarizedBase = "/seg/1001"
+		const markerOnlyBase = "/seg/1002"
+		summary := &datapb.SegmentIndexSummary{IndexId: 1, FieldId: 2, BuildId: 3, HasArtifact: true}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1001, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(summarizedBase, 1),
+			ManifestHasIndex: true, IndexSummaries: []*datapb.SegmentIndexSummary{summary},
+		})))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1002, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(markerOnlyBase, 1),
+			ManifestHasIndex: true,
+		})))
 
-		var entries []string
-		for id, candidate := range candidates {
-			entries = append(entries, fmt.Sprintf(`"%d":{"version":%d,"sourceVersion":%d,"rowCount":10,"outputPath":"x"}`,
-				id, adoptionVersion(t, candidate), adoptionVersion(t, sources[id])))
-		}
-		resultJSON := fmt.Sprintf(`{"success":true,"collectionId":100,"segments":{%s}}`, strings.Join(entries, ","))
-		s := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
-		mt.ChunkManager.(*mock_storage.MockChunkManager).EXPECT().RootPath().Return(cfg.GetRootPath()).Maybe()
-		request := &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"}
-		resp, err := s.CommitBackfillResult(ctx, request)
+		var reads atomic.Int32
+		defer mockey.Mock(packed.GetManifestIndexInfosAsync).To(
+			func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+		defer mockey.Mock(packed.ReadManifestColumnGroups).To(
+			func(string, *indexpb.StorageConfig) ([]packed.ColumnGroupEntry, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+
+		// One result carries a source fence. The other uses the original unfenced form.
+		const resultJSON = `{"success":true,"collectionId":100,"segments":{
+			"1001":{"sourceVersion":1,"version":2,"outputPath":"x"},
+			"1002":{"version":3,"outputPath":"x"}
+		}}`
+		server := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"})
 		require.NoError(t, err)
+		require.Zero(t, reads.Load())
 		require.NoError(t, merr.Error(resp.GetStatus()))
-		assert.EqualValues(t, 3, resp.GetCommittedSegments())
-		assert.EqualValues(t, 4, resp.GetFailedSegments())
-		for _, status := range resp.GetSegmentStatuses() {
-			id := status.GetSegmentId()
-			if id == missing || id == mismatch || id == wrongType || id == sharedBuild {
-				assert.False(t, status.GetOk(), "segment %d", id)
-				assert.Contains(t, status.GetReason(), "cannot preserve the published index inventory", "segment %d", id)
-				assert.Equal(t, sources[id], mt.GetSegment(ctx, id).GetManifestPath(), "segment %d", id)
-				continue
-			}
-			require.True(t, status.GetOk())
-			require.Equal(t, packed.ManifestPathKey(candidates[id]), packed.ManifestPathKey(mt.GetSegment(ctx, id).GetManifestPath()))
-		}
-
-		// Pre-baked backfill keeps its strict source/version policy on replay.
-		replay, err := s.CommitBackfillResult(ctx, request)
-		require.NoError(t, err)
-		require.Error(t, merr.Error(replay.GetStatus()))
-		require.EqualValues(t, 0, replay.GetCommittedSegments())
-		require.EqualValues(t, 7, replay.GetFailedSegments())
-	})
-
-	t.Run("v3_prepared_revision_defers_failed_reads_to_publication", func(t *testing.T) {
-		ctx := t.Context()
-		mt, _, err := index.NewMemoryMetaWithIndex(t)
-		require.NoError(t, err)
-		cfg := newAdoptionTestStorage(t, mt)
-		const segmentID, indexID, buildID = 1001, 10, 100
-		seed := seedAdoptionTestSegment(t, mt, cfg, segmentID)
-		source, err := packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{
-			Indexes: []packed.ManifestIndexInfo{{
-				ColumnName: "100", FieldID: 100, IndexID: indexID, IndexName: "scalar", IndexType: "INVERTED",
-				BuildID: buildID, IndexVersion: 1, Path: "100/1", IndexFileKeys: []string{"original"},
-				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-			}},
-		})
-		require.NoError(t, err)
-		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateManifest(segmentID, source),
-			meta.UpdateManifestHasIndex(segmentID), meta.UpdateIndexSummaries(segmentID, []*datapb.SegmentIndexSummary{{
-				IndexId: indexID, BuildId: buildID, FieldId: 100, IndexVersion: 1, HasArtifact: true,
-			}})))
-		candidate := addAdoptionTestColumn(t, cfg, source)
-		resultJSON := fmt.Sprintf(`{"success":true,"collectionId":100,"segments":{"1001":{"version":%d,"sourceVersion":%d,"rowCount":10,"outputPath":"x"}}}`,
-			adoptionVersion(t, candidate), adoptionVersion(t, source))
-		s := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
-		mt.ChunkManager.(*mock_storage.MockChunkManager).EXPECT().RootPath().Return(cfg.GetRootPath()).Maybe()
-
-		var failedReadsLeft atomic.Int32
-		var readOriginal func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error)
-		patch := mockey.Mock(packed.GetManifestIndexInfosAsync).Origin(&readOriginal).To(
-			func(ctx context.Context, io *packed.ManifestIOContext, manifest string, config *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-				if packed.SameManifestPath(manifest, candidate) && failedReadsLeft.Add(-1) >= 0 {
-					return nil, merr.WrapErrStorageMsg("injected candidate manifest read failure")
-				}
-				return readOriginal(ctx, io, manifest, config)
-			}).Build()
-		defer patch.UnPatch()
-		request := &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"}
-
-		failedReadsLeft.Store(2)
-		failed, err := s.CommitBackfillResult(ctx, request)
-		require.NoError(t, err)
-		require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrStorage)
-		require.EqualValues(t, 1, failed.GetFailedSegments())
-		require.Len(t, failed.GetSegmentStatuses(), 1)
-		require.Contains(t, failed.GetSegmentStatuses()[0].GetReason(), "read candidate manifest")
-		require.Equal(t, source, mt.GetSegment(ctx, segmentID).GetManifestPath())
-		require.Zero(t, failedReadsLeft.Load())
-
-		failedReadsLeft.Store(1)
-		retried, err := s.CommitBackfillResult(ctx, request)
-		require.NoError(t, err)
-		require.NoError(t, merr.Error(retried.GetStatus()))
-		require.EqualValues(t, 1, retried.GetCommittedSegments())
-		require.Equal(t, packed.ManifestPathKey(candidate), packed.ManifestPathKey(mt.GetSegment(ctx, segmentID).GetManifestPath()))
-		require.EqualValues(t, -1, failedReadsLeft.Load())
-	})
-
-	t.Run("v3_prepared_revision_rechecks_index_publication", func(t *testing.T) {
-		ctx := t.Context()
-		mt, dm, err := index.NewMemoryMetaWithIndex(t)
-		require.NoError(t, err)
-		cfg := newAdoptionTestStorage(t, mt)
-		const segID, buildID, indexID = 1001, 30, 1
-		seedAdoptionTestSegment(t, mt, cfg, segID)
-		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
-			CollectionID: 100, IndexID: indexID, FieldID: 100, IndexName: "scalar",
-			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
-		}))
-		row := &model.SegmentIndex{
-			CollectionID: 100, PartitionID: 1, SegmentID: segID, IndexID: indexID, BuildID: buildID, IndexVersion: 1,
-			IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-		}
-		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, row))
-		task := index.NewIndexBuildTask(row, 1, mt, dm.IndexMeta, nil, nil, nil)
-		const resultJSON = `{"success":true,"collectionId":100,"schemaVersion":1,"segments":{"1001":{"version":3,"rowCount":10,"outputPath":"x"}}}`
-		mt.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
-		s := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
-		mt.ChunkManager.(*mock_storage.MockChunkManager).EXPECT().RootPath().Return(cfg.GetRootPath()).Maybe()
-
-		var published string
-		unpatch := onCollectionRead(func(call int) {
-			if call != 2 {
-				return
-			}
-			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{
-				BuildID: buildID, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"artifact"},
-				SerializedSize: 32, IndexStorePathVersion: row.IndexStorePathVersion,
-			}))
-			published = mt.GetSegment(ctx, segID).GetManifestPath()
-			dropped, err := packed.CommitManifestUpdates(published, cfg, &packed.ManifestUpdates{
-				DropIndexes: []packed.DropIndexEntry{{IndexID: indexID, ExpectedBuildID: buildID}},
-			})
-			require.NoError(t, err)
-			require.EqualValues(t, 3, adoptionVersion(t, dropped))
-		})
-		defer unpatch()
-		resp, err := s.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"})
-		require.NoError(t, err)
-		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
-		require.EqualValues(t, 1, resp.GetFailedSegments())
-		require.Len(t, resp.GetSegmentStatuses(), 1)
-		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "missing summary build 30")
-		require.NotEmpty(t, published)
-		require.Equal(t, published, mt.GetSegment(ctx, segID).GetManifestPath())
+		require.EqualValues(t, 2, resp.GetCommittedSegments())
+		require.Zero(t, resp.GetFailedSegments())
+		summarized := mt.GetSegment(ctx, 1001)
+		require.Equal(t, packed.MarshalManifestPath(summarizedBase, 2), summarized.GetManifestPath())
+		require.True(t, summarized.GetManifestHasIndex())
+		require.Len(t, summarized.GetIndexSummaries(), 1)
+		require.True(t, proto.Equal(summary, summarized.GetIndexSummaries()[0]))
+		markerOnly := mt.GetSegment(ctx, 1002)
+		require.Equal(t, packed.MarshalManifestPath(markerOnlyBase, 3), markerOnly.GetManifestPath())
+		require.True(t, markerOnly.GetManifestHasIndex())
+		require.Empty(t, markerOnly.GetIndexSummaries())
 	})
 
 	// Unhealthy state: reject without reading anything.
@@ -6562,80 +6430,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.Len(t, groups[0].Files, 1)
 		require.Equal(t, cPath, groups[0].Files[0].Path)
 	})
-}
-
-func writeAdoptionTestConflict(t *testing.T, cfg *indexpb.StorageConfig, source string, entry packed.ManifestIndexInfo, sharedBuild bool) string {
-	t.Helper()
-	if sharedBuild {
-		entry.IndexID++
-		entry.IndexName = "foreign"
-	} else {
-		entry.IndexType = "BITMAP"
-	}
-	candidate, err := packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
-	require.NoError(t, err)
-	entries, err := packed.GetManifestIndexInfos(candidate, cfg)
-	require.NoError(t, err)
-	if sharedBuild {
-		require.Len(t, entries, 2)
-		require.Equal(t, entries[0].BuildID, entries[1].BuildID)
-	} else {
-		require.Len(t, entries, 1)
-		require.Equal(t, "BITMAP", entries[0].IndexType)
-	}
-	return candidate
-}
-
-func newAdoptionTestStorage(t *testing.T, mt *meta.Meta) *indexpb.StorageConfig {
-	t.Helper()
-	root := t.TempDir()
-	table := paramtable.Get()
-	require.NoError(t, table.Save(Params.CommonCfg.StorageType.Key, "local"))
-	require.NoError(t, table.Save(Params.LocalStorageCfg.Path.Key, root))
-	t.Cleanup(func() {
-		table.Reset(Params.CommonCfg.StorageType.Key)
-		table.Reset(Params.LocalStorageCfg.Path.Key)
-	})
-	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	return meta.CreateStorageConfig()
-}
-
-func adoptionVersion(t *testing.T, manifest string) int64 {
-	t.Helper()
-	_, version, err := packed.UnmarshalManifestPath(manifest)
-	require.NoError(t, err)
-	return version
-}
-
-func seedAdoptionTestSegment(t *testing.T, mt *meta.Meta, cfg *indexpb.StorageConfig, id int64) string {
-	t.Helper()
-	base := path.Join(cfg.GetRootPath(), "insert_log", "100", "1", strconv.FormatInt(id, 10))
-	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
-		ColumnGroups: []packed.ColumnGroupEntry{{
-			Columns: []string{"100"}, Format: "parquet",
-			Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "100.parquet"), EndIndex: 10}},
-		}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, mt.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: id, CollectionID: 100, PartitionID: 1, State: commonpb.SegmentState_Flushed,
-		StorageVersion: storage.StorageV3, NumOfRows: 10, ManifestPath: manifest,
-	})))
-	return manifest
-}
-
-func addAdoptionTestColumn(t *testing.T, cfg *indexpb.StorageConfig, manifest string) string {
-	t.Helper()
-	base, _, err := packed.UnmarshalManifestPath(manifest)
-	require.NoError(t, err)
-	next, err := packed.CommitManifestUpdates(manifest, cfg, &packed.ManifestUpdates{
-		ColumnGroups: []packed.ColumnGroupEntry{{
-			Columns: []string{"101"}, Format: "parquet",
-			Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "101.parquet"), EndIndex: 10}},
-		}},
-	})
-	require.NoError(t, err)
-	return next
 }
 
 // --- Test BatchUpdateManifest ---

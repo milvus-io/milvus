@@ -115,21 +115,12 @@ for catalog-backed artifacts.
 
 ## Prepared manifest revisions
 
-Prepared Spark backfill results can publish their exact requested forward
-revision when its index entries preserve the current artifact-bearing summaries,
-including build identity, physical index type, engine versions, sizing, layout,
-and files. Both manifests must have a unique entry for each protected BuildID
-because pinned snapshots resolve by BuildID.
-A marker-only segment uses the current manifest's entries as its inventory.
-Artifact-free completions require no entry. The publication lock fences the
-current inventory through validation and the catalog write. Prepared backfill
-keeps the optional source-version check and reports per-segment statuses.
+Prepared Spark backfill results publish their requested forward revision using
+catalog metadata. DataCoord checks a supplied source version under the manifest
+publication lock and reports per-segment statuses. The manifest producer is
+responsible for preserving published index entries and the indexed data.
 The deprecated `BatchUpdateManifest` keeps its existing broadcast and
 pointer-update behavior with the obsolete summary-mode guard removed.
-
-The inventory check covers the published index references. It does not compare
-column data or invalidate indexes. The caller must preserve indexed data when
-it prepares an opaque revision.
 
 ## Cleanup and restore
 

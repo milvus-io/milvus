@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -403,9 +402,11 @@ func (s *Server) classifyBackfillSegments(ctx context.Context, result *BackfillR
 	}
 	sort.Strings(segIDs)
 
-	// Classification can read manifests for delta replay or prepared index
-	// inventory checks. Bound concurrency while preserving deterministic order
-	// in the returned units and statuses. Meta reads (GetSegment) take no lock;
+	// Per-segment classification is dominated by one manifest read from object
+	// storage per V3 delta entry (the replay/conflict pre-check). Run it with
+	// bounded concurrency so a large result does not pay the object-storage
+	// latency serially, while preserving the deterministic per-segment order in
+	// the returned units and statuses. Meta reads (GetSegment) take no lock;
 	// the per-segment body appends nothing to shared slices. errgroup.SetLimit
 	// bounds the live goroutine count, so a result with hundreds of thousands of
 	// segments does not park one goroutine per segment.
@@ -691,27 +692,13 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 		expectedManifest = packed.MarshalManifestPath(basePath, entry.SourceVersion)
 	}
 	manifest := packed.MarshalManifestPath(basePath, entry.Version)
-	// A definitive conflict is a per-segment rejection. If the read fails,
-	// defer the check to the commit so storage errors retain their status.
-	if err := s.meta.CheckManifestAdoption(ctx, segInfo, entry.Version); err != nil {
-		if ctx.Err() != nil {
-			return classifySegmentResult{err: ctx.Err()}
-		}
-		var conflict *meta.ManifestAdoptionConflict
-		if errors.As(err, &conflict) {
-			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{
-				SegmentId: segID, Ok: false, Kind: "v3", Reason: err.Error(),
-			}}
-		}
-	}
 	return classifySegmentResult{unit: &backfillCommitUnit{
 		segmentID: segID,
 		kind:      "v3",
 		commit: meta.SegmentManifestCommit{
-			SegmentID:            segID,
-			StorageConfig:        meta.CreateStorageConfig(),
-			ExpectedManifest:     expectedManifest,
-			VerifyIndexInventory: true,
+			SegmentID:        segID,
+			StorageConfig:    meta.CreateStorageConfig(),
+			ExpectedManifest: expectedManifest,
 			Mutation: meta.ManifestMutation{
 				Type:         meta.ManifestMutationNoop,
 				ManifestPath: manifest,

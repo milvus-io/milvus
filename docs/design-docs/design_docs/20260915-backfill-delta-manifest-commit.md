@@ -229,9 +229,8 @@ CommitBackfillResult
   Both V2 and V3 dispatch use bounded batches of `maxBackfillCommitBatch`
   (512), so a large result cannot hold `segMu` (V2) or the manifest locks (V3)
   for the whole commit. Classification and the single-segment commit path each
-  use bounded concurrency. When a batch publishes prepared versions, DataCoord
-  checks their index inventories serially while holding the batch's manifest
-  locks. Each artifact-bearing segment can require one read per revision.
+  use bounded concurrency. Prepared-version classification and publication use
+  catalog metadata without opening either manifest.
 - **Lock hygiene in the single-segment commit:** the backfill index-removal set
   is re-resolved from current definitions AFTER manifest I/O but BEFORE taking
   `segMu`, and `fieldIndexLock`'s read side is held from that re-resolution
@@ -323,11 +322,9 @@ which cluster commits first.
 
 - V2 column-group results: unchanged behavior, now applied directly.
 - V3 legacy results (`version` present, no `ops`) adopt the requested forward
-  revision if it preserves current published index artifacts. A supplied
-  `sourceVersion` must still match the current revision. DataCoord rechecks
-  the inventory under the manifest publication locks even when the result omits
-  `sourceVersion`. This checks the artifact inventory only. The result producer
-  owns correctness of the indexed data.
+  revision. A supplied `sourceVersion` must still match the current revision.
+  The manifest producer is responsible for preserving published index entries
+  and the indexed data.
 - V3 delta results (`ops` present): new commit path.
 - Wire/proto: **no changes.** The ops travel only inside the result JSON
   (Go-decoded) and never cross a message bus; `BatchUpdateManifestItem` and
