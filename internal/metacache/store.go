@@ -59,8 +59,10 @@ import (
 // model and with other views: clone the schema (typeutil.Clone) before
 // modifying any field in it.
 type CollectionInfo struct {
-	ID     int64
-	Schema *schemapb.CollectionSchema
+	ID int64
+	// SourceCollectionID identifies the owner of the DDL lock for an inherited materialized view.
+	SourceCollectionID int64
+	Schema             *schemapb.CollectionSchema
 	// State is Created or Dropping. A Dropping collection stays visible
 	// until RootCoord removes it.
 	State etcdpb.CollectionState
