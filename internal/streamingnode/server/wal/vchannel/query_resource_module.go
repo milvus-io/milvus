@@ -2,7 +2,6 @@ package vchannel
 
 import (
 	"context"
-	"math"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -45,6 +44,10 @@ func (m *VChannelRecoveryModule) QueryRuntime(key qviews.QueryViewKey) (*queryre
 	return m.queryResources.QueryRuntime(key)
 }
 
+func (m *VChannelRecoveryModule) QueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {
+	return m.queryResources.ReadRuntime(key)
+}
+
 func (m *VChannelRecoveryModule) CloseQueryResources() {
 	if m == nil || m.queryResources == nil {
 		return
@@ -67,6 +70,10 @@ func (m *VChannelRecoveryModule) queryWALViewLocked(meta *viewpb.QueryViewMeta) 
 	if !ok {
 		return walview.VChannelWALView{}, false
 	}
+	schema, err := m.vchannelView.GetSchemaVersion(state.CollectionID, meta.GetSchemaVersion())
+	if err != nil {
+		return walview.VChannelWALView{}, false
+	}
 	if !m.ensureFinalCommitsLocked() {
 		return walview.VChannelWALView{}, false
 	}
@@ -78,10 +85,20 @@ func (m *VChannelRecoveryModule) queryWALViewLocked(meta *viewpb.QueryViewMeta) 
 	}
 	return walview.VChannelWALView{
 		PChannel: m.pchannel, VChannel: m.vchannel, CollectionID: state.CollectionID,
+		CaptureQueryView: func(meta *viewpb.QueryViewMeta, captured func(walview.VChannelWALView)) bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			view, ok := m.queryWALViewLocked(meta)
+			if !ok || view.Schema.GetVersion() != meta.GetSchemaVersion() {
+				return false
+			}
+			captured(view)
+			return true
+		},
 		WithResourceEventLock: func(fn func()) { m.mu.Lock(); defer m.mu.Unlock(); fn() },
 		PrepareQueryView:      m.prepareQueryViewLocked,
 		BaseGrowingTimeTick:   m.queryObservedTimeTick, BaseTransformTimeTick: m.queryObservedTimeTick,
-		LoadInfoVersion: meta.GetLoadInfoVersion(), Schema: state.Schema,
+		LoadInfoVersion: meta.GetLoadInfoVersion(), Schema: schema.GetSchema(), WriteSchema: state.Schema,
 		SegmentSnapshot: snapshot, TransformLogStream: m.queryTransformLogStream,
 		DeleteReplayStartAfterTimeTick: start,
 	}, true
@@ -156,22 +173,17 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 	return minCreateTimeTick - 1
 }
 
-// refreshQueryRetentionLocked pins deletes needed to rebuild every retained
-// segment, including old-view segments already committed to DataCoord.
-func (m *VChannelRecoveryModule) refreshQueryRetentionLocked() {
+// initializeDataViewRetentionLocked restores the origin pin before background GC.
+// Missing legacy metadata stays at zero until Coord supplies a safe frontier.
+func (m *VChannelRecoveryModule) initializeDataViewRetentionLocked() {
 	if m.summaryManager == nil {
 		return
 	}
-	floor := uint64(math.MaxUint64)
-	for _, segment := range m.segments {
-		created := segment.CreateTimeTick()
-		if created == 0 {
-			floor = 0
-			break
-		}
-		floor = min(floor, created-1)
+	var origin uint64
+	if m.vchannelView != nil {
+		origin = m.vchannelView.AssignmentMeta().GetCreateCollectionTimeTick()
 	}
-	m.summaryManager.SetQueryRetention(m.vchannel, floor)
+	m.summaryManager.SetDataViewRetention(m.vchannel, origin)
 }
 
 func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {

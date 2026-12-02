@@ -230,7 +230,9 @@ func (c *FakeCommitter) set(f func(c *FakeCommitter)) {
 type neverScheduler struct{}
 
 // Submit returns a handle whose task never runs.
-func (neverScheduler) Submit(nodescheduler.Task) nodescheduler.TaskHandle { return neverHandle{} }
+func (neverScheduler) Submit(nodescheduler.Task, ...nodescheduler.Option) nodescheduler.TaskHandle {
+	return neverHandle{}
+}
 
 type neverHandle struct{}
 

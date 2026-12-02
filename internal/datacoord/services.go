@@ -34,8 +34,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
+	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -46,7 +53,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
-	"github.com/milvus-io/milvus/internal/util/streamingutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -93,19 +99,15 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 		}, nil
 	}
 
-	var bc broadcaster.BroadcastAPI
-	if streamingutil.IsStreamingServiceEnabled() {
-		var err error
-		bc, err = s.startLocalFlushBroadcast(ctx, req.GetCollectionID())
-		if err != nil {
-			return &datapb.FlushResponse{
-				Status: merr.Status(err),
-			}, nil
-		}
-		defer bc.Close()
+	bc, err := s.ddl.StartLocalFlushBroadcast(ctx, req.GetCollectionID())
+	if err != nil {
+		return &datapb.FlushResponse{
+			Status: merr.Status(err),
+		}, nil
 	}
+	defer bc.Close()
 
-	flushResult, err := s.flushCollection(ctx, req.GetCollectionID(), req.GetSegmentIDs(), bc)
+	flushResult, err := s.flushCollection(ctx, req.GetCollectionID(), bc)
 	if err != nil {
 		return &datapb.FlushResponse{Status: merr.Status(err)}, nil
 	}
@@ -123,7 +125,7 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 }
 
 // broadcastManualFlush waits for L1 and L0 completion on every collection VChannel.
-func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *collectionInfo) error {
+func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo) error {
 	msg := message.NewManualFlushMessageBuilderV2().
 		WithUnreplicable().
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
@@ -134,7 +136,7 @@ func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.Broadc
 	return err
 }
 
-func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, toFlushSegments []UniqueID, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
+func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
 	channelCPs := make(map[string]*msgpb.MsgPosition, 0)
 	coll, err := s.handler.GetCollection(ctx, collectionID)
 	if err != nil {
@@ -150,58 +152,34 @@ func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, toF
 		channelCPs[vchannel] = cp
 	}
 
-	var flushTs uint64
 	timeOfSeal := time.Now()
-	sealedSegmentsIDDict := make(map[UniqueID]bool)
 
-	if bc != nil {
-		// AckSyncUp proves completion directly; zero tells GetFlushState that
-		// no independently reported channel checkpoint needs to be checked.
-		if err := s.broadcastManualFlush(ctx, bc, coll); err != nil {
-			return nil, err
-		}
-	} else {
-		flushTs, err = s.allocator.AllocTimestamp(ctx)
-		if err != nil {
-			return nil, err
-		}
-		timeOfSeal, _ = tsoutil.ParseTS(flushTs)
-		for _, channel := range coll.VChannelNames {
-			sealedSegmentIDs, err := s.segmentManager.SealAllSegments(ctx, channel, toFlushSegments)
-			if err != nil {
-				return nil, merr.Wrapf(err, "failed to flush collection %d", collectionID)
-			}
-			for _, sealedSegmentID := range sealedSegmentIDs {
-				sealedSegmentsIDDict[sealedSegmentID] = true
-			}
-		}
+	// AckSyncUp proves completion directly. The response therefore carries no
+	// flush timestamp: zero tells GetFlushState that no independently reported
+	// channel checkpoint needs to be checked.
+	if err := s.broadcastManualFlush(ctx, bc, coll); err != nil {
+		return nil, err
 	}
 
 	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
 	flushSegmentIDs := make([]UniqueID, 0, len(segments))
-	for _, segment := range segments {
-		if segment != nil &&
-			isFlushState(segment.GetState()) &&
-			segment.GetLevel() != datapb.SegmentLevel_L0 && // SegmentLevel_Legacy, SegmentLevel_L1, SegmentLevel_L2
-			!sealedSegmentsIDDict[segment.GetID()] {
-			flushSegmentIDs = append(flushSegmentIDs, segment.GetID())
+	for _, seg := range segments {
+		if seg != nil &&
+			meta.IsFlushState(seg.GetState()) &&
+			seg.GetLevel() != datapb.SegmentLevel_L0 { // SegmentLevel_Legacy, SegmentLevel_L1, SegmentLevel_L2
+			flushSegmentIDs = append(flushSegmentIDs, seg.GetID())
 		}
 	}
 
 	mlog.Info(ctx, "flush response with segments",
 		mlog.Int64("collectionID", collectionID),
-		mlog.Int64s("sealSegments", lo.Keys(sealedSegmentsIDDict)),
 		mlog.Int("flushedSegmentsCount", len(flushSegmentIDs)),
-		mlog.Time("timeOfSeal", timeOfSeal),
-		mlog.Uint64("flushTs", flushTs),
-		mlog.Time("flushTs in time", tsoutil.PhysicalTime(flushTs)))
+		mlog.Time("timeOfSeal", timeOfSeal))
 
 	return &datapb.FlushResult{
 		CollectionID:    collectionID,
-		SegmentIDs:      lo.Keys(sealedSegmentsIDDict),
 		TimeOfSeal:      timeOfSeal.Unix(),
 		FlushSegmentIDs: flushSegmentIDs,
-		FlushTs:         flushTs,
 		ChannelCps:      channelCPs,
 		DbName:          coll.DatabaseName,
 		CollectionName:  coll.Schema.GetName(),
@@ -251,6 +229,9 @@ func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*da
 			WithLastConfirmed(appendResult.LastConfirmedMessageID).
 			IntoImmutableMessage(appendResult.MessageID).
 			IntoImmutableMessageProto()
+		// Backup can explicitly replicate this response copy to align secondary
+		// positions. The broadcast persisted in the local WAL remains unreplicable.
+		message.RemoveUnreplicable(flushAllMsgs[pchannel])
 	}
 	mlog.Info(ctx, "FlushAll successfully", mlog.FieldMessages(msgs))
 	return &datapb.FlushAllResponse{
@@ -264,63 +245,17 @@ func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*da
 	}, nil
 }
 
-// AssignSegmentID applies for segment ids and make allocation for records.
+// AssignSegmentID was the row-quota allocation of the pre-streaming write
+// path. Growing segments are allocated by the streaming node through
+// AllocSegment now; the RPC is kept in the service definition only.
 func (s *Server) AssignSegmentID(ctx context.Context, req *datapb.AssignSegmentIDRequest) (*datapb.AssignSegmentIDResponse, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return &datapb.AssignSegmentIDResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
-
-	assigns := make([]*datapb.SegmentIDAssignment, 0, len(req.SegmentIDRequests))
-
-	for _, r := range req.SegmentIDRequests {
-		mlog.Info(context.TODO(), "handle assign segment request",
-			mlog.Int64("collectionID", r.GetCollectionID()),
-			mlog.Int64("partitionID", r.GetPartitionID()),
-			mlog.String("channelName", r.GetChannelName()),
-			mlog.Uint32("count", r.GetCount()),
-		)
-
-		// Load the collection info from Root Coordinator, if it is not found in server meta.
-		// Note: this request wouldn't be received if collection didn't exist.
-		_, err := s.handler.GetCollection(ctx, r.GetCollectionID())
-		if err != nil {
-			mlog.Warn(context.TODO(), "cannot get collection schema", mlog.Err(err))
-		}
-
-		// Have segment manager allocate and return the segment allocation info.
-		segmentAllocations, err := s.segmentManager.AllocSegment(ctx,
-			r.CollectionID, r.PartitionID, r.ChannelName, int64(r.Count), r.GetStorageVersion())
-		if err != nil {
-			mlog.Warn(context.TODO(), "failed to alloc segment", mlog.Any("request", r), mlog.Err(err))
-			assigns = append(assigns, &datapb.SegmentIDAssignment{
-				ChannelName:  r.ChannelName,
-				CollectionID: r.CollectionID,
-				PartitionID:  r.PartitionID,
-				Status:       merr.Status(err),
-			})
-			continue
-		}
-
-		mlog.Info(context.TODO(), "success to assign segments", mlog.Int64("collectionID", r.GetCollectionID()), mlog.Any("assignments", segmentAllocations))
-
-		for _, allocation := range segmentAllocations {
-			result := &datapb.SegmentIDAssignment{
-				SegID:        allocation.SegmentID,
-				ChannelName:  r.ChannelName,
-				Count:        uint32(allocation.NumOfRows),
-				CollectionID: r.CollectionID,
-				PartitionID:  r.PartitionID,
-				ExpireTime:   allocation.ExpireTime,
-				Status:       merr.Success(),
-			}
-			assigns = append(assigns, result)
-		}
-	}
 	return &datapb.AssignSegmentIDResponse{
-		Status:           merr.Success(),
-		SegIDAssignments: assigns,
+		Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "AssignSegmentID is removed, growing segments are allocated by the streaming node")),
 	}, nil
 }
 
@@ -337,7 +272,7 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 	// Alloc new growing segment and return the segment info.
 	segmentInfo, err := s.segmentManager.AllocNewGrowingSegment(
 		ctx,
-		AllocNewGrowingSegmentRequest{
+		segment.AllocNewGrowingSegmentRequest{
 			CollectionID:         req.GetCollectionId(),
 			PartitionID:          req.GetPartitionId(),
 			SegmentID:            req.GetSegmentId(),
@@ -393,16 +328,16 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 		}, nil
 	}
 
-	segment := s.meta.GetHealthySegment(ctx, req.GetSegmentID())
-	if segment == nil {
+	seg := s.meta.GetHealthySegment(ctx, req.GetSegmentID())
+	if seg == nil {
 		return &datapb.GetInsertBinlogPathsResponse{
 			Status: merr.Status(merr.WrapErrSegmentNotFound(req.GetSegmentID())),
 		}, nil
 	}
 
-	segment = segment.Clone()
+	seg = seg.Clone()
 
-	err := binlog.DecompressBinLog(storage.InsertBinlog, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), segment.GetBinlogs())
+	err := binlog.DecompressBinLog(storage.InsertBinlog, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), seg.GetBinlogs())
 	if err != nil {
 		return &datapb.GetInsertBinlogPathsResponse{
 			Status: merr.Status(err),
@@ -411,7 +346,7 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 	resp := &datapb.GetInsertBinlogPathsResponse{
 		Status: merr.Success(),
 	}
-	binlogs := segment.GetBinlogs()
+	binlogs := seg.GetBinlogs()
 	fids := make([]UniqueID, 0, len(binlogs))
 	paths := make([]*internalpb.StringList, 0, len(binlogs))
 	for _, field := range binlogs {
@@ -466,8 +401,8 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 		//
 		// TODO: remove the Growing exclusion once #48865 lands and streaming-created
 		// segments carry the correct SchemaVersion from creation.
-		segments := s.meta.SelectSegments(ctx, WithCollection(req.CollectionID), SegmentFilterFunc(func(si *SegmentInfo) bool {
-			return isSegmentHealthy(si) &&
+		segments := s.meta.SelectSegments(ctx, meta.WithCollection(req.CollectionID), meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
+			return meta.IsSegmentHealthy(si) &&
 				!si.GetIsImporting() &&
 				!si.GetIsInvisible() &&
 				si.GetLevel() != datapb.SegmentLevel_L0 &&
@@ -478,8 +413,8 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 		// proxy treats the absent keys as "no backfill in progress" and allows the DDL through.
 		if len(segments) > 0 {
 			consistentCount := 0
-			for _, segment := range segments {
-				if segment.GetSchemaVersion() == collectionSchemaVersion {
+			for _, seg := range segments {
+				if seg.GetSchemaVersion() == collectionSchemaVersion {
 					consistentCount++
 				}
 			}
@@ -551,11 +486,21 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 			Status: merr.Status(err),
 		}, nil
 	}
+	collectionID := req.GetIndexResourceCollectionId()
+	projectIndexes := collectionID != 0 && s.indexMeta.UsesSegmentSummaries()
+	var indexes []*model.Index
+	var tasks map[int64]map[int64]*model.SegmentIndex
+	if projectIndexes {
+		// A build can publish a summary and retire its task while the response
+		// is assembled. Read tasks first so the later segment snapshot sees
+		// the summary whenever the task has already retired.
+		indexes, tasks = s.indexMeta.GetQueryViewIndexSnapshot(collectionID, req.GetSegmentIDs())
+	}
 	infos := make([]*datapb.SegmentInfo, 0, len(req.GetSegmentIDs()))
 	channelCPs := make(map[string]*msgpb.MsgPosition)
 
 	for _, id := range req.SegmentIDs {
-		var info *SegmentInfo
+		var info *meta.SegmentInfo
 		if req.IncludeUnHealthy {
 			info = s.meta.GetSegment(ctx, id)
 			// info may be not-nil, but ok is false when the segment is being dropped concurrently.
@@ -594,13 +539,20 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 	}
 	resp.Infos = infos
 	resp.ChannelCheckpoint = channelCPs
+	if projectIndexes {
+		var err error
+		resp.IndexResourceInfo, err = projectIndexResourceInfo(collectionID, infos, indexes, tasks)
+		if err != nil {
+			resp.Status = merr.Status(err)
+		}
+	}
 	return resp, nil
 }
 
 // appendCompactToDeleteSources mutates clonedInfo with delete sources from all
 // compact-to descendants of segmentID. Manifest-backed descendants stay as
 // manifest paths; legacy descendants contribute decompressed deltalog entries.
-func (s *Server) appendCompactToDeleteSources(ctx context.Context, clonedInfo *SegmentInfo, segmentID UniqueID) error {
+func (s *Server) appendCompactToDeleteSources(ctx context.Context, clonedInfo *meta.SegmentInfo, segmentID UniqueID) error {
 	children, ok := s.meta.GetCompactionTo(segmentID)
 	if !ok {
 		mlog.Warn(ctx, "failed to get segment, this may have been cleaned",
@@ -679,24 +631,27 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		return merr.Status(err), nil
 	}
 
-	operators := []UpdateOperator{}
+	operators := []meta.UpdateOperator{}
 	var flushedVersion *viewpb.DataVersion
 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 {
-		operators = append(operators, CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel()))
+		operators = append(operators, meta.CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel()))
 	} else {
-		segment := s.meta.GetSegment(ctx, req.GetSegmentID())
+		seg := s.meta.GetSegment(ctx, req.GetSegmentID())
 		// validate level one segment
-		if segment == nil {
+		if seg == nil {
 			err := merr.WrapErrSegmentNotFound(req.GetSegmentID())
 			mlog.Warn(context.TODO(), "failed to get segment", mlog.Err(err))
 			return merr.Status(err), nil
 		}
 
-		if req.GetFlushed() && segment.GetSealedAtDataVersion() != nil {
-			return dataview.FlushResultStatus(segment.GetSealedAtDataVersion()), nil
+		if req.GetFlushed() && seg.GetSealedAtDataVersion() != nil {
+			if err := meta.CheckSealedFieldSizeReplay(seg.SegmentInfo, req); err != nil {
+				return merr.Status(err), nil
+			}
+			return dataview.FlushResultStatus(seg.GetSealedAtDataVersion()), nil
 		}
-		if segment.State == commonpb.SegmentState_Dropped {
+		if seg.State == commonpb.SegmentState_Dropped {
 			mlog.Info(ctx, "save to dropped segment, ignore this request")
 			if req.GetFlushed() {
 				return dataview.FlushResultStatus(nil), nil
@@ -704,7 +659,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			return merr.Success(), nil
 		}
 
-		if !isSegmentHealthy(segment) {
+		if !meta.IsSegmentHealthy(seg) {
 			err := merr.WrapErrSegmentNotFound(req.GetSegmentID())
 			mlog.Warn(context.TODO(), "failed to get segment, the segment not healthy", mlog.Err(err))
 			return merr.Status(err), nil
@@ -715,51 +670,45 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			return merr.Status(err), nil
 		}
 
-		operators = append(operators, ValidateSaveBinlogStorageVersion(req.GetSegmentID(), incomingStorageVersion))
+		operators = append(operators, meta.ValidateSaveBinlogStorageVersion(req.GetSegmentID(), incomingStorageVersion))
 
 		// Set segment state
 		if req.GetDropped() {
-			// segmentManager manages growing segments
-			s.segmentManager.DropSegment(ctx, req.GetChannel(), req.GetSegmentID())
-			operators = append(operators, UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Dropped))
+			operators = append(operators, meta.UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Dropped))
 		} else if req.GetFlushed() {
-			s.segmentManager.DropSegment(ctx, req.GetChannel(), req.GetSegmentID())
 			// keep the original SegmentMeta persistence semantics: when sort
 			// compaction is enabled, a flushed non-L0 Segment stays invisible
 			// until its sorted output replaces it (see data_view.md TODO).
-			if enableSortCompaction() && req.GetSegLevel() != datapb.SegmentLevel_L0 {
-				operators = append(operators, SetSegmentIsInvisible(req.GetSegmentID(), true))
+			if meta.EnableSortCompaction() && req.GetSegLevel() != datapb.SegmentLevel_L0 {
+				operators = append(operators, meta.SetSegmentIsInvisible(req.GetSegmentID(), true))
 			}
 			// set segment to SegmentState_Flushed
-			operators = append(operators, UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Flushed))
+			operators = append(operators, meta.UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Flushed))
 		}
 	}
 
 	if req.GetWithFullBinlogs() {
 		// check checkpoint will be executed at updateSegmentPack validation to ignore the illegal checkpoint update.
-		operators = append(operators, UpdateBinlogsFromSaveBinlogPathsOperator(
+		operators = append(operators, meta.UpdateBinlogsFromSaveBinlogPathsOperator(
 			req.GetSegmentID(),
 			req.GetField2BinlogPaths(),
 			req.GetField2StatslogPaths(),
 			req.GetDeltalogs(),
 			req.GetField2Bm25LogPaths(),
-		), UpdateCheckPointOperator(req.GetSegmentID(), req.GetCheckPoints(), true))
+		), meta.UpdateCheckPointOperator(req.GetSegmentID(), req.GetCheckPoints(), true))
 	} else {
-		operators = append(operators, AddBinlogsOperator(req.GetSegmentID(), req.GetField2BinlogPaths(), req.GetField2StatslogPaths(), req.GetDeltalogs(), req.GetField2Bm25LogPaths()),
-			UpdateCheckPointOperator(req.GetSegmentID(), req.GetCheckPoints()))
+		operators = append(operators, meta.AddBinlogsOperator(req.GetSegmentID(), req.GetField2BinlogPaths(), req.GetField2StatslogPaths(), req.GetDeltalogs(), req.GetField2Bm25LogPaths()),
+			meta.UpdateCheckPointOperator(req.GetSegmentID(), req.GetCheckPoints()))
 	}
 
 	// save manifest, start positions and checkpoints
 	operators = append(operators,
-		UpdateManifest(req.GetSegmentID(), req.GetManifestPath()),
-		UpdateStartPosition(req.GetStartPositions()),
-		UpdateAsDroppedIfEmptyWhenFlushing(req.GetSegmentID()),
-		// The request ships the complete cumulative Statistics published
-		// from the growing-segment collector; the receiver stores it
-		// wholesale. Only nil-stats flushes (storage V1 / pre-Statistics
-		// datanodes during rolling upgrade) fall back to deriving from
-		// the binlog arrays. See UpdateSegmentStats for the full contract.
-		UpdateSegmentStats(req.GetSegmentID(), req.GetStats()),
+		meta.UpdateManifest(req.GetSegmentID(), req.GetManifestPath()),
+		meta.UpdateStartPosition(req.GetStartPositions()),
+		meta.UpdateAsDroppedIfEmptyWhenFlushing(req.GetSegmentID()),
+		// Install cumulative statistics against the checkpoint row count and
+		// manifest from this same mutation, not the pre-lock segment view.
+		meta.UpdateSaveBinlogStats(req),
 	)
 
 	// Update segment info in memory and meta. Stale updates (segment already
@@ -770,10 +719,10 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 	// with SegmentMeta in one catalog txn (flush atomicity): the snapshot is
 	// prepared under the DataView Collection lock, composed into the same
 	// Update, and loaded into the manager memory only after the txn commits.
-	// Lock order is DataView Collection lock -> segMu (inside
-	// UpdateSegmentsInfoAndDataView); the queue worker's Recompute takes the
-	// same order (DataView lock -> segMu.RLock via loadableProjection), so no
-	// deadlock. On failure the lock is aborted and the StreamingNode retries
+	// Lock order is DataView Collection lock -> segment writer lock (inside
+	// UpdateSegmentsInfoAndDataView); the queue worker's Recompute takes only
+	// the DataView lock (loadableProjection reads without a segment lock), so
+	// no deadlock. On failure the lock is aborted and the StreamingNode retries
 	// the whole SaveBinlogPaths until the DataView version is durably
 	// published (the syncmgr meta writer retries indefinitely).
 	//
@@ -786,7 +735,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 	// contradiction that StreamingNode-side sorting of flushed segments will
 	// eliminate in the future.
 	if s.dataViewManager != nil && req.GetFlushed() && !req.GetDropped() && req.GetSegLevel() != datapb.SegmentLevel_L0 {
-		segment := s.meta.GetSegment(ctx, req.GetSegmentID())
+		seg := s.meta.GetSegment(ctx, req.GetSegmentID())
 		// Skip zero-row segments: the same txn marks them Dropped via
 		// UpdateAsDroppedIfEmptyWhenFlushing, so publishing them here would
 		// serve a DataView listing a Dropped segment with no binlog or
@@ -798,7 +747,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		// the row count the request itself carries (the checkpoint rows that
 		// the txn will commit, falling back to the current meta value) so the
 		// flush is not left out of the DataView.
-		hasRows := segment != nil && segment.GetNumOfRows() > 0
+		hasRows := seg != nil && seg.GetNumOfRows() > 0
 		if !hasRows {
 			for _, cp := range req.GetCheckPoints() {
 				if cp.GetSegmentID() == req.GetSegmentID() && cp.GetNumOfRows() > 0 {
@@ -814,14 +763,14 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			// 0 marker - otherwise the next recompute rewrites the membership
 			// and burns another snapshot version.
 			manifestPath := req.GetManifestPath()
-			if manifestPath == "" && segment != nil {
-				manifestPath = segment.GetManifestPath()
+			if manifestPath == "" && seg != nil {
+				manifestPath = seg.GetManifestPath()
 			}
 			manifestVersion := int64(0)
 			if manifestPath != "" {
 				if _, manifestVersion, err = packed.UnmarshalManifestPath(manifestPath); err != nil {
 					mlog.Warn(ctx, "failed to parse Manifest path for DataView flush publish",
-						mlog.Int64("segmentID", segment.GetID()), mlog.Err(err))
+						mlog.Int64("segmentID", seg.GetID()), mlog.Err(err))
 					return merr.Status(err), nil
 				}
 			}
@@ -830,7 +779,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			// authoritative cumulative count UpdateCheckPointOperator stores
 			// into SegmentInfo, so prefer them over the (possibly stale/zero)
 			// pre-txn meta value - aligning the DataView with SegmentInfo.
-			rowNum := segment.GetNumOfRows()
+			rowNum := seg.GetNumOfRows()
 			for _, cp := range req.GetCheckPoints() {
 				if cp.GetSegmentID() == req.GetSegmentID() && cp.GetNumOfRows() > 0 {
 					rowNum = cp.GetNumOfRows()
@@ -838,13 +787,16 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				}
 			}
 			flushView, commitView, abortView, err := s.dataViewManager.PrepareFlush(ctx, FlushDataViewEvent{
-				CollectionID: segment.GetCollectionID(),
+				CollectionID:           seg.GetCollectionID(),
+				GrowingTransformStarts: map[string]uint64{seg.GetInsertChannel(): req.GetGrowingTransformStartAfterTimetick()},
 				Segments: []dataview.LoadableSegment{{
-					SegmentID:       segment.GetID(),
-					VChannel:        segment.GetInsertChannel(),
-					PartitionID:     segment.GetPartitionID(),
-					ManifestVersion: manifestVersion,
-					RowNum:          rowNum,
+					SegmentID:                   seg.GetID(),
+					VChannel:                    seg.GetInsertChannel(),
+					PartitionID:                 seg.GetPartitionID(),
+					ManifestVersion:             manifestVersion,
+					TransformStartAfterTimetick: meta.SegmentTransformStart(seg),
+					RowNum:                      rowNum,
+					Size:                        req.GetStats().GetInsertBinlogSize(),
 				}},
 			})
 			if err != nil {
@@ -860,11 +812,16 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			if current.GetState() == commonpb.SegmentState_Dropped || current.GetSealedAtDataVersion() != nil {
 				abortView()
+				if current.GetState() != commonpb.SegmentState_Dropped {
+					if err := meta.CheckSealedFieldSizeReplay(current.SegmentInfo, req); err != nil {
+						return merr.Status(err), nil
+					}
+				}
 				return dataview.FlushResultStatus(current.GetSealedAtDataVersion()), nil
 			}
 			flushedVersion = flushView.GetDataVersion()
 			if flushedVersion != nil {
-				operators = append(operators, setSealedAtDataVersion(req.GetSegmentID(), flushedVersion))
+				operators = append(operators, meta.SetSealedAtDataVersion(req.GetSegmentID(), flushedVersion))
 			}
 			committed, err := s.meta.UpdateSegmentsInfoAndDataView(ctx, flushView, operators...)
 			if err != nil {
@@ -876,18 +833,20 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				mlog.Error(ctx, "save binlog, checkpoints and DataView failed", mlog.Err(err))
 				return merr.Status(err), nil
 			}
-			if committed {
-				commitView()
+			if !committed {
+				abortView()
+				current = s.meta.GetSegment(ctx, req.GetSegmentID())
+				if flushView == nil || current == nil || current.GetState() == commonpb.SegmentState_Dropped {
+					return dataview.FlushResultStatus(nil), nil
+				}
+				if version := current.GetSealedAtDataVersion(); version != nil {
+					return dataview.FlushResultStatus(version), nil
+				}
+				// The WAL interprets an empty version as retirement. A stale
+				// seal of a live segment has no durable publication to acknowledge.
+				return merr.Status(merr.WrapErrServiceUnavailableMsg("stale flush checkpoint or manifest for segment %d", req.GetSegmentID())), nil
 			}
-			// !committed: no SegmentMeta mutation pending AND no DataView
-			// snapshot to publish (the Collection's DataViews were dropped
-			// while this flush was in flight). Nothing was persisted, so
-			// there is nothing to commit in memory either - this is success,
-			// not an error: the flush path deliberately does no recompute
-			// here, and the in-function retry already guarantees a durable
-			// streaming_version whenever a snapshot did need publishing.
-			// PrepareFlush returned no-op callbacks for this case, so no
-			// abort is needed.
+			commitView()
 		} else {
 			if err := s.meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 				mlog.Error(ctx, "save binlog and checkpoints failed", mlog.Err(err))
@@ -904,21 +863,21 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 	s.meta.SetLastWrittenTime(req.GetSegmentID())
 	mlog.Info(context.TODO(), "SaveBinlogPaths sync segment with meta",
 		mlog.Any("checkpoints", req.GetCheckPoints()),
-		mlog.Strings("binlogs", stringifyBinlogs(req.GetField2BinlogPaths())),
-		mlog.Strings("deltalogs", stringifyBinlogs(req.GetDeltalogs())),
-		mlog.Strings("statslogs", stringifyBinlogs(req.GetField2StatslogPaths())),
-		mlog.Strings("bm25logs", stringifyBinlogs(req.GetField2Bm25LogPaths())),
+		mlog.Strings("binlogs", meta.StringifyBinlogs(req.GetField2BinlogPaths())),
+		mlog.Strings("deltalogs", meta.StringifyBinlogs(req.GetDeltalogs())),
+		mlog.Strings("statslogs", meta.StringifyBinlogs(req.GetField2StatslogPaths())),
+		mlog.Strings("bm25logs", meta.StringifyBinlogs(req.GetField2Bm25LogPaths())),
 	)
 
 	// Validate manifest segment after update
-	if segment := s.meta.GetSegment(ctx, req.GetSegmentID()); segment != nil {
-		if msg := ValidateManifestSegment(segment); msg != "" {
+	if seg := s.meta.GetSegment(ctx, req.GetSegmentID()); seg != nil {
+		if msg := meta.ValidateManifestSegment(seg); msg != "" {
 			mlog.Warn(context.TODO(), "manifest segment validation warning", mlog.String("detail", msg))
 		}
 	}
 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 {
-		metrics.DataCoordSizeStoredL0Segment.WithLabelValues(fmt.Sprint(req.GetCollectionID())).Observe(calculateL0SegmentSize(req.GetField2StatslogPaths()))
+		metrics.DataCoordSizeStoredL0Segment.WithLabelValues(fmt.Sprint(req.GetCollectionID())).Observe(compaction.CalculateL0SegmentSize(req.GetField2StatslogPaths()))
 
 		s.compactionTriggerManager.OnCollectionUpdate(req.GetCollectionID())
 		return merr.Success(), nil
@@ -931,7 +890,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 
 		// notify compaction
 		_, err := s.compactionTrigger.TriggerCompaction(ctx,
-			NewCompactionSignal().
+			compaction.NewCompactionSignal().
 				WithWaitResult(false).
 				WithCollectionID(req.GetCollectionID()).
 				WithPartitionID(req.GetPartitionID()).
@@ -951,7 +910,7 @@ func (s *Server) validateTextSegmentStorage(req *datapb.SaveBinlogPathsRequest, 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 || req.GetDropped() {
 		return nil
 	}
-	textFieldIDs := s.meta.collectionTextFieldIDs(req.GetCollectionID())
+	textFieldIDs := s.meta.CollectionTextFieldIDs(req.GetCollectionID())
 	if len(textFieldIDs) == 0 {
 		return nil
 	}
@@ -996,7 +955,7 @@ func (s *Server) DropVirtualChannel(ctx context.Context, req *datapb.DropVirtual
 	mlog.Info(context.TODO(), "receive DropVirtualChannel request",
 		mlog.String("channelName", channel))
 
-	segments := make([]*SegmentInfo, 0, len(req.GetSegments()))
+	segments := make([]*meta.SegmentInfo, 0, len(req.GetSegments()))
 	for _, seg2Drop := range req.GetSegments() {
 		info := &datapb.SegmentInfo{
 			ID:            seg2Drop.GetSegmentID(),
@@ -1009,8 +968,8 @@ func (s *Server) DropVirtualChannel(ctx context.Context, req *datapb.DropVirtual
 			DmlPosition:   seg2Drop.GetCheckPoint(),
 			NumOfRows:     seg2Drop.GetNumOfRows(),
 		}
-		segment := NewSegmentInfo(info)
-		segments = append(segments, segment)
+		seg := meta.NewSegmentInfo(info)
+		segments = append(segments, seg)
 	}
 
 	err := s.meta.UpdateDropChannelSegmentInfo(ctx, channel, segments)
@@ -1019,8 +978,7 @@ func (s *Server) DropVirtualChannel(ctx context.Context, req *datapb.DropVirtual
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
-	s.segmentManager.DropSegmentsOfChannel(ctx, channel)
-	s.compactionInspector.removeTasksByChannel(channel)
+	s.compactionInspector.RemoveTasksByChannel(channel)
 	metrics.DataCoordCheckpointUnixSeconds.DeleteLabelValues(paramtable.GetStringNodeID(), channel)
 	s.meta.MarkChannelCheckpointDropped(ctx, channel)
 
@@ -1097,18 +1055,18 @@ func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInf
 		}, nil
 	}
 
-	dresp, err := s.broker.DescribeCollectionInternal(s.ctx, collectionID)
+	coll, err := s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
-		mlog.Error(context.TODO(), "get collection info from rootcoord failed",
+		mlog.Error(ctx, "get collection info failed",
 			mlog.Err(err))
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
-	channels := dresp.GetVirtualChannelNames()
+	channels := coll.VChannelNames
 	channelInfos := make([]*datapb.VchannelInfo, 0, len(channels))
 	flushedIDs := make(typeutil.UniqueSet)
 	for _, c := range channels {
-		channelInfo := s.handler.GetQueryVChanPositions(&channelMeta{Name: c, CollectionID: collectionID}, partitionID)
+		channelInfo := s.handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: c, CollectionID: collectionID}, partitionID)
 		channelInfos = append(channelInfos, channelInfo)
 		mlog.Info(context.TODO(), "datacoord append channelInfo in GetRecoveryInfo",
 			mlog.String("channel", channelInfo.GetChannelName()),
@@ -1128,25 +1086,25 @@ func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInf
 	segmentsNumOfRows := make(map[UniqueID]int64)
 	segment2TextStatsLogs := make(map[UniqueID]map[UniqueID]*datapb.TextIndexStats)
 	for id := range flushedIDs {
-		segment := s.meta.GetSegment(ctx, id)
-		if segment == nil {
+		seg := s.meta.GetSegment(ctx, id)
+		if seg == nil {
 			err := merr.WrapErrSegmentNotFound(id)
 			mlog.Warn(context.TODO(), "failed to get segment", mlog.Int64("segmentID", id))
 			resp.Status = merr.Status(err)
 			return resp, nil
 		}
 		// Skip non-flushing, non-flushed and dropped segments.
-		if segment.State != commonpb.SegmentState_Flushed && segment.State != commonpb.SegmentState_Flushing && segment.State != commonpb.SegmentState_Dropped {
+		if seg.State != commonpb.SegmentState_Flushed && seg.State != commonpb.SegmentState_Flushing && seg.State != commonpb.SegmentState_Dropped {
 			continue
 		}
 		// Also skip bulk insert & fake segments.
-		if segment.GetIsImporting() || segment.GetIsFake() {
+		if seg.GetIsImporting() || seg.GetIsFake() {
 			continue
 		}
-		segment2InsertChannel[segment.ID] = segment.InsertChannel
-		binlogs := segment.GetBinlogs()
+		segment2InsertChannel[seg.ID] = seg.InsertChannel
+		binlogs := seg.GetBinlogs()
 
-		if len(binlogs) == 0 && segment.GetManifestPath() == "" {
+		if len(binlogs) == 0 && seg.GetManifestPath() == "" {
 			flushedIDs.Remove(id)
 			continue
 		}
@@ -1176,23 +1134,23 @@ func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInf
 			segment2Binlogs[id] = append(segment2Binlogs[id], fieldBinlogs)
 		}
 
-		if segment.GetStorageVersion() != storage.StorageV3 {
-			if newCount := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo); newCount != segment.NumOfRows && newCount > 0 {
+		if seg.GetStorageVersion() != storage.StorageV3 {
+			if newCount := segmentutil.CalcRowCountFromBinLog(seg.SegmentInfo); newCount != seg.NumOfRows && newCount > 0 {
 				mlog.Warn(context.TODO(), "segment row number meta inconsistent with bin log row count and will be corrected",
-					mlog.Int64("segmentID", segment.GetID()),
-					mlog.Int64("segment meta row count (wrong)", segment.GetNumOfRows()),
+					mlog.Int64("segmentID", seg.GetID()),
+					mlog.Int64("segment meta row count (wrong)", seg.GetNumOfRows()),
 					mlog.Int64("segment bin log row count (correct)", newCount))
 				segmentsNumOfRows[id] = newCount
 			} else {
-				segmentsNumOfRows[id] = segment.NumOfRows
+				segmentsNumOfRows[id] = seg.NumOfRows
 			}
 		} else {
 			// V3 segments: NumOfRows is authoritative (advanced from the writer
 			// checkpoint); binlog arrays may be empty or delta-only.
-			segmentsNumOfRows[id] = segment.NumOfRows
+			segmentsNumOfRows[id] = seg.NumOfRows
 		}
 
-		statsBinlogs := segment.GetStatslogs()
+		statsBinlogs := seg.GetStatslogs()
 		field2StatsBinlog := make(map[UniqueID][]*datapb.Binlog)
 		for _, field := range statsBinlogs {
 			field2StatsBinlog[field.GetFieldID()] = append(field2StatsBinlog[field.GetFieldID()], field.GetBinlogs()...)
@@ -1206,10 +1164,10 @@ func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInf
 			segment2StatsBinlogs[id] = append(segment2StatsBinlogs[id], fieldBinlogs)
 		}
 
-		segment2TextStatsLogs[id] = segment.GetTextStatsLogs()
+		segment2TextStatsLogs[id] = seg.GetTextStatsLogs()
 
-		if segment.EnsureStats().GetDeltaBinlogCount() > 0 {
-			segment2DeltaBinlogs[id] = append(segment2DeltaBinlogs[id], segment.GetDeltalogs()...)
+		if seg.EnsureStats().GetDeltaBinlogCount() > 0 {
+			segment2DeltaBinlogs[id] = append(segment2DeltaBinlogs[id], seg.GetDeltalogs()...)
 		}
 	}
 
@@ -1272,48 +1230,48 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 
 	segmentInfos := make([]*datapb.SegmentInfo, 0)
 	for id := range flushedIDs {
-		segment := s.meta.GetSegment(ctx, id)
-		if segment == nil {
+		seg := s.meta.GetSegment(ctx, id)
+		if seg == nil {
 			err := merr.WrapErrSegmentNotFound(id)
 			mlog.Warn(context.TODO(), "failed to get segment", mlog.Int64("segmentID", id))
 			resp.Status = merr.Status(err)
 			return resp, nil
 		}
 		// Skip non-flushing, non-flushed and dropped segments.
-		if segment.State != commonpb.SegmentState_Flushed && segment.State != commonpb.SegmentState_Flushing && segment.State != commonpb.SegmentState_Dropped {
+		if seg.State != commonpb.SegmentState_Flushed && seg.State != commonpb.SegmentState_Flushing && seg.State != commonpb.SegmentState_Dropped {
 			continue
 		}
 		// Also skip bulk insert segments.
-		if segment.GetIsImporting() {
+		if seg.GetIsImporting() {
 			continue
 		}
 
-		binlogs := segment.GetBinlogs()
-		if len(binlogs) == 0 && segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetManifestPath() == "" {
+		binlogs := seg.GetBinlogs()
+		if len(binlogs) == 0 && seg.GetLevel() != datapb.SegmentLevel_L0 && seg.GetManifestPath() == "" {
 			continue
 		}
-		rowCount := segment.NumOfRows
-		if segment.GetStorageVersion() != storage.StorageV3 {
-			if binlogCount := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo); binlogCount != segment.NumOfRows && binlogCount > 0 {
+		rowCount := seg.NumOfRows
+		if seg.GetStorageVersion() != storage.StorageV3 {
+			if binlogCount := segmentutil.CalcRowCountFromBinLog(seg.SegmentInfo); binlogCount != seg.NumOfRows && binlogCount > 0 {
 				mlog.Warn(context.TODO(), "segment row number meta inconsistent with bin log row count and will be corrected",
-					mlog.Int64("segmentID", segment.GetID()),
-					mlog.Int64("segment meta row count (wrong)", segment.GetNumOfRows()),
+					mlog.Int64("segmentID", seg.GetID()),
+					mlog.Int64("segment meta row count (wrong)", seg.GetNumOfRows()),
 					mlog.Int64("segment bin log row count (correct)", binlogCount))
 				rowCount = binlogCount
 			}
 		}
 
 		segmentInfos = append(segmentInfos, &datapb.SegmentInfo{
-			ID:                  segment.ID,
-			PartitionID:         segment.PartitionID,
-			CollectionID:        segment.CollectionID,
-			InsertChannel:       segment.InsertChannel,
+			ID:                  seg.ID,
+			PartitionID:         seg.PartitionID,
+			CollectionID:        seg.CollectionID,
+			InsertChannel:       seg.InsertChannel,
 			NumOfRows:           rowCount,
-			Level:               segment.GetLevel(),
-			IsSorted:            segment.GetIsSorted(),
-			IsSortedByNamespace: segment.GetIsSortedByNamespace(),
-			ManifestPath:        segment.GetManifestPath(),
-			DataVersion:         segment.GetDataVersion(),
+			Level:               seg.GetLevel(),
+			IsSorted:            seg.GetIsSorted(),
+			IsSortedByNamespace: seg.GetIsSortedByNamespace(),
+			ManifestPath:        seg.GetManifestPath(),
+			DataVersion:         seg.GetDataVersion(),
 		})
 	}
 
@@ -1335,7 +1293,7 @@ func (s *Server) GetChannelRecoveryInfo(ctx context.Context, req *datapb.GetChan
 	}
 	collectionID := funcutil.GetCollectionIDFromVChannel(req.GetVchannel())
 
-	channelInfo := s.handler.GetDataVChanPositions(&channelMeta{
+	channelInfo := s.handler.GetDataVChanPositions(&meta.ChannelMeta{
 		Name:         req.GetVchannel(),
 		CollectionID: collectionID,
 	}, allPartitionID)
@@ -1346,11 +1304,11 @@ func (s *Server) GetChannelRecoveryInfo(ctx context.Context, req *datapb.GetChan
 	}
 	segmentsNotCreatedByStreaming := make([]*datapb.SegmentNotCreatedByStreaming, 0)
 	for _, segmentID := range channelInfo.GetUnflushedSegmentIds() {
-		segment := s.meta.GetSegment(ctx, segmentID)
-		if segment != nil && !segment.IsCreatedByStreaming {
+		seg := s.meta.GetSegment(ctx, segmentID)
+		if seg != nil && !seg.IsCreatedByStreaming {
 			segmentsNotCreatedByStreaming = append(segmentsNotCreatedByStreaming, &datapb.SegmentNotCreatedByStreaming{
-				CollectionId: segment.CollectionID,
-				PartitionId:  segment.PartitionID,
+				CollectionId: seg.CollectionID,
+				PartitionId:  seg.PartitionID,
 				SegmentId:    segmentID,
 			})
 		}
@@ -1397,15 +1355,15 @@ func (s *Server) GetFlushedSegments(ctx context.Context, req *datapb.GetFlushedS
 	}
 	ret := make([]UniqueID, 0, len(segmentIDs))
 	for _, id := range segmentIDs {
-		segment := s.meta.GetSegment(ctx, id)
+		seg := s.meta.GetSegment(ctx, id)
 		// if this segment == nil, we assume this segment has been gc
-		if segment == nil ||
-			(segment.GetState() != commonpb.SegmentState_Dropped &&
-				segment.GetState() != commonpb.SegmentState_Flushed &&
-				segment.GetState() != commonpb.SegmentState_Flushing) {
+		if seg == nil ||
+			(seg.GetState() != commonpb.SegmentState_Dropped &&
+				seg.GetState() != commonpb.SegmentState_Flushed &&
+				seg.GetState() != commonpb.SegmentState_Flushing) {
 			continue
 		}
-		if !req.GetIncludeUnhealthy() && segment.GetState() == commonpb.SegmentState_Dropped {
+		if !req.GetIncludeUnhealthy() && seg.GetState() == commonpb.SegmentState_Dropped {
 			continue
 		}
 		ret = append(ret, id)
@@ -1458,23 +1416,23 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 
 	ret := make([]UniqueID, 0, len(segmentIDs))
 	for _, id := range segmentIDs {
-		segment := s.meta.GetHealthySegment(ctx, id)
-		if segment != nil && statesDict[segment.GetState()] {
+		seg := s.meta.GetHealthySegment(ctx, id)
+		if seg != nil && statesDict[seg.GetState()] {
 			ret = append(ret, id)
 		}
 	}
 
 	if statesDict[commonpb.SegmentState_Dropped] {
 		droppedSegments := s.meta.SelectSegments(ctx,
-			WithCollection(collectionID),
-			SegmentFilterFunc(func(segment *SegmentInfo) bool {
-				return segment != nil &&
-					segment.GetState() == commonpb.SegmentState_Dropped &&
-					(partitionID < 0 || segment.GetPartitionID() == partitionID)
+			meta.WithCollection(collectionID),
+			meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
+				return seg != nil &&
+					seg.GetState() == commonpb.SegmentState_Dropped &&
+					(partitionID < 0 || seg.GetPartitionID() == partitionID)
 			}),
 		)
-		for _, segment := range droppedSegments {
-			ret = append(ret, segment.GetID())
+		for _, seg := range droppedSegments {
+			ret = append(ret, seg.GetID())
 		}
 	}
 
@@ -1554,10 +1512,10 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 	var id int64
 	var err error
 	if req.GetMajorCompaction() || req.GetL0Compaction() || req.GetTargetSize() != 0 ||
-		isTargetBasedManualRewriteCompactionRequest(req) {
+		compaction.IsTargetBasedManualRewriteCompactionRequest(req) {
 		id, err = s.compactionTriggerManager.ManualTrigger(ctx, req)
 	} else {
-		id, err = s.compactionTrigger.TriggerCompaction(ctx, NewCompactionSignal().
+		id, err = s.compactionTrigger.TriggerCompaction(ctx, compaction.NewCompactionSignal().
 			WithIsForce(true).
 			WithCollectionID(req.GetCollectionID()).
 			WithPartitionID(req.GetPartitionId()).
@@ -1571,7 +1529,7 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 		return resp, nil
 	}
 
-	if isTargetBasedManualRewriteCompactionRequest(req) {
+	if compaction.IsTargetBasedManualRewriteCompactionRequest(req) {
 		targetID := id
 		// Manual rewrite records a durable target first. The reconciler later
 		// uses the same target ID as the trigger ID for generated compaction tasks,
@@ -1582,7 +1540,7 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 		return resp, nil
 	}
 
-	taskCnt := s.compactionInspector.getCompactionTasksNumBySignalID(id)
+	taskCnt := s.compactionInspector.GetCompactionTasksNumBySignalID(id)
 	if taskCnt == 0 {
 		resp.CompactionID = -1
 		resp.CompactionPlanCount = 0
@@ -1614,15 +1572,15 @@ func (s *Server) GetCompactionState(ctx context.Context, req *milvuspb.GetCompac
 		return resp, nil
 	}
 
-	info := s.compactionInspector.getCompactionInfo(ctx, req.GetCompactionID())
+	info := s.compactionInspector.GetCompactionInfo(ctx, req.GetCompactionID())
 
-	resp.State = info.state
-	resp.ExecutingPlanNo = int64(info.executingCnt)
-	resp.CompletedPlanNo = int64(info.completedCnt)
-	resp.TimeoutPlanNo = int64(info.timeoutCnt)
-	resp.FailedPlanNo = int64(info.failedCnt)
-	mlog.Info(context.TODO(), "success to get compaction state", mlog.Any("state", info.state), mlog.Int("executing", info.executingCnt),
-		mlog.Int("completed", info.completedCnt), mlog.Int("failed", info.failedCnt), mlog.Int("timeout", info.timeoutCnt))
+	resp.State = info.State
+	resp.ExecutingPlanNo = int64(info.ExecutingCnt)
+	resp.CompletedPlanNo = int64(info.CompletedCnt)
+	resp.TimeoutPlanNo = int64(info.TimeoutCnt)
+	resp.FailedPlanNo = int64(info.FailedCnt)
+	mlog.Info(context.TODO(), "success to get compaction state", mlog.Any("state", info.State), mlog.Int("executing", info.ExecutingCnt),
+		mlog.Int("completed", info.CompletedCnt), mlog.Int("failed", info.FailedCnt), mlog.Int("timeout", info.TimeoutCnt))
 
 	return resp, nil
 }
@@ -1645,21 +1603,21 @@ func (s *Server) GetCompactionStateWithPlans(ctx context.Context, req *milvuspb.
 		return resp, nil
 	}
 
-	var info *compactionInfo
+	var info *policy.CompactionInfo
 	if req.GetCollectionId() != 0 {
-		tasksByTrigger := s.meta.GetCompactionTaskMeta().GetCompactionTasksByCollection(req.GetCollectionId())
+		tasksByTrigger := s.compactionTaskMeta.GetCompactionTasksByCollection(req.GetCollectionId())
 		tasks := lo.Flatten(lo.Values(tasksByTrigger))
-		info = summaryCompactionState(0, tasks)
+		info = policy.SummaryCompactionState(0, tasks)
 	} else {
-		info = s.compactionInspector.getCompactionInfo(ctx, req.GetCompactionID())
+		info = s.compactionInspector.GetCompactionInfo(ctx, req.GetCompactionID())
 	}
-	resp.State = info.state
-	planIDs := lo.Keys(info.mergeInfos)
+	resp.State = info.State
+	planIDs := lo.Keys(info.MergeInfos)
 	sort.Slice(planIDs, func(i, j int) bool { return planIDs[i] < planIDs[j] })
 	for _, planID := range planIDs {
-		resp.MergeInfos = append(resp.MergeInfos, info.mergeInfos[planID])
+		resp.MergeInfos = append(resp.MergeInfos, info.MergeInfos[planID])
 	}
-	mlog.Info(ctx, "success to get state with plans", mlog.Any("state", info.state), mlog.Any("merge infos", resp.MergeInfos),
+	mlog.Info(ctx, "success to get state with plans", mlog.Any("state", info.State), mlog.Any("merge infos", resp.MergeInfos),
 		mlog.Int64s("plans", planIDs))
 	return resp, nil
 }
@@ -1679,7 +1637,7 @@ func (s *Server) WatchChannels(ctx context.Context, req *datapb.WatchChannelsReq
 	}
 	for _, channelName := range req.GetChannelNames() {
 		// TODO: redundant channel mark by now, remove it in future.
-		if err := s.meta.metaStore.MarkChannelAdded(ctx, channelName); err != nil {
+		if err := s.meta.MetaStore.MarkChannelAdded(ctx, channelName); err != nil {
 			// TODO: add background task to periodically cleanup the orphaned channel add marks.
 			mlog.Error(context.TODO(), "failed to mark channel added", mlog.Err(err))
 			resp.Status = merr.Status(err)
@@ -1687,7 +1645,7 @@ func (s *Server) WatchChannels(ctx context.Context, req *datapb.WatchChannelsReq
 		}
 
 		// try to init channel checkpoint, if failed, we will log it and continue
-		startPos := toMsgPositionWithWALNames(channelName, req.GetStartPositions(), req.ChannelWalNames)
+		startPos := meta.ToMsgPositionWithWALNames(channelName, req.GetStartPositions(), req.ChannelWalNames)
 		if startPos != nil {
 			startPos.Timestamp = req.GetCreateTimestamp()
 			if err := s.meta.UpdateChannelCheckpoint(ctx, channelName, startPos); err != nil {
@@ -1717,9 +1675,9 @@ func (s *Server) GetFlushState(ctx context.Context, req *datapb.GetFlushStateReq
 	if len(req.GetSegmentIDs()) > 0 {
 		var unflushed []UniqueID
 		for _, sid := range req.GetSegmentIDs() {
-			segment := s.meta.GetHealthySegment(ctx, sid)
+			seg := s.meta.GetHealthySegment(ctx, sid)
 			// segment is nil if it was compacted, or it's an empty segment and is set to dropped
-			if segment == nil || isFlushState(segment.GetState()) {
+			if seg == nil || meta.IsFlushState(seg.GetState()) {
 				continue
 			}
 			unflushed = append(unflushed, sid)
@@ -1773,20 +1731,15 @@ func (s *Server) GetFlushState(ctx context.Context, req *datapb.GetFlushStateReq
 }
 
 // getChannelsByCollectionID gets the channels of the collection.
-func (s *Server) getChannelsByCollectionID(ctx context.Context, collectionID int64) ([]RWChannel, error) {
-	describeRsp, err := s.mixCoord.DescribeCollectionInternal(ctx, &milvuspb.DescribeCollectionRequest{
-		Base: &commonpb.MsgBase{
-			MsgType: commonpb.MsgType_DescribeCollection,
-		},
-		CollectionID: collectionID,
-	})
+func (s *Server) getChannelsByCollectionID(ctx context.Context, collectionID int64) ([]meta.RWChannel, error) {
+	coll, err := s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
-	channels := make([]RWChannel, 0, len(describeRsp.GetVirtualChannelNames()))
-	for _, channel := range describeRsp.GetVirtualChannelNames() {
-		startPos := toMsgPosition(channel, describeRsp.GetStartPositions())
-		channels = append(channels, &channelMeta{
+	channels := make([]meta.RWChannel, 0, len(coll.VChannelNames))
+	for _, channel := range coll.VChannelNames {
+		startPos := meta.ToMsgPosition(channel, coll.StartPositions)
+		channels = append(channels, &meta.ChannelMeta{
 			Name:          channel,
 			CollectionID:  collectionID,
 			StartPosition: startPos,
@@ -1855,13 +1808,6 @@ func (s *Server) UpdateChannelCheckpoint(ctx context.Context, req *datapb.Update
 		return merr.Status(err), nil
 	}
 
-	for _, pos := range checkpoints {
-		if pos == nil || pos.GetMsgID() == nil || pos.GetChannelName() == "" {
-			continue
-		}
-		s.segmentManager.CleanZeroSealedSegmentsOfChannel(ctx, pos.GetChannelName(), pos.GetTimestamp())
-	}
-
 	return merr.Success(), nil
 }
 
@@ -1891,33 +1837,9 @@ func (s *Server) BroadcastAlteredCollection(ctx context.Context, req *datapb.Alt
 		return merr.Status(err), nil
 	}
 
-	properties := make(map[string]string)
-	for _, pair := range req.Properties {
-		properties[pair.GetKey()] = pair.GetValue()
-	}
-
-	// RootCoord builds this request from its authoritative meta and populates
-	// every field (broker.go BroadcastAlteredCollection), so the request wins
-	// throughout. Taking Partitions/DatabaseName/DatabaseID from the existing
-	// entry instead -- as the pre-metacache code did -- pinned them to whatever
-	// the initial load saw: create/drop partition never refreshed Partitions,
-	// and a cross-database rename left DatabaseName stale for the resource-key
-	// locks built from it. CreatedAt is the one field the request lacks, so it
-	// is carried over.
-	info := &collectionInfo{
-		ID:             req.GetCollectionID(),
-		Schema:         req.GetSchema(),
-		Partitions:     req.GetPartitionIDs(),
-		StartPositions: req.GetStartPositions(),
-		Properties:     properties,
-		DatabaseID:     req.GetDbID(),
-		DatabaseName:   req.GetSchema().GetDbName(),
-		VChannelNames:  req.GetVChannels(),
-	}
-	if existing := s.meta.GetCollection(req.GetCollectionID()); existing != nil {
-		info.CreatedAt = existing.CreatedAt
-	}
-	s.meta.AddCollection(info)
+	// DataCoord reads collections straight from RootCoord's meta through the
+	// shared CollectionSource, so there is no copy to refresh. RootCoord no
+	// longer calls this; it stays until the RPC is removed.
 	return merr.Success(), nil
 }
 
@@ -1927,10 +1849,6 @@ func (s *Server) CheckHealth(ctx context.Context, req *milvuspb.CheckHealthReque
 			Status:  merr.Status(err),
 			Reasons: []string{err.Error()},
 		}, nil
-	}
-
-	if err := CheckCheckPointsHealth(s.meta); err != nil {
-		return componentutil.CheckHealthRespWithErr(err), nil
 	}
 
 	return componentutil.CheckHealthRespWithErr(nil), nil
@@ -2030,6 +1948,10 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 	resp := &internalpb.ImportResponse{
 		Status: merr.Success(),
 	}
+	if err := importutilv2.ValidateImportSchema(in.GetSchema(), in.GetOptions()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
 
 	mlog.Info(ctx, "receive import request from proxy",
 		mlog.Int("fileNum", len(in.GetFiles())),
@@ -2094,8 +2016,8 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 	}
 
 	// Broadcast the import message
-	// dbName is retrieved inside broadcastImport via broker.DescribeCollectionInternal
-	duplicatedJobID, duplicated, err := s.broadcastImport(
+	// dbName is read inside BroadcastImport from the collection view
+	duplicatedJobID, duplicated, err := s.ddl.BroadcastImport(
 		ctx,
 		in.GetCollectionID(),
 		in.GetPartitionIDs(),
@@ -2161,7 +2083,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 
 	body := result.Message.MustBody()
 	options := funcutil.Map2KeyValuePair(body.GetOptions())
-	files := importFilesFromMessage(body.GetFiles(), options)
+	files := ddl.ImportFilesFromMessage(body.GetFiles(), options)
 	if body.Schema != nil {
 		body.Schema.DbName = body.DbName
 	}
@@ -2203,7 +2125,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// branch run instead of logging "waiting for channels" every 2s tick; the
 		// channels have by definition all just signaled. UpdateJobState(Failed)
 		// below sets the real cleanup ts (now + retention).
-		job := &importJob{
+		job := &bulkimport.Job{
 			ImportJob: &datapb.ImportJob{
 				JobID:          body.GetJobID(),
 				CollectionID:   body.GetCollectionID(),
@@ -2216,10 +2138,10 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 				AutoCommit:     importutilv2.IsAutoCommit(options),
 				Version:        internalpb.ImportVersion_ImportVersionV2,
 			},
-			tr: timerecord.NewTimeRecorder("import job"),
+			Tr: timerecord.NewTimeRecorder("import job"),
 		}
-		UpdateJobState(internalpb.ImportJobState_Failed)(job)
-		UpdateJobReason(merr.WrapErrServiceInternalMsg("unsupported import task version %d", msgVersion).Error())(job)
+		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
+		bulkimport.UpdateJobReason(merr.WrapErrServiceInternalMsg("unsupported import task version %d", msgVersion).Error())(job)
 		if err := s.importMeta.AddJob(ctx, job); err != nil {
 			resp.Status = merr.Status(merr.Wrap(err, "add import job failed"))
 			return resp, nil
@@ -2243,7 +2165,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 
 	// Persist malformed durable input as a Failed job rather than retrying the
 	// same ACK forever. This validation is pure: source reads belong to Pending.
-	sourceErr := importutilv2.ValidateSnapshotImportPlan(files, options, nil)
+	sourceErr := importutilv2.ValidateImportPlan(files, options, nil)
 	timeoutTs, err := importutilv2.GetTimeoutTs(options)
 	if err != nil {
 		if sourceErr == nil && !importutilv2.IsSnapshotSource(options) {
@@ -2263,10 +2185,11 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 	// config flip between broadcast and ack) is terminally failed below instead
 	// of running ungated or returning an error (which would retry forever).
 	l0ImportDisabled := importutilv2.IsL0Import(options) && !Params.DataCoordCfg.EnableL0Import.GetAsBool()
+	unsupportedSchemaErr := importutilv2.ValidateImportSchema(body.GetSchema(), options)
 
 	isBackup := importutilv2.IsBackup(options)
-	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil {
-		files, err = ListBinlogImportRequestFiles(ctx, s.meta.chunkManager, files, options)
+	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil && unsupportedSchemaErr == nil {
+		files, err = bulkimport.ListBinlogImportRequestFiles(ctx, s.meta.ChunkManager, files, options)
 		if err != nil {
 			resp.Status = merr.Status(err)
 			return resp, nil
@@ -2292,7 +2215,9 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		resp.Status = merr.Status(merr.Wrap(err, "get collection failed"))
 		return resp, nil
 	}
-	if importCollectionInfo == nil {
+	// A Dropping collection stays visible until RootCoord removes it; an
+	// import ack replayed for it must not start a job.
+	if !importCollectionInfo.IsCreated() {
 		resp.Status = merr.Status(merr.WrapErrCollectionNotFound(body.GetCollectionID()))
 		return resp, nil
 	}
@@ -2302,7 +2227,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		jobID = idStart
 	}
 	createTime := time.Now()
-	job := &importJob{
+	job := &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{
 			JobID:               jobID,
 			CollectionID:        body.GetCollectionID(),
@@ -2322,21 +2247,25 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 			CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
 			Version:             jobVersion,
 		},
-		tr: timerecord.NewTimeRecorder("import job"),
+		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	if l0ImportDisabled {
 		mlog.Warn(ctx, "l0 import is disabled, creating the job in Failed state",
 			mlog.Int64("jobID", jobID), mlog.Int64("collectionID", body.GetCollectionID()))
-		UpdateJobState(internalpb.ImportJobState_Failed)(job)
-		UpdateJobReason("l0 import is disabled (dataCoord.import.enableL0Import=false); fold L0 deletes " +
+		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
+		bulkimport.UpdateJobReason("l0 import is disabled (dataCoord.import.enableL0Import=false); fold L0 deletes " +
 			"into data segment deltalogs before restore, or set the config to true on this cluster " +
 			"to re-enable the legacy L0 import")(job)
 	}
 	if sourceErr != nil {
 		// ACK callbacks retry indefinitely. Persist malformed/lost source
 		// context as a terminal job instead of retrying or omitting deletes.
-		UpdateJobState(internalpb.ImportJobState_Failed)(job)
-		UpdateJobReason(sourceErr.Error())(job)
+		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
+		bulkimport.UpdateJobReason(sourceErr.Error())(job)
+	}
+	if unsupportedSchemaErr != nil {
+		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
+		bulkimport.UpdateJobReason(unsupportedSchemaErr.Error())(job)
 	}
 	err = s.importMeta.AddJob(ctx, job)
 	if err != nil {
@@ -2390,7 +2319,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 		resp.Status = merr.Status(merr.WrapErrImportSysFailedMsg("import job does not exist, jobID=%d", jobID))
 		return resp, nil
 	}
-	progress, state, importedRows, totalRows, reason := GetJobProgress(ctx, jobID, s.importMeta, s.meta)
+	progress, state, importedRows, totalRows, reason := bulkimport.GetJobProgress(ctx, jobID, s.importMeta, s.meta, s.indexMeta)
 	resp.State = state
 	resp.Reason = reason
 	resp.Progress = progress
@@ -2400,7 +2329,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 	resp.CompleteTime = job.GetCompleteTime()
 	resp.ImportedRows = importedRows
 	resp.TotalRows = totalRows
-	resp.TaskProgresses = GetTaskProgresses(ctx, jobID, s.importMeta, s.meta)
+	resp.TaskProgresses = bulkimport.GetTaskProgresses(ctx, jobID, s.importMeta, s.meta)
 	mlog.Info(context.TODO(), "GetImportProgress done", mlog.String("jobState", job.GetState().String()), mlog.Any("resp", resp))
 	return resp, nil
 }
@@ -2420,15 +2349,15 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 		Progresses: make([]int64, 0),
 	}
 
-	var jobs []ImportJob
+	var jobs []bulkimport.ImportJob
 	if req.GetCollectionID() != 0 {
-		jobs = s.importMeta.GetJobBy(ctx, WithCollectionID(req.GetCollectionID()))
+		jobs = s.importMeta.GetJobBy(ctx, bulkimport.WithCollectionID(req.GetCollectionID()))
 	} else {
 		jobs = s.importMeta.GetJobBy(ctx)
 	}
 
 	for _, job := range jobs {
-		progress, state, _, _, reason := GetJobProgress(ctx, job.GetJobID(), s.importMeta, s.meta)
+		progress, state, _, _, reason := bulkimport.GetJobProgress(ctx, job.GetJobID(), s.importMeta, s.meta, s.indexMeta)
 		resp.JobIDs = append(resp.JobIDs, fmt.Sprintf("%d", job.GetJobID()))
 		resp.States = append(resp.States, state)
 		resp.Reasons = append(resp.Reasons, reason)
@@ -2448,14 +2377,13 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
-	s.segmentManager.DropSegmentsOfPartition(ctx, channel, partitionIDs)
 	// release all segments of the partition.
 	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
-	s.meta.recomputeDataView(ctx, collectionID)
+	s.meta.RecomputeDataView(ctx, collectionID)
 	return nil
 }
 
@@ -2478,12 +2406,13 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
-	s.meta.recomputeDataView(ctx, collectionID)
+	s.meta.RecomputeDataView(ctx, collectionID)
 
 	return nil
 }
 
 func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
+	started := time.Now()
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
@@ -2517,10 +2446,8 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 
 	// Resolve collection identity for the broadcast lock set (also validates
-	// collection existence). Read from the datacoord-local meta cache via
-	// handler.GetCollection — avoids a cross-component RPC to MixCoord on every
-	// CreateSnapshot, and on cache miss handler.GetCollection transparently
-	// falls back to rootcoord with bounded retries.
+	// collection existence). Read from RootCoord's collection view via
+	// handler.GetCollection, which retries a miss for a bounded time.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
 		mlog.Warn(context.TODO(), "CreateSnapshot failed to resolve collection", mlog.Err(err))
@@ -2532,12 +2459,38 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 	dbName := coll.DatabaseName
 	collectionName := coll.Schema.GetName()
+	collectionID := strconv.FormatInt(req.GetCollectionId(), 10)
+	status := metrics.FailLabel
+	recordDuration := true
+	collectionCreated := func() bool {
+		return s.meta != nil && s.meta.GetCollection(req.GetCollectionId()).IsCreated()
+	}
+	defer func() {
+		if !recordDuration {
+			return
+		}
+		// Observe lazily so only the actual outcome series is created.
+		// Re-check collection state after Observe so a concurrent DropCollection
+		// cleanup cannot leave behind a recreated per-collection series.
+		aggregate := metrics.IsCollectionLevelMetricsAggregateMode()
+		if !aggregate && !collectionCreated() {
+			return
+		}
+		metrics.DataCoordSnapshotCreateDuration.WithLabelValues(collectionID, status).Observe(time.Since(started).Seconds())
+		if !aggregate && !collectionCreated() {
+			metrics.DataCoordSnapshotCreateDuration.DeleteLabelValues(collectionID, status)
+		}
+	}()
+
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
 		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
 	)
 	if err != nil {
+		if !collectionCreated() {
+			recordDuration = false
+		}
 		mlog.Warn(context.TODO(), "CreateSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
@@ -2548,12 +2501,8 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	hasCollection, err := s.broker.HasCollection(ctx, req.GetCollectionId())
-	if err != nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot: failed to re-check collection existence after lock", mlog.Err(err))
-		return merr.Status(err), nil
-	}
-	if !hasCollection {
+	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
@@ -2562,6 +2511,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// Same error-handling discipline as the pre-lock check above: only treat
 	// ErrSnapshotNotFound as "good to proceed"; surface every other error.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
+		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
@@ -2589,23 +2539,28 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 
 	mlog.Info(context.TODO(), "CreateSnapshot completed successfully")
+	status = metrics.SuccessLabel
 	return merr.Success(), nil
 }
 
 func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdateManifestRequest) (*commonpb.Status, error) {
+	if Params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
+		return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest version adoption is unsupported in segment index summary mode; use structured backfill")), nil
+	}
+
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
 
 	mlog.Info(context.TODO(), "receive BatchUpdateManifest request", mlog.Int("itemCount", len(req.GetItems())))
 
-	coll, err := s.broker.DescribeCollectionInternal(ctx, req.GetCollectionId())
+	coll, err := s.meta.GetCollectionOrNotFound(req.GetCollectionId())
 	if err != nil {
-		mlog.Warn(context.TODO(), "BatchUpdateManifest failed to describe collection", mlog.Err(err))
+		mlog.Warn(ctx, "BatchUpdateManifest failed to get collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	dbName := coll.GetDbName()
-	collectionName := coll.GetCollectionName()
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewSharedCollectionNameResourceKey(dbName, collectionName),
@@ -2665,10 +2620,9 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	// Dropping a snapshot must serialize against concurrent DropCollection / AlterCollection
 	// on the owning collection, otherwise DropSnapshot can race with a cascade drop path.
 	//
-	// Read from the datacoord-local meta cache (populated at startup and kept in sync
-	// via BroadcastAlteredCollection). This avoids a cross-component RPC to MixCoord
-	// on every DropSnapshot, and on cache miss handler.GetCollection transparently
-	// falls back to rootcoord with bounded retries.
+	// Read from the collection view RootCoord publishes. This avoids a
+	// cross-component RPC to MixCoord on every DropSnapshot; handler.GetCollection
+	// retries a miss briefly in case RootCoord has not applied the collection.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
 		mlog.Warn(context.TODO(), "DropSnapshot failed to resolve collection", mlog.Err(err))
@@ -2834,10 +2788,10 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *datapb.RestoreSnapsho
 			req.GetTargetCollectionName(),
 			req.GetTargetDbName(),
 			req.GetExternalSpec(),
-			s.startExternalRestoreSnapshotLock,
-			s.startBroadcastForRestoreSnapshot,
+			s.ddl.StartExternalRestoreSnapshotLock,
+			s.ddl.StartBroadcastForRestoreSnapshot,
 			s.rollbackRestoreSnapshot,
-			s.validateRestoredCollectionResources,
+			s.ddl.ValidateRestoredCollectionResources,
 		)
 		if err != nil {
 			mlog.Error(ctx, "restore external snapshot failed", mlog.Err(err))
@@ -2860,10 +2814,10 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *datapb.RestoreSnapsho
 		req.GetName(),
 		req.GetTargetCollectionName(),
 		req.GetTargetDbName(),
-		s.startRestoreSnapshotLock,
-		s.startBroadcastForRestoreSnapshot,
+		s.ddl.StartRestoreSnapshotLock,
+		s.ddl.StartBroadcastForRestoreSnapshot,
 		s.rollbackRestoreSnapshot,
-		s.validateRestoreSnapshotResources,
+		s.ddl.ValidateRestoreSnapshotResources,
 	)
 	if err != nil {
 		mlog.Error(context.TODO(), "restore snapshot failed", mlog.Err(err))
@@ -3056,9 +3010,14 @@ func (s *Server) ListSnapshots(ctx context.Context, req *datapb.ListSnapshotsReq
 		}, nil
 	}
 
+	names := make([]string, len(snapshots))
+	for i, snapshot := range snapshots {
+		names[i] = snapshot.GetName()
+	}
 	return &datapb.ListSnapshotsResponse{
-		Status:    merr.Success(),
-		Snapshots: snapshots,
+		Status:            merr.Success(),
+		Snapshots:         names,
+		SnapshotSummaries: snapshots,
 	}, nil
 }
 
@@ -3074,10 +3033,9 @@ func (s *Server) PinSnapshotData(ctx context.Context, req *datapb.PinSnapshotDat
 	// collection to exist before we can acquire the locks that serialize Pin
 	// against DropSnapshot / DropCollection.
 	//
-	// Read from the datacoord-local meta cache (populated at startup and kept in sync
-	// via BroadcastAlteredCollection). This avoids a cross-component RPC to MixCoord
-	// on every PinSnapshotData, and on cache miss handler.GetCollection transparently
-	// falls back to rootcoord with bounded retries.
+	// Read from the collection view RootCoord publishes. This avoids a
+	// cross-component RPC to MixCoord on every PinSnapshotData; handler.GetCollection
+	// retries a miss briefly in case RootCoord has not applied the collection.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
 		mlog.Warn(context.TODO(), "PinSnapshotData failed to resolve collection", mlog.Err(err))
@@ -3169,7 +3127,7 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 	}
 
 	// Start broadcaster with resource lock (shared DB + exclusive collection)
-	b, err := s.startBroadcastWithCollectionID(ctx, req.GetCollectionId())
+	b, err := s.ddl.StartBroadcastWithCollectionID(ctx, req.GetCollectionId())
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to start broadcaster", mlog.Err(err))
 		return &datapb.RefreshExternalCollectionResponse{
@@ -3209,7 +3167,12 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 	}
 	mlog.Info(context.TODO(), "pre-allocated job ID for refresh", mlog.Int64("jobID", allocatedJobID))
 
-	// Build and broadcast the message
+	collection, err := s.handler.GetCollection(ctx, req.GetCollectionId())
+	if err != nil {
+		return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+	}
+
+	// Advance the target shards' Transform MVCC before publishing refreshed data.
 	msg := message.NewRefreshExternalCollectionMessageBuilderV2().
 		WithHeader(&message.RefreshExternalCollectionMessageHeader{
 			CollectionId:   req.GetCollectionId(),
@@ -3220,7 +3183,7 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 		}).
 		WithBody(&message.RefreshExternalCollectionMessageBody{}).
 		WithUnreplicable().
-		WithControlChannelBroadcast().
+		WithBroadcast(collection.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 
 	if _, err := b.Broadcast(ctx, msg); err != nil {
@@ -3311,16 +3274,51 @@ func (s *Server) ListRefreshExternalCollectionJobs(ctx context.Context, req *dat
 // Business vchannels supply their own commit timestamps; CChannel supplies the
 // common ordering point for replicated broadcast callbacks. The callback makes
 // the imported segments visible and completes the job.
-func (s *Server) broadcastCommitImportMessage(ctx context.Context, job ImportJob) error {
+func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimport.ImportJob) error {
 	vchannels := job.GetVchannels()
 	if len(vchannels) == 0 {
 		return merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID())
 	}
-	broadcaster, err := s.startBroadcastWithCollectionID(ctx, job.GetCollectionID())
+	isNotCreated := broadcaster.IsBroadcastTaskNotCreated
+	broadcaster, err := s.ddl.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
+	if err := s.prepareImportPublication(ctx, job); err != nil {
+		return err
+	}
+	markedByAttempt := false
+	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() ||
+		(s.meta != nil && len(s.meta.ProducerChangeGroups(model.SegmentChangeSourceImportJob, job.GetJobID(), "")) > 0) {
+		// Preparation may have registered groups long before they became READY.
+		// Persist the point of no return immediately before starting the WAL
+		// broadcast. Timeout and other failure updates share importMeta's lock
+		// with this action and cannot reclaim a possibly durable commit.
+		if err := s.importMeta.UpdateJob(ctx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			markedByAttempt = current.GetState() == internalpb.ImportJobState_Uncommitted && !current.GetCommitBroadcastStarted()
+			bulkimport.UpdateJobCommitBroadcastStarted(current)
+		}); err != nil {
+			return err
+		}
+		current := s.importMeta.GetJob(ctx, job.GetJobID())
+		if current == nil {
+			return merr.WrapErrServiceUnavailableMsg("import job %d disappeared before commit broadcast", job.GetJobID())
+		}
+		if current.GetState() == internalpb.ImportJobState_Committing || current.GetState() == internalpb.ImportJobState_Completed {
+			return nil
+		}
+		if current.GetState() != internalpb.ImportJobState_Uncommitted || !current.GetCommitBroadcastStarted() {
+			return merr.WrapErrServiceUnavailableMsg("import job %d became %s before commit broadcast", job.GetJobID(), current.GetState())
+		}
+	}
+
+	var opts []message.OptBuildBroadcast
+	if job.GetCommitByCoordinator() {
+		// Consumer ACK follows query MVCC publication, so the callback cannot
+		// expose imported segments before their commit timestamp is queryable.
+		opts = append(opts, message.OptBuildBroadcastAckSyncUp())
+	}
 
 	msg := message.NewCommitImportMessageBuilderV2().
 		WithHeader(&message.CommitImportMessageHeader{
@@ -3329,29 +3327,35 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job ImportJob
 			CommitByCoordinator: job.GetCommitByCoordinator(),
 		}).
 		WithBody(&messagespb.CommitImportMessageBody{}).
-		WithBroadcast(vchannels).
+		WithBroadcast(vchannels, opts...).
 		MustBuildBroadcast()
 
 	_, err = broadcaster.Broadcast(ctx, msg)
+	if err != nil && markedByAttempt && isNotCreated(err) {
+		// Only the broadcaster's explicit pre-registration result proves that
+		// this attempt cannot have reached the WAL. A prior attempt or an
+		// ambiguous error must keep the fence for recovery.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if clearErr := s.importMeta.UpdateJob(cleanupCtx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			if current.GetState() == internalpb.ImportJobState_Uncommitted {
+				current.(*bulkimport.Job).CommitBroadcastStarted = false
+			}
+		}); clearErr != nil {
+			mlog.Warn(ctx, "failed to clear import broadcast marker after rejected task", mlog.FieldJobID(job.GetJobID()), mlog.Err(clearErr))
+		}
+	}
 	return err
 }
 
-// errRollbackImportNoVchannels marks a rollback that can never be delivered: the job
-// carries no vchannels, so there is no peer to address. A job's Vchannels are fixed at
-// creation, so retrying can never succeed — isPermanentRollbackErr classifies this as
-// permanent so GC proceeds instead of retaining the job forever. A plain sentinel
-// attached via errors.Mark, NOT a merr error: merr's errors.Is matches by error code,
-// which would make every ImportSysFailed error (mostly transient) match it.
-var errRollbackImportNoVchannels = errors.New("import job has no vchannels")
-
 // broadcastRollbackImportMessage broadcasts a RollbackImport WAL message for the given import job.
 // Targets the job's data vchannels and CChannel, matching CommitImport routing.
-func (s *Server) broadcastRollbackImportMessage(ctx context.Context, job ImportJob) error {
+func (s *Server) broadcastRollbackImportMessage(ctx context.Context, job bulkimport.ImportJob) error {
 	vchannels := job.GetVchannels()
 	if len(vchannels) == 0 {
-		return errors.Mark(merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID()), errRollbackImportNoVchannels)
+		return errors.Mark(merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID()), bulkimport.ErrRollbackImportNoVchannels)
 	}
-	broadcaster, err := s.startBroadcastWithCollectionID(ctx, job.GetCollectionID())
+	broadcaster, err := s.ddl.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
 	if err != nil {
 		return err
 	}
@@ -3383,7 +3387,7 @@ func (s *Server) broadcastRollbackImportMessage(ctx context.Context, job ImportJ
 // WAL message, not local memory, decides which range is applied, and if a retry races a
 // persisted-but-errored broadcast, the control-channel order makes the first range win on
 // every cluster (a duplicate is ignored, never applied on one cluster only).
-func (s *Server) broadcastUpdateImportMessage(ctx context.Context, job ImportJob, fileRows []int64) error {
+func (s *Server) broadcastUpdateImportMessage(ctx context.Context, job bulkimport.ImportJob, fileRows []int64) error {
 	ranges, err := importid.ReserveFileIDRanges(fileRows, s.allocator.AllocN, Params.CommonCfg.ClusterID.GetAsUint64())
 	if err != nil {
 		return err
@@ -3393,7 +3397,7 @@ func (s *Server) broadcastUpdateImportMessage(ctx context.Context, job ImportJob
 	if len(vchannels) == 0 {
 		return merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID())
 	}
-	broadcaster, err := s.startBroadcastWithCollectionID(ctx, job.GetCollectionID())
+	broadcaster, err := s.ddl.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
 	if err != nil {
 		return err
 	}
@@ -3428,8 +3432,8 @@ func (s *Server) broadcastUpdateImportMessage(ctx context.Context, job ImportJob
 func (s *Server) validateAndExecuteImportAction(
 	ctx context.Context,
 	jobID int64,
-	validateState func(job ImportJob) *commonpb.Status,
-	action func(ctx context.Context, job ImportJob) error,
+	validateState func(job bulkimport.ImportJob) *commonpb.Status,
+	action func(ctx context.Context, job bulkimport.ImportJob) error,
 ) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
@@ -3468,7 +3472,7 @@ func (s *Server) validateAndExecuteImportAction(
 // The call is idempotent: if the job is already Committing or Completed it returns success.
 func (s *Server) CommitImport(ctx context.Context, req *datapb.CommitImportRequest) (*commonpb.Status, error) {
 	return s.validateAndExecuteImportAction(ctx, req.GetJobId(),
-		func(job ImportJob) *commonpb.Status {
+		func(job bulkimport.ImportJob) *commonpb.Status {
 			switch job.GetState() {
 			case internalpb.ImportJobState_Committing, internalpb.ImportJobState_Completed:
 				return merr.Success()
@@ -3479,7 +3483,7 @@ func (s *Server) CommitImport(ctx context.Context, req *datapb.CommitImportReque
 					fmt.Sprintf("job %d is in state %s, expected Uncommitted", req.GetJobId(), job.GetState())))
 			}
 		},
-		func(ctx context.Context, job ImportJob) error {
+		func(ctx context.Context, job bulkimport.ImportJob) error {
 			mlog.Info(context.TODO(), "committing import job via WAL broadcast")
 			return s.broadcastCommitImportMessage(ctx, job)
 		},
@@ -3500,17 +3504,21 @@ func (s *Server) CommitImport(ctx context.Context, req *datapb.CommitImportReque
 // flag in this change; that idempotency is a follow-up).
 func (s *Server) AbortImport(ctx context.Context, req *datapb.AbortImportRequest) (*commonpb.Status, error) {
 	return s.validateAndExecuteImportAction(ctx, req.GetJobId(),
-		func(job ImportJob) *commonpb.Status {
+		func(job bulkimport.ImportJob) *commonpb.Status {
 			state := job.GetState()
 			// Idempotent only for a job that was previously Uncommitted and then
 			// user-aborted (its reason is rewritten to importJobReasonAbortedByUser). A
 			// source that failed on its own keeps its real failure reason, so this does
 			// NOT fire for it and each abort re-broadcasts (see the note above).
-			if state == internalpb.ImportJobState_Failed && job.GetReason() == importJobReasonAbortedByUser {
+			if state == internalpb.ImportJobState_Failed && job.GetReason() == bulkimport.ImportJobReasonAbortedByUser {
 				return merr.Success()
 			}
+			if job.GetCommitBroadcastStarted() {
+				return merr.Status(merr.WrapErrImportFailed(
+					fmt.Sprintf("job %d commit broadcast may have started, abort not allowed", req.GetJobId())))
+			}
 			// Committed states are truly terminal and cannot be rolled back.
-			if UnfailableJobStates.Contain(state) {
+			if bulkimport.UnfailableJobStates.Contain(state) {
 				return merr.Status(merr.WrapErrImportFailed(
 					fmt.Sprintf("job %d is in terminal/committed state %s, abort not allowed", req.GetJobId(), state)))
 			}
@@ -3518,7 +3526,7 @@ func (s *Server) AbortImport(ctx context.Context, req *datapb.AbortImportRequest
 			// rollback so the peer cluster's replicated Uncommitted job is released.
 			return nil
 		},
-		func(ctx context.Context, job ImportJob) error {
+		func(ctx context.Context, job bulkimport.ImportJob) error {
 			mlog.Info(context.TODO(), "aborting import job via WAL broadcast")
 			return s.broadcastRollbackImportMessage(ctx, job)
 		},
@@ -3533,7 +3541,7 @@ func (s *Server) HandleCommitVchannel(ctx context.Context, req *datapb.HandleCom
 	}
 	job := s.importMeta.GetJob(ctx, req.GetJobId())
 	if job == nil {
-		forgotten, err := s.importJobForgotten(ctx, req.GetJobId())
+		forgotten, err := ddl.ImportJobForgotten(ctx, req.GetJobId())
 		if err != nil {
 			return merr.Status(err), nil
 		}
@@ -3546,11 +3554,16 @@ func (s *Server) HandleCommitVchannel(ctx context.Context, req *datapb.HandleCom
 	}
 	// Fetch IDs before importMeta takes its write lock. The callback must not
 	// reenter importMeta while updating segment visibility.
-	ids := s.getImportSegmentIDsByVchannel(ctx, req.GetJobId(), req.GetVchannel())
+	ids := bulkimport.GetImportSegmentIDsByVchannel(ctx, s.importMeta, s.meta, req.GetJobId(), req.GetVchannel())
 	err := s.importMeta.HandleCommitVchannel(ctx, req.GetJobId(), req.GetVchannel(), func() error {
-		ops := make([]UpdateOperator, 0, len(ids)*2)
+		if job != nil {
+			if staged, err := s.stageImportChange(ctx, job, req.GetVchannel(), ids, req.GetCommitTimestamp()); staged {
+				return err
+			}
+		}
+		ops := make([]meta.UpdateOperator, 0, len(ids)*2)
 		for _, id := range ids {
-			ops = append(ops, UpdateCommitTimestamp(id, req.GetCommitTimestamp()), UpdateIsImporting(id, false))
+			ops = append(ops, meta.UpdateCommitTimestamp(id, req.GetCommitTimestamp()), meta.UpdateIsImporting(id, false))
 		}
 		if len(ops) == 0 {
 			return nil
@@ -3561,68 +3574,7 @@ func (s *Server) HandleCommitVchannel(ctx context.Context, req *datapb.HandleCom
 		return merr.Status(err), nil
 	}
 	if job != nil && s.meta != nil {
-		s.meta.recomputeDataView(ctx, job.GetCollectionID())
+		s.meta.RecomputeDataView(ctx, job.GetCollectionID())
 	}
 	return merr.Success(), nil
-}
-
-// getImportSegmentIDsByVchannel returns all segment IDs (including sorted segments) belonging to
-// the given import job that are assigned to the given vchannel.
-// Called by the broadcast callback without holding importMeta's mutex.
-//
-// V2 preserves its legacy original/sorted candidate set. V3 only admits the
-// current Completed task outputs that have been materialized as non-empty
-// Flushed segments; zero-row or unaccepted segments never cross the
-// CommitImport fence.
-func (s *Server) getImportSegmentIDsByVchannel(ctx context.Context, jobID int64, vchannel string) []int64 {
-	tasks := s.importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskType))
-	var segIDs []int64
-	for _, task := range tasks {
-		it, ok := task.(*importTask)
-		if !ok {
-			continue
-		}
-		// Collect all candidate segment IDs from this task (safe copies).
-		candidates := make([]int64, 0, len(it.GetSegmentIDs())+len(it.GetSortedSegmentIDs()))
-		candidates = append(candidates, it.GetSegmentIDs()...)
-		candidates = append(candidates, it.GetSortedSegmentIDs()...)
-		for _, segID := range candidates {
-			seg := s.meta.GetSegment(ctx, segID)
-			if seg == nil {
-				continue
-			}
-			if seg.GetInsertChannel() != vchannel {
-				continue
-			}
-			segIDs = append(segIDs, segID)
-		}
-	}
-	tasks = s.importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
-	for _, task := range tasks {
-		it, ok := task.(*importTaskV3)
-		if !ok {
-			continue
-		}
-		if it.GetState() != datapb.ImportTaskStateV2_Completed {
-			continue
-		}
-		var candidates []int64
-		if segmentID := it.task.Load().GetSegmentId(); segmentID != 0 {
-			candidates = append(candidates, segmentID)
-		}
-		for _, segID := range candidates {
-			seg := s.meta.GetSegment(ctx, segID)
-			if seg == nil {
-				continue
-			}
-			if seg.GetInsertChannel() != vchannel {
-				continue
-			}
-			if seg.GetState() != commonpb.SegmentState_Flushed || seg.GetNumOfRows() == 0 || !seg.GetIsImporting() {
-				continue
-			}
-			segIDs = append(segIDs, segID)
-		}
-	}
-	return segIDs
 }

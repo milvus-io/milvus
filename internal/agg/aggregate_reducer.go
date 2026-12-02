@@ -2,12 +2,12 @@ package agg
 
 import (
 	"context"
+	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -16,91 +16,79 @@ import (
 type GroupAggReducer struct {
 	groupByFieldIds []int64
 	aggregates      []*planpb.Aggregate
-	hashValsMap     map[uint64]*Bucket
 	groupLimit      int64
 	schema          *schemapb.CollectionSchema
+	layout          func() (*aggregationLayout, error)
+}
+
+// aggregationLayout is immutable and scoped to one reducer's read schema.
+// Payload validation and empty materialization share this schema-derived layout.
+type aggregationLayout struct {
+	groupFields []*schemapb.FieldSchema
+	columnTypes []schemapb.DataType
 }
 
 func NewGroupAggReducer(groupByFieldIds []int64, aggregates []*planpb.Aggregate, groupLimit int64, schema *schemapb.CollectionSchema) *GroupAggReducer {
-	return &GroupAggReducer{
+	reducer := &GroupAggReducer{
 		groupByFieldIds: groupByFieldIds,
 		aggregates:      aggregates,
-		hashValsMap:     make(map[uint64]*Bucket), // Initialize hashValsMap
 		groupLimit:      groupLimit,
 		schema:          schema,
 	}
+	reducer.layout = sync.OnceValues(reducer.prepareLayout)
+	return reducer
 }
 
-type AggregationResult struct {
+// PartialAggregationResult is a mergeable aggregate contribution. No columns
+// represents Empty, the merge identity; otherwise columns contain aggregate rows.
+// Its zero value is Empty. Construct Values through DecodePartial.
+// AllRetrieveCount is accounting metadata, never an emptiness discriminator.
+type PartialAggregationResult struct {
 	fieldDatas       []*schemapb.FieldData
 	allRetrieveCount int64
 }
 
-func NewAggregationResult(fieldDatas []*schemapb.FieldData, allRetrieveCount int64) *AggregationResult {
+func newPartialAggregationResult(fieldDatas []*schemapb.FieldData, allRetrieveCount int64) *PartialAggregationResult {
 	if fieldDatas == nil {
 		fieldDatas = make([]*schemapb.FieldData, 0)
 	}
-	return &AggregationResult{
+	return &PartialAggregationResult{
 		fieldDatas:       fieldDatas,
 		allRetrieveCount: allRetrieveCount,
 	}
 }
 
 // GetFieldDatas returns the fieldDatas slice
-func (ar *AggregationResult) GetFieldDatas() []*schemapb.FieldData {
+func (ar *PartialAggregationResult) GetFieldDatas() []*schemapb.FieldData {
 	return ar.fieldDatas
 }
 
-func (ar *AggregationResult) GetAllRetrieveCount() int64 {
+func (ar *PartialAggregationResult) GetAllRetrieveCount() int64 {
 	return ar.allRetrieveCount
 }
 
-func (reducer *GroupAggReducer) EmptyAggResult() (*AggregationResult, error) {
-	helper, err := typeutil.CreateSchemaHelper(reducer.schema)
+// emptyFields describes the aggregate layout without inventing a contribution.
+func (reducer *GroupAggReducer) emptyFields() ([]*schemapb.FieldData, error) {
+	layout, err := reducer.layout()
 	if err != nil {
 		return nil, err
 	}
-	ret := NewAggregationResult(nil, 0)
-	appendEmptyField := func(fieldId int64) error {
-		field, err := helper.GetFieldFromID(fieldId)
-		if err != nil {
-			return err
-		}
-		emptyFieldData, err := typeutil.GenEmptyFieldData(field)
-		if err != nil {
-			return err
-		}
-		ret.fieldDatas = append(ret.fieldDatas, emptyFieldData)
-		return nil
-	}
-
-	for _, grpFid := range reducer.groupByFieldIds {
-		err := appendEmptyField(grpFid)
+	fields := make([]*schemapb.FieldData, 0, len(layout.columnTypes))
+	for _, field := range layout.groupFields {
+		column, err := typeutil.GenEmptyFieldData(field)
 		if err != nil {
 			return nil, err
 		}
+		fields = append(fields, column)
 	}
-	for _, agg := range reducer.aggregates {
-		if agg.GetOp() == planpb.AggregateOp_count {
-			countField := genEmptyLongFieldData(schemapb.DataType_Int64, []int64{0})
-			ret.fieldDatas = append(ret.fieldDatas, countField)
-		} else {
-			field, err := helper.GetFieldFromID(agg.GetFieldId())
-			if err != nil {
-				return nil, merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
-			}
-			resultType, err := getAggregateResultType(agg.GetOp(), field.GetDataType())
-			if err != nil {
-				return nil, merr.Wrapf(err, "failed to get result type for aggregate fieldID %d", agg.GetFieldId())
-			}
-			emptyFieldData, err := genEmptyFieldDataByType(resultType)
-			if err != nil {
-				return nil, merr.Wrapf(err, "failed to generate empty field data for result type %s", resultType.String())
-			}
-			ret.fieldDatas = append(ret.fieldDatas, emptyFieldData)
+	for _, resultType := range layout.columnTypes[len(layout.groupFields):] {
+		column, err := genEmptyFieldDataByType(resultType)
+		if err != nil {
+			return nil, err
 		}
+		fields = append(fields, column)
 	}
-	return ret, nil
+	return fields, nil
 }
 
 func genEmptyLongFieldData(dataType schemapb.DataType, data []int64) *schemapb.FieldData {
@@ -118,13 +106,13 @@ func genEmptyLongFieldData(dataType schemapb.DataType, data []int64) *schemapb.F
 func genEmptyFieldDataByType(dataType schemapb.DataType) (*schemapb.FieldData, error) {
 	switch dataType {
 	case schemapb.DataType_Int64:
-		return genEmptyLongFieldData(dataType, []int64{0}), nil
+		return genEmptyLongFieldData(dataType, nil), nil
 	case schemapb.DataType_Double:
 		return &schemapb.FieldData{
 			Type: dataType,
 			Field: &schemapb.FieldData_Scalars{
 				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{0}}},
+					Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: nil}},
 				},
 			},
 		}, nil
@@ -133,7 +121,7 @@ func genEmptyFieldDataByType(dataType schemapb.DataType) (*schemapb.FieldData, e
 			Type: dataType,
 			Field: &schemapb.FieldData_Scalars{
 				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{0}}},
+					Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: nil}},
 				},
 			},
 		}, nil
@@ -142,7 +130,7 @@ func genEmptyFieldDataByType(dataType schemapb.DataType) (*schemapb.FieldData, e
 			Type: dataType,
 			Field: &schemapb.FieldData_Scalars{
 				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{0}}},
+					Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: nil}},
 				},
 			},
 		}, nil
@@ -156,7 +144,7 @@ func genEmptyFieldDataByType(dataType schemapb.DataType) (*schemapb.FieldData, e
 			},
 		}, nil
 	case schemapb.DataType_Timestamptz:
-		return genEmptyLongFieldData(dataType, []int64{0}), nil
+		return &schemapb.FieldData{Type: dataType, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{}}}}}, nil
 	default:
 		// For other types, try to use the original field's GenEmptyFieldData
 		return nil, merr.WrapErrParameterInvalidMsg("unsupported data type for aggregate result: %s", dataType.String())
@@ -170,8 +158,8 @@ func getAggregateResultType(op planpb.AggregateOp, inputType schemapb.DataType) 
 	case planpb.AggregateOp_count:
 		// count aggregation always returns Int64
 		return schemapb.DataType_Int64, nil
-	case planpb.AggregateOp_avg:
-		// avg aggregation always returns Double
+	case planpb.AggregateOp_avg, planpb.AggregateOp_mean, planpb.AggregateOp_m2:
+		// avg and the variance state mean and m2 always return Double
 		return schemapb.DataType_Double, nil
 	case planpb.AggregateOp_min, planpb.AggregateOp_max:
 		// min/max keep the original field type
@@ -193,39 +181,51 @@ func getAggregateResultType(op planpb.AggregateOp, inputType schemapb.DataType) 
 	}
 }
 
-// validateAggregationResults validates the input AggregationResult slice
-// It checks:
-// 1. Each result's fieldDatas length equals numGroupingKeys + numAggs
-// 2. No nil fieldData in any result
-// 3. Each fieldData's Type matches the expected type from schema
-func (reducer *GroupAggReducer) validateAggregationResults(results []*AggregationResult) error {
+// prepareLayout resolves the fixed grouping and aggregate types once, rather
+// than rebuilding the full schema index for every segment or worker response.
+func (reducer *GroupAggReducer) prepareLayout() (*aggregationLayout, error) {
 	if reducer.schema == nil {
-		return merr.WrapErrParameterInvalidMsg("schema is nil, cannot validate field types")
+		return nil, merr.WrapErrParameterInvalidMsg("schema is nil, cannot validate field types")
 	}
 
 	helper, err := typeutil.CreateSchemaHelper(reducer.schema)
 	if err != nil {
-		return merr.Wrap(err, "failed to create schema helper")
+		return nil, merr.Wrap(err, "failed to create schema helper")
 	}
 
 	numGroupingKeys := len(reducer.groupByFieldIds)
 	numAggs := len(reducer.aggregates)
 	expectedColumnCount := numGroupingKeys + numAggs
 
-	// Build expected types for each column
-	expectedTypes := make([]schemapb.DataType, 0, expectedColumnCount)
+	layout := &aggregationLayout{
+		groupFields: make([]*schemapb.FieldSchema, 0, numGroupingKeys),
+		columnTypes: make([]schemapb.DataType, 0, expectedColumnCount),
+	}
 
 	// Add types for grouping keys
 	for _, fieldID := range reducer.groupByFieldIds {
 		field, err := helper.GetFieldFromID(fieldID)
 		if err != nil {
-			return merr.Wrapf(err, "failed to get field schema for groupBy fieldID %d", fieldID)
+			return nil, merr.Wrapf(err, "failed to get field schema for groupBy fieldID %d", fieldID)
 		}
-		expectedTypes = append(expectedTypes, field.GetDataType())
+		layout.groupFields = append(layout.groupFields, field)
+		layout.columnTypes = append(layout.columnTypes, field.GetDataType())
 	}
 
 	// Add types for aggregates
-	for _, agg := range reducer.aggregates {
+	aggs := reducer.aggregates
+	isVarState := func(i int, op planpb.AggregateOp, fieldID int64) bool {
+		return i >= 0 && i < len(aggs) && aggs[i].GetOp() == op && aggs[i].GetFieldId() == fieldID
+	}
+	for idx, agg := range aggs {
+		op, fieldID := agg.GetOp(), agg.GetFieldId()
+		badMean := op == planpb.AggregateOp_mean && (!isVarState(idx+1, planpb.AggregateOp_count, fieldID) ||
+			!isVarState(idx+2, planpb.AggregateOp_m2, fieldID))
+		badM2 := op == planpb.AggregateOp_m2 && !isVarState(idx-2, planpb.AggregateOp_mean, fieldID)
+		if badMean || badM2 {
+			return nil, merr.WrapErrServiceInternalMsg("aggregate %d of field %d is not part of a mean, count, m2 variance state",
+				idx, fieldID)
+		}
 		var expectedType schemapb.DataType
 		if agg.GetOp() == planpb.AggregateOp_count {
 			// count aggregation always returns Int64
@@ -233,15 +233,29 @@ func (reducer *GroupAggReducer) validateAggregationResults(results []*Aggregatio
 		} else {
 			field, err := helper.GetFieldFromID(agg.GetFieldId())
 			if err != nil {
-				return merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
+				return nil, merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
 			}
 			expectedType, err = getAggregateResultType(agg.GetOp(), field.GetDataType())
 			if err != nil {
-				return merr.Wrapf(err, "failed to get aggregate result type for aggregate fieldID %d", agg.GetFieldId())
+				return nil, merr.Wrapf(err, "failed to get aggregate result type for aggregate fieldID %d", agg.GetFieldId())
 			}
 		}
-		expectedTypes = append(expectedTypes, expectedType)
+		layout.columnTypes = append(layout.columnTypes, expectedType)
 	}
+
+	return layout, nil
+}
+
+// validatePartialAggregationResults checks every payload against the shared
+// layout. Only schema resolution is cached; payload validation always runs.
+func (reducer *GroupAggReducer) validatePartialAggregationResults(results []*PartialAggregationResult) error {
+	layout, err := reducer.layout()
+	if err != nil {
+		return err
+	}
+	expectedTypes := layout.columnTypes
+	expectedColumnCount := len(expectedTypes)
+	numGroupingKeys, numAggs := len(reducer.groupByFieldIds), len(reducer.aggregates)
 
 	// Validate each result
 	for resultIdx, result := range results {
@@ -275,21 +289,17 @@ func (reducer *GroupAggReducer) validateAggregationResults(results []*Aggregatio
 	return nil
 }
 
-func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*AggregationResult) (*AggregationResult, error) {
-	if len(results) == 0 {
-		return reducer.EmptyAggResult()
-	}
-
-	// Validate input results before processing
-	if err := reducer.validateAggregationResults(results); err != nil {
-		return nil, err
-	}
-
+func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*PartialAggregationResult) (*PartialAggregationResult, error) {
 	if len(results) == 1 {
 		return results[0], nil
 	}
-
-	// 0. set up aggregates
+	if len(reducer.groupByFieldIds) > 0 {
+		buffer := reducer.NewBuffer()
+		if err := buffer.Merge(results); err != nil {
+			return nil, err
+		}
+		return buffer.Result()
+	}
 	aggs := make([]AggregateBase, len(reducer.aggregates))
 	for idx, aggPb := range reducer.aggregates {
 		agg, err := FromPB(aggPb)
@@ -299,17 +309,104 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 		aggs[idx] = agg
 	}
 
-	// 1. set up hashers and accumulators
-	numGroupingKeys := len(reducer.groupByFieldIds)
-	numAggs := len(reducer.aggregates)
-	hashers := make([]FieldAccessor, numGroupingKeys)
-	accumulators := make([]FieldAccessor, numAggs)
-	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // results[0] is safe: empty/single-result cases already returned above
+	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty/single-result cases already returned above
 	outputColumnCount := len(firstFieldData)
+	accumulators := make([]FieldAccessor, len(reducer.aggregates))
 	for idx, fieldData := range firstFieldData {
 		accessor, err := NewFieldAccessor(fieldData.GetType())
 		if err != nil {
 			return nil, err
+		}
+		accumulators[idx] = accessor
+	}
+
+	reducedResult := newPartialAggregationResult(nil, 0)
+	reducedResult.fieldDatas = typeutil.PrepareResultFieldData(firstFieldData, 1)
+	rows := make([]*Row, len(results))
+	for idx, result := range results {
+		reducedResult.allRetrieveCount += result.GetAllRetrieveCount()
+		fieldValues := make([]*FieldValue, outputColumnCount)
+		for col := 0; col < outputColumnCount; col++ {
+			fieldData := result.GetFieldDatas()[col]
+			accumulators[col].SetVals(fieldData)
+			if accumulators[col].IsNullAt(0) {
+				fieldValues[col] = NewNullFieldValue()
+			} else {
+				fieldValues[col] = NewFieldValue(accumulators[col].ValAt(0))
+			}
+		}
+		rows[idx] = NewRow(fieldValues)
+	}
+	for row := 1; row < len(rows); row++ {
+		if err := rows[0].Merge(rows[row], 0, aggs); err != nil {
+			return nil, err
+		}
+	}
+	if err := AssembleSingleRow(outputColumnCount, rows[0], reducedResult.fieldDatas); err != nil {
+		return nil, err
+	}
+	return reducedResult, nil
+}
+
+// GroupAggBuffer retains one grouped accumulation independently of the reducer.
+type GroupAggBuffer struct {
+	reducer          *GroupAggReducer      // Aggregation definitions and group limit for this buffer.
+	hashValsMap      map[uint64]*Bucket    // Accumulated group values and aggregate state by hash.
+	firstFieldData   []*schemapb.FieldData // Empty output column templates from the first partial.
+	totalGroupCount  int64                 // Number of distinct groups accumulated.
+	allRetrieveCount int64                 // Retrieve count summed across merged partials.
+	limitReached     bool                  // Whether the configured group limit has been reached.
+}
+
+// NewBuffer creates a grouped output Buffer for one merge or ReduceStream.
+func (reducer *GroupAggReducer) NewBuffer() *GroupAggBuffer {
+	return &GroupAggBuffer{reducer: reducer, hashValsMap: make(map[uint64]*Bucket)}
+}
+
+// Merge accumulates grouped partial results without assembling the output.
+func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
+	if len(buffer.reducer.groupByFieldIds) == 0 {
+		return merr.WrapErrServiceInternalMsg("incremental group aggregation requires at least one Group By field")
+	}
+	if len(results) == 0 {
+		return nil
+	}
+	values := make([]*PartialAggregationResult, 0, len(results))
+	for _, result := range results {
+		if result == nil {
+			return merr.WrapErrServiceInternalMsg("nil aggregate partial")
+		}
+		buffer.allRetrieveCount += result.GetAllRetrieveCount()
+		if !result.IsEmpty() {
+			values = append(values, result)
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	results = values
+
+	aggs := make([]AggregateBase, len(buffer.reducer.aggregates))
+	for idx, aggPb := range buffer.reducer.aggregates {
+		agg, err := FromPB(aggPb)
+		if err != nil {
+			return err
+		}
+		aggs[idx] = agg
+	}
+
+	numGroupingKeys := len(buffer.reducer.groupByFieldIds)
+	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty partials were filtered above
+	outputColumnCount := len(firstFieldData)
+	if buffer.firstFieldData == nil {
+		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
+	}
+	hashers := make([]FieldAccessor, numGroupingKeys)
+	accumulators := make([]FieldAccessor, len(buffer.reducer.aggregates))
+	for idx, fieldData := range firstFieldData {
+		accessor, err := NewFieldAccessor(fieldData.GetType())
+		if err != nil {
+			return err
 		}
 		if idx < numGroupingKeys {
 			hashers[idx] = accessor
@@ -317,49 +414,15 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 			accumulators[idx-numGroupingKeys] = accessor
 		}
 	}
-	reducedResult := NewAggregationResult(nil, 0)
-	isGlobal := numGroupingKeys == 0
-	if isGlobal {
-		reducedResult.fieldDatas = typeutil.PrepareResultFieldData(firstFieldData, 1)
-		rows := make([]*Row, len(results))
-		for idx, result := range results {
-			reducedResult.allRetrieveCount += result.GetAllRetrieveCount()
-			fieldValues := make([]*FieldValue, outputColumnCount)
-			for col := 0; col < outputColumnCount; col++ {
-				fieldData := result.GetFieldDatas()[col]
-				accumulators[col].SetVals(fieldData)
-				if accumulators[col].IsNullAt(0) {
-					fieldValues[col] = NewNullFieldValue()
-				} else {
-					fieldValues[col] = NewFieldValue(accumulators[col].ValAt(0))
-				}
-			}
-			rows[idx] = NewRow(fieldValues)
-		}
-		for r := 1; r < len(rows); r++ {
-			for c := 0; c < outputColumnCount; c++ {
-				rows[0].UpdateFieldValue(rows[r], c, aggs[c])
-			}
-		}
-		AssembleSingleRow(outputColumnCount, rows[0], reducedResult.fieldDatas)
-		return reducedResult, nil
-	}
 
-	// 2. compute hash values for all rows in the result retrieved
-	var totalGroupCount int64 = 0
 	maxGroupByGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()
-	limitReached := false
 	for _, result := range results {
-		if result == nil {
-			return nil, merr.WrapErrServiceInternalMsg("input result from any sources cannot be nil")
-		}
-		reducedResult.allRetrieveCount += result.GetAllRetrieveCount()
 		fieldDatas := result.GetFieldDatas()
 		if outputColumnCount != len(fieldDatas) {
-			return nil, merr.WrapErrServiceInternalMsg("retrieved results from different segments have different size of columns")
+			return merr.WrapErrServiceInternalMsg("retrieved results from different segments have different size of columns")
 		}
 		if outputColumnCount == 0 {
-			return nil, merr.WrapErrServiceInternalMsg("retrieved results have no column data")
+			return merr.WrapErrServiceInternalMsg("retrieved results have no column data")
 		}
 		rowCount := -1
 		for i := 0; i < outputColumnCount; i++ {
@@ -373,11 +436,11 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 				rowCount = hashers[i].RowCount()
 			} else if i < numGroupingKeys {
 				if rowCount != hashers[i].RowCount() {
-					return nil, merr.WrapErrServiceInternalMsg("field data:%d for different columns have different row count, %d vs %d, wrong state",
+					return merr.WrapErrServiceInternalMsg("field data:%d for different columns have different row count, %d vs %d, wrong state",
 						i, rowCount, hashers[i].RowCount())
 				}
 			} else if rowCount != accumulators[i-numGroupingKeys].RowCount() {
-				return nil, merr.WrapErrServiceInternalMsg("field data:%d for different columns have different row count, %d vs %d, wrong state",
+				return merr.WrapErrServiceInternalMsg("field data:%d for different columns have different row count, %d vs %d, wrong state",
 					i, rowCount, accumulators[i-numGroupingKeys].RowCount())
 			}
 		}
@@ -397,95 +460,190 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 					} else {
 						rowFieldValues[col] = NewFieldValue(hashers[col].ValAt(row))
 					}
+				} else if accumulators[col-numGroupingKeys].IsNullAt(row) {
+					rowFieldValues[col] = NewNullFieldValue()
 				} else {
-					if accumulators[col-numGroupingKeys].IsNullAt(row) {
-						rowFieldValues[col] = NewNullFieldValue()
-					} else {
-						rowFieldValues[col] = NewFieldValue(accumulators[col-numGroupingKeys].ValAt(row))
-					}
+					rowFieldValues[col] = NewFieldValue(accumulators[col-numGroupingKeys].ValAt(row))
 				}
 			}
+
 			newRow := NewRow(rowFieldValues)
-			if bucket := reducer.hashValsMap[hashVal]; bucket == nil {
-				// New group: check groupLimit before adding.
-				// When limitReached, new groups/sub-groups are skipped, but
-				// accumulation into existing groups continues (line 434).
-				// This is intentional: groupLimit controls the number of output
-				// groups, not the amount of input data processed. Existing groups
-				// should accumulate all matching rows for correct aggregation
-				// (e.g., count/sum must reflect all data, not just early rows).
-				if limitReached {
+			bucket := buffer.hashValsMap[hashVal]
+			if bucket == nil {
+				if buffer.limitReached {
 					continue
 				}
-				newBucket := NewBucket()
-				newBucket.AddRow(newRow)
-				totalGroupCount++
-				reducer.hashValsMap[hashVal] = newBucket
-				if reducer.groupLimit != -1 && totalGroupCount >= reducer.groupLimit {
-					limitReached = true
+				bucket = NewBucket()
+				bucket.AddRow(newRow)
+				buffer.hashValsMap[hashVal] = bucket
+				buffer.totalGroupCount++
+				buffer.limitReached = buffer.reducer.groupLimit != -1 && buffer.totalGroupCount >= buffer.reducer.groupLimit
+			} else if rowIndex := bucket.Find(newRow, numGroupingKeys); rowIndex == NONE {
+				if buffer.limitReached {
+					continue
 				}
-			} else {
-				if rowIdx := bucket.Find(newRow, numGroupingKeys); rowIdx == NONE {
-					// New sub-group in existing bucket: check groupLimit
-					if limitReached {
-						continue
-					}
-					bucket.AddRow(newRow)
-					totalGroupCount++
-					if reducer.groupLimit != -1 && totalGroupCount >= reducer.groupLimit {
-						limitReached = true
-					}
-				} else {
-					if err := bucket.Accumulate(newRow, rowIdx, numGroupingKeys, aggs); err != nil {
-						return nil, err
-					}
-				}
+				bucket.AddRow(newRow)
+				buffer.totalGroupCount++
+				buffer.limitReached = buffer.reducer.groupLimit != -1 && buffer.totalGroupCount >= buffer.reducer.groupLimit
+			} else if err := bucket.Accumulate(newRow, rowIndex, numGroupingKeys, aggs); err != nil {
+				return err
 			}
-			if totalGroupCount > maxGroupByGroups {
-				return nil, merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
+			if buffer.totalGroupCount > maxGroupByGroups {
+				return merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
 					"Add filters or increase common.groupBy.maxGroups (current: %d)",
-					totalGroupCount, maxGroupByGroups)
+					buffer.totalGroupCount, maxGroupByGroups)
 			}
-			// Don't guarantee specific groups to be returned before milvus support order by
 		}
 	}
+	return nil
+}
 
-	// 3. assemble reduced buckets into retrievedResult
-	reducedResult.fieldDatas = typeutil.PrepareResultFieldData(firstFieldData, totalGroupCount)
-	for _, bucket := range reducer.hashValsMap {
-		err := AssembleBucket(bucket, reducedResult.GetFieldDatas())
-		if err != nil {
+// Result assembles the accumulated grouped result.
+func (buffer *GroupAggBuffer) Result() (*PartialAggregationResult, error) {
+	if buffer.firstFieldData == nil {
+		return newPartialAggregationResult(nil, buffer.allRetrieveCount), nil
+	}
+	reducedResult := newPartialAggregationResult(nil, buffer.allRetrieveCount)
+	reducedResult.fieldDatas = typeutil.PrepareResultFieldData(buffer.firstFieldData, buffer.totalGroupCount)
+	for _, bucket := range buffer.hashValsMap {
+		if err := AssembleBucket(bucket, reducedResult.GetFieldDatas()); err != nil {
 			return nil, err
 		}
 	}
 	return reducedResult, nil
 }
 
-func InternalResult2AggResult(results []*internalpb.RetrieveResults) []*AggregationResult {
-	aggResults := make([]*AggregationResult, len(results))
-	for i := 0; i < len(results); i++ {
-		aggResults[i] = NewAggregationResult(results[i].GetFieldsData(), results[i].GetAllRetrieveCount())
+// FinalAggregationResult is presentation data and cannot be passed to Merge.
+// Only the final consumer (Proxy) may finalize an aggregate contribution.
+type FinalAggregationResult struct {
+	fieldDatas       []*schemapb.FieldData
+	allRetrieveCount int64
+}
+
+func (r *FinalAggregationResult) GetFieldDatas() []*schemapb.FieldData { return r.fieldDatas }
+func (r *FinalAggregationResult) GetAllRetrieveCount() int64           { return r.allRetrieveCount }
+func (r *PartialAggregationResult) IsEmpty() bool                      { return len(r.fieldDatas) == 0 }
+
+// DecodePartial validates the wire columns and canonicalizes a zero-row payload
+// to Empty. NULL rows and real zero values remain Values.
+func (reducer *GroupAggReducer) DecodePartial(fields []*schemapb.FieldData, count int64) (*PartialAggregationResult, error) {
+	result := newPartialAggregationResult(fields, count)
+	if result.IsEmpty() {
+		return result, nil
 	}
-	return aggResults
-}
-
-func AggResult2internalResult(aggRes *AggregationResult) *internalpb.RetrieveResults {
-	return &internalpb.RetrieveResults{FieldsData: aggRes.GetFieldDatas(), AllRetrieveCount: aggRes.GetAllRetrieveCount()}
-}
-
-func SegcoreResults2AggResult(results []*segcorepb.RetrieveResults) ([]*AggregationResult, error) {
-	aggResults := make([]*AggregationResult, len(results))
-	for i := 0; i < len(results); i++ {
-		if results[i] == nil {
-			return nil, merr.WrapErrServiceInternalMsg("input segcore query results from any sources cannot be nil")
+	if err := reducer.validatePartialAggregationResults([]*PartialAggregationResult{result}); err != nil {
+		return nil, err
+	}
+	rows := -1
+	for i, field := range fields {
+		accessor, err := NewFieldAccessor(field.GetType())
+		if err != nil {
+			return nil, err
 		}
-		fieldsData := results[i].GetFieldsData()
-		allRetrieveCount := results[i].GetAllRetrieveCount()
-		aggResults[i] = NewAggregationResult(fieldsData, allRetrieveCount)
+		accessor.SetVals(field)
+		n := accessor.RowCount()
+		if rows == -1 {
+			rows = n
+		}
+		validity := typeutil.GetFieldDataValidData(field)
+		if n != rows || (len(validity) != 0 && len(validity) != n) {
+			return nil, merr.WrapErrServiceInternalMsg("inconsistent aggregate column cardinality at column %d", i)
+		}
 	}
-	return aggResults, nil
+	if len(reducer.groupByFieldIds) == 0 && rows > 1 {
+		return nil, merr.WrapErrServiceInternalMsg("global aggregate partial has %d rows, expected at most one", rows)
+	}
+	if rows == 0 {
+		return newPartialAggregationResult(nil, count), nil
+	}
+	return result, nil
 }
 
-func AggResult2segcoreResult(aggRes *AggregationResult) *segcorepb.RetrieveResults {
-	return &segcorepb.RetrieveResults{FieldsData: aggRes.GetFieldDatas(), AllRetrieveCount: aggRes.GetAllRetrieveCount()}
+func (reducer *GroupAggReducer) DecodeInternalResults(results []*internalpb.RetrieveResults) ([]*PartialAggregationResult, error) {
+	partials := make([]*PartialAggregationResult, 0, len(results))
+	for _, result := range results {
+		if result == nil {
+			return nil, merr.WrapErrServiceInternalMsg("nil aggregate response")
+		}
+		partial, err := reducer.DecodePartial(result.GetFieldsData(), result.GetAllRetrieveCount())
+		if err != nil {
+			return nil, err
+		}
+		partials = append(partials, partial)
+	}
+	return partials, nil
+}
+
+// Merge preserves Empty as an identity at every level of distributed reduction.
+func (reducer *GroupAggReducer) Merge(ctx context.Context, results []*PartialAggregationResult) (*PartialAggregationResult, error) {
+	values := make([]*PartialAggregationResult, 0, len(results))
+	var count int64
+	for _, result := range results {
+		if result == nil {
+			return nil, merr.WrapErrServiceInternalMsg("nil aggregate partial")
+		}
+		count += result.allRetrieveCount
+		if !result.IsEmpty() {
+			values = append(values, result)
+		}
+	}
+	if len(values) == 0 {
+		return newPartialAggregationResult(nil, count), nil
+	}
+	merged, err := reducer.mergeValues(ctx, values)
+	if err != nil {
+		return nil, err
+	}
+	return newPartialAggregationResult(merged.fieldDatas, count), nil
+}
+
+// EncodePartial materializes mergeable columns for the reduction pipeline.
+// Global Empty has one identity row (count=0, other states=NULL); GROUP BY
+// Empty has zero groups. A global zero-row payload would break older reducers
+// that read row zero. The shared validity setter keeps both wire locations in
+// sync, including when later sorting and slicing materialize new columns.
+func (reducer *GroupAggReducer) EncodePartial(result *PartialAggregationResult) (*internalpb.RetrieveResults, error) {
+	fields := result.fieldDatas
+	if result.IsEmpty() {
+		var err error
+		fields, err = reducer.emptyFields()
+		if err != nil {
+			return nil, err
+		}
+		if len(reducer.groupByFieldIds) == 0 {
+			for i, aggregate := range reducer.aggregates {
+				value := NewNullFieldValue()
+				if aggregate.GetOp() == planpb.AggregateOp_count {
+					value = NewFieldValue(int64(0))
+				}
+				if err := AssembleSingleValue(value, fields[i]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	// Each consumer owns its field envelopes (names, IDs and validity reference).
+	// Scalar payloads and validity bitmaps remain read-only; sorting/slicing
+	// materializes new columns. Even the single-input fast path can therefore
+	// share data without letting output remapping modify a retained partial.
+	wireFields := make([]*schemapb.FieldData, len(fields))
+	for i, field := range fields {
+		wireFields[i] = &schemapb.FieldData{
+			Type: field.GetType(), FieldName: field.GetFieldName(), FieldId: field.GetFieldId(),
+			IsDynamic: field.GetIsDynamic(),
+			Field:     &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: field.GetScalars().GetData()}},
+		}
+		typeutil.SetFieldDataValidData(wireFields[i], typeutil.GetFieldDataValidData(field))
+	}
+	return &internalpb.RetrieveResults{FieldsData: wireFields, AllRetrieveCount: result.allRetrieveCount}, nil
+}
+
+// Finalize ends reduction. Empty global input yields count=0 and NULL for
+// aggregates with no candidate; empty GROUP BY input yields zero groups.
+func (reducer *GroupAggReducer) Finalize(result *PartialAggregationResult) (*FinalAggregationResult, error) {
+	wire, err := reducer.EncodePartial(result)
+	if err != nil {
+		return nil, err
+	}
+	return &FinalAggregationResult{fieldDatas: wire.FieldsData, allRetrieveCount: wire.AllRetrieveCount}, nil
 }

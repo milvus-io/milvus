@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -53,10 +54,45 @@ var (
 	_ InsertOption = (*columnBasedDataOption)(nil)
 )
 
+// WriteConditionOp specifies the comparison operator for a conditional upsert.
+type WriteConditionOp = milvuspb.WriteCondition_Op
+
+const (
+	WriteConditionOpGT  WriteConditionOp = milvuspb.WriteCondition_GT
+	WriteConditionOpGTE WriteConditionOp = milvuspb.WriteCondition_GTE
+)
+
+// MissingRowPolicy specifies how a conditional upsert handles rows whose primary key
+// does not exist yet.
+type MissingRowPolicy = milvuspb.WriteCondition_MissingRowPolicy
+
+const (
+	InsertIfMissing MissingRowPolicy = milvuspb.WriteCondition_INSERT_IF_MISSING
+	SkipIfMissing   MissingRowPolicy = milvuspb.WriteCondition_SKIP_IF_MISSING
+	ErrorIfMissing  MissingRowPolicy = milvuspb.WriteCondition_ERROR_IF_MISSING
+)
+
+// WriteCondition specifies a business-version guard for conditional upsert.
+// When configured, Proxy compares the incoming integer version in Field against
+// the stored version using Op and writes only qualifying rows.
+//
+// Upgrade all serving Proxies before using a condition. Older Proxies can
+// ignore the condition and perform an unconditional upsert.
+// With streaming.partialUpdate.enableCAS disabled, a concurrent write can
+// invalidate the version comparison before commit. Each channel commits
+// independently, so a request spanning channels can partially commit.
+type WriteCondition struct {
+	Field     string
+	Op        WriteConditionOp
+	OnMissing MissingRowPolicy
+}
+
 type columnBasedDataOption struct {
 	collName      string
 	partitionName string
 	namespace     *string
+	rlsPrincipal  string
+	skipRLS       bool
 	columns       []column.Column
 	partialUpdate bool
 
@@ -65,6 +101,10 @@ type columnBasedDataOption struct {
 	// preserves callers that set the gRPC header directly on ctx. Upsert rejects a
 	// configured option key and Delete has no way to set it.
 	idempotencyKey string
+
+	// writeCondition is only honored by Upsert. Insert rejects a configured
+	// writeCondition rather than silently dropping it.
+	writeCondition *WriteCondition
 
 	// deferredErr captures construction-time errors from builder helpers (e.g. WithStructArrayColumn)
 	// so they surface on InsertRequest/UpsertRequest rather than panicking in the chain.
@@ -87,6 +127,17 @@ func unsupportedDMLIdempotencyKeyError(operation string) error {
 	return errors.Mark(
 		merr.WrapErrParameterInvalid("Insert", operation, "idempotency key is only supported for Insert"),
 		errIdempotencyKeyUnsupportedForDML,
+	)
+}
+
+// errWriteConditionUnsupportedForDML is a sentinel marking the "write condition
+// is only valid for Upsert" rejection so Insert short-circuits schema retry.
+var errWriteConditionUnsupportedForDML = errors.New("write condition is only supported for Upsert")
+
+func unsupportedDMLWriteConditionError(operation string) error {
+	return errors.Mark(
+		merr.WrapErrParameterInvalid("Upsert", operation, "write condition is only supported for Upsert"),
+		errWriteConditionUnsupportedForDML,
 	)
 }
 
@@ -140,6 +191,12 @@ func (opt *columnBasedDataOption) processInsertColumns(colSchema *entity.Schema,
 		// make non-nullable created column fit nullable field definition
 		if field.Nullable {
 			col.SetNullable(true)
+		}
+		// likewise for element-nullable struct sub-fields
+		if field.DataType == entity.FieldTypeArray && field.ElementType == entity.FieldTypeStruct && field.StructSchema != nil {
+			if err := column.ApplyStructSchema(col, field.StructSchema); err != nil {
+				return nil, 0, err
+			}
 		}
 
 		mNameColumn[col.Name()] = col
@@ -259,6 +316,13 @@ func (opt *columnBasedDataOption) WithInt64Column(colName string, data []int64) 
 	return opt.WithColumns(column)
 }
 
+// WithTimestamptzColumn appends a TIMESTAMPTZ column for Insert or Upsert.
+// Times are normalized to UTC and truncated to microsecond precision.
+func (opt *columnBasedDataOption) WithTimestamptzColumn(colName string, data []time.Time) *columnBasedDataOption {
+	column := column.NewColumnTimestamptz(colName, data)
+	return opt.WithColumns(column)
+}
+
 func (opt *columnBasedDataOption) WithVarcharColumn(colName string, data []string) *columnBasedDataOption {
 	column := column.NewColumnVarChar(colName, data)
 	return opt.WithColumns(column)
@@ -309,7 +373,12 @@ func (opt *columnBasedDataOption) WithInt8VectorColumn(colName string, dim int, 
 // `rows` is a per-collection-row list; a nil entry represents a null StructArray row. Each
 // non-null entry is a map keyed by sub-field name. The value for a scalar sub-field must be
 // `[]<T>` (e.g. []int32, []string); the value for a vector sub-field must be
-// `[][]float32` / `[][]byte` / `[][]int8` matching the vector type.
+// `[][]float32` / `[][]byte` / `[][]int8` matching the vector type; the value for an Array<T>
+// sub-field must be `[][]<T>`.
+//
+// For a nullable sub-field, a null element is a nil pointer in `[]*<T>`, a nil vector, or a nil
+// inner array; a null leaf of an element-nullable Array<T> sub-field is a nil pointer in
+// `[][]*<T>`. A nullable sub-field may be omitted from a row, making all its elements null.
 //
 // Example:
 //
@@ -365,9 +434,44 @@ func (opt *columnBasedDataOption) WithNamespace(namespace string) *columnBasedDa
 	return opt
 }
 
+func (opt *columnBasedDataOption) WithRLSPrincipal(principal string) *columnBasedDataOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *columnBasedDataOption) WithSkipRLS(skip bool) *columnBasedDataOption {
+	opt.skipRLS = skip
+	return opt
+}
+
 func (opt *columnBasedDataOption) WithPartialUpdate(partialUpdate bool) *columnBasedDataOption {
 	opt.partialUpdate = partialUpdate
 	return opt
+}
+
+// WithWriteCondition attaches a business-version guard to an Upsert request.
+// Presence of a condition automatically enables partial_update on the request.
+// Passing nil clears any previously configured condition. Insert rejects a
+// configured write condition.
+func (opt *columnBasedDataOption) WithWriteCondition(condition *WriteCondition) *columnBasedDataOption {
+	if condition == nil {
+		opt.writeCondition = nil
+		return opt
+	}
+	cloned := *condition
+	opt.writeCondition = &cloned
+	return opt
+}
+
+func (opt *columnBasedDataOption) buildWriteCondition() *milvuspb.WriteCondition {
+	if opt.writeCondition == nil {
+		return nil
+	}
+	return &milvuspb.WriteCondition{
+		Field:     opt.writeCondition.Field,
+		Op:        opt.writeCondition.Op,
+		OnMissing: opt.writeCondition.OnMissing,
+	}
 }
 
 // WithIdempotencyKey attaches an idempotency key to this insert. The key is
@@ -475,6 +579,9 @@ func (opt *columnBasedDataOption) InsertRequest(coll *entity.Collection) (*milvu
 	if opt.deferredErr != nil {
 		return nil, opt.deferredErr
 	}
+	if opt.writeCondition != nil {
+		return nil, unsupportedDMLWriteConditionError("Insert")
+	}
 	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, opt.columns...)
 	if err != nil {
 		return nil, err
@@ -483,6 +590,8 @@ func (opt *columnBasedDataOption) InsertRequest(coll *entity.Collection) (*milvu
 		CollectionName:  opt.collName,
 		PartitionName:   opt.partitionName,
 		Namespace:       opt.namespace,
+		RlsPrincipal:    opt.rlsPrincipal,
+		SkipRls:         opt.skipRLS,
 		FieldsData:      fieldsData,
 		NumRows:         uint32(rowNum),
 		SchemaTimestamp: coll.UpdateTimestamp,
@@ -502,21 +611,25 @@ func (opt *columnBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvu
 	}
 	// Materialize any WithArrayAppend/WithArrayRemove/WithFieldPartialOp
 	// directives into UpsertRequest.field_ops. Auto-promote partial_update
-	// when any non-REPLACE op is present.
+	// when any non-REPLACE op or write_condition is present.
 	fieldOps := opt.buildFieldOps()
+	writeCondition := opt.buildWriteCondition()
 	partialUpdate := opt.partialUpdate
-	if len(fieldOps) > 0 {
+	if len(fieldOps) > 0 || writeCondition != nil {
 		partialUpdate = true
 	}
 	return &milvuspb.UpsertRequest{
 		CollectionName:  opt.collName,
 		PartitionName:   opt.partitionName,
 		Namespace:       opt.namespace,
+		RlsPrincipal:    opt.rlsPrincipal,
+		SkipRls:         opt.skipRLS,
 		FieldsData:      fieldsData,
 		NumRows:         uint32(rowNum),
 		SchemaTimestamp: coll.UpdateTimestamp,
 		PartialUpdate:   partialUpdate,
 		FieldOps:        fieldOps,
+		WriteCondition:  writeCondition,
 	}, nil
 }
 
@@ -556,8 +669,23 @@ func (opt *rowBasedDataOption) WithNamespace(namespace string) *rowBasedDataOpti
 	return opt
 }
 
+func (opt *rowBasedDataOption) WithRLSPrincipal(principal string) *rowBasedDataOption {
+	opt.columnBasedDataOption.WithRLSPrincipal(principal)
+	return opt
+}
+
+func (opt *rowBasedDataOption) WithSkipRLS(skip bool) *rowBasedDataOption {
+	opt.columnBasedDataOption.WithSkipRLS(skip)
+	return opt
+}
+
 func (opt *rowBasedDataOption) WithPartialUpdate(partialUpdate bool) *rowBasedDataOption {
 	opt.columnBasedDataOption.WithPartialUpdate(partialUpdate)
+	return opt
+}
+
+func (opt *rowBasedDataOption) WithWriteCondition(condition *WriteCondition) *rowBasedDataOption {
+	opt.columnBasedDataOption.WithWriteCondition(condition)
 	return opt
 }
 
@@ -585,6 +713,9 @@ func (opt *rowBasedDataOption) WithFieldPartialOp(fieldName string, op schemapb.
 }
 
 func (opt *rowBasedDataOption) InsertRequest(coll *entity.Collection) (*milvuspb.InsertRequest, error) {
+	if opt.writeCondition != nil {
+		return nil, unsupportedDMLWriteConditionError("Insert")
+	}
 	columns, err := row.AnyToColumns(opt.rows, opt.keepAutoIDPk, coll.Schema)
 	if err != nil {
 		return nil, err
@@ -598,6 +729,8 @@ func (opt *rowBasedDataOption) InsertRequest(coll *entity.Collection) (*milvuspb
 		CollectionName: opt.collName,
 		PartitionName:  opt.partitionName,
 		Namespace:      opt.namespace,
+		RlsPrincipal:   opt.rlsPrincipal,
+		SkipRls:        opt.skipRLS,
 		FieldsData:     fieldsData,
 		NumRows:        uint32(rowNum),
 	}, nil
@@ -627,18 +760,22 @@ func (opt *rowBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvuspb
 		return nil, err
 	}
 	fieldOps := opt.buildFieldOps()
+	writeCondition := opt.buildWriteCondition()
 	partialUpdate := opt.partialUpdate
-	if len(fieldOps) > 0 {
+	if len(fieldOps) > 0 || writeCondition != nil {
 		partialUpdate = true
 	}
 	return &milvuspb.UpsertRequest{
 		CollectionName: opt.collName,
 		PartitionName:  opt.partitionName,
 		Namespace:      opt.namespace,
+		RlsPrincipal:   opt.rlsPrincipal,
+		SkipRls:        opt.skipRLS,
 		FieldsData:     fieldsData,
 		NumRows:        uint32(rowNum),
 		PartialUpdate:  partialUpdate,
 		FieldOps:       fieldOps,
+		WriteCondition: writeCondition,
 	}, nil
 }
 
@@ -789,6 +926,8 @@ type deleteOption struct {
 	collectionName string
 	partitionName  string
 	namespace      *string
+	rlsPrincipal   string
+	skipRLS        bool
 	expr           string
 	templateParams map[string]any
 }
@@ -798,6 +937,8 @@ func (opt *deleteOption) Request() (*milvuspb.DeleteRequest, error) {
 		CollectionName: opt.collectionName,
 		PartitionName:  opt.partitionName,
 		Namespace:      opt.namespace,
+		RlsPrincipal:   opt.rlsPrincipal,
+		SkipRls:        opt.skipRLS,
 		Expr:           opt.expr,
 	}
 	req.ExprTemplateValues = make(map[string]*schemapb.TemplateValue, len(opt.templateParams))
@@ -846,6 +987,16 @@ func (opt *deleteOption) WithPartition(partitionName string) *deleteOption {
 // across namespaces in the same collection.
 func (opt *deleteOption) WithNamespace(namespace string) *deleteOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *deleteOption) WithRLSPrincipal(principal string) *deleteOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *deleteOption) WithSkipRLS(skip bool) *deleteOption {
+	opt.skipRLS = skip
 	return opt
 }
 

@@ -18,19 +18,21 @@ package metacache
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -132,205 +134,10 @@ type DatabaseInfo struct {
 	CreatedTimestamp uint64
 }
 
-// SchemaInfo is a helper function wraps *schemapb.CollectionSchema
-// with extra fields mapping and methods
-type SchemaInfo struct {
-	*schemapb.CollectionSchema
-	FieldMap              *typeutil.ConcurrentMap[string, int64] // field name to id mapping
-	HasPartitionKeyField  bool
-	PkField               *schemapb.FieldSchema
-	MultiAnalyzerFieldMap *typeutil.ConcurrentMap[int64, int64] // multi analzyer field id to dependent field id mapping
-	SchemaHelper          *typeutil.SchemaHelper
-}
+// SchemaInfo preserves the Proxy schema API; read and write snapshots share its type.
+type SchemaInfo = schemautil.SchemaInfo
 
-func NewSchemaInfo(schema *schemapb.CollectionSchema) (*SchemaInfo, error) {
-	fieldMap := typeutil.NewConcurrentMap[string, int64]()
-	hasPartitionkey := false
-	var pkField *schemapb.FieldSchema
-	for _, field := range schema.GetFields() {
-		fieldMap.Insert(field.GetName(), field.GetFieldID())
-		if field.GetIsPartitionKey() {
-			hasPartitionkey = true
-		}
-		if field.GetIsPrimaryKey() {
-			pkField = field
-		}
-	}
-	for _, structField := range schema.GetStructArrayFields() {
-		fieldMap.Insert(structField.GetName(), structField.GetFieldID())
-		for _, field := range structField.GetFields() {
-			fieldMap.Insert(field.GetName(), field.GetFieldID())
-		}
-	}
-	// skip load fields logic for now
-	// partial load shall be processed as hint after tiered storage feature
-	// A malformed Schema (nil, duplicate field name/id, multiple primary keys)
-	// only reaches here on a RootCoord bug, so this is defensive; propagate it as
-	// a retriable internal error rather than leaving SchemaHelper nil for a later
-	// dereference to panic on.
-	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
-	if err != nil {
-		return nil, merr.WrapErrServiceInternalErr(err, "failed to create Schema helper")
-	}
-	return &SchemaInfo{
-		CollectionSchema:      schema,
-		FieldMap:              fieldMap,
-		HasPartitionKeyField:  hasPartitionkey,
-		PkField:               pkField,
-		MultiAnalyzerFieldMap: typeutil.NewConcurrentMap[int64, int64](),
-		SchemaHelper:          schemaHelper,
-	}, nil
-}
-
-func (s *SchemaInfo) MapFieldID(name string) (int64, bool) {
-	return s.FieldMap.Get(name)
-}
-
-func (s *SchemaInfo) IsPartitionKeyCollection() bool {
-	return s.HasPartitionKeyField
-}
-
-func (s *SchemaInfo) GetPkField() (*schemapb.FieldSchema, error) {
-	if s.PkField == nil {
-		return nil, merr.WrapErrFieldNotFound("pk field")
-	}
-	return s.PkField, nil
-}
-
-func (s *SchemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
-	if id, ok := s.MultiAnalyzerFieldMap.Get(id); ok {
-		return id, nil
-	}
-
-	field, err := s.SchemaHelper.GetFieldFromID(id)
-	if err != nil {
-		return 0, err
-	}
-
-	helper := typeutil.CreateFieldSchemaHelper(field)
-
-	params, ok := helper.GetMultiAnalyzerParams()
-	if !ok {
-		s.MultiAnalyzerFieldMap.Insert(id, 0)
-		return 0, nil
-	}
-
-	var raw map[string]json.RawMessage
-	err = json.Unmarshal([]byte(params), &raw)
-	if err != nil {
-		return 0, err
-	}
-
-	jsonFieldID, ok := raw["by_field"]
-	if !ok {
-		return 0, merr.WrapErrServiceInternal("multi_analyzer_params missing required 'by_field' key")
-	}
-	var analyzerFieldName string
-	err = json.Unmarshal(jsonFieldID, &analyzerFieldName)
-	if err != nil {
-		return 0, err
-	}
-	analyzerField, err := s.SchemaHelper.GetFieldFromName(analyzerFieldName)
-	if err != nil {
-		return 0, err
-	}
-
-	s.MultiAnalyzerFieldMap.Insert(id, analyzerField.GetFieldID())
-	return analyzerField.GetFieldID(), nil
-}
-
-// GetLoadFieldIDs returns field id for load field list.
-// If input `loadFields` is empty, use collection Schema definition.
-// Otherwise, perform load field list constraint check then return field id.
-func (s *SchemaInfo) GetLoadFieldIDs(loadFields []string, skipDynamicField bool) ([]int64, error) {
-	if len(loadFields) == 0 {
-		// skip check logic since create collection already did the rule check already
-		return common.GetCollectionLoadFields(s.CollectionSchema, skipDynamicField), nil
-	}
-
-	fieldIDs := typeutil.NewSet[int64]()
-	// fieldIDs := make([]int64, 0, len(loadFields))
-	fields := make([]*schemapb.FieldSchema, 0, len(loadFields))
-	for _, name := range loadFields {
-		// todo(SpadeA): check struct field
-		if structArrayField := s.SchemaHelper.GetStructArrayFieldFromName(name); structArrayField != nil {
-			for _, field := range structArrayField.GetFields() {
-				fields = append(fields, field)
-				fieldIDs.Insert(field.GetFieldID())
-			}
-			continue
-		}
-
-		fieldSchema, err := s.SchemaHelper.GetFieldFromName(name)
-		if err != nil {
-			return nil, err
-		}
-
-		fields = append(fields, fieldSchema)
-		fieldIDs.Insert(fieldSchema.GetFieldID())
-	}
-
-	// only append dynamic field when skipFlag == false
-	if !skipDynamicField {
-		// find dynamic field
-		dynamicField := lo.FindOrElse(s.Fields, nil, func(field *schemapb.FieldSchema) bool {
-			return field.IsDynamic
-		})
-
-		// if dynamic field not nil
-		if dynamicField != nil {
-			fieldIDs.Insert(dynamicField.GetFieldID())
-			fields = append(fields, dynamicField)
-		}
-	}
-
-	// validate load fields list
-	if err := s.validateLoadFields(loadFields, fields); err != nil {
-		return nil, err
-	}
-
-	return fieldIDs.Collect(), nil
-}
-
-func (s *SchemaInfo) validateLoadFields(names []string, fields []*schemapb.FieldSchema) error {
-	// ignore error if not found
-	partitionKeyField, _ := s.SchemaHelper.GetPartitionKeyField()
-	clusteringKeyField, _ := s.SchemaHelper.GetClusteringKeyField()
-
-	var hasPrimaryKey, hasPartitionKey, hasClusteringKey, hasVector bool
-	for _, field := range fields {
-		if field.GetFieldID() == s.PkField.GetFieldID() {
-			hasPrimaryKey = true
-		}
-		if typeutil.IsVectorType(field.GetDataType()) {
-			hasVector = true
-		}
-		if field.IsPartitionKey {
-			hasPartitionKey = true
-		}
-		if field.IsClusteringKey {
-			hasClusteringKey = true
-		}
-	}
-
-	if !hasPrimaryKey {
-		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain primary key field %s", names, s.PkField.GetName())
-	}
-	if !hasVector {
-		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain vector field", names)
-	}
-	if partitionKeyField != nil && !hasPartitionKey {
-		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain partition key field %s", names, partitionKeyField.GetName())
-	}
-	if clusteringKeyField != nil && !hasClusteringKey {
-		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain clustering key field %s", names, clusteringKeyField.GetName())
-	}
-	return nil
-}
-
-func (s *SchemaInfo) CanRetrieveRawFieldData(field *schemapb.FieldSchema) bool {
-	return s.SchemaHelper.CanRetrieveRawFieldData(field)
-}
+var NewSchemaInfo = schemautil.NewSchemaInfo
 
 // PartitionInfos contains the cached collection partition informations.
 type PartitionInfos struct {
@@ -407,11 +214,9 @@ type MetaCache struct {
 	// broadcasting) -- no timestamp comparison needed, and it also covers
 	// write-backs the floor could not (alias resolution entries, RequestTime==0
 	// responses from older rootcoords).
-	// Costs, accepted by design: an invalidation waits for the slowest in-flight
-	// fill. Fill RPCs preserve the caller's context and do not impose a shorter
-	// MetaCache-specific deadline, so callers must provide an appropriate
-	// deadline (or rely on the coordinator client's transport policy). Fills
-	// issued while an invalidation is pending briefly block behind it.
+	// A queued invalidation waits for all active fills and blocks new fills.
+	// Bound the coordinator and schema RPCs inside each flight so even callers
+	// without a deadline eventually release the read lock.
 	// Cache HITS never touch this lock; fills don't block each other.
 	// Lock order: fillMu before m.mu. Deadlock-free against rootcoord: ack
 	// callbacks release the meta lock before the expiration fan-out, so a fill's
@@ -542,7 +347,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 	queryMode := common.GetQueryMode(collection.Properties...)
 
-	schemaInfo, err := NewSchemaInfo(collection.Schema)
+	schemaInfo, err := loadCollectionSchema(ctx, collection)
 	if err != nil {
 		return nil, err
 	}
@@ -683,6 +488,23 @@ func BuildPartitionCacheKey(collectionID typeutil.UniqueID) string {
 	return buildPartitionCacheKey(collectionID)
 }
 
+var errFillTimeout = errors.New("meta cache fill exceeded proxy.metaCacheFillTimeout")
+
+func newFillContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := paramtable.Get().ProxyCfg.MetaCacheFillTimeout.GetAsDuration(time.Second)
+	return context.WithTimeoutCause(ctx, timeout, errFillTimeout)
+}
+
+func fillError(ctx context.Context, err error) error {
+	// Only relabel a deadline error caused by our own timer. A coordinator
+	// can return a more specific failure at the same time as the timer fires.
+	if context.Cause(ctx) == errFillTimeout &&
+		(errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+		return merr.WrapErrServiceUnavailableErr(err, "%s", errFillTimeout)
+	}
+	return err
+}
+
 func (m *MetaCache) updateWithSingleflight(
 	ctx context.Context,
 	key string,
@@ -699,7 +521,10 @@ func (m *MetaCache) updateWithSingleflight(
 	defer m.fillMu.RUnlock()
 
 	collection, err, _ := m.sfGlobal.Do(key, func() (*CollectionInfo, error) {
-		info, err := m.update(ctx, database, collectionName, collectionID)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		info, err := m.update(fillCtx, database, collectionName, collectionID)
+		err = fillError(fillCtx, err)
 		if h := m.testHookBeforeSingleflightReturn; h != nil {
 			h()
 		}
@@ -1054,9 +879,11 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 		// Partition-key status is fixed at creation, so the resolved schema answers
 		// it; ShowPartitions stays ID-addressed so a same-name recreate cannot leak in.
 		isPartitionKey := collection.Schema.IsPartitionKeyCollection()
-		resp, err := m.showPartitions(ctx, rpcDB, "", collectionID)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		resp, err := m.showPartitions(fillCtx, rpcDB, "", collectionID)
 		if err != nil {
-			return nil, err
+			return nil, fillError(fillCtx, err)
 		}
 		partitions := make([]*PartitionInfo, 0)
 		for i, name := range resp.PartitionNames {
@@ -1122,13 +949,6 @@ func (m *MetaCache) describeCollection(ctx context.Context, database, collection
 	if err != nil {
 		return nil, err
 	}
-	userFields := make([]*schemapb.FieldSchema, 0)
-	for _, field := range coll.Schema.Fields {
-		if field.FieldID >= common.StartOfUserFieldID {
-			userFields = append(userFields, field)
-		}
-	}
-	coll.Schema.Fields = userFields
 	return coll, nil
 }
 
@@ -1532,9 +1352,11 @@ func (m *MetaCache) GetDatabaseInfo(ctx context.Context, database string) (*Data
 	m.fillMu.RLock()
 	defer m.fillMu.RUnlock()
 	dbInfo, err, _ := m.sfDB.Do(database, func() (*DatabaseInfo, error) {
-		resp, err := m.describeDatabase(ctx, database)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		resp, err := m.describeDatabase(fillCtx, database)
 		if err != nil {
-			return nil, err
+			return nil, fillError(fillCtx, err)
 		}
 
 		m.mu.Lock()

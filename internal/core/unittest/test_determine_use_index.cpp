@@ -25,6 +25,7 @@
 #include "exec/expression/LogicalBinaryExpr.h"
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
+#include "index/Families.h"
 #include "plan/PlanNode.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
@@ -37,6 +38,37 @@ using namespace milvus;
 using namespace milvus::exec;
 using namespace milvus::query;
 using namespace milvus::segcore;
+
+TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
+    const FieldId field_id(101);
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .require_nested = true,
+    };
+    segcore::IndexCapabilityEntry row_entry{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = milvus::index::families::kBitmap,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true, .nested = false, .exact = true},
+    };
+    const auto rejected = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {row_entry}));
+    EXPECT_EQ(rejected.path, exec::ExprExecPath::RawData);
+    EXPECT_FALSE(rejected.key.has_value());
+
+    auto nested_entry = row_entry;
+    nested_entry.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    nested_entry.caps.nested = true;
+    nested_entry.caps.exact = false;
+    const auto accepted = exec::DetermineExecPath(
+        requirement,
+        segcore::FieldIndexCapability(field_id, {row_entry, nested_entry}));
+    EXPECT_EQ(accepted.path, exec::ExprExecPath::ScalarIndex);
+    ASSERT_TRUE(accepted.key.has_value());
+    EXPECT_TRUE(accepted.key->identity == nested_entry.key.identity);
+}
 
 class DetermineExecPathTest : public ::testing::Test {
  protected:
@@ -79,8 +111,8 @@ class DetermineExecPathTest : public ::testing::Test {
         load_index_info.index_params =
             GenIndexParams(int64_index.get(), "sort");
         SetTestIndexMetadata(load_index_info, *int64_index, "sort");
-        load_index_info.cache_index =
-            CreateTestCacheIndex("test_int64", std::move(int64_index));
+        load_index_info.index =
+            CreateTestIndex("test_int64", std::move(int64_index));
         segment->LoadIndex(load_index_info);
 
         return SegmentSealedSPtr(segment.release());
@@ -509,11 +541,13 @@ std::vector<ExprPtr>
 CompileWithRecorder(const std::vector<expr::TypedExprPtr>& logical_exprs,
                     const segcore::SegmentInternalInterface* segment,
                     int64_t active_count,
-                    const std::shared_ptr<FeatureRecorder>& recorder) {
+                    const std::shared_ptr<FeatureRecorder>& recorder,
+                    const SchemaPtr& schema) {
     PlanOptions options;
     options.feature_recorder = recorder;
     auto query_context = std::make_shared<QueryContext>(
         DEAFULT_QUERY_ID, segment, active_count, MAX_TIMESTAMP, 0, 0, options);
+    query_context->set_read_schema(schema);
     ExecContext context(query_context.get());
     return CompileExpressions(logical_exprs, &context, {}, false);
 }
@@ -551,7 +585,8 @@ TEST_F(DetermineExecPathTest, FeatureBits_ScalarIndexPathAndType) {
     auto recorder = std::make_shared<FeatureRecorder>();
     auto expr = MakeUnaryRangeExpr(
         int64_fid_, DataType::INT64, proto::plan::OpType::Equal, 42);
-    auto compiled = CompileWithRecorder({expr}, segment.get(), N_, recorder);
+    auto compiled =
+        CompileWithRecorder({expr}, segment.get(), N_, recorder, schema_);
     ASSERT_EQ(compiled.size(), 1);
     EXPECT_TRUE(compiled[0]->CanExecuteAllAtOnce());
     EXPECT_EQ(recorder->Bits(),
@@ -563,7 +598,8 @@ TEST_F(DetermineExecPathTest, FeatureBits_BruteForceWithoutIndex) {
     auto segment = CreateSegmentNoIndex();
     auto recorder = std::make_shared<FeatureRecorder>();
     auto expr = MakeTermExpr(int64_fid_, DataType::INT64, {1, 2, 3});
-    auto compiled = CompileWithRecorder({expr}, segment.get(), N_, recorder);
+    auto compiled =
+        CompileWithRecorder({expr}, segment.get(), N_, recorder, schema_);
     ASSERT_EQ(compiled.size(), 1);
     EXPECT_FALSE(compiled[0]->CanExecuteAllAtOnce());
     EXPECT_EQ(recorder->Bits(), BitOf(FeatureBit::FilterPathBruteForce))
@@ -584,7 +620,8 @@ TEST_F(DetermineExecPathTest, FeatureBits_MixedConjunction) {
         std::vector<proto::plan::GenericValue>{});
     auto conj = std::make_shared<expr::LogicalBinaryExpr>(
         expr::LogicalBinaryExpr::OpType::And, indexed, raw);
-    auto compiled = CompileWithRecorder({conj}, segment.get(), N_, recorder);
+    auto compiled =
+        CompileWithRecorder({conj}, segment.get(), N_, recorder, schema_);
     ASSERT_EQ(compiled.size(), 1);
     compiled[0]->CanExecuteAllAtOnce();
     EXPECT_EQ(recorder->Bits(),
@@ -597,7 +634,32 @@ TEST_F(DetermineExecPathTest, FeatureBits_NoRecorderRecordsNothing) {
     auto segment = CreateSegmentWithInt64Index();
     auto expr = MakeUnaryRangeExpr(
         int64_fid_, DataType::INT64, proto::plan::OpType::Equal, 42);
-    auto compiled = CompileWithRecorder({expr}, segment.get(), N_, nullptr);
+    auto compiled =
+        CompileWithRecorder({expr}, segment.get(), N_, nullptr, schema_);
     ASSERT_EQ(compiled.size(), 1);
     EXPECT_TRUE(compiled[0]->CanExecuteAllAtOnce());
+}
+
+TEST_F(DetermineExecPathTest, FeatureBits_UsesLogicalSchemaForInternalFilters) {
+    auto segment = CreateSegmentWithInt64Index();
+    auto expr = MakeUnaryRangeExpr(
+        int64_fid_, DataType::INT64, proto::plan::OpType::Equal, 42);
+    for (bool ttl : {true, false}) {
+        auto logical = std::make_shared<Schema>(*schema_);
+        if (ttl) {
+            logical->set_ttl_field_id(int64_fid_);
+        } else {
+            logical->set_namespace_field_id(int64_fid_);
+        }
+        auto recorder = std::make_shared<FeatureRecorder>();
+        auto compiled =
+            CompileWithRecorder({expr}, segment.get(), N_, recorder, logical);
+        EXPECT_TRUE(compiled[0]->CanExecuteAllAtOnce());
+        EXPECT_EQ(recorder->Bits(), 0);
+    }
+    auto recorder = std::make_shared<FeatureRecorder>();
+    auto compiled =
+        CompileWithRecorder({expr}, segment.get(), N_, recorder, schema_);
+    EXPECT_TRUE(compiled[0]->CanExecuteAllAtOnce());
+    EXPECT_NE(recorder->Bits(), 0);
 }

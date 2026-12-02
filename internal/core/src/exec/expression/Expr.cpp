@@ -52,10 +52,102 @@
 #include "pb/plan.pb.h"
 #include "prometheus/histogram.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
+
+void
+Expr::WaitForPrefetches(const std::vector<ExprPtr>& exprs) {
+    std::exception_ptr first_error;
+    for (const auto& expr : exprs) {
+        try {
+            expr->WaitPrefetch();
+        } catch (...) {
+            // Other workers still borrow the request's OpContext.
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
+void
+Expr::JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending) {
+    auto future = std::move(*pending);
+    pending.reset();
+    const auto start = std::chrono::steady_clock::now();
+    std::move(future).get();
+    prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+}
+
+double
+Expr::PrefetchWaitMicros() const {
+    double total = prefetch_wait_us_;
+    for (const auto& input : inputs_) {
+        total += input->PrefetchWaitMicros();
+    }
+    return total;
+}
+
+void
+SegmentExpr::PrefetchJsonStats() {
+    if (active_count_ == 0 || has_offset_input_ ||
+        segment_->type() != SegmentType::Sealed) {
+        return;
+    }
+    // Empty IN/CONTAINS has no typed value. EXISTS accepts any cast type.
+    if (value_type_ == DataType::NONE && !allow_any_json_cast_type_) {
+        return;
+    }
+    prefetched_json_stats_cache_ = LookupCachedIndexBitmaps();
+    if (prefetched_json_stats_cache_.result) {
+        return;
+    }
+    try {
+        auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+        if (stats) {
+            PrefetchJsonStatsPath(*stats, index::JsonPointer(nested_path_));
+        }
+    } catch (const std::exception& e) {
+        // This is speculative: a preceding predicate may short-circuit.
+        // The demand reader retries and reports its own error if used.
+        LOG_DEBUG("JSON stats prefetch for field {} failed: {}",
+                  field_id_.get(),
+                  e.what());
+    }
+}
+
+void
+SegmentExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                                   const std::string& pointer) const {
+    using index::JSONType;
+    switch (is_json_contains_ ? DataType::ARRAY : value_type_) {
+        case DataType::BOOL:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::BOOL});
+            break;
+        case DataType::INT64:
+        case DataType::DOUBLE:
+            stats.PrefetchTypedColumns(
+                op_ctx_, pointer, {JSONType::INT64, JSONType::DOUBLE});
+            break;
+        case DataType::VARCHAR:
+        case DataType::STRING:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::STRING});
+            break;
+        case DataType::ARRAY:
+            stats.PrefetchTypedColumns(op_ctx_, pointer, {JSONType::ARRAY});
+            break;
+        default:
+            break;
+    }
+}
 
 SegmentExpr::~SegmentExpr() {
     // record accumulated json filter latencies as segment-level metrics.
@@ -103,8 +195,7 @@ ExprSet::Eval(int32_t begin,
 // This means: keep entities with null TTL (never expire) OR entities with TTL > current time (not expired)
 expr::TypedExprPtr
 CreateTTLFieldFilterExpression(QueryContext* query_context) {
-    auto segment = query_context->get_segment();
-    auto schema = segment->get_schema_snapshot();
+    auto schema = query_context->get_read_schema();
     if (!schema->get_ttl_field_id().has_value()) {
         return nullptr;
     }
@@ -499,7 +590,10 @@ CompileExpression(const expr::TypedExprPtr& expr,
     // non-pinned paths) to this expression. Runs for the whole compiled tree
     // because CompileExpression is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
-    result->SetFeatureRecorder(plan_options.feature_recorder.get());
+    if (plan_options.feature_recorder) {
+        result->SetFeatureRecorder(plan_options.feature_recorder.get(),
+                                   *context->get_read_schema());
+    }
     return result;
 }
 
@@ -629,8 +723,11 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
             // The coarse pass is where the R-Tree serves the group. The refine
             // pass always re-checks its candidates on raw data by design, so
             // it records nothing.
-            coarse->SetFeatureRecorder(
-                qc->get_plan_options().feature_recorder.get());
+            if (qc->get_plan_options().feature_recorder) {
+                coarse->SetFeatureRecorder(
+                    qc->get_plan_options().feature_recorder.get(),
+                    *qc->get_read_schema());
+            }
             out.push_back(std::move(coarse));
             out.push_back(std::make_shared<PhyGISRefineConjunctExpr>(
                 state,
@@ -735,7 +832,9 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // Rewrite same-column geometry predicates into Coarse + Refine nodes before
     // bucketing, so the buckets below schedule coarse early / refine last.
     SplitFuseGISConjunct(expr, context);
-    auto schema = segment->get_schema_snapshot();
+    auto schema = segment->type() == SegmentType::Growing
+                      ? segment->get_schema_snapshot()
+                      : context->get_query_context()->get_read_schema();
     auto namespace_field_id = schema->get_namespace_field_id();
     std::vector<size_t> reorder;
     std::vector<size_t> numeric_expr;

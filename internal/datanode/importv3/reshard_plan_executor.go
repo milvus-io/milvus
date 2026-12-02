@@ -37,6 +37,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
@@ -79,11 +80,11 @@ func executeReshardPlan(
 	cm storage.ChunkManager,
 	req *datapb.ReshardTaskRequest,
 	plan *importv3pb.ReshardTaskPlan,
-	pluginContext *indexcgopb.StoragePluginContext,
+	source, target *indexcgopb.StoragePluginContext,
 	metrics *Metrics,
 	progress *ReshardProgress,
 ) error {
-	executor, err := newReshardPlanExecutor(cm, req, plan, pluginContext, metrics, progress)
+	executor, err := newReshardPlanExecutor(cm, req, plan, source, target, metrics, progress)
 	if err != nil {
 		return err
 	}
@@ -124,7 +125,7 @@ func newReshardPlanExecutor(
 	cm storage.ChunkManager,
 	req *datapb.ReshardTaskRequest,
 	plan *importv3pb.ReshardTaskPlan,
-	pluginContext *indexcgopb.StoragePluginContext,
+	source, target *indexcgopb.StoragePluginContext,
 	metrics *Metrics,
 	progress *ReshardProgress,
 ) (*reshardPlanExecutor, error) {
@@ -135,8 +136,8 @@ func newReshardPlanExecutor(
 	// The chunk manager and the storage plugin context are run handles the
 	// caller supplies, not values derived from the request and the plan.
 	policy.source.cm = cm
-	policy.source.pluginContext = pluginContext
-	policy.write.pluginContext = pluginContext
+	policy.source.pluginContext = source
+	policy.write.pluginContext = target
 	return &reshardPlanExecutor{
 		req:      req,
 		plan:     plan,
@@ -177,6 +178,11 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	// directory).
 	defer r.writer.close()
 	r.buckets = newBucketTable(&r.fragment, int64(len(r.plan.GetPartitionIds())))
+	sourceCM, err := importutilv2.NewSourceChunkManager(r.ctx, r.plan.GetOptions(), r.cm)
+	if err != nil {
+		return err
+	}
+	r.source.cm = sourceCM
 	source := newReshardSourceStream(r.ctx, &r.source, r.plan.GetFiles(), r.writer, &r.stageTimings)
 	// Registered last, so a stopped run tears the source down before the writes
 	// it may have starved and before the spill manager its ranges live in.
@@ -344,7 +350,13 @@ func publishReshardManifest(ctx context.Context, cm storage.ChunkManager, req *d
 	}
 	resultPath := path.Join(cm.RootPath(), metautil.BuildImportReshardResultPath(req.GetJobId(), req.GetTaskId(), req.GetRunId()))
 	if err := cm.Write(ctx, resultPath, payload); err != nil {
-		return merr.Wrap(err, "write ReshardManifest")
+		if merr.IsMilvusError(err) {
+			return merr.Wrap(err, "write ReshardManifest")
+		}
+		// Write leaves object-store errors unmapped; classify them here so a
+		// permanent access/bucket failure fails the task instead of rerunning
+		// the whole reshard forever. Unmapped faults become typed IO errors.
+		return storage.ToMilvusIoError(resultPath, err)
 	}
 	return nil
 }

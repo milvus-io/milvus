@@ -522,28 +522,6 @@ AddSpatialProfiles(BackendCatalog& catalog) {
     }
 }
 
-void
-AddJsonFlatProfile(BackendCatalog& catalog,
-                   std::string name,
-                   std::string nonnull_name,
-                   int engine_version,
-                   bool mmap) {
-    BackendSpec spec;
-    spec.family = families::kJsonFlat;
-    spec.build_params = {
-        {FIELD_ID, 101},
-        {SCALAR_INDEX_ENGINE_VERSION, engine_version},
-    };
-    spec.enable_mmap = mmap;
-    spec.input_shape = BackendInputShape::JsonDocument;
-    spec.field_type = DataType::JSON;
-    spec.value_type = DataType::JSON;
-    spec.complete_build_params = CompleteJsonParams("JSON", "", true);
-    spec.complete_load_params = CompleteJsonParams("JSON", "", false);
-    AddNullablePair<std::string_view>(
-        catalog, name, std::move(nonnull_name), std::move(spec));
-}
-
 Config
 ProjectedFamilyParams(const char* family, DataType value_type) {
     if (std::string_view(family) == families::kInverted) {
@@ -598,6 +576,14 @@ AddProjectedProfileVariants(BackendCatalog& catalog,
             spec.load_params = {{INDEX_TYPE, ProjectedIndexType(family)}};
             spec.enable_mmap = mmap;
             spec.load_families = ProjectedLoadFamilies(family, value_type);
+            if (std::string_view(family) == families::kHybrid &&
+                build_field_type == DataType::ARRAY) {
+                spec.build_params[SCALAR_INDEX_ENGINE_VERSION] =
+                    kArrayHybridStlSortMinVersion;
+                spec.build_params[ENABLE_ARRAY_SORT_INDEX] = true;
+                spec.load_families = {
+                    families::kBitmap, families::kSort, families::kInverted};
+            }
             spec.input_shape = BackendInputShape::JsonProjected;
             spec.field_type = DataType::JSON;
             spec.build_field_type = build_field_type;
@@ -677,6 +663,48 @@ AddProjectedProfiles(BackendCatalog& catalog) {
                                       DataType::BOOL);
 
     AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedHybridArrayBool",
+                                           families::kHybrid,
+                                           DataType::BOOL,
+                                           "ARRAY_BOOL",
+                                           DataType::ARRAY,
+                                           DataType::BOOL);
+    AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedHybridArrayDouble",
+                                           families::kHybrid,
+                                           DataType::DOUBLE,
+                                           "ARRAY_DOUBLE",
+                                           DataType::ARRAY,
+                                           DataType::DOUBLE);
+    AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedHybridArrayVarchar",
+                                           families::kHybrid,
+                                           DataType::VARCHAR,
+                                           "ARRAY_VARCHAR",
+                                           DataType::ARRAY,
+                                           DataType::VARCHAR);
+    AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedSortedArrayBool",
+                                           families::kSort,
+                                           DataType::BOOL,
+                                           "ARRAY_BOOL",
+                                           DataType::ARRAY,
+                                           DataType::BOOL);
+    AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedSortedArrayDouble",
+                                           families::kSort,
+                                           DataType::DOUBLE,
+                                           "ARRAY_DOUBLE",
+                                           DataType::ARRAY,
+                                           DataType::DOUBLE);
+    AddProjectedProfileVariants<ArrayView>(catalog,
+                                           "JsonProjectedSortedArrayVarchar",
+                                           families::kSort,
+                                           DataType::VARCHAR,
+                                           "ARRAY_VARCHAR",
+                                           DataType::ARRAY,
+                                           DataType::VARCHAR);
+    AddProjectedProfileVariants<ArrayView>(catalog,
                                            "JsonProjectedInvertedArrayBool",
                                            families::kInverted,
                                            DataType::BOOL,
@@ -701,9 +729,6 @@ AddProjectedProfiles(BackendCatalog& catalog) {
 
 void
 AddJsonProfiles(BackendCatalog& catalog) {
-    AddJsonFlatProfile(catalog, "JsonFlatV7", "JsonFlatV7NonNull", 3, false);
-    AddJsonFlatProfile(
-        catalog, "JsonFlatV7Mmap", "JsonFlatV7NonNullMmap", 3, true);
     AddProjectedProfiles(catalog);
 }
 

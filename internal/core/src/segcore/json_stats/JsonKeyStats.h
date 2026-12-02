@@ -267,6 +267,63 @@ class JsonKeyStats {
         TargetBitmapView res,
         TargetBitmapView valid_res,
         ValTypes... values) {
+        milvus::detail::ColumnFilterPtr filter;
+        if (skip_func) {
+            filter = std::make_shared<milvus::detail::ColumnFilter>(
+                milvus::detail::ColumnFilter::MetricsSource::
+                    PreloadedStatistics,
+                [&](int64_t cell_id) {
+                    return skip_func(skip_index_, path, cell_id);
+                });
+        }
+        return ScanShreddingData<T>(
+            op_ctx, path, func, filter, res, valid_res, values...);
+    }
+
+    // EXISTS has already resolved the rows set in resolved. Skip their entire
+    // physical cells before pinning payload or validity; the callback still
+    // receives resolved to avoid parsing those rows in mixed cells.
+    template <typename T, typename FUNC>
+    int64_t
+    ExecutorForUnresolvedShreddingData(milvus::OpContext* op_ctx,
+                                       const std::string& path,
+                                       FUNC func,
+                                       TargetBitmapView res,
+                                       TargetBitmapView valid_res,
+                                       TargetBitmapView resolved) {
+        const auto it = shredding_columns_.find(path);
+        if (it == shredding_columns_.end()) {
+            return 0;
+        }
+        const auto& column = it->second;
+        column->Prepare(op_ctx);
+        AssertInfo(resolved.size() >= column->NumRows(),
+                   "Resolved bitmap is shorter than shredding column {}",
+                   path);
+        auto filter = std::make_shared<milvus::detail::ColumnFilter>(
+            milvus::detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+            [column, resolved](int64_t cell_id) {
+                const auto start = column->GetNumRowsUntilChunk(cell_id);
+                const auto size = column->chunk_row_nums(cell_id);
+                return resolved.view(start, size).all();
+            },
+            // These rows already have their final result. Their array-column
+            // validity must not trigger a payload pin or clear that result.
+            /*skipped_validity_required=*/false);
+        return ScanShreddingData<T>(
+            op_ctx, path, func, filter, res, valid_res, resolved);
+    }
+
+ private:
+    template <typename T, typename FUNC, typename... ValTypes>
+    int64_t
+    ScanShreddingData(milvus::OpContext* op_ctx,
+                      const std::string& path,
+                      FUNC& func,
+                      milvus::detail::ColumnFilterPtr filter,
+                      TargetBitmapView res,
+                      TargetBitmapView valid_res,
+                      ValTypes... values) {
         int64_t processed_size = 0;
         // if path is not in shredding_columns_, return 0
         if (shredding_columns_.find(path) == shredding_columns_.end()) {
@@ -284,14 +341,7 @@ class JsonKeyStats {
                 : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
         auto options = ChunkedColumnInterface::ScanOptions::ForData(
             0, TargetTypeOf<T>(), pin_policy);
-        if (skip_func) {
-            options.filter = std::make_shared<milvus::detail::ColumnFilter>(
-                milvus::detail::ColumnFilter::MetricsSource::
-                    PreloadedStatistics,
-                [&](int64_t cell_id) {
-                    return skip_func(skip_index_, path, cell_id);
-                });
-        }
+        options.filter = std::move(filter);
         auto cursor = column->Scan(op_ctx, options);
         AssertInfo(cursor != nullptr,
                    "Shredding column {} does not support data scan",
@@ -344,6 +394,7 @@ class JsonKeyStats {
         return processed_size;
     }
 
+ public:
     std::set<std::string>
     GetShreddingFields(const std::string& pointer) {
         std::set<std::string> fields;
@@ -361,7 +412,7 @@ class JsonKeyStats {
     // return all shredding fields whose pointers start with the given prefix
     // for example, prefix "/a/b" will include fields for "/a/b" and "/a/b/..."
     std::set<std::string>
-    GetShreddingFieldsWithPrefix(const std::string& prefix) {
+    GetShreddingFieldsWithPrefix(const std::string& prefix) const {
         std::set<std::string> fields;
         for (const auto& [path, field_names] : key_field_map_) {
             if (path.size() >= prefix.size() &&
@@ -379,19 +430,28 @@ class JsonKeyStats {
     }
 
     std::string
-    GetShreddingField(const std::string& pointer, JSONType type) {
-        if (key_field_map_.find(pointer) == key_field_map_.end()) {
+    GetShreddingField(const std::string& pointer, JSONType type) const {
+        auto fields = key_field_map_.find(pointer);
+        if (fields == key_field_map_.end()) {
             return "";
         }
-        for (const auto& field : key_field_map_[pointer]) {
-            if (shred_field_data_type_map_.find(field) !=
-                    shred_field_data_type_map_.end() &&
-                shred_field_data_type_map_[field] == type) {
+        for (const auto& field : fields->second) {
+            auto field_type = shred_field_data_type_map_.find(field);
+            if (field_type != shred_field_data_type_map_.end() &&
+                field_type->second == type) {
                 return field;
             }
         }
         return "";
     }
+
+    void
+    PrefetchTypedColumns(OpContext* ctx,
+                         const std::string& pointer,
+                         std::initializer_list<JSONType> types) const;
+
+    void
+    PrefetchExistsColumns(OpContext* ctx, const std::string& pointer) const;
 
     bool
     HasAllShreddingFields(const std::string& pointer,
@@ -436,6 +496,9 @@ class JsonKeyStats {
     }
 
  private:
+    void
+    PrefetchBsonIndex(OpContext* ctx) const;
+
     void
     CollectSingleJsonStatsInfo(std::string_view json_str,
                                std::map<JsonKey, KeyStatsInfo>& infos);

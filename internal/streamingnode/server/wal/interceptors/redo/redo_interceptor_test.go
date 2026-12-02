@@ -2,6 +2,7 @@ package redo
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -164,4 +165,55 @@ func TestRedoInterceptorWaitEndsOnCallerCancel(t *testing.T) {
 	})
 	require.Nil(t, msgID)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A primary key index wait must release outer admission as well as the WAL
+// lock. A topology change during that wait must return to the outer interceptor
+// for a new admission decision before another append can run.
+func TestRedoWaitReleasesAdmission(t *testing.T) {
+	for _, topologyChanged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "resume", true: "topology changed"}[topologyChanged], func(t *testing.T) {
+			var admission sync.RWMutex
+			admission.RLock()
+			defer admission.RUnlock()
+			changed := errors.New("topology changed")
+			ctx := interceptors.WithAppendWait(context.Background(), func(wait func() error) error {
+				admission.RUnlock()
+				defer admission.RLock()
+				if err := wait(); err != nil {
+					return err
+				}
+				if topologyChanged {
+					return changed
+				}
+				return nil
+			})
+			msg := message.NewDeleteMessageBuilderV1().
+				WithVChannel("test-vchannel").
+				WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
+				WithBody(&msgpb.DeleteRequest{}).MustBuildMutable()
+			interceptor := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+			appends := 0
+			msgID, err := interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				appends++
+				if appends == 1 {
+					return nil, &interceptors.WaitRequiredError{Wait: func(context.Context) error {
+						require.True(t, admission.TryLock(), "topology changes must be admitted while the index waits")
+						admission.Unlock()
+						return nil
+					}}
+				}
+				return walimplstest.NewTestMessageID(1), nil
+			})
+			if topologyChanged {
+				require.ErrorIs(t, err, changed)
+				require.Nil(t, msgID)
+				require.Equal(t, 1, appends)
+			} else {
+				require.NoError(t, err)
+				require.True(t, msgID.EQ(walimplstest.NewTestMessageID(1)))
+				require.Equal(t, 2, appends)
+			}
+		})
+	}
 }

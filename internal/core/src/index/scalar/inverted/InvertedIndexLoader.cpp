@@ -21,6 +21,10 @@
 #include "index/scalar/inverted/InvertedIndexLoader.h"
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
+#include "index/LegacyIndexLoad-inl.h"
+#include "index/PackedIndexLoad-inl.h"
+#include "index/SingleCellIndexStorageTranslator.h"
+#include "cachinglayer/Manager.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -36,6 +40,7 @@
 #include <vector>
 
 #include "index/ParamUtils.h"
+#include "index/IndexLoadUtils.h"
 #include "index/scalar/PackedDirectoryLoad.h"
 #include <array>
 #include "common/Consts.h"
@@ -58,6 +63,52 @@ namespace milvus::index {
 namespace {
 
 using inverted_params::IsSupportedType;
+
+constexpr std::string_view kV3NestedKey = "is_nested";
+
+bool
+IsNestedMetadataCompatible(const nlohmann::json* packed_metadata,
+                           const Config& params,
+                           bool runtime_nested) {
+    if (packed_metadata != nullptr) {
+        if (packed_metadata->contains(kV3NestedKey)) {
+            return ReadRequiredIndexMeta<bool>(
+                       *packed_metadata, kV3NestedKey.data()) == runtime_nested;
+        }
+        // V3 packed INVERTED without `is_nested` comes from 3.0.0~3.0.6
+        // (already element-domain); 2.6 stepping-stone V3 writes
+        // `is_nested = false`, and pre-stepping-stone 2.6 indexes carry
+        // `legacy_row_domain = true`.
+        return true;
+    }
+    if (!runtime_nested) {
+        return true;
+    }
+    const auto scalar_version =
+        GetValueFromConfig<int32_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    return scalar_version >= 4;
+}
+
+void
+ValidatePackedNested(const nlohmann::json& metadata,
+                     const Config& params,
+                     bool runtime_nested) {
+    if (IsNestedMetadataCompatible(&metadata, params, runtime_nested)) {
+        return;
+    }
+    if (metadata.contains(kV3NestedKey)) {
+        ThrowInfo(DataFormatBroken,
+                  "inverted persisted nested flag disagrees with runtime");
+    }
+    const auto scalar_version =
+        GetValueFromConfig<int32_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    ThrowInfo(DataFormatBroken,
+              "legacy nested inverted index (version {}) lacks "
+              "persisted nested metadata",
+              scalar_version);
+}
 
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
@@ -414,27 +465,10 @@ LoadState(bool use_async,
 
 // Share initialized state with the reader; retain the directory only for
 // file-backed use.
-std::unique_ptr<IIndexReaderBase>
-MakeReader(const InvertedLoadState& state) {
-    AssertInfo(state.directory != nullptr,
-               "inverted load state requires a directory owner");
-    AssertInfo(state.engine != nullptr,
-               "inverted load state requires an engine");
-    AssertInfo(state.null_offsets != nullptr,
-               "inverted load state requires immutable null offsets");
-    const auto engine_path_bytes = state.directory->PathHeapBytes();
-    const auto make = [&]<typename T>() -> std::unique_ptr<IIndexReaderBase> {
-        return std::make_unique<InvertedIndexReader<T>>(
-            state.mmap ? state.directory : nullptr,
-            state.engine,
-            state.null_offsets,
-            state.params.value_type,
-            state.params.nested,
-            state.mmap,
-            state.engine_bytes,
-            engine_path_bytes);
-    };
-    switch (state.params.value_type) {
+template <typename Result, typename F>
+Result
+DispatchInvertedType(DataType type, F&& make) {
+    switch (type) {
         case DataType::BOOL:
             return make.template operator()<bool>();
         case DataType::INT8:
@@ -457,8 +491,40 @@ MakeReader(const InvertedLoadState& state) {
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported inverted value type {}",
-                      static_cast<int>(state.params.value_type));
+                      static_cast<int>(type));
     }
+}
+
+template <typename T>
+std::unique_ptr<InvertedIndexStorage<T>>
+MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
+    AssertInfo(state.directory != nullptr,
+               "inverted load state requires a directory owner");
+    AssertInfo(state.engine != nullptr,
+               "inverted load state requires an engine");
+    AssertInfo(state.null_offsets != nullptr,
+               "inverted load state requires immutable null offsets");
+    auto storage = std::make_unique<InvertedIndexStorage<T>>(
+        state.mmap ? state.directory : nullptr,
+        state.engine,
+        state.null_offsets,
+        state.params.value_type,
+        state.params.nested,
+        state.mmap,
+        state.engine_bytes,
+        state.directory->PathHeapBytes());
+    if (!state.params.nested) {
+        const auto rows =
+            GetValueFromConfig<int64_t>(opts.params, INDEX_NUM_ROWS_KEY);
+        if (rows && *rows > 0 && *rows != storage->count_) {
+            ThrowInfo(
+                DataFormatBroken,
+                "inverted index count {} disagrees with metadata count {}",
+                storage->count_,
+                *rows);
+        }
+    }
+    return storage;
 }
 
 /**
@@ -471,86 +537,10 @@ struct PackedInvertedState {
     JsonProjectedOpenPlan projection;
 };
 
-}  // namespace
-
-folly::coro::Task<std::unique_ptr<IndexLoader>>
-InvertedIndexLoader::Create(OpenedIndexSource source,
-                            storage::LoadOptions options) {
-    auto loader = std::unique_ptr<InvertedIndexLoader>(
-        new InvertedIndexLoader(std::move(source), std::move(options)));
-    (void)DeriveCaps(loader->options_.params);
-    if (const auto* legacy = std::get_if<LegacyIndexSource>(&loader->source_)) {
-        (void)ReadPersistedEntries(*legacy->source);
-    }
-    co_return loader;
-}
-
-folly::coro::Task<IIndexReaderBasePtr>
-InvertedIndexLoader::Load(milvus::OpContext* context) {
-    if (auto* packed = std::get_if<PackedIndexSource>(&source_)) {
-        return RunPackedIndexLoad(
-            *packed, options_, &PlanPacked, &FinishPacked, context);
-    }
-    return RunLegacyLoad(
-        std::get<LegacyIndexSource>(source_), options_, &LoadLegacy, context);
-}
-
-ReaderCaps
-InvertedIndexLoader::DeriveCaps(const Config& index_meta) {
-    const auto params = ParseRuntimeParams(index_meta);
-    return DeriveJsonProjectedCaps(
-        families::kInverted,
-        index_meta,
-        ReaderCaps{
-            .predicate = true,
-            .pattern_match = IsStringDataType(params.value_type),
-            .nested = params.nested,
-            .exact = !params.nested,
-        });
-}
-
-folly::coro::Task<IIndexReaderBasePtr>
-InvertedIndexLoader::LoadLegacy(storage::FileSource& source,
-                                const storage::LoadOptions& opts,
-                                bool use_async) {
-    auto projection =
-        PrepareJsonProjectedOpen(families::kInverted, source, opts);
-    auto state = (co_await LoadState(
-        use_async, source, opts, ParseRuntimeParams(opts.params)));
-    auto reader = MakeReader(state);
-    co_return (co_await FinishJsonProjectedOpenAsync(
-        use_async, std::move(projection), source, std::move(reader)));
-}
-
-IndexLoadPlan
-InvertedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
-                                const nlohmann::json& metadata,
-                                const storage::LoadOptions& opts) {
-    auto state = std::make_shared<PackedInvertedState>();
-    IndexLoadPlan plan;
-    plan.load_context = state;
-    state->runtime = ParseRuntimeParams(opts.params);
-    state->effective = ResolveLoadOptions(opts);
-    state->projection = PreparePackedJsonProjectedOpen(
-        kFamily, directory, metadata, opts, plan);
-    state->targets.directory =
-        CreateInvertedIndexDirectory(state->effective.directory_parent);
-    const std::array<std::string_view, 2> reserved{
-        INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME};
-    PlanPackedDirectory(directory,
-                        metadata,
-                        reserved,
-                        false,
-                        state->effective.mmap,
-                        state->targets,
-                        plan);
-    return plan;
-}
-
-folly::coro::Task<IIndexReaderBasePtr>
-InvertedIndexLoader::FinishPacked(IndexLoadPlan& plan,
-                                  const storage::LoadOptions& opts,
-                                  bool use_async) {
+folly::coro::Task<InvertedLoadState>
+FinishPackedState(IndexLoadPlan& plan,
+                  const storage::LoadOptions& opts,
+                  bool use_async) {
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
@@ -589,8 +579,177 @@ InvertedIndexLoader::FinishPacked(IndexLoadPlan& plan,
     loaded.params = state->runtime;
     loaded.mmap = state->effective.mmap;
     loaded.engine_bytes = materialized_bytes;
-    co_return FinishPackedJsonProjectedOpen(std::move(state->projection),
-                                            MakeReader(loaded));
+    co_return loaded;
+}
+template <typename T>
+folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
+FinishPackedStorage(IndexLoadPlan& plan,
+                    const storage::LoadOptions& opts,
+                    bool use_async) {
+    auto storage =
+        MakeStorage<T>(co_await FinishPackedState(plan, opts, use_async), opts);
+    const auto& state =
+        std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
+            plan.load_context);
+    storage->json_exists =
+        FinishPackedJsonExists(std::move(state->projection), storage->count_);
+    co_return storage;
+}
+
+}  // namespace
+
+folly::coro::Task<std::unique_ptr<IndexLoader>>
+InvertedIndexLoader::Create(OpenedIndexSource source,
+                            storage::LoadOptions options) {
+    auto loader = std::unique_ptr<InvertedIndexLoader>(
+        new InvertedIndexLoader(std::move(source), std::move(options)));
+    (void)DeriveCaps(loader->options_.params);
+    if (const auto* legacy =
+            std::get_if<LegacyIndexSource>(&*loader->source_)) {
+        (void)ReadPersistedEntries(*legacy->source);
+    } else if (const auto* packed =
+                   std::get_if<PackedIndexSource>(&*loader->source_)) {
+        const auto runtime = ParseRuntimeParams(loader->options_.params);
+        ValidatePackedNested(
+            packed->Metadata(), loader->options_.params, runtime.nested);
+    }
+    co_return loader;
+}
+
+folly::coro::Task<bool>
+InvertedIndexLoader::CheckNestedCompatible(const OpenedIndexSource& source,
+                                           const Config& params) {
+    const bool runtime_nested =
+        ReadRequiredNestedParam(params, "inverted loader");
+    const auto* packed = std::get_if<PackedIndexSource>(&source);
+    co_return IsNestedMetadataCompatible(
+        packed != nullptr ? &packed->Metadata() : nullptr,
+        params,
+        runtime_nested);
+}
+
+template <typename T>
+IndexPtr
+InvertedIndexLoader::LoadTyped(milvus::OpContext* context,
+                               const IndexCacheConfig& cache) {
+    const auto runtime = ParseRuntimeParams(options_.params);
+    std::optional<int64_t> count;
+    // Segment row counts do not describe the element domain of nested indexes.
+    if (!runtime.nested) {
+        const auto rows =
+            GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
+        if (rows && *rows > 0)
+            count = *rows;
+    }
+    auto caps = DeriveCaps(options_.params);
+    caps.json_paths = false;
+    const IndexMetadata metadata{caps,
+                                 runtime.nested ? Domain::Element : Domain::Row,
+                                 runtime.value_type,
+                                 count};
+    const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
+    const bool use_async =
+        legacy ? legacy->use_async
+               : std::holds_alternative<
+                     std::shared_ptr<storage::AsyncIndexEntryReader>>(
+                     std::get<PackedIndexSource>(*source_).reader);
+    auto source = std::move(*source_);
+    source_.reset();
+    auto load = [source = std::move(source),
+                 options = options_](OpContext* ctx) mutable {
+        return LoadStorage<T>(source, options, ctx);
+    };
+    auto slot =
+        cachinglayer::Manager::GetInstance()
+            .CreateCacheSlot<InvertedIndexStorage<T>>(
+                std::make_unique<
+                    SingleCellIndexStorageTranslator<InvertedIndexStorage<T>>>(
+                    cache, use_async, std::move(load)),
+                context);
+    auto index = std::make_shared<InvertedIndex<T>>(std::move(slot), metadata);
+    if (auto spec = JsonProjectedSpec(options_.params, count)) {
+        return JsonPathIndex::FromStorage(std::move(index), std::move(*spec));
+    }
+    return index;
+}
+
+template <typename T>
+folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
+InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
+                                 const storage::LoadOptions& options,
+                                 milvus::OpContext* context) {
+    if (auto* packed = std::get_if<PackedIndexSource>(&source)) {
+        return RunPackedIndexLoad<std::unique_ptr<InvertedIndexStorage<T>>>(
+            *packed, options, &PlanPacked, &FinishPackedStorage<T>, context);
+    }
+    return RunLegacyLoad<std::unique_ptr<InvertedIndexStorage<T>>>(
+        std::get<LegacyIndexSource>(source),
+        options,
+        [](storage::FileSource& files,
+           const storage::LoadOptions& opts,
+           bool use_async)
+            -> folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>> {
+            auto projection =
+                PrepareJsonProjectedOpen(families::kInverted, files, opts);
+            auto storage = MakeStorage<T>(
+                co_await LoadState(
+                    use_async, files, opts, ParseRuntimeParams(opts.params)),
+                opts);
+            storage->json_exists = co_await LoadJsonExists(
+                use_async, std::move(projection), files, storage->count_);
+            co_return storage;
+        },
+        context);
+}
+
+IndexPtr
+InvertedIndexLoader::Load(milvus::OpContext* context,
+                          const IndexCacheConfig& cache) {
+    AssertInfo(source_.has_value(),
+               "cached inverted construction consumed this loader");
+    return DispatchInvertedType<IndexPtr>(
+        ParseRuntimeParams(options_.params).value_type,
+        [&]<typename T>() { return LoadTyped<T>(context, cache); });
+}
+
+ReaderCaps
+InvertedIndexLoader::DeriveCaps(const Config& index_meta) {
+    const auto params = ParseRuntimeParams(index_meta);
+    return DeriveJsonProjectedCaps(
+        families::kInverted,
+        index_meta,
+        ReaderCaps{
+            .predicate = true,
+            .pattern_match = IsStringDataType(params.value_type),
+            .nested = params.nested,
+            .exact = !params.nested,
+        });
+}
+
+IndexLoadPlan
+InvertedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
+                                const nlohmann::json& metadata,
+                                const storage::LoadOptions& opts) {
+    auto state = std::make_shared<PackedInvertedState>();
+    IndexLoadPlan plan;
+    plan.load_context = state;
+    state->runtime = ParseRuntimeParams(opts.params);
+    ValidatePackedNested(metadata, opts.params, state->runtime.nested);
+    state->effective = ResolveLoadOptions(opts);
+    state->projection = PreparePackedJsonProjectedOpen(
+        kFamily, directory, metadata, opts, plan);
+    state->targets.directory =
+        CreateInvertedIndexDirectory(state->effective.directory_parent);
+    const std::array<std::string_view, 2> reserved{
+        INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME};
+    PlanPackedDirectory(directory,
+                        metadata,
+                        reserved,
+                        false,
+                        state->effective.mmap,
+                        state->targets,
+                        plan);
+    return plan;
 }
 
 namespace {

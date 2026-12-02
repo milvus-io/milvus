@@ -168,9 +168,8 @@ When the two differ, the commit is `ErrRejected`.
 `<sst_base_path>/<id>.sst`. The file `internal/pkindex/objpath.go` builds
 and parses all object keys of the primary key index. The manifest service and
 its garbage collection use the same functions, so both sides use one key
-format. `objpath.go` and the constant `common.PKIndexPath` are byte-identical to
-the copies in the manifest service change. The change that merges second
-drops its copy at the rebase.
+format. The handover uses `objpath.go` and `common.PKIndexPath` already on
+master from the manifest service change (#54170).
 
 `NewManager` panics without a `Committer`. An `Index` that can not commit is
 never recovered: the WAL checkpoint would not wait for it, and a reopen of the
@@ -240,8 +239,7 @@ the node scheduler. The WAL interceptors get the `Manager` as a streaming
 node resource.
 
 The `Manager` gets no `Committer` in this change. A later change builds the
-adapter over the manifest service client and injects it, after the manifest
-service is merged. Until then, a streaming node with
+adapter over the merged manifest service client and injects it. Until then, a streaming node with
 `streaming.pkindex.enabled` set to true panics at start, and the code marks
 the place with a TODO. The switch is false by default, and the product entry
 for the index does not exist yet, so production does not see the difference.
@@ -271,7 +269,7 @@ A handover has three steps. Only one handover of a vchannel runs at a time.
 Prepare (only when the vchannel has no pending request):
   covered := lastObserved                     read it first, see Coverage
   if covered <= lastCommittedTimeTick: stop   nothing new is observed
-  RotateIncrement                             freeze the active generation
+  RotateGeneration                             freeze the active generation
   for each frozen generation, newest first:   includes leftovers of failed handovers
       StageFrozen                             same tables, same IDs on every call
       hard-link each table to <dir>/committed/<id>.sst
@@ -531,7 +529,7 @@ that algorithm went away.
 
 ```
 covered := lastObserved
-RotateIncrement
+RotateGeneration
 ```
 
 Every change with tt ≤ covered was written before the read, into the active
@@ -547,7 +545,7 @@ same tombstone). The batch of one message never splits across two
 generations: `engine.Write` holds the active generation for the whole call.
 
 Why the rotate does not run in the observe, where covered would be exact:
-`RotateIncrement` takes the cycle lock of the engine, which `StageFrozen`
+`RotateGeneration` takes the cycle lock of the engine, which `StageFrozen`
 (writes a whole generation to a table) and `InstallCommitted` (opens and
 preloads tables) hold during their disk IO. An observe that waits for it
 stops every module of the pchannel: the checkpoint, the segments, the WAL
@@ -680,17 +678,17 @@ reach 64 MiB and hand over through triggers 2 and 4.
 
 | Case | Handling |
 |---|---|
-| Retryable upload, download or commit error (any error without a fatal sentinel: object storage, network, manifest service not ready, timeout, cancel) | Exponential backoff from 1 s to `handover.maxBackoff` (60 s), no limit on retries. A manifest lookup uses `retry.Do` and read `handover.maxBackoff` when they start. A handover uses `typeutil.BackoffWithInstant`: it reads `handover.maxBackoff` when the `Index` opens and after a successful handover that follows a failure, and its wait has a jitter of ±50 %. The pending request keeps the same table IDs. |
+| Retryable upload, download or commit error (any error without a fatal sentinel: object storage, network, manifest service not ready, timeout, cancel) | Exponential backoff from 1 s to `handover.maxBackoff` (60 s), no limit on retries. A manifest lookup uses `retry.Do` and reads `handover.maxBackoff` when it starts. The handover driver uses `typeutil.BackoffWithInstant`: it reads `handover.maxBackoff` when the `Index` opens and after a successful handover that follows a failure, and its wait has a jitter of ±50 %. The pending request keeps the same table IDs. |
 | Reclaimed tables (`index.ErrSSTReclaimed`) on a commit | Not fatal. New IDs, upload and commit at once (see [New IDs after a reclaim](#new-ids-after-a-reclaim)); a second rejection in one step backs off like a retryable error. |
-| Fenced (`index.ErrFenced`) on a commit | The `Index` stops its handovers. `OnFatal` marks the WAL unavailable: a newer owner has the pchannel. |
-| Corrupted (`pkindex.ErrCorrupted`) in a handover | The `Index` stops its handovers. `OnFatal` marks the WAL unavailable. The WAL is assigned again and recovers on another node. |
-| Corrupted (`pkindex.ErrCorrupted`) in a lookup on the write path | `Decide` returns the error and calls `OnFatal`, which marks the WAL unavailable. |
+| Fenced (`index.ErrFenced`) on a commit | The driver stops handovers for the index. `OnFatal` marks the WAL unavailable: a newer owner has the pchannel. |
+| Corrupted (`pkindex.ErrCorrupted`) in a handover | The driver stops handovers for the index. `OnFatal` marks the WAL unavailable. The WAL is assigned again and recovers on another node. |
+| Corrupted (`pkindex.ErrCorrupted`) in a lookup on the write path | `Decide` returns the error; the primary key index interceptor calls `OnFatal`, which marks the WAL unavailable. |
 | Rejected commit (`index.ErrRejected`: duplicate table, schema mismatch, regressed checkpoint, a term that is not the assigned term, an invalid request, a corrupted stored manifest), a returned manifest that does not have the flush in effect, or a manifest with another SST base path | `OnFatal` marks the WAL unavailable. There is no retry: the same request fails the same way again. A retry without a limit would only hold `LastAcked` back until the WAL rejects DML. |
 | Missing object on download | `DownloadFile` marks it as corrupted. A manifest lists the table, so a retry can not clear it. |
 | Local disk error when the index of an existing collection opens at WAL open | `OnFatal` marks the WAL unavailable. The streaming node and its other WALs keep running. |
 | Concurrency | At most one handover per vchannel at a time. The node scheduler limits the handovers of the node. |
 
-- `isFatal` checks only `ErrFenced`, `ErrRejected` and
+- `index.IsFatal` checks only `ErrFenced`, `ErrRejected` and
   `pkindex.ErrCorrupted`. The adapter of the later change maps the merr codes
   of the manifest service to the sentinels (see [Committer](#committer)).
   The mapping relies on the manifest service to return
@@ -704,8 +702,10 @@ reach 64 MiB and hand over through triggers 2 and 4.
   | Local disk (open, stat, temporary file, rename, sync, a write of the local chunk manager) | `pkindex.ErrIO`, retried |
   | Missing object on download | `pkindex.ErrCorrupted`, fatal |
 
-- The backoff state and the failure count belong to the `Index`. The task returns no error to the
-  scheduler. The scheduler only has a fixed 100 ms requeue for a delayed task.
+- The handover driver owns each index's backoff state and failure count in
+  `handoverSchedule`. `Index.Handover` returns its outcome to the driver, which
+  classifies the error and schedules any retry. The task returns nil to the node
+  scheduler; handover retries use the driver's timer rather than scheduler retries.
 - After more than 5 failures in a row, the failure log goes from info to
   warn level.
 - `OnFatal` stops all vchannels of the pchannel, not only the failed one. WAL
@@ -732,7 +732,7 @@ Metrics:
 | `streaming.pkindex.memTableSize` | `4m` | No, read when an `Index` opens | Memtable size of the engine of one vchannel. |
 | `streaming.walRecovery.tail.softWatermark` | `8g` | Yes, at the next observed TimeTick | Existing key. Soft pressure trigger. |
 | `dataNode.segment.syncPeriod` | `600` (s) | Yes, at the next observed TimeTick | Existing key. Stall trigger, in observed time. |
-| `dataCoord.pkindex.gc.grace` | `86400` (s) | No, read when the params are read | Key of the manifest service, defined here byte-identical to its definition there. `ReuploadAfter` of the primary key index is half of it: a retry uploads the tables again after that age, so that the garbage collection of the manifest service is less likely to select them before the commit. |
+| `dataCoord.pkindex.gc.grace` | `86400` (s) | No, read when the params are read | Key defined by the manifest service on master. `ReuploadAfter` of the primary key index is half of it: a retry uploads the tables again after that age, so that the garbage collection of the manifest service is less likely to select them before the commit. |
 
 The first backoff wait (1 s) is a constant.
 
@@ -744,7 +744,7 @@ interceptor uses the index only when the `Manager` exists.
 ## Not done in this change
 
 - **The adapter over the manifest service client and its wiring.** A later
-  change, after the manifest service and this change merge, adds the
+  change, after this change merges, adds the
   adapter that implements `Committer`. It translates the proto
   types and the merr codes (see [Committer](#committer)), with a test for
   each error class, and the streaming node injects it into the `Manager`.

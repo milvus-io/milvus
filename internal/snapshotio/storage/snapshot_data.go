@@ -56,6 +56,8 @@ type SnapshotData struct {
 	SegmentIDs    []int64
 	BuildIDs      []int64
 	Layout        datapb.SnapshotLayout
+	// IndexFilesFromManifest marks an inventory whose file paths are resolved on demand.
+	IndexFilesFromManifest bool
 }
 
 // SnapshotWriter writes snapshot metadata and segment manifests.
@@ -302,15 +304,16 @@ func (w *SnapshotWriter) writeSegmentManifest(ctx context.Context, manifestPath 
 
 func marshalSnapshotMetadata(snapshot *SnapshotData, manifestPaths []string, storagev2Manifests []*datapb.StorageV2SegmentManifest) ([]byte, error) {
 	metadata := &datapb.SnapshotMetadata{
-		FormatVersion:         int32(SnapshotFormatVersion),
-		SnapshotInfo:          snapshot.SnapshotInfo,
-		Collection:            snapshot.Collection,
-		Indexes:               snapshot.Indexes,
-		ManifestList:          manifestPaths,
-		Storagev2ManifestList: storagev2Manifests,
-		SegmentIds:            snapshot.SegmentIDs,
-		BuildIds:              snapshot.BuildIDs,
-		Layout:                snapshot.Layout,
+		FormatVersion:          int32(SnapshotFormatVersion),
+		SnapshotInfo:           snapshot.SnapshotInfo,
+		Collection:             snapshot.Collection,
+		Indexes:                snapshot.Indexes,
+		ManifestList:           manifestPaths,
+		Storagev2ManifestList:  storagev2Manifests,
+		SegmentIds:             snapshot.SegmentIDs,
+		BuildIds:               snapshot.BuildIDs,
+		Layout:                 snapshot.Layout,
+		IndexFilesFromManifest: snapshot.IndexFilesFromManifest,
 	}
 
 	opts := protojson.MarshalOptions{
@@ -464,6 +467,13 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 		var oldRootFound bool
 		oldRoot, oldRootFound = DeriveSnapshotRootPath(metadata.GetSnapshotInfo().GetS3Location())
 		shouldRebase = oldRootFound && oldRoot != newRoot
+		if oldRootFound && oldRoot == newRoot {
+			// Preserve same-location URI spelling for persisted restore fingerprints.
+			// Only two known, different storage identities establish a relocation.
+			oldIdentity, oldURI, oldErr := parseSnapshotURIIdentity(metadata.GetSnapshotInfo().GetS3Location())
+			newIdentity, newURI, newErr := parseSnapshotURIIdentity(metadataFilePath)
+			shouldRebase = oldErr == nil && newErr == nil && oldURI && newURI && oldIdentity != newIdentity
+		}
 		if shouldRebase {
 			if err := RebaseSelfContainedSnapshotMetadata(metadata, oldRoot, newRoot); err != nil {
 				return nil, merr.Wrap(err, "failed to rebase snapshot metadata")
@@ -481,7 +491,7 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 	var allSegments []*datapb.SegmentDescription
 	if includeSegments {
 		for _, manifestPath := range metadata.GetManifestList() {
-			segment, err := r.readManifestFile(ctx, manifestPath, int(metadata.GetFormatVersion()))
+			segment, err := r.ReadSegmentManifest(ctx, manifestPath, int(metadata.GetFormatVersion()))
 			if err != nil {
 				return nil, merr.Wrapf(err, "failed to read manifest file %s", manifestPath)
 			}
@@ -502,15 +512,16 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 	}
 
 	snapshotData := &SnapshotData{
-		SnapshotInfo:  metadata.GetSnapshotInfo(),
-		Collection:    metadata.GetCollection(),
-		Segments:      allSegments,
-		Indexes:       metadata.GetIndexes(),
-		MetadataPath:  metadataFilePath,
-		ManifestPaths: append([]string(nil), metadata.GetManifestList()...),
-		SegmentIDs:    metadata.GetSegmentIds(),
-		BuildIDs:      metadata.GetBuildIds(),
-		Layout:        layout,
+		SnapshotInfo:           metadata.GetSnapshotInfo(),
+		Collection:             metadata.GetCollection(),
+		Segments:               allSegments,
+		Indexes:                metadata.GetIndexes(),
+		MetadataPath:           metadataFilePath,
+		ManifestPaths:          append([]string(nil), metadata.GetManifestList()...),
+		SegmentIDs:             metadata.GetSegmentIds(),
+		BuildIDs:               metadata.GetBuildIds(),
+		Layout:                 layout,
+		IndexFilesFromManifest: metadata.GetIndexFilesFromManifest(),
 	}
 
 	if layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
@@ -614,7 +625,8 @@ func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) 
 	return metadata, nil
 }
 
-func (r *SnapshotReader) readManifestFile(ctx context.Context, filePath string, formatVersion int) (*datapb.SegmentDescription, error) {
+// ReadSegmentManifest reads one snapshot Avro using its captured format version.
+func (r *SnapshotReader) ReadSegmentManifest(ctx context.Context, filePath string, formatVersion int) (*datapb.SegmentDescription, error) {
 	data, err := r.chunkManager.Read(ctx, NormalizeSnapshotObjectPath(filePath))
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to read manifest file")

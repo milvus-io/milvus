@@ -59,12 +59,12 @@ var (
 			segmentLevelLabelName,
 		})
 
-	DataNodeWriteDataCount = prometheus.NewCounterVec(
+	DataNodeWriteDataCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "write_data_count",
-			Help:      "byte size of datanode write to object storage, including flushed size",
+			Help:      "Number of insert rows or delete entries written by flush and compaction",
 		}, []string{
 			nodeIDLabelName,
 			dataSourceLabelName,
@@ -93,7 +93,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	DataNodeConsumeTimeTickLag = prometheus.NewGaugeVec(
+	DataNodeConsumeTimeTickLag = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -103,9 +103,9 @@ var (
 			nodeIDLabelName,
 			msgTypeLabelName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	DataNodeConsumeMsgCount = prometheus.NewCounterVec(
+	DataNodeConsumeMsgCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -141,7 +141,7 @@ var (
 			segmentLevelLabelName,
 		})
 
-	DataNodeGrowingSourceSyncFailureCount = prometheus.NewGaugeVec(
+	DataNodeGrowingSourceSyncFailureCount = newCollectionVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -151,7 +151,7 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	DataNodeAutoFlushBufferCount = prometheus.NewCounterVec( // TODO: arguably
 		prometheus.CounterOpts{
@@ -170,11 +170,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency",
-			Help:      "latency of compaction operation",
+			Help:      "Wall time of the complete Compact call in milliseconds by outcome",
 			Buckets:   longTaskBuckets,
 		}, []string{
 			nodeIDLabelName,
 			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	DataNodeCompactionLatencyInQueue = prometheus.NewHistogramVec(
@@ -182,10 +183,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency_in_queue",
-			Help:      "latency of compaction operation in queue",
+			Help:      "Milliseconds from compaction admission to worker start or queued cancellation",
 			Buckets:   buckets,
 		}, []string{
 			nodeIDLabelName,
+			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	// DataNodeFlushReqCounter counts the num of calls of FlushSegments
@@ -218,7 +221,7 @@ var (
 			Buckets:   buckets, // unit: ms
 		}, []string{nodeIDLabelName})
 
-	DataNodeFlowGraphBufferDataSize = prometheus.NewGaugeVec(
+	DataNodeFlowGraphBufferDataSize = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -227,9 +230,9 @@ var (
 		}, []string{
 			nodeIDLabelName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	DataNodeMsgDispatcherTtLag = prometheus.NewGaugeVec(
+	DataNodeMsgDispatcherTtLag = newVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -238,9 +241,9 @@ var (
 		}, []string{
 			nodeIDLabelName,
 			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	DataNodeCompactionDeleteCount = prometheus.NewCounterVec(
+	DataNodeCompactionDeleteCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -248,7 +251,7 @@ var (
 			Help:      "Number of delete entries in compaction",
 		}, []string{collectionIDLabelName})
 
-	DataNodeCompactionMissingDeleteCount = prometheus.NewCounterVec(
+	DataNodeCompactionMissingDeleteCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
@@ -333,7 +336,7 @@ var (
 			Name:      "index_task_latency_in_queue",
 			Help:      "latency of index task in queue",
 			Buckets:   buckets,
-		}, []string{nodeIDLabelName})
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeBuildIndexLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -342,7 +345,7 @@ var (
 			Name:      "build_index_latency",
 			Help:      "latency of build index for segment",
 			Buckets:   indexBucket,
-		}, []string{nodeIDLabelName})
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeBuildJSONStatsLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -352,6 +355,14 @@ var (
 			Help:      "latency of building the index by knowhere",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
+
+	DataNodeBuildIndexExecutionSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace, Subsystem: typeutil.IndexNodeRole,
+			Name:    "build_index_execution_seconds",
+			Help:    "Time spent in index task Execute in seconds by build-step outcome, excluding queueing, input preparation and upload",
+			Buckets: indexBucket,
+		}, []string{nodeIDLabelName, statusLabelName})
 
 	DataNodeSlot = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -431,6 +442,14 @@ var (
 			Help:      "latency of import v3 reshard phases",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName, "stage"})
+
+	DataNodeTaskResource = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataNodeRole,
+			Name:      "task_resource",
+			Help:      "total and available cpu (cores) and memory (bytes) for coordinator-dispatched tasks",
+		}, []string{nodeIDLabelName, "type", "state"})
 )
 
 // DataNode pool metric descriptors (used by dataNodePoolMetricsCollector).
@@ -539,6 +558,7 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeSaveIndexFileLatency)
 	registry.MustRegister(DataNodeIndexTaskLatencyInQueue)
 	registry.MustRegister(DataNodeBuildIndexLatency)
+	registry.MustRegister(DataNodeBuildIndexExecutionSeconds)
 	registry.MustRegister(DataNodeBuildJSONStatsLatency)
 	registry.MustRegister(DataNodeSlot)
 	registry.MustRegister(DataNodeImportV3Tasks)
@@ -547,6 +567,7 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeImportV3ReshardBytes)
 	registry.MustRegister(DataNodeImportV3ReshardRows)
 	registry.MustRegister(DataNodeImportV3ReshardStageLatency)
+	registry.MustRegister(DataNodeTaskResource)
 	registry.MustRegister(&dataNodePoolMetricsCollector{})
 	// DataNode runs the C++ core (index build / analyze via cgo), so it produces
 	// segcore errors too; register the cgo metrics here so UnmappedSegcoreCodeTotal
@@ -582,14 +603,22 @@ func CleanupDataNodeCollectionMetrics(nodeID int64, collectionID int64, channel 
 	DataNodeCompactionMissingDeleteCount.Delete(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
+}
 
-	DataNodeWriteDataCount.Delete(prometheus.Labels{
+// CleanupDataNodeWriteMetrics removes this node's write counters for a dropped collection.
+func CleanupDataNodeWriteMetrics(nodeID, collectionID int64) {
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:       fmt.Sprint(nodeID),
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 }
 
 func CleanupDataNodeCompactionMetrics(nodeID int64) {
 	nodeIDLabel := fmt.Sprint(nodeID)
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:     nodeIDLabel,
+		dataSourceLabelName: CompactionDataSourceLabel,
+	})
 	DataNodeCompactionLatency.DeletePartialMatch(prometheus.Labels{
 		nodeIDLabelName: nodeIDLabel,
 	})

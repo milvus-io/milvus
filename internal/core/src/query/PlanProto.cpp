@@ -217,6 +217,7 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         search_info.group_size_ = query_info_proto.group_size() > 0
                                       ? query_info_proto.group_size()
                                       : 1;
+        search_info.max_group_size_ = query_info_proto.max_group_size();
         search_info.strict_group_size_ = query_info_proto.strict_group_size();
         // Always set json_path to distinguish between unset and empty string
         // Empty string means accessing the entire JSON object
@@ -283,6 +284,10 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "min";
         case planpb::max:
             return "max";
+        case planpb::m2:
+            return "m2";
+        case planpb::mean:
+            return "mean";
         default:
             ThrowInfo(OpTypeInvalid, "Unknown op type for aggregation");
     }
@@ -1361,7 +1366,10 @@ ProtoParser::ParseNullExprs(const proto::plan::NullExpr& expr_pb) {
     auto data_type = field.get_data_type();
 
     if (column_info.is_element_level()) {
-        Assert(data_type == DataType::ARRAY);
+        // `$[x] IS NULL` checks one struct element of a scalar, nested Array
+        // or vector sub-field.
+        Assert(data_type == DataType::ARRAY ||
+               data_type == DataType::VECTOR_ARRAY);
         Assert(field.get_element_type() ==
                static_cast<DataType>(column_info.element_type()));
     } else {
@@ -1661,7 +1669,16 @@ ProtoParser::ParseJsonContainsExprs(
                static_cast<DataType>(columnInfo.element_type()));
     } else {
         Assert(data_type == (DataType)columnInfo.data_type());
-        Assert(!field.is_nested_array());
+        if (field.is_nested_array()) {
+            // array_contains*(s[i][tags], ...): the inner Array of struct
+            // element i, typed by its leaf.
+            Assert(columnInfo.nested_path_size() == 1);
+            const auto& leaf =
+                field.get_array_type_schema().array_element().array_element();
+            Assert(leaf.has_leaf_type() &&
+                   static_cast<DataType>(leaf.leaf_type()) ==
+                       static_cast<DataType>(columnInfo.element_type()));
+        }
     }
     std::vector<::milvus::proto::plan::GenericValue> values;
     values.reserve(expr_pb.elements_size());

@@ -35,7 +35,7 @@ func TestStageFrozenIsIdempotent(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10), put(pk(2), 20)}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	first, err := e.StageFrozen(ctx, gen)
@@ -63,7 +63,7 @@ func TestStagedTableReadableUntilRetired(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10)}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	flushed, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)

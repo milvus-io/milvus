@@ -92,6 +92,16 @@ FillLoadIndexInfoFromProto(const milvus::proto::cgo::LoadIndexInfo& info_proto,
                                         info_proto.index_files().end());
     load_index_info->uri = info_proto.uri();
     load_index_info->index_engine_version = info_proto.index_engine_version();
+    switch (info_proto.encryption_state()) {
+        case milvus::proto::index::INDEX_ENCRYPTION_PLAIN:
+            load_index_info->encrypted = false;
+            break;
+        case milvus::proto::index::INDEX_ENCRYPTION_ENCRYPTED:
+            load_index_info->encrypted = true;
+            break;
+        default:
+            load_index_info->encrypted.reset();
+    }
     auto scalar_version = info_proto.current_scalar_index_version();
     if (scalar_version > 0) {
         load_index_info
@@ -132,7 +142,7 @@ EstimateLoadIndexResourceFromLoadInfo(
     }
 
     // Keep admission estimation metadata-only: exact scalar V3 directory
-    // inspection belongs to SealedIndexTranslator, where the result is used
+    // inspection belongs to SealedIndexLoader, where the result is used
     // for the actual MCL loading reservation.
     return milvus::index::IndexLoadResource(
         field_type,
@@ -142,7 +152,8 @@ EstimateLoadIndexResourceFromLoadInfo(
         index_params,
         load_index_info->enable_mmap,
         load_index_info->num_rows,
-        load_index_info->dim);
+        load_index_info->dim,
+        load_index_info->encrypted);
 }
 
 }  // namespace
@@ -306,7 +317,11 @@ AppendIndexV2(CTraceContext c_trace, CLoadIndexInfo c_load_index_info) {
             milvus::tracer::CloseRootSpan();
         });
 
-        LoadIndexData(ctx, load_index_info);
+        if (milvus::segcore::CanLazyCreateSealedIndexSlot(*load_index_info)) {
+            milvus::segcore::PrepareLazySealedIndexSlot(*load_index_info);
+        } else {
+            LoadIndexData(ctx, load_index_info);
+        }
 
         LOG_INFO(
             "[collection={}][segment={}][field={}][enable_mmap={}] load index "
@@ -331,7 +346,8 @@ CleanLoadedIndex(CLoadIndexInfo c_load_index_info) {
         auto load_index_info =
             (milvus::segcore::LoadIndexInfo*)c_load_index_info;
         AssertInfo(load_index_info != nullptr, "load index info is null");
-        load_index_info->cache_index.reset();
+        load_index_info->index = nullptr;
+        load_index_info->lazy_index_factory = nullptr;
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

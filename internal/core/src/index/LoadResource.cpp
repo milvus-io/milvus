@@ -19,6 +19,7 @@
 #include <algorithm>
 #include "yaml-cpp/yaml.h"
 #include "index/vector/VectorDiskLoader.h"
+#include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/KnowhereEngine.h"
 #include <cstring>
 #include <limits>
@@ -39,13 +40,16 @@
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadAdmissionController.h"
-#include "storage/MemFileManagerImpl.h"
+#include "storage/artifact/FileSource.h"
+#include "storage/AsyncLoadExecutor.h"
+#include "folly/coro/BlockingWait.h"
+#include "folly/coro/WithCancellation.h"
 #include "storage/PluginLoader.h"
 
 #include "index/IndexLoadUtils.h"
 #include "index/PackedIndexLoad.h"
 #include "index/IndexTypeAdapter.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "storage/AsyncIndexEntryReader.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/FileWriter.h"
@@ -262,18 +266,27 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         return {};
     }
     try {
-        storage::MemFileManagerImpl manager(context);
         const auto priority =
             op_ctx && op_ctx->runtime_load_priority.value_or(0) != 0
                 ? proto::common::LoadPriority::LOW
                 : proto::common::LoadPriority::HIGH;
-        auto data = manager.LoadIndexToMemory({*file}, priority, token);
+        auto read_type = [&]() -> folly::coro::Task<std::vector<uint8_t>> {
+            storage::LoadOptions options;
+            options.op_ctx = op_ctx;
+            std::vector<std::string> selector_files{*file};
+            auto source = co_await storage::V1RemoteSource::OpenAsync(
+                context,
+                std::move(selector_files),
+                options,
+                storage::ArtifactStorageNamespace::Index,
+                storage::V1SourceLayout::DiskFiles);
+            co_return co_await source->ReadEntryAsync(INDEX_TYPE);
+        };
+        const auto type =
+            folly::coro::blockingWait(folly::coro::co_withExecutor(
+                storage::ResolveAsyncLoadExecutor({}, priority), read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
-        BinarySet binary_set;
-        AssembleIndexDatas(data, binary_set);
-        const auto type = binary_set.GetByName(INDEX_TYPE);
-        if (type == nullptr || type->data == nullptr ||
-            type->size != sizeof(uint8_t)) {
+        if (type.size() != sizeof(uint8_t)) {
             LOG_WARN(
                 "invalid legacy hybrid index_type file {}, fallback to hybrid "
                 "estimate",
@@ -281,7 +294,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
             return {};
         }
         return HybridInternalIndexTypeToIndexType(
-            static_cast<ScalarIndexType>(type->data[0]));
+            static_cast<ScalarIndexType>(type[0]));
     } catch (const std::exception& e) {
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         LOG_WARN(
@@ -482,7 +495,8 @@ IndexLoadResource(DataType field_type,
                   const std::map<std::string, std::string>& index_params,
                   bool mmap_enable,
                   int64_t num_rows,
-                  int64_t dim) {
+                  int64_t dim,
+                  std::optional<bool> encrypted) {
     return IsVectorDataType(field_type)
                ? VecIndexLoadResource(field_type,
                                       element_type,
@@ -497,7 +511,8 @@ IndexLoadResource(DataType field_type,
                                          index_size_in_bytes,
                                          index_params,
                                          mmap_enable,
-                                         num_rows);
+                                         num_rows,
+                                         encrypted);
 }
 
 LoadResourceRequest
@@ -506,7 +521,8 @@ ScalarIndexLoadResource(DataType field_type,
                         uint64_t index_size_in_bytes,
                         const std::map<std::string, std::string>& index_params,
                         bool mmap_enable,
-                        int64_t num_rows) {
+                        int64_t num_rows,
+                        std::optional<bool> encrypted) {
     auto config = milvus::index::ParseConfigFromIndexParams(index_params);
 
     auto index_type_it = index_params.find("index_type");
@@ -520,8 +536,10 @@ ScalarIndexLoadResource(DataType field_type,
     // Without file metadata, plugin state provides the compatibility fallback.
     auto encrypted_stream =
         scalar_version >= 3 &&
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin() !=
-            nullptr;
+        (encrypted.has_value()
+             ? *encrypted
+             : milvus::storage::PluginLoader::GetInstance().getCipherPlugin() !=
+                   nullptr);
     auto file_stream = index_type == milvus::index::INVERTED_INDEX_TYPE ||
                        index_type == milvus::index::NGRAM_INDEX_TYPE ||
                        index_type == milvus::index::RTREE_INDEX_TYPE;
@@ -618,8 +636,9 @@ LegacyScalarIndexLoadResourceAsync(
                 .value_or(false)) {
             resident = SaturatingAdd(
                 resident,
-                SaturatingMultiply(uint64_t{std::max<int64_t>(0, rows)},
-                                   sizeof(void*)));
+                SaturatingMultiply(
+                    static_cast<uint64_t>(std::max<int64_t>(0, rows)),
+                    sizeof(void*)));
         }
         request.final_memory_cost =
             std::max(request.final_memory_cost,
@@ -674,7 +693,23 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
     const auto names = disk_family
                            ? VectorDiskLoader::AsyncEntryNames(source, options)
                            : source.EntryNames();
-    const auto bytes = co_await source.InspectLoadBytesAsync(names);
+    auto bytes = co_await source.InspectLoadBytesAsync(names);
+    if (disk_family && source.HasEntry(VALID_DATA_KEY) &&
+        std::find(names.begin(), names.end(), VALID_DATA_KEY) == names.end()) {
+        const auto rows = ParseInt64Param(options.params.at(INDEX_NUM_ROWS_KEY),
+                                          INDEX_NUM_ROWS_KEY,
+                                          "vector row count");
+        const auto payload =
+            SaturatingAdd(uint64_t{sizeof(uint64_t)}, BitsetBytes(rows));
+        bytes.payload = SaturatingAdd(bytes.payload, payload);
+        // Reserve the sidecar even if the backend later skips it. Allow for
+        // wire/decode buffers (legacy INT8 can expand to INT32), descriptor
+        // parsing and aligned reads; this does not allocate or fetch data.
+        bytes.transient = SaturatingAdd(
+            bytes.transient,
+            SaturatingAdd(SaturatingMultiply(payload, uint64_t{20}),
+                          uint64_t{64 * 1024}));
+    }
     // BinarySet payloads coexist with native Deserialize state. For native
     // stream backends, names contains only eagerly prepared sidecars.
     const bool memory_mmap =
@@ -711,7 +746,7 @@ ScalarIndexFileLoadResource(
                                     SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool use_async_load = context.use_async_load.value_or(
-        segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+        milvus::storage::LoadAsyncReadEnabled());
     if (version < 3 && index_params.at(INDEX_TYPE) != FMINDEX_INDEX_TYPE) {
         // Legacy async callers estimate their prepared source directly.
         auto resolved_params = index_params;
@@ -892,17 +927,15 @@ PackedScalarIndexLoadResource(
         staging_bytes = SaturatingAdd(
             staging_bytes, directory.At("fm_index_null_bitmap").plaintext_size);
     }
-    auto request = ScalarIndexLoadResourceWithOverhead(field_type,
-                                                       index_size,
-                                                       resolved_params,
-                                                       mmap_enable,
-                                                       num_rows,
-                                                       read_peak);
+    auto request = ScalarIndexLoadResourceWithOverhead(
+        field_type, index_size, resolved_params, mmap_enable, num_rows, 0);
+    // Construction scratch survives outside the admitted download tasks.
+    auto private_memory = request.max_memory_cost - request.final_memory_cost;
     request.final_memory_cost =
         SaturatingAdd(request.final_memory_cost, bitmap_resident_bytes);
     if (type == BITMAP_INDEX_TYPE && mmap_enable) {
-        request.max_memory_cost = SaturatingAdd(
-            request.max_memory_cost, storage::FileWriter::MAX_BUFFER_SIZE);
+        private_memory =
+            SaturatingAdd(private_memory, storage::FileWriter::MAX_BUFFER_SIZE);
     }
     if (type == RTREE_INDEX_TYPE) {
         // This branch replaces the generic resident estimate; retain its
@@ -924,25 +957,17 @@ PackedScalarIndexLoadResource(
             request.final_memory_cost,
             SaturatingAdd(non_exist_bytes, ValidityBitmapBytes(num_rows)));
     }
-    request.max_memory_cost =
-        std::max(request.max_memory_cost,
-                 SaturatingAdd(request.final_memory_cost,
-                               SaturatingAdd(staging_bytes, read_peak)));
+    request.max_memory_cost = std::max(
+        request.max_memory_cost,
+        SaturatingAdd(
+            request.final_memory_cost,
+            SaturatingAdd(std::max(private_memory, staging_bytes), read_peak)));
     // The translator pins the load mode for the lifetime of this cell.
     // Non-bitmap sync plans consume slices on the downloading worker. Both
     // modes keep admission through the destination write and scratch release.
     const bool can_share =
-        bounded_load && staging_bytes == 0 && type != BITMAP_INDEX_TYPE &&
-        type != RTREE_INDEX_TYPE &&
-        request.max_memory_cost - request.final_memory_cost <= read_peak;
-    if (!bounded_load) {
-        max_task = legacy_stream.encrypted
-                       ? legacy_stream.max_task_transient_bytes
-                       : SaturatingMultiply(
-                             storage::MaxEntryStreamTaskBytes(),
-                             file_stream ? storage::kFileStreamBufferMultiplier
-                                         : size_t{1});
-    }
+        bounded_load &&
+        request.max_memory_cost - request.final_memory_cost >= read_peak;
     std::optional<cachinglayer::LoadingOverheadConfig> overhead;
     // Shared reservations require the selected route to lease all scratch.
     if (can_share) {
@@ -956,7 +981,9 @@ PackedScalarIndexLoadResource(
                 std::move(memory_group), static_cast<int64_t>(max_task)},
             std::nullopt};
     }
-    return {request, std::move(overhead)};
+    return {request,
+            std::move(overhead),
+            {can_share ? static_cast<int64_t>(read_peak) : 0, 0}};
 }
 
 }  // namespace milvus::index

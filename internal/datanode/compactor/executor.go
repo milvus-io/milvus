@@ -20,12 +20,15 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -36,8 +39,11 @@ const (
 
 type Executor interface {
 	Start(ctx context.Context)
-	Enqueue(task Compactor) (bool, error)
+	// Enqueue books resource — DataCoord's cpu/memory estimate for this plan,
+	// carried in the CreateTask properties — for the whole run of the task.
+	Enqueue(task Compactor, resource taskcommon.Resource) (bool, error)
 	Slots() int64
+	Resource() taskcommon.Resource
 	RemoveTask(planID int64)                                // Deprecated in 2.6
 	GetResults(planID int64) []*datapb.CompactionPlanResult // Deprecated in 2.6
 }
@@ -49,9 +55,11 @@ type Executor interface {
 //
 // Once a task reaches completed/failed state, it stays there until removed
 type taskState struct {
+	queuedAt  time.Time
 	compactor Compactor
 	state     datapb.CompactionTaskState
 	result    *datapb.CompactionPlanResult
+	resource  taskcommon.Resource // booked at enqueue, released at completion
 }
 
 type executor struct {
@@ -60,10 +68,15 @@ type executor struct {
 	tasks map[int64]*taskState // planID -> task state
 
 	// Task queue for pending work
-	taskCh chan Compactor
+	taskCh  chan Compactor
+	stopped chan struct{}
 
 	// Slot tracking for resource management
 	usingSlots int64
+
+	// Cpu/memory booked for accepted, unfinished compactions. Sits beside
+	// usingSlots with the identical lifecycle; DataCoord estimates it.
+	usingResource taskcommon.Resource
 
 	// Slots(Slots Cap for DataCoord), ExecPool(MaxCompactionConcurrency) are all trying to control concurrency and resource usage,
 	// which creates unnecessary complexity. We should use a single resource pool instead.
@@ -73,6 +86,7 @@ func NewExecutor() *executor {
 	return &executor{
 		tasks:      make(map[int64]*taskState),
 		taskCh:     make(chan Compactor, maxTaskQueueNum),
+		stopped:    make(chan struct{}),
 		usingSlots: 0,
 	}
 }
@@ -101,10 +115,17 @@ func getTaskSlotUsage(task Compactor) int64 {
 	return taskSlotUsage
 }
 
-func (e *executor) Enqueue(task Compactor) (bool, error) {
+func (e *executor) Enqueue(task Compactor, resource taskcommon.Resource) (bool, error) {
 	e.mu.Lock()
 
 	planID := task.GetPlanID()
+
+	select {
+	case <-e.stopped:
+		e.mu.Unlock()
+		return false, context.Canceled
+	default:
+	}
 
 	// Check for duplicate task
 	if _, exists := e.tasks[planID]; exists {
@@ -117,15 +138,22 @@ func (e *executor) Enqueue(task Compactor) (bool, error) {
 
 	// Update slots and add task
 	e.usingSlots += getTaskSlotUsage(task)
+	e.usingResource = e.usingResource.Add(resource)
 	e.tasks[planID] = &taskState{
+		queuedAt:  time.Now(),
 		compactor: task,
 		state:     datapb.CompactionTaskState_executing,
 		result:    nil,
+		resource:  resource,
 	}
 	e.mu.Unlock()
 
-	e.taskCh <- task
-	return true, nil
+	select {
+	case e.taskCh <- task:
+		return true, nil
+	case <-e.stopped:
+		return false, context.Canceled
+	}
 }
 
 // Slots returns the used slots for compaction
@@ -133,6 +161,13 @@ func (e *executor) Slots() int64 {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.usingSlots
+}
+
+// Resource returns the cpu/memory booked by accepted, unfinished compactions.
+func (e *executor) Resource() taskcommon.Resource {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.usingResource
 }
 
 // completeTask updates task state to completed and adjusts slot usage
@@ -159,6 +194,9 @@ func (e *executor) completeTask(planID int64, result *datapb.CompactionPlanResul
 		if e.usingSlots < 0 {
 			e.usingSlots = 0
 		}
+		// Release exactly what enqueue booked, never a re-derived value.
+		e.usingResource.CPU -= task.resource.CPU
+		e.usingResource.Memory -= task.resource.Memory
 		e.mu.Unlock()
 
 		task.compactor.Complete()
@@ -184,10 +222,40 @@ func (e *executor) RemoveTask(planID int64) {
 	}
 }
 
+// cancelQueued claims waiting tasks under the same lock as worker admission.
+func (e *executor) cancelQueued() {
+	e.mu.Lock()
+	select {
+	case <-e.stopped:
+		e.mu.Unlock()
+		return
+	default:
+		close(e.stopped)
+	}
+	now := time.Now()
+	var pending []int64
+	for id, t := range e.tasks {
+		if !t.queuedAt.IsZero() {
+			metrics.DataNodeCompactionLatencyInQueue.WithLabelValues(paramtable.GetStringNodeID(), t.compactor.GetCompactionType().String(), metrics.CancelLabel).Observe(float64(now.Sub(t.queuedAt)) / float64(time.Millisecond))
+			t.queuedAt = time.Time{}
+			pending = append(pending, id)
+		}
+	}
+	e.mu.Unlock()
+	for _, id := range pending {
+		e.completeTask(id, nil)
+	}
+}
+
 func (e *executor) Start(ctx context.Context) {
+	// Pool submission may block while every worker is busy.
+	stop := context.AfterFunc(ctx, e.cancelQueued)
+	defer stop()
+
 	for {
 		select {
 		case <-ctx.Done():
+			e.cancelQueued()
 			return
 		case task := <-e.taskCh:
 			GetExecPool().Submit(func() (any, error) {
@@ -198,17 +266,47 @@ func (e *executor) Start(ctx context.Context) {
 	}
 }
 
+func compactionOutcome(result *datapb.CompactionPlanResult, err error) string {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, merr.ErrSegcoreFollyCancel):
+		return metrics.CancelLabel
+	case errors.Is(err, context.DeadlineExceeded), result.GetState() == datapb.CompactionTaskState_timeout:
+		return "timeout"
+	case err != nil || result == nil:
+		return metrics.FailLabel
+	case result.GetState() == datapb.CompactionTaskState_completed || result.GetState() == datapb.CompactionTaskState_unknown:
+		return metrics.SuccessLabel
+	default:
+		return metrics.FailLabel
+	}
+}
+
 func (e *executor) executeTask(task Compactor) {
+	planID := task.GetPlanID()
+	e.mu.Lock()
+	state := e.tasks[planID]
+	if state == nil || state.queuedAt.IsZero() {
+		e.mu.Unlock()
+		return
+	}
+	wait := time.Since(state.queuedAt)
+	state.queuedAt = time.Time{}
+	e.mu.Unlock()
+	nodeID, kind := paramtable.GetStringNodeID(), task.GetCompactionType().String()
+	metrics.DataNodeCompactionLatencyInQueue.WithLabelValues(nodeID, kind, "started").Observe(float64(wait) / float64(time.Millisecond))
 	log := mlog.With(
-		mlog.Int64("planID", task.GetPlanID()),
+		mlog.Int64("planID", planID),
 		mlog.Int64("collection", task.GetCollection()),
 		mlog.String("channel", task.GetChannelName()),
-		mlog.String("type", task.GetCompactionType().String()),
+		mlog.String("type", kind),
 	)
 
 	log.Info(context.TODO(), "start to execute compaction")
 
+	started := time.Now()
 	result, err := task.Compact()
+	elapsed := time.Since(started)
+	metrics.DataNodeCompactionLatency.WithLabelValues(nodeID, kind, compactionOutcome(result, err)).Observe(float64(elapsed) / float64(time.Millisecond))
 	if err != nil {
 		log.Warn(context.TODO(), "compaction task failed", mlog.Err(err))
 		// Carry the typed error back to DataCoord instead of reducing it to a
@@ -240,7 +338,7 @@ func (e *executor) executeTask(task Compactor) {
 
 	var entityCount int64
 	var deleteCount int64
-	lo.ForEach(result.Segments, func(seg *datapb.CompactionSegment, _ int) {
+	lo.ForEach(result.GetSegments(), func(seg *datapb.CompactionSegment, _ int) {
 		entityCount += seg.GetNumOfRows()
 		deleteCount += getDataCount(seg.GetDeltalogs())
 	})

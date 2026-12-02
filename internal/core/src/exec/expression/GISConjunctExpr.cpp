@@ -101,7 +101,7 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
     if (spatial_reader_ == nullptr) {
         auto req = MakeIndexRequirement(RequiredReader::Spatial);
         req.value_type = DataType::GEOMETRY;
-        SelectAndPinIndex(req);
+        SelectAndCreateIndexReader(req);
         exec_path_ = ExprExecPath::RawData;
     }
     if (spatial_reader_ == nullptr) {
@@ -161,12 +161,7 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
 
 void
 PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Self-guard like every other SegmentExpr subclass: block until the
-    // prefetch-pool DetermineExecPath() has finished before RunRTreeQuery()
-    // selects and pins the exact spatial entry on the query thread. No-op once
-    // the future is drained (subsequent batches hit the cheap
-    // EnsureExecPathDetermined() branch). FilterBits already waits before the
-    // first Eval, so this only hardens direct/other callers.
+    // Join this leaf's prefetch before RunRTreeQuery selects the spatial entry.
     WaitPrefetch();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
@@ -217,11 +212,12 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // or permanently, if it is broken -- so warn: nothing else in the
         // pipeline reports it and a degraded deployment would otherwise look
         // exactly like a healthy one. All preds share the field's index, so
-        // num_index_chunk_/spatial_reader_ reflect that shared pin state.
+        // num_index_chunk_/spatial_reader_ reflect that shared reader state.
         if (unusable_index > 0) {
             LOG_WARN(
                 "GIS coarse pruning degraded to full scan: field {} reports an "
-                "index but the pin yielded no usable string index for {} of {} "
+                "index but reader selection yielded no usable string index for "
+                "{} of {} "
                 "predicate(s) (num_index_chunk={}, pinned={}); results stay "
                 "correct via Refine, R-Tree pruning is lost for this segment",
                 st_->field_id.get(),
@@ -361,9 +357,6 @@ PhyGISRefineConjunctExpr::PrefetchRawData() {
 
 void
 PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Self-guard like every other SegmentExpr subclass (see the Coarse node):
-    // drain the prefetch future before reading the raw column so a direct
-    // caller that skipped the operator-level wait still sees a warmed column.
     WaitPrefetch();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {

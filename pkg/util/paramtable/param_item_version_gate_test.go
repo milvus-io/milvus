@@ -167,3 +167,37 @@ func TestVersionGateSwitcher_EffectiveValue(t *testing.T) {
 		assert.False(t, item.GetAsBool())
 	})
 }
+
+func assertBoolVersionGate(t *testing.T, params *ComponentParam, item *ParamItem, gateVersion string, delay time.Duration) {
+	t.Helper()
+	assert.Contains(t, params.versionGateItems(), item)
+	assert.Equal(t, "auto", item.DefaultValue)
+	assert.Equal(t, gateVersion, item.VersionGateSwitcher.GateVersion)
+	assert.Equal(t, delay, item.VersionGateSwitcher.SwitchDelay)
+	assert.False(t, item.GetAsBool())
+
+	// The existing switcher publishes TargetValue through the config manager.
+	assert.NoError(t, params.Save(item.Key, item.VersionGateSwitcher.TargetValue))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, params.Save(item.Key, "auto"))
+	assert.False(t, item.GetAsBool())
+
+	for _, enabled := range []string{"true", "false"} {
+		old := item.SwapTempValue(enabled)
+		assert.Equal(t, enabled == "true", item.GetAsBool())
+		item.SwapTempValue(old)
+	}
+	assert.False(t, item.GetAsBool())
+}
+
+func TestArraySortVersionGate(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableArraySortIndex, "3.1.0", time.Minute)
+}
+
+func TestImportV3VersionGate(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableImportV3, "3.0.7", time.Minute)
+}

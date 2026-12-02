@@ -26,6 +26,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestValidateSchemaEvolutionAllowed(t *testing.T) {
@@ -180,6 +182,46 @@ func TestValidateSchemaEvolutionAllowed(t *testing.T) {
 	}
 }
 
+func TestValidateSchemaEvolutionMilvusTableStructAddition(t *testing.T) {
+	for _, wholeStruct := range []bool{true, false} {
+		for _, format := range []string{"milvus-table", "parquet", ""} {
+			t.Run(strconv.FormatBool(wholeStruct)+"/"+format, func(t *testing.T) {
+				oldSchema := evolutionSchemaWithStruct()
+				if format != "" {
+					oldSchema.ExternalSource = "s3://bucket/snapshot"
+					oldSchema.ExternalSpec = `{"format":"` + format + `"}`
+				}
+				newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+				child := evolutionField(109, "profile[note]", schemapb.DataType_Array, true)
+				child.ElementType = schemapb.DataType_Int64
+				child.ElementNullable = true
+				child.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "64"}}
+				if wholeStruct {
+					child.Name = "extra[note]"
+					newSchema.StructArrayFields = append(newSchema.StructArrayFields, &schemapb.StructArrayFieldSchema{
+						FieldID: 108, Name: "extra", Nullable: true,
+						TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "64"}},
+						Fields:     []*schemapb.FieldSchema{child},
+					})
+				} else {
+					child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+					newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
+				}
+				child.ExternalField = child.Name
+				setMaxFieldID(newSchema, 109)
+				err := ValidateSchemaEvolution(oldSchema, newSchema)
+				if format == "milvus-table" {
+					require.NoError(t, err)
+					child.ExternalField = "other[note]"
+					require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, newSchema), merr.ErrParameterInvalid)
+				} else {
+					require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				}
+			})
+		}
+	}
+}
+
 func TestValidateSchemaEvolutionRejectsKeptFieldReinterpretation(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -307,6 +349,12 @@ func TestValidateSchemaEvolutionNestedArrayTypeSchema(t *testing.T) {
 		oldSchema, newSchema := newNestedArraySchema(schemapb.DataType_Int64)
 		evolutionFieldByID(newSchema, 106).TypeSchema.GetArrayElement().Nullable = true
 
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot change the type schema")
+	})
+
+	t.Run("reject leaf nullability change", func(t *testing.T) {
+		oldSchema, newSchema := newNestedArraySchema(schemapb.DataType_Int64)
+		evolutionFieldByID(newSchema, 106).TypeSchema.GetArrayElement().GetArrayElement().Nullable = true
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot change the type schema")
 	})
 
@@ -472,23 +520,122 @@ func TestValidateSchemaEvolutionRejectsStructSubFieldReparenting(t *testing.T) {
 	require.Error(t, ValidateSchemaEvolution(oldSchema, newSchema))
 }
 
-func TestValidateSchemaEvolutionRejectsIndependentStructSubFieldMutation(t *testing.T) {
+func TestValidateSchemaEvolutionStructSubFieldMutation(t *testing.T) {
 	t.Run("add child to kept container", func(t *testing.T) {
 		oldSchema := evolutionSchemaWithStruct()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
-		child := evolutionField(108, "profile[extra]", schemapb.DataType_Array, true)
-		child.ElementType = schemapb.DataType_Int64
-		child.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}
+		child := evolutionStructChild(108, "profile[extra]", true)
 		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
 		setMaxFieldID(newSchema, 108)
-		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot add sub-field")
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
 	})
 
 	t.Run("drop child from kept container", func(t *testing.T) {
 		oldSchema := evolutionSchemaWithStruct()
+		oldSchema.StructArrayFields[0].Fields = append(oldSchema.StructArrayFields[0].Fields, evolutionStructChild(108, "profile[extra]", true))
+		setMaxFieldID(oldSchema, 108)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[:1]
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	for _, test := range []struct {
+		name    string
+		mutate  func(*schemapb.FieldSchema)
+		message string
+	}{
+		{"non element nullable", func(f *schemapb.FieldSchema) { f.ElementNullable = false }, "must set element_nullable=true"},
+		{"default value", func(f *schemapb.FieldSchema) {
+			f.DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 1}}
+		}, "default value is not supported"},
+		{"nullable differs", func(f *schemapb.FieldSchema) { f.Nullable = false }, "must match struct field"},
+		{"protected role", func(f *schemapb.FieldSchema) { f.IsPartitionKey = true }, "protected role"},
+		{"invalid type", func(f *schemapb.FieldSchema) { f.DataType = schemapb.DataType_Int64 }, "can only be array"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldSchema := evolutionSchemaWithStruct()
+			newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+			child := evolutionStructChild(108, "profile[extra]", true)
+			test.mutate(child)
+			newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
+			setMaxFieldID(newSchema, 108)
+			require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), test.message)
+		})
+	}
+
+	t.Run("non nullable parent accepts non nullable child", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		oldSchema.StructArrayFields[0].Nullable = false
+		oldSchema.StructArrayFields[0].Fields[0].Nullable = false
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, evolutionStructChild(108, "profile[extra]", false))
+		setMaxFieldID(newSchema, 108)
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+	t.Run("nested child nullability", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		child := evolutionStructChild(108, "profile[nested]", true)
+		child.ElementType = schemapb.DataType_Array
+		child.TypeSchema = &schemapb.TypeSchema{
+			Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}},
+			Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
+				Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+				Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
+					Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64},
+				}},
+			}},
+		}
+		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
+		setMaxFieldID(newSchema, 108)
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+		child.TypeSchema.GetArrayElement().Nullable = false
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "nullability must match")
+		child.TypeSchema.GetArrayElement().Nullable = true
+		child.TypeSchema.Nullable = false
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "nullability must match")
+	})
+	t.Run("child id must exceed allocated maximum", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		setMaxFieldID(oldSchema, 110)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, evolutionStructChild(108, "profile[extra]", true))
+		setMaxFieldID(newSchema, 110)
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "reuses an already allocated field id")
+	})
+
+	t.Run("drop last child", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
 		newSchema.StructArrayFields[0].Fields = nil
-		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot drop sub-field")
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot drop the last sub-field")
+	})
+
+	t.Run("drop last vector child", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		oldSchema.Fields = removeEvolutionField(oldSchema.Fields, 103)
+		vector := evolutionStructChild(108, "profile[vector]", true)
+		vector.DataType = schemapb.DataType_ArrayOfVector
+		vector.ElementType = schemapb.DataType_FloatVector
+		oldSchema.StructArrayFields[0].Fields = append(oldSchema.StructArrayFields[0].Fields, vector)
+		setMaxFieldID(oldSchema, 108)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[:1]
+		// The last vector may go: the collection becomes one without a vector field.
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+		withCollectionWithoutVectorDisabled(t, func() {
+			require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot drop the last vector field")
+		})
+	})
+
+	t.Run("drop function input child", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		oldSchema.StructArrayFields[0].Fields = append(oldSchema.StructArrayFields[0].Fields, evolutionStructChild(108, "profile[extra]", true))
+		oldSchema.Functions = []*schemapb.FunctionSchema{{Name: "f", InputFieldIds: []int64{108}}}
+		setMaxFieldID(oldSchema, 108)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[:1]
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "still references it")
 	})
 
 	t.Run("add whole container with non-nullable child", func(t *testing.T) {
@@ -515,6 +662,98 @@ func TestValidateSchemaEvolutionRejectsIndependentStructSubFieldMutation(t *test
 	})
 }
 
+func evolutionStructChild(id int64, name string, nullable bool) *schemapb.FieldSchema {
+	child := evolutionField(id, name, schemapb.DataType_Array, nullable)
+	child.ElementType = schemapb.DataType_Int64
+	child.ElementNullable = true
+	child.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}}
+	// The helper builds sub-fields added to an existing struct, which rootcoord
+	// marks as added.
+	MarkAddedStructSubField(child)
+	return child
+}
+
+// The drop rule keeps an original sub-field in every kept struct. Segments
+// written before a sub-field was added only store the original sub-fields, so
+// dropping the last of them would leave those segments without a stored
+// sibling for the added ones.
+func TestValidateSchemaEvolutionKeepsOriginalStructSubField(t *testing.T) {
+	withAdded := func() *schemapb.CollectionSchema {
+		schema := evolutionSchemaWithStruct()
+		schema.StructArrayFields[0].Fields = append(schema.StructArrayFields[0].Fields, evolutionStructChild(108, "profile[added]", true))
+		setMaxFieldID(schema, 108)
+		return schema
+	}
+
+	t.Run("drop the last original sub-field", func(t *testing.T) {
+		oldSchema := withAdded()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[1:]
+		err := ValidateSchemaEvolution(oldSchema, newSchema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "every remaining sub-field was added after the struct was created")
+	})
+
+	t.Run("drop an added sub-field", func(t *testing.T) {
+		oldSchema := withAdded()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[:1]
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("drop an original sub-field while another original remains", func(t *testing.T) {
+		oldSchema := withAdded()
+		second := evolutionField(109, "profile[second]", schemapb.DataType_Array, true)
+		second.ElementType = schemapb.DataType_Int64
+		second.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}}
+		oldSchema.StructArrayFields[0].Fields = append(oldSchema.StructArrayFields[0].Fields, second)
+		setMaxFieldID(oldSchema, 109)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[1:]
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("drop the whole struct", func(t *testing.T) {
+		oldSchema := withAdded()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields = nil
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("unmarked sub-fields are original", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		second := evolutionField(108, "profile[second]", schemapb.DataType_Array, true)
+		second.ElementType = schemapb.DataType_Int64
+		second.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}}
+		oldSchema.StructArrayFields[0].Fields = append(oldSchema.StructArrayFields[0].Fields, second)
+		setMaxFieldID(oldSchema, 108)
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.StructArrayFields[0].Fields = newSchema.StructArrayFields[0].Fields[1:]
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("added sub-field without the marker", func(t *testing.T) {
+		oldSchema := evolutionSchemaWithStruct()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		child := evolutionStructChild(108, "profile[extra]", true)
+		child.TypeParams = StripStructSubFieldOriginMarker(child.TypeParams)
+		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
+		setMaxFieldID(newSchema, 108)
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "has no origin marker")
+	})
+
+	t.Run("marker cannot change in place", func(t *testing.T) {
+		oldSchema := withAdded()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		added := newSchema.StructArrayFields[0].Fields[1]
+		added.TypeParams = StripStructSubFieldOriginMarker(added.TypeParams)
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "origin marker")
+		MarkAddedStructSubField(newSchema.StructArrayFields[0].Fields[0])
+		added.TypeParams = oldSchema.StructArrayFields[0].Fields[1].TypeParams
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "origin marker")
+	})
+}
+
 func TestValidateSchemaEvolutionRejectsProtectedDrops(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -524,7 +763,6 @@ func TestValidateSchemaEvolutionRejectsProtectedDrops(t *testing.T) {
 		{name: "system field", mutate: func(schema *schemapb.CollectionSchema) {
 			schema.Fields = removeEvolutionField(schema.Fields, int64(common.RowIDField))
 		}},
-		{name: "last vector field", mutate: func(schema *schemapb.CollectionSchema) { schema.Fields = removeEvolutionField(schema.Fields, 103) }},
 	}
 
 	for _, test := range tests {
@@ -784,4 +1022,119 @@ func setEvolutionProperty(schema *schemapb.CollectionSchema, key, value string) 
 		}
 	}
 	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{Key: key, Value: value})
+}
+
+// A collection created without a vector field may gain one later, through a
+// top-level field, a struct array sub-field or a function output. Scalar
+// changes on such a collection are allowed as before.
+func TestValidateSchemaEvolutionVectorIntroduction(t *testing.T) {
+	withoutVector := func() *schemapb.CollectionSchema {
+		schema := evolutionBaseSchema()
+		schema.Fields = removeEvolutionField(schema.Fields, 103)
+		return schema
+	}
+
+	t.Run("scalar field added to a collection without vector", func(t *testing.T) {
+		oldSchema := withoutVector()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.Fields = append(newSchema.Fields, evolutionField(106, "score", schemapb.DataType_Int64, true))
+		setMaxFieldID(newSchema, 106)
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("scalar field dropped from a collection without vector", func(t *testing.T) {
+		oldSchema := withoutVector()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		newSchema.Fields = removeEvolutionField(newSchema.Fields, 105)
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("vector field added to a collection with vector is not this rule", func(t *testing.T) {
+		oldSchema := evolutionBaseSchema()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		second := evolutionField(106, "embedding2", schemapb.DataType_FloatVector, false)
+		second.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}
+		newSchema.Fields = append(newSchema.Fields, second)
+		setMaxFieldID(newSchema, 106)
+		if err := ValidateSchemaEvolution(oldSchema, newSchema); err != nil {
+			require.NotContains(t, err.Error(), "has no vector field")
+		}
+	})
+
+	introduced := []struct {
+		name   string
+		mutate func(*schemapb.CollectionSchema)
+	}{
+		{name: "vector field", mutate: func(schema *schemapb.CollectionSchema) {
+			vector := evolutionField(106, "embedding", schemapb.DataType_FloatVector, true)
+			vector.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}
+			schema.Fields = append(schema.Fields, vector)
+			setMaxFieldID(schema, 106)
+		}},
+		{name: "function output vector", mutate: func(schema *schemapb.CollectionSchema) {
+			output := evolutionField(106, "sparse", schemapb.DataType_SparseFloatVector, false)
+			output.IsFunctionOutput = true
+			schema.Fields = append(schema.Fields, output)
+			schema.Functions = []*schemapb.FunctionSchema{evolutionFunction(200, 102, 106)}
+			setMaxFieldID(schema, 106)
+		}},
+		{name: "struct sub-field vector", mutate: func(schema *schemapb.CollectionSchema) {
+			child := evolutionField(107, "profile[vec]", schemapb.DataType_FloatVector, true)
+			child.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}
+			schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{
+				FieldID:    106,
+				Name:       "profile",
+				Nullable:   true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "64"}},
+				Fields:     []*schemapb.FieldSchema{child},
+			}}
+			setMaxFieldID(schema, 107)
+		}},
+	}
+	for _, test := range introduced {
+		t.Run(test.name, func(t *testing.T) {
+			oldSchema := withoutVector()
+			newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+			test.mutate(newSchema)
+			// A collection without a vector field may gain one. Other rules of
+			// schema evolution still apply to the mutation, but none of them is
+			// about the collection having had no vector.
+			if err := ValidateSchemaEvolution(oldSchema, newSchema); err != nil {
+				require.NotContains(t, err.Error(), "has no vector field")
+			}
+		})
+	}
+}
+
+// TestValidateSchemaEvolutionLastVectorDrop: dropping the last vector field
+// turns the collection into one without a vector field, which is allowed
+// exactly while such collections may be created.
+func TestValidateSchemaEvolutionLastVectorDrop(t *testing.T) {
+	oldSchema := evolutionBaseSchema()
+	newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+	newSchema.Fields = removeEvolutionField(newSchema.Fields, 103)
+
+	require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	withCollectionWithoutVectorDisabled(t, func() {
+		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "cannot drop the last vector field")
+	})
+
+	// With the switch off a collection that already has no vector field may
+	// still gain one.
+	withCollectionWithoutVectorDisabled(t, func() {
+		grown := proto.Clone(newSchema).(*schemapb.CollectionSchema)
+		vector := evolutionField(106, "embedding", schemapb.DataType_FloatVector, true)
+		vector.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}
+		grown.Fields = append(grown.Fields, vector)
+		setMaxFieldID(grown, 106)
+		require.NoError(t, ValidateSchemaEvolution(newSchema, grown))
+	})
+}
+
+func withCollectionWithoutVectorDisabled(t *testing.T, fn func()) {
+	t.Helper()
+	key := paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key
+	paramtable.Get().Save(key, "false")
+	defer paramtable.Get().Reset(key)
+	fn()
 }

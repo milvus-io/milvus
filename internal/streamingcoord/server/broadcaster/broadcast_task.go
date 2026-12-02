@@ -129,7 +129,7 @@ type broadcastTask struct {
 
 // SetLogger sets the logger of the broadcast task.
 func (b *broadcastTask) SetLogger(logger *mlog.Logger) {
-	b.Binder.SetLogger(logger.With(mlog.FieldMessage(b.msg)))
+	b.Binder.SetLogger(logger)
 }
 
 // WithResourceKeyLockGuards sets the lock guards for the broadcast task.
@@ -273,12 +273,14 @@ func (b *broadcastTask) MessageTypeWithVersion() message.MessageTypeWithVersion 
 }
 
 // PendingSchemaFileResourceSnapshot returns the collection and file resource
-// IDs referenced by a non-tombstone CreateCollection or AlterCollection task.
+// IDs referenced by a CreateCollection or AlterCollection task that is neither
+// a tombstone nor a tombstone being dropped (DONE).
 func (b *broadcastTask) PendingSchemaFileResourceSnapshot() (int64, []int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
 		return 0, nil, false
 	}
 	switch b.messageTypeWithVersion {
@@ -597,16 +599,17 @@ func (b *broadcastTask) canDropTombstone(checkpoints map[string]*streamingpb.WAL
 	return true
 }
 
-// DropTombstone drops the tombstone of the broadcast task.
-// It will remove the tombstone of the broadcast task in recovery storage.
-// After the tombstone is dropped, the idempotency and deduplication can not be guaranteed.
-func (b *broadcastTask) DropTombstone(ctx context.Context) error {
+// markTombstoneDropped marks the task DONE before its tombstone is deleted from
+// recovery storage.
+func (b *broadcastTask) markTombstoneDropped() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		return // A retry after a failed deletion.
+	}
 	b.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE
-	b.dirty = true
-	return b.saveTaskIfDirty(ctx, b.Logger())
+	b.ObserveStateChanged(b.task.State)
 }
 
 // isAllDone check if all the vchannels are acked.
@@ -658,7 +661,7 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 	}
 	logger = logger.With(mlog.String("state", b.task.State.String()), mlog.Int("ackedVChannelCount", ackedCount(b.task)))
 	if err := resource.Resource().StreamingCatalog().SaveBroadcastTask(ctx, b.header().BroadcastID, b.task); err != nil {
-		logger.Warn(ctx, "save broadcast task failed", mlog.Err(err))
+		logger.Warn(ctx, "save broadcast task failed", mlog.FieldMessage(b.msg), mlog.Err(err))
 		if ctx.Err() == nil {
 			panic("critical error: the save broadcast task is failed before the context is done")
 		}
@@ -669,6 +672,6 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 		b.schemaTasks.update(b)
 	}
 	b.ObserveStateChanged(b.task.State)
-	logger.Info(ctx, "save broadcast task done")
+	logger.Info(ctx, "save broadcast task done", mlog.FieldMessage(b.msg))
 	return nil
 }

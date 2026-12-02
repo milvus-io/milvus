@@ -7,22 +7,24 @@ import (
 )
 
 type StructArrayField struct {
-	FieldID     int64
-	Name        string
-	Description string
-	Fields      []*Field
-	TypeParams  []*commonpb.KeyValuePair
-	Nullable    bool
+	FieldID       int64
+	Name          string
+	Description   string
+	Fields        []*Field
+	TypeParams    []*commonpb.KeyValuePair
+	Nullable      bool
+	ExternalField string
 }
 
 func (s *StructArrayField) Clone() *StructArrayField {
 	return &StructArrayField{
-		FieldID:     s.FieldID,
-		Name:        s.Name,
-		Description: s.Description,
-		Fields:      CloneFields(s.Fields),
-		TypeParams:  common.CloneKeyValuePairs(s.TypeParams),
-		Nullable:    s.Nullable,
+		FieldID:       s.FieldID,
+		Name:          s.Name,
+		Description:   s.Description,
+		Fields:        CloneFields(s.Fields),
+		TypeParams:    common.CloneKeyValuePairs(s.TypeParams),
+		Nullable:      s.Nullable,
+		ExternalField: s.ExternalField,
 	}
 }
 
@@ -41,7 +43,8 @@ func (s *StructArrayField) Equal(other StructArrayField) bool {
 		s.Description == other.Description &&
 		CheckFieldsEqual(s.Fields, other.Fields) &&
 		paramsA.Equal(other.TypeParams) &&
-		s.Nullable == other.Nullable
+		s.Nullable == other.Nullable &&
+		s.ExternalField == other.ExternalField
 }
 
 func CheckStructArrayFieldsEqual(structArrayFieldsA, structArrayFieldsB []*StructArrayField) bool {
@@ -63,28 +66,39 @@ func CheckStructArrayFieldsEqual(structArrayFieldsA, structArrayFieldsB []*Struc
 }
 
 func MarshalStructArrayFieldModel(structArrayField *StructArrayField) *schemapb.StructArrayFieldSchema {
+	return marshalStructArrayFieldModel(structArrayField, CloneFields)
+}
+
+func MarshalStructArrayFieldModels(fieldSchemas []*StructArrayField) []*schemapb.StructArrayFieldSchema {
+	return marshalStructArrayFieldModels(fieldSchemas, CloneFields)
+}
+
+// marshalStructArrayFieldModel builds the StructArrayFieldSchema shell
+// and takes its sub-fields from subFields(structArrayField.Fields).
+func marshalStructArrayFieldModel(structArrayField *StructArrayField, subFields func([]*Field) []*Field) *schemapb.StructArrayFieldSchema {
 	if structArrayField == nil {
 		return nil
 	}
 
 	return &schemapb.StructArrayFieldSchema{
-		FieldID:     structArrayField.FieldID,
-		Name:        structArrayField.Name,
-		Description: structArrayField.Description,
-		Fields:      MarshalFieldModels(structArrayField.Fields),
-		TypeParams:  structArrayField.TypeParams,
-		Nullable:    structArrayField.Nullable,
+		FieldID:       structArrayField.FieldID,
+		Name:          structArrayField.Name,
+		Description:   structArrayField.Description,
+		Fields:        subFields(structArrayField.Fields),
+		TypeParams:    structArrayField.TypeParams,
+		Nullable:      structArrayField.Nullable,
+		ExternalField: structArrayField.ExternalField,
 	}
 }
 
-func MarshalStructArrayFieldModels(fieldSchemas []*StructArrayField) []*schemapb.StructArrayFieldSchema {
+func marshalStructArrayFieldModels(fieldSchemas []*StructArrayField, subFields func([]*Field) []*Field) []*schemapb.StructArrayFieldSchema {
 	if fieldSchemas == nil {
 		return nil
 	}
 
 	structArrayFields := make([]*schemapb.StructArrayFieldSchema, len(fieldSchemas))
 	for idx, structArrayField := range fieldSchemas {
-		structArrayFields[idx] = MarshalStructArrayFieldModel(structArrayField)
+		structArrayFields[idx] = marshalStructArrayFieldModel(structArrayField, subFields)
 	}
 	return structArrayFields
 }
@@ -95,12 +109,13 @@ func UnmarshalStructArrayFieldModel(fieldSchema *schemapb.StructArrayFieldSchema
 	}
 
 	return &StructArrayField{
-		FieldID:     fieldSchema.FieldID,
-		Name:        fieldSchema.Name,
-		Description: fieldSchema.Description,
-		Fields:      UnmarshalFieldModels(fieldSchema.Fields),
-		TypeParams:  fieldSchema.TypeParams,
-		Nullable:    fieldSchema.Nullable,
+		FieldID:       fieldSchema.FieldID,
+		Name:          fieldSchema.Name,
+		Description:   fieldSchema.Description,
+		Fields:        CloneFields(fieldSchema.Fields),
+		TypeParams:    fieldSchema.TypeParams,
+		Nullable:      fieldSchema.Nullable,
+		ExternalField: fieldSchema.ExternalField,
 	}
 }
 

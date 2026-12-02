@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,6 +210,7 @@ func TestWatcherHandleWatchResp(t *testing.T) {
 	getWatcher := func(s *Session, rewatch Rewatch) *sessionWatcher {
 		return &sessionWatcher{
 			s:        s,
+			ctx:      s.ctx,
 			prefix:   "test",
 			rewatch:  rewatch,
 			eventCh:  make(chan *SessionEvent, 10),
@@ -594,6 +596,45 @@ func TestSessionProcessActiveStandBy(t *testing.T) {
 	s2.Stop()
 }
 
+// A transient etcd error (e.g. leader changed) can be reported for a
+// registration txn that was applied. The retried registration then finds the
+// active key already held by this session's lease and must become active
+// instead of waiting for its own key to be deleted.
+func TestSessionProcessActiveStandBy_ActiveKeyHeldByOwnLease(t *testing.T) {
+	ctx := context.TODO()
+	paramtable.Init()
+	metaRoot := fmt.Sprintf("%d/%s1", rand.Int(), DefaultServiceRoot)
+
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+	etcdKV := etcdkv.NewEtcdKV(etcdCli, metaRoot)
+	require.NoError(t, etcdKV.RemoveWithPrefix(ctx, ""))
+	defer etcdKV.RemoveWithPrefix(ctx, "")
+
+	s := NewSessionWithEtcd(context.Background(), metaRoot, etcdCli, WithResueNodeID(false))
+	s.Init("inittest", "testAddr", true)
+	s.SetEnableActiveStandBy(true)
+	s.Register()
+	defer s.Stop()
+
+	// The state left behind by an applied attempt whose response was lost.
+	activeKey := path.Join(metaRoot, DefaultServiceRoot, s.ServerName)
+	resp, err := etcdCli.Put(ctx, activeKey, "applied", clientv3.WithLease(*s.LeaseID))
+	require.NoError(t, err)
+
+	activated := make(chan struct{})
+	go s.ProcessActiveStandBy(func() error {
+		close(activated)
+		return nil
+	})
+	select {
+	case <-activated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("session waits for its own active key instead of becoming active")
+	}
+	assert.False(t, s.isStandby.Load().(bool))
+	assert.Equal(t, resp.Header.GetRevision(), s.GetRegisteredRevision())
+}
+
 func TestSessionEventType_String(t *testing.T) {
 	tests := []struct {
 		name string
@@ -850,16 +891,12 @@ func (s *SessionSuite) TestVersionKey() {
 
 	common.Version = semver.MustParse("2.5.6")
 
-	s.Panics(func() {
-		session2 := NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-		session2.Init(typeutil.MixCoordRole, "normal", false)
-		session2.Register()
-
-		resp, err = s.client.Get(ctx, session2.versionKey)
-		s.Require().NoError(err)
-		s.Equal(1, len(resp.Kvs))
-		s.Equal(common.Version.String(), string(resp.Kvs[0].Value))
-	})
+	session2 := NewSessionWithEtcd(ctx, s.metaRoot, s.client)
+	session2.Init(typeutil.MixCoordRole, "normal", false)
+	err = session2.Register()
+	s.ErrorIs(err, errSessionVersionCheckFailure)
+	s.False(session2.Registered())
+	s.Nil(session2.LeaseID)
 
 	session.Stop()
 
@@ -997,4 +1034,348 @@ func TestGetResourceGroupName(t *testing.T) {
 		s := &SessionRaw{ServerLabels: map[string]string{LabelResourceGroup: "my_rg"}}
 		assert.Equal(t, "my_rg", s.GetResourceGroupName())
 	})
+}
+
+func TestLiveSessionsFollowKeepAliveLoop(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+	etcdKV := etcdkv.NewEtcdKV(etcdCli, metaRoot)
+	defer etcdKV.RemoveWithPrefix(ctx, "")
+
+	s := NewSessionWithEtcd(ctx, metaRoot, etcdCli)
+	s.Init("livetest", "testAddr", false)
+	s.Register()
+	_, live := liveSessions.Load(s)
+	require.True(t, live)
+
+	s.Stop()
+	_, live = liveSessions.Load(s)
+	require.False(t, live)
+}
+
+type blockingGrantLease struct {
+	clientv3.Lease
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (l *blockingGrantLease) Grant(ctx context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
+	l.once.Do(func() { close(l.entered) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type failingOnceLease struct {
+	clientv3.Lease
+	cancel func()
+	once   sync.Once
+}
+
+func (l *failingOnceLease) Grant(ctx context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
+	l.once.Do(func() {
+		if l.cancel != nil {
+			l.cancel()
+		}
+	})
+	return nil, v3rpc.ErrTimeout
+}
+
+type blockingTxn struct {
+	clientv3.Txn
+	entered chan struct{}
+	once    *sync.Once
+	ctx     context.Context
+}
+
+func (t *blockingTxn) If(cs ...clientv3.Cmp) clientv3.Txn {
+	t.Txn = t.Txn.If(cs...)
+	return t
+}
+
+func (t *blockingTxn) Then(ops ...clientv3.Op) clientv3.Txn {
+	t.Txn = t.Txn.Then(ops...)
+	return t
+}
+
+func (t *blockingTxn) Commit() (*clientv3.TxnResponse, error) {
+	t.once.Do(func() { close(t.entered) })
+	<-t.ctx.Done()
+	return nil, t.ctx.Err()
+}
+
+type blockingTxnKV struct {
+	clientv3.KV
+	entered chan struct{}
+	once    sync.Once
+	enabled atomic.Bool
+	cancel  func()
+	err     error
+}
+
+func (k *blockingTxnKV) Txn(ctx context.Context) clientv3.Txn {
+	if !k.enabled.Load() {
+		return k.KV.Txn(ctx)
+	}
+	if k.err != nil {
+		return &failingOnceTxn{
+			Txn:    k.KV.Txn(ctx),
+			once:   &k.once,
+			cancel: k.cancel,
+			err:    k.err,
+		}
+	}
+	return &blockingTxn{
+		Txn:     k.KV.Txn(ctx),
+		entered: k.entered,
+		once:    &k.once,
+		ctx:     ctx,
+	}
+}
+
+type failingOnceTxn struct {
+	clientv3.Txn
+	once   *sync.Once
+	cancel func()
+	err    error
+}
+
+func (t *failingOnceTxn) If(cs ...clientv3.Cmp) clientv3.Txn {
+	t.Txn = t.Txn.If(cs...)
+	return t
+}
+
+func (t *failingOnceTxn) Then(ops ...clientv3.Op) clientv3.Txn {
+	t.Txn = t.Txn.Then(ops...)
+	return t
+}
+
+func (t *failingOnceTxn) Commit() (*clientv3.TxnResponse, error) {
+	t.once.Do(func() {
+		if t.cancel != nil {
+			t.cancel()
+		}
+	})
+	return nil, t.err
+}
+
+func TestRegisterCancellationAndCleanup(t *testing.T) {
+	paramtable.Init()
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+
+	t.Run("cancel before Grant", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		s := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+		s.Init(typeutil.StreamingNodeRole, "127.0.0.1:0", false)
+		cancel()
+
+		err := s.Register()
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, s.Registered())
+		assert.Nil(t, s.LeaseID)
+		_, live := liveSessions.Load(s)
+		assert.False(t, live)
+	})
+
+	t.Run("cancel during Grant", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		entered := make(chan struct{})
+		wrappedCli, cliErr := clientv3.New(clientv3.Config{Endpoints: etcdCli.Endpoints()})
+		require.NoError(t, cliErr)
+		defer wrappedCli.Close()
+		wrappedCli.Lease = &blockingGrantLease{Lease: wrappedCli.Lease, entered: entered}
+
+		s := NewSessionWithEtcd(ctx, metaRoot, wrappedCli, WithResueNodeID(false))
+		s.Init(typeutil.StreamingNodeRole, "127.0.0.1:0", false)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.Register()
+		}()
+
+		<-entered
+		cancel()
+
+		err := <-errCh
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, s.Registered())
+		assert.Nil(t, s.LeaseID)
+		_, live := liveSessions.Load(s)
+		assert.False(t, live)
+	})
+
+	t.Run("cancel after Grant before Txn completion revokes lease", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		entered := make(chan struct{})
+		wrappedCli, cliErr := clientv3.New(clientv3.Config{Endpoints: etcdCli.Endpoints()})
+		require.NoError(t, cliErr)
+		defer wrappedCli.Close()
+		kv := &blockingTxnKV{KV: wrappedCli.KV, entered: entered}
+		wrappedCli.KV = kv
+
+		s := NewSessionWithEtcd(ctx, metaRoot, wrappedCli, WithResueNodeID(false))
+		s.Init(typeutil.StreamingNodeRole, "127.0.0.1:0", false)
+		kv.enabled.Store(true)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.Register()
+		}()
+
+		<-entered
+		require.NotNil(t, s.LeaseID)
+		grantedLeaseID := *s.LeaseID
+		cancel()
+
+		err := <-errCh
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, s.Registered())
+		assert.Nil(t, s.LeaseID)
+		_, live := liveSessions.Load(s)
+		assert.False(t, live)
+
+		ttlResp, ttlErr := etcdCli.TimeToLive(context.Background(), grantedLeaseID)
+		require.NoError(t, ttlErr)
+		assert.Equal(t, int64(-1), ttlResp.TTL)
+
+		resp, getErr := etcdCli.Get(context.Background(), s.getCompleteKey())
+		require.NoError(t, getErr)
+		assert.Empty(t, resp.Kvs)
+	})
+
+	t.Run("non-cancellation error returns error and revokes lease", func(t *testing.T) {
+		ctx := context.Background()
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(ctx, "")
+
+		s1 := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+		s1.Init(typeutil.MixCoordRole, "addr-1", true)
+		require.NoError(t, s1.Register())
+		defer s1.Stop()
+
+		s2 := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false), WithRetryTimes(1))
+		s2.Init(typeutil.MixCoordRole, "addr-2", true)
+		err := s2.Register()
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, context.Canceled))
+		assert.False(t, s2.Registered())
+		assert.Nil(t, s2.LeaseID)
+		_, live := liveSessions.Load(s2)
+		assert.False(t, live)
+	})
+
+	t.Run("cancel during retry backoff returns context.Canceled and etcd error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		wrappedCli, cliErr := clientv3.New(clientv3.Config{Endpoints: etcdCli.Endpoints()})
+		require.NoError(t, cliErr)
+		defer wrappedCli.Close()
+		wrappedCli.Lease = &failingOnceLease{Lease: wrappedCli.Lease, cancel: cancel}
+
+		s := NewSessionWithEtcd(ctx, metaRoot, wrappedCli, WithResueNodeID(false), WithRetryTimes(5))
+		require.NoError(t, s.Init(typeutil.StreamingNodeRole, "127.0.0.1:0", false))
+
+		err := s.Register()
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, v3rpc.ErrTimeout)
+		assert.False(t, s.Registered())
+		assert.Nil(t, s.LeaseID)
+		_, live := liveSessions.Load(s)
+		assert.False(t, live)
+	})
+}
+
+func TestInitCancellationReturnsErrorWithoutPanic(t *testing.T) {
+	paramtable.Init()
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+
+	t.Run("cancel during Txn", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		entered := make(chan struct{})
+		wrappedCli, cliErr := clientv3.New(clientv3.Config{Endpoints: etcdCli.Endpoints()})
+		require.NoError(t, cliErr)
+		defer wrappedCli.Close()
+		kv := &blockingTxnKV{KV: wrappedCli.KV, entered: entered}
+		kv.enabled.Store(true)
+		wrappedCli.KV = kv
+
+		s := NewSessionWithEtcd(ctx, metaRoot, wrappedCli, WithResueNodeID(false))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.Init(typeutil.QueryNodeRole, "127.0.0.1:0", false)
+		}()
+
+		<-entered
+		cancel()
+
+		err := <-errCh
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("cancel during retry backoff returns context.Canceled and etcd error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+		defer etcdkv.NewEtcdKV(etcdCli, metaRoot).RemoveWithPrefix(context.Background(), "")
+
+		wrappedCli, cliErr := clientv3.New(clientv3.Config{Endpoints: etcdCli.Endpoints()})
+		require.NoError(t, cliErr)
+		defer wrappedCli.Close()
+		kv := &blockingTxnKV{KV: wrappedCli.KV, cancel: cancel, err: v3rpc.ErrTimeout}
+		kv.enabled.Store(true)
+		wrappedCli.KV = kv
+
+		s := NewSessionWithEtcd(ctx, metaRoot, wrappedCli, WithResueNodeID(false), WithRetryTimes(5))
+		err := s.Init(typeutil.QueryNodeRole, "127.0.0.1:0", false)
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, v3rpc.ErrTimeout)
+	})
+}
+
+func TestRevokeLeasesBeforeExit(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	metaRoot := fmt.Sprintf("%d/%s", rand.Int(), DefaultServiceRoot)
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+	etcdKV := etcdkv.NewEtcdKV(etcdCli, metaRoot)
+	defer etcdKV.RemoveWithPrefix(ctx, "")
+
+	// Revoking the lease of a session with a running keepalive loop exits the
+	// process through checkKeepaliveTTL. Other tests leave such sessions behind,
+	// so track only a session registered without a loop.
+	liveSessions.Clear()
+	s := NewSessionWithEtcd(ctx, metaRoot, etcdCli)
+	s.Init("revoketest", "testAddr", false)
+	require.NoError(t, s.registerService())
+	liveSessions.Store(s, struct{}{})
+	defer liveSessions.Delete(s)
+	sessions, _, err := s.GetSessions(ctx, "revoketest")
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+
+	RevokeLeasesBeforeExit(time.Second)
+
+	// The session key goes with its lease at once, not after the TTL.
+	sessions, _, err = s.GetSessions(ctx, "revoketest")
+	require.NoError(t, err)
+	require.Empty(t, sessions)
+	ttl, err := etcdCli.TimeToLive(ctx, *s.LeaseID)
+	require.NoError(t, err)
+	require.EqualValues(t, -1, ttl.TTL)
 }

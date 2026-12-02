@@ -567,7 +567,7 @@ func TestASlowStageDoesNotBlockTheObserve(t *testing.T) {
 	staged := make(chan struct{})
 	go func() {
 		defer close(staged)
-		_, err := idx.PrepareForTest(ctx) // RotateIncrement + StageFrozen
+		_, err := idx.PrepareForTest(ctx) // RotateGeneration + StageFrozen
 		assert.NoError(t, err)
 	}()
 	var worst time.Duration

@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -82,10 +83,13 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if err := conc.BlockOnAll(fVChannel, fSegment); err != nil {
 		return err
 	}
-	summaryManager := r.newSummaryManager(moduleapi.Runtime{
+	summaryManager, err := r.newSummaryManager(moduleapi.Runtime{
 		Scheduler: r.taskScheduler,
 		Notifier:  r,
 	})
+	if err != nil {
+		return err
+	}
 	if err := summaryManager.Restore(ctx); err != nil {
 		return merr.Wrap(err, "restore pchannel summary")
 	}
@@ -95,8 +99,11 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if err := validateRecoveredViewMeta(
 		vchannelMetas,
 		segmentMetas,
-		r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2,
+		r.checkpoint.Magic >= utility.RecoveryMagicRecoveryStorageV2,
 	); err != nil {
+		return err
+	}
+	if err := r.alignCollectionSchema(ctx, vchannelMetas); err != nil {
 		return err
 	}
 	r.Logger().Info(context.TODO(), "recover segment info done", mlog.Int("segments", len(segmentMetas)))
@@ -125,6 +132,14 @@ func segmentAssignmentMetaMap(segments []*streamingpb.SegmentAssignmentMeta) (ma
 	return metas, nil
 }
 
+// errLegacyVChannelDropped marks a legacy vchannel whose DataCoord recovery
+// info carries the dropped sentinel (empty MsgID with MaxUint64 timestamp):
+// the collection was deleted while the legacy catalog never recorded the
+// close. Migration swallows the signal at the call site and records the drop
+// instead of aborting the whole pchannel recovery. It is caught by errors.Is
+// in the same process and never crosses a component boundary.
+var errLegacyVChannelDropped = errors.New("legacy vchannel dropped in DataCoord")
+
 func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	ctx context.Context,
 	vchannels map[string]*streamingpb.VChannelMeta,
@@ -133,7 +148,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	if r.checkpoint == nil {
 		return false, merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
-	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 {
+	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 || r.checkpoint.Magic == utility.RecoveryMagicSchemaMetadataAligned || r.checkpoint.Magic == utility.RecoveryMagicHotWALSwitch {
 		return false, nil
 	}
 	if r.checkpoint.Magic != utility.RecoveryMagicStreamingInitialized {
@@ -153,11 +168,37 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		TimeTick:  r.checkpoint.TimeTick,
 	}
 	unflushed := make(map[int64]string)
+	var droppedSegmentIDs []int64
 	for vchannelName, vchannel := range vchannels {
 		if vchannel.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 			continue
 		}
 		vchannelCheckpoint, segmentIDs, err := r.getLegacyVChannelCheckpoint(ctx, vchannelName)
+		if errors.Is(err, errLegacyVChannelDropped) {
+			// DataCoord dropped the collection but the legacy catalog never
+			// recorded the close (a rolling upgrade interrupted the flusher).
+			// Align with the designed dropped lifecycle instead of failing the
+			// whole pchannel recovery: mark the vchannel DROPPED and release
+			// its segment allocations, so replay neither resumes the dropped
+			// collection nor stumbles on orphans of a deleted collection.
+			vchannel.State = streamingpb.VChannelState_VCHANNEL_STATE_DROPPED
+			released := 0
+			for id, segment := range segments {
+				if segment.GetVchannel() != vchannelName ||
+					segment.GetCollectionId() != vchannel.GetCollectionInfo().GetCollectionId() {
+					continue
+				}
+				delete(segments, id)
+				droppedSegmentIDs = append(droppedSegmentIDs, id)
+				released++
+			}
+			r.Logger().Info(ctx, "legacy vchannel dropped in DataCoord, marked dropped during recovery migration",
+				mlog.String("vchannel", vchannelName),
+				mlog.Int64("collectionID", vchannel.GetCollectionInfo().GetCollectionId()),
+				mlog.Int("releasedSegmentAllocations", released),
+			)
+			continue
+		}
 		if err != nil {
 			return false, merr.Wrapf(err, "get legacy checkpoint for vchannel %s", vchannelName)
 		}
@@ -181,6 +222,9 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	if err != nil {
 		return false, err
 	}
+	// Released allocations of a vchannel dropped in DataCoord never re-enter
+	// the snapshot; drop them from the catalog with the migration commit.
+	removedSegmentIDs = append(removedSegmentIDs, droppedSegmentIDs...)
 	for id, segment := range normalizedSegments {
 		if segment.GetSchemaVersion() != 0 {
 			continue
@@ -425,6 +469,9 @@ func rebuildLegacySegmentSnapshot(
 	if storageVersion == 0 {
 		storageVersion = legacy.GetStorageVersion()
 	}
+	if err := storagecommon.ValidateSegmentStorageVersion(legacy.GetSegmentId(), storageVersion); err != nil {
+		return nil, false, err
+	}
 	return &streamingpb.SegmentAssignmentMeta{
 		CollectionId:       legacy.GetCollectionId(),
 		PartitionId:        legacy.GetPartitionId(),
@@ -533,7 +580,7 @@ func legacyCheckpointFromPosition(
 	}
 	if len(position.GetMsgID()) == 0 {
 		if position.GetTimestamp() == math.MaxUint64 {
-			return nil, merr.WrapErrDataIntegrityMsg("active legacy vchannel %s is dropped in DataCoord", vchannel)
+			return nil, errors.Wrapf(errLegacyVChannelDropped, "active legacy vchannel %s is dropped in DataCoord", vchannel)
 		}
 		return nil, merr.WrapErrDataIntegrityMsg("legacy vchannel %s seek position missing message id", vchannel)
 	}
@@ -663,6 +710,9 @@ func validateRecoveredViewMeta(
 		}
 	}
 	for segmentID, segment := range segments {
+		if err := storagecommon.ValidateSegmentStorageVersion(segmentID, segment.GetStorageVersion()); err != nil {
+			return err
+		}
 		if segment.GetSegmentId() == 0 {
 			return merr.WrapErrDataIntegrityMsg("segment missing segment owner in recovery meta")
 		}

@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -47,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
@@ -58,6 +60,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -72,10 +75,23 @@ type rawTestCase struct {
 }
 
 type requestBodyTestCase struct {
-	path        string
-	requestBody []byte
-	errMsg      string
-	errCode     int32
+	path         string
+	requestBody  []byte
+	errMsg       string
+	errMsgPrefix string
+	errCode      int32
+}
+
+func (tc requestBodyTestCase) assertErrorMessage(t *testing.T, message string) {
+	t.Helper()
+	if tc.errMsgPrefix != "" {
+		// JSON parsers have different syntax-error wording. Verify the API's
+		// error context and a nonempty cause without fixing one parser's text.
+		assert.True(t, strings.HasPrefix(message, tc.errMsgPrefix), "message: %s", message)
+		assert.NotEmpty(t, strings.TrimPrefix(message, tc.errMsgPrefix))
+		return
+	}
+	assert.Equal(t, tc.errMsg, message)
 }
 
 type DefaultReq struct {
@@ -112,10 +128,11 @@ func TestRESTV2MutationFailureOmitsExplicitPayloadLogFields(t *testing.T) {
 	})
 
 	cases := []struct {
-		name   string
-		body   string
-		schema *schemapb.CollectionSchema
-		rows   bool
+		name        string
+		body        string
+		schema      *schemapb.CollectionSchema
+		rows        bool
+		failColumns bool
 	}{
 		{
 			name:   "row conversion",
@@ -123,12 +140,16 @@ func TestRESTV2MutationFailureOmitsExplicitPayloadLogFields(t *testing.T) {
 			schema: &schemapb.CollectionSchema{Name: "book"},
 		},
 		{
+			// A schema with only a primary key used to fail column conversion on
+			// the "no vector field or functions" check; that check is gone, so
+			// the column stage is made to fail explicitly.
 			name: "column conversion",
 			body: `{"collectionName":"book","data":[{"id":"REST_BODY_SECRET_SENTINEL"}]}`,
 			schema: &schemapb.CollectionSchema{Name: "book", Fields: []*schemapb.FieldSchema{
 				{FieldID: common.StartOfUserFieldID, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_VarChar},
 			}},
-			rows: true,
+			rows:        true,
+			failColumns: true,
 		},
 	}
 	for _, action := range []string{InsertAction, UpsertAction} {
@@ -139,6 +160,10 @@ func TestRESTV2MutationFailureOmitsExplicitPayloadLogFields(t *testing.T) {
 					Status: merr.Success(),
 				}, nil).Build()
 				defer describePatch.UnPatch()
+				if test.failColumns {
+					columnsPatch := mockey.Mock(anyToColumns).Return(nil, merr.WrapErrParameterInvalidMsg("column conversion failed")).Build()
+					defer columnsPatch.UnPatch()
+				}
 
 				logs := captureHTTPServerLogs(t)
 				body := []byte(test.body)
@@ -254,7 +279,7 @@ func TestRESTV2PathReplaceScalarArrayRequest(t *testing.T) {
 	assert.Equal(t, []int64{100}, array.GetData()[0].GetLongData().GetData())
 }
 
-func sendReqAndVerify(t *testing.T, testEngine *gin.Engine, testName, method string, testcase requestBodyTestCase) {
+func sendReqAndVerify(t *testing.T, testEngine http.Handler, testName, method string, testcase requestBodyTestCase) {
 	t.Run(testName, func(t *testing.T) {
 		req := httptest.NewRequest(method, testcase.path, bytes.NewReader(testcase.requestBody))
 		w := httptest.NewRecorder()
@@ -343,12 +368,16 @@ func TestTraceLogRequestFieldRedactsRESTImportCredentials(t *testing.T) {
 			PartitionName:  "p1",
 			Files:          [][]string{{"s3://bucket/snapshot.json"}},
 			Options: map[string]string{
-				"backup":        "true",
-				"source_type":   "snapshot",
-				"external_spec": spec,
-				"EXTERNAL_SPEC": spec,
-				"ezk":           "IMPORT_EZK_SENTINEL",
-				"EzK":           "IMPORT_EZK_MIXED_SENTINEL",
+				"backup":                  "true",
+				"source_type":             "snapshot",
+				"external_spec":           spec,
+				"EXTERNAL_SPEC":           spec,
+				"ezk":                     "IMPORT_EZK_SENTINEL",
+				"storage.endpoint":        "ENDPOINT_SENTINEL",
+				"storage.accessKeyID":     "ACCESS_SENTINEL",
+				"storage.secretAccessKey": "SECRET_SENTINEL",
+				"STORAGE.secretAccessKey": "MIXED_SECRET_SENTINEL",
+				"EzK":                     "IMPORT_EZK_MIXED_SENTINEL",
 			},
 		}
 		before, err := json.Marshal(req)
@@ -360,12 +389,16 @@ func TestTraceLogRequestFieldRedactsRESTImportCredentials(t *testing.T) {
 		require.True(t, ok)
 		want := *req
 		want.Options = map[string]string{
-			"backup":        "true",
-			"source_type":   "snapshot",
-			"external_spec": "<redacted>",
-			"EXTERNAL_SPEC": "<redacted>",
-			"ezk":           "<redacted>",
-			"EzK":           "<redacted>",
+			"backup":                  "true",
+			"source_type":             "snapshot",
+			"external_spec":           "<redacted>",
+			"EXTERNAL_SPEC":           "<redacted>",
+			"ezk":                     "<redacted>",
+			"storage.endpoint":        "<redacted>",
+			"storage.accessKeyID":     "<redacted>",
+			"storage.secretAccessKey": "<redacted>",
+			"STORAGE.secretAccessKey": "<redacted>",
+			"EzK":                     "<redacted>",
 		}
 		assert.Equal(t, &want, redacted)
 		after, err := json.Marshal(req)
@@ -394,10 +427,14 @@ func TestCreateImportJobTraceLogRedactsCredentials(t *testing.T) {
 				require.NoError(t, params.Save(params.CommonCfg.TraceLogMode.Key, mode))
 				logs := captureHTTPServerLogs(t)
 				options := map[string]string{
-					"backup":        "true",
-					"source_type":   "snapshot",
-					"external_spec": `{"extfs":{"access_key_id":"IMPORT_ACCESS_SENTINEL","access_key_value":"IMPORT_SECRET_SENTINEL","future_password":"IMPORT_FUTURE_SENTINEL"}}`,
-					"ezk":           "IMPORT_EZK_SENTINEL",
+					"backup":                  "true",
+					"source_type":             "snapshot",
+					"external_spec":           `{"extfs":{"access_key_id":"IMPORT_ACCESS_SENTINEL","access_key_value":"IMPORT_SECRET_SENTINEL","future_password":"IMPORT_FUTURE_SENTINEL"}}`,
+					"ezk":                     "IMPORT_EZK_SENTINEL",
+					"storage.endpoint":        "ENDPOINT_SENTINEL",
+					"storage.accessKeyID":     "ACCESS_SENTINEL",
+					"storage.secretAccessKey": "SECRET_SENTINEL",
+					"STORAGE.secretAccessKey": "MIXED_SECRET_SENTINEL",
 				}
 				fakeProxy := &importProxy{}
 				called := false
@@ -428,7 +465,7 @@ func TestCreateImportJobTraceLogRedactsCredentials(t *testing.T) {
 				assert.Contains(t, output, "trace info:")
 				assert.Contains(t, output, "import_trace_target")
 				assert.Contains(t, output, "redacted")
-				for _, secret := range []string{"IMPORT_ACCESS_SENTINEL", "IMPORT_SECRET_SENTINEL", "IMPORT_FUTURE_SENTINEL", "IMPORT_EZK_SENTINEL"} {
+				for _, secret := range []string{"IMPORT_ACCESS_SENTINEL", "IMPORT_SECRET_SENTINEL", "IMPORT_FUTURE_SENTINEL", "IMPORT_EZK_SENTINEL", "ENDPOINT_SENTINEL", "ACCESS_SENTINEL", "SECRET_SENTINEL", "MIXED_SECRET_SENTINEL"} {
 					assert.NotContains(t, output, secret)
 				}
 			})
@@ -611,10 +648,10 @@ func TestHTTPWrapper(t *testing.T) {
 		errCode:     1801, // ErrIncorrectParameterFormat
 	})
 	postTestCases = append(postTestCases, requestBodyTestCase{
-		path:        path,
-		requestBody: []byte(`{"collectionName": "book", "dbName"}`),
-		errMsg:      "can only accept json format request, error: invalid character '}' after object key",
-		errCode:     1801, // ErrIncorrectParameterFormat
+		path:         path,
+		requestBody:  []byte(`{"collectionName": "book", "dbName"}`),
+		errMsgPrefix: "can only accept json format request, error: ",
+		errCode:      1801, // ErrIncorrectParameterFormat
 	})
 	path = "/wrapper/post/trace"
 	app.POST(path, wrapperPost(func() any { return &DefaultReq{} }, wrapperTraceLog(func(ctx context.Context, c *gin.Context, req any, dbName string) (interface{}, error) {
@@ -654,7 +691,7 @@ func TestHTTPWrapper(t *testing.T) {
 				err := json.Unmarshal(w.Body.Bytes(), returnBody)
 				assert.Nil(t, err)
 				assert.Equal(t, testcase.errCode, returnBody.Code)
-				assert.Equal(t, testcase.errMsg, returnBody.Message)
+				testcase.assertErrorMessage(t, returnBody.Message)
 			}
 			fmt.Println(w.Body.String())
 		})
@@ -978,6 +1015,7 @@ func TestTimeoutMiddlewareCommitsBufferedResponsesAndMetadata(t *testing.T) {
 				c.Header("X-Test", testcase.name)
 				c.Set(ContextRequest, "request-"+testcase.name)
 				c.Set(ContextResponse, "response-"+testcase.name)
+				c.Set(ContextErrorType, merr.InputError.String())
 				c.Set("traceID", "trace-"+testcase.name)
 				testcase.write(c, testcase.code, testcase.name)
 			}))
@@ -1007,6 +1045,9 @@ func TestTimeoutMiddlewareCommitsBufferedResponsesAndMetadata(t *testing.T) {
 			value, ok = ctx.Get(ContextResponse)
 			assert.True(t, ok)
 			assert.Equal(t, "response-"+testcase.name, value)
+			value, ok = ctx.Get(ContextErrorType)
+			assert.True(t, ok)
+			assert.Equal(t, merr.InputError.String(), value)
 			value, ok = ctx.Get("traceID")
 			assert.True(t, ok)
 			assert.Equal(t, "trace-"+testcase.name, value)
@@ -1055,6 +1096,7 @@ func TestTimeoutMiddlewareLateHandlerWritesUseCopiedContext(t *testing.T) {
 		c.Next()
 	})
 	ginHandler.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		handlerCtx <- c
 		<-c.Request.Context().Done()
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: int32(12345), HTTPReturnMessage: "late write"})
@@ -1152,11 +1194,67 @@ func TestRestfulSizeMiddlewarePreservesRequestContextCancel(t *testing.T) {
 	assert.True(t, errors.Is(<-observed, context.Canceled))
 }
 
+func TestConditionalUpsertTimeoutResponse(t *testing.T) {
+	paramtable.Init()
+	for _, timerExit := range []bool{false, true} {
+		for _, submitted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timer=%t/submitted=%t", timerExit, submitted), func(t *testing.T) {
+				key := paramtable.Get().HTTPCfg.RequestTimeoutMs.Key
+				require.NoError(t, paramtable.Get().Save(key, "20"))
+				t.Cleanup(func() { paramtable.Get().Reset(key) })
+				timer := time.NewTimer(time.Hour)
+				defer timer.Stop()
+				patch := mockey.Mock(time.NewTimer).Return(timer).Build()
+				defer patch.UnPatch()
+				release, done := make(chan struct{}), make(chan struct{})
+				defer func() {
+					close(release)
+					<-done
+				}()
+				router := gin.New()
+				router.POST("/upsert", upsertTimeoutMiddleware(func(c *gin.Context) {
+					defer close(done)
+					state := requestutil.ConditionalWriteStateFromContext(c.Request.Context())
+					if submitted {
+						assert.True(t, state.TryAppend())
+					}
+					if timerExit {
+						timer.Reset(0)
+						<-release
+						assert.Equal(t, submitted, state.TryAppend(), "a pre-submission timeout must close the append gate")
+						return
+					}
+					task := dml.NewUpsertTask(c.Request.Context(), &proxy.Proxy{}, &milvuspb.UpsertRequest{
+						WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT},
+					}, nil)
+					err := task.WaitToFinish()
+					HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+				}))
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/upsert", nil))
+				var body ReturnErrMsg
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+				want := merr.TimeoutCode
+				if submitted {
+					want = 112
+				}
+				require.Equal(t, want, body.Code)
+				if timerExit {
+					require.Equal(t, http.StatusRequestTimeout, response.Code)
+				} else {
+					require.Equal(t, http.StatusOK, response.Code)
+				}
+			})
+		}
+	}
+}
+
 func TestTimeoutMiddlewarePassesDeadline(t *testing.T) {
 	ginHandler := gin.Default()
 	app := ginHandler.Group("")
 	path := "/middleware/timeout/deadline"
 	app.POST(path, timeoutMiddleware(func(c *gin.Context) {
+		assert.Nil(t, requestutil.ConditionalWriteStateFromContext(c.Request.Context()))
 		deadline, ok := c.Request.Context().Deadline()
 		assert.True(t, ok)
 		assert.LessOrEqual(t, time.Until(deadline), 3*time.Second)
@@ -1429,12 +1527,26 @@ func TestTextFieldDMLV2(t *testing.T) {
 	}
 }
 
+type dqlWriteRecorder struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (w *dqlWriteRecorder) Write(data []byte) (int, error) {
+	w.writes++
+	return w.ResponseRecorder.Write(data)
+}
+
 func TestTextFieldQueryV2(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
 	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
 
 	collSchema := generateTextCollectionSchema(false)
+	texts := make([]string, dqlJSONBatchRows+1)
+	for i := range texts {
+		texts[i] = "rest query text"
+	}
 	mp := mocks.NewMockProxy(t)
 	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
 		CollectionName: DefaultCollectionName,
@@ -1452,7 +1564,7 @@ func TestTextFieldQueryV2(t *testing.T) {
 				Field: &schemapb.FieldData_Scalars{
 					Scalars: &schemapb.ScalarField{
 						Data: &schemapb.ScalarField_StringData{
-							StringData: &schemapb.StringArray{Data: []string{"rest query text"}},
+							StringData: &schemapb.StringArray{Data: texts},
 						},
 					},
 				},
@@ -1465,18 +1577,104 @@ func TestTextFieldQueryV2(t *testing.T) {
 		"collectionName": "book",
 		"filter": "book_id > 0",
 		"outputFields": ["text_field"],
-		"limit": 10
+		"limit": 1000
 	}`)))
-	w := httptest.NewRecorder()
+	w := &dqlWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
 	testEngine.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
+	require.Greater(t, w.writes, 1, "the real Query handler must use batched writes, not the buffered fallback")
 
 	resp := map[string]interface{}{}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, float64(0), resp[HTTPReturnCode])
 	data := resp[HTTPReturnData].([]interface{})
-	require.Len(t, data, 1)
-	assert.Equal(t, "rest query text", data[0].(map[string]interface{})[FieldText])
+	require.Len(t, data, len(texts))
+	for _, row := range data {
+		assert.Equal(t, "rest query text", row.(map[string]interface{})[FieldText])
+	}
+}
+
+func TestDQLRoutesBatchResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+	paramtable.Get().Save(proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.Key, "true")
+	t.Cleanup(func() { paramtable.Get().Reset(proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.Key) })
+
+	ids := make([]int64, 257)
+	scores := make([]float32, len(ids))
+	for i := range ids {
+		ids[i], scores[i] = int64(i), 0.5
+	}
+	fields := []*schemapb.FieldData{{
+		Type: schemapb.DataType_Int64, FieldName: FieldBookID,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
+		}},
+	}}
+	status := &commonpb.Status{ExtraInfo: map[string]string{
+		"scanned_remote_bytes": "11", "scanned_total_bytes": "22", "cache_hit_ratio": "0.5", "report_value": "7",
+	}}
+	for _, action := range []string{GetAction, SearchAction, AdvancedSearchAction, HybridSearchAction} {
+		t.Run(action, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status: commonSuccessStatus, Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+			}, nil).Once()
+			body := gin.H{"collectionName": "book", "outputFields": []string{FieldBookID}, "limit": 129}
+			if action == GetAction {
+				body["id"] = ids
+				mp.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+					Status: status, OutputFields: []string{FieldBookID}, FieldsData: fields,
+				}, nil).Once()
+			} else {
+				result := &milvuspb.SearchResults{Status: status, Results: &schemapb.SearchResultData{
+					NumQueries: 2, TopK: 129, Topks: []int64{128, 129},
+					OutputFields: []string{FieldBookID}, FieldsData: fields, Scores: scores,
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+				}}
+				vectors := [][]float32{{0.1, 0.2}, {0.3, 0.4}}
+				if action == SearchAction {
+					body["data"] = vectors
+					result.Results.Recalls = []float32{0.5, 0.75}
+					mp.EXPECT().Search(mock.Anything, mock.Anything).Return(result, nil).Once()
+				} else {
+					body["search"] = []gin.H{{"data": vectors, "annsField": FieldBookIntro, "limit": 129}}
+					body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+					mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(result, nil).Once()
+				}
+			}
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), bytes.NewReader(encoded))
+			req.Header.Set(HTTPHeaderAllowInt64, "true")
+			w := &dqlWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+			initHTTPServerV2(mp, false).ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			var result map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			require.Equal(t, float64(0), result[HTTPReturnCode], w.Body.String())
+			rows := result[HTTPReturnData].([]interface{})
+			require.Len(t, rows, 257)
+			for i, row := range rows {
+				assert.Equal(t, float64(i), row.(map[string]interface{})[FieldBookID])
+				if action != GetAction {
+					assert.Equal(t, 0.5, row.(map[string]interface{})[HTTPReturnDistance])
+				}
+			}
+			assert.Equal(t, float64(11), result[HTTPReturnScannedRemoteBytes])
+			assert.Equal(t, float64(7), result[HTTPReturnCost])
+			assert.Equal(t, float64(22), result[HTTPReturnScannedTotalBytes])
+			assert.Equal(t, 0.5, result[HTTPReturnCacheHitRatio])
+			if action != GetAction {
+				assert.Equal(t, []interface{}{float64(128), float64(129)}, result[HTTPReturnTopks])
+			}
+			if action == SearchAction {
+				assert.Equal(t, []interface{}{0.5, 0.75}, result[HTTPReturnRecalls])
+			}
+			require.Greater(t, w.writes, 1, "DQL rows must use batched writes rather than the whole-response recorder")
+		})
+	}
 }
 
 func TestDocInDocOutInsertInvalid(t *testing.T) {
@@ -1580,6 +1778,119 @@ func TestHybridSearchWithRerank(t *testing.T) {
 		requestBody: []byte(`{"collectionName": "hello_milvus", "partitionNames": ["part_a"], "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "metricType": "L2", "limit": 3}, {"data": [[0.1, 0.2]], "annsField": "book_intro", "metricType": "L2", "limit": 3}], "functionScore": {"functions": [{"name": "testRank", "type": "Rerank", "inputFieldNames": ["FieldWordCount"], "params": {"name": "decay"}}]}}`),
 	}
 	sendReqAndVerify(t, testEngine, queryTestCases.path, http.MethodPost, queryTestCases)
+}
+
+// TestSearchCollectionWithoutVectorField: search, search by primary keys and
+// hybrid search on a collection without a vector field return the error of the
+// Proxy, not a request body error, and never reach the Proxy.
+func TestSearchCollectionWithoutVectorField(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32},
+		},
+	}
+	mp := mocks.NewMockProxy(t)
+	testEngine := initHTTPServerV2(mp, false)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         schema,
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Times(5)
+
+	errCode := merr.Code(merr.ErrParameterInvalid)
+	errMsg := "collection book has no vector field, search is not supported"
+	for name, tc := range map[string]requestBodyTestCase{
+		"search with annsField": {
+			path:        versionalV2(EntityCategory, SearchAction),
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "vec", "limit": 3}`),
+		},
+		"search without annsField": {
+			path:        versionalV2(EntityCategory, SearchAction),
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.2]], "limit": 3}`),
+		},
+		"search by ids": {
+			path:        versionalV2(EntityCategory, SearchAction),
+			requestBody: []byte(`{"collectionName": "book", "ids": [1, 2], "limit": 3}`),
+		},
+		"hybrid search": {
+			path:        versionalV2(EntityCategory, HybridSearchAction),
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "vec", "limit": 3}], "rerank": {"strategy": "rrf", "params": {"k": 1}}, "limit": 3}`),
+		},
+		"advanced search": {
+			path:        versionalV2(EntityCategory, AdvancedSearchAction),
+			requestBody: []byte(`{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "vec", "limit": 3}], "rerank": {"strategy": "rrf", "params": {"k": 1}}, "limit": 3}`),
+		},
+	} {
+		tc.errCode = errCode
+		tc.errMsg = errMsg
+		sendReqAndVerify(t, testEngine, name, http.MethodPost, tc)
+	}
+}
+
+// TestSearchStructVectorOnlyWithoutAnnsField: on a collection whose only vector
+// is a struct sub-field, search and hybrid sub-searches without annsField build
+// the placeholder from that sub-field and leave anns_field empty, so the proxy
+// picks the same default.
+func TestSearchStructVectorOnlyWithoutAnnsField(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	isDefaultSubFieldSearch := func(params []*commonpb.KeyValuePair, placeholderGroup []byte) bool {
+		annsField, err := funcutil.GetAttrByKeyFromRepeatedKV(proxy.AnnsFieldKey, params)
+		if err != nil || annsField != "" {
+			return false
+		}
+		group := &commonpb.PlaceholderGroup{}
+		if proto.Unmarshal(placeholderGroup, group) != nil || len(group.GetPlaceholders()) != 1 {
+			return false
+		}
+		placeholder := group.GetPlaceholders()[0]
+		return placeholder.GetType() == commonpb.PlaceholderType_FloatVector &&
+			len(placeholder.GetValues()) == 1 && len(placeholder.GetValues()[0]) == 16
+	}
+	emptyResults := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
+	}}
+
+	mp := mocks.NewMockProxy(t)
+	testEngine := initHTTPServerV2(mp, false)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         buildStructVectorOnlyTestSchema(),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Twice()
+	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
+		return isDefaultSubFieldSearch(req.GetSearchParams(), req.GetPlaceholderGroup())
+	})).Return(emptyResults, nil).Once()
+	mp.EXPECT().HybridSearch(mock.Anything, mock.MatchedBy(func(req *milvuspb.HybridSearchRequest) bool {
+		if len(req.GetRequests()) != 2 {
+			return false
+		}
+		for _, sub := range req.GetRequests() {
+			if !isDefaultSubFieldSearch(sub.GetSearchParams(), sub.GetPlaceholderGroup()) {
+				return false
+			}
+		}
+		return true
+	})).Return(emptyResults, nil).Once()
+
+	sendReqAndVerify(t, testEngine, "search", http.MethodPost, requestBodyTestCase{
+		path:        versionalV2(EntityCategory, SearchAction),
+		requestBody: []byte(`{"collectionName": "c_test", "data": [[0.1, 0.2, 0.3, 0.4]], "limit": 3}`),
+	})
+	sendReqAndVerify(t, testEngine, "hybrid_search", http.MethodPost, requestBodyTestCase{
+		path:        versionalV2(EntityCategory, HybridSearchAction),
+		requestBody: []byte(`{"collectionName": "c_test", "search": [{"data": [[0.1, 0.2, 0.3, 0.4]], "metricType": "IP", "limit": 3}, {"data": [[0.4, 0.3, 0.2, 0.1]], "metricType": "IP", "limit": 3}], "rerank": {"strategy": "rrf", "params": {"k": 1}}}`),
+	})
 }
 
 func TestHybridSearchWithFunctionChain(t *testing.T) {
@@ -1829,6 +2140,57 @@ func TestCreateIndex(t *testing.T) {
 				assert.Equal(t, testcase.errMsg, returnBody.Message)
 			}
 		})
+	}
+}
+
+func TestCreateIndexSuccessHints(t *testing.T) {
+	paramtable.Init()
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	for _, collectionCreate := range []bool{false, true} {
+		for _, withHints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("collection=%t/hints=%t", collectionCreate, withHints), func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+					if withHints {
+						return merr.Success("JSON flat index ignored"), nil
+					}
+					return merr.Success(), nil
+				}).Twice()
+				body := map[string]interface{}{
+					"collectionName": DefaultCollectionName,
+					"indexParams": []map[string]interface{}{
+						{"fieldName": "metadata", "indexName": "metadata_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+						{"fieldName": "attributes", "indexName": "attributes_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+					},
+				}
+				path := versionalV2(IndexCategory, CreateAction)
+				if collectionCreate {
+					path = versionalV2(CollectionCategory, CreateAction)
+					mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					body["schema"] = map[string]interface{}{"fields": []map[string]interface{}{
+						{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+						{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": map[string]int{"dim": 2}},
+						{"fieldName": "metadata", "dataType": "JSON"},
+						{"fieldName": "attributes", "dataType": "JSON"},
+					}}
+				}
+				payload, err := json.Marshal(body)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				initHTTPServerV2(mp, false).ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload)))
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, int64(0), gjson.GetBytes(w.Body.Bytes(), HTTPReturnCode).Int())
+				message := gjson.GetBytes(w.Body.Bytes(), HTTPReturnMessage)
+				if withHints {
+					assert.Equal(t, `field "metadata", index "metadata_flat": JSON flat index ignored; field "attributes", index "attributes_flat": JSON flat index ignored`, message.String())
+				} else {
+					assert.False(t, message.Exists())
+				}
+			})
+		}
 	}
 }
 
@@ -2770,8 +3132,8 @@ func TestCreateCollection(t *testing.T) {
 		path: path,
 		requestBody: []byte(`{"collectionName": "` + DefaultCollectionName + `", "dimension": 2, "idType": "Varchar",` +
 			`"params": {"max_length": 256, "enableDynamicField": 100, "shardsNum": 2, "consistencyLevel": "unknown", "ttlSeconds": 3600}}`),
-		errMsg:  "parse enableDynamicField fail, err:strconv.ParseBool: parsing \"100\": invalid syntax",
-		errCode: 65535,
+		errMsg:  "the value for enableDynamicField must be a boolean: strconv.ParseBool: parsing \"100\": invalid syntax",
+		errCode: 1100,
 	})
 
 	for _, testcase := range postTestCases {
@@ -2867,6 +3229,29 @@ func TestBinaryMetricTypesForQuickCreate(t *testing.T) {
 			assert.ElementsMatch(t, testcase.expected, binaryMetricTypesForQuickCreate())
 		})
 	}
+}
+
+func TestCreateCollectionQuickInvalidEnableDynamicField(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	proxy := &externalCollectionRESTProxy{}
+	engine := initHTTPServerV2(proxy, false)
+	req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, CreateAction),
+		strings.NewReader(`{"collectionName":"invalid_dynamic","dimension":128,"params":{"enableDynamicField":"invalid_bool"}}`))
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, int32(1100), response.Code)
+	assert.Contains(t, response.Message, "enableDynamicField")
+	assert.Contains(t, response.Message, "invalid_bool")
+	assert.Contains(t, response.Message, "invalid syntax")
+	assert.Nil(t, proxy.createReq)
+	assert.Empty(t, proxy.createIndexReqs)
 }
 
 func TestCreateCollectionQuickVectorFieldType(t *testing.T) {
@@ -3226,7 +3611,7 @@ func versionalV2(category string, action string) string {
 	return "/v2/vectordb" + category + action
 }
 
-func initHTTPServerV2(proxy types.ProxyComponent, needAuth bool) *gin.Engine {
+func initHTTPServerV2(proxy types.ProxyComponent, needAuth bool) http.Handler {
 	h := NewHandlersV2(proxy)
 	ginHandler := gin.Default()
 	// Mirror the middleware the real server installs, so tests exercise the same
@@ -3235,7 +3620,7 @@ func initHTTPServerV2(proxy types.ProxyComponent, needAuth bool) *gin.Engine {
 	appV2 := ginHandler.Group("/v2/vectordb", genAuthMiddleWare(needAuth))
 	h.RegisterRoutesToV2(appV2)
 
-	return ginHandler
+	return DQLStreamingHTTPHandler(ginHandler)
 }
 
 type externalCollectionRESTProxy struct {
@@ -4867,7 +5252,7 @@ func TestCreateImportJobPreservesRBACRoleContext(t *testing.T) {
 // newRESTV2ServerForRBACTest builds a v2 REST server whose auth middleware sets
 // the parsed username directly, without re-initializing the proxy privilege
 // cache (genAuthMiddleWare resets it, which would wipe test grants).
-func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) *gin.Engine {
+func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) http.Handler {
 	t.Helper()
 	h := NewHandlersV2(pxy)
 	ginHandler := gin.Default()
@@ -4880,7 +5265,7 @@ func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) *gin.Eng
 		c.Set(ContextUsername, username)
 	})
 	h.RegisterRoutesToV2(appV2)
-	return ginHandler
+	return DQLStreamingHTTPHandler(ginHandler)
 }
 
 // TestRESTV2AliasRBAC guards the alias-resolution wiring of the REST v2
@@ -4913,11 +5298,11 @@ func TestRESTV2AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -4974,11 +5359,11 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -4996,7 +5381,7 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 	mp.AssertNotCalled(t, "LoadCollection", mock.Anything, mock.Anything)
 }
 
-func validateTestCases(t *testing.T, testEngine *gin.Engine, queryTestCases []requestBodyTestCase, allowInt64 bool) {
+func validateTestCases(t *testing.T, testEngine http.Handler, queryTestCases []requestBodyTestCase, allowInt64 bool) {
 	for i, testcase := range queryTestCases {
 		t.Run(testcase.path, func(t *testing.T) {
 			bodyReader := bytes.NewReader(testcase.requestBody)
@@ -5197,6 +5582,177 @@ func TestQueryOrderByFields(t *testing.T) {
 	assert.Equal(t, []string{"word_count:desc,book_id:asc"}, orderByValues)
 }
 
+func TestRESTV2QueryDefaultLimit(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	queryDefaultLimit := &params.HTTPCfg.QueryDefaultLimit
+	quotaEnabled := &params.QuotaConfig.QuotaAndLimitsEnabled
+	originalLimit, originalQuota := queryDefaultLimit.GetValue(), quotaEnabled.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, params.Save(queryDefaultLimit.Key, originalLimit))
+		assert.NoError(t, params.Save(quotaEnabled.Key, originalQuota))
+	})
+	require.NoError(t, params.Reset(queryDefaultLimit.Key))
+	require.Equal(t, int32(-1), queryDefaultLimit.GetAsInt32())
+	require.NoError(t, params.Save(quotaEnabled.Key, "false"))
+
+	const omitted = `{"collectionName":"book","filter":"book_id > 0"}`
+	const explicit = `{"collectionName":"book","filter":"book_id > 0","limit":10}`
+	for _, tc := range []struct {
+		name         string
+		defaultLimit string
+		body         string
+		wantLimits   []string
+	}{
+		{name: "omitted by default", body: omitted},
+		{name: "omitted with default 100", defaultLimit: "100", body: omitted, wantLimits: []string{"100"}},
+		{name: "omitted with default 200", defaultLimit: "200", body: omitted, wantLimits: []string{"200"}},
+		{name: "out-of-range default", defaultLimit: "4294967396", body: omitted},
+		{name: "explicit by default", body: explicit, wantLimits: []string{"10"}},
+		{name: "explicit with default 100", defaultLimit: "100", body: explicit, wantLimits: []string{"10"}},
+		{name: "zero with default 100", defaultLimit: "100", body: `{"collectionName":"book","filter":"book_id > 0","limit":0}`},
+		{name: "count with default 100", defaultLimit: "100", body: `{"collectionName":"book","outputFields":["count(*)"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultLimit != "" {
+				require.NoError(t, params.Save(queryDefaultLimit.Key, tc.defaultLimit))
+				t.Cleanup(func() { assert.NoError(t, params.Reset(queryDefaultLimit.Key)) })
+			}
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				CollectionName: DefaultCollectionName,
+				Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+				Status:         &StatusSuccess,
+			}, nil).Once()
+			var limits []string
+			mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+				for _, param := range req.GetQueryParams() {
+					if param.GetKey() == proxy.LimitKey {
+						limits = append(limits, param.GetValue())
+					}
+				}
+				return &milvuspb.QueryResults{Status: commonSuccessStatus}, nil
+			}).Once()
+			validateTestCases(t, initHTTPServerV2(mp, false), []requestBodyTestCase{{
+				path:        QueryAction,
+				requestBody: []byte(tc.body),
+			}}, false)
+			assert.Equal(t, tc.wantLimits, limits)
+		})
+	}
+}
+
+func TestRESTV2SearchDefaultLimit(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	searchDefaultLimit := &params.HTTPCfg.SearchDefaultLimit
+	quotaEnabled := &params.QuotaConfig.QuotaAndLimitsEnabled
+	originalLimit, originalQuota := searchDefaultLimit.GetValue(), quotaEnabled.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, params.Save(searchDefaultLimit.Key, originalLimit))
+		assert.NoError(t, params.Save(quotaEnabled.Key, originalQuota))
+	})
+	require.NoError(t, params.Reset(searchDefaultLimit.Key))
+	require.Equal(t, -1, searchDefaultLimit.GetAsInt())
+	require.NoError(t, params.Save(quotaEnabled.Key, "false"))
+
+	checkLimit := func(t *testing.T, pairs []*commonpb.KeyValuePair, key, want string) {
+		t.Helper()
+		var values []string
+		for _, pair := range pairs {
+			if pair.GetKey() == key {
+				values = append(values, pair.GetValue())
+			}
+		}
+		if want == "" {
+			assert.Empty(t, values, key)
+			return
+		}
+		assert.Equal(t, []string{want}, values, key)
+	}
+	for _, tc := range []struct {
+		name         string
+		defaultLimit string
+		limit        any
+		subLimit     any
+		flatTopK     int
+		wantSearch   string
+		wantRank     string
+		wantSub      string
+	}{
+		{name: "omitted"},
+		{name: "omitted with default 100", defaultLimit: "100", wantSearch: "100", wantRank: "100"},
+		{name: "explicit with default 100", defaultLimit: "100", limit: 10, subLimit: 20, wantSearch: "10", wantRank: "10", wantSub: "20"},
+		{name: "explicit zero", defaultLimit: "100", limit: 0, subLimit: 0, wantSearch: "0", wantRank: "0", wantSub: "0"},
+		{name: "explicit negative", defaultLimit: "100", limit: -1, subLimit: -1, wantSearch: "-1", wantRank: "-1", wantSub: "-1"},
+		{name: "flat topk with default 100", defaultLimit: "100", flatTopK: 7, wantSearch: "7", wantRank: "100", wantSub: "7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultLimit != "" {
+				require.NoError(t, params.Save(searchDefaultLimit.Key, tc.defaultLimit))
+				t.Cleanup(func() { assert.NoError(t, params.Reset(searchDefaultLimit.Key)) })
+			}
+			for _, action := range []string{SearchAction, HybridSearchAction, AdvancedSearchAction} {
+				t.Run(action, func(t *testing.T) {
+					mp := mocks.NewMockProxy(t)
+					mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+						Status: commonSuccessStatus,
+						Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+					}, nil).Once()
+					body := gin.H{"collectionName": "book"}
+					if tc.limit != nil {
+						body["limit"] = tc.limit
+					}
+					vectors := [][]float32{{0.1, 0.2}}
+					result := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{}}
+					var search *milvuspb.SearchRequest
+					var hybrid *milvuspb.HybridSearchRequest
+					if action == SearchAction {
+						body["data"] = vectors
+						body["annsField"] = FieldBookIntro
+						if tc.flatTopK != 0 {
+							body["searchParams"] = gin.H{"topk": tc.flatTopK}
+						}
+						mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+							search = req
+							return result, nil
+						}).Once()
+					} else {
+						subSearch := gin.H{"data": vectors, "annsField": FieldBookIntro}
+						if tc.subLimit != nil {
+							subSearch["limit"] = tc.subLimit
+						}
+						if tc.flatTopK != 0 {
+							subSearch["params"] = gin.H{"topk": tc.flatTopK}
+						}
+						body["search"] = []gin.H{subSearch}
+						body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+						mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+							hybrid = req
+							return result, nil
+						}).Once()
+					}
+					payload, err := json.Marshal(body)
+					require.NoError(t, err)
+					validateTestCases(t, initHTTPServerV2(mp, false), []requestBodyTestCase{{
+						path:        action,
+						requestBody: payload,
+					}}, false)
+					if action == SearchAction {
+						require.NotNil(t, search)
+						checkLimit(t, search.GetSearchParams(), common.TopKKey, tc.wantSearch)
+						return
+					}
+					require.NotNil(t, hybrid)
+					checkLimit(t, hybrid.GetRankParams(), proxy.LimitKey, tc.wantRank)
+					require.Len(t, hybrid.GetRequests(), 1)
+					checkLimit(t, hybrid.GetRequests()[0].GetSearchParams(), common.TopKKey, tc.wantSub)
+				})
+			}
+		})
+	}
+}
+
 func TestQueryGroupByFields(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
@@ -5236,8 +5792,6 @@ func TestQueryGroupByFields(t *testing.T) {
 			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "outputFields": ["count(*)"], "limit": 10}`),
 		},
 		{
-			// Global mixed count aggregates keep master behavior: REST forwards its
-			// default limit and Proxy rejects count(*) pagination.
 			path:        QueryAction,
 			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "outputFields": ["count(*)", "sum(word_count)"]}`),
 		},
@@ -5253,18 +5807,19 @@ func TestQueryGroupByFields(t *testing.T) {
 
 	require.Len(t, queryParams, 6)
 	assert.Equal(t, "word_count,book_id", queryParams[0][proxy.GroupByFieldsKey])
-	assert.Equal(t, "100", queryParams[0][proxy.LimitKey])
+	assert.NotContains(t, queryParams[0], proxy.LimitKey)
 	assert.Equal(t, "word_count", queryParams[1][proxy.GroupByFieldsKey])
 	assert.Equal(t, "10", queryParams[1][proxy.LimitKey])
 	assert.Equal(t, "2", queryParams[1][proxy.OffsetKey])
 	assert.NotContains(t, queryParams[2], proxy.GroupByFieldsKey)
 	assert.NotContains(t, queryParams[2], proxy.LimitKey)
 	assert.NotContains(t, queryParams[3], proxy.GroupByFieldsKey)
-	assert.Equal(t, "100", queryParams[3][proxy.LimitKey])
+	assert.NotContains(t, queryParams[3], proxy.LimitKey)
 	assert.Equal(t, "word_count", queryParams[4][proxy.GroupByFieldsKey])
 	assert.Equal(t, "10", queryParams[4][proxy.LimitKey])
 	assert.Equal(t, "word_count", queryParams[5][proxy.GroupByFieldsKey])
 	assert.Equal(t, "word_count:asc", queryParams[5][proxy.OrderByFieldsKey])
+	assert.NotContains(t, queryParams[5], proxy.LimitKey)
 }
 
 func TestSearchOrderByFields(t *testing.T) {
@@ -6003,9 +6558,10 @@ func TestSearchAggregationV2(t *testing.T) {
 		}
 	}`)))
 	req.Header.Set(HTTPHeaderAllowInt64, "true")
-	w := httptest.NewRecorder()
+	w := &dqlWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
 	testEngine.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, 1, w.writes, "nested aggregation results must retain whole-response rendering")
 
 	resp := map[string]interface{}{}
 	err := json.Unmarshal(w.Body.Bytes(), &resp)
@@ -6090,7 +6646,7 @@ func TestSearchAggregationV2UnsupportedCombinations(t *testing.T) {
 
 type AddCollectionFieldSuite struct {
 	suite.Suite
-	testEngine *gin.Engine
+	testEngine http.Handler
 	mp         *mocks.MockProxy
 }
 
@@ -6406,10 +6962,10 @@ func (s *AddCollectionFieldSuite) TestAddCollectionFieldFail() {
 				errMsg:      "element data type MYBLOB is invalid(case sensitive): invalid parameter",
 			},
 			{
-				path:        versionalV2(CollectionFieldCategory, AddAction),
-				requestBody: []byte(`{"collectionName": "book", "schema": {"fieldName": "new_field"`),
-				errCode:     1801, // bad request
-				errMsg:      "can only accept json format request, error: unexpected EOF",
+				path:         versionalV2(CollectionFieldCategory, AddAction),
+				requestBody:  []byte(`{"collectionName": "book", "schema": {"fieldName": "new_field"`),
+				errCode:      1801, // bad request
+				errMsgPrefix: "can only accept json format request, error: ",
 			},
 		}
 		validateRequestBodyTestCases(s.T(), s.testEngine, addFieldTestCases, false)
@@ -6450,7 +7006,7 @@ func TestCollectionFunctionSuite(t *testing.T) {
 
 type CollectionFunctionSuite struct {
 	suite.Suite
-	testEngine *gin.Engine
+	testEngine http.Handler
 	mp         *mocks.MockProxy
 }
 
@@ -6493,10 +7049,10 @@ func (s *CollectionFunctionSuite) TestAddCollectionFunctionNormal() {
 				errMsg:      "missing required parameters, error: Key: 'CollectionAddFunction.CollectionName' Error:Field validation for 'CollectionName' failed on the 'required' tag",
 			},
 			{
-				path:        versionalV2(CollectionCategory, AddFunctionAction),
-				requestBody: []byte(`invalid json`),
-				errCode:     1801,
-				errMsg:      "can only accept json format request, error: invalid character 'i' looking for beginning of value",
+				path:         versionalV2(CollectionCategory, AddFunctionAction),
+				requestBody:  []byte(`invalid json`),
+				errCode:      1801,
+				errMsgPrefix: "can only accept json format request, error: ",
 			},
 		}
 		validateRequestBodyTestCases(s.T(), s.testEngine, addFunctionTestCases, false)
@@ -6541,10 +7097,10 @@ func (s *CollectionFunctionSuite) TestAlterCollectionFunctionNormal() {
 				errMsg:      "missing required parameters, error: Key: 'CollectionAlterFunction.CollectionName' Error:Field validation for 'CollectionName' failed on the 'required' tag",
 			},
 			{
-				path:        versionalV2(CollectionCategory, AlterFunctionAction),
-				requestBody: []byte(`invalid json`),
-				errCode:     1801,
-				errMsg:      "can only accept json format request, error: invalid character 'i' looking for beginning of value",
+				path:         versionalV2(CollectionCategory, AlterFunctionAction),
+				requestBody:  []byte(`invalid json`),
+				errCode:      1801,
+				errMsgPrefix: "can only accept json format request, error: ",
 			},
 		}
 		validateRequestBodyTestCases(s.T(), s.testEngine, alterFunctionTestCases, false)
@@ -6618,10 +7174,10 @@ func (s *CollectionFunctionSuite) TestAddCollectionFunctionFieldNormal() {
 				errMsg:      `indexParams.fieldName "wrong_field" must match outputField.fieldName "sparse": invalid parameter`,
 			},
 			{
-				path:        versionalV2(CollectionCategory, AddFunctionFieldAction),
-				requestBody: []byte(`invalid json`),
-				errCode:     1801,
-				errMsg:      "can only accept json format request, error: invalid character 'i' looking for beginning of value",
+				path:         versionalV2(CollectionCategory, AddFunctionFieldAction),
+				requestBody:  []byte(`invalid json`),
+				errCode:      1801,
+				errMsgPrefix: "can only accept json format request, error: ",
 			},
 		}
 		validateRequestBodyTestCases(s.T(), s.testEngine, addFunctionFieldTestCases, false)
@@ -6652,10 +7208,10 @@ func (s *CollectionFunctionSuite) TestDropCollectionFunctionFieldNormal() {
 				errMsg:      "missing required parameters, error: Key: 'CollectionDropFunctionField.FunctionName' Error:Field validation for 'FunctionName' failed on the 'required' tag",
 			},
 			{
-				path:        versionalV2(CollectionCategory, DropFunctionFieldAction),
-				requestBody: []byte(`invalid json`),
-				errCode:     1801,
-				errMsg:      "can only accept json format request, error: invalid character 'i' looking for beginning of value",
+				path:         versionalV2(CollectionCategory, DropFunctionFieldAction),
+				requestBody:  []byte(`invalid json`),
+				errCode:      1801,
+				errMsgPrefix: "can only accept json format request, error: ",
 			},
 		}
 		validateRequestBodyTestCases(s.T(), s.testEngine, dropFunctionFieldTestCases, false)
@@ -6819,9 +7375,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -6835,15 +7389,14 @@ func TestCommitImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -6856,7 +7409,6 @@ func TestCommitImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -6864,11 +7416,10 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().CommitImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -6992,9 +7543,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7008,15 +7557,14 @@ func TestAbortImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7029,7 +7577,6 @@ func TestAbortImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7037,11 +7584,10 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().AbortImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7150,6 +7696,24 @@ func TestBindCollectionDataMetadataRequiredData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A middleware that already read the body leaves it under gin.BodyBytesKey:
+// httpcompress.RequestBodyMiddleware does so for a decompressed one. Reading
+// the request body again would hold a second copy of an insert that can be as
+// large as proxy.grpc.serverMaxRecvSize.
+func TestBindCollectionDataMetadataReusesCachedBody(t *testing.T) {
+	body := []byte(`{"collectionName":"book","data":[{"id":1}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v2/vectordb/entities/insert",
+		iotest.ErrReader(errors.New("the request body was read a second time")))
+	c.Set(gin.BodyBytesKey, body)
+
+	req := &CollectionDataReq{}
+	require.NoError(t, bindCollectionDataMetadata(c, req))
+	require.Equal(t, "book", req.CollectionName)
+	cached, _ := c.Get(gin.BodyBytesKey)
+	require.Same(t, &body[0], &cached.([]byte)[0], "the cached bytes are used as they are, not copied")
 }
 
 func BenchmarkCollectionDataBinding(b *testing.B) {
@@ -7460,4 +8024,619 @@ func TestRequestHandlerFuncAllowsIdempotencyKeyHeaderInCORS(t *testing.T) {
 	RequestHandlerFunc(c)
 
 	assert.Contains(t, w.Header().Get("Access-Control-Allow-Headers"), HTTPHeaderIdempotencyKey)
+}
+
+// A FloatVector sent as base64 reaches the proxy bit for bit, on every write
+// and search entry point, and mixes freely with the array spelling on insert.
+func TestFloatVectorBase64V2(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+
+	// book_intro has dim 2
+	first, second := lossyFloat32s[:2], lossyFloat32s[2:]
+	insertBody := []byte(fmt.Sprintf(`{"collectionName": "book", "data": [
+		{"book_id": 0, "word_count": 0, "book_intro": %q},
+		{"book_id": 1, "word_count": 1, "book_intro": [0.5, 2]},
+		{"book_id": 2, "word_count": 2, "book_intro": %q}
+	]}`, base64Float32(first...), base64Float32(second...)))
+	wantColumn := float32Bits(append(append(append([]float32{}, first...), 0.5, 2), second...))
+	assertColumn := func(fieldsData []*schemapb.FieldData) {
+		column := getFieldDataByName(fieldsData, FieldBookIntro)
+		require.NotNil(t, column)
+		assert.Equal(t, wantColumn, float32Bits(column.GetVectors().GetFloatVector().GetData()))
+	}
+	mp.EXPECT().Insert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.InsertRequest) (*milvuspb.MutationResult, error) {
+		assertColumn(req.GetFieldsData())
+		return &milvuspb.MutationResult{Status: commonSuccessStatus, InsertCnt: 3, IDs: generateIDs(schemapb.DataType_Int64, 3)}, nil
+	}).Once()
+	mp.EXPECT().Upsert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		assertColumn(req.GetFieldsData())
+		return &milvuspb.MutationResult{Status: commonSuccessStatus, UpsertCnt: 3, IDs: generateIDs(schemapb.DataType_Int64, 3)}, nil
+	}).Once()
+
+	searchValues := [][]byte{}
+	mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		group := &commonpb.PlaceholderGroup{}
+		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), group))
+		require.Len(t, group.GetPlaceholders(), 1)
+		assert.Equal(t, commonpb.PlaceholderType_FloatVector, group.GetPlaceholders()[0].GetType())
+		searchValues = append(searchValues, group.GetPlaceholders()[0].GetValues()...)
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Times(2)
+	hybridValues := [][]byte{}
+	mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+		for _, sub := range req.GetRequests() {
+			group := &commonpb.PlaceholderGroup{}
+			require.NoError(t, proto.Unmarshal(sub.GetPlaceholderGroup(), group))
+			hybridValues = append(hybridValues, group.GetPlaceholders()[0].GetValues()...)
+		}
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{TopK: int64(0)}}, nil
+	}).Once()
+
+	testEngine := initHTTPServerV2(mp, false)
+	searchData := fmt.Sprintf(`[%q]`, base64Float32(0.1, 1.0/3))
+	validateTestCases(t, testEngine, []requestBodyTestCase{
+		{path: InsertAction, requestBody: insertBody},
+		{path: UpsertAction, requestBody: insertBody},
+		{
+			path: InsertAction,
+			requestBody: []byte(fmt.Sprintf(`{"collectionName": "book", "data": [{"book_id": 0, "word_count": 0, "book_intro": %q}]}`,
+				base64Float32(0.1, 0.2, 0.3))),
+			errCode: 1804,
+			errMsg:  "field book_intro: base64 float vector byte length mismatch: expect 8 (dim 2), got 12",
+		},
+		{
+			path:        InsertAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [{"book_id": 0, "word_count": 0, "book_intro": "zczMPc3MTD4"}]}`),
+			errCode:     1804,
+			errMsg:      "field book_intro: float vector is not valid base64",
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": ` + searchData + `, "annsField": "book_intro", "limit": 4}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(`{"collectionName": "book", "data": [[0.1, 0.33333334]], "annsField": "book_intro", "limit": 4}`),
+		},
+		{
+			path: HybridSearchAction,
+			requestBody: []byte(`{"collectionName": "book", "search": [` +
+				`{"data": ` + searchData + `, "annsField": "book_intro", "metricType": "L2", "limit": 3},` +
+				`{"data": [[0.1, 0.33333334]], "annsField": "book_intro", "metricType": "L2", "limit": 3}` +
+				`], "rerank": {"strategy": "rrf", "params": {"k": 1}}}`),
+		},
+		{
+			path:        SearchAction,
+			requestBody: []byte(fmt.Sprintf(`{"collectionName": "book", "data": [%q], "annsField": "book_intro", "limit": 4}`, base64Float32(0.1))),
+			errCode:     1801,
+			errMsg:      "dimension: 2, bytesLen: 8, but length of []byte: 4",
+		},
+	}, false)
+
+	want := typeutil.Float32ArrayToBytes([]float32{0.1, 1.0 / 3})
+	assert.Equal(t, [][]byte{want, want}, searchValues, "base64 and array search must build the same placeholder")
+	assert.Equal(t, [][]byte{want, want}, hybridValues)
+}
+
+type snapshotSummaryRESTProxy struct {
+	types.ProxyComponent
+}
+
+func TestSnapshotSummaryRESTV2UTCTimestamps(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+	const hybridTimestamp int64 = 445644800032243754
+	for _, timestamp := range []struct{ tt, utc int64 }{{hybridTimestamp, 1700000000123}, {hybridTimestamp, 0}, {0, 0}} {
+		for _, allowInt64 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/%d/%t", timestamp.tt, timestamp.utc, allowInt64), func(t *testing.T) {
+				proxy := &snapshotSummaryRESTProxy{}
+				list := mockey.Mock((*snapshotSummaryRESTProxy).ListSnapshots).Return(&milvuspb.ListSnapshotsResponse{
+					Status:            merr.Success(),
+					Snapshots:         []string{"backup"},
+					SnapshotSummaries: []*milvuspb.SnapshotSummary{{Name: "backup", CreateTs: timestamp.tt, CreateUtcTs: timestamp.utc}},
+				}, nil).Build()
+				defer list.UnPatch()
+				server := initHTTPServerV2(proxy, false)
+				req := httptest.NewRequest(http.MethodPost, versionalV2(SnapshotCategory, ListAction), bytes.NewBufferString(`{"collectionName":"books"}`))
+				req.Header.Set(HTTPHeaderAllowInt64, fmt.Sprint(allowInt64))
+				recorder := httptest.NewRecorder()
+				server.ServeHTTP(recorder, req)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.Zero(t, gjson.Get(recorder.Body.String(), "code").Int())
+				for field, value := range map[string]int64{"createTs": timestamp.tt, "createUtcTs": timestamp.utc} {
+					expected := fmt.Sprint(value)
+					if !allowInt64 {
+						expected = fmt.Sprintf("%q", expected)
+					}
+					assert.Equal(t, expected, gjson.Get(recorder.Body.String(), "snapshotSummaries.0."+field).Raw)
+				}
+			})
+		}
+	}
+}
+
+func TestListSnapshotSummariesRESTV2(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+	for _, mode := range []string{"metadata", "legacy", "empty", "error"} {
+		for _, allowInt64 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", mode, allowInt64), func(t *testing.T) {
+				proxy := &snapshotSummaryRESTProxy{}
+				patch := mockey.Mock((*snapshotSummaryRESTProxy).ListSnapshots).To(func(_ *snapshotSummaryRESTProxy, _ context.Context, req *milvuspb.ListSnapshotsRequest) (*milvuspb.ListSnapshotsResponse, error) {
+					require.Equal(t, "archive", req.GetDbName())
+					require.Equal(t, "books", req.GetCollectionName())
+					if mode == "error" {
+						return &milvuspb.ListSnapshotsResponse{Status: merr.Status(merr.ErrServiceNotReady)}, nil
+					}
+					result := &milvuspb.ListSnapshotsResponse{Status: merr.Success()}
+					if mode != "empty" {
+						result.Snapshots = []string{"backup"}
+					}
+					if mode == "metadata" {
+						result.SnapshotSummaries = []*milvuspb.SnapshotSummary{{Name: "backup", CreateTs: 9007199254740993, Description: "daily"}}
+					}
+					return result, nil
+				}).Build()
+				defer patch.UnPatch()
+				server := initHTTPServerV2(proxy, false)
+				req := httptest.NewRequest(http.MethodPost, versionalV2(SnapshotCategory, ListAction), bytes.NewBufferString(`{"dbName":"archive","collectionName":"books"}`))
+				req.Header.Set(HTTPHeaderAllowInt64, fmt.Sprint(allowInt64))
+				recorder := httptest.NewRecorder()
+				server.ServeHTTP(recorder, req)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				if mode == "error" {
+					assert.NotZero(t, gjson.Get(recorder.Body.String(), "code").Int())
+					return
+				}
+				assert.Zero(t, gjson.Get(recorder.Body.String(), "code").Int())
+				if mode == "metadata" {
+					assert.Equal(t, "backup", gjson.Get(recorder.Body.String(), "data.0").String())
+					assert.Equal(t, "backup", gjson.Get(recorder.Body.String(), "snapshotSummaries.0.name").String())
+					assert.Equal(t, "daily", gjson.Get(recorder.Body.String(), "snapshotSummaries.0.description").String())
+					expected := `"9007199254740993"`
+					if allowInt64 {
+						expected = "9007199254740993"
+					}
+					assert.Equal(t, expected, gjson.Get(recorder.Body.String(), "snapshotSummaries.0.createTs").Raw)
+				} else {
+					assert.Equal(t, "[]", gjson.Get(recorder.Body.String(), "snapshotSummaries").Raw)
+					if mode == "legacy" {
+						assert.Equal(t, "backup", gjson.Get(recorder.Body.String(), "data.0").String())
+					}
+				}
+			})
+		}
+	}
+}
+
+func (s *AddCollectionFieldSuite) TestAddCollectionStructSubField() {
+	s.Run("scalar", func() {
+		s.mp.EXPECT().AlterCollectionSchema(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterCollectionSchemaRequest) bool {
+			infos := req.GetAction().GetAddRequest().GetFieldInfos()
+			if len(infos) != 1 {
+				return false
+			}
+			field := infos[0].GetFieldSchema()
+			return field.GetName() == "clips[lang]" &&
+				field.GetDataType() == schemapb.DataType_Array &&
+				field.GetElementType() == schemapb.DataType_VarChar &&
+				field.GetElementNullable() &&
+				field.GetTypeSchema() == nil &&
+				kvPairsToMap(field.GetTypeParams())[common.MaxLengthKey] == "16"
+		})).Return(&milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Success()}, nil).Once()
+		validateRequestBodyTestCases(s.T(), s.testEngine, []requestBodyTestCase{{
+			path: versionalV2(CollectionFieldCategory, AddAction),
+			requestBody: []byte(`{"collectionName": "book", "schema": {"fieldName": "clips[lang]", "dataType": "Array",
+				"elementDataType": "VarChar", "elementNullable": true, "elementTypeParams": {"max_length": 16}}}`),
+		}}, false)
+	})
+
+	s.Run("vector", func() {
+		s.mp.EXPECT().AlterCollectionSchema(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterCollectionSchemaRequest) bool {
+			info := req.GetAction().GetAddRequest().GetFieldInfos()[0]
+			return info.GetFieldSchema().GetName() == "clips[emb2]" &&
+				info.GetFieldSchema().GetDataType() == schemapb.DataType_ArrayOfVector &&
+				info.GetFieldSchema().GetElementNullable()
+		})).Return(&milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Success()}, nil).Once()
+		validateRequestBodyTestCases(s.T(), s.testEngine, []requestBodyTestCase{{
+			path: versionalV2(CollectionFieldCategory, AddAction),
+			requestBody: []byte(`{"collectionName": "book", "schema": {"fieldName": "clips[emb2]", "dataType": "ArrayOfVector",
+				"elementDataType": "FloatVector", "elementNullable": true, "elementTypeParams": {"dim": 4}}}`),
+		}}, false)
+	})
+
+	s.Run("nested_array", func() {
+		s.mp.EXPECT().AlterCollectionSchema(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterCollectionSchemaRequest) bool {
+			info := req.GetAction().GetAddRequest().GetFieldInfos()[0]
+			field := info.GetFieldSchema()
+			root := field.GetTypeSchema()
+			inner := root.GetArrayElement()
+			leaf := inner.GetArrayElement()
+			// The root capacity is left to the server, which takes the
+			// struct's; the inner array's nullable follows elementNullable.
+			return field.GetName() == "clips[tags]" &&
+				field.GetElementType() == schemapb.DataType_Array &&
+				field.GetElementNullable() &&
+				kvPairsToMap(root.GetTypeParams())[common.MaxCapacityKey] == "" &&
+				inner.GetNullable() &&
+				kvPairsToMap(inner.GetTypeParams())[common.MaxCapacityKey] == "4" &&
+				leaf.GetLeafType() == schemapb.DataType_VarChar &&
+				leaf.GetNullable() &&
+				kvPairsToMap(leaf.GetTypeParams())[common.MaxLengthKey] == "8"
+		})).Return(&milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Success()}, nil).Once()
+		validateRequestBodyTestCases(s.T(), s.testEngine, []requestBodyTestCase{{
+			path: versionalV2(CollectionFieldCategory, AddAction),
+			requestBody: []byte(`{"collectionName": "book", "schema": {"fieldName": "clips[tags]", "dataType": "Array",
+				"elementDataType": "Array", "elementNullable": true,
+				"typeSchema": {"arrayElement": {"typeParams": {"max_capacity": 4},
+					"arrayElement": {"leafType": "VarChar", "nullable": true, "typeParams": {"max_length": 8}}}}}}`),
+		}}, false)
+	})
+
+	// The server parses and validates the name, so a malformed one is
+	// forwarded as is and its error is returned.
+	s.Run("name validated by server", func() {
+		s.mp.EXPECT().AlterCollectionSchema(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterCollectionSchemaRequest) bool {
+			return req.GetAction().GetAddRequest().GetFieldInfos()[0].GetFieldSchema().GetName() == "clips[a][b]"
+		})).Return(&milvuspb.AlterCollectionSchemaResponse{
+			AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("nested struct is not supported")),
+		}, nil).Once()
+		requestBody := []byte(`{"collectionName": "book", "schema": {"fieldName": "clips[a][b]", "dataType": "Array",
+			"elementDataType": "Int64", "elementNullable": true}}`)
+		req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionFieldCategory, AddAction), bytes.NewReader(requestBody))
+		w := httptest.NewRecorder()
+		s.testEngine.ServeHTTP(w, req)
+		s.Equal(http.StatusOK, w.Code)
+		returnBody := &ReturnErrMsg{}
+		s.NoError(json.Unmarshal(w.Body.Bytes(), returnBody))
+		s.Equal(merr.Code(merr.ErrParameterInvalid), returnBody.Code)
+		s.Contains(returnBody.Message, "nested struct is not supported")
+	})
+
+	s.Run("nested_inner_nullable_conflict", func() {
+		requestBody := []byte(`{"collectionName": "book", "schema": {"fieldName": "clips[tags]", "dataType": "Array",
+			"elementDataType": "Array", "elementNullable": false,
+			"typeSchema": {"arrayElement": {"nullable": true, "arrayElement": {"leafType": "Int64"}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionFieldCategory, AddAction), bytes.NewReader(requestBody))
+		w := httptest.NewRecorder()
+		s.testEngine.ServeHTTP(w, req)
+		returnBody := &ReturnErrMsg{}
+		s.NoError(json.Unmarshal(w.Body.Bytes(), returnBody))
+		s.Equal(merr.Code(merr.ErrParameterInvalid), returnBody.Code)
+		s.Contains(returnBody.Message, "must match elementNullable")
+	})
+}
+
+func (s *AddCollectionFieldSuite) TestDropCollectionStructSubField() {
+	s.mp.EXPECT().AlterCollectionSchema(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterCollectionSchemaRequest) bool {
+		return req.GetAction().GetDropRequest().GetFieldName() == "clips[lang]"
+	})).Return(&milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Success()}, nil).Once()
+	validateRequestBodyTestCases(s.T(), s.testEngine, []requestBodyTestCase{{
+		path:        versionalV2(CollectionFieldCategory, DropAction),
+		requestBody: []byte(`{"collectionName":"book","fieldName":"clips[lang]"}`),
+	}}, false)
+}
+
+func (s *AddCollectionFieldSuite) TestAddCollectionStructFieldElementNullable() {
+	s.mp.EXPECT().AddCollectionStructField(mock.Anything, mock.MatchedBy(func(req *milvuspb.AddCollectionStructFieldRequest) bool {
+		fields := req.GetStructArrayFieldSchema().GetFields()
+		if len(fields) != 2 {
+			return false
+		}
+		tags := fields[1]
+		root := tags.GetTypeSchema()
+		return fields[0].GetElementNullable() &&
+			tags.GetElementType() == schemapb.DataType_Array &&
+			kvPairsToMap(root.GetTypeParams())[common.MaxCapacityKey] == "16" &&
+			kvPairsToMap(tags.GetTypeParams())[common.MaxCapacityKey] == "" &&
+			!root.GetArrayElement().GetNullable() &&
+			root.GetArrayElement().GetArrayElement().GetLeafType() == schemapb.DataType_Int64
+	})).Return(merr.Success(), nil).Once()
+
+	requestBody := []byte(`{"collectionName": "book", "schema": {
+		"fieldName": "clips",
+		"dataType": "ArrayOfStruct",
+		"typeParams": {"max_capacity": 16},
+		"fields": [
+			{"fieldName": "lang", "dataType": "Array", "elementDataType": "VarChar", "elementNullable": true, "elementTypeParams": {"max_length": 8}},
+			{"fieldName": "tags", "dataType": "Array", "elementDataType": "Array",
+			 "typeSchema": {"arrayElement": {"typeParams": {"max_capacity": 4}, "arrayElement": {"leafType": "Int64"}}}}
+		]
+	}}`)
+	req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionStructFieldCategory, AddAction), bytes.NewReader(requestBody))
+	w := httptest.NewRecorder()
+	s.testEngine.ServeHTTP(w, req)
+	returnBody := &ReturnErrMsg{}
+	s.NoError(json.Unmarshal(w.Body.Bytes(), returnBody))
+	s.Equal(int32(0), returnBody.Code, returnBody.Message)
+}
+
+// TestElementLevelOffsetsInResults: an element-level search gives each hit the
+// matched element's "offset"; an element-level query keeps one row per entity
+// and gives it the list of matched offsets. Results without element indices
+// keep their shape.
+func TestElementLevelOffsetsInResults(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8}}}}
+	searchResults := func(elementIndices *schemapb.LongArray) *milvuspb.SearchResults {
+		return &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+			NumQueries:     1,
+			TopK:           2,
+			Topks:          []int64{2},
+			Ids:            ids,
+			Scores:         []float32{0.9, 0.8},
+			ElementIndices: elementIndices,
+		}}
+	}
+	mp.EXPECT().Search(mock.Anything, mock.Anything).Return(searchResults(&schemapb.LongArray{Data: []int64{3, 0}}), nil).Once()
+	mp.EXPECT().Search(mock.Anything, mock.Anything).Return(searchResults(nil), nil).Once()
+	mp.EXPECT().Search(mock.Anything, mock.Anything).Return(searchResults(&schemapb.LongArray{Data: []int64{3}}), nil).Once()
+	mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(searchResults(&schemapb.LongArray{Data: []int64{1, 2}}), nil).Once()
+	queryResults := func(elementIndices []*milvuspb.ElementIndices) *milvuspb.QueryResults {
+		return &milvuspb.QueryResults{
+			Status:       commonSuccessStatus,
+			OutputFields: []string{FieldBookID},
+			FieldsData: []*schemapb.FieldData{{
+				Type:      schemapb.DataType_Int64,
+				FieldName: FieldBookID,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{7, 8}}},
+				}},
+			}},
+			ElementIndices: elementIndices,
+		}
+	}
+	mp.EXPECT().Query(mock.Anything, mock.Anything).Return(queryResults([]*milvuspb.ElementIndices{
+		{Indices: &schemapb.LongArray{Data: []int64{0, 2}}},
+		{Indices: &schemapb.LongArray{Data: []int64{1}}},
+	}), nil).Once()
+	mp.EXPECT().Query(mock.Anything, mock.Anything).Return(queryResults(nil), nil).Once()
+	mp.EXPECT().Query(mock.Anything, mock.Anything).Return(queryResults([]*milvuspb.ElementIndices{
+		{Indices: &schemapb.LongArray{Data: []int64{0}}},
+	}), nil).Once()
+	testEngine := initHTTPServerV2(mp, false)
+
+	send := func(action, body string) map[string]interface{} {
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+		resp := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+	rowsOf := func(resp map[string]interface{}) []map[string]interface{} {
+		require.EqualValues(t, 0, resp[HTTPReturnCode], resp[HTTPReturnMessage])
+		data := resp[HTTPReturnData].([]interface{})
+		rows := make([]map[string]interface{}, 0, len(data))
+		for _, row := range data {
+			rows = append(rows, row.(map[string]interface{}))
+		}
+		return rows
+	}
+	searchBody := `{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 2}`
+
+	rows := rowsOf(send(SearchAction, searchBody))
+	require.Len(t, rows, 2)
+	assert.EqualValues(t, 3, rows[0][HTTPReturnOffset])
+	assert.EqualValues(t, 0, rows[1][HTTPReturnOffset])
+
+	rows = rowsOf(send(SearchAction, searchBody))
+	require.Len(t, rows, 2)
+	assert.NotContains(t, rows[0], HTTPReturnOffset)
+
+	resp := send(SearchAction, searchBody)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+
+	rows = rowsOf(send(AdvancedSearchAction, `{"collectionName": "book", "search": [{"data": [[0.1, 0.2]], "annsField": "book_intro", "limit": 2}], "rerank": {"strategy": "rrf", "params": {}}, "limit": 2}`))
+	require.Len(t, rows, 2)
+	assert.EqualValues(t, 1, rows[0][HTTPReturnOffset])
+	assert.EqualValues(t, 2, rows[1][HTTPReturnOffset])
+
+	queryBody := `{"collectionName": "book", "filter": "element_filter(clips, $[lang] == \"en\")", "outputFields": ["book_id"]}`
+	rows = rowsOf(send(QueryAction, queryBody))
+	require.Len(t, rows, 2)
+	assert.Equal(t, []interface{}{float64(0), float64(2)}, rows[0][HTTPReturnOffset])
+	assert.Equal(t, []interface{}{float64(1)}, rows[1][HTTPReturnOffset])
+
+	rows = rowsOf(send(QueryAction, queryBody))
+	require.Len(t, rows, 2)
+	assert.NotContains(t, rows[0], HTTPReturnOffset)
+
+	resp = send(QueryAction, queryBody)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+}
+
+// TestStructResultShapeErrorResponse: a query or search result whose struct
+// sub-fields disagree on the row count is a server fault. The handler answers
+// with the generic result-parse code and names only the output field; the
+// internal detail stays in the server log.
+func TestStructResultShapeErrorResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         buildElementNullableStructTestSchema(false),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+	mp.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+		Status:       commonSuccessStatus,
+		OutputFields: []string{"clips"},
+		FieldsData:   []*schemapb.FieldData{twoRowStructOutput(t, "clips[score]")},
+	}, nil).Once()
+	mp.EXPECT().Search(mock.Anything, mock.Anything).Return(&milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+		NumQueries:   1,
+		TopK:         2,
+		Topks:        []int64{2},
+		Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8}}}},
+		Scores:       []float32{0.9, 0.8},
+		OutputFields: []string{"clips"},
+		FieldsData:   []*schemapb.FieldData{twoRowStructOutput(t, "clips[score]")},
+	}}, nil).Once()
+	testEngine := initHTTPServerV2(mp, false)
+
+	send := func(action, body string) map[string]interface{} {
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+		resp := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+	wantMessage := merr.ErrInvalidSearchResult.Error() + ", error: failed to serialize output field clips"
+
+	resp := send(QueryAction, `{"collectionName": "book", "filter": "id > 0", "outputFields": ["clips"]}`)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
+	assert.NotContains(t, resp, HTTPReturnData)
+
+	resp = send(SearchAction, `{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "vec", "limit": 2, "outputFields": ["clips"]}`)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
+	assert.NotContains(t, resp, HTTPReturnData)
+}
+
+// TestTopLevelResultShapeErrorResponse: a top-level result column whose shape
+// breaks the server's own contract gets the same answer as a struct one: HTTP
+// 200, the generic result-parse code, and a message naming only the output field.
+func TestTopLevelResultShapeErrorResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	shapeErrors := topLevelShapeErrorFields()
+	mp := mocks.NewMockProxy(t)
+	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         buildElementNullableStructTestSchema(false),
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil)
+	mp.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+		Status:       commonSuccessStatus,
+		OutputFields: []string{"vec"},
+		FieldsData:   shapeErrors["invalid float vector dimension 0 for field vec"](),
+	}, nil).Once()
+	mp.EXPECT().Search(mock.Anything, mock.Anything).Return(&milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+		NumQueries:   1,
+		TopK:         2,
+		Topks:        []int64{2},
+		Ids:          &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8}}}},
+		Scores:       []float32{0.9, 0.8},
+		OutputFields: []string{"vec"},
+		FieldsData:   shapeErrors["field vec has 2 valid rows, but data length is 1"](),
+	}}, nil).Once()
+	testEngine := initHTTPServerV2(mp, false)
+
+	send := func(action, body string) map[string]interface{} {
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), strings.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+		resp := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+	wantMessage := merr.ErrInvalidSearchResult.Error() + ", error: failed to serialize output field vec"
+
+	resp := send(QueryAction, `{"collectionName": "book", "filter": "id > 0", "outputFields": ["vec"]}`)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
+	assert.NotContains(t, resp, HTTPReturnData)
+
+	resp = send(SearchAction, `{"collectionName": "book", "data": [[0.1, 0.2]], "annsField": "vec", "limit": 2, "outputFields": ["vec"]}`)
+	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
+	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
+	assert.NotContains(t, resp, HTTPReturnData)
+}
+
+func TestInsertRejectsWriteCondition(t *testing.T) {
+	mp := &mockProxyComponent{}
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, InsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, merr.Code(merr.ErrParameterInvalid), resp.Code)
+	assert.Contains(t, resp.Message, "writeCondition is only supported for upsert")
+}
+
+func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	mp := &mockProxyComponent{}
+	describePatch := mockey.Mock((*mockProxyComponent).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         schema,
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Build()
+	defer describePatch.UnPatch()
+	upsertPatch := mockey.Mock((*mockProxyComponent).Upsert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		require.True(t, req.GetPartialUpdate())
+		require.NotNil(t, req.GetWriteCondition())
+		assert.Equal(t, "version", req.GetWriteCondition().GetField())
+		assert.Equal(t, milvuspb.WriteCondition_GT, req.GetWriteCondition().GetOp())
+		return &milvuspb.MutationResult{
+			Status:    commonSuccessStatus,
+			UpsertCnt: 0,
+			IDs: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{}}},
+			},
+		}, nil
+	}).Build()
+	defer upsertPatch.UnPatch()
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, UpsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.EqualValues(t, merr.Code(nil), resp[HTTPReturnCode])
+	data, ok := resp[HTTPReturnData].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 0, data["upsertCount"])
+	assert.Equal(t, []interface{}{}, data["upsertIds"])
+	assert.Equal(t, []interface{}{}, data["succIndex"])
 }

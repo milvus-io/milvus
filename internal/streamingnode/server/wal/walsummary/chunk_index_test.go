@@ -20,12 +20,13 @@ import (
 func countChunkReads(t *testing.T) *atomic.Int64 {
 	t.Helper()
 	calls := &atomic.Int64{}
-	var original func(*storage.LocalChunkManager, context.Context, string) ([]byte, error)
-	patch := mockey.Mock((*storage.LocalChunkManager).Read).Origin(&original).To(func(cm *storage.LocalChunkManager, ctx context.Context, key string) ([]byte, error) {
+	// LocalChunkManager.Read delegates directly to ReadFile. Avoid Origin's
+	// shared function variable when independent chunks are read concurrently.
+	patch := mockey.Mock((*storage.LocalChunkManager).Read).To(func(_ *storage.LocalChunkManager, _ context.Context, key string) ([]byte, error) {
 		if strings.Contains(key, "/chunks/") {
 			calls.Add(1)
 		}
-		return original(cm, ctx, key)
+		return storage.ReadFile(key)
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	return calls
@@ -161,8 +162,8 @@ func TestChunkCacheRetirementDuringLoad(t *testing.T) {
 	var original func(*Store, context.Context, *streamingpb.PChannelSummaryChunkIndexEntry, *chunkValidation) (*chunkPayload, error)
 	patch := mockey.Mock((*Store).readChunkPayload).Origin(&original).To(func(s *Store, ctx context.Context, index *streamingpb.PChannelSummaryChunkIndexEntry, verified *chunkValidation) (*chunkPayload, error) {
 		copied := proto.Clone(index).(*streamingpb.PChannelSummaryChunkIndexEntry)
-		m.AdvanceGCTimeTick("a", 10)
-		m.cfg.RetentionMaxBytes = 1
+		m.SetDataViewRetention("a", 10)
+		m.cfg.MaxRetentionBytes = 0
 		require.NoError(t, m.GCOnce(ctx))
 		require.Empty(t, m.chunkIndex.chunks)
 		return original(s, ctx, copied, verified)
@@ -172,7 +173,8 @@ func TestChunkCacheRetirementDuringLoad(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batch.Entries, 1)
 	require.True(t, leaf.retired)
-	require.Nil(t, leaf.payload, "a retiring load must not repopulate cache")
+	m.chunkIndex.cache.retain(leaf, &chunkPayload{bytes: []byte{1}})
+	require.Nil(t, leaf.payload, "a retiring load or ordered recovery promotion must not repopulate cache")
 	require.Nil(t, leaf.verified, "a retiring load must not publish validation")
 	require.Zero(t, m.chunkIndex.cache.bytes)
 	batch, err = m.ReadTransform(ctx, "a", 0, 10, ReadLimits{})
@@ -236,8 +238,8 @@ func TestChunkCacheOutOfOrderWritesAndRetirement(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batch.Entries, 2)
 	require.Zero(t, calls.Load(), "both upload completions seed cache")
-	m.AdvanceGCTimeTick("a", 20)
-	m.cfg.RetentionMaxBytes = 1
+	m.SetDataViewRetention("a", 20)
+	m.cfg.MaxRetentionBytes = 0
 	require.NoError(t, m.GCOnce(ctx))
 	require.Empty(t, m.chunkIndex.chunks)
 	require.Zero(t, m.chunkIndex.cache.bytes)
@@ -330,7 +332,7 @@ func TestChunkCacheRetainsValidationWithoutPayload(t *testing.T) {
 			require.Equal(t, first.bytes, second.bytes)
 			require.Same(t, verified, leaf.verified)
 			require.Equal(t, int64(2), reads.Load(), "verification reuse must add no object reads")
-			m.chunkIndex.remove(leaf.GetGeneration())
+			m.chunkIndex.removePrefix(1)
 			require.Nil(t, leaf.verified)
 			require.Nil(t, leaf.payload)
 		})

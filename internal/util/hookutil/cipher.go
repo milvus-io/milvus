@@ -48,8 +48,20 @@ var (
 	errCipherPluginMissing = errors.New("cipher plugin is missing")
 )
 
+// BackupInterface backs up an encryption zone into a portable backup artifact.
 type BackupInterface interface {
 	Backup(ezID int64) (string, error)
+}
+
+// ImportEZResolver resolves a backup artifact with its source credentials on
+// each call and returns the original EZ ID and raw keyset for that artifact.
+// Transient or throttling errors (for example AWS ThrottlingException, HTTP
+// 408/429/5xx, or network timeouts) must implement Temporary() bool returning
+// true, wrap or return context.DeadlineExceeded, or carry a retryable merr code.
+// DataCoord treats plugin errors without this retryability contract as permanent
+// and fails the import immediately.
+type ImportEZResolver interface {
+	ResolveImportEZ(artifact string) (int64, []byte, error)
 }
 
 // GetCipher returns singleton hook.Cipher instance.
@@ -304,38 +316,67 @@ func RemoveEZByDBProperties(dbProperties []*commonpb.KeyValuePair) error {
 	return RemoveEZ(ezID)
 }
 
-// GetStoragePluginContext returns the local plugin context for RPC from datacoord to datanode
-func GetStoragePluginContext(collProps []*commonpb.KeyValuePair, collectionID int64) []*commonpb.KeyValuePair {
-	if ez := GetEzByCollProperties(collProps, collectionID); ez != nil {
-		pluginContext, err := GetPluginContext(ez.EzID, ez.CollectionID)
-		if err != nil {
-			mlog.Error(context.TODO(), "failed to get plugin context", mlog.Err(err))
-			return nil
-		}
-		return pluginContext
+// GetStoragePluginContext returns the local plugin context for RPC from datacoord to datanode.
+// An encrypted target must not fall back to a plaintext writer when its key is unavailable.
+func GetStoragePluginContext(collProps []*commonpb.KeyValuePair, collectionID int64) ([]*commonpb.KeyValuePair, error) {
+	ezID, hasTarget, err := parseTargetEzID(collProps)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if hasTarget {
+		return GetPluginContext(ezID, collectionID)
+	}
+	return nil, nil
 }
 
-// Non nill return
-func GetReadStoragePluginContext(importEzk string) []*commonpb.KeyValuePair {
-	readContext, err := ImportEZ(importEzk)
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to import ezk", mlog.Err(err))
-		return []*commonpb.KeyValuePair{}
+// GetImportStoragePluginContext resolves the ordered [source, target] plugin contexts
+// for an import or preimport dispatch.
+func GetImportStoragePluginContext(artifact string, collProps []*commonpb.KeyValuePair, collectionID int64) ([]*commonpb.KeyValuePair, error) {
+	var result []*commonpb.KeyValuePair
+	if artifact != "" {
+		sourceCtx, err := ResolveImportEZ(artifact)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, sourceCtx...)
 	}
-	return readContext
+	targetCtx, err := GetStoragePluginContext(collProps, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, targetCtx...)
+	return result, nil
+}
+
+// GetCollectionPluginContext resolves the collection's required storage context.
+// Only a collection without an EZ may use a nil context.
+func GetCollectionPluginContext(collProps []*commonpb.KeyValuePair, collectionID int64) (*indexcgopb.StoragePluginContext, error) {
+	ezID, hasTarget, err := parseTargetEzID(collProps)
+	if err != nil {
+		return nil, err
+	}
+	if !hasTarget {
+		return nil, nil
+	}
+	key, err := requiredEZKey(ezID, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	return &indexcgopb.StoragePluginContext{
+		EncryptionZoneId: ezID,
+		CollectionId:     collectionID,
+		EncryptionKey:    base64.StdEncoding.EncodeToString(key),
+	}, nil
 }
 
 // RegisterEZsFromPluginContext registers all EZ contexts from plugin context.
 // This processes ALL CipherConfigUnsafeEZK entries (for both read and write contexts).
 func RegisterEZsFromPluginContext(context []*commonpb.KeyValuePair) error {
-	if !IsClusterEncryptionEnabled() {
-		return nil
-	}
-
 	for _, value := range context {
 		if value.GetKey() == CipherConfigUnsafeEZK {
+			if GetCipher() == nil {
+				return merr.WrapErrServiceUnavailableErr(errCipherPluginMissing, "cannot register task encryption context without a cipher plugin")
+			}
 			ezID, encryptionKey, err := decodeEZContext(value.GetValue())
 			if err != nil {
 				return err
@@ -351,10 +392,6 @@ func RegisterEZsFromPluginContext(context []*commonpb.KeyValuePair) error {
 // GetCPluginContext gets C++ plugin context from the first CipherConfigUnsafeEZK entry.
 // Used for creating indexcgopb.StoragePluginContext for C++ segcore.
 func GetCPluginContext(context []*commonpb.KeyValuePair, collectionID int64) (*indexcgopb.StoragePluginContext, error) {
-	if !IsClusterEncryptionEnabled() {
-		return nil, nil
-	}
-
 	for _, value := range context {
 		if value.GetKey() == CipherConfigUnsafeEZK {
 			ezID, encryptionKey, err := decodeEZContext(value.GetValue())
@@ -371,21 +408,6 @@ func GetCPluginContext(context []*commonpb.KeyValuePair, collectionID int64) (*i
 	}
 
 	return nil, nil
-}
-
-func GetCPluginContextByEzID(ezID int64) (*indexcgopb.StoragePluginContext, error) {
-	if !IsClusterEncryptionEnabled() {
-		return nil, nil
-	}
-	key := GetCipher().GetUnsafeKey(ezID, 0)
-	if len(key) == 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("cannot get ez key for ezID=%d", ezID)
-	}
-	return &indexcgopb.StoragePluginContext{
-		EncryptionZoneId: ezID,
-		EncryptionKey:    base64.StdEncoding.EncodeToString(key),
-		CollectionId:     0,
-	}, nil
 }
 
 func BackupEZKFromDBProperties(dbProperties []*commonpb.KeyValuePair) (string, error) {
@@ -405,6 +427,15 @@ func BackupEZKFromDBProperties(dbProperties []*commonpb.KeyValuePair) (string, e
 func InitTestCipher() {
 	InitOnceCipher()
 	storeCipher(testCipher{})
+}
+
+// SetTestCipher swaps the singleton cipher for tests and returns a cleanup restoring the previous value.
+func SetTestCipher(c hook.Cipher) func() {
+	previous := GetCipher()
+	storeCipher(c)
+	return func() {
+		storeCipher(previous)
+	}
 }
 
 // cipherContainer is Container to wrap hook.Cipher interface
@@ -429,14 +460,10 @@ func initCipher() error {
 	// loaded by the core from cipherPlugin.soPathCpp, so that path stays the
 	// deployment's declaration that encryption is on. A compiled-in cipher
 	// with no soPathCpp is left idle, exactly as no plug-in would be loaded.
-	// Configuring soPathGo beside a compiled-in cipher is refused: both would
-	// answer for the same keys, and picking silently would make which one
-	// wins depend on start-up order rather than on the deployment.
+	// The compiled-in cipher is used and cipherPlugin.soPathGo is ignored.
 	if compiled := ext.InstalledCipher(); compiled != nil {
 		if pathGo != "" {
-			return merr.WrapErrServiceInternalMsg(
-				"hookutil: cipherPlugin.soPathGo is set to %q and a cipher is also compiled in; "+
-					"both answer for the encryption keys, and only one can", pathGo)
+			mlog.Warn(context.TODO(), "cipherPlugin.soPathGo is ignored, a cipher is compiled into this binary")
 		}
 		if pathCpp == "" {
 			mlog.Info(context.TODO(), "empty cipherPlugin.soPathCpp, encryption is off and the compiled-in cipher stays idle")

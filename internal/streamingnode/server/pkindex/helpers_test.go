@@ -73,7 +73,7 @@ func (s *countingStore) DownloadFile(ctx context.Context, key, path string) erro
 // syncScheduler runs a task inside Submit.
 type syncScheduler struct{}
 
-func (syncScheduler) Submit(t nodescheduler.Task) nodescheduler.TaskHandle {
+func (syncScheduler) Submit(t nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
 	_ = t.Execute(context.Background())
 	done := make(chan struct{})
 	close(done)
@@ -83,7 +83,7 @@ func (syncScheduler) Submit(t nodescheduler.Task) nodescheduler.TaskHandle {
 // asyncScheduler runs every task in its own goroutine.
 type asyncScheduler struct{}
 
-func (asyncScheduler) Submit(t nodescheduler.Task) nodescheduler.TaskHandle {
+func (asyncScheduler) Submit(t nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -95,7 +95,7 @@ func (asyncScheduler) Submit(t nodescheduler.Task) nodescheduler.TaskHandle {
 // droppingScheduler finishes every task without running it, like a closed scheduler.
 type droppingScheduler struct{}
 
-func (droppingScheduler) Submit(t nodescheduler.Task) nodescheduler.TaskHandle {
+func (droppingScheduler) Submit(t nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
 	done := make(chan struct{})
 	close(done)
 	return chanHandle{done: done}

@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,8 +65,10 @@
 #include "glog/logging.h"
 #include "index/Meta.h"
 #include "log/Log.h"
+#include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "monitor/scope_metric.h"
+#include "monitor/QueryMetrics.h"
 #include "nlohmann/json.hpp"
 #include "opentelemetry/trace/span.h"
 #include "pb/schema.pb.h"
@@ -120,11 +123,12 @@ CreateSegment(milvus::segcore::Collection* col,
               SegmentType seg_type,
               int64_t segment_id,
               bool is_sorted_by_pk) {
+    auto schema = col->get_schema();
     std::unique_ptr<milvus::segcore::SegmentInterface> segment;
     switch (seg_type) {
         case Growing: {
             auto seg = milvus::segcore::CreateGrowingSegment(
-                col->get_schema(),
+                schema,
                 col->get_index_meta(),
                 segment_id,
                 milvus::segcore::SegcoreConfig::default_config());
@@ -132,14 +136,16 @@ CreateSegment(milvus::segcore::Collection* col,
             break;
         }
         case Sealed:
-        case Indexing:
-            segment = milvus::segcore::CreateSealedSegment(
-                col->get_schema(),
-                col->get_index_meta(),
-                segment_id,
-                milvus::segcore::SegcoreConfig::default_config(),
-                is_sorted_by_pk);
-            break;
+        case Indexing: {
+            auto scope = milvus::segcore::LoadScope::FromLegacySchema(*schema);
+            segment =
+                std::make_unique<milvus::segcore::ChunkedSegmentSealedImpl>(
+                    col->GetSealedFieldLayout(scope),
+                    col->get_index_meta(),
+                    milvus::segcore::SegcoreConfig::default_config(),
+                    segment_id,
+                    is_sorted_by_pk);
+        } break;
 
         default:
             ThrowInfo(
@@ -195,6 +201,82 @@ NewSegmentWithLoadInfo(CCollection collection,
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+static std::shared_ptr<milvus_storage::api::ColumnGroups>
+ImportLoadColumnGroups(const void* manifest) {
+    if (manifest == nullptr) {
+        return nullptr;
+    }
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto status = milvus_storage::column_groups_import(
+        &static_cast<const LoonManifest*>(manifest)->column_groups,
+        groups.get());
+    if (!status.ok()) {
+        const auto error = milvus_storage::ToSegcoreError(status);
+        ThrowInfo(error.get_error_code(),
+                  "Failed to import segment load column groups: {}",
+                  error.what());
+    }
+    return groups;
+}
+
+CStatus
+NewSealedSegmentWithCollection(CCollection collection,
+                               int64_t segment_id,
+                               CSegmentInterface* output,
+                               bool sorted,
+                               const uint8_t* load_blob,
+                               int64_t load_length,
+                               const int64_t* load_fields,
+                               int64_t field_count) {
+    return NewSealedSegmentWithManifest(collection,
+                                        segment_id,
+                                        output,
+                                        sorted,
+                                        load_blob,
+                                        load_length,
+                                        load_fields,
+                                        field_count,
+                                        nullptr);
+}
+
+CStatus
+NewSealedSegmentWithManifest(CCollection collection,
+                             int64_t segment_id,
+                             CSegmentInterface* output,
+                             bool sorted,
+                             const uint8_t* load_blob,
+                             int64_t load_length,
+                             const int64_t* load_fields,
+                             int64_t field_count,
+                             const void* manifest) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto* col = static_cast<milvus::segcore::Collection*>(collection);
+        auto schema = col->get_schema();
+        std::vector<int64_t> fields;
+        if (field_count > 0) {
+            fields.assign(load_fields, load_fields + field_count);
+        }
+        milvus::proto::segcore::SegmentLoadInfo info;
+        AssertInfo(info.ParseFromArray(load_blob, load_length),
+                   "unmarshal load info failed");
+        std::vector<int64_t> hints(info.field_hints().begin(),
+                                   info.field_hints().end());
+        auto segment =
+            std::make_unique<milvus::segcore::ChunkedSegmentSealedImpl>(
+                col->GetSealedFieldLayout(
+                    milvus::segcore::LoadScope(fields, hints)),
+                col->get_index_meta(),
+                milvus::segcore::SegcoreConfig::default_config(),
+                segment_id,
+                sorted);
+        segment->SetLoadInfo(std::move(info), ImportLoadColumnGroups(manifest));
+        *output = segment.release();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 milvus::SchemaPtr
 ParseReopenSchema(const void* schema_blob,
                   const int64_t schema_length,
@@ -219,6 +301,93 @@ ParseFlushSchema(const void* schema_blob, const int64_t schema_length) {
     auto suc = collection_schema.ParseFromArray(schema_blob, schema_length);
     AssertInfo(suc, "parse flush schema proto failed");
     return milvus::Schema::ParseFrom(collection_schema);
+}
+
+CFuture*
+AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
+                                       CSegmentInterface c_segment,
+                                       CCollection c_collection,
+                                       const uint8_t* load_blob,
+                                       int64_t load_length,
+                                       const int64_t* load_fields,
+                                       int64_t load_field_count) {
+    return AsyncReopenSealedSegmentWithManifest(trace,
+                                                c_segment,
+                                                c_collection,
+                                                load_blob,
+                                                load_length,
+                                                load_fields,
+                                                load_field_count,
+                                                nullptr);
+}
+
+CFuture*
+AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
+                                     CSegmentInterface c_segment,
+                                     CCollection c_collection,
+                                     const uint8_t* load_blob,
+                                     int64_t load_length,
+                                     const int64_t* load_fields,
+                                     int64_t load_field_count,
+                                     const void* manifest) {
+    try {
+        auto* collection =
+            static_cast<milvus::segcore::Collection*>(c_collection);
+        std::vector<int64_t> fields;
+        if (load_field_count > 0) {
+            fields.assign(load_fields, load_fields + load_field_count);
+        }
+        milvus::proto::segcore::SegmentLoadInfo info;
+        AssertInfo(info.ParseFromArray(load_blob, load_length),
+                   "unmarshal load info failed");
+        auto* segment =
+            dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+                static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+        AssertInfo(segment != nullptr,
+                   "borrowed schema reopen requires a sealed segment");
+        std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups;
+        if (manifest != nullptr) {
+            column_groups =
+                segment->GetCachedColumnGroupsForManifest(info.manifest_path());
+            if (column_groups == nullptr) {
+                column_groups = ImportLoadColumnGroups(manifest);
+            }
+        }
+        auto layout =
+            collection->GetSealedFieldLayout(milvus::segcore::LoadScope(
+                fields,
+                std::vector<int64_t>(info.field_hints().begin(),
+                                     info.field_hints().end())));
+        // Capture the exact metadata before scheduling. The CCollection handle
+        // may be released once its Go owner has joined this operation; retained
+        // PublishedStates continue owning the layout independently.
+        auto future = milvus::futures::Future<bool>::async(
+            milvus::futures::getLoadCPUExecutor(),
+            milvus::futures::ExecutePriority::NORMAL,
+            [segment,
+             info = std::move(info),
+             layout = std::move(layout),
+             column_groups = std::move(column_groups)](
+                folly::CancellationToken token) -> bool* {
+                milvus::OpContext ctx(token);
+                segment->Reopen(&ctx, info, layout, column_groups);
+                return nullptr;
+            },
+            milvus::futures::PoolType::kLoad);
+        return static_cast<CFuture*>(static_cast<void*>(
+            static_cast<milvus::futures::IFuture*>(future.release())));
+    } catch (...) {
+        auto error = std::current_exception();
+        auto future = milvus::futures::Future<bool>::async(
+            milvus::futures::getLoadCPUExecutor(),
+            milvus::futures::ExecutePriority::NORMAL,
+            [error](folly::CancellationToken) -> bool* {
+                std::rethrow_exception(error);
+            },
+            milvus::futures::PoolType::kLoad);
+        return static_cast<CFuture*>(static_cast<void*>(
+            static_cast<milvus::futures::IFuture*>(future.release())));
+    }
 }
 
 CFuture*
@@ -359,6 +528,40 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
         static_cast<milvus::futures::IFuture*>(future.release())));
 }
 
+CStatus
+AdoptSealedSegmentReadState(CSegmentInterface c_segment,
+                            CSegmentInterface read_segment) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto* segment =
+            dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+                static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+        auto* read = dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+            static_cast<milvus::segcore::SegmentInterface*>(read_segment));
+        AssertInfo(segment != nullptr && read != nullptr,
+                   "read-state adoption requires sealed segments");
+        segment->AdoptReadState(*read);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+PinSealedSegmentReadState(CSegmentInterface c_segment,
+                          CSegmentInterface* read_segment) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto* segment =
+            dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+                static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+        AssertInfo(segment != nullptr,
+                   "read-state pin requires a sealed segment");
+        *read_segment = segment->PinReadState().release();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 void
 DeleteSegment(CSegmentInterface c_segment) {
     SCOPE_CGO_CALL_METRIC();
@@ -418,20 +621,18 @@ CheckExternalFieldsInLoadedManifest(
             continue;
         }
         const auto& field_meta = schema->operator[](field_id);
-        auto column_name = schema->GetPhysicalColumnName(field_id);
         // External output may be served through take(), so "ready" here means
         // the loaded manifest contains the storage column. It intentionally
         // does not require field data or index accessibility.
-        if (!segment->HasColumnInLoadedManifest(column_name)) {
+        if (!segment->HasFieldInLoadedManifest(field_id)) {
             throw milvus::SegcoreError(
                 milvus::FieldNotLoaded,
                 fmt::format(
-                    "external field \"{}\" (storage column \"{}\") is not "
+                    "external field \"{}\" is not "
                     "available in the current loaded external collection "
                     "manifest; run RefreshExternalCollection and reload the "
                     "collection before accessing this field",
-                    field_meta.get_name().get(),
-                    column_name));
+                    field_meta.get_name().get()));
         }
     }
 }
@@ -452,8 +653,10 @@ AcquireSegmentReadLease(milvus::segcore::SegmentInterface* segment,
 }
 
 void
-ValidateSegmentSchemaCompatibility(milvus::segcore::SegmentInterface* segment,
-                                   const milvus::SchemaPtr& plan_schema) {
+ValidateSegmentSchemaCompatibility(
+    milvus::segcore::SegmentInterface* segment,
+    const milvus::SchemaPtr& plan_schema,
+    const std::vector<milvus::FieldId>& access_fields) {
     if (segment->type() == SegmentType::Growing) {
         return;
     }
@@ -464,6 +667,7 @@ ValidateSegmentSchemaCompatibility(milvus::segcore::SegmentInterface* segment,
                "sealed segment {} does not support schema validation",
                segment->get_segment_id());
     sealed->ValidateSchemaCompatibility(plan_schema);
+    sealed->ValidateLogicalFields(access_fields);
 }
 
 //////////////////////////////    public C API wrappers    //////////////////////////////
@@ -510,10 +714,15 @@ AsyncSearch(CTraceContext c_trace,
             auto target_vector_field_id =
                 plan->plan_node_->search_info_.field_id_;
 
+            milvus::monitor::QueryStageTimer prepare_timer(
+                milvus::monitor::QueryStage::SearchPrepare);
             milvus::OpContext op_ctx(cancel_token);
+            op_ctx.runtime_load_priority =
+                milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(segment, plan->schema_);
+            ValidateSegmentSchemaCompatibility(
+                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
@@ -528,6 +737,7 @@ AsyncSearch(CTraceContext c_trace,
                                                 internal_segment,
                                                 plan->access_entries_,
                                                 skipped_manifest_fields);
+            prepare_timer.End();
             std::unique_ptr<milvus::SearchResult> search_result;
             if (!filter_only &&
                 !internal_segment->FieldAccessible(target_vector_field_id)) {
@@ -537,6 +747,8 @@ AsyncSearch(CTraceContext c_trace,
                 search_result->total_data_cnt_ = 0;
                 search_result->segment_ = internal_segment;
             } else {
+                milvus::monitor::QueryStageTimer search_timer(
+                    milvus::monitor::QueryStage::SearchExecute);
                 search_result = segment->Search(plan,
                                                 phg_ptr,
                                                 timestamp,
@@ -578,6 +790,9 @@ DeleteRetrieveResult(CRetrieveResult* retrieve_result) {
 CRetrieveResult*
 CreateLeakedCRetrieveResultFromProto(
     std::unique_ptr<milvus::proto::segcore::RetrieveResults> retrieve_result) {
+    for (auto& field_data : *retrieve_result->mutable_fields_data()) {
+        milvus::SyncFieldDataRowValidData(&field_data);
+    }
     auto size = retrieve_result->ByteSizeLong();
     std::unique_ptr<uint8_t[]> buffer(new uint8_t[size]);
     retrieve_result->SerializePartialToArray(buffer.get(), size);
@@ -617,9 +832,12 @@ AsyncRetrieve(CTraceContext c_trace,
             milvus::tracer::AutoSpan span("SegCoreRetrieve", &trace_ctx, true);
 
             milvus::OpContext op_ctx(cancel_token);
+            op_ctx.runtime_load_priority =
+                milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(segment, plan->schema_);
+            ValidateSegmentSchemaCompatibility(
+                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
@@ -971,9 +1189,10 @@ BuildRetrieveUserColumnBatch(const std::shared_ptr<RetrieveUserColumns>& holder,
         // already has Arrow's value-buffer layout is aliased rather than
         // copied. See FieldDataToArrow's contract: the holder is kept alive by
         // the returned arrays, and its storage must not be mutated after this.
-        ARROW_ASSIGN_OR_RAISE(auto converted,
-                              milvus::segcore::FieldDataToArrow(
-                                  name, field_data, total_rows, false, holder));
+        ARROW_ASSIGN_OR_RAISE(
+            auto converted,
+            milvus::segcore::FieldDataToArrow(
+                name, field_data, total_rows, false, holder, &field_meta));
         auto array = converted.second;
         // Plain arrow::field, NOT MilvusField: no per-field metadata.
         //
@@ -1003,6 +1222,149 @@ BuildRetrieveUserColumnBatch(const std::shared_ptr<RetrieveUserColumns>& holder,
                              JoinFieldIds(holder->field_order),
                              JoinFieldIds(holder->valid_data_fields),
                              total_rows);
+}
+
+// QueryScan transports row-sized state in Arrow. The protobuf header retains
+// only scalar statistics. Fixed-width arrays alias moved protobuf storage;
+// their shared owner survives the future and the C result wrapper.
+struct QueryScanColumns : milvus::segcore::ProtoStorageOwner {
+    std::vector<milvus::DataArray> columns;
+    std::vector<std::string> names;
+};
+
+arrow::Result<std::shared_ptr<arrow::Array>>
+BuildQueryElementIndices(const milvus::proto::segcore::RetrieveResults& results,
+                         int64_t rows) {
+    AssertInfo(results.element_indices_size() == rows,
+               "candidate element list count differs from offsets");
+    auto values = std::make_shared<arrow::Int32Builder>();
+    arrow::ListBuilder builder(arrow::default_memory_pool(), values);
+    ARROW_RETURN_NOT_OK(builder.Reserve(rows));
+    int64_t count = 0;
+    for (const auto& list : results.element_indices()) {
+        AssertInfo(list.indices_size() > 0,
+                   "candidate document has no selected elements");
+        AssertInfo(
+            list.indices_size() <= std::numeric_limits<int32_t>::max() - count,
+            "candidate element values exceed Arrow List capacity");
+        count += list.indices_size();
+    }
+    ARROW_RETURN_NOT_OK(values->Reserve(count));
+    for (const auto& list : results.element_indices()) {
+        ARROW_RETURN_NOT_OK(builder.Append());
+        for (auto index : list.indices()) {
+            AssertInfo(index >= 0, "negative candidate element index");
+            ARROW_RETURN_NOT_OK(values->Append(index));
+        }
+    }
+    return builder.Finish();
+}
+
+CRetrieveArrowResult*
+ExportQueryScanResult(
+    std::unique_ptr<milvus::proto::segcore::RetrieveResults> results,
+    const milvus::query::RetrievePlan* plan,
+    bool identities) {
+    auto owner = std::make_shared<QueryScanColumns>();
+    const int64_t rows = results->offset_size();
+    owner->columns.reserve(results->fields_data_size() + 2);
+    auto add = [&](const std::string& name) -> milvus::DataArray& {
+        owner->names.push_back(name);
+        owner->columns.emplace_back();
+        return owner->columns.back();
+    };
+    auto& offsets = add(milvus::segcore::kSegOffsetFieldName);
+    offsets.set_type(milvus::proto::schema::DataType::Int64);
+    offsets.mutable_scalars()->mutable_long_data()->mutable_data()->Swap(
+        results->mutable_offset());
+    if (identities) {
+        const auto pk = plan->schema_->get_primary_field_id();
+        AssertInfo(pk.has_value(), "identity export requires a primary key");
+        auto& ids = add("$id");
+        const auto type = (*plan->schema_)[*pk].get_data_type();
+        if (type == milvus::DataType::INT64) {
+            AssertInfo(results->ids().int_id().data_size() == rows,
+                       "identity PK count differs from offsets");
+            ids.set_type(milvus::proto::schema::DataType::Int64);
+            ids.mutable_scalars()->mutable_long_data()->Swap(
+                results->mutable_ids()->mutable_int_id());
+        } else {
+            AssertInfo(type == milvus::DataType::VARCHAR &&
+                           results->ids().str_id().data_size() == rows,
+                       "invalid identity string PK layout");
+            ids.set_type(milvus::proto::schema::DataType::VarChar);
+            ids.mutable_scalars()->mutable_string_data()->Swap(
+                results->mutable_ids()->mutable_str_id());
+        }
+        AssertInfo(
+            results->fields_data_size() == 1 &&
+                results->fields_data(0).field_id() == TimestampFieldID.get() &&
+                results->fields_data(0).scalars().long_data().data_size() ==
+                    rows,
+            "identity timestamp column does not match offsets");
+        add("$timestamp").Swap(results->mutable_fields_data(0));
+    }
+    results->clear_ids();
+    results->clear_fields_data();
+    std::vector<std::shared_ptr<arrow::Field>> fields;
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    for (size_t i = 0; i < owner->columns.size(); ++i) {
+        auto converted = milvus::segcore::FieldDataToArrow(
+            owner->names[i], owner->columns[i], rows, false, owner);
+        if (!converted.ok()) {
+            ThrowInfo(milvus::segcore::ArrowExportErrorCode(converted.status()),
+                      "failed to build QueryScan column: {}",
+                      converted.status().ToString());
+        }
+        auto array = converted->second;
+        fields.push_back(arrow::field(owner->names[i], array->type(), false));
+        arrays.push_back(std::move(array));
+        // Strings are copied by FieldDataToArrow, unlike fixed-width columns.
+        // Do not retain the old string payload through the offset buffer owner.
+        if (owner->columns[i].type() ==
+            milvus::proto::schema::DataType::VarChar) {
+            milvus::DataArray released;
+            released.Swap(&owner->columns[i]);
+        }
+    }
+    if (results->element_level()) {
+        auto lists = BuildQueryElementIndices(*results, rows);
+        if (!lists.ok()) {
+            ThrowInfo(milvus::segcore::ArrowExportErrorCode(lists.status()),
+                      "failed to build QueryScan element indices: {}",
+                      lists.status().ToString());
+        }
+        arrays.push_back(std::move(lists).ValueOrDie());
+        fields.push_back(
+            arrow::field(milvus::segcore::kQueryElementIndicesFieldName,
+                         arrow::list(arrow::int32()),
+                         false));
+        results->clear_element_indices();
+    } else {
+        AssertInfo(results->element_indices_size() == 0,
+                   "document candidate result contains element indices");
+    }
+    auto batch = arrow::RecordBatch::Make(
+        arrow::schema(std::move(fields)), rows, std::move(arrays));
+    // Allocate the C structs under RAII, including allocation-failure paths.
+    auto schema = std::make_unique<ArrowSchema>();
+    auto array = std::make_unique<ArrowArray>();
+    auto cleanup = folly::makeGuard([&] {
+        MilvusGoArrowArrayRelease(array.get());
+        MilvusGoArrowSchemaRelease(schema.get());
+    });
+    auto status = arrow::ExportRecordBatch(*batch, array.get(), schema.get());
+    if (!status.ok()) {
+        ThrowInfo(milvus::segcore::ArrowExportErrorCode(status),
+                  "failed to export QueryScan batch: {}",
+                  status.ToString());
+    }
+    auto out = std::make_unique<CRetrieveArrowResult>();
+    out->header = CreateLeakedCRetrieveResultFromProto(std::move(results));
+    out->array = array.release();
+    out->schema = schema.release();
+    cleanup.dismiss();
+    return out.release();
 }
 
 }  // namespace
@@ -1049,18 +1411,20 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
                 "SegCoreRetrieveAsArrow", &trace_ctx, true);
 
             milvus::OpContext op_ctx(cancel_token);
+            op_ctx.runtime_load_priority =
+                milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(segment, plan->schema_);
+            ValidateSegmentSchemaCompatibility(
+                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
             CheckExternalFieldsInLoadedManifest(
                 plan->schema_, internal_segment, plan->access_entries_);
 
-            // ignore_non_pk is fixed false: with it set every user column is
-            // withheld and the Arrow batch would carry nothing. The Go caller
-            // routes that case to the protobuf path.
+            // Ordinary Arrow retrieval needs user columns. Candidate mode
+            // ignores this flag and returns only offsets and scalar stats.
             auto results =
                 internal_segment->Retrieve(&trace_ctx,
                                            plan,
@@ -1071,6 +1435,10 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
                                            consistency_level,
                                            collection_ttl,
                                            entity_ttl_physical_time_us);
+
+            if (plan->mode_ == milvus::query::RetrieveMode::Candidates) {
+                return ExportQueryScanResult(std::move(results), plan, false);
+            }
 
             // The routing precondition -- no aggregation, no
             // ignore_non_pk -- is enforced in Go by
@@ -1204,19 +1572,23 @@ DeleteRetrieveArrowResult(CRetrieveArrowResult* result) {
     delete result;
 }
 
-CFuture*  // Future<CRetrieveResult>
-AsyncRetrieveByOffsets(CTraceContext c_trace,
-                       CSegmentInterface c_segment,
-                       CRetrievePlan c_plan,
-                       int64_t* offsets,
-                       int64_t len) {
+template <bool identities_only>
+static CFuture*
+AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
+                           CSegmentInterface c_segment,
+                           CRetrievePlan c_plan,
+                           int64_t* offsets,
+                           int64_t len,
+                           bool identity_take_allowed) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
 
-    auto future = milvus::futures::Future<CRetrieveResult>::async(
+    using Result = std::
+        conditional_t<identities_only, CRetrieveArrowResult, CRetrieveResult>;
+    auto future = milvus::futures::Future<Result>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace, segment, plan, offsets, len](
+        [c_trace, segment, plan, offsets, len, identity_take_allowed](
             folly::CancellationToken cancel_token) {
             auto trace_ctx = milvus::tracer::TraceContext{
                 c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
@@ -1224,9 +1596,12 @@ AsyncRetrieveByOffsets(CTraceContext c_trace,
                 "SegCoreRetrieveByOffsets", &trace_ctx, true);
 
             milvus::OpContext op_ctx(cancel_token);
+            op_ctx.runtime_load_priority =
+                milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(segment, plan->schema_);
+            ValidateSegmentSchemaCompatibility(
+                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
@@ -1234,15 +1609,48 @@ AsyncRetrieveByOffsets(CTraceContext c_trace,
                 plan->schema_, internal_segment, plan->access_entries_);
 
             auto retrieve_result =
-                segment->Retrieve(&trace_ctx, plan, offsets, len, cancel_token);
+                identities_only
+                    ? internal_segment->RetrieveIdentitiesByOffsets(
+                          &trace_ctx,
+                          plan,
+                          offsets,
+                          len,
+                          identity_take_allowed,
+                          cancel_token)
+                    : segment->Retrieve(
+                          &trace_ctx, plan, offsets, len, cancel_token);
 
-            auto c_result = CreateLeakedCRetrieveResultFromProto(
-                std::move(retrieve_result));
-            read_lease.reset();
-            return c_result;
+            if constexpr (identities_only) {
+                return ExportQueryScanResult(
+                    std::move(retrieve_result), plan, true);
+            } else {
+                return CreateLeakedCRetrieveResultFromProto(
+                    std::move(retrieve_result));
+            }
         });
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+CFuture*
+AsyncRetrieveByOffsets(CTraceContext trace,
+                       CSegmentInterface segment,
+                       CRetrievePlan plan,
+                       int64_t* offsets,
+                       int64_t len) {
+    return AsyncRetrieveByOffsetsImpl<false>(
+        trace, segment, plan, offsets, len, false);
+}
+
+CFuture*
+AsyncRetrieveIdentitiesByOffsets(CTraceContext trace,
+                                 CSegmentInterface segment,
+                                 CRetrievePlan plan,
+                                 int64_t* offsets,
+                                 int64_t len,
+                                 bool take_for_output_allowed) {
+    return AsyncRetrieveByOffsetsImpl<true>(
+        trace, segment, plan, offsets, len, take_for_output_allowed);
 }
 
 int64_t
@@ -1453,11 +1861,12 @@ RemoveFieldFile(CSegmentInterface c_segment, int64_t field_id) {
 }
 
 CStatus
-ExprResCacheEraseSegment(int64_t segment_id) {
+ExprResCacheEraseLegacySegment(int64_t segment_id) {
     SCOPE_CGO_CALL_METRIC();
 
     try {
-        milvus::exec::ExprResCacheManager::Instance().EraseSegment(segment_id);
+        milvus::exec::ExprResCacheManager::Instance().EraseLegacySegment(
+            segment_id);
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {
         return milvus::FailureCStatus(milvus::UnexpectedError, e.what());
@@ -2030,7 +2439,8 @@ BuildVectorArrayForChunk(const FieldInfo& field_info,
         }
 
         const auto physical_offset = physical_offsets[next_physical++];
-        const auto& vector_array = (*vector_array_vec)[physical_offset];
+        const auto vector_array =
+            vector_array_vec->view_physical_element(physical_offset);
         if (vector_array.get_element_type() != field_info.element_type) {
             return arrow::Status::Invalid("VECTOR_ARRAY element type mismatch");
         }
@@ -2525,6 +2935,7 @@ FlushGrowingSegmentData(CSegmentInterface c_segment,
         }
         result->manifest_path = nullptr;
         result->committed_version = 0;
+        result->manifest_size = -1;
         result->num_rows = 0;
         result->timestamp_from = 0;
         result->timestamp_to = 0;
@@ -2826,29 +3237,31 @@ FlushGrowingSegmentData(CSegmentInterface c_segment,
         auto global_properties =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
                 .GetProperties();
-        if (global_properties) {
-            writer_config.properties = *global_properties;
-        }
+        auto writer_properties =
+            std::make_shared<milvus_storage::api::Properties>(
+                global_properties ? *global_properties
+                                  : milvus_storage::api::Properties{});
+        writer_config.properties = writer_properties;
 
         // set required properties for ColumnGroupPolicy
         if (config->schema_based_pattern &&
             config->schema_based_pattern[0] != '\0') {
             milvus_storage::api::SetValue(
-                writer_config.properties,
+                *writer_properties,
                 PROPERTY_WRITER_POLICY,
                 LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
-            milvus_storage::api::SetValue(writer_config.properties,
+            milvus_storage::api::SetValue(*writer_properties,
                                           PROPERTY_WRITER_SCHEMA_BASE_PATTERNS,
                                           config->schema_based_pattern);
             if (config->schema_based_formats &&
                 config->schema_based_formats[0] != '\0') {
                 milvus_storage::api::SetValue(
-                    writer_config.properties,
+                    *writer_properties,
                     PROPERTY_WRITER_SCHEMA_BASE_FORMATS,
                     config->schema_based_formats);
             }
         } else {
-            milvus_storage::api::SetValue(writer_config.properties,
+            milvus_storage::api::SetValue(*writer_properties,
                                           PROPERTY_WRITER_POLICY,
                                           LOON_COLUMN_GROUP_POLICY_SINGLE);
         }
@@ -2856,9 +3269,8 @@ FlushGrowingSegmentData(CSegmentInterface c_segment,
             config->writer_format && config->writer_format[0] != '\0'
                 ? std::string(config->writer_format)
                 : std::string(LOON_FORMAT_PARQUET);
-        milvus_storage::api::SetValue(writer_config.properties,
-                                      PROPERTY_WRITER_FORMAT,
-                                      writer_format.c_str());
+        milvus_storage::api::SetValue(
+            *writer_properties, PROPERTY_WRITER_FORMAT, writer_format.c_str());
 
         // add TEXT column configs
         for (size_t i = 0; i < config->num_text_columns; i++) {
@@ -3075,7 +3487,7 @@ FlushGrowingSegmentData(CSegmentInterface c_segment,
                 fs,
                 writer_config.segment_path,
                 read_version,
-                -1,
+                config->read_manifest_size,
                 milvus_storage::api::transaction::OverwriteResolver,
                 retry_limit);
         if (!transaction_result.ok()) {
@@ -3234,7 +3646,7 @@ FlushGrowingSegmentData(CSegmentInterface c_segment,
         }
 
         // commit
-        auto commit_result = transaction->Commit();
+        auto commit_result = transaction->Commit(&result->manifest_size);
         if (!commit_result.ok()) {
             auto error = milvus_storage::ToSegcoreError(commit_result.status());
             return milvus::FailureCStatus(&error);

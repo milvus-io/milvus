@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include "folly/coro/Task.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -226,7 +228,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     // count of chunk that has raw data
     int64_t
-    num_chunk_data(FieldId field_id) const final {
+    num_chunk_data(FieldId field_id, OpContext* = nullptr) const final {
         auto size = get_insert_record().ack_responder_.GetAck();
         return upper_div(size, segcore_config_.get_chunk_rows());
     }
@@ -237,18 +239,24 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     int64_t
-    chunk_size(FieldId field_id, int64_t chunk_id) const final {
+    chunk_size(FieldId field_id,
+               int64_t chunk_id,
+               OpContext* = nullptr) const final {
         return segcore_config_.get_chunk_rows();
     }
 
     std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId field_id, int64_t offset) const override {
+    get_chunk_by_offset(FieldId field_id,
+                        int64_t offset,
+                        OpContext* = nullptr) const override {
         auto size_per_chunk = segcore_config_.get_chunk_rows();
         return {offset / size_per_chunk, offset % size_per_chunk};
     }
 
     int64_t
-    num_rows_until_chunk(FieldId field_id, int64_t chunk_id) const override {
+    num_rows_until_chunk(FieldId field_id,
+                         int64_t chunk_id,
+                         OpContext* = nullptr) const override {
         return chunk_id * segcore_config_.get_chunk_rows();
     }
 
@@ -430,7 +438,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
               },
               segment_id) {
         growing_indexes_.Initialize(
-            *schema_, index_meta_, segcore_config_, id_, insert_record_);
+            *schema_,
+            index_meta_,
+            segcore_config_,
+            id_,
+            insert_record_,
+            [this](FieldId id) { return !schema_->is_function_output(id); });
         this->InitializeTextLobSpillovers();
         this->InitializeStructElementOffsets();
         this->UpdateResourceTracking();
@@ -484,7 +497,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
                      Timestamp timestamp) const override;
 
     void
-    search_ids(BitsetType& bitset, const IdArray& id_array) const override;
+    search_ids(BitsetType& bitset,
+               const IdArray& id_array,
+               milvus::OpContext* op_ctx = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -496,18 +511,31 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     FieldIndexCapability
-    IndexCapability(FieldId field_id) const override {
+    ResolveIndexCapability(milvus::OpContext*,
+                           FieldId field_id) const override {
         return growing_indexes_.Capability(field_id);
     }
 
-    IndexPin
-    PinIndex(milvus::OpContext*, const IndexKey&) const override {
+    std::vector<IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        std::vector<IndexRegistration> registrations;
+        const auto capability = growing_indexes_.Capability(field_id);
+        registrations.reserve(capability.entries().size());
+        for (const auto& entry : capability.entries()) {
+            registrations.push_back(RegistrationFromCapability(entry));
+        }
+        return registrations;
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(milvus::OpContext*, const IndexKey&) const override {
         return {};
     }
 
     index::GrowingIndexSnapshotPin
-    PinGrowingIndex(FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(field_id);
+    PinGrowingIndex(milvus::OpContext* op_ctx,
+                    FieldId field_id) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id);
     }
 
     bool
@@ -543,7 +571,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
         if (!growing_indexes_.Has(id)) {
             return true;
         }
-        auto pin = growing_indexes_.PinSnapshot(id);
+        auto pin = growing_indexes_.PinSnapshot(nullptr, id);
         if (!pin) {
             // Below threshold an all-null compact column has no chunks and no
             // engine, but validity alone is a complete materialization.
@@ -557,7 +585,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     bool
     CanReadRawVectorFromIndex(FieldId field_id) const {
-        auto pin = growing_indexes_.PinSnapshot(field_id);
+        auto pin = growing_indexes_.PinSnapshot(nullptr, field_id);
         if (!pin) {
             return false;
         }
@@ -640,6 +668,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const override {
+        // No check against the current schema: a reader may have taken the
+        // previous schema before a Reopen published a new one, and the alias
+        // of a sub-field that schema dropped must still resolve for it (see
+        // Reopen). Field IDs are never reused, so a kept alias cannot answer
+        // for a different field.
         std::shared_lock lock(struct_element_offsets_map_mutex_);
         auto it = struct_element_offsets_map_.find(field_id);
         if (it != struct_element_offsets_map_.end()) {
@@ -800,6 +833,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
  private:
     void
+    InitializeFunctionOutputIndexes(
+        const Schema& schema,
+        const std::function<bool(FieldId)>& has_field_in_input);
+
+    void
     CompleteGrowingRawRange(int64_t row_begin,
                             int64_t row_end,
                             bool require_index_flush);
@@ -873,20 +911,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
     /**
      * @brief Load a single column group and return field data
      *
-     * Reads a specific column group from milvus storage and converts it to
+     * Reads a column group using the selected load mode and converts it to
      * field data format that can be inserted into the growing segment.
      *
      * @param column_groups Metadata about all available column groups
      * @param properties Storage properties for accessing the data
      * @param index Index of the column group to load
+     * @param row_limit Number of rows covered by the recovery checkpoint
+     * @param enable_async_load Use coroutine windows instead of HIGH-pool reads
+     * @note Borrows the segment and arguments until the task completes.
      * @return Map of field IDs to their corresponding field data vectors
      */
-    std::unordered_map<FieldId, std::vector<FieldDataPtr>>
+    folly::coro::Task<std::unordered_map<FieldId, std::vector<FieldDataPtr>>>
     LoadColumnGroup(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         int64_t index,
-        int64_t row_limit);
+        int64_t row_limit,
+        bool enable_async_load);
 
     void
     InitializeStructElementOffsets();
@@ -908,6 +951,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // reads no longer exclude each other in either direction.
 
     GrowingIndexSet growing_indexes_;
+    std::once_flag function_output_indexes_once_;
     AckResponder growing_raw_ready_;
     mutable std::mutex growing_index_feed_mutex_;
     int64_t growing_index_feed_cursor_{0};

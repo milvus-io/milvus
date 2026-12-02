@@ -33,6 +33,7 @@ import (
 	internalhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/pyudf"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -127,10 +129,17 @@ type Proxy struct {
 	// materialized view
 	enableMaterializedView bool
 
+	// query view
+	viewQueryClient queryclient.Client
+
 	// delete rate limiter
 	enableComplexDeleteLimit bool
 
 	slowQueries *expirable.LRU[Timestamp, *metricsinfo.SlowQuery]
+
+	// requests holds the DQL requests this proxy is currently serving, for
+	// ListRunningRequests / CancelRequests.
+	requests *reqregistry.Registry
 }
 
 // Compile-time assertions that *Proxy satisfies the task-model contracts the
@@ -156,6 +165,7 @@ func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 		// lbPolicy:        lbPolicy,
 		resourceManager: resourceManager,
 		slowQueries:     expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
+		requests:        reqregistry.New(),
 	}
 	node.UpdateStateCode(commonpb.StateCode_Abnormal)
 	hookutil.SetHook(connection.GetManager())
@@ -228,16 +238,17 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 	return CheckClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
 }
 
-// IsDQLQueueFull reports whether the next DQL enqueue would be rejected with
-// TooManyRequests. The REST layer probes it (via interface assertion, like
-// GetMetaCache) to reject search/query before paying for body decoding.
+// IsDQLQueueFull reports whether the main queue would reject a Search or Query
+// with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {
 	return node.sched != nil && node.sched.DqQueue.IsFull()
 }
 
 // Register registers proxy at etcd
 func (node *Proxy) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.ProxyRole).Inc()
 	mlog.Info(node.ctx, "Proxy Register Finished")
 
@@ -252,8 +263,15 @@ func (node *Proxy) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
-	node.session.Init(typeutil.ProxyRole, node.address, false)
+	if err := node.session.Init(typeutil.ProxyRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.ProxyRole, node.session.ServerID)
+	if node.requests != nil {
+		// Running-request ids carry the node id and this process's start, so
+		// they are set before the proxy serves anything.
+		node.requests.SetIdentity(node.session.ServerID, time.Now())
+	}
 	return nil
 }
 
@@ -514,6 +532,25 @@ func (node *Proxy) SetQueryNodeCreator(f func(ctx context.Context, addr string, 
 	node.shardMgr.SetClientCreatorFunc(f)
 }
 
+func (node *Proxy) SetViewQueryClient(client queryclient.Client) {
+	node.viewQueryClient = client
+}
+
+// GetCollectionVChannels returns the vchannels of a collection via the proxy's
+// GetCollection flow (metacache). It backs the QueryView client's
+// collection → vchannel resolution.
+func (node *Proxy) GetCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	metaCache := node.getMetaCache()
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceInternalMsg("meta cache is not initialized")
+	}
+	collInfo, err := metaCache.GetCollectionInfo(ctx, "", "", collectionID)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string(nil), collInfo.VChannels...), nil
+}
+
 // GetRateLimiter returns the rateLimiter in Proxy.
 func (node *Proxy) GetRateLimiter() (types.Limiter, error) {
 	if node.simpleLimiter == nil {
@@ -521,3 +558,5 @@ func (node *Proxy) GetRateLimiter() (types.Limiter, error) {
 	}
 	return node.simpleLimiter, nil
 }
+
+func (node *Proxy) ViewQueryClient() queryclient.Client { return node.viewQueryClient }

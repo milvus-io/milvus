@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
+	"github.com/milvus-io/milvus/client/v3/functionchain"
 	"github.com/milvus-io/milvus/client/v3/index"
 )
 
@@ -61,6 +62,8 @@ type searchOption struct {
 	collectionName             string
 	partitionNames             []string
 	namespace                  *string
+	rlsPrincipal               string
+	skipRLS                    bool
 	outputFields               []string
 	searchAggregation          *SearchAggregation
 	consistencyLevel           entity.ConsistencyLevel
@@ -84,7 +87,8 @@ type AnnRequest struct {
 	offset          int
 	templateParams  map[string]any
 
-	functionScore *entity.FunctionScore
+	functionScore  *entity.FunctionScore
+	functionChains []*functionchain.FunctionChain
 }
 
 func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnRequest {
@@ -98,9 +102,14 @@ func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnReq
 }
 
 func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
+	chains, err := buildFunctionChains(r.functionChains, "search", r.functionScore != nil)
+	if err != nil {
+		return nil, err
+	}
 	request := &milvuspb.SearchRequest{
-		Dsl:     r.expr,
-		DslType: commonpb.DslType_BoolExprV1,
+		FunctionChains: chains,
+		Dsl:            r.expr,
+		DslType:        commonpb.DslType_BoolExprV1,
 	}
 
 	// Determine search mode and build request accordingly
@@ -410,6 +419,8 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 	request.CollectionName = opt.collectionName
 	request.PartitionNames = opt.partitionNames
 	request.Namespace = opt.namespace
+	request.RlsPrincipal = opt.rlsPrincipal
+	request.SkipRls = opt.skipRLS
 	request.ConsistencyLevel = commonpb.ConsistencyLevel(opt.consistencyLevel)
 	request.UseDefaultConsistency = opt.useDefaultConsistencyLevel
 	request.OutputFields = opt.outputFields
@@ -446,6 +457,16 @@ func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption 
 
 func (opt *searchOption) WithNamespace(namespace string) *searchOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *searchOption) WithRLSPrincipal(principal string) *searchOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *searchOption) WithSkipRLS(skip bool) *searchOption {
+	opt.skipRLS = skip
 	return opt
 }
 
@@ -623,6 +644,8 @@ type hybridSearchOption struct {
 	collectionName string
 	partitionNames []string
 	namespace      *string
+	rlsPrincipal   string
+	skipRLS        bool
 
 	reqs []*AnnRequest
 
@@ -630,10 +653,11 @@ type hybridSearchOption struct {
 	useDefaultConsistency bool
 	consistencyLevel      entity.ConsistencyLevel
 
-	limit         int
-	offset        int
-	reranker      Reranker
-	functionScore *entity.FunctionScore
+	limit          int
+	offset         int
+	reranker       Reranker
+	functionScore  *entity.FunctionScore
+	functionChains []*functionchain.FunctionChain
 }
 
 func (opt *hybridSearchOption) WithConsistencyLevel(cl entity.ConsistencyLevel) *hybridSearchOption {
@@ -654,6 +678,16 @@ func (opt *hybridSearchOption) WithPartitions(partitions ...string) *hybridSearc
 
 func (opt *hybridSearchOption) WithNamespace(namespace string) *hybridSearchOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *hybridSearchOption) WithRLSPrincipal(principal string) *hybridSearchOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *hybridSearchOption) WithSkipRLS(skip bool) *hybridSearchOption {
+	opt.skipRLS = skip
 	return opt
 }
 
@@ -698,11 +732,28 @@ func (opt *hybridSearchOption) WithOffset(offset int) *hybridSearchOption {
 }
 
 func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
+	chains, err := buildFunctionChains(opt.functionChains, "hybrid", opt.reranker != nil || opt.functionScore != nil)
+	if err != nil {
+		return nil, err
+	}
 	requests := make([]*milvuspb.SearchRequest, 0, len(opt.reqs))
 	for _, annRequest := range opt.reqs {
 		req, err := annRequest.searchRequest()
 		if err != nil {
 			return nil, err
+		}
+		if len(req.FunctionChains) > 0 && opt.functionScore != nil {
+			return nil, errors.New("function score cannot be used with sub-search function chains")
+		}
+		seen := map[schemapb.FunctionChainStage]bool{}
+		for _, chain := range req.FunctionChains {
+			if seen[chain.Stage] {
+				return nil, errors.New("duplicate stage in hybrid sub-search function chains")
+			}
+			if len(chain.Ops) == 0 {
+				return nil, errors.New("hybrid sub-search function chain must contain an operation")
+			}
+			seen[chain.Stage] = true
 		}
 		requests = append(requests, req)
 	}
@@ -717,9 +768,12 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	}
 
 	r := &milvuspb.HybridSearchRequest{
+		FunctionChains:        chains,
 		CollectionName:        opt.collectionName,
 		PartitionNames:        opt.partitionNames,
 		Namespace:             opt.namespace,
+		RlsPrincipal:          opt.rlsPrincipal,
+		SkipRls:               opt.skipRLS,
 		Requests:              requests,
 		UseDefaultConsistency: opt.useDefaultConsistency,
 		ConsistencyLevel:      commonpb.ConsistencyLevel(opt.consistencyLevel),
@@ -751,9 +805,12 @@ type QueryOption interface {
 }
 
 type queryOption struct {
+	functionChains             []*functionchain.FunctionChain
 	collectionName             string
 	partitionNames             []string
 	namespace                  *string
+	rlsPrincipal               string
+	skipRLS                    bool
 	queryParams                map[string]string
 	outputFields               []string
 	consistencyLevel           entity.ConsistencyLevel
@@ -766,10 +823,17 @@ type queryOption struct {
 // it aliases the caller's backing arrays (see WithTemplateParam). Treat it as
 // valid only while those slices are unmodified.
 func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
+	chains, err := buildFunctionChains(opt.functionChains, "query", false)
+	if err != nil {
+		return nil, err
+	}
 	req := &milvuspb.QueryRequest{
+		FunctionChains: chains,
 		CollectionName: opt.collectionName,
 		PartitionNames: opt.partitionNames,
 		Namespace:      opt.namespace,
+		RlsPrincipal:   opt.rlsPrincipal,
+		SkipRls:        opt.skipRLS,
 		OutputFields:   opt.outputFields,
 
 		Expr:                  opt.expr,
@@ -855,6 +919,16 @@ func (opt *queryOption) WithPartitions(partitionNames ...string) *queryOption {
 
 func (opt *queryOption) WithNamespace(namespace string) *queryOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *queryOption) WithRLSPrincipal(principal string) *queryOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *queryOption) WithSkipRLS(skip bool) *queryOption {
+	opt.skipRLS = skip
 	return opt
 }
 

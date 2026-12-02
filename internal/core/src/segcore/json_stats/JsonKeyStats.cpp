@@ -24,6 +24,7 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <ranges>
 #include <string.h>
 #include <unordered_map>
@@ -54,7 +55,7 @@
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/RemoteInputStream.h"
-#include "segcore/storagev1translator/IndexReaderTranslator.h"
+#include "index/IndexLoadContext.h"
 #include "folly/futures/Future.h"
 #include "futures/Executor.h"
 #include "index/Utils.h"
@@ -80,10 +81,10 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
-#include "segcore/storagev1translator/BsonInvertedIndexTranslator.h"
+#include "segcore/json_stats/BsonInvertedIndexTranslator.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
 #include "storage/LocalChunkManager.h"
@@ -192,6 +193,65 @@ JsonKeyStats::CreateShreddingReader(const std::string& pointer,
     return nullptr;
 }
 
+namespace {
+
+bool
+PrefetchCanceled(OpContext* ctx) {
+    return ctx && ctx->cancellation_token.isCancellationRequested();
+}
+
+void
+PrefetchStatsColumn(OpContext* ctx,
+                    const std::shared_ptr<ChunkedColumnInterface>& column) {
+    if (PrefetchCanceled(ctx)) {
+        return;
+    }
+    // Submitting all IDs together lets the cache batch cold loads.
+    std::vector<int64_t> cell_ids(column->num_chunks());
+    std::iota(cell_ids.begin(), cell_ids.end(), int64_t{0});
+    if (!cell_ids.empty()) {
+        column->PrefetchChunks(ctx, cell_ids);
+    }
+}
+
+}  // namespace
+
+void
+JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
+    if (bson_index_cache_slot_ && !PrefetchCanceled(ctx)) {
+        // Posting lists select the shared BSON rows during evaluation.
+        GetBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchTypedColumns(
+    OpContext* ctx,
+    const std::string& pointer,
+    std::initializer_list<JSONType> types) const {
+    bool uses_shared = false;
+    for (const auto type : types) {
+        const auto field = GetShreddingField(pointer, type);
+        if (field.empty()) {
+            uses_shared = true;
+        } else {
+            PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+        }
+    }
+    if (uses_shared) {
+        PrefetchBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
+                                    const std::string& pointer) const {
+    for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
+        PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+    }
+    PrefetchBsonIndex(ctx);
+}
+
 struct JsonStatsParquetMetadata {
     std::shared_ptr<arrow::Schema> schema;
     int64_t num_rows;
@@ -298,14 +358,13 @@ BuildJsonStatsColumnFieldIds(const std::vector<std::string>& column_names,
     return result;
 }
 
-milvus_storage::api::Properties
+std::shared_ptr<const milvus_storage::api::Properties>
 GetJsonStatsReadProperties() {
     auto properties =
         storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
-    if (properties == nullptr) {
-        return {};
-    }
-    return *properties;
+    return properties
+               ? properties
+               : std::make_shared<const milvus_storage::api::Properties>();
 }
 
 // Opens one JSON-stats projection synchronously and preserves its storage
@@ -339,13 +398,14 @@ NoopParquetKeyRetriever(const std::string&) {
 }
 
 folly::coro::Task<JsonStatsParquetMetadata>
-ReadJsonStatsParquetMetadata(const std::string& file,
-                             const milvus_storage::ArrowFileSystemPtr& fs,
-                             const milvus_storage::api::Properties& properties,
-                             bool use_async,
-                             bool retain_schema,
-                             folly::CancellationToken token,
-                             proto::common::LoadPriority priority) {
+ReadJsonStatsParquetMetadata(
+    const std::string& file,
+    const milvus_storage::ArrowFileSystemPtr& fs,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    bool use_async,
+    bool retain_schema,
+    folly::CancellationToken token,
+    proto::common::LoadPriority priority) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
@@ -1955,10 +2015,9 @@ JsonKeyStats::LoadShreddingMeta(
         metadata = folly::coro::blockingWait(folly::coro::co_withExecutor(
             storage::ResolveAsyncLoadExecutor({}, priority), inspect()));
     } else {
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::HIGH);
+        auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         metadata.resize(files.size());
-        std::vector<std::future<void>> futures;
+        std::vector<folly::SemiFuture<folly::Unit>> futures;
         futures.reserve(files.size());
         auto drain = folly::makeGuard([&] {
             for (auto& future : futures) {
@@ -1983,11 +2042,11 @@ JsonKeyStats::LoadShreddingMeta(
             if (files[i].second) {
                 read();
             } else {
-                futures.push_back(pool.Submit(std::move(read)));
+                futures.push_back(folly::via(&pool, std::move(read)).semi());
             }
         }
         for (auto& future : futures) {
-            future.get();
+            std::move(future).get();
         }
     }
     storage::ThrowIfCancelled(token, "prepare JSON stats footers");
@@ -2395,7 +2454,7 @@ JsonKeyStats::LoadSharedKeyIndex(
     const std::string& warmup_policy,
     OpContext* ctx) {
     // shared_key_index_files are absolute remote paths (basePath already prepended)
-    segcore::storagev1translator::BsonInvertedIndexLoadInfo load_info;
+    segcore::BsonInvertedIndexLoadInfo load_info;
     load_info.enable_mmap = enable_mmap;
     load_info.segment_id = segment_id_;
     load_info.field_id = field_id_;
@@ -2405,8 +2464,7 @@ JsonKeyStats::LoadSharedKeyIndex(
     load_info.warmup_policy = warmup_policy;
     load_info.shard = shard_;
     std::unique_ptr<cachinglayer::Translator<index::BsonInvertedIndex>>
-        translator = std::make_unique<
-            segcore::storagev1translator::BsonInvertedIndexTranslator>(
+        translator = std::make_unique<segcore::BsonInvertedIndexTranslator>(
             load_info, file_manager_context_, ctx);
 
     bson_index_cache_slot_ =
@@ -2427,8 +2485,8 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    OpContext* op_ctx) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
-    segcore::storagev1translator::IndexLoadContext preparation_ctx(
+            milvus::storage::LoadAsyncReadEnabled());
+    index::IndexLoadContext preparation_ctx(
         op_ctx, GetValueFromConfig<int32_t>(config, LOAD_PRIORITY).value_or(0));
     auto* context = &preparation_ctx.ctx;
     storage::ThrowIfCancelled(context->cancellation_token,
@@ -2527,12 +2585,7 @@ JsonKeyStats::Upload(const Config& config) {
 
     // upload meta file
     auto meta_file_path = GetMetaFilePath();
-    if (!(disk_file_manager_->AddJsonStatsMetaLog(meta_file_path))) {
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "failed to upload meta file: {} for segment {}",
-                  meta_file_path,
-                  segment_id_);
-    }
+    disk_file_manager_->AddJsonStatsMetaLog(meta_file_path);
 
     // upload parquet file, parquet writer has already upload file to remote
     const auto& shredding_remote_paths_to_size =

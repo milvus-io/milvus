@@ -166,7 +166,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		return nil, nil
 	}
 
-	if _, err := idx.eng.RotateIncrement(ctx); err != nil {
+	if _, err := idx.eng.RotateGeneration(ctx); err != nil {
 		return nil, err
 	}
 	// newest first, with the generations that earlier failed handovers left

@@ -53,7 +53,7 @@ func TestOpenDeletesInterruptedRetirement(t *testing.T) {
 	e, err := Open(ctx, cfg)
 	require.NoError(t, err)
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	staged, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestOpenDeletesInterruptedRetirement(t *testing.T) {
 	require.NoError(t, e.Close())
 
 	// the rename happened, then the deletion stopped partway
-	genDir := filepath.Join(dir, fmt.Sprintf("%s%d", incrementDirPrefix, gen))
+	genDir := filepath.Join(dir, fmt.Sprintf("%s%d", generationDirPrefix, gen))
 	retired := filepath.Join(dir, fmt.Sprintf("%s%d", retiredDirPrefix, gen))
 	require.NoError(t, os.Rename(genDir, retired))
 	ssts, err := filepath.Glob(filepath.Join(retired, "*.sst"))
@@ -85,13 +85,13 @@ func TestRetireLeavesNothingBehind(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	_, err = e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
 	require.NoError(t, e.DropFrozen(ctx, gen))
 
-	for _, prefix := range []string{incrementDirPrefix, retiredDirPrefix, stagedDirPrefix} {
+	for _, prefix := range []string{generationDirPrefix, retiredDirPrefix, stagedDirPrefix} {
 		_, err := os.Stat(filepath.Join(e.cfg.Dir, fmt.Sprintf("%s%d", prefix, gen)))
 		assert.True(t, os.IsNotExist(err), "%s%d must be removed", prefix, gen)
 	}
@@ -114,7 +114,7 @@ func TestWarmRestartRestoresGenerations(t *testing.T) {
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
 
 	// leave a cycle half-finished: frozen, flushed, but never dropped
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	_, err = e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -213,7 +213,7 @@ func TestStats(t *testing.T) {
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
 	assert.Zero(t, e.Stats().FrozenGenerations)
 
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, e.Stats().FrozenGenerations)
 
@@ -258,7 +258,7 @@ func TestActiveBytesIgnoresRejectedBatch(t *testing.T) {
 	assert.Equal(t, before, e.Stats().ActiveBytes)
 }
 
-// The generation that RotateIncrement starts begins at 0; the frozen one keeps
+// The generation that RotateGeneration starts begins at 0; the frozen one keeps
 // what it was written.
 func TestActiveBytesRestartsAfterRotate(t *testing.T) {
 	e := newTestEngine(t)
@@ -267,7 +267,7 @@ func TestActiveBytesRestartsAfterRotate(t *testing.T) {
 	written := e.Stats().ActiveBytes
 	require.Positive(t, written)
 
-	_, err := e.RotateIncrement(ctx)
+	_, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, e.Stats().ActiveBytes)
 	assert.Equal(t, written, e.frozen[0].written())
@@ -319,7 +319,7 @@ func TestActiveBytesUnderConcurrentRotate(t *testing.T) {
 		}(w)
 	}
 	for r := 0; r < rotations; r++ {
-		_, err := e.RotateIncrement(ctx)
+		_, err := e.RotateGeneration(ctx)
 		require.NoError(t, err)
 	}
 	wg.Wait()
@@ -344,7 +344,7 @@ func TestDestroy(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
-	_, err = e.RotateIncrement(ctx)
+	_, err = e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	require.NoError(t, e.Destroy())
@@ -357,7 +357,7 @@ func TestDestroy(t *testing.T) {
 func TestClosedEngineRejects(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	require.NoError(t, e.Close())
 
@@ -370,7 +370,7 @@ func TestClosedEngineRejects(t *testing.T) {
 	requireClosed(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(1)}}))
 	_, err = e.MultiGet(ctx, [][]byte{pk(1)})
 	requireClosed(t, err)
-	_, err = e.RotateIncrement(ctx)
+	_, err = e.RotateGeneration(ctx)
 	requireClosed(t, err)
 	_, err = e.StageFrozen(ctx, gen)
 	requireClosed(t, err)

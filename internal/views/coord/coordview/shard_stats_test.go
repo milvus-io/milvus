@@ -22,6 +22,35 @@ func TestStats_Empty(t *testing.T) {
 	assert.Nil(t, stats.PreparingVersion)
 }
 
+func TestMaybeUpedRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []qviews.QueryViewState
+		want   bool
+	}{
+		{"empty", nil, false},
+		{"preparing", []qviews.QueryViewState{qviews.QueryViewStatePreparing}, false},
+		{"up", []qviews.QueryViewState{qviews.QueryViewStateUp}, true},
+		{"down", []qviews.QueryViewState{qviews.QueryViewStateDown}, true},
+		{"failed", []qviews.QueryViewState{qviews.QueryViewStateUnrecoverable}, true},
+		{"retry_after_failure", []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateUnrecoverable}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var records []*viewpb.QueryViewOfShard
+			for i, state := range tc.states {
+				view := buildTestViewWithVersion(1, 1, int64(len(tc.states)-i), 1)
+				view.Meta.State = viewpb.QueryViewState(state)
+				records = append(records, view)
+			}
+			mgr := newTestManager(t, newMockCatalog(), newMockSyncer(), records...)
+			require.Equal(t, tc.want, mgr.Stats().MaybeUped)
+			recovered, err := RecoverShardViewManager(t.Context(), testShardID, &capturedDirtyViewEventSubmitter{}, stubDataViewRefProvider{}, records)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, recovered.Stats().MaybeUped)
+		})
+	}
+}
+
 func TestStats_PreparingOnly(t *testing.T) {
 	mgr := newTestManager(t, newMockCatalog(), newMockSyncer())
 
@@ -67,13 +96,19 @@ func TestStats_UpOnly(t *testing.T) {
 
 	// Drive v1 to Up.
 	ver1 := testVersion(1, 1, 1)
-	require.NoError(t, mgr.AddPreparing(context.Background(), testBuilder(1, 1, 2)))
+	b := testBuilder(1, 1, 2)
+	b.SetSchemaVersion(3)
+	require.NoError(t, mgr.AddPreparing(context.Background(), b))
+	require.Equal(t, int32(3), mgr.Stats().PreparingSchemaVersion)
 	simulateNodeResponse(t, s, testQN1, ver1, qviews.QueryViewStateReady)
 	simulateNodeResponse(t, s, qviews.NewQueryNode(2), ver1, qviews.QueryViewStateReady)
 	simulateNodeResponse(t, s, testSN, ver1, qviews.QueryViewStateReady)
 	simulateNodeResponse(t, s, testSN, ver1, qviews.QueryViewStateUp)
 
 	stats := mgr.Stats()
+	require.True(t, stats.MaybeUped)
+	require.Equal(t, int32(3), stats.UpSchemaVersion)
+	require.Zero(t, stats.PreparingSchemaVersion)
 	require.NotNil(t, stats.UpVersion)
 	assert.Equal(t, ver1, *stats.UpVersion)
 	assert.Nil(t, stats.PreparingVersion)
@@ -90,6 +125,10 @@ func TestStats_UpOnly(t *testing.T) {
 			assert.Equal(t, SegmentStateUp, state)
 		}
 	}
+
+	require.NoError(t, mgr.RequestRelease(t.Context()))
+	require.Nil(t, mgr.Stats().UpVersion)
+	require.True(t, mgr.Stats().MaybeUped)
 }
 
 func TestStats_UpAndPreparing(t *testing.T) {
@@ -178,11 +217,13 @@ func TestStats_PartialReadySegments(t *testing.T) {
 	assert.Equal(t, ver, *stats.PreparingVersion)
 	require.Len(t, stats.Segments, 2)
 	assert.Equal(t, &SegmentStats{
+		LostStats:   true,
 		SegmentID:   1001,
 		PartitionID: 10,
 		Nodes:       map[int64]SegmentState{1: SegmentStateReady},
 	}, stats.Segments[1001])
 	assert.Equal(t, &SegmentStats{
+		LostStats:   true,
 		SegmentID:   1002,
 		PartitionID: 10,
 		Nodes:       map[int64]SegmentState{1: SegmentStatePreparing},
@@ -203,10 +244,12 @@ func TestStats_UnrecoverableIncludedByNode(t *testing.T) {
 	onQueryNodeLost(testQN1)
 
 	stats := mgr.Stats()
+	require.False(t, stats.MaybeUped, "a first preparation that fails live can still receive the AutoLoad boost")
 	assert.Nil(t, stats.UpVersion)
 	assert.Nil(t, stats.PreparingVersion)
 	require.Len(t, stats.Segments, 1)
 	assert.Equal(t, &SegmentStats{
+		LostStats:   true,
 		SegmentID:   1001,
 		PartitionID: 10,
 		Nodes:       map[int64]SegmentState{1: SegmentStateReady},
@@ -230,6 +273,7 @@ func TestStats_UnrecoverableSegmentWithoutReady(t *testing.T) {
 	assert.Nil(t, stats.PreparingVersion)
 	require.Len(t, stats.Segments, 1)
 	assert.Equal(t, &SegmentStats{
+		LostStats:   true,
 		SegmentID:   1001,
 		PartitionID: 10,
 		Nodes:       map[int64]SegmentState{1: SegmentStateUnrecoverable},

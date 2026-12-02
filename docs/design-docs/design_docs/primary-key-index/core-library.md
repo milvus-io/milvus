@@ -100,9 +100,10 @@ committed set, and must survive a memtable flush into an SST that later joins
 that set; a native tombstone does neither once it leaves its DB.
 Physically dropping tombstoned keys is the job of whatever merges SSTs.
 
-The tombstone encoding is reserved. `Engine.Apply` takes a nil value to mean
-delete and rejects a non-nil value equal to the tombstone, so the rule is
-enforced at the single write entry rather than left to callers.
+The tombstone encoding is reserved. `Engine.Write` uses `Mutation.Delete` to
+request a delete and ignores `Value` for that mutation. Otherwise it stores
+`Value` as supplied and rejects the tombstone encoding, so the rule is enforced
+at the single write entry rather than left to callers.
 
 ## SST files
 
@@ -199,8 +200,8 @@ requires pausing them.
 ### Handover cycle
 
 ```
-gen := RotateIncrement()               // freeze the active generation
-flushed := StageFrozen(gen)          // write it out, staged by sst.ID
+gen := RotateGeneration()              // freeze the active generation
+flushed := StageFrozen(gen)            // write it out, staged by sst.ID
 ... upload, commit the manifest ...
 InstallCommitted(tables, retire: gen)  // swap in and retire, in one step
 ```
@@ -209,7 +210,7 @@ The engine supplies the steps; driving them is the caller's, because the two
 slow parts, uploading and committing, belong to the component that owns object
 storage and the manifest. One handover is:
 
-1. `RotateIncrement` freezes the active generation.
+1. `RotateGeneration` freezes the active generation.
 2. `StageFrozen` writes each frozen generation out and stages its tables,
    newest generation first. This includes generations an earlier failed or
    interrupted handover left behind.
@@ -278,11 +279,15 @@ Invariants:
    retirement interrupted after the rename cannot bring back a stale
    generation, which would otherwise be read before the committed set. A crash
    between installing the committed set and the rename leaves the generation
-   as `increment-N`, and the next `Open` restores it as frozen. The warm start
+   as `gen-N`, and the next `Open` restores it as frozen. The warm start
    then retires it again, because the committed manifest lists every table in
    its `STAGED` list; the vchannel serves reads only after that.
 
 ### Staging and idempotent retries
+
+Generation directories use `gen-N`, alongside `staged-N` and `retired-N` under
+the engine directory. `Open` discovers generations by the `gen-` prefix; it
+does not migrate directories from the earlier naming scheme.
 
 Pebble numbers its files per DB, so two generations produce the same file
 names, and a generation's directory disappears when it retires. `StageFrozen`
@@ -318,7 +323,7 @@ generation's, and keep the order `StageFrozen` returned within a generation.
 
 ### Locking
 
-Structural operations (`RotateIncrement`, `StageFrozen`, `InstallCommitted`,
+Structural operations (`RotateGeneration`, `StageFrozen`, `InstallCommitted`,
 `DropFrozen`, `Close`) serialize on one mutex and do their disk IO (opening a
 DB, flushing, staging, opening readers, closing a DB, deleting a directory)
 while holding only that mutex. `MultiGet` and `Write` never take it. The
@@ -383,7 +388,7 @@ type Mutation struct {
 
 // data moving between layers, and shutdown
 type Lifecycle interface {
-    RotateIncrement(ctx) (Generation, error)
+    RotateGeneration(ctx) (Generation, error)
     StageFrozen(ctx, gen) ([]StagedTable, error)  // newest first, staged by ID
     FrozenGenerations() []Generation               // newest first
     InstallCommitted(ctx, tables []CommittedTable, retire ...Generation) error
@@ -432,7 +437,7 @@ the caller's policy; the engine offers no threshold callback.
 - `InstallCommitted` and `DropFrozen` fail before changing anything if a
   generation to retire is not frozen, is named twice, or is not among the
   oldest frozen generations.
-- A failed `RotateIncrement` leaves the engine unchanged.
+- A failed `RotateGeneration` leaves the engine unchanged.
 - A failed `DropFrozen` has already removed the generation from the read
   path and must not be retried. If the rename to `retired-N` happened, the
   next `Open` deletes what is left; if not, the next `Open` restores the

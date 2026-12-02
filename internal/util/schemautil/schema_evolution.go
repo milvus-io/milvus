@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -153,26 +154,11 @@ func validateKeptEvolutionFields(oldFields, newFields *evolutionFieldMaps) error
 		if oldField.GetName() != newField.GetName() {
 			return merr.WrapErrParameterInvalidMsg("cannot rename struct field id %d from %q to %q", id, oldField.GetName(), newField.GetName())
 		}
+		if oldField.GetExternalField() != newField.GetExternalField() {
+			return merr.WrapErrParameterInvalidMsg("cannot change the external_field of struct field %q in place", oldField.GetName())
+		}
 		if oldField.GetNullable() != newField.GetNullable() {
 			return merr.WrapErrParameterInvalidMsg("cannot change the nullability of struct field %q in place", oldField.GetName())
-		}
-		oldChildren := make(map[int64]struct{}, len(oldField.GetFields()))
-		for _, child := range oldField.GetFields() {
-			oldChildren[child.GetFieldID()] = struct{}{}
-		}
-		newChildren := make(map[int64]struct{}, len(newField.GetFields()))
-		for _, child := range newField.GetFields() {
-			newChildren[child.GetFieldID()] = struct{}{}
-		}
-		for childID := range oldChildren {
-			if _, kept := newChildren[childID]; !kept {
-				return merr.WrapErrParameterInvalidMsg("cannot drop sub-field id %d from kept struct field %q", childID, oldField.GetName())
-			}
-		}
-		for childID := range newChildren {
-			if _, existed := oldChildren[childID]; !existed {
-				return merr.WrapErrParameterInvalidMsg("cannot add sub-field id %d to kept struct field %q", childID, oldField.GetName())
-			}
 		}
 		if err := validateNumericBoundsEvolution(oldField.GetName(), oldField.GetTypeParams(), newField.GetTypeParams()); err != nil {
 			return err
@@ -196,6 +182,8 @@ func validateKeptEvolutionField(oldField, newField *schemapb.FieldSchema) error 
 		return merr.WrapErrParameterInvalidMsg("cannot change the nullability of field %q in place", name)
 	case !oldField.GetIsFunctionOutput() && newField.GetIsFunctionOutput():
 		return merr.WrapErrParameterInvalidMsg("cannot repurpose existing field %q as a function output", name)
+	case IsAddedStructSubField(oldField) != IsAddedStructSubField(newField):
+		return merr.WrapErrParameterInvalidMsg("cannot change the origin marker of struct sub-field %q in place", name)
 	case oldField.GetIsPrimaryKey() != newField.GetIsPrimaryKey(),
 		oldField.GetIsPartitionKey() != newField.GetIsPartitionKey(),
 		oldField.GetIsClusteringKey() != newField.GetIsClusteringKey(),
@@ -270,13 +258,25 @@ func validateAddedEvolutionFields(oldFields, newFields *evolutionFieldMaps, newS
 		}
 		if _, isSubField := newFields.structSubFields[id]; isSubField {
 			parentID := newFields.structParents[id]
-			if _, parentExisted := oldFields.structFields[parentID]; parentExisted {
-				return merr.WrapErrParameterInvalidMsg("cannot add sub-field %q to kept struct field id %d", field.GetName(), parentID)
+			parent := newFields.structFields[parentID]
+			parentExt := parent.GetExternalField()
+			if parentExt == "" {
+				parentExt = parent.GetName()
 			}
-			if field.GetIsPrimaryKey() || field.GetAutoID() || field.GetIsPartitionKey() || field.GetIsClusteringKey() || field.GetIsFunctionOutput() || field.GetIsDynamic() {
+			shortName, err := typeutil.ExtractStructFieldName(field.GetName())
+			expectedExt := field.GetName()
+			if err == nil {
+				expectedExt = typeutil.ConcatStructFieldName(parentExt, shortName)
+			}
+			mappedStructChild := typeutil.NewStorageColumnResolver(newSchema).IsMilvusTable() && field.GetExternalField() == expectedExt
+			if field.GetIsPrimaryKey() || field.GetAutoID() || field.GetIsPartitionKey() || field.GetIsClusteringKey() || field.GetIsFunctionOutput() || field.GetIsDynamic() || (field.GetExternalField() != "" && !mappedStructChild) {
 				return merr.WrapErrParameterInvalidMsg("cannot add struct sub-field %q with a protected role", field.GetName())
 			}
-			if !field.GetNullable() {
+			if _, parentExisted := oldFields.structFields[parentID]; parentExisted {
+				if err := validateAddedEvolutionStructSubField(field, parent); err != nil {
+					return err
+				}
+			} else if !field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg("cannot add non-nullable sub-field %q in a new struct field", field.GetName())
 			}
 			continue
@@ -298,6 +298,45 @@ func validateAddedEvolutionFields(oldFields, newFields *evolutionFieldMaps, newS
 		if len(structField.GetFields()) == 0 {
 			return merr.WrapErrParameterInvalidMsg("new struct field %q must contain at least one sub-field", structField.GetName())
 		}
+	}
+	return nil
+}
+
+func validateAddedEvolutionStructSubField(field *schemapb.FieldSchema, parent *schemapb.StructArrayFieldSchema) error {
+	// Rootcoord marks every sub-field added to an existing struct, so that the
+	// drop rule can tell it from the original sub-fields.
+	if !IsAddedStructSubField(field) {
+		return merr.WrapErrServiceInternalMsg("added sub-field %q of struct field %q has no origin marker", field.GetName(), parent.GetName())
+	}
+	if !field.GetElementNullable() {
+		return merr.WrapErrParameterInvalidMsg("added sub-field %q of struct field %q must set element_nullable=true", field.GetName(), parent.GetName())
+	}
+	if field.GetDefaultValue() != nil {
+		return merr.WrapErrParameterInvalidMsg("default value is not supported for struct field, field name = %s", field.GetName())
+	}
+	if field.GetNullable() != parent.GetNullable() {
+		return merr.WrapErrParameterInvalidMsg("sub-field %q nullable=%t must match struct field %q nullable=%t", field.GetName(), field.GetNullable(), parent.GetName(), parent.GetNullable())
+	}
+	if field.GetDataType() != schemapb.DataType_Array && field.GetDataType() != schemapb.DataType_ArrayOfVector {
+		return merr.WrapErrParameterInvalidMsg("fields in StructArrayField can only be array or array of vector, but field %s is %s", field.GetName(), field.GetDataType())
+	}
+	if err := typeutil.ValidateFieldTypeSchema(field); err != nil {
+		return err
+	}
+	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
+		inner := field.GetTypeSchema().GetArrayElement()
+		if _, ok := inner.GetArrayElement().GetKind().(*schemapb.TypeSchema_LeafType); !ok {
+			return merr.WrapErrParameterInvalidMsg("nested array field %s supports exactly one nested array level", field.GetName())
+		}
+		if field.GetTypeSchema().GetNullable() != parent.GetNullable() || inner.GetNullable() != field.GetElementNullable() {
+			return merr.WrapErrParameterInvalidMsg("nested array field %q nullability must match struct nullable and element_nullable", field.GetName())
+		}
+	} else if field.GetDataType() == schemapb.DataType_Array {
+		if err := typeutil.ValidateArrayElementType(field.GetElementType()); err != nil {
+			return err
+		}
+	} else if !typeutil.IsFixDimVectorType(field.GetElementType()) {
+		return merr.WrapErrParameterInvalidMsg("unsupported element type %s of ArrayOfVector field %s", field.GetElementType(), field.GetName())
 	}
 	return nil
 }
@@ -333,6 +372,9 @@ func validateAddedEvolutionField(field *schemapb.FieldSchema, newSchema *schemap
 	if field.GetIsDynamic() {
 		return nil
 	}
+	if field.GetExternalField() == "" && typeutil.IsExternalCollection(newSchema) {
+		return merr.WrapErrParameterInvalidMsg("add field operation on external collection requires external_field mapping, field name = %s", name)
+	}
 	if !field.GetNullable() && field.GetDefaultValue() == nil {
 		return merr.WrapErrParameterInvalidMsg("cannot add non-nullable field %q without a default value", name)
 	}
@@ -345,8 +387,15 @@ func validateDroppedEvolutionFields(oldFields, newFields *evolutionFieldMaps, ne
 			continue
 		}
 		if parentID, isSubField := oldFields.structParents[id]; isSubField {
-			if _, parentKept := newFields.structFields[parentID]; parentKept {
-				return merr.WrapErrParameterInvalidMsg("cannot drop sub-field %q from kept struct field id %d", field.GetName(), parentID)
+			if parent, parentKept := newFields.structFields[parentID]; parentKept {
+				if len(parent.GetFields()) == 0 {
+					return merr.WrapErrParameterInvalidMsg("cannot drop the last sub-field %q of struct field %q, drop the struct field instead", field.GetName(), parent.GetName())
+				}
+				// The struct stays: it must keep an original sub-field so that
+				// readers of old segments still have a stored sibling.
+				if err := CheckStructKeepsOriginalSubField(parent.GetName(), field.GetName(), parent.GetFields()); err != nil {
+					return err
+				}
 			}
 		}
 		if err := validateDroppedEvolutionField(field, newSchema); err != nil {
@@ -373,7 +422,10 @@ func validateDroppedEvolutionField(field *schemapb.FieldSchema, newSchema *schem
 	if function := evolutionFunctionReferencing(newSchema, field.GetFieldID()); function != "" {
 		return merr.WrapErrParameterInvalidMsg("cannot drop field %q while function %q still references it", name, function)
 	}
-	if typeutil.IsVectorType(field.GetDataType()) && !evolutionHasVectorField(newSchema) {
+	// Dropping the last vector field turns the collection into one without a
+	// vector field, which is allowed only while such collections may be created.
+	if typeutil.IsVectorType(field.GetDataType()) && !evolutionHasVectorField(newSchema) &&
+		!paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg("cannot drop the last vector field %q", name)
 	}
 	return nil

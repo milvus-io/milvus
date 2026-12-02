@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
@@ -415,7 +416,8 @@ func (kv *EmbedEtcdKV) MultiSave(ctx context.Context, kvs map[string]string) err
 
 	_, err := kv.client.Txn(ctx1).If().Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		// Preserve the same IO contract and driver cause as external etcd.
+		return merr.WrapErrIoFailedErr(err, "failed to execute transaction")
 	}
 	return nil
 }
@@ -504,7 +506,7 @@ func (kv *EmbedEtcdKV) MultiSaveAndRemove(ctx context.Context, saves map[string]
 	}
 
 	if !resp.Succeeded {
-		return merr.WrapErrIoFailedReason("failed to execute transaction")
+		return errors.Mark(merr.WrapErrIoFailedReason("failed to execute transaction"), predicates.ErrNotMet)
 	}
 	return nil
 }
@@ -574,7 +576,7 @@ func (kv *EmbedEtcdKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves m
 	}
 
 	if !resp.Succeeded {
-		return merr.WrapErrIoFailedReason("failed to execute transaction")
+		return errors.Mark(merr.WrapErrIoFailedReason("failed to execute transaction"), predicates.ErrNotMet)
 	}
 	return nil
 }

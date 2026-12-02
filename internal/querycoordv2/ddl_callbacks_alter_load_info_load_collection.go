@@ -19,18 +19,28 @@ package querycoordv2
 import (
 	"context"
 	"fmt"
+	"sort"
 
+	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // broadcastAlterLoadConfigCollectionV2ForLoadCollection is called when the load collection request is received.
-func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx context.Context, req *querypb.LoadCollectionRequest) error {
+func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx context.Context, autoLoad bool, req *querypb.LoadCollectionRequest) error {
 	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
@@ -38,15 +48,12 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	defer broadcaster.Close()
 
 	// double check if the collection is already dropped
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
+	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 
-	partitionIDs, err := s.broker.GetPartitions(ctx, coll.CollectionID)
-	if err != nil {
-		return err
-	}
+	partitionIDs := coll.Partitions
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
 		ctx,
 		req.GetReplicaNumber(),
@@ -57,7 +64,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 		return err
 	}
 
-	currentLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
+	legacyLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
 	// Node numbers are checked for a first load, and not for a config update
 	// on a loaded collection, which is master's rule and stays the stock
 	// binary's. With a form installed, a request that names resource groups
@@ -88,8 +95,8 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	if err != nil {
 		return err
 	}
-	checkNodeNum := currentLoadConfig.Collection == nil ||
-		(extension.FormInstalled() && len(scopedResourceGroups) > 0 && scopedLoadAddsReplicas(requestedReplicasNumber, currentLoadConfig))
+	checkNodeNum := legacyLoadConfig.Collection == nil ||
+		(extension.FormInstalled() && len(scopedResourceGroups) > 0 && scopedLoadAddsReplicas(requestedReplicasNumber, legacyLoadConfig))
 	expectedReplicasNumber, err := utils.AssignReplica(ctx, s.meta, resourceGroups, replicaNumber, checkNodeNum)
 	if err != nil {
 		return err
@@ -102,21 +109,33 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	// that resolved the configuration, so both are decided from one reading of
 	// it.
 	expectedReplicasNumber = completePlacementForOutOfScopeResourceGroups(
-		ctx, req.GetCollectionID(), scopedResourceGroups, expectedReplicasNumber, currentLoadConfig)
+		ctx, req.GetCollectionID(), scopedResourceGroups, expectedReplicasNumber, legacyLoadConfig)
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
 		Meta:           s.meta,
 		CollectionInfo: coll,
-		Current:        currentLoadConfig,
+		Current:        legacyLoadConfig,
 		Expected: job.ExpectedLoadConfig{
 			ExpectedPartitionIDs:             partitionIDs,
 			ExpectedReplicaNumber:            expectedReplicasNumber,
 			ExpectedFieldIndexID:             req.GetFieldIndexID(),
-			ExpectedLoadFields:               req.GetLoadFields(),
+			ExpectedLoadFields:               loadmgr.PreloadFieldIDsForSchema(coll.Schema, req.GetLoadFields()),
+			ExpectedRequiredFields:           loadmgr.FieldsToMessage(loadmgr.RequiredFieldsForSchema(coll.Schema)),
 			ExpectedPriority:                 req.GetPriority(),
 			ExpectedUserSpecifiedReplicaMode: userSpecifiedReplicaMode,
+			ExpectedAutoLoad:                 autoLoad,
 		},
 	}
-	msg, err := job.GenerateAlterLoadConfigMessage(ctx, alterLoadConfigReq)
+
+	currentLoadConfig := s.qviewsRuntime.loadConfigStore.GetConfig(req.GetCollectionID())
+	msg, err := s.generateAlterLoadConfigMessageForLoadCollection(ctx, coll, currentLoadConfig, qviewsExpectedLoadConfig{
+		PartitionIDs:             partitionIDs,
+		ReplicaNumber:            expectedReplicasNumber,
+		FieldIndexID:             req.GetFieldIndexID(),
+		LoadFields:               req.GetLoadFields(),
+		Priority:                 req.GetPriority(),
+		UserSpecifiedReplicaMode: userSpecifiedReplicaMode,
+		AutoLoad:                 autoLoad,
+	})
 	if err != nil {
 		return err
 	}
@@ -197,12 +216,115 @@ func getClusterLevelLoadConfigForForceOverride() (int32, []string, bool) {
 	return replicaNumber, resourceGroups, true
 }
 
+type qviewsExpectedLoadConfig struct {
+	AutoLoad                 bool
+	PartitionIDs             []int64
+	ReplicaNumber            map[string]int
+	FieldIndexID             map[int64]int64
+	LoadFields               []int64
+	Priority                 commonpb.LoadPriority
+	UserSpecifiedReplicaMode bool
+}
+
+func (s *Server) generateAlterLoadConfigMessageForLoadCollection(
+	ctx context.Context,
+	coll *metacache.CollectionInfo,
+	current *loadmgr.LoadConfig,
+	expected qviewsExpectedLoadConfig,
+) (message.BroadcastMutableMessage, error) {
+	replicas, err := s.generateQViewsReplicaConfigs(ctx, current, expected)
+	if err != nil {
+		return nil, err
+	}
+	header := &messagespb.AlterLoadConfigMessageHeader{
+		DbId:                     coll.DatabaseID,
+		CollectionId:             coll.ID,
+		PartitionIds:             sortedInt64s(expected.PartitionIDs),
+		LoadFields:               generateQViewsLoadFields(loadmgr.PreloadFieldIDsForSchema(coll.Schema, expected.LoadFields), expected.FieldIndexID),
+		RequiredFields:           loadmgr.FieldsToMessage(loadmgr.RequiredFieldsForSchema(coll.Schema)),
+		Replicas:                 replicas,
+		UserSpecifiedReplicaMode: expected.UserSpecifiedReplicaMode,
+		AutoLoad:                 expected.AutoLoad,
+	}
+	if proto.Equal(loadConfigIntoAlterLoadConfigHeader(current), header) {
+		return nil, nil
+	}
+	return message.NewAlterLoadConfigMessageBuilderV2().
+		WithHeader(header).
+		WithBody(&messagespb.AlterLoadConfigMessageBody{}).
+		WithControlChannelBroadcast().
+		MustBuildBroadcast(), nil
+}
+
+func (s *Server) generateQViewsReplicaConfigs(
+	ctx context.Context,
+	current *loadmgr.LoadConfig,
+	expected qviewsExpectedLoadConfig,
+) ([]*messagespb.LoadReplicaConfig, error) {
+	replicas, err := loadmgr.ReconcileReplicas(current.SortedReplicas(), expected.ReplicaNumber, expected.Priority, s.idAllocator)
+	if err != nil {
+		return nil, err
+	}
+	return loadmgr.ReplicasToMessage(replicas), nil
+}
+
+func loadConfigIntoAlterLoadConfigHeader(cfg *loadmgr.LoadConfig) *messagespb.AlterLoadConfigMessageHeader {
+	if cfg == nil {
+		return nil
+	}
+	return &messagespb.AlterLoadConfigMessageHeader{
+		DbId:                     cfg.DbID,
+		CollectionId:             cfg.CollectionID,
+		PartitionIds:             sortedInt64s(cfg.PartitionIDs),
+		LoadFields:               loadmgr.FieldsToMessage(cloneAndSortLoadFields(cfg.LoadFields)),
+		RequiredFields:           loadmgr.FieldsToMessage(cloneAndSortLoadFields(cfg.RequiredFields)),
+		Replicas:                 loadmgr.ReplicasToMessage(cfg.SortedReplicas()),
+		UserSpecifiedReplicaMode: cfg.UserSpecifiedReplicaMode,
+		AutoLoad:                 cfg.AutoLoad,
+	}
+}
+
+func generateQViewsLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
+	loadFields := lo.Map(loadedFields, func(fieldID int64, _ int) *messagespb.LoadFieldConfig {
+		return &messagespb.LoadFieldConfig{
+			FieldId: fieldID,
+			IndexId: fieldIndexID[fieldID],
+		}
+	})
+	sort.Slice(loadFields, func(i, j int) bool {
+		return loadFields[i].GetFieldId() < loadFields[j].GetFieldId()
+	})
+	return loadFields
+}
+
+func cloneAndSortLoadFields(fields []*viewpb.LoadFieldConfig) []*viewpb.LoadFieldConfig {
+	out := make([]*viewpb.LoadFieldConfig, 0, len(fields))
+	for _, field := range fields {
+		out = append(out, &viewpb.LoadFieldConfig{
+			FieldId:  field.GetFieldId(),
+			IndexIds: append([]int64(nil), field.GetIndexIds()...),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].GetFieldId() < out[j].GetFieldId()
+	})
+	return out
+}
+
+func sortedInt64s(values []int64) []int64 {
+	out := append([]int64{}, values...)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i] < out[j]
+	})
+	return out
+}
+
 // getDefaultResourceGroupsAndReplicaNumber gets the default resource groups and replica number for the collection.
 func (s *Server) getDefaultResourceGroupsAndReplicaNumber(ctx context.Context, replicaNumber int32, resourceGroups []string, collectionID int64) (int32, []string, error) {
 	// so only both replica and resource groups didn't set in request, it will turn to use the configured load info
 	if replicaNumber <= 0 && len(resourceGroups) == 0 {
 		// when replica number or resource groups is not set, use pre-defined load config
-		rgs, replicas, err := s.broker.GetCollectionLoadInfo(ctx, collectionID)
+		rgs, replicas, err := s.meta.GetCollectionLoadInfo(ctx, collectionID)
 		if err != nil {
 			mlog.Warn(ctx, "failed to get pre-defined load info", mlog.Err(err))
 		} else {
@@ -224,6 +346,9 @@ func (s *Server) getDefaultResourceGroupsAndReplicaNumber(ctx context.Context, r
 }
 
 func (s *Server) getCurrentLoadConfig(ctx context.Context, collectionID int64) job.CurrentLoadConfig {
+	if s.qviewsRuntime != nil {
+		return qviewsCurrentLoadConfig(s.qviewsRuntime.loadConfigStore.GetConfig(collectionID))
+	}
 	partitionList := s.meta.GetPartitionsByCollection(ctx, collectionID)
 	loadedPartitions := make(map[int64]*meta.Partition)
 	for _, partitioin := range partitionList {
@@ -240,4 +365,30 @@ func (s *Server) getCurrentLoadConfig(ctx context.Context, collectionID int64) j
 		Partitions: loadedPartitions,
 		Replicas:   loadedReplicas,
 	}
+}
+
+// qviewsCurrentLoadConfig adapts desired placement to the existing admission
+// checks without consulting the legacy collection/replica caches.
+func qviewsCurrentLoadConfig(cfg *loadmgr.LoadConfig) job.CurrentLoadConfig {
+	current := job.CurrentLoadConfig{Partitions: make(map[int64]*meta.Partition), Replicas: make(map[int64]*meta.Replica)}
+	if cfg == nil {
+		return current
+	}
+	info := &querypb.CollectionLoadInfo{CollectionID: cfg.CollectionID, DbID: cfg.DbID, ReplicaNumber: int32(len(cfg.Replicas)), Status: querypb.LoadStatus_Loaded, UserSpecifiedReplicaMode: cfg.UserSpecifiedReplicaMode, FieldIndexID: make(map[int64]int64)}
+	info.RequiredFields = loadmgr.FieldsToMessage(cloneAndSortLoadFields(cfg.RequiredFields))
+	for _, field := range cfg.LoadFields {
+		info.LoadFields = append(info.LoadFields, field.GetFieldId())
+		if len(field.GetIndexIds()) != 0 {
+			info.FieldIndexID[field.GetFieldId()] = field.GetIndexIds()[0]
+		}
+	}
+	current.Collection = &meta.Collection{CollectionLoadInfo: info}
+	current.AutoLoad = cfg.AutoLoad
+	for _, id := range cfg.PartitionIDs {
+		current.Partitions[id] = &meta.Partition{PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: cfg.CollectionID, PartitionID: id, Status: querypb.LoadStatus_Loaded}}
+	}
+	for _, replica := range cfg.Replicas {
+		current.Replicas[replica.ReplicaID] = meta.NewReplicaWithPriority(&querypb.Replica{ID: replica.ReplicaID, CollectionID: cfg.CollectionID, ResourceGroup: replica.ResourceGroup}, replica.Priority)
+	}
+	return current
 }

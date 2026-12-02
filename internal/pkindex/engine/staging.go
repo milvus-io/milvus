@@ -34,9 +34,9 @@ import (
 
 // stage writes a frozen generation out and stages its tables:
 //
-//		increment-7/                       staged-7/
+//		gen-7/                       staged-7/
 //		  000005.sst  (auto-flushed)   ══▶  1002.sst   hard links, so no copy and
-//		  memtable ─flush─▶ 000007.sst ══▶  1001.sst   they outlive increment-7/
+//		  memtable ─flush─▶ 000007.sst ══▶  1001.sst   they outlive gen-7/
 //		                                    STAGED     "1001\n1002\n"
 //
 //	 1. Clear staged-7/: debris of an earlier attempt that never finished.

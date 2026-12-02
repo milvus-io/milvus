@@ -174,8 +174,8 @@ func (kc *Catalog) ListDatabases(ctx context.Context, ts typeutil.Timestamp) ([]
 }
 
 func (kc *Catalog) CreateCollection(ctx context.Context, coll *model.Collection, ts typeutil.Timestamp) error {
-	if coll.State != pb.CollectionState_CollectionCreated {
-		return merr.WrapErrServiceInternalMsg("collection state should be created, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
+	if coll.State != pb.CollectionState_CollectionCreated && coll.State != pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceInternalMsg("collection state should be created or restoring, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
 	}
 
 	// Delegate to the composite Update, which owns the atomic-or-ordered
@@ -230,8 +230,7 @@ func buildCreateCollectionChildKvs(coll *model.Collection) (map[string]string, e
 	// save fields info to new path.
 	for _, field := range coll.Fields {
 		k := BuildFieldKey(coll.CollectionID, field.FieldID)
-		fieldInfo := model.MarshalFieldModel(field)
-		v, err := proto.Marshal(fieldInfo)
+		v, err := proto.Marshal(field)
 		if err != nil {
 			return nil, err
 		}
@@ -267,7 +266,11 @@ func (kc *Catalog) loadCollectionFromDb(ctx context.Context, dbID int64, collect
 	collKey := BuildCollectionKey(dbID, collectionID)
 	collVal, err := kc.Txn.Load(ctx, collKey)
 	if err != nil {
-		return nil, merr.WrapErrCollectionNotFound(collectionID, err.Error())
+		// Return the storage error as is. The default-database compatibility
+		// fallback must distinguish a missing key from a tombstone or an I/O
+		// failure, and callers must still see a cancellation or a timeout as
+		// such.
+		return nil, err
 	}
 
 	// Legacy SuffixSnapshot deletion with ts!=0 overwrote the plain key with a
@@ -283,8 +286,12 @@ func (kc *Catalog) loadCollectionFromDb(ctx context.Context, dbID int64, collect
 }
 
 func (kc *Catalog) loadCollectionFromDefaultDb(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) (*pb.CollectionInfo, error) {
-	if info, err := kc.loadCollectionFromDb(ctx, util.DefaultDBID, collectionID, ts); err == nil {
+	info, err := kc.loadCollectionFromDb(ctx, util.DefaultDBID, collectionID, ts)
+	if err == nil {
 		return info, nil
+	}
+	if !errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, err
 	}
 	// get collection from older version.
 	return kc.loadCollectionFromDb(ctx, util.NonDBID, collectionID, ts)
@@ -294,12 +301,21 @@ func (kc *Catalog) loadCollection(ctx context.Context, dbID int64, collectionID 
 	if isDefaultDB(dbID) {
 		info, err := kc.loadCollectionFromDefaultDb(ctx, collectionID, ts)
 		if err != nil {
+			if errors.Is(err, merr.ErrIoKeyNotFound) {
+				return nil, merr.WrapErrCollectionNotFound(collectionID)
+			}
 			return nil, err
 		}
-		kc.fixDefaultDBIDConsistency(ctx, info, ts)
+		if err := kc.fixDefaultDBIDConsistency(ctx, info, ts); err != nil {
+			return nil, err
+		}
 		return info, nil
 	}
-	return kc.loadCollectionFromDb(ctx, dbID, collectionID, ts)
+	info, err := kc.loadCollectionFromDb(ctx, dbID, collectionID, ts)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, merr.WrapErrCollectionNotFound(collectionID)
+	}
+	return info, err
 }
 
 func partitionVersionAfter210(collMeta *pb.CollectionInfo) bool {
@@ -387,184 +403,129 @@ func (kc *Catalog) AlterCredential(ctx context.Context, credential *model.Creden
 	return nil
 }
 
-func (kc *Catalog) listPartitionsAfter210(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.Partition, error) {
-	prefix := BuildPartitionPrefix(collectionID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	partitions := make([]*model.Partition, 0, len(values))
-	for _, v := range values {
-		if IsTombstone(v) {
-			continue
-		}
-		partitionMeta := &pb.PartitionInfo{}
-		err := proto.Unmarshal([]byte(v), partitionMeta)
-		if err != nil {
-			return nil, err
-		}
-		partitions = append(partitions, model.UnmarshalPartitionModel(partitionMeta))
-	}
-	return partitions, nil
-}
-
-func (kc *Catalog) batchListPartitionsAfter210(ctx context.Context, ts typeutil.Timestamp) (map[int64][]*model.Partition, error) {
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, PartitionMetaPrefix+"/")
-	if err != nil {
-		return nil, err
-	}
-
-	ret := make(map[int64][]*model.Partition)
-	for i := 0; i < len(values); i++ {
-		if IsTombstone(values[i]) {
-			continue
-		}
-		partitionMeta := &pb.PartitionInfo{}
-		err := proto.Unmarshal([]byte(values[i]), partitionMeta)
-		if err != nil {
-			return nil, err
-		}
-		collectionID := partitionMeta.GetCollectionId()
-		if ret[collectionID] == nil {
-			ret[collectionID] = make([]*model.Partition, 0)
-		}
-		ret[collectionID] = append(ret[collectionID], model.UnmarshalPartitionModel(partitionMeta))
-	}
-	return ret, nil
+// childMetadataStoredSeparately reports whether the partitions and fields of a
+// collection are stored under the child prefixes instead of in its value,
+// which is the layout since 2.1.0.
+func childMetadataStoredSeparately(collMeta *pb.CollectionInfo) bool {
+	return partitionVersionAfter210(collMeta) || fieldVersionAfter210(collMeta)
 }
 
 func fieldVersionAfter210(collMeta *pb.CollectionInfo) bool {
 	return len(collMeta.GetSchema().GetFields()) <= 0 && len(collMeta.GetSchema().GetStructArrayFields()) <= 0
 }
 
-func (kc *Catalog) listFieldsAfter210(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.Field, error) {
-	prefix := BuildFieldPrefix(collectionID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
+// The unmarshal helpers decode stored child metadata for both the per
+// collection reads and the recovery scans. A value that does not decode is
+// corrupt persisted metadata.
+
+func unmarshalPartition(value []byte) (*model.Partition, error) {
+	info := &pb.PartitionInfo{}
+	if err := proto.Unmarshal(value, info); err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "unmarshal partition metadata")
 	}
-	fields := make([]*model.Field, 0, len(values))
-	for _, v := range values {
-		if IsTombstone(v) {
-			continue
-		}
-		partitionMeta := &schemapb.FieldSchema{}
-		err := proto.Unmarshal([]byte(v), partitionMeta)
-		if err != nil {
-			return nil, err
-		}
-		fields = append(fields, model.UnmarshalFieldModel(partitionMeta))
-	}
-	return fields, nil
+	return model.UnmarshalPartitionModel(info), nil
 }
 
-func (kc *Catalog) batchListFieldsAfter210(ctx context.Context, ts typeutil.Timestamp) (map[int64][]*model.Field, error) {
-	keys, values, err := kc.Txn.LoadWithPrefix(ctx, FieldMetaPrefix+"/")
+func unmarshalField(value []byte) (*model.Field, error) {
+	info := &schemapb.FieldSchema{}
+	if err := proto.Unmarshal(value, info); err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "unmarshal field metadata")
+	}
+	return info, nil
+}
+
+func unmarshalStructArrayField(value []byte) (*model.StructArrayField, error) {
+	info := &schemapb.StructArrayFieldSchema{}
+	if err := proto.Unmarshal(value, info); err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "unmarshal struct array field metadata")
+	}
+	// info was just decoded and is owned by nobody else, so the model
+	// keeps its sub-fields instead of copying them, as unmarshalField does.
+	return &model.StructArrayField{
+		FieldID:     info.GetFieldID(),
+		Name:        info.GetName(),
+		Description: info.GetDescription(),
+		Fields:      info.GetFields(),
+		TypeParams:  info.GetTypeParams(),
+		Nullable:    info.GetNullable(),
+	}, nil
+}
+
+func unmarshalFunction(value []byte) (*model.Function, error) {
+	info := &schemapb.FunctionSchema{}
+	if err := proto.Unmarshal(value, info); err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "unmarshal function metadata")
+	}
+	return model.UnmarshalFunctionModel(info), nil
+}
+
+// listChildMetadata reads the entries under prefix and decodes the ones that
+// are not legacy tombstones.
+func listChildMetadata[T any](ctx context.Context, txn kv.TxnKV, prefix string, decode func([]byte) (T, error)) ([]T, error) {
+	_, values, err := txn.LoadWithPrefix(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
-
-	ret := make(map[int64][]*model.Field)
-	for i := 0; i < len(values); i++ {
-		if IsTombstone(values[i]) {
+	children := make([]T, 0, len(values))
+	for _, value := range values {
+		if IsTombstone(value) {
 			continue
 		}
-		fieldMeta := &schemapb.FieldSchema{}
-		err := proto.Unmarshal([]byte(values[i]), fieldMeta)
+		child, err := decode([]byte(value))
 		if err != nil {
 			return nil, err
 		}
-
-		collectionID, err := strconv.ParseInt(strings.Split(keys[i], "/")[2], 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		if ret[collectionID] == nil {
-			ret[collectionID] = make([]*model.Field, 0)
-		}
-		ret[collectionID] = append(ret[collectionID], model.UnmarshalFieldModel(fieldMeta))
+		children = append(children, child)
 	}
-	return ret, nil
+	return children, nil
+}
+
+func (kc *Catalog) listPartitionsAfter210(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.Partition, error) {
+	return listChildMetadata(ctx, kc.Txn, BuildPartitionPrefix(collectionID), unmarshalPartition)
+}
+
+func (kc *Catalog) listFieldsAfter210(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.Field, error) {
+	return listChildMetadata(ctx, kc.Txn, BuildFieldPrefix(collectionID), unmarshalField)
 }
 
 func (kc *Catalog) listStructArrayFieldsAfter210(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.StructArrayField, error) {
-	prefix := BuildStructArrayFieldPrefix(collectionID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	structFields := make([]*model.StructArrayField, 0, len(values))
-	for _, v := range values {
-		if IsTombstone(v) {
-			continue
-		}
-		partitionMeta := &schemapb.StructArrayFieldSchema{}
-		err := proto.Unmarshal([]byte(v), partitionMeta)
-		if err != nil {
-			return nil, err
-		}
-		structFields = append(structFields, model.UnmarshalStructArrayFieldModel(partitionMeta))
-	}
-	return structFields, nil
+	return listChildMetadata(ctx, kc.Txn, BuildStructArrayFieldPrefix(collectionID), unmarshalStructArrayField)
 }
 
 func (kc *Catalog) listFunctions(ctx context.Context, collectionID typeutil.UniqueID, ts typeutil.Timestamp) ([]*model.Function, error) {
-	prefix := BuildFunctionPrefix(collectionID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	functions := make([]*model.Function, 0, len(values))
-	for _, v := range values {
-		if IsTombstone(v) {
-			continue
-		}
-		functionSchema := &schemapb.FunctionSchema{}
-		err := proto.Unmarshal([]byte(v), functionSchema)
-		if err != nil {
-			return nil, err
-		}
-		functions = append(functions, model.UnmarshalFunctionModel(functionSchema))
-	}
-	return functions, nil
+	return listChildMetadata(ctx, kc.Txn, BuildFunctionPrefix(collectionID), unmarshalFunction)
 }
 
-func (kc *Catalog) batchListFunctions(ctx context.Context, ts typeutil.Timestamp) (map[int64][]*model.Function, error) {
-	keys, values, err := kc.Txn.LoadWithPrefix(ctx, FunctionMetaPrefix+"/")
-	if err != nil {
-		return nil, err
+// decodeCollection decodes a stored collection, moves a collection still
+// marked with util.NonDBID to the default database, and reports whether its
+// partitions and fields are stored under the child prefixes.
+func (kc *Catalog) decodeCollection(ctx context.Context, value []byte, ts typeutil.Timestamp) (*model.Collection, bool, error) {
+	collMeta := &pb.CollectionInfo{}
+	if err := proto.Unmarshal(value, collMeta); err != nil {
+		return nil, false, merr.WrapErrDataIntegrity(err, "unmarshal collection metadata")
 	}
-	ret := make(map[int64][]*model.Function)
-	for i := 0; i < len(values); i++ {
-		if IsTombstone(values[i]) {
-			continue
-		}
-		functionSchema := &schemapb.FunctionSchema{}
-		err := proto.Unmarshal([]byte(values[i]), functionSchema)
-		if err != nil {
-			return nil, err
-		}
-		collectionID, err := strconv.ParseInt(strings.Split(keys[i], "/")[2], 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		if ret[collectionID] == nil {
-			ret[collectionID] = make([]*model.Function, 0)
-		}
-		ret[collectionID] = append(ret[collectionID], model.UnmarshalFunctionModel(functionSchema))
+	if err := kc.fixDefaultDBIDConsistency(ctx, collMeta, ts); err != nil {
+		return nil, false, err
 	}
-	return ret, nil
+	return model.UnmarshalCollectionModel(collMeta), childMetadataStoredSeparately(collMeta), nil
 }
 
 func (kc *Catalog) appendPartitionAndFieldsInfo(ctx context.Context, collMeta *pb.CollectionInfo,
 	ts typeutil.Timestamp,
 ) (*model.Collection, error) {
 	collection := model.UnmarshalCollectionModel(collMeta)
-
-	if !partitionVersionAfter210(collMeta) && !fieldVersionAfter210(collMeta) {
+	if !childMetadataStoredSeparately(collMeta) {
 		return collection, nil
 	}
+	if err := kc.loadChildMetadata(ctx, collection, ts); err != nil {
+		return nil, err
+	}
+	return collection, nil
+}
 
+// loadChildMetadata replaces the partitions, fields, struct array fields and
+// functions of collection with the ones stored under its child prefixes.
+func (kc *Catalog) loadChildMetadata(ctx context.Context, collection *model.Collection, ts typeutil.Timestamp) error {
 	var (
 		partitions        []*model.Partition
 		fields            []*model.Field
@@ -600,58 +561,14 @@ func (kc *Catalog) appendPartitionAndFieldsInfo(ctx context.Context, collMeta *p
 	})
 
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return err
 	}
 
 	collection.Partitions = partitions
 	collection.Fields = fields
 	collection.StructArrayFields = structArrayFields
 	collection.Functions = functions
-	return collection, nil
-}
-
-func (kc *Catalog) batchAppendPartitionAndFieldsInfo(ctx context.Context, collMeta []*pb.CollectionInfo,
-	ts typeutil.Timestamp,
-) ([]*model.Collection, error) {
-	var partitionMetaMap map[int64][]*model.Partition
-	var fieldMetaMap map[int64][]*model.Field
-	var functionMetaMap map[int64][]*model.Function
-	ret := make([]*model.Collection, 0)
-	for _, coll := range collMeta {
-		collection := model.UnmarshalCollectionModel(coll)
-		if partitionVersionAfter210(coll) || fieldVersionAfter210(coll) {
-			if len(partitionMetaMap) == 0 {
-				var err error
-				partitionMetaMap, err = kc.batchListPartitionsAfter210(ctx, ts)
-				if err != nil {
-					return nil, err
-				}
-
-				fieldMetaMap, err = kc.batchListFieldsAfter210(ctx, ts)
-				if err != nil {
-					return nil, err
-				}
-
-				functionMetaMap, err = kc.batchListFunctions(ctx, ts)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-			if partitionMetaMap[collection.CollectionID] != nil {
-				collection.Partitions = partitionMetaMap[collection.CollectionID]
-			}
-			if fieldMetaMap[collection.CollectionID] != nil {
-				collection.Fields = fieldMetaMap[collection.CollectionID]
-			}
-			if functionMetaMap[collection.CollectionID] != nil {
-				collection.Functions = functionMetaMap[collection.CollectionID]
-			}
-		}
-		ret = append(ret, collection)
-	}
-
-	return ret, nil
+	return nil
 }
 
 func (kc *Catalog) GetCollectionByID(ctx context.Context, dbID int64, ts typeutil.Timestamp, collectionID typeutil.UniqueID) (*model.Collection, error) {
@@ -783,8 +700,7 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 		for _, field := range newColl.Fields {
 			newFieldIDs[field.FieldID] = struct{}{}
 			k := BuildFieldKey(newColl.CollectionID, field.FieldID)
-			fieldInfo := model.MarshalFieldModel(field)
-			v, err := proto.Marshal(fieldInfo)
+			v, err := proto.Marshal(field)
 			if err != nil {
 				return err
 			}
@@ -1028,16 +944,15 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 		i := i
 		val := val
 		futures = append(futures, kc.pool.Submit(func() (any, error) {
-			collMeta := &pb.CollectionInfo{}
-			err := proto.Unmarshal([]byte(val), collMeta)
+			collection, childMetaStoredSeparately, err := kc.decodeCollection(ctx, []byte(val), ts)
 			if err != nil {
 				mlog.Warn(ctx, "unmarshal collection info failed", mlog.Err(err))
 				return nil, err
 			}
-			kc.fixDefaultDBIDConsistency(ctx, collMeta, ts)
-			collection, err := kc.appendPartitionAndFieldsInfo(ctx, collMeta, ts)
-			if err != nil {
-				return nil, err
+			if childMetaStoredSeparately {
+				if err := kc.loadChildMetadata(ctx, collection, ts); err != nil {
+					return nil, err
+				}
 			}
 			colls[i] = collection
 			return nil, nil
@@ -1056,15 +971,18 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 // all collections in default database should be marked with dbID 1.
 // this method also update dbid in meta store when dbid is 0
 // see also: https://github.com/milvus-io/milvus/issues/33608
-func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) {
+func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) error {
 	if collMeta.DbId == util.NonDBID {
 		coll := model.UnmarshalCollectionModel(collMeta)
 		cloned := coll.Clone()
 		cloned.DBID = util.DefaultDBID
-		kc.AlterCollectionDB(ctx, coll, cloned, ts)
+		if err := kc.AlterCollectionDB(ctx, coll, cloned, ts); err != nil {
+			return err
+		}
 
 		collMeta.DbId = util.DefaultDBID
 	}
+	return nil
 }
 
 func (kc *Catalog) listAliasesBefore210(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {
@@ -1468,6 +1386,7 @@ func logicalGranteeKeyFromEtcdKey(ctx context.Context, granteePrefix string, key
 }
 
 func findOtherGranteeWithIDFromKeys(ctx context.Context, granteePrefix string, granteeKey string, idStr string, keys []string, values []string) (string, error) {
+	var ownerKeys []string
 	for i, key := range keys {
 		if i >= len(values) {
 			mlog.Warn(ctx, "grantee key has no matching id value while checking grantee id sharing",
@@ -1477,6 +1396,13 @@ func findOtherGranteeWithIDFromKeys(ctx context.Context, granteePrefix string, g
 		if values[i] != idStr {
 			continue
 		}
+		ownerKeys = append(ownerKeys, key)
+	}
+	return findOtherGranteeWithIDFromOwnerKeys(ctx, granteePrefix, granteeKey, idStr, ownerKeys)
+}
+
+func findOtherGranteeWithIDFromOwnerKeys(ctx context.Context, granteePrefix string, granteeKey string, idStr string, ownerKeys []string) (string, error) {
+	for _, key := range ownerKeys {
 		logicalKey, ok := logicalGranteeKeyFromEtcdKey(ctx, granteePrefix, key)
 		if !ok {
 			return "", newSharedGranteeIDError(idStr, granteeKey, key)
@@ -2087,6 +2013,8 @@ func (kc *Catalog) ListPolicy(ctx context.Context, tenant string) ([]*milvuspb.G
 		mlog.Error(ctx, "fail to load all grant privilege entities", mlog.String("key", granteeKey), mlog.Err(err))
 		return []*milvuspb.GrantEntity{}, err
 	}
+	var granteeOwnerKeys, granteeIDKeys map[string][]string
+	var granteesValidated, idsLoaded bool
 
 	for i, key := range keys {
 		grantInfos := typeutil.AfterN(key, granteeKey, "/")
@@ -2097,11 +2025,77 @@ func (kc *Catalog) ListPolicy(ctx context.Context, tenant string) ([]*milvuspb.G
 			mlog.Warn(ctx, "invalid grantee key", mlog.String("string", key), mlog.String("sub_string", granteeKey))
 			continue
 		}
+		// Validate only when a valid grantee is encountered, as in the per-ID
+		// loader. Empty or entirely malformed grantee lists need no privilege read.
+		if !granteesValidated {
+			if err := validateLoadedGrantees(keys, values); err != nil {
+				return []*milvuspb.GrantEntity{}, err
+			}
+			granteesValidated = true
+		}
 		logicalGranteeKey := fmt.Sprintf("%s/%s/%s/%s", GranteePrefix, grantInfos[0], grantInfos[1], grantInfos[2])
-		idKeys, _, granteeIDKey, err := kc.loadGranteeIDPrefixWithLoadedGrantees(ctx, tenant, logicalGranteeKey, values[i], keys, values)
-		if err != nil {
-			mlog.Error(ctx, "fail to load the grantee ids", mlog.String("key", granteeIDKey), mlog.Err(err))
-			return []*milvuspb.GrantEntity{}, err
+		idStr := values[i]
+		if isLegacyGranteeID(idStr) && idStr != crypto.GranteeID(logicalGranteeKey) {
+			// Modern IDs need no ownership index. Build it once when a legacy
+			// ID first requires a collision check, preserving the original order.
+			if granteeOwnerKeys == nil {
+				granteeOwnerKeys = make(map[string][]string)
+				for j, ownerKey := range keys {
+					granteeOwnerKeys[values[j]] = append(granteeOwnerKeys[values[j]], ownerKey)
+				}
+			}
+			legacyIDPrefix := funcutil.HandleTenantForEtcdPrefix(GranteeIDPrefix, tenant, idStr)
+			otherGranteeKey, err := findOtherGranteeWithIDFromOwnerKeys(ctx, granteeKey, logicalGranteeKey, idStr, granteeOwnerKeys[idStr])
+			if err != nil {
+				mlog.Error(ctx, "fail to load the grantee ids", mlog.String("key", legacyIDPrefix), mlog.Err(err))
+				return []*milvuspb.GrantEntity{}, err
+			}
+			if otherGranteeKey != "" {
+				err := newSharedGranteeIDError(idStr, logicalGranteeKey, otherGranteeKey)
+				mlog.Error(ctx, "fail to load the grantee ids", mlog.String("key", legacyIDPrefix), mlog.Err(err))
+				return []*milvuspb.GrantEntity{}, err
+			}
+		}
+
+		// Load lazily after this grantee's ownership check. Moving the read
+		// before that check would change which error is returned first.
+		if !idsLoaded {
+			// A tenant-wide scan trades fewer requests for reading and indexing
+			// all privilege keys, including orphaned IDs left by migrations/deletions.
+			granteeIDPrefix := funcutil.HandleTenantForEtcdPrefix(GranteeIDPrefix, tenant)
+			allIDKeys, _, err := kc.Txn.LoadWithPrefix(ctx, granteeIDPrefix)
+			if err != nil {
+				if !errors.Is(err, merr.ErrIoKeyNotFound) {
+					mlog.Error(ctx, "fail to load all grantee ids", mlog.String("key", granteeIDPrefix), mlog.Err(err))
+					return []*milvuspb.GrantEntity{}, err
+				}
+				// The per-ID loader treats a missing prefix as an empty candidate.
+				allIDKeys = nil
+			}
+			granteeIDKeys = make(map[string][]string)
+			for _, idKey := range allIDKeys {
+				granteeIDInfos := typeutil.AfterN(idKey, granteeIDPrefix, "/")
+				if len(granteeIDInfos) < 2 || funcutil.IsEmptyString(granteeIDInfos[0]) {
+					mlog.Warn(ctx, "invalid grantee id", mlog.String("string", idKey), mlog.String("sub_string", granteeIDPrefix))
+					continue
+				}
+				granteeIDKeys[granteeIDInfos[0]] = append(granteeIDKeys[granteeIDInfos[0]], idKey)
+			}
+			idsLoaded = true
+		}
+
+		var idKeys []string
+		var granteeIDKey string
+		for _, candidate := range granteeIDCandidates(logicalGranteeKey, idStr) {
+			candidatePrefix := funcutil.HandleTenantForEtcdPrefix(GranteeIDPrefix, tenant, candidate)
+			if granteeIDKey == "" {
+				granteeIDKey = candidatePrefix
+			}
+			if candidateKeys := granteeIDKeys[candidate]; len(candidateKeys) > 0 {
+				idKeys = candidateKeys
+				granteeIDKey = candidatePrefix
+				break
+			}
 		}
 		for _, idKey := range idKeys {
 			granteeIDInfos := typeutil.AfterN(idKey, granteeIDKey, "/")

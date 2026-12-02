@@ -1322,7 +1322,7 @@ func TestTimeTickDropsThePendingWritesOfEndedTxns(t *testing.T) {
 	require.Equal(t, []int64{txnID}, dedup.PendingTxnIDsForTest(target))
 
 	// an exclusive DDL fails the transaction. The manager forgets the session.
-	manager.FailTxnAtVChannel(testVChannel)
+	manager.FailTxnAtVChannel(testVChannel, 21)
 	_, err = manager.GetSessionOfTxn(txnCtx.TxnID)
 	require.Error(t, err)
 

@@ -19,12 +19,15 @@ package packed
 #include <stdint.h>
 #include <stdlib.h>
 #include "milvus-storage/ffi_c.h"
+#include "milvus-storage/ffi_internal/ffi_error_code.h"
 #include "milvus-storage/ffi_exttable_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
+#include "common/type_c.h"
+CStatus ReadMilvusTableManifestFieldMapping(const LoonColumnGroups* groups, char** output);
 
-LoonFFIResult loon_milvus_table_create_manifest_from_segment_manifests(
-    const char* base_path,
+LoonFFIResult loon_milvus_table_append_source_manifests(
+    LoonTransactionHandle transaction,
     char** source_manifest_paths,
     const int64_t* source_row_counts,
     size_t num_source_manifests,
@@ -33,13 +36,16 @@ LoonFFIResult loon_milvus_table_create_manifest_from_segment_manifests(
     const char* external_source,
     const LoonProperties* properties,
     int has_external_primary_key,
-    char** out_manifest_path);
+    const char* field_id_mapping);
 */
 import "C"
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"sort"
 	"strconv"
@@ -53,6 +59,8 @@ import (
 )
 
 const (
+	// MilvusTableFieldIDMappingProperty binds target field IDs to physical source columns.
+	MilvusTableFieldIDMappingProperty     = "milvus_table.field_id_mapping"
 	milvusTableSourceManifestPathProperty = "milvus_table.source_manifest_path"
 	milvusTableSourceRowCountProperty     = "milvus_table.source_row_count"
 )
@@ -85,11 +93,142 @@ type manifestColumnGroup struct {
 	Format    string
 }
 
-// External-table refresh assumes existing file ranges are immutable; overwrite
-// is unsupported. Properties are preserved for reads, but are deliberately not
-// hashed into fragment identity.
-func fragmentIdentity(f Fragment) string {
-	return fmt.Sprintf("%s:%d:%d", f.FilePath, f.StartRow, f.EndRow)
+// paimonFileMetadataProperty carries the opaque per-file descriptor attached
+// by the milvus-storage explore pass; its JSON shape is owned by
+// milvus-storage and only the routing fields below are interpreted here.
+const (
+	paimonFileMetadataProperty = "metadata"
+	paimonMetadataVersion      = 1
+)
+
+type paimonRoutingMetadata struct {
+	Version  int    `json:"version"`
+	ReadPath string `json:"read_path"`
+	Bucket   *int32 `json:"bucket"`
+}
+
+func parsePaimonRoutingMetadata(properties map[string]string) (string, paimonRoutingMetadata, error) {
+	raw, found := properties[paimonFileMetadataProperty]
+	if !found {
+		return "", paimonRoutingMetadata{}, merr.WrapErrServiceInternalMsg("Paimon fragment has no metadata descriptor")
+	}
+	var metadata paimonRoutingMetadata
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+		return "", paimonRoutingMetadata{}, merr.WrapErrServiceInternalMsg("invalid Paimon metadata descriptor: %v", err)
+	}
+	if metadata.Version != paimonMetadataVersion {
+		return "", paimonRoutingMetadata{}, merr.WrapErrServiceInternalMsg(
+			"unsupported Paimon metadata version %d, expected %d", metadata.Version, paimonMetadataVersion)
+	}
+	if metadata.ReadPath != "direct-file" && metadata.ReadPath != PaimonDataSplitReadPath {
+		return "", paimonRoutingMetadata{}, merr.WrapErrServiceInternalMsg("invalid Paimon read_path %q", metadata.ReadPath)
+	}
+	return raw, metadata, nil
+}
+
+// PaimonRoutingMeta extracts the fields used for fragment splitting and
+// segment packing. Paimon fragments must carry valid storage-owned metadata;
+// silently treating a malformed DataSplit as a regular file would make it
+// splittable and violate its snapshot boundary.
+func PaimonRoutingMeta(properties map[string]string) (readPath string, bucket int32, err error) {
+	_, metadata, err := parsePaimonRoutingMetadata(properties)
+	if err != nil {
+		return "", 0, err
+	}
+	if metadata.ReadPath == PaimonDataSplitReadPath && metadata.Bucket == nil {
+		return "", 0, merr.WrapErrServiceInternalMsg("Paimon metadata descriptor has no bucket")
+	}
+	if metadata.Bucket == nil {
+		return metadata.ReadPath, 0, nil
+	}
+	return metadata.ReadPath, *metadata.Bucket, nil
+}
+
+// paimonDirectFileIdentity excludes snapshot_id so an unchanged append-only
+// file can retain its segment across refreshes. Every other current or future
+// descriptor field remains part of the canonical property hash. DataSplits use
+// the unmodified property hash because their descriptors pin a snapshot.
+func paimonDirectFileIdentity(f Fragment, base, raw string, metadata paimonRoutingMetadata) (string, bool) {
+	if metadata.ReadPath != "direct-file" {
+		return "", false
+	}
+
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var descriptor map[string]any
+	if err := decoder.Decode(&descriptor); err != nil {
+		return "", false
+	}
+	delete(descriptor, "snapshot_id")
+	canonicalMetadata, err := json.Marshal(descriptor)
+	if err != nil {
+		return "", false
+	}
+
+	properties := maps.Clone(f.Properties)
+	properties[paimonFileMetadataProperty] = string(canonicalMetadata)
+	return "paimon-direct|" + fragmentIdentityWithProperties(base, properties), true
+}
+
+func fragmentIdentityWithProperties(base string, properties map[string]string) string {
+	if len(properties) == 0 {
+		return base
+	}
+	keys := make([]string, 0, len(properties))
+	for key := range properties {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var canonical strings.Builder
+	for _, key := range keys {
+		value := properties[key]
+		canonical.WriteString(strconv.Itoa(len(key)))
+		canonical.WriteString(":")
+		canonical.WriteString(key)
+		canonical.WriteString(strconv.Itoa(len(value)))
+		canonical.WriteString(":")
+		canonical.WriteString(value)
+	}
+	digest := sha256.Sum256([]byte(canonical.String()))
+	return fmt.Sprintf("%s:%x", base, digest)
+}
+
+// deltaLakeMetadata identifies the snapshot descriptor emitted by milvus-storage.
+// Keep the original properties for hashing so future descriptor fields participate
+// in identity without needing to be interpreted here.
+type deltaLakeMetadata struct {
+	Version         int    `json:"version"`
+	TableURI        string `json:"table_uri"`
+	SnapshotVersion *int64 `json:"snapshot_version"`
+}
+
+func parseDeltaLakeMetadata(properties map[string]string) (deltaLakeMetadata, bool) {
+	var metadata deltaLakeMetadata
+	if err := json.Unmarshal([]byte(properties["metadata"]), &metadata); err != nil {
+		return metadata, false
+	}
+	return metadata, metadata.Version == 1 && metadata.TableURI != "" &&
+		metadata.SnapshotVersion != nil && *metadata.SnapshotVersion >= 0
+}
+
+// FragmentIdentity uses immutable file ranges for ordinary external files.
+// Source manifests are matched by revision rather than JSON spelling.
+// Delta and Paimon also include the descriptor because a deletion vector can change
+// the rows in an unchanged physical file. Deltalogs remain outside this identity:
+// milvus-table refreshes them in-place.
+func FragmentIdentity(f Fragment) string {
+	base := fmt.Sprintf("%s:%d:%d", ManifestPathKey(f.FilePath), f.StartRow, f.EndRow)
+	if _, ok := parseDeltaLakeMetadata(f.Properties); ok {
+		return "deltalake|" + fragmentIdentityWithProperties(base, f.Properties)
+	}
+	raw, metadata, err := parsePaimonRoutingMetadata(f.Properties)
+	if err != nil {
+		return base
+	}
+	if identity, ok := paimonDirectFileIdentity(f, base, raw, metadata); ok {
+		return identity
+	}
+	return fragmentIdentityWithProperties(base, f.Properties)
 }
 
 func sameFragmentSet(a, b []Fragment) bool {
@@ -99,10 +238,10 @@ func sameFragmentSet(a, b []Fragment) bool {
 
 	seen := make(map[string]int, len(a))
 	for _, fragment := range a {
-		seen[fragmentIdentity(fragment)]++
+		seen[FragmentIdentity(fragment)]++
 	}
 	for _, fragment := range b {
-		identity := fragmentIdentity(fragment)
+		identity := FragmentIdentity(fragment)
 		if seen[identity] == 0 {
 			return false
 		}
@@ -117,7 +256,7 @@ func manifestColumnGroupsToFragments(groups []manifestColumnGroup) []Fragment {
 
 	for _, group := range groups {
 		for _, fragment := range group.Fragments {
-			identity := fragmentIdentity(fragment)
+			identity := FragmentIdentity(fragment)
 			if _, ok := seen[identity]; ok {
 				continue
 			}
@@ -187,33 +326,25 @@ func CreateManifestForSegment(
 	}
 	defer C.loon_properties_free(cProperties)
 
-	// Convert base path to C string
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
-	// Begin transaction (read_version=0 for earliest, retry_limit=10)
-	var transactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(0), C.int64_t(-1), C.LOON_TRANSACTION_RESOLVE_OVERWRITE /* resolve_id */, getRetryLimit() /* retry_limit */, &transactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
+	// Begin transaction at the earliest version
+	transactionHandle, err := openTransaction(context.Background(), ManifestJSON{BasePath: basePath, ManifestVersion: ManifestEarliest}, cProperties,
+		C.LOON_TRANSACTION_RESOLVE_OVERWRITE, getRetryLimit())
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "loon_transaction_open failed")
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
 
 	// Append files to transaction
-	result = C.loon_transaction_append_files(transactionHandle, columnGroups)
+	result := C.loon_transaction_append_files(transactionHandle, columnGroups)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return "", merr.WrapErrStorage(err, "loon_transaction_append_files failed")
 	}
 
-	// Commit transaction
-	var committedVersion C.int64_t
-	result = C.loon_transaction_commit(transactionHandle, &committedVersion, nil)
-	if err := HandleLoonFFIResult(result); err != nil {
+	manifestPath, err := commitTransaction(transactionHandle, basePath, storageConfig)
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "loon_transaction_commit failed")
 	}
-
-	// Return manifest path using the helper function
-	return MarshalManifestPath(basePath, int64(committedVersion)), nil
+	return manifestPath, nil
 }
 
 // CreateMilvusTableManifestFromSegmentManifests builds a target external
@@ -229,6 +360,21 @@ func CreateMilvusTableManifestFromSegmentManifests(
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
 ) (string, error) {
+	return createMilvusTableManifest(context.Background(), basePath, columns, fragments, storageConfig, extfs, nil)
+}
+
+// createMilvusTableManifest stages all target-owned artifacts before importing
+// the source. Source bloom-filter stats therefore win duplicate keys, matching
+// rebuild-then-carry, while source text/JSON stats are never imported.
+func createMilvusTableManifest(
+	ctx context.Context,
+	basePath string,
+	columns []string,
+	fragments []Fragment,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	updates *ManifestUpdates,
+) (string, error) {
 	if len(fragments) == 0 {
 		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
 	}
@@ -242,6 +388,9 @@ func CreateMilvusTableManifestFromSegmentManifests(
 		if fragment.RowCount <= 0 {
 			return "", merr.WrapErrServiceInternalMsg("milvus-table source fragment %s has non-positive row count %d", fragment.FilePath, fragment.RowCount)
 		}
+	}
+	if updates != nil && len(updates.ColumnGroups) > 0 {
+		return "", merr.WrapErrDataIntegrityMsg("milvus-table manifest does not support target-local column groups")
 	}
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
@@ -294,13 +443,41 @@ func CreateMilvusTableManifestFromSegmentManifests(
 		cColumnsPtr = &cColumns[0]
 	}
 
-	var outManifestPath *C.char
+	// Start from an empty snapshot in the SAME segment namespace. Delta-log
+	// updates append, even with OVERWRITE; opening the old version would retain
+	// its stale deletes. Version allocation still advances past existing files.
+	var handle C.LoonTransactionHandle
+	acquireManifestFFI(context.Background())
+	err = HandleLoonFFIResult(C.loon_transaction_open(cBasePath, cProperties,
+		C.int64_t(ManifestEarliest), C.int64_t(-1), C.LOON_TRANSACTION_RESOLVE_OVERWRITE,
+		getRetryLimit(), &handle))
+	releaseManifestFFI()
+	if err != nil {
+		return "", merr.WrapErrStorage(err, "begin milvus-table manifest")
+	}
+	defer C.loon_transaction_destroy(handle)
+	if updates != nil {
+		if err := applyManifestUpdates(handle, updates, nil); err != nil {
+			return "", err
+		}
+	}
 	hasExternalPrimaryKey := C.int(0)
 	if extfs.MilvusTablePKMode.usesExternalPrimaryKey() {
 		hasExternalPrimaryKey = C.int(1)
 	}
-	result := C.loon_milvus_table_create_manifest_from_segment_manifests(
-		cBasePath,
+	rawMapping := fragments[0].Properties[MilvusTableFieldIDMappingProperty]
+	if strings.IndexByte(rawMapping, 0) >= 0 {
+		return "", merr.WrapErrParameterInvalidMsg("milvus-table field mapping contains a NUL byte")
+	}
+	cFieldIDMapping := C.CString(rawMapping)
+	defer C.free(unsafe.Pointer(cFieldIDMapping))
+	// The call reads the source segment manifests and writes the new target
+	// manifest, blocking this goroutine's OS thread; bound it process-wide.
+	// Release before commitTransaction, which acquires its own slot: holding
+	// this one through it would nest and deadlock a budget of one.
+	acquireManifestFFI(context.Background())
+	result := C.loon_milvus_table_append_source_manifests(
+		handle,
 		cPathsPtr,
 		cRowCountsPtr,
 		C.size_t(len(cPaths)),
@@ -309,16 +486,27 @@ func CreateMilvusTableManifestFromSegmentManifests(
 		cExternalSource,
 		cProperties,
 		hasExternalPrimaryKey,
-		&outManifestPath,
+		cFieldIDMapping,
 	)
+	releaseManifestFFI()
+	unsupported := result.err_code == C.LOON_NOT_SUPPORT
 	if err := HandleLoonFFIResult(result); err != nil {
+		if unsupported {
+			// Translate this import capability error at the milvus-table boundary,
+			// retaining the FFI sentinel for existing retry guards.
+			return "", merr.WrapErrOperationNotSupported(err, "import milvus-table source columns")
+		}
 		return "", err
 	}
-	if outManifestPath == nil {
-		return "", merr.WrapErrServiceInternalMsg("loon_milvus_table_create_manifest_from_segment_manifests returned nil manifest path")
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	manifestPath := C.GoString(outManifestPath)
-	C.loon_free_cstr(outManifestPath)
+	// Preserve the committed object's size, as other manifest writers do, while
+	// keeping source columns and retained artifacts in this single transaction.
+	manifestPath, err := commitTransaction(handle, basePath, storageConfig)
+	if err != nil {
+		return "", merr.WrapErrStorage(err, "commit milvus-table manifest")
+	}
 	return manifestPath, nil
 }
 
@@ -437,8 +625,23 @@ func GetManifestFieldIDs(manifestPath string, storageConfig *indexpb.StorageConf
 
 func manifestFieldIDsFromColumnGroups(manifestPath string, cgroups *C.LoonColumnGroups) (map[int64]struct{}, error) {
 	fields := make(map[int64]struct{})
+	err := visitManifestColumnNames(manifestPath, cgroups, func(columnName string) error {
+		fieldID, err := strconv.ParseInt(columnName, 10, 64)
+		if err != nil {
+			return merr.WrapErrStorage(err, "invalid manifest column name %q", columnName)
+		}
+		fields[fieldID] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
+func visitManifestColumnNames(manifestPath string, cgroups *C.LoonColumnGroups, visit func(string) error) error {
 	if cgroups.column_group_array == nil && cgroups.num_of_column_groups > 0 {
-		return nil, merr.WrapErrServiceInternalMsg("column_group_array is nil but num_of_column_groups is %d", cgroups.num_of_column_groups)
+		return merr.WrapErrServiceInternalMsg("column_group_array is nil but num_of_column_groups is %d", cgroups.num_of_column_groups)
 	}
 
 	cgArray := unsafe.Slice(cgroups.column_group_array, int(cgroups.num_of_column_groups))
@@ -451,24 +654,21 @@ func manifestFieldIDsFromColumnGroups(manifestPath string, cgroups *C.LoonColumn
 			continue
 		}
 		if cg.columns == nil {
-			return nil, merr.WrapErrServiceInternalMsg(
+			return merr.WrapErrServiceInternalMsg(
 				"columns array is nil but num_of_columns is %d in column group %d", cg.num_of_columns, i)
 		}
 		columns := unsafe.Slice(cg.columns, int(cg.num_of_columns))
 		for j, column := range columns {
 			if column == nil {
-				return nil, merr.WrapErrServiceInternalMsg(
+				return merr.WrapErrServiceInternalMsg(
 					"nil column name in column group %d at index %d", i, j)
 			}
-			columnName := C.GoString(column)
-			fieldID, err := strconv.ParseInt(columnName, 10, 64)
-			if err != nil {
-				return nil, merr.WrapErrStorage(err, "invalid manifest column name %q", columnName)
+			if err := visit(C.GoString(column)); err != nil {
+				return err
 			}
-			fields[fieldID] = struct{}{}
 		}
 	}
-	return fields, nil
+	return nil
 }
 
 // ReadFragmentsFromManifest reads fragment info from a manifest path.
@@ -487,6 +687,10 @@ func ReadFragmentsFromManifest(
 	if err != nil {
 		return nil, err
 	}
+	return projectManifestFragments(groups, columns), nil
+}
+
+func projectManifestFragments(groups []manifestColumnGroup, columns []string) []Fragment {
 	if len(columns) > 0 {
 		columnSet := make(map[string]struct{}, len(columns))
 		for _, column := range columns {
@@ -501,7 +705,7 @@ func ReadFragmentsFromManifest(
 		}
 		groups = filtered
 	}
-	return manifestColumnGroupsToFragments(groups), nil
+	return manifestColumnGroupsToFragments(groups)
 }
 
 // ManifestHasColumns returns true when the manifest contains every requested
@@ -511,8 +715,19 @@ func ManifestHasColumns(
 	storageConfig *indexpb.StorageConfig,
 	columns []string,
 ) (bool, error) {
+	missing, err := ManifestMissingColumns(manifestPath, storageConfig, columns)
+	return err == nil && len(missing) == 0, err
+}
+
+// ManifestMissingColumns returns requested columns absent from every column
+// group, in request order. Read failures are not evidence that columns are absent.
+func ManifestMissingColumns(
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+) ([]string, error) {
 	if len(columns) == 0 {
-		return true, nil
+		return nil, nil
 	}
 
 	required := make(map[string]struct{}, len(columns))
@@ -522,14 +737,223 @@ func ManifestHasColumns(
 
 	groups, err := readColumnGroupsFromManifest(manifestPath, storageConfig)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	for _, group := range groups {
 		for _, column := range group.Columns {
 			delete(required, column)
 		}
 	}
-	return len(required) == 0, nil
+	var missing []string
+	for _, column := range columns {
+		if _, ok := required[column]; ok {
+			missing = append(missing, column)
+			delete(required, column)
+		}
+	}
+	return missing, nil
+}
+
+// readMilvusTableRefreshFragments uses the same revision for fragment identity
+// and logical binding validation, before the caller decides whether to reuse it.
+func readMilvusTableRefreshFragments(manifestPath string, config *indexpb.StorageConfig, columns []string, expected map[string]string) ([]Fragment, []string, error) {
+	manifest, err := GetManifestHandle(manifestPath, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	if manifest == nil {
+		return nil, nil, merr.WrapErrDataIntegrityMsg("nil milvus-table manifest")
+	}
+	defer C.loon_manifest_destroy(manifest)
+	groups, err := decodeManifestColumnGroups(manifestPath, manifest)
+	if err != nil {
+		return nil, nil, err
+	}
+	var encoded *C.char
+	status := C.ReadMilvusTableManifestFieldMapping(&manifest.column_groups, &encoded)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, nil, err
+	}
+	defer C.free(unsafe.Pointer(encoded))
+	// The native resolver validates both explicit bindings and legacy identity.
+	var previous map[string]string
+	if err := json.Unmarshal([]byte(C.GoString(encoded)), &previous); err != nil {
+		return nil, nil, merr.Wrap(err, "decode validated manifest mapping")
+	}
+	var missing []string
+	for target, physical := range expected {
+		old, exists := previous[target]
+		if !exists {
+			missing = append(missing, target)
+			continue
+		}
+		if old != physical {
+			return nil, nil, merr.WrapErrParameterInvalidMsg("milvus-table source Field ID changed for target field %s: previous=%s, snapshot=%s", target, old, physical)
+		}
+	}
+	sort.Strings(missing)
+	return projectManifestFragments(groups, columns), missing, nil
+}
+
+// readManifestColumnGroupEntries copies selected column-group metadata into
+// Go-owned descriptors. Unlike Fragment, ColumnGroupEntry preserves all file
+// properties (including file_size and footer_size), so the native manifest can
+// be released here without losing metadata needed by Parquet/Vortex readers.
+// Mixed groups are rejected: changing their column lists would not project the
+// underlying files.
+func readManifestColumnGroupEntries(
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+) ([]ColumnGroupEntry, error) {
+	manifest, err := GetManifestHandle(manifestPath, storageConfig)
+	if err != nil {
+		return nil, merr.Wrap(err, "read source manifest column groups")
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("source manifest %s is nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+	groups, err := columnGroupEntriesFromC(&manifest.column_groups)
+	if err != nil {
+		// The shared decoder also handles writer output. At this boundary its
+		// shape errors describe corrupt persisted metadata, not a writer failure.
+		return nil, merr.WrapErrDataIntegrity(err, "decode column groups from manifest %s", manifestPath)
+	}
+
+	required := make(map[string]struct{}, len(columns))
+	for _, column := range columns {
+		required[column] = struct{}{}
+	}
+	missing := make(map[string]struct{}, len(required))
+	for column := range required {
+		missing[column] = struct{}{}
+	}
+
+	var selected []ColumnGroupEntry
+	for index, group := range groups {
+		matched := false
+		hasUnexpectedColumn := false
+		for _, column := range group.Columns {
+			if _, ok := required[column]; ok {
+				matched = true
+				delete(missing, column)
+				continue
+			}
+			hasUnexpectedColumn = true
+		}
+		if !matched {
+			continue
+		}
+		if hasUnexpectedColumn {
+			return nil, merr.WrapErrDataIntegrityMsg(
+				"manifest %s mixes requested columns with unrelated columns in column group %d",
+				manifestPath,
+				index,
+			)
+		}
+		if len(group.Files) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("manifest %s column group %d has no files", manifestPath, index)
+		}
+		if group.Format == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("manifest %s column group %d has files but no format", manifestPath, index)
+		}
+		selected = append(selected, group)
+	}
+
+	if len(missing) > 0 {
+		missingColumns := make([]string, 0, len(missing))
+		for column := range missing {
+			missingColumns = append(missingColumns, column)
+		}
+		sort.Strings(missingColumns)
+		return nil, merr.WrapErrDataIntegrityMsg(
+			"manifest %s is missing columns %v",
+			manifestPath,
+			missingColumns,
+		)
+	}
+	return selected, nil
+}
+
+// MilvusTableRefreshResult contains the manifest committed by a column or delete
+// refresh and its scheduling metadata. An error always returns an empty result.
+type MilvusTableRefreshResult struct {
+	ManifestPath  string
+	TextStatsLogs map[int64]*datapb.TextIndexStats
+	JSONKeyStats  map[int64]*datapb.JsonKeyStats
+}
+
+// RefreshMilvusTableManifest rebuilds source columns, the complete new delete
+// set, and retained target-local stats/indexes in one transaction. Callers must
+// prove that L1 rows/order are unchanged. deltaLogs contains L0 overlays in
+// real-PK mode, or ALL translated deletes in virtual-PK mode; only real-PK mode
+// additionally imports deletes from the source manifests.
+func RefreshMilvusTableManifest(
+	ctx context.Context,
+	oldManifestPath string,
+	columns []string,
+	fragments []Fragment,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	deltaLogs []DeltaLogEntry,
+) (MilvusTableRefreshResult, error) {
+	basePath, _, err := UnmarshalManifestPath(oldManifestPath)
+	if err != nil {
+		return MilvusTableRefreshResult{}, merr.WrapErrDataIntegrity(err, "parse refresh manifest path")
+	}
+	if err := ctx.Err(); err != nil {
+		return MilvusTableRefreshResult{}, err
+	}
+	updates := &ManifestUpdates{DeltaLogs: deltaLogs}
+	stats, err := GetManifestStats(oldManifestPath, storageConfig)
+	if err != nil {
+		return MilvusTableRefreshResult{}, merr.Wrap(err, "read retained manifest stats")
+	}
+	keys := make([]string, 0, len(stats))
+	for key := range stats {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		stat := stats[key]
+		updates.Stats = append(updates.Stats, StatEntry{Key: key, Files: stat.Paths, Metadata: stat.Metadata})
+	}
+	updates.Indexes, err = GetManifestIndexInfos(oldManifestPath, storageConfig)
+	if err != nil {
+		return MilvusTableRefreshResult{}, merr.Wrap(err, "read retained manifest indexes")
+	}
+	// Completed indexes may live only in the manifest, with no Finished task
+	// record in etcd. Preserve them as well as stats so DataCoord can recover
+	// them after restart. Rows and the segment namespace are unchanged here.
+	for i := range updates.Indexes {
+		// Readers resolve index paths to complete keys, but writers require a
+		// path relative to <base>/_index. Re-encode it without moving artifacts;
+		// writing the resolved key directly would root remote keys twice.
+		updates.Indexes[i].Path, err = ManifestIndexRelativePath(basePath, updates.Indexes[i].Path)
+		if err != nil {
+			return MilvusTableRefreshResult{}, merr.Wrap(err, "prepare retained manifest index path")
+		}
+	}
+
+	// The source importer only replaces bloom-filter stats. All text/JSON entries
+	// in the final transaction are exactly the retained entries above, so their
+	// placeholders can be resolved before committing, without a fallible reread
+	// of the newly written manifest. Never copy the old SegmentInfo placeholders:
+	// they may already be missing even though the manifest contains usable stats.
+	textStats, jsonStats := resolveManifestStatsPlaceholders(oldManifestPath, stats)
+	manifestPath, err := createMilvusTableManifest(ctx, basePath, columns, fragments, storageConfig, extfs, updates)
+	if err != nil {
+		return MilvusTableRefreshResult{}, err
+	}
+	// TODO: Reconcile concurrent stats updates in a follow-up. OVERWRITE uses the
+	// dispatched snapshot; propagate BaseManifest to DataCoord, reject stale
+	// refresh results, and retry on version drift before publishing this result.
+	return MilvusTableRefreshResult{
+		ManifestPath:  manifestPath,
+		TextStatsLogs: textStats,
+		JSONKeyStats:  jsonStats,
+	}, nil
 }
 
 // ResolveManifestSingleWriterFormat returns the single-policy writer format
@@ -634,32 +1058,19 @@ func readColumnGroupsFromManifest(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 ) ([]manifestColumnGroup, error) {
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
+	manifest, err := GetManifestHandle(manifestPath, storageConfig)
 	if err != nil {
-		return nil, merr.Wrap(err, "failed to parse manifest path")
-	}
-
-	manifestFilePath := manifestObjectPath(basePath, version)
-
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to create properties")
-	}
-	defer C.loon_properties_free(cProperties)
-
-	cManifestFilePath := C.CString(manifestFilePath)
-	defer C.free(unsafe.Pointer(cManifestFilePath))
-
-	var manifest *C.LoonManifest
-	result := C.loon_exttable_read_manifest(cManifestFilePath, cProperties, &manifest)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.Wrap(err, "loon_exttable_read_manifest failed")
+		return nil, merr.Wrap(err, "failed to read manifest")
 	}
 	if manifest == nil {
-		return nil, merr.WrapErrServiceInternalMsg("loon_exttable_read_manifest returned nil manifest")
+		return nil, merr.WrapErrServiceInternalMsg("reading manifest %s returned nil", manifestPath)
 	}
 	defer C.loon_manifest_destroy(manifest)
 
+	return decodeManifestColumnGroups(manifestPath, manifest)
+}
+
+func decodeManifestColumnGroups(manifestPath string, manifest *C.LoonManifest) ([]manifestColumnGroup, error) {
 	cgroups := &manifest.column_groups
 	manifestDeltalogs, err := deltaLogsFromManifest(manifestPath, manifest)
 	if err != nil {
@@ -763,6 +1174,32 @@ func readColumnGroupsFromManifest(
 	return groups, nil
 }
 
+// ReadManifestColumnGroups returns the serializable column-group descriptors
+// of the manifest revision pointed to by manifestPath. It is the exported
+// counterpart of readColumnGroupsFromManifest, used for pre-commit descriptor
+// comparison — e.g. detecting an already-applied backfill delta before a
+// replay would re-add a column that milvus-storage rejects on existing columns.
+func ReadManifestColumnGroups(manifestPath string, storageConfig *indexpb.StorageConfig) ([]ColumnGroupEntry, error) {
+	groups, err := readColumnGroupsFromManifest(manifestPath, storageConfig)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ColumnGroupEntry, 0, len(groups))
+	for _, g := range groups {
+		files := make([]ColumnGroupFileEntry, 0, len(g.Fragments))
+		for _, f := range g.Fragments {
+			files = append(files, ColumnGroupFileEntry{
+				Path:       f.FilePath,
+				StartIndex: f.StartRow,
+				EndIndex:   f.EndRow,
+				Properties: f.Properties,
+			})
+		}
+		out = append(out, ColumnGroupEntry{Columns: g.Columns, Format: g.Format, Files: files})
+	}
+	return out, nil
+}
+
 func deltaLogsFromManifest(manifestPath string, manifest *C.LoonManifest) ([]*datapb.FieldBinlog, error) {
 	if manifest == nil {
 		return nil, nil
@@ -850,11 +1287,6 @@ func AppendSegmentManifestColumns(
 		return oldManifestPath, nil
 	}
 
-	basePath, version, err := UnmarshalManifestPath(oldManifestPath)
-	if err != nil {
-		return "", merr.Wrap(err, "failed to parse manifest path")
-	}
-
 	columnGroups, err := createColumnGroups(columns, format, fragments)
 	if err != nil {
 		return "", merr.Wrap(err, "failed to create column groups")
@@ -873,7 +1305,7 @@ func AppendSegmentManifestColumns(
 		return "", merr.WrapErrServiceInternalMsg("column_group_array is nil but num_of_column_groups is %d", columnGroups.num_of_column_groups)
 	}
 
-	return CommitManifestUpdates(basePath, version, storageConfig, &ManifestUpdates{
+	return CommitManifestUpdates(oldManifestPath, storageConfig, &ManifestUpdates{
 		NewFiles: newFiles,
 	})
 }

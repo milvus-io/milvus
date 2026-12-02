@@ -25,6 +25,7 @@ import "C"
 import (
 	"context"
 	"math"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -90,14 +91,14 @@ func addDeltaLogsToManifest(
 		return manifestPath, nil
 	}
 
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
+	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to parse manifest path")
 	}
 
 	mlog.Debug(context.TODO(), "AddDeltaLogsToManifest",
-		mlog.String("basePath", basePath),
-		mlog.Int64("version", version),
+		mlog.String("basePath", manifest.BasePath),
+		mlog.Int64("version", manifest.ManifestVersion),
 		mlog.Int("numDeltaLogs", len(deltaLogs)))
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
@@ -106,13 +107,9 @@ func addDeltaLogsToManifest(
 	}
 	defer C.loon_properties_free(cProperties)
 
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
 	// Start transaction
-	var transactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int64_t(-1), resolveID /* resolve_id */, getRetryLimit() /* retry_limit */, &transactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
+	transactionHandle, err := openTransaction(context.Background(), manifest, cProperties, resolveID, getRetryLimit())
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to begin transaction")
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
@@ -121,7 +118,7 @@ func addDeltaLogsToManifest(
 	// The C++ loon library converts absolute paths to relative at commit time
 	for _, deltaLog := range deltaLogs {
 		cPath := C.CString(deltaLog.Path)
-		result = C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries))
+		result := C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries))
 		C.free(unsafe.Pointer(cPath))
 
 		if err := HandleLoonFFIResult(result); err != nil {
@@ -133,15 +130,11 @@ func addDeltaLogsToManifest(
 			mlog.Int64("numEntries", deltaLog.NumEntries))
 	}
 
-	// Commit transaction
-	var commitVersion C.int64_t
-	result = C.loon_transaction_commit(transactionHandle, &commitVersion, nil)
-	if err := HandleLoonFFIResult(result); err != nil {
+	newManifestPath, err := commitTransaction(transactionHandle, manifest.BasePath, storageConfig)
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to commit transaction")
 	}
-
-	newManifestPath := MarshalManifestPath(basePath, int64(commitVersion))
-	mlog.Debug(context.TODO(), "Delta logs committed to manifest", mlog.Int64("newVersion", int64(commitVersion)))
+	mlog.Debug(context.TODO(), "Delta logs committed to manifest", mlog.String("newManifestPath", newManifestPath))
 
 	return newManifestPath, nil
 }
@@ -154,29 +147,27 @@ func addDeltaLogsToManifest(
 func GetDeltaLogPathsFromManifest(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
+	talonStages ...uint32,
 ) ([]string, error) {
-	deltaLogs, err := GetDeltaLogsFromManifestWithExtfs(manifestPath, storageConfig, ExternalSpecContext{})
+	deltaLogs, err := GetDeltaLogsFromManifestWithExtfs(manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 	if err != nil {
 		return nil, err
 	}
-	if len(deltaLogs) == 0 {
-		return nil, nil
-	}
+	return deltaLogPaths(deltaLogs), nil
+}
+
+func deltaLogPaths(deltaLogs []*datapb.FieldBinlog) []string {
 	var paths []string
 	for _, deltaLog := range deltaLogs {
 		for _, binlog := range deltaLog.GetBinlogs() {
-			// Metadata integrity is checked by the decoder above; this view
-			// only excludes valid zero-entry markers that have no file to read.
-			if binlog.GetEntriesNum() == 0 {
-				continue
+			// The decoder has already validated the metadata. Zero-entry
+			// markers carry replay metadata but have no file to load.
+			if binlog.GetEntriesNum() > 0 {
+				paths = append(paths, binlog.GetLogPath())
 			}
-			paths = append(paths, binlog.GetLogPath())
 		}
 	}
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	return paths, nil
+	return paths
 }
 
 // validateDeltaLogMetadata distinguishes a legitimate zero-entry marker from
@@ -205,17 +196,43 @@ func validateDeltaLogMetadata(manifestPath, logPath string, entriesNum int64) er
 // GetDeltaLogsFromManifestWithExtfs extracts delta log entries from a StorageV3
 // manifest. When extfs is present, returned paths are normalized to object keys
 // readable by the local chunk manager.
+// Zero-entry markers with nonempty paths retain their identity. Empty-path,
+// zero-entry records are omitted because they have neither deletes nor identity.
 func GetDeltaLogsFromManifestWithExtfs(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
+	talonStages ...uint32,
 ) ([]*datapb.FieldBinlog, error) {
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
+	return getDeltaLogsFromManifest(manifestPath, storageConfig, extfs, nil, talonStages...)
+}
+
+// GetMilvusTableSourceDeltalogs validates the required physical columns and
+// extracts deletes from the same source manifest read. Kept segments use this
+// path even when no new target manifest is built. Other deltalog readers do not
+// impose a column contract.
+func GetMilvusTableSourceDeltalogs(
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	columns []string,
+) ([]*datapb.FieldBinlog, error) {
+	return getDeltaLogsFromManifest(manifestPath, storageConfig, extfs, columns)
+}
+
+func getDeltaLogsFromManifest(
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	requiredColumns []string,
+	talonStages ...uint32,
+) ([]*datapb.FieldBinlog, error) {
+	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return nil, merr.WrapErrStorage(err, "failed to parse manifest path")
 	}
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to create properties")
 	}
@@ -224,22 +241,28 @@ func GetDeltaLogsFromManifestWithExtfs(
 		return nil, merr.Wrap(err, "inject extfs")
 	}
 
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
-	var cTransactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int64_t(-1), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.WrapErrStorage(err, "failed to begin transaction")
-	}
-	defer C.loon_transaction_destroy(cTransactionHandle)
-
-	var cManifest *C.LoonManifest
-	result = C.loon_transaction_get_manifest(cTransactionHandle, &cManifest)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.WrapErrStorage(err, "failed to get manifest")
+	cManifest, err := openManifest(context.Background(), manifest, cProperties, nil)
+	if err != nil {
+		return nil, merr.WrapErrStorage(err, "failed to read manifest")
 	}
 	defer C.loon_manifest_destroy(cManifest)
+
+	if len(requiredColumns) > 0 {
+		fields, err := manifestFieldIDsFromColumnGroups(manifestPath, &cManifest.column_groups)
+		if err != nil {
+			return nil, err
+		}
+		columns := make(map[string]struct{}, len(fields))
+		for fieldID := range fields {
+			columns[strconv.FormatInt(fieldID, 10)] = struct{}{}
+		}
+		for _, column := range requiredColumns {
+			if _, ok := columns[column]; !ok {
+				return nil, merr.WrapErrOperationNotSupportedMsg(
+					"cannot refresh milvus-table: source manifest %s is missing required column field_id=%s; historical missing columns are not supported, including nullable fields and fields with defaults. Complete physical backfill on the source collection, create a new snapshot, and refresh using that snapshot", manifestPath, column)
+			}
+		}
+	}
 
 	numDeltaLogs := int(cManifest.delta_logs.num_delta_logs)
 	if numDeltaLogs == 0 {
@@ -312,14 +335,14 @@ func AddStatsToManifest(
 		return manifestPath, nil
 	}
 
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
+	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to parse manifest path")
 	}
 
 	mlog.Debug(context.TODO(), "AddStatsToManifest",
-		mlog.String("basePath", basePath),
-		mlog.Int64("version", version),
+		mlog.String("basePath", manifest.BasePath),
+		mlog.Int64("version", manifest.ManifestVersion),
 		mlog.Int("numStats", len(stats)))
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
@@ -328,12 +351,8 @@ func AddStatsToManifest(
 	}
 	defer C.loon_properties_free(cProperties)
 
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
-	var transactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int64_t(-1), C.LOON_TRANSACTION_RESOLVE_OVERWRITE /* resolve_id */, getRetryLimit() /* retry_limit */, &transactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
+	transactionHandle, err := openTransaction(context.Background(), manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_OVERWRITE, getRetryLimit())
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to begin transaction")
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
@@ -348,14 +367,11 @@ func AddStatsToManifest(
 			mlog.Strings("files", stat.Files))
 	}
 
-	var commitVersion C.int64_t
-	result = C.loon_transaction_commit(transactionHandle, &commitVersion, nil)
-	if err := HandleLoonFFIResult(result); err != nil {
+	newManifestPath, err := commitTransaction(transactionHandle, manifest.BasePath, storageConfig)
+	if err != nil {
 		return "", merr.WrapErrStorage(err, "failed to commit transaction")
 	}
-
-	newManifestPath := MarshalManifestPath(basePath, int64(commitVersion))
-	mlog.Debug(context.TODO(), "Stats committed to manifest", mlog.Int64("newVersion", int64(commitVersion)))
+	mlog.Debug(context.TODO(), "Stats committed to manifest", mlog.String("newManifestPath", newManifestPath))
 
 	return newManifestPath, nil
 }

@@ -166,14 +166,19 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplArrayForIndex<proto::plan::Array>(
 
 void
 PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
+    auto input = context.get_offset_input();
+    // Lazy offset readers must bind their mode before selecting an index.
+    // A prefetch worker may read this plain bool, so join it before writing.
+    if (input != nullptr && !prefetch_future_.has_value()) {
+        SetHasOffsetInput(true);
+    }
     WaitPrefetch();
+    SetHasOffsetInput(input != nullptr);
     tracer::AutoSpan span(
         "PhyUnaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
     span.SetAttribute("op_type", static_cast<int>(expr_->op_type_));
 
-    auto input = context.get_offset_input();
-    SetHasOffsetInput((input != nullptr));
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         data_type = expr_->column_.element_type_;
@@ -241,18 +246,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kBoolVal:
                         result = ExecRangeVisitorImplForIndex<bool>();
                         break;
-                    case proto::plan::GenericValue::ValCase::kInt64Val:
-                        if (PinnedJsonIndexIsFlat()) {
-                            result = ExecRangeVisitorImplForIndex<int64_t>();
-                        } else {
-                            proto::plan::GenericValue double_val;
-                            double_val.set_float_val(
-                                static_cast<double>(expr_->val_.int64_val()));
-                            value_arg_.SetValue<double>(double_val);
-                            arg_inited_ = true;
-                            result = ExecRangeVisitorImplForIndex<double>();
-                        }
+                    case proto::plan::GenericValue::ValCase::kInt64Val: {
+                        proto::plan::GenericValue double_val;
+                        double_val.set_float_val(
+                            static_cast<double>(expr_->val_.int64_val()));
+                        value_arg_.SetValue<double>(double_val);
+                        arg_inited_ = true;
+                        result = ExecRangeVisitorImplForIndex<double>();
                         break;
+                    }
                     case proto::plan::GenericValue::ValCase::kFloatVal:
                         result = ExecRangeVisitorImplForIndex<double>();
                         break;
@@ -325,7 +327,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     break;
                 case proto::plan::GenericValue::ValCase::kArrayVal:
                     if (exec_path_ == ExprExecPath::ScalarIndex &&
-                        !has_offset_input_) {
+                        !has_offset_input_ && !is_native_list_array_) {
                         result = ExecRangeVisitorImplArrayForIndex<
                             proto::plan::Array>(context);
                     } else {
@@ -444,236 +446,254 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplArray(EvalCtx& context) {
     }
     const ValueType& val = value_arg_.GetValue<ValueType>();
     auto op_type = expr_->op_type_;
-    int index = -1;
-    if (expr_->column_.nested_path_.size() > 0) {
-        index = std::stoi(expr_->column_.nested_path_[0]);
+    int index = ParseArraySubscript(expr_->column_.nested_path_);
+    if constexpr (std::is_same_v<ValueType, proto::plan::Array>) {
+        // Whole-row ==/!= is defined on single-level Arrays and on one
+        // struct element's inner Array (`s[i][tags]`).
+        if (is_nested_array_field_ && !IsNestedArrayElementOperand()) {
+            ThrowInfo(ErrorCode::Unsupported,
+                      "comparing nested ARRAY field {} with an array literal "
+                      "is not supported",
+                      field_id_.get());
+        }
+        // A subscript selects an inner Array only on nested fields.
+        if (!is_nested_array_field_) {
+            index = kWholeArrayOperand;
+        }
+    } else if (is_nested_array_field_) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "nested ARRAY field {} does not support element "
+                  "comparison",
+                  field_id_.get());
     }
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [ op_type, &processed_cursor, &
-          bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const milvus::ArrayView* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const ValueType& val,
-            int index) {
-        if (data == nullptr) {
+    auto make_sub_batch = [&]<typename ArrayType>() {
+        return
+            [ op_type, &processed_cursor, &
+              bitmap_input ]<FilterType filter_type = FilterType::sequential>(
+                const ArrayType* data,
+                ValidityView valid_data,
+                const int32_t* offsets,
+                const int size,
+                TargetBitmapView res,
+                TargetBitmapView valid_res,
+                const ValueType& val,
+                int index) {
+            if (data == nullptr) {
+                processed_cursor += size;
+                return;
+            }
+            switch (op_type) {
+                case proto::plan::GreaterThan: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::GreaterThan,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::GreaterEqual: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::GreaterEqual,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::LessThan: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::LessThan,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::LessEqual: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::LessEqual,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::Equal: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::Equal,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::NotEqual: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::NotEqual,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::PrefixMatch: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::PrefixMatch,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::Match: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::Match,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::RegexMatch: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::RegexMatch,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::PostfixMatch: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::PostfixMatch,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                case proto::plan::InnerMatch: {
+                    UnaryElementFuncForArray<ValueType,
+                                             proto::plan::InnerMatch,
+                                             filter_type,
+                                             ArrayType>
+                        func;
+                    func(data,
+                         valid_data,
+                         size,
+                         val,
+                         index,
+                         res,
+                         valid_res,
+                         bitmap_input,
+                         processed_cursor,
+                         offsets);
+                    break;
+                }
+                default:
+                    ThrowInfo(
+                        UnexpectedError,
+                        fmt::format(
+                            "unsupported operator type for unary expr: {}",
+                            op_type));
+            }
             processed_cursor += size;
-            return;
-        }
-        switch (op_type) {
-            case proto::plan::GreaterThan: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::GreaterThan,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::GreaterEqual: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::GreaterEqual,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::LessThan: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::LessThan,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::LessEqual: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::LessEqual,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::Equal: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::Equal,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::NotEqual: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::NotEqual,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::PrefixMatch: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::PrefixMatch,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::Match: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::Match,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::RegexMatch: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::RegexMatch,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::PostfixMatch: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::PostfixMatch,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            case proto::plan::InnerMatch: {
-                UnaryElementFuncForArray<ValueType,
-                                         proto::plan::InnerMatch,
-                                         filter_type>
-                    func;
-                func(data,
-                     valid_data,
-                     size,
-                     val,
-                     index,
-                     res,
-                     valid_res,
-                     bitmap_input,
-                     processed_cursor,
-                     offsets);
-                break;
-            }
-            default:
-                ThrowInfo(
-                    UnexpectedError,
-                    fmt::format("unsupported operator type for unary expr: {}",
-                                op_type));
-        }
-        processed_cursor += size;
+        };
     };
-    int64_t processed_size;
-    if (has_offset_input_) {
-        processed_size =
-            ProcessDataByOffsets<milvus::ArrayView>(execute_sub_batch,
-                                                    std::nullptr_t{},
-                                                    input,
-                                                    res,
-                                                    valid_res,
-                                                    val,
-                                                    index);
-    } else {
-        processed_size = ProcessDataChunks<milvus::ArrayView>(
-            execute_sub_batch, std::nullptr_t{}, res, valid_res, val, index);
-    }
+    int64_t processed_size =
+        ProcessArrayRows(make_sub_batch, input, res, valid_res, val, index);
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -705,109 +725,106 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
     }
 
     // cache the result to suit the framework.
-    auto batch_res = ProcessIndexChunksWithRowLevel<ReaderType>(
-        [this, &val, reverse](
-            const index::IScalarPredicateReader<ReaderType>* index_ptr) {
-            boost::container::vector<ReaderType> elems;
-            elems.reserve(val.array_size());
-            for (auto const& element : val.array()) {
-                auto e = GetValueFromProto<ReaderType>(element);
-                if (std::find(elems.begin(), elems.end(), e) == elems.end()) {
-                    elems.push_back(std::move(e));
-                }
+    auto batch_res = ProcessIndexChunksWithRowLevel<
+        ReaderType>([this, &val, reverse](
+                        const index::IScalarPredicateReader<ReaderType>*
+                            index_ptr) {
+        boost::container::vector<ReaderType> elems;
+        elems.reserve(val.array_size());
+        for (auto const& element : val.array()) {
+            auto e = GetValueFromProto<ReaderType>(element);
+            if (std::find(elems.begin(), elems.end(), e) == elems.end()) {
+                elems.push_back(std::move(e));
             }
+        }
 
-            // Convert element hits to candidate rows, then keep is_same_array as exact
-            // verification. TODO: migrate the callback/set path to bitmap query interfaces
-            // and the plan-selected projection constrained by index/contracts/README.md.
-            std::shared_ptr<const IStructElementOffsets> struct_element_offsets;
-            if (selected_element_level_result_) {
-                struct_element_offsets =
-                    segment_->GetStructElementOffsets(field_id_);
-                AssertInfo(struct_element_offsets != nullptr,
-                           "array offsets are required for nested ARRAY index");
-            }
+        // Convert element hits to candidate rows, then keep is_same_array as exact
+        // verification. TODO: migrate the callback/set path to bitmap query interfaces
+        // and the plan-selected projection constrained by index/contracts/README.md.
+        std::shared_ptr<const IStructElementOffsets> struct_element_offsets;
+        if (selected_element_level_result_) {
+            struct_element_offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(struct_element_offsets != nullptr,
+                       "array offsets are required for nested ARRAY index");
+        }
 
-            auto to_row_offset =
-                [&struct_element_offsets](size_t offset) -> size_t {
-                if (struct_element_offsets == nullptr) {
-                    return offset;
-                }
-                auto [row_id, _] = struct_element_offsets->ElementIDToRowID(
-                    static_cast<int32_t>(offset));
-                return static_cast<size_t>(row_id);
-            };
+        auto to_row_offset =
+            [&struct_element_offsets](size_t offset) -> size_t {
+            if (struct_element_offsets == nullptr) {
+                return offset;
+            }
+            auto [row_id, _] = struct_element_offsets->ElementIDToRowID(
+                static_cast<int32_t>(offset));
+            return static_cast<size_t>(row_id);
+        };
 
-            TargetBitmap candidate_rows(active_count_, true);
-            for (size_t idx = 0; idx < elems.size(); idx++) {
-                auto element_hits = index_ptr->In(1, &elems[idx]);
-                TargetBitmap rows(active_count_, false);
-                for (auto hit = element_hits.find_first(); hit.has_value();
-                     hit = element_hits.find_next(*hit)) {
-                    const auto row_offset = to_row_offset(*hit);
-                    if (row_offset < static_cast<size_t>(active_count_)) {
-                        rows[row_offset] = true;
-                    }
-                }
-                candidate_rows &= rows;
-                if (candidate_rows.count() * 100 <
-                    static_cast<size_t>(active_count_)) {
-                    break;
+        TargetBitmap candidate_rows(active_count_, true);
+        for (size_t idx = 0; idx < elems.size(); idx++) {
+            auto element_hits = index_ptr->In(1, &elems[idx]);
+            TargetBitmap rows(active_count_, false);
+            for (auto hit = element_hits.find_first(); hit.has_value();
+                 hit = element_hits.find_next(*hit)) {
+                const auto row_offset = to_row_offset(*hit);
+                if (row_offset < static_cast<size_t>(active_count_)) {
+                    rows[row_offset] = true;
                 }
             }
-            TargetBitmap res(active_count_, reverse);
-            // The cached post-filter runs once for the complete candidate set.
-            if (candidate_rows.count() == 0) {
-                return res;
+            candidate_rows &= rows;
+            if (candidate_rows.count() * 100 <
+                static_cast<size_t>(active_count_)) {
+                break;
             }
-            if (segment_->is_chunked()) {
-                // Candidate order is immaterial to the result bitmap. Visiting
-                // rows in order lets Raw Take reuse one pin per touched Cell.
-                std::vector<int64_t> offsets;
-                offsets.reserve(candidate_rows.count());
-                for (auto row = candidate_rows.find_first(); row.has_value();
-                     row = candidate_rows.find_next(*row)) {
-                    offsets.push_back(*row);
-                }
-                auto resources = CaptureDataScanResources();
-                const auto& column = resources.first;
-                AssertInfo(column != nullptr,
-                           "ARRAY equality requires a data column");
-                auto take =
-                    column->Take(op_ctx_,
-                                 ChunkedColumnInterface::TakeOptions{
-                                     ChunkedColumnInterface::OffsetView::From(
-                                         offsets.data(), offsets.size()),
-                                     DataTargetType<milvus::ArrayView>(),
-                                     nullptr});
-                AssertInfo(take != nullptr && take->Size() == offsets.size(),
-                           "ARRAY equality requires one value per candidate");
-                const auto items = take->template Access<milvus::ArrayView>();
-                for (int64_t i = 0; i < items.Size(); ++i) {
-                    const auto item = items[i];
-                    // Consume the borrowed view before Take can switch pins;
-                    // GetOwn() would unnecessarily copy the array payloads.
-                    res[offsets[i]] =
-                        item.is_valid &&
-                        (item.value->is_same_array(val) ^ reverse);
-                }
-            } else {
-                auto size_per_chunk = segment_->size_per_chunk();
-                for (auto row = candidate_rows.find_first(); row.has_value();
-                     row = candidate_rows.find_next(*row)) {
-                    const auto candidate = *row;
-                    auto chunk_idx = candidate / size_per_chunk;
-                    auto chunk_offset = candidate % size_per_chunk;
-                    auto pw =
-                        GetChunkData<milvus::ArrayView>(field_id_, chunk_idx);
-                    const auto& chunk = pw.get();
-                    res[candidate] =
-                        chunk.data()[chunk_offset].is_same_array(val) ^ reverse;
-                }
-            }
+        }
+        TargetBitmap res(active_count_, reverse);
+        // The cached post-filter runs once for the complete candidate set.
+        if (candidate_rows.count() == 0) {
             return res;
-        },
-        IndexValidityMode::Default);
+        }
+        if (segment_->is_chunked()) {
+            // Candidate order is immaterial to the result bitmap. Visiting
+            // rows in order lets Raw Take reuse one pin per touched Cell.
+            std::vector<int64_t> offsets;
+            offsets.reserve(candidate_rows.count());
+            for (auto row = candidate_rows.find_first(); row.has_value();
+                 row = candidate_rows.find_next(*row)) {
+                offsets.push_back(*row);
+            }
+            auto resources = CaptureDataScanResources();
+            const auto& column = resources.first;
+            AssertInfo(column != nullptr,
+                       "ARRAY equality requires a data column");
+            auto take =
+                column->Take(op_ctx_,
+                             ChunkedColumnInterface::TakeOptions{
+                                 ChunkedColumnInterface::OffsetView::From(
+                                     offsets.data(), offsets.size()),
+                                 DataTargetType<milvus::ArrayView>(),
+                                 nullptr});
+            AssertInfo(take != nullptr && take->Size() == offsets.size(),
+                       "ARRAY equality requires one value per candidate");
+            const auto items = take->template Access<milvus::ArrayView>();
+            for (int64_t i = 0; i < items.Size(); ++i) {
+                const auto item = items[i];
+                // Consume the borrowed view before Take can switch pins;
+                // GetOwn() would unnecessarily copy the array payloads.
+                res[offsets[i]] =
+                    item.is_valid && (item.value->is_same_array(val) ^ reverse);
+            }
+        } else {
+            auto size_per_chunk = segment_->size_per_chunk();
+            for (auto row = candidate_rows.find_first(); row.has_value();
+                 row = candidate_rows.find_next(*row)) {
+                const auto candidate = *row;
+                auto chunk_idx = candidate / size_per_chunk;
+                auto chunk_offset = candidate % size_per_chunk;
+                auto pw = GetChunkData<milvus::ArrayView>(field_id_, chunk_idx);
+                const auto& chunk = pw.get();
+                res[candidate] =
+                    chunk.data()[chunk_offset].is_same_array(val) ^ reverse;
+            }
+        }
+        return res;
+    });
     if (reverse) {
         auto column = std::dynamic_pointer_cast<ColumnVector>(batch_res);
         AssertInfo(column != nullptr && column->IsBitmap(),
@@ -1161,20 +1178,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     return res_vec;
 }
 
-std::pair<std::string, std::string>
-PhyUnaryRangeFilterExpr::SplitAtFirstSlashDigit(std::string input) {
-    // Find pattern /\d+ (slash followed by ASCII digits) without regex
-    // Use explicit ASCII range check to avoid locale-dependent std::isdigit behavior
-    auto is_ascii_digit = [](char c) { return c >= '0' && c <= '9'; };
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '/' && i + 1 < input.size() &&
-            is_ascii_digit(input[i + 1])) {
-            return {input.substr(0, i), input.substr(i)};
-        }
-    }
-    return {input, ""};
-}
-
 template <typename ExprValueType>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
@@ -1192,12 +1195,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
     } else if (cached_index_chunk_id_ != 0 &&
                segment_->type() == SegmentType::Sealed) {
         auto cache_compute_start = CacheClock::now();
-        auto pointerpath = milvus::Json::pointer(expr_->column_.nested_path_);
-        auto pointerpair = SplitAtFirstSlashDigit(pointerpath);
-        std::string pointer = pointerpair.first;
-        size_t array_index = pointerpair.second.empty()
-                                 ? INVALID_ARRAY_INDEX
-                                 : std::stoi(pointerpair.second);
+        // Integer path components are excluded by CanUseJsonStatsAtInit.
+        // Digit-leading object keys are strings, not array offsets; preserve
+        // the complete escaped JSON pointer for the stats lookup.
+        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+        const size_t array_index = INVALID_ARRAY_INDEX;
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
         // for NotEqual: compute Equal and flip the result
@@ -1707,14 +1709,9 @@ PhyUnaryRangeFilterExpr::PreCheckOverflow(int64_t batch_size,
                 [this, input, batch_size](bool match_value) -> ColumnVectorPtr {
                 TargetBitmap valid;
                 if (expr_->column_.element_level_) {
-                    // Element batches are derived from the row cursor so
-                    // MoveCursor()-based short-circuiting stays aligned.
-                    // Individual elements cannot be null; their containing
-                    // row's validity is applied by the element consumer.
-                    valid = TargetBitmap(batch_size, true);
-                    if (input == nullptr) {
-                        MoveCursor();
-                    }
+                    // A null row has no elements; a null element stays
+                    // UNKNOWN. Without input this consumes the batch.
+                    valid = ProcessElementValidity(input, batch_size);
                 } else if (input != nullptr) {
                     valid = ProcessChunksForValidByOffsets<T>(UseIndexCursor(),
                                                               *input);
@@ -2062,7 +2059,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     if (IsTextIndexOpType(expr_->op_type_)) {
         auto req = MakeIndexRequirement(RequiredReader::TextMatch);
         req.value_type = field_type_;
-        SelectAndPinIndex(req);
+        SelectAndCreateIndexReader(req);
         return;
     }
 
@@ -2072,11 +2069,10 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         return;
     }
 
-    // JsonStats: use JSON statistics to skip segments when possible.
-    if (CanUseJsonStatsAtInit()) {
-        exec_path_ = ExprExecPath::JsonStats;
-        return;
-    }
+    // JsonStats is not chosen here: EnsureExecPathDetermined() upgrades a
+    // RawData outcome to JsonStats when the segment has stats for the field,
+    // so a usable JSON path index selected below always wins over the
+    // shredded-column scan.
 
     // JSON array literals are only executable from raw data. Decide this
     // before the base selector pins a JSON index so a cold or failed index
@@ -2094,6 +2090,8 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
+        expr_->op_type_ != proto::plan::OpType::Equal &&
+        expr_->op_type_ != proto::plan::OpType::NotEqual &&
         expr_->val_.val_case() ==
             proto::plan::GenericValue::ValCase::kInt64Val &&
         !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
@@ -2164,7 +2162,14 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         data_type == DataType::ARRAY
             ? expr_->column_.element_type_
             : (field_type_ == DataType::JSON ? value_type_ : data_type);
-    if (is_pattern && SelectAndPinIndex(req) &&
+    if (data_type == DataType::JSON &&
+        expr_->val_.val_case() ==
+            proto::plan::GenericValue::ValCase::kInt64Val &&
+        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    if (is_pattern && SelectAndCreateIndexReader(req) &&
         ngram_reader_->CanHandle(GetValueFromProto<std::string>(expr_->val_),
                                  ToIndexPatternOp(expr_->op_type_))) {
         return;
@@ -2173,7 +2178,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         ClearSelectedIndex();
         req.reader = RequiredReader::PatternMatch;
     }
-    SelectAndPinIndex(req);
+    SelectAndCreateIndexReader(req);
     if (exec_path_ != ExprExecPath::ScalarIndex) {
         return;
     }
@@ -2213,15 +2218,6 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         }
         case DataType::JSON: {
             const auto val_case = expr_->val_.val_case();
-            if (val_case == proto::plan::GenericValue::ValCase::kInt64Val &&
-                !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-                const auto is_equality =
-                    expr_->op_type_ == proto::plan::OpType::Equal ||
-                    expr_->op_type_ == proto::plan::OpType::NotEqual;
-                can_use = PinnedJsonIndexIsFlat() && is_equality;
-                break;
-            }
-
             auto val_type = FromValCase(val_case);
             switch (val_type) {
                 case DataType::STRING:
@@ -2330,6 +2326,7 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
             segment_->type() == SegmentType::Sealed ? segment_ : nullptr;
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
+            snapshot_,
             [this]() { return this->ToString(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
@@ -2441,6 +2438,13 @@ PhyUnaryRangeFilterExpr::ExecuteNgramPhase2(TargetBitmap& candidates,
                "ngram index should not be null, field_id: {}",
                field_id_.get());
 
+    // Single Unary and fused LIKE AND share this entry. A complete InnerMatch
+    // gram already has exact phase-1 hits; validity is handled by the caller.
+    if (ngram_reader_->CandidatesAreExact(literal,
+                                          ToIndexPatternOp(expr_->op_type_))) {
+        return;
+    }
+
     TargetBitmapView res(candidates);
     auto apply_string_predicate = [&](auto&& predicate) {
         auto execute_batch = [&predicate](const std::string_view* data,
@@ -2526,10 +2530,10 @@ PhyUnaryRangeFilterExpr::ExecuteNgramPhase2(TargetBitmap& candidates,
 }
 
 bool
-PhyUnaryRangeFilterExpr::PinnedIndexIsFMIndex() const {
+PhyUnaryRangeFilterExpr::SelectedIndexIsFMIndex() const {
     // Family is recorded on the inventory entry at load time, so this is a
     // metadata check: no cast to a concrete index implementation, and no
-    // dependency on the reader having been pinned successfully.
+    // dependency on the reader having been created successfully.
     return selected_index_entry_.has_value() &&
            selected_index_entry_->family == index::families::kFmIndex;
 }
@@ -2569,7 +2573,7 @@ PhyUnaryRangeFilterExpr::CanUseFMPatternCandidates() {
     // validity in segment row space. The family check keeps this route
     // FM-specific: a different candidates-only reader would fall back to the
     // raw scan (still exact, just unaccelerated) until it is wired up here.
-    return PinnedIndexIsFMIndex() && PatternMatchIsCandidatesOnly() &&
+    return SelectedIndexIsFMIndex() && PatternMatchIsCandidatesOnly() &&
            null_reader_ != nullptr;
 }
 

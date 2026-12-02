@@ -154,6 +154,12 @@ func (m *messageImpl) WithReplicateHeader(rh *ReplicateHeader) MutableMessage {
 	return m
 }
 
+// WithoutIdempotencyKey removes the idempotency key of current message.
+func (m *messageImpl) WithoutIdempotencyKey() MutableMessage {
+	m.properties.Delete(messageIdempotencyKey)
+	return m
+}
+
 // WithTimeTick sets the time tick of current message.
 func (m *messageImpl) WithTimeTick(tt uint64) MutableMessage {
 	m.properties.Set(messageTimeTick, EncodeUint64(tt))
@@ -518,6 +524,11 @@ func (m *immutableMessageImpl) IntoImmutableMessageProto() *commonpb.ImmutableMe
 		Payload:    m.payload,
 		Properties: m.properties.ToRawMap(),
 	}
+}
+
+// RemoveUnreplicable removes the replication restriction from a caller-owned protobuf message.
+func RemoveUnreplicable(msg *commonpb.ImmutableMessage) {
+	delete(msg.Properties, messageUnreplicable)
 }
 
 // IntoBroadcastMutableMessage converts the message to a broadcast mutable message.
