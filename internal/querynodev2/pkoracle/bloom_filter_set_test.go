@@ -398,3 +398,46 @@ func waitForLazyBloomLoad(t *testing.T, bfs *BloomFilterSet) {
 		return !bfs.lazy.loading
 	}, 5*time.Second, time.Millisecond)
 }
+
+func TestBloomFilterSetPartialBounds(t *testing.T) {
+	a := storage.NewVarCharPrimaryKey("a")
+	b := storage.NewVarCharPrimaryKey("b")
+	m := storage.NewVarCharPrimaryKey("m")
+	z := storage.NewVarCharPrimaryKey("z")
+	first := &storage.PkStatistics{MinPK: a, MaxPK: b}
+
+	tests := []struct {
+		name    string
+		current *storage.PkStatistics
+		history []*storage.PkStatistics
+		wantMin storage.PrimaryKey
+		wantMax storage.PrimaryKey
+	}{
+		{name: "no stats"},
+		{name: "complete stats", current: first, history: []*storage.PkStatistics{{MinPK: m, MaxPK: z}}, wantMin: a, wantMax: z},
+		{name: "missing historical max", history: []*storage.PkStatistics{first, {MinPK: m}}, wantMin: a},
+		{name: "missing historical min", current: first, history: []*storage.PkStatistics{{MaxPK: z}}, wantMax: z},
+		{name: "missing current max", current: &storage.PkStatistics{MinPK: m}, history: []*storage.PkStatistics{first}, wantMin: a},
+		{name: "missing current min", current: &storage.PkStatistics{MaxPK: z}, history: []*storage.PkStatistics{first}, wantMax: z},
+		{name: "different entries missing each side", current: &storage.PkStatistics{MinPK: a}, history: []*storage.PkStatistics{{MaxPK: z}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
+			bfs.currentStat = tt.current
+			for _, stats := range tt.history {
+				bfs.AddHistoricalStats(stats)
+			}
+			if tt.wantMin == nil {
+				assert.Nil(t, bfs.GetMinPk())
+			} else {
+				assert.Equal(t, &tt.wantMin, bfs.GetMinPk())
+			}
+			if tt.wantMax == nil {
+				assert.Nil(t, bfs.GetMaxPk())
+			} else {
+				assert.Equal(t, &tt.wantMax, bfs.GetMaxPk())
+			}
+		})
+	}
+}

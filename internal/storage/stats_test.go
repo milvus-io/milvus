@@ -456,3 +456,82 @@ func TestBM25DeserializeTruncatedBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestPrimaryKeyStatsBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		fields  string
+		pkType  schemapb.DataType
+		min     PrimaryKey
+		max     PrimaryKey
+		wantErr bool
+	}{
+		{name: "varchar absent max", fields: `"pkType":21,"minPk":"alice"`, pkType: schemapb.DataType_VarChar, min: NewVarCharPrimaryKey("alice")},
+		{name: "varchar null min and empty max", fields: `"pkType":21,"minPk":null,"maxPk":""`, pkType: schemapb.DataType_VarChar, max: NewVarCharPrimaryKey("")},
+		{name: "varchar empty min and null max", fields: `"pkType":21,"minPk":"","maxPk":null`, pkType: schemapb.DataType_VarChar, min: NewVarCharPrimaryKey("")},
+		{name: "varchar wrong min type", fields: `"pkType":21,"minPk":42,"maxPk":"alice"`, wantErr: true},
+		{name: "varchar wrong max type", fields: `"pkType":21,"minPk":"alice","maxPk":false`, wantErr: true},
+		{name: "modern int64 typed zero", fields: `"pkType":5,"minPk":0,"maxPk":0,"min":-1,"max":1`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(0)},
+		{name: "modern int64 absent and null bounds", fields: `"pkType":5,"maxPk":null,"min":-1,"max":1`, pkType: schemapb.DataType_Int64},
+		{name: "modern int64 typed bounds only", fields: `"pkType":5,"minPk":-1,"maxPk":1`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(-1), max: NewInt64PrimaryKey(1)},
+		{name: "modern int64 wrong typed bound", fields: `"pkType":5,"maxPk":"3"`, wantErr: true},
+		{name: "legacy int64 only deprecated bounds", fields: `"min":0,"max":5`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(5)},
+		{name: "legacy int64 null type and one typed override", fields: `"pkType":null,"min":-5,"max":7,"minPk":0`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(7)},
+		{name: "legacy int64 zero type and null override", fields: `"pkType":0,"min":-5,"max":7,"minPk":null,"maxPk":0`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(-5), max: NewInt64PrimaryKey(0)},
+		{name: "legacy int64 negative type and missing legacy min", fields: `"pkType":-1,"max":0`, pkType: schemapb.DataType_Int64, max: NewInt64PrimaryKey(0)},
+		{name: "legacy int64 absent or null legacy bounds", fields: `"pkType":0,"min":null`, pkType: schemapb.DataType_Int64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stats := PrimaryKeyStats{MinPk: NewVarCharPrimaryKey("old min"), MaxPk: NewVarCharPrimaryKey("old max")}
+			oldMin, oldMax := stats.MinPk, stats.MaxPk
+			err := json.Unmarshal([]byte(`{"fieldID":1,`+tt.fields+`}`), &stats)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Same(t, oldMin, stats.MinPk)
+				assert.Same(t, oldMax, stats.MaxPk)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, int64(tt.pkType), stats.PkType)
+			assert.Equal(t, tt.min, stats.MinPk)
+			assert.Equal(t, tt.max, stats.MaxPk)
+		})
+	}
+}
+
+func TestPrimaryKeyStatsReuse(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		fields  string
+		wantErr bool
+	}{
+		{name: "absent fields", fields: `"fieldID":2,"pkType":5`},
+		{name: "null fields", fields: `"fieldID":2,"pkType":5,"min":null,"max":null,"minPk":null,"maxPk":null,"bfType":null,"bf":null`},
+		{name: "missing field ID", fields: `"pkType":5`, wantErr: true},
+		{name: "null field ID", fields: `"fieldID":null,"pkType":5`, wantErr: true},
+		{name: "invalid bloom filter type", fields: `"fieldID":2,"pkType":5,"minPk":3,"maxPk":4,"bfType":"bad"`, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original := PrimaryKeyStats{
+				FieldID: 1,
+				PkType:  int64(schemapb.DataType_Int64),
+				Min:     -1,
+				Max:     1,
+				MinPk:   NewInt64PrimaryKey(-1),
+				MaxPk:   NewInt64PrimaryKey(1),
+				BFType:  bloomfilter.BlockedBF,
+				BF:      bloomfilter.NewBloomFilterWithType(2, 0.01, bloomfilter.BlockBFName),
+			}
+			stats := original
+			err := json.Unmarshal([]byte(`{`+tt.fields+`}`), &stats)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, original, stats)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, PrimaryKeyStats{FieldID: 2, PkType: int64(schemapb.DataType_Int64)}, stats)
+		})
+	}
+}

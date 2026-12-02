@@ -366,18 +366,14 @@ func (s *baseSegment) MayPkExist(pk *storage.LocationsCache) bool {
 
 func (s *baseSegment) GetMinPk() *storage.PrimaryKey {
 	if s.pkCandidate != nil {
-		if stats := s.pkCandidate.Stats(); stats != nil {
-			return &stats.MinPK
-		}
+		return s.pkCandidate.GetMinPk()
 	}
 	return nil
 }
 
 func (s *baseSegment) GetMaxPk() *storage.PrimaryKey {
 	if s.pkCandidate != nil {
-		if stats := s.pkCandidate.Stats(); stats != nil {
-			return &stats.MaxPK
-		}
+		return s.pkCandidate.GetMaxPk()
 	}
 	return nil
 }
