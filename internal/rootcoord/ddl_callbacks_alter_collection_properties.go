@@ -346,7 +346,7 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 // broadcastDisableDynamicField removes the $meta field to disable dynamic schema.
 func (c *Core) broadcastDisableDynamicField(ctx context.Context, req *milvuspb.AlterCollectionRequest, coll *model.Collection, bc broadcaster.BroadcastAPI) error {
 	// Find and remove $meta field, record its ID for cascade index cleanup.
-	fields := model.MarshalFieldModels(coll.Fields)
+	fields := model.CloneFields(coll.Fields)
 	var dynamicFieldID int64
 	newFields := make([]*schemapb.FieldSchema, 0, len(fields))
 	for _, f := range fields {
@@ -513,7 +513,7 @@ func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, res
 	// Publication may have succeeded before a cache invalidation failed. Replaying
 	// that callback must not wait for a retired schema or overwrite newer metadata.
 	if published.UpdateTimestamp >= result.GetMaxTimeTick() {
-		resources.ShardViews.PublishCollectionSchema(id, published.SchemaVersion)
+		resources.PublishCollectionSchema(id, published.SchemaVersion)
 		return nil
 	}
 	if err := c.applyBoundFieldIndexesInline(ctx, result); err != nil {
@@ -526,7 +526,7 @@ func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, res
 	if err := c.meta.AlterCollection(ctx, result); err != nil {
 		return merr.Wrap(err, "publish collection schema")
 	}
-	resources.ShardViews.PublishCollectionSchema(id, updates.GetSchema().GetVersion())
+	resources.PublishCollectionSchema(id, updates.GetSchema().GetVersion())
 	return nil
 }
 

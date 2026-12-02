@@ -63,7 +63,6 @@ func TestQuotaCenter(t *testing.T) {
 	core.tsoAllocator = newMockTsoAllocator()
 
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Maybe()
 
 	dc := mocks.NewMixCoord(t)
 	dc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.DataCoordTopology{}, nil).Maybe()
@@ -158,7 +157,6 @@ func TestQuotaCenter(t *testing.T) {
 
 		dc2.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.QueryCoordTopology{}, nil).Once()
 		dc2.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.DataCoordTopology{}, nil).Once()
-		pcm2.EXPECT().GetProxyMetrics(mock.Anything).Return([]*milvuspb.GetMetricsResponse{}, nil).Once()
 
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(nil, errors.New("mock error")).Once()
 		quotaCenter := NewQuotaCenter(pcm2, dc2, core.tsoAllocator, meta)
@@ -191,7 +189,6 @@ func TestQuotaCenter(t *testing.T) {
 		}
 		dc2.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(queryCoordTopology, nil).Once()
 		dc2.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.DataCoordTopology{}, nil).Once()
-		pcm2.EXPECT().GetProxyMetrics(mock.Anything).Return([]*milvuspb.GetMetricsResponse{}, nil).Once()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
 			{
 				ID:   1,
@@ -225,7 +222,6 @@ func TestQuotaCenter(t *testing.T) {
 			},
 		}
 		dc2.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(dataCoordTopology, nil).Once()
-		pcm2.EXPECT().GetProxyMetrics(mock.Anything).Return([]*milvuspb.GetMetricsResponse{}, nil).Once()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
 			{
 				ID:   1,
@@ -769,6 +765,93 @@ func TestQuotaCenter(t *testing.T) {
 		paramtable.Get().Reset(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key)
 	})
 
+	t.Run("test QueryNode average MemoryFactor factors", func(t *testing.T) {
+		meta := mockrootcoord.NewIMetaTable(t)
+		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
+
+		params := paramtable.Get()
+		params.Save(Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key, "0.7")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key, "0.8")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key, "0.9")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, "0.95")
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key)
+
+		type node struct {
+			used        uint64
+			total       uint64
+			collections []int64
+		}
+		tests := []struct {
+			name     string
+			nodes    []node
+			expected map[int64]float64
+		}{
+			{
+				name:     "below avg low",
+				nodes:    []node{{60, 100, []int64{1}}, {70, 100, []int64{1}}},
+				expected: map[int64]float64{},
+			},
+			{
+				name:     "avg between low and high",
+				nodes:    []node{{70, 100, []int64{1}}, {80, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.5},
+			},
+			{
+				name:     "avg at high denies writing",
+				nodes:    []node{{75, 100, []int64{1}}, {85, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0},
+			},
+			{
+				name:     "weighted by node memory",
+				nodes:    []node{{50, 100, []int64{1}}, {255, 300, []int64{1}}},
+				expected: map[int64]float64{1: 0.375},
+			},
+			{
+				name:     "per collection nodes",
+				nodes:    []node{{60, 100, []int64{1, 2}}, {90, 100, []int64{2}}},
+				expected: map[int64]float64{2: 0.5},
+			},
+			{
+				name:     "max check wins over avg",
+				nodes:    []node{{20, 100, []int64{1}}, {94, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.2},
+			},
+			{
+				name:     "avg check wins over max",
+				nodes:    []node{{65, 100, []int64{1}}, {91, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.2},
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				quotaCenter.queryNodeMetrics = make(map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics)
+				for i, n := range test.nodes {
+					nodeID := UniqueID(i + 1)
+					quotaCenter.queryNodeMetrics[nodeID] = &metricsinfo.QueryNodeQuotaMetrics{
+						Hms: metricsinfo.HardwareMetrics{
+							MemoryUsage: n.used,
+							Memory:      n.total,
+						},
+						Effect: metricsinfo.NodeEffect{
+							NodeID:        nodeID,
+							CollectionIDs: n.collections,
+						},
+					}
+				}
+				quotaCenter.dataNodeMetrics = nil
+				factors := quotaCenter.getMemoryFactor()
+				assert.Equal(t, len(test.expected), len(lo.PickBy(factors, func(_ int64, f float64) bool { return f < 1 })))
+				for collection, expected := range test.expected {
+					assert.InDelta(t, expected, factors[collection], 0.001, "collection %d", collection)
+				}
+			})
+		}
+	})
+
 	t.Run("test GrowingSegmentsSize factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
@@ -1217,7 +1300,6 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 	mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(queryTopology, nil).Once()
 	mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(dataTopology, nil).Once()
 	proxyManager := proxyutil.NewMockProxyClientManager(t)
-	proxyManager.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, collectionID int64) (*model.Collection, error) {
@@ -1249,7 +1331,6 @@ func TestQuotaCenterKeepsAggregateEntityMetricsOnFailedRefresh(t *testing.T) {
 	mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(nil, errors.New("mock error")).Once()
 	mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(nil, errors.New("mock error")).Once()
 	proxyManager := proxyutil.NewMockProxyClientManager(t)
-	proxyManager.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(nil, nil).Once()
 
@@ -1396,7 +1477,6 @@ func (s *QuotaCenterSuite) TestSyncMetricsSuccess() {
 	defer call.Unset()
 
 	s.Run("querycoord_cluster", func() {
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 		qc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyDCTopology(), nil).Once()
 
 		qcTopology := &metricsinfo.QueryCoordTopology{
@@ -1424,7 +1504,6 @@ func (s *QuotaCenterSuite) TestSyncMetricsSuccess() {
 	})
 
 	s.Run("datacoord_cluster", func() {
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 		qc.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyQCTopology(), nil).Once()
 
 		dcTopology := &metricsinfo.DataCoordTopology{
@@ -1466,7 +1545,6 @@ func (s *QuotaCenterSuite) TestSyncMetricsFailure() {
 	defer call.Unset()
 
 	s.Run("querycoord_failure", func() {
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 		qc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyDCTopology(), nil).Once()
 		qc.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(nil, errors.New("mock")).Once()
 
@@ -1477,37 +1555,9 @@ func (s *QuotaCenterSuite) TestSyncMetricsFailure() {
 	})
 
 	s.Run("datacoord_failure", func() {
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil).Once()
 		qc.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyQCTopology(), nil).Once()
 
 		qc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(nil, errors.New("mocked")).Once()
-
-		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
-		err := quotaCenter.collectMetrics()
-		s.Error(err)
-	})
-
-	s.Run("proxy_manager_return_failure", func() {
-		qc.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyQCTopology(), nil).Once()
-		qc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyDCTopology(), nil).Once()
-
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, errors.New("mocked")).Once()
-
-		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
-		err := quotaCenter.collectMetrics()
-		s.Error(err)
-	})
-
-	s.Run("proxy_manager_bad_response", func() {
-		qc.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyQCTopology(), nil).Once()
-		qc.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(s.getEmptyDCTopology(), nil).Once()
-
-		pcm.EXPECT().GetProxyMetrics(mock.Anything).Return([]*milvuspb.GetMetricsResponse{
-			{
-				Status:   merr.Status(nil),
-				Response: "abc",
-			},
-		}, nil).Once()
 
 		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 		err := quotaCenter.collectMetrics()
@@ -1537,9 +1587,6 @@ func (s *QuotaCenterSuite) TestNodeOffline() {
 	metrics.RootCoordTtDelay.Reset()
 	Params.Save(Params.QuotaConfig.TtProtectionEnabled.Key, "true")
 	defer Params.Reset(Params.QuotaConfig.TtProtectionEnabled.Key)
-
-	// proxy
-	pcm.EXPECT().GetProxyMetrics(mock.Anything).Return(nil, nil)
 
 	// qc first time
 	qcMetrics := &metricsinfo.QueryCoordTopology{
@@ -1885,14 +1932,73 @@ func TestCheckDiskQuota(t *testing.T) {
 			checkRate(quotaCenter.rateLimiter.GetPartitionLimiters(4, 40, 400), configQuotaValue)
 		}
 	})
+}
 
-	t.Run("get quota center metrics", func(t *testing.T) {
-		meta := mockrootcoord.NewIMetaTable(t)
-		quotaCenter := newQuotaCenterForTesting(t, ctx, meta)
-		metrics := quotaCenter.getQuotaMetrics()
-		assert.Equal(t, commonpb.ErrorCode_Success, metrics.Status.ErrorCode)
-		assert.NotEqual(t, "", metrics.MetricsInfo)
+func TestQuotaCenterGetQuotaMetrics(t *testing.T) {
+	proxyMetrics := &metricsinfo.ProxyQuotaMetrics{
+		Rms:          []metricsinfo.RateMetric{{Label: "search", Rate: 12}},
+		QueueMetrics: []metricsinfo.TaskQueueMetrics{{Type: "query", PendingCount: 3}},
+	}
+	response, err := metricsinfo.MarshalComponentInfos(&metricsinfo.ProxyInfos{
+		BaseComponentInfos: metricsinfo.BaseComponentInfos{ID: 5},
+		QuotaMetrics:       proxyMetrics,
 	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name        string
+		responses   []*milvuspb.GetMetricsResponse
+		fetchErr    error
+		wantProxies map[int64]*metricsinfo.ProxyQuotaMetrics
+	}{
+		{
+			name:        "available",
+			responses:   []*milvuspb.GetMetricsResponse{{Status: merr.Success(), Response: response}},
+			wantProxies: map[int64]*metricsinfo.ProxyQuotaMetrics{5: proxyMetrics},
+		},
+		{
+			name:        "unavailable",
+			fetchErr:    merr.ErrServiceNotReady,
+			wantProxies: map[int64]*metricsinfo.ProxyQuotaMetrics{},
+		},
+		{
+			name:        "deadline exceeded",
+			fetchErr:    context.DeadlineExceeded,
+			wantProxies: map[int64]*metricsinfo.ProxyQuotaMetrics{},
+		},
+		{
+			name:        "malformed response",
+			responses:   []*milvuspb.GetMetricsResponse{{Status: merr.Success(), Response: "invalid JSON"}},
+			wantProxies: map[int64]*metricsinfo.ProxyQuotaMetrics{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxies := proxyutil.NewMockProxyClientManager(t)
+			quotaCenter := &QuotaCenter{
+				proxies:          proxies,
+				queryNodeMetrics: map[int64]*metricsinfo.QueryNodeQuotaMetrics{1: {LoadedBinlogSize: 100}},
+				dataNodeMetrics:  map[int64]*metricsinfo.DataNodeQuotaMetrics{2: {Effect: metricsinfo.NodeEffect{NodeID: 2}}},
+				dataCoordMetrics: &metricsinfo.DataCoordQuotaMetrics{TotalBinlogSize: 200},
+			}
+			proxies.EXPECT().GetProxyMetrics(mock.Anything).Run(func(ctx context.Context) {
+				require.True(t, quotaCenter.lock.TryLock(), "Proxy metrics RPC must run outside the quota lock")
+				quotaCenter.lock.Unlock()
+				_, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+			}).Return(tc.responses, tc.fetchErr).Once()
+
+			core := &Core{quotaCenter: quotaCenter}
+			response, err := core.GetQuotaMetrics(context.Background(), &internalpb.GetQuotaMetricsRequest{})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(response.GetStatus()))
+			var got metricsinfo.QuotaCenterMetrics
+			require.NoError(t, metricsinfo.UnmarshalComponentInfos(response.GetMetricsInfo(), &got))
+			assert.Equal(t, quotaCenter.queryNodeMetrics, got.QueryNodeMetrics)
+			assert.Equal(t, quotaCenter.dataNodeMetrics, got.DataNodeMetrics)
+			assert.Equal(t, quotaCenter.dataCoordMetrics, got.DataCoordMetrics)
+			assert.Equal(t, tc.wantProxies, got.ProxyMetrics)
+		})
+	}
 }
 
 func TestTORequestLimiter(t *testing.T) {

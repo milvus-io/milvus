@@ -60,7 +60,10 @@ struct LoadIndexInfo {
     std::string index_family;
     DataType index_value_type{DataType::NONE};
     index::ReaderCaps index_caps;
+    bool skipped{false};
     std::string uri;
+    // Missing historical metadata preserves the compatibility estimate.
+    std::optional<bool> encrypted;
     IndexVersion index_engine_version;
     proto::schema::FieldSchema schema;
     // Remote pre-compression file size is a loading estimate, not a measurement
@@ -108,6 +111,7 @@ struct LoadIndexInfo {
           index_family(other.index_family),
           index_value_type(other.index_value_type),
           index_caps(other.index_caps),
+          skipped(other.skipped),
           uri(other.uri),
           index_engine_version(other.index_engine_version),
           schema(other.schema),
@@ -142,6 +146,7 @@ struct LoadIndexInfo {
             index_family = other.index_family;
             index_value_type = other.index_value_type;
             index_caps = other.index_caps;
+            skipped = other.skipped;
             uri = other.uri;
             index_engine_version = other.index_engine_version;
             schema = other.schema;

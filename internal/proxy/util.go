@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
@@ -619,56 +620,6 @@ func validateMultipleVectorFields(schema *schemapb.CollectionSchema) error {
 	}
 
 	// todo(Spadea): should be there any check between vectors in struct fields?
-
-	return nil
-}
-
-func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
-	var vectorCnt int
-	for _, field := range schema.Fields {
-		shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
-		if err != nil {
-			return err
-		}
-		// shoud load field, skip other check
-		if shouldLoad {
-			if typeutil.IsVectorType(field.GetDataType()) {
-				vectorCnt++
-			}
-			continue
-		}
-
-		if field.IsPrimaryKey {
-			return merr.WrapErrParameterInvalidMsg("Primary key field %s cannot skip loading", field.GetName())
-		}
-
-		if field.IsPartitionKey {
-			return merr.WrapErrParameterInvalidMsg("Partition Key field %s cannot skip loading", field.GetName())
-		}
-
-		if field.IsClusteringKey {
-			return merr.WrapErrParameterInvalidMsg("Clustering Key field %s cannot skip loading", field.GetName())
-		}
-	}
-
-	for _, structArrayField := range schema.StructArrayFields {
-		for _, field := range structArrayField.Fields {
-			shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
-			if err != nil {
-				return err
-			}
-			if shouldLoad {
-				if typeutil.IsVectorType(field.ElementType) {
-					vectorCnt++
-				}
-				continue
-			}
-		}
-	}
-
-	if vectorCnt == 0 {
-		return merr.WrapErrParameterInvalidMsg("cannot config all vector field(s) skip loading")
-	}
 
 	return nil
 }
@@ -2041,7 +1992,7 @@ func namespaceShardingEnabled(schema *schemapb.CollectionSchema) bool {
 }
 
 func namespacePartitionKeyMode(schema *schemapb.CollectionSchema) bool {
-	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartitionKey(schema.GetProperties()...)
+	return common.UsesNamespacePartitionKey(schema)
 }
 
 func namespacePartitionKeyModeEnabled(schema *schemapb.CollectionSchema) bool {
@@ -2305,6 +2256,21 @@ func GetStorageCost(status *commonpb.Status) (int64, int64, float64, bool) {
 	return scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, true
 }
 
+// searchRequestNq returns the number of query rows of a search request as it
+// arrives, whether or not the request declares nq.
+func searchRequestNq(req *milvuspb.SearchRequest) int64 {
+	return requestutil.SearchRequestNq(req)
+}
+
+// hybridSearchRequestNq is searchRequestNq summed over the sub-requests.
+func hybridSearchRequestNq(req *milvuspb.HybridSearchRequest) int64 {
+	var nq int64
+	for _, sub := range req.GetRequests() {
+		nq += searchRequestNq(sub)
+	}
+	return nq
+}
+
 // GetRequestInfo returns the quota scope, rate type, and tokens needed by a request.
 // Zero tokens bypass rate limiting and its metrics; the rate type is unused in that case.
 func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (int64, map[int64][]int64, internalpb.RateType, int, error) {
@@ -2321,19 +2287,25 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 	case *milvuspb.DeleteRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, req.(reqPartName))
 		return dbID, collToPartIDs, internalpb.RateType_DMLDelete, proto.Size(r), err
-	case *milvuspb.ImportRequest:
-		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, req.(reqPartName))
-		return dbID, collToPartIDs, internalpb.RateType_DMLBulkLoad, proto.Size(r), err
+	case *milvuspb.ImportRequest, *internalpb.ImportRequest:
+		importReq := r.(interface {
+			reqPartName
+			GetOptions() []*commonpb.KeyValuePair
+		})
+		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, importReq)
+		tokens := 0
+		if !importutilv2.SkipDiskQuotaCheck(importReq.GetOptions()) {
+			// Charge the protobuf request as received by each entry point.
+			// This preserves the gRPC charge and avoids flattening REST file groups.
+			tokens = proto.Size(r)
+		}
+		return dbID, collToPartIDs, internalpb.RateType_DMLBulkLoad, tokens, err
 	case *milvuspb.SearchRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, req.(reqPartNames))
-		return dbID, collToPartIDs, internalpb.RateType_DQLSearch, int(r.GetNq()), err
+		return dbID, collToPartIDs, internalpb.RateType_DQLSearch, int(searchRequestNq(r)), err
 	case *milvuspb.HybridSearchRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, req.(reqPartNames))
-		nq := 0
-		for _, subReq := range r.GetRequests() {
-			nq += int(subReq.GetNq())
-		}
-		return dbID, collToPartIDs, internalpb.RateType_DQLSearch, nq, err
+		return dbID, collToPartIDs, internalpb.RateType_DQLSearch, int(hybridSearchRequestNq(r)), err
 	case *milvuspb.QueryRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, req.(reqPartNames))
 		return dbID, collToPartIDs, internalpb.RateType_DQLQuery, 1, err // think of the query request's nq as 1
@@ -2435,6 +2407,10 @@ func GetFailedResponse(req any, err error) any {
 		return failedMutationResult(err)
 	case *milvuspb.ImportRequest:
 		return &milvuspb.ImportResponse{
+			Status: merr.Status(err),
+		}
+	case *internalpb.ImportRequest:
+		return &internalpb.ImportResponse{
 			Status: merr.Status(err),
 		}
 	case *milvuspb.SearchRequest:

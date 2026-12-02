@@ -79,7 +79,13 @@ PhyElementFilterBitsNode::AddInput(RowVectorPtr& input) {
 
 RowVectorPtr
 PhyElementFilterBitsNode::GetOutput() {
-    if (is_finished_ || input_ == nullptr) {
+    if (is_finished_) {
+        return nullptr;
+    }
+    if (input_ == nullptr) {
+        // An empty upstream can finish without producing a bitmap. Let the
+        // driver terminate instead of polling this operator indefinitely.
+        is_finished_ = no_more_input_;
         return nullptr;
     }
 
@@ -180,7 +186,6 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
     if (doc_hit_ratio < DOC_HIT_RATIO_THRESHOLD_LOW) {
         offset_mode = true;
     } else if (doc_hit_ratio < DOC_HIT_RATIO_THRESHOLD_HIGH) {
-        element_exprs_->WaitPrefetch();
         offset_mode = !std::all_of(
             element_exprs_->exprs().begin(),
             element_exprs_->exprs().end(),

@@ -486,6 +486,16 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 			Status: merr.Status(err),
 		}, nil
 	}
+	collectionID := req.GetIndexResourceCollectionId()
+	projectIndexes := collectionID != 0 && s.indexMeta.UsesSegmentSummaries()
+	var indexes []*model.Index
+	var tasks map[int64]map[int64]*model.SegmentIndex
+	if projectIndexes {
+		// A build can publish a summary and retire its task while the response
+		// is assembled. Read tasks first so the later segment snapshot sees
+		// the summary whenever the task has already retired.
+		indexes, tasks = s.indexMeta.GetQueryViewIndexSnapshot(collectionID, req.GetSegmentIDs())
+	}
 	infos := make([]*datapb.SegmentInfo, 0, len(req.GetSegmentIDs()))
 	channelCPs := make(map[string]*msgpb.MsgPosition)
 
@@ -529,6 +539,13 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 	}
 	resp.Infos = infos
 	resp.ChannelCheckpoint = channelCPs
+	if projectIndexes {
+		var err error
+		resp.IndexResourceInfo, err = projectIndexResourceInfo(collectionID, infos, indexes, tasks)
+		if err != nil {
+			resp.Status = merr.Status(err)
+		}
+	}
 	return resp, nil
 }
 
@@ -629,6 +646,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		}
 
 		if req.GetFlushed() && seg.GetSealedAtDataVersion() != nil {
+			if err := meta.CheckSealedFieldSizeReplay(seg.SegmentInfo, req); err != nil {
+				return merr.Status(err), nil
+			}
 			return dataview.FlushResultStatus(seg.GetSealedAtDataVersion()), nil
 		}
 		if seg.State == commonpb.SegmentState_Dropped {
@@ -686,12 +706,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		meta.UpdateManifest(req.GetSegmentID(), req.GetManifestPath()),
 		meta.UpdateStartPosition(req.GetStartPositions()),
 		meta.UpdateAsDroppedIfEmptyWhenFlushing(req.GetSegmentID()),
-		// The request ships the complete cumulative Statistics published
-		// from the growing-segment collector; the receiver stores it
-		// wholesale. Only nil-stats flushes (storage V1 / pre-Statistics
-		// datanodes during rolling upgrade) fall back to deriving from
-		// the binlog arrays. See UpdateSegmentStats for the full contract.
-		meta.UpdateSegmentStats(req.GetSegmentID(), req.GetStats()),
+		// Install cumulative statistics against the checkpoint row count and
+		// manifest from this same mutation, not the pre-lock segment view.
+		meta.UpdateSaveBinlogStats(req),
 	)
 
 	// Update segment info in memory and meta. Stale updates (segment already
@@ -795,6 +812,11 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			if current.GetState() == commonpb.SegmentState_Dropped || current.GetSealedAtDataVersion() != nil {
 				abortView()
+				if current.GetState() != commonpb.SegmentState_Dropped {
+					if err := meta.CheckSealedFieldSizeReplay(current.SegmentInfo, req); err != nil {
+						return merr.Status(err), nil
+					}
+				}
 				return dataview.FlushResultStatus(current.GetSealedAtDataVersion()), nil
 			}
 			flushedVersion = flushView.GetDataVersion()
@@ -811,18 +833,20 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				mlog.Error(ctx, "save binlog, checkpoints and DataView failed", mlog.Err(err))
 				return merr.Status(err), nil
 			}
-			if committed {
-				commitView()
+			if !committed {
+				abortView()
+				current = s.meta.GetSegment(ctx, req.GetSegmentID())
+				if flushView == nil || current == nil || current.GetState() == commonpb.SegmentState_Dropped {
+					return dataview.FlushResultStatus(nil), nil
+				}
+				if version := current.GetSealedAtDataVersion(); version != nil {
+					return dataview.FlushResultStatus(version), nil
+				}
+				// The WAL interprets an empty version as retirement. A stale
+				// seal of a live segment has no durable publication to acknowledge.
+				return merr.Status(merr.WrapErrServiceUnavailableMsg("stale flush checkpoint or manifest for segment %d", req.GetSegmentID())), nil
 			}
-			// !committed: no SegmentMeta mutation pending AND no DataView
-			// snapshot to publish (the Collection's DataViews were dropped
-			// while this flush was in flight). Nothing was persisted, so
-			// there is nothing to commit in memory either - this is success,
-			// not an error: the flush path deliberately does no recompute
-			// here, and the in-function retry already guarantees a durable
-			// streaming_version whenever a snapshot did need publishing.
-			// PrepareFlush returned no-op callbacks for this case, so no
-			// abort is needed.
+			commitView()
 		} else {
 			if err := s.meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 				mlog.Error(ctx, "save binlog and checkpoints failed", mlog.Err(err))
@@ -2388,6 +2412,7 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 }
 
 func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
+	started := time.Now()
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
@@ -2434,12 +2459,38 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 	dbName := coll.DatabaseName
 	collectionName := coll.Schema.GetName()
+	collectionID := strconv.FormatInt(req.GetCollectionId(), 10)
+	status := metrics.FailLabel
+	recordDuration := true
+	collectionCreated := func() bool {
+		return s.meta != nil && s.meta.GetCollection(req.GetCollectionId()).IsCreated()
+	}
+	defer func() {
+		if !recordDuration {
+			return
+		}
+		// Observe lazily so only the actual outcome series is created.
+		// Re-check collection state after Observe so a concurrent DropCollection
+		// cleanup cannot leave behind a recreated per-collection series.
+		aggregate := metrics.IsCollectionLevelMetricsAggregateMode()
+		if !aggregate && !collectionCreated() {
+			return
+		}
+		metrics.DataCoordSnapshotCreateDuration.WithLabelValues(collectionID, status).Observe(time.Since(started).Seconds())
+		if !aggregate && !collectionCreated() {
+			metrics.DataCoordSnapshotCreateDuration.DeleteLabelValues(collectionID, status)
+		}
+	}()
+
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
 		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
 	)
 	if err != nil {
+		if !collectionCreated() {
+			recordDuration = false
+		}
 		mlog.Warn(context.TODO(), "CreateSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
@@ -2451,6 +2502,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
 	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
@@ -2459,6 +2511,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// Same error-handling discipline as the pre-lock check above: only treat
 	// ErrSnapshotNotFound as "good to proceed"; surface every other error.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
+		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
@@ -2486,10 +2539,15 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 
 	mlog.Info(context.TODO(), "CreateSnapshot completed successfully")
+	status = metrics.SuccessLabel
 	return merr.Success(), nil
 }
 
 func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdateManifestRequest) (*commonpb.Status, error) {
+	if Params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
+		return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest version adoption is unsupported in segment index summary mode; use structured backfill")), nil
+	}
+
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}

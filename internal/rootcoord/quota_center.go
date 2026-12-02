@@ -150,7 +150,6 @@ type QuotaCenter struct {
 	// metrics
 	queryNodeMetrics map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics
 	dataNodeMetrics  map[UniqueID]*metricsinfo.DataNodeQuotaMetrics
-	proxyMetrics     map[UniqueID]*metricsinfo.ProxyQuotaMetrics
 	dataCoordMetrics *metricsinfo.DataCoordQuotaMetrics
 	diskMu           sync.Mutex // guards dataCoordMetrics and totalBinlogSize
 	totalBinlogSize  int64
@@ -383,7 +382,6 @@ func (q *QuotaCenter) stop() {
 func (q *QuotaCenter) clearMetrics() {
 	q.dataNodeMetrics = make(map[UniqueID]*metricsinfo.DataNodeQuotaMetrics, 0)
 	q.queryNodeMetrics = make(map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics, 0)
-	q.proxyMetrics = make(map[UniqueID]*metricsinfo.ProxyQuotaMetrics, 0)
 	q.collectionIDToDBID = typeutil.NewConcurrentMap[int64, int64]()
 	q.collections = typeutil.NewConcurrentMap[string, int64]()
 	q.dbs = typeutil.NewConcurrentMap[string, int64]()
@@ -615,19 +613,6 @@ func (q *QuotaCenter) collectMetrics() error {
 
 		return nil
 	})
-	// get Proxies metrics
-	group.Go(func() error {
-		ret, err := getProxyMetrics(ctx, q.proxies)
-		if err != nil {
-			return err
-		}
-		for _, proxyMetric := range ret {
-			if proxyMetric.QuotaMetrics != nil {
-				q.proxyMetrics[proxyMetric.ID] = proxyMetric.QuotaMetrics
-			}
-		}
-		return nil
-	})
 	group.Go(func() error {
 		dbs, err := q.meta.ListDatabases(ctx, typeutil.MaxTimestamp)
 		if err != nil {
@@ -854,20 +839,6 @@ func (q *QuotaCenter) forceDenyReading(errorCode commonpb.ErrorCode, cluster boo
 				mlog.String("denyReason", denyReason))
 		}
 	}
-}
-
-// getRealTimeRate return real time rate in Proxy.
-func (q *QuotaCenter) getRealTimeRate(label string) float64 {
-	var rate float64
-	for _, metric := range q.proxyMetrics {
-		for _, r := range metric.Rms {
-			if r.Label == label {
-				rate += r.Rate
-				break
-			}
-		}
-	}
-	return rate
 }
 
 // guaranteeMinRate make sure the rate will not be less than the min rate.
@@ -1145,6 +1116,8 @@ func (q *QuotaCenter) getTimeTickDelayFactor(ts Timestamp) map[int64]float64 {
 
 // getMemoryFactor checks whether any node has memory resource issue,
 // and return the factor according to max memory water level.
+// For QueryNodes it also checks the average memory water level over the
+// nodes that serve each collection, and returns the smaller factor.
 func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 	if !Params.QuotaConfig.MemProtectionEnabled.GetAsBool() {
 		return make(map[int64]float64)
@@ -1154,6 +1127,8 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 	dataNodeMemoryHighWaterLevel := Params.QuotaConfig.DataNodeMemoryHighWaterLevel.GetAsFloat()
 	queryNodeMemoryLowWaterLevel := Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.GetAsFloat()
 	queryNodeMemoryHighWaterLevel := Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat()
+	queryNodeMemoryAvgLowWaterLevel := Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.GetAsFloat()
+	queryNodeMemoryAvgHighWaterLevel := Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat()
 
 	collectionFactor := make(map[int64]float64)
 	updateCollectionFactor := func(factor float64, collections []int64) {
@@ -1164,6 +1139,46 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 			}
 		}
 	}
+	// Memory usage summed over the QueryNodes that serve each collection,
+	// used for the average water level check.
+	type memoryUsage struct {
+		used  uint64
+		total uint64
+	}
+	collectionMemory := make(map[int64]memoryUsage)
+	for _, metric := range q.queryNodeMetrics {
+		for _, collection := range metric.Effect.CollectionIDs {
+			usage := collectionMemory[collection]
+			usage.used += metric.Hms.MemoryUsage
+			usage.total += metric.Hms.Memory
+			collectionMemory[collection] = usage
+		}
+	}
+	for collection, usage := range collectionMemory {
+		if usage.total == 0 {
+			continue
+		}
+		avgWaterLevel := float64(usage.used) / float64(usage.total)
+		if avgWaterLevel <= queryNodeMemoryAvgLowWaterLevel {
+			continue
+		}
+		factor := float64(0)
+		if avgWaterLevel < queryNodeMemoryAvgHighWaterLevel {
+			factor = (queryNodeMemoryAvgHighWaterLevel - avgWaterLevel) / (queryNodeMemoryAvgHighWaterLevel - queryNodeMemoryAvgLowWaterLevel)
+		}
+		if current, ok := collectionFactor[collection]; !ok || current > factor {
+			collectionFactor[collection] = factor
+		}
+		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: QueryNode average memory exceeds water level, limit writing rate",
+			mlog.FieldCollectionID(collection),
+			mlog.Uint64("UsedMem", usage.used),
+			mlog.Uint64("TotalMem", usage.total),
+			mlog.Float64("avgWatermark", avgWaterLevel),
+			mlog.Float64("lowWatermark", queryNodeMemoryAvgLowWaterLevel),
+			mlog.Float64("highWatermark", queryNodeMemoryAvgHighWaterLevel),
+			mlog.Float64("factor", factor))
+	}
+
 	for nodeID, metric := range q.queryNodeMetrics {
 		memoryWaterLevel := float64(metric.Hms.MemoryUsage) / float64(metric.Hms.Memory)
 		if memoryWaterLevel <= queryNodeMemoryLowWaterLevel {
@@ -1893,14 +1908,28 @@ func (q *QuotaCenter) GetDatabaseLimiters(dbID int64) *rlinternal.RateLimiterNod
 	return q.rateLimiter.GetDatabaseLimiters(dbID)
 }
 
-func (q *QuotaCenter) getQuotaMetrics() *internalpb.GetQuotaMetricsResponse {
+func (q *QuotaCenter) getQuotaMetrics(ctx context.Context) *internalpb.GetQuotaMetricsResponse {
+	// Proxy throughput and queue metrics are only used by this diagnostic API.
+	proxyCtx, cancel := context.WithTimeout(ctx, GetMetricsTimeout)
+	proxies, err := getProxyMetrics(proxyCtx, q.proxies)
+	cancel()
+	if err != nil {
+		mlog.Warn(ctx, "failed to collect Proxy quota metrics", mlog.Err(err))
+	}
+	proxyMetrics := make(map[UniqueID]*metricsinfo.ProxyQuotaMetrics, len(proxies))
+	for _, proxy := range proxies {
+		if proxy.QuotaMetrics != nil {
+			proxyMetrics[proxy.ID] = proxy.QuotaMetrics
+		}
+	}
+
 	q.lock.RLock()
 	defer q.lock.RUnlock()
 
 	quotaCenterMetrics := &metricsinfo.QuotaCenterMetrics{
 		QueryNodeMetrics: q.queryNodeMetrics,
 		DataNodeMetrics:  q.dataNodeMetrics,
-		ProxyMetrics:     q.proxyMetrics,
+		ProxyMetrics:     proxyMetrics,
 		DataCoordMetrics: q.dataCoordMetrics,
 	}
 

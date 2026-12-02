@@ -24,6 +24,7 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <ranges>
 #include <string.h>
 #include <unordered_map>
@@ -80,7 +81,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
@@ -190,6 +191,65 @@ JsonKeyStats::CreateShreddingReader(const std::string& pointer,
             new ShreddingReader(column->second, type));
     }
     return nullptr;
+}
+
+namespace {
+
+bool
+PrefetchCanceled(OpContext* ctx) {
+    return ctx && ctx->cancellation_token.isCancellationRequested();
+}
+
+void
+PrefetchStatsColumn(OpContext* ctx,
+                    const std::shared_ptr<ChunkedColumnInterface>& column) {
+    if (PrefetchCanceled(ctx)) {
+        return;
+    }
+    // Submitting all IDs together lets the cache batch cold loads.
+    std::vector<int64_t> cell_ids(column->num_chunks());
+    std::iota(cell_ids.begin(), cell_ids.end(), int64_t{0});
+    if (!cell_ids.empty()) {
+        column->PrefetchChunks(ctx, cell_ids);
+    }
+}
+
+}  // namespace
+
+void
+JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
+    if (bson_index_cache_slot_ && !PrefetchCanceled(ctx)) {
+        // Posting lists select the shared BSON rows during evaluation.
+        GetBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchTypedColumns(
+    OpContext* ctx,
+    const std::string& pointer,
+    std::initializer_list<JSONType> types) const {
+    bool uses_shared = false;
+    for (const auto type : types) {
+        const auto field = GetShreddingField(pointer, type);
+        if (field.empty()) {
+            uses_shared = true;
+        } else {
+            PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+        }
+    }
+    if (uses_shared) {
+        PrefetchBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
+                                    const std::string& pointer) const {
+    for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
+        PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+    }
+    PrefetchBsonIndex(ctx);
 }
 
 struct JsonStatsParquetMetadata {
@@ -2425,7 +2485,7 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    OpContext* op_ctx) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     index::IndexLoadContext preparation_ctx(
         op_ctx, GetValueFromConfig<int32_t>(config, LOAD_PRIORITY).value_or(0));
     auto* context = &preparation_ctx.ctx;

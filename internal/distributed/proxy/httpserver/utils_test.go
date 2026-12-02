@@ -115,6 +115,48 @@ func TestCheckLimiter_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 	}
 }
 
+// A request naming a partition that does not exist is not a rate limit
+// rejection: the limiter is not consulted and the request goes on to the Proxy
+// method, which reports the real error, as it does behind the gRPC rate limit
+// interceptor.
+func TestCheckLimiter_MetaLookupFailureIsNotARateLimitRejection(t *testing.T) {
+	quotaConfig := &paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled
+	originalValue := quotaConfig.GetValue()
+	require.NoError(t, paramtable.Get().Save(quotaConfig.Key, "true"))
+	t.Cleanup(func() { _ = paramtable.Get().Save(quotaConfig.Key, originalValue) })
+
+	pxy := proxyComponentWithMetaCache{ProxyComponent: &proxy.Proxy{}, metaCache: &proxy.MetaCache{}}
+	getLimiter := mockey.Mock((*proxy.Proxy).GetRateLimiter).Return(&proxy.SimpleLimiter{}, nil).Build()
+	defer getLimiter.UnPatch()
+	check := mockey.Mock((*proxy.SimpleLimiter).Check).Return(nil).Build()
+	defer check.UnPatch()
+	getDatabase := mockey.Mock((*proxy.MetaCache).GetDatabaseInfo).Return(&metacache.DatabaseInfo{DBID: 100}, nil).Build()
+	defer getDatabase.UnPatch()
+	getCollection := mockey.Mock((*proxy.MetaCache).GetCollectionID).Return(int64(10), nil).Build()
+	defer getCollection.UnPatch()
+	getPartition := mockey.Mock((*proxy.MetaCache).GetPartitionInfo).Return(nil, merr.WrapErrPartitionNotFound("nopart")).Build()
+	defer getPartition.UnPatch()
+
+	testCases := []struct {
+		name    string
+		request proto.Message
+	}{
+		{"insert", &milvuspb.InsertRequest{DbName: "target", CollectionName: "collection", PartitionName: "nopart"}},
+		{"delete", &milvuspb.DeleteRequest{DbName: "target", CollectionName: "collection", PartitionName: "nopart", Expr: "id == 1"}},
+		{"search", &milvuspb.SearchRequest{DbName: "target", CollectionName: "collection", PartitionNames: []string{"nopart"}, Nq: 1}},
+		{"query", &milvuspb.QueryRequest{DbName: "target", CollectionName: "collection", PartitionNames: []string{"nopart"}}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := CheckLimiter(context.Background(), tc.request, pxy)
+			assert.NoError(t, err)
+			assert.Nil(t, resp)
+		})
+	}
+	assert.Zero(t, check.Times(), "the limiter must not be consulted when the request info cannot be resolved")
+	assert.EqualValues(t, len(testCases), getPartition.Times(), "the lookup failure must be the reason the limiter was skipped")
+}
+
 func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 	quotaConfig := &paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled
 	originalValue := quotaConfig.GetValue()
@@ -138,6 +180,20 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 	defer getPartition.UnPatch()
 
 	insert := &milvuspb.InsertRequest{DbName: "target", CollectionName: "collection", PartitionName: "partition"}
+	// The handlers build search requests without nq; they are charged by the
+	// rows of their placeholder group.
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{
+		{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+	}})
+	require.NoError(t, err)
+	search := &milvuspb.SearchRequest{
+		DbName: "target", CollectionName: "collection",
+		SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+	}
+	hybridSearch := &milvuspb.HybridSearchRequest{
+		DbName: "target", CollectionName: "collection",
+		Requests: []*milvuspb.SearchRequest{search, search},
+	}
 	testCases := []struct {
 		name     string
 		request  proto.Message
@@ -146,6 +202,8 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 	}{
 		{"create collection", &milvuspb.CreateCollectionRequest{DbName: "target", CollectionName: "collection"}, internalpb.RateType_DDLCollection, 1},
 		{"insert", insert, internalpb.RateType_DMLInsert, proto.Size(insert)},
+		{"search", search, internalpb.RateType_DQLSearch, 3},
+		{"hybrid search", hybridSearch, internalpb.RateType_DQLSearch, 6},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,7 +232,11 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 					assert.Equal(t, totalBefore+1, testutil.ToFloat64(total))
 					if rejected {
 						require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
-						assert.NotNil(t, resp)
+						// GetFailedResponse has no response type for a hybrid
+						// search; the error alone carries the rejection.
+						if _, hybrid := tc.request.(*milvuspb.HybridSearchRequest); !hybrid {
+							assert.NotNil(t, resp)
+						}
 						assert.Equal(t, successBefore, testutil.ToFloat64(success))
 						assert.Equal(t, failBefore+1, testutil.ToFloat64(fail))
 					} else {
@@ -6052,7 +6114,7 @@ func TestAnyToColumnsStructArrayAsOnlyVectorField(t *testing.T) {
 	assert.Equal(t, schemapb.DataType_ArrayOfStruct, fds[1].GetType())
 }
 
-func TestAnyToColumnsRejectsSchemaWithoutVectorOrFunction(t *testing.T) {
+func TestAnyToColumnsAcceptsSchemaWithoutVectorOrFunction(t *testing.T) {
 	schema := buildStructArrayTestSchema()
 	schema.Fields = schema.Fields[:1]
 	schema.StructArrayFields[0].Fields = schema.StructArrayFields[0].Fields[:1]
@@ -6068,8 +6130,9 @@ func TestAnyToColumnsRejectsSchemaWithoutVectorOrFunction(t *testing.T) {
 	rows, _, err := checkAndSetData(body, schema, false)
 	require.NoError(t, err)
 
-	_, err = anyToColumns(rows, nil, schema, true, false)
-	require.ErrorContains(t, err, "has no vector field or functions")
+	columns, err := anyToColumns(rows, nil, schema, true, false)
+	require.NoError(t, err)
+	require.NotEmpty(t, columns)
 }
 
 func TestAnyToColumnsNullableStructArray(t *testing.T) {
@@ -7033,10 +7096,11 @@ func TestFieldSchemaStructArrayHelpers(t *testing.T) {
 func TestPrintStructArrayFieldsV2QualifiedSubFields(t *testing.T) {
 	printed := printStructArrayFieldsV2([]*schemapb.StructArrayFieldSchema{
 		{
-			FieldID:     10,
-			Name:        "my_struct",
-			Description: "qualified names",
-			TypeParams:  []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+			FieldID:       10,
+			Name:          "my_struct",
+			ExternalField: "raw_struct",
+			Description:   "qualified names",
+			TypeParams:    []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
 			Fields: []*schemapb.FieldSchema{
 				{
 					FieldID:     11,
@@ -10685,4 +10749,23 @@ func TestPrintFieldDetailElementNullable(t *testing.T) {
 	plain := printFieldDetail(buildStructArrayTestSchema().GetStructArrayFields()[0].GetFields()[0], false)
 	assert.NotContains(t, plain, HTTPReturnFieldElementNullable)
 	assert.NotContains(t, plain, HTTPReturnFieldTypeSchema)
+}
+
+func TestTopLevelNullableArrayREST(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	params := paramtable.Get()
+	key := params.HTTPCfg.CompatibilityMode.Key
+	defer params.Reset(key)
+	for _, compatibilityMode := range []bool{true, false} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(compatibilityMode)))
+		values, _, err := checkAndSetData([]byte(`{"data":[{"values":[null,"42",null]}]}`), schema, false)
+		require.NoError(t, err)
+		row := values[0]["values"].(*schemapb.ScalarField)
+		require.Equal(t, []bool{false, true, false}, row.GetValidData())
+		require.Equal(t, []int64{42}, row.GetLongData().GetData())
+		rendered, err := scalarFieldToRESTAny(row, false)
+		require.NoError(t, err)
+		require.Equal(t, []any{nil, "42", nil}, rendered)
+	}
 }

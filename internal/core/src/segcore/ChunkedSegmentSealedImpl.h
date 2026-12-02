@@ -85,6 +85,10 @@
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
 
+namespace milvus::monitor {
+class SegmentLoadTiming;
+}
+
 namespace milvus::segcore {
 
 namespace storagev2translator {
@@ -174,6 +178,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Checks the loaded external manifest for a storage column.
     bool
     HasColumnInLoadedManifest(const std::string& column_name) const override;
+
+    bool
+    HasFieldInLoadedManifest(FieldId field_id) const override;
 
     FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
@@ -319,10 +326,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
            SealedFieldLayoutPtr fields);
 
     void
+    Reopen(milvus::OpContext* op_ctx,
+           const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
+           SealedFieldLayoutPtr fields,
+           std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+
+    void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) override;
 
     void
     SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info) override;
+
+    void
+    SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info,
+                std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+
+    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
+    GetCachedColumnGroupsForManifest(const std::string& manifest_path) const;
 
     void
     SetCommitTimestamp(uint64_t ts) override;
@@ -2146,6 +2166,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         bool eager_load,
         const std::string& aggregated_warmup_policy,
+        bool use_mmap,
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer);
@@ -2215,11 +2236,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                            FieldId field_id);
 
     void
-    PrepareLoadDiffForReopen(milvus::OpContext* op_ctx,
-                             SegmentLoadInfo& segment_load_info,
-                             LoadDiff& load_diff,
-                             const SealedFieldLayoutPtr& schema_snapshot,
-                             StagedStateCommitter& committer);
+    PrepareLoadDiffForReopen(
+        milvus::OpContext* op_ctx,
+        SegmentLoadInfo& segment_load_info,
+        LoadDiff& load_diff,
+        const SealedFieldLayoutPtr& schema_snapshot,
+        StagedStateCommitter& committer,
+        milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
     FinalizeLoadDiffForReopen(milvus::OpContext* op_ctx,
@@ -2232,7 +2255,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     ApplyLoadDiff(milvus::OpContext* op_ctx,
                   SegmentLoadInfo& segment_load_info,
                   LoadDiff& load_diff,
-                  const SealedFieldLayoutPtr& schema_snapshot);
+                  const SealedFieldLayoutPtr& schema_snapshot,
+                  milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
     ApplyLoadDiff(milvus::OpContext* op_ctx,

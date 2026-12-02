@@ -660,8 +660,10 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 					continue
 				}
 				if c.Meta.IndexCatalog != nil {
-					for _, record := range c.Meta.IndexCatalog.GetAllSegmentIndexes(segID) {
-						c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
+					for _, summary := range c.Meta.IndexCatalog.GetAllSegmentIndexSummaries(segID) {
+						if record, ok := c.Meta.IndexCatalog.GetIndexJob(summary.BuildID); ok {
+							c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
+						}
 					}
 				}
 				meta.NotifySegmentIndexBuild(segID)
@@ -742,6 +744,10 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 
 	// Step 4: Record metrics
 	totalDuration := job.GetTR().ElapseSpan()
+	// The in-memory recorder restarts when a persisted job is reloaded.
+	if startTs := job.GetStartTs(); startTs > 0 && startTs <= completeTs {
+		totalDuration = time.Duration(completeTs - startTs)
+	}
 	metrics.CopySegmentJobLatency.Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.Ctx, "copy segment job completed",
 		mlog.Int64("totalRows", totalRows),

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -747,13 +748,16 @@ func (s *Server) initSegmentManager() error {
 func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
-
-		s.session.Init(typeutil.DataCoordRole, s.address, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil
@@ -867,6 +871,29 @@ func loadDomainMetas(catalog metastore.DataCoordCatalog, chunkManager storage.Ch
 	}
 }
 
+func (s *Server) initIndexMetadataMode() error {
+	mode := &Params.DataCoordCfg.SegmentIndexSummariesEnabled
+	summaryMode, err := strconv.ParseBool(mode.GetValue())
+	if err != nil {
+		return merr.WrapErrServiceInternalMsg("%s requires a boolean value", mode.Key)
+	}
+	if summaryMode && !Params.CommonCfg.UseLoonFFI.GetAsBool() {
+		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require common.storage.useLoonFFI=true")
+	}
+	if summaryMode && (!index.WriteSegmentIndexToManifest() || Params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool()) {
+		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require manifest publication with backfill and rollback disabled")
+	}
+	if modeCatalog, ok := s.catalog.(interface {
+		EnsureIndexMetadataMode(context.Context, bool, bool) error
+	}); ok {
+		return modeCatalog.EnsureIndexMetadataMode(s.ctx, summaryMode, len(s.metaStore.GetCollectionIDs()) != 0)
+	}
+	if summaryMode {
+		return merr.Wrap(merr.ErrServiceUnimplemented, "catalog cannot persist index metadata mode")
+	}
+	return nil
+}
+
 func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
@@ -878,6 +905,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	}
 	if s.meta != nil {
 		return nil
+	}
+	if err := s.initIndexMetadataMode(); err != nil {
+		return err
 	}
 	// DataView persistence lives on the concrete KV catalog, not on the
 	// DataCoordCatalog interface.
@@ -979,6 +1009,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// Publish only fully recovered metadata. A failed later phase must not
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
+	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports

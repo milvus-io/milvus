@@ -21,10 +21,13 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -34,7 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
-// DroppedVChannelTimeTick releases all transform records after durable cleanup.
+// DroppedVChannelTimeTick marks a VChannel whose durable Drop is cleanup-ready.
 const DroppedVChannelTimeTick = math.MaxUint64
 
 // Manager is the pchannel-scoped WALSummary runtime. A summary is one
@@ -52,13 +55,15 @@ const DroppedVChannelTimeTick = math.MaxUint64
 // completed point before publishing a checkpoint.
 // mu guards in-memory state; publishMu serializes manifest writes.
 type Manager struct {
-	chunkIndex     *chunkIndex
-	queryRetention map[string]uint64 // exclusive lower bound required by query snapshots
+	chunkIndex        *chunkIndex
+	dataViewRetention map[string]uint64 // per-VChannel exclusive starts; unknown channels stay at zero
 
 	mu sync.Mutex
-	// Readers pin a local snapshot against physical GC. Cross-owner fencing is
-	// deliberately left to the GC design TODO.
+	// Orphan scans require a globally drained reader snapshot. Prefix truncation
+	// instead rotates readers, so new suffix readers cannot starve its deletion.
+	// Cross-owner fencing is deliberately left to the GC design TODO.
 	readMu                sync.RWMutex
+	readers               *atomic.Int64 // current read epoch; rotated under mu at truncate
 	publishMu             sync.Mutex
 	cfg                   ManagerConfig
 	pending               []stagedRecord
@@ -75,8 +80,10 @@ type Manager struct {
 	manifestTask          *manifestWriteTask
 	pressureThrough       uint64
 	gcTask                *summaryGCTask
+	orphanGCTask          *summaryOrphanGCTask
 	lastAcked             uint64
 	lastObserved          uint64
+	uploadedFlushThrough  uint64 // flush markers whose preceding chunks have all uploaded
 	sealedThrough         uint64
 	latestCoveredTimeTick uint64
 	queryBarriers         map[string]uint64 // volatile per-vchannel coverage; never persisted
@@ -94,6 +101,9 @@ type Manager struct {
 
 // ManagerConfig carries the wiring of one pchannel's summary manager.
 type ManagerConfig struct {
+	// FetchDataViewRetention pulls the oldest retained DataView frontier before
+	// each GC round. An unavailable frontier must not authorize retirement.
+	FetchDataViewRetention func(context.Context) (map[string]uint64, error)
 	// CacheMaxBytes bounds cached encoded chunk buffers per PChannel; zero disables residency.
 	CacheMaxBytes uint64
 	Runtime       moduleapi.Runtime
@@ -103,14 +113,13 @@ type ManagerConfig struct {
 	Term          int64
 	// Store is the object storage layer of the summary store.
 	Store *Store
-	// RetentionMaxBytes is the soft budget of the retained chunk objects. GC
-	// releases the oldest chunks above the budget. Zero disables that bound.
-	RetentionMaxBytes uint64
-	// MaxRetainedChunks caps how many chunk objects stay retained, whatever
-	// their size. It bounds what the byte budget cannot: the manifest entry
-	// count and the number of object reads recovery pays. Zero disables it.
-	MaxRetainedChunks int
-	Logger            *mlog.Logger
+	// MaxRetentionBytes is the minimum retained object capacity after prefix GC.
+	MaxRetentionBytes    uint64
+	MaxRetentionDuration time.Duration
+	GCInterval           time.Duration
+	OrphanGCInterval     time.Duration
+	IdempotencyRetention idempotencyview.RetentionConfig
+	Logger               *mlog.Logger
 	// OnFatal marks the owning WAL unavailable. It must not close or wait for
 	// this manager's tasks; the callback runs on the failing task's goroutine.
 	OnFatal func(error)
@@ -132,7 +141,8 @@ func NewManager(config ManagerConfig) *Manager {
 }
 
 // ObserveMessage copies one ordered WAL message into the summary without
-// retaining its source handle. Size thresholds schedule asynchronous writes.
+// retaining its source handle. Size thresholds, AlterWAL and FlushAll schedule
+// asynchronous writes.
 // DDL messages preserve the history of previously committed requests.
 func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessage) {
 	if msg == nil {
@@ -160,10 +170,26 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		m.notifyTransformMessageLocked(msg)
 		m.dispatchTransformMessageLocked(msg, entry)
 	}
+	typ := msg.MessageType()
+	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll
+	if flush && len(m.pending) == 0 {
+		// A payload-free marker can arrive after its last record was sealed.
+		// Tie its acknowledgement to that chunk, independently of later records.
+		if n := len(m.pendingSealed); n > 0 {
+			tail := m.pendingSealed[n-1]
+			tail.flushThrough = max(tail.flushThrough, msg.TimeTick())
+		} else {
+			m.uploadedFlushThrough = max(m.uploadedFlushThrough, msg.TimeTick())
+		}
+	}
 	m.refreshLastAckedLocked()
 	overThreshold := m.cfg.FlushMaxBytes > 0 && m.pendingBytes >= m.cfg.FlushMaxBytes
 	m.mu.Unlock()
-	if overThreshold {
+	if flush {
+		// Later writes may never arrive to seal a small batch. Cover the
+		// observed marker without waiting for storage on the consume path.
+		m.RequestFlushThrough(msg.TimeTick())
+	} else if overThreshold {
 		m.requestSeal()
 	}
 }
@@ -215,20 +241,14 @@ func insertSummaryOf(msg message.ImmutableMessage) (
 	*streamingpb.VChannelSummaryIdempotencyRecord,
 	*streamingpb.VChannelSummaryInsertRecord,
 ) {
-	result, hasInsert := insertResultOf(msg)
+	result, key, hasInsert := insertResultOf(msg)
 	if !hasInsert {
 		return nil, nil
 	}
-	key := idempotencyKeyOf(msg)
 	insert := &streamingpb.VChannelSummaryInsertRecord{
 		SourceMessageId:        messageIDProto(msg.MessageID()),
 		SourceTimetick:         msg.TimeTick(),
 		LastConfirmedMessageId: messageIDProto(msg.LastConfirmedMessageID()),
-	}
-	if result == nil && msg.MessageType() == message.MessageTypeTxn {
-		// Keep the write fact, but never restore a duplicate response from an
-		// incomplete transaction result.
-		key = ""
 	}
 	keys := &streamingpb.VChannelSummaryIdempotencyRecord{Key: key}
 	if result != nil {
@@ -238,55 +258,9 @@ func insertSummaryOf(msg message.ImmutableMessage) (
 	return keys, insert
 }
 
-// idempotencyKeyOf returns the client key a message was appended with, or ""
-// when the summary must not remember one for it.
-func idempotencyKeyOf(msg message.ImmutableMessage) string {
-	// A replicated message preserves the SOURCE cluster's properties, including
-	// its idempotency key. That key must never materialize a record here: the
-	// local key history is independent of the source's, and a poisoned record
-	// would drive replicated appends down the duplicate path after a restart.
-	// Replicated writes are treated as keyless, matching the interceptor bypass.
-	if msg.ReplicateHeader() != nil {
-		return ""
-	}
-	// Gated to the message types the append path deduplicates: the key property
-	// alone must not materialize a record for a type that is never deduped.
-	//
-	// A bare CommitTxn is deliberately NOT here. Every path into an observer
-	// goes through a scanner that assembles transactions (the live flusher and
-	// the recovery stream share one txn buffer), so a commit always arrives
-	// wrapped in MessageTypeTxn and a CommitTxn case could never fire. Worse
-	// than unreachable: insertResultOf has no CommitTxn case either,
-	// so if one ever did arrive it would stage a record with nil Ids and answer
-	// a later duplicate with no primary keys.
-	switch msg.MessageType() {
-	case message.MessageTypeInsert:
-		return string(message.IdempotencyKeyOf(msg))
-	case message.MessageTypeTxn:
-		// What reaches an observer is the ASSEMBLED txn, not the CommitTxn the
-		// interceptor deduplicated: the scanner's txn buffer packs begin + bodies
-		// + commit into one message, and the assembly copies only the trace
-		// context off the commit -- the idempotency key property stays on the
-		// commit sub-message. Reading it from there is what keeps a multi-message
-		// insert (a partition-key collection, or one split by maxMessageSize)
-		// in the durable window at all.
-		txnMsg := message.AsImmutableTxnMessage(msg)
-		if txnMsg == nil {
-			return ""
-		}
-		commit := txnMsg.Commit()
-		if commit == nil || commit.MessageType() != message.MessageTypeCommitTxn {
-			return ""
-		}
-		return string(message.IdempotencyKeyOf(commit))
-	default:
-		return ""
-	}
-}
-
-// insertResultOf reports whether the message contains committed inserts and
-// returns their optional header result. Replicated writes do not restore
-// source-cluster results; missing results do not erase the write fact.
+// insertResultOf returns the insert result, the key eligible for recovery,
+// and whether the message contains committed inserts. A replicated write restores the result
+// the source cluster stamped; missing results do not erase the write fact.
 //
 // For a transaction it is REBUILT from the insert bodies rather than read off
 // the commit: the interceptor merges the per-body results in memory and hands
@@ -296,23 +270,22 @@ func idempotencyKeyOf(msg message.ImmutableMessage) string {
 // through MergeIdempotentInsertResults over the bodies in append order), which
 // is what makes a post-restart duplicate answer with the same primary keys the
 // first attempt returned.
-func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, bool) {
-	replicated := msg.ReplicateHeader() != nil
+func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, string, bool) {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		if replicated {
-			return nil, true
-		}
 		insertMsg, err := message.AsImmutableInsertMessageV1(msg)
 		if err != nil {
-			return nil, true
+			return nil, "", true
 		}
 		result, _ := message.IdempotentInsertResultFromInsertHeader(insertMsg.Header())
-		return result, true
+		if msg.ReplicateHeader() != nil && message.ValidateIdempotentInsertResult(result) != nil {
+			return nil, "", true
+		}
+		return result, string(message.IdempotencyKeyOf(msg)), true
 	case message.MessageTypeTxn:
 		txnMsg := message.AsImmutableTxnMessage(msg)
 		if txnMsg == nil {
-			return nil, false
+			return nil, "", false
 		}
 		var results []*messagespb.IdempotentInsertResult
 		hasInsert := false
@@ -321,9 +294,6 @@ func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertR
 				return nil
 			}
 			hasInsert = true
-			if replicated {
-				return nil
-			}
 			insertMsg, err := message.AsImmutableInsertMessageV1(sub)
 			if err != nil {
 				return nil
@@ -333,13 +303,23 @@ func insertResultOf(msg message.ImmutableMessage) (*messagespb.IdempotentInsertR
 			}
 			return nil
 		})
-		merged, _, err := message.MergeIdempotentInsertResults(results...)
-		if err != nil {
-			return nil, hasInsert
+		commit := txnMsg.Commit()
+		key := string(message.IdempotencyKeyOf(commit))
+		// A pre-upgrade WAL may still carry a key that the live interceptor
+		// would strip today. Never restore partial primary keys for that write.
+		if key != "" && commit.ReplicateHeader() != nil {
+			bodyCnt := message.MustAsImmutableCommitTxnMessageV2(commit).Header().BodyCnt
+			if bodyCnt == 0 || uint64(len(results)) != bodyCnt || txnMsg.Size() != len(results) {
+				return nil, "", hasInsert
+			}
 		}
-		return merged, hasInsert
+		merged, _, err := message.MergeIdempotentInsertResults(results...)
+		if err != nil || merged == nil {
+			return nil, "", hasInsert
+		}
+		return merged, key, hasInsert
 	default:
-		return nil, false
+		return nil, "", false
 	}
 }
 
@@ -449,6 +429,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 			}
 		}
 		m.latestCoveredTimeTick = m.manifest.GetCoverage().GetEndTimeTick()
+		m.uploadedFlushThrough = max(m.uploadedFlushThrough, head.flushThrough)
 		m.manifestVersion++
 		m.pendingSealed[0] = nil
 		m.pendingSealed = m.pendingSealed[1:]
@@ -563,8 +544,7 @@ func (m *Manager) ReadIdempotencyEntriesOfVChannels(
 	// separately, a flush completing in between would pop a sealed chunk from
 	// the queue after the manifest read missed it, and its records would be in
 	// neither half.
-	m.readMu.RLock()
-	defer m.readMu.RUnlock()
+	defer m.pinRead()()
 	m.mu.Lock()
 	inMemory := make(map[string][][]*stagedRecord, len(vchannels))
 	for _, vchannel := range vchannels {
@@ -729,6 +709,7 @@ type stagedRecord struct {
 type SealedChunk struct {
 	task              *chunkWriteTask
 	index             *indexedChunk
+	flushThrough      uint64 // guarded by Manager.mu; does not change the serialized chunk
 	Coverage          TimeTickRange
 	Transforms        map[string]*streamingpb.VChannelSummaryTransformIndex
 	Generation        uint64
@@ -743,11 +724,15 @@ func (m *Manager) ReadTransformEntries(ctx context.Context, vchannel string, fro
 	return batch.Entries, err
 }
 
-// AdvanceGCTimeTick reports a durable transform materialization or cleanup frontier.
+// AdvanceGCTimeTick reports durable materialization for backlog accounting,
+// and removes query barriers and retention after durable VChannelMeta deletion.
+// Despite the historical name, it does not authorize Summary GC; the retention
+// pin must already have been released before final VChannel cleanup.
 func (m *Manager) AdvanceGCTimeTick(vchannel string, timetick uint64) {
 	m.mu.Lock()
 	if timetick == DroppedVChannelTimeTick {
 		delete(m.queryBarriers, vchannel)
+		delete(m.dataViewRetention, vchannel)
 	}
 	if timetick > m.gcFrontiers[vchannel] {
 		m.gcFrontiers[vchannel] = timetick

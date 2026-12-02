@@ -44,6 +44,9 @@ Explore is a separate layout: local temporary manifests live under
   consuming boundary.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+- Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
+  sparse filesystem unlinks its pathname on release; retained readers and
+  buffers keep the open descriptor/mapping alive until their own release.
 
 ## Ordinary import source overrides
 
@@ -80,6 +83,18 @@ traversal and external namespaces are errors. Existing entries are not migrated.
 Builds retain their creation-time publication mode across switch changes and
 restarts: version 2 finishes in the manifest, while version 0/1 finishes in etcd.
 Readers and cleanup use each artifact's persisted version.
+
+Copy-result admission retains ownership for every verified artifact already
+published in the target manifest, including historical JSON flat builds. Query
+load filtering must not remove those records: orphan GC needs them until the
+artifact is retired, and restart can recover them from the manifest.
+
+Index encryption state describes the completed artifact. Catalog records and
+segment summaries store its tri-state enum; manifest index properties store
+`milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown
+values retain conservative admission estimates. Copy/restore and metadata
+migration preserve this fact without inspecting file contents.
+
 Resolving v2 index files requires the owning segment's manifest base; load and
 snapshot consumers report missing or invalid metadata instead of guessing the
 canonical base. Snapshot generation uses its selected segment metadata.
@@ -107,6 +122,32 @@ excluding all files tagged with the current process, including failed-unlink
 leftovers. Reclamation of those leftovers is not guaranteed during that process's
 lifetime. Cache files are never restored across
 restarts and are not manifests or DataCoord GC objects.
+
+## New-cluster index summary mode
+
+`dataCoord.index.segmentIndexSummariesEnabled` selects an immutable mode at
+initial startup of an empty cluster. Completed vector/scalar index inventory
+lives in `SegmentInfo.index_summaries`; file lists remain in segment manifests
+and are read on demand. Active and pending-cleanup tasks retain catalog rows.
+Manifest publication updates the pointer and summary and retires the task in
+one catalog transaction. An artifact-free completion retains a summary without
+creating a manifest index entry. GC must consult the current manifest after an
+active-task lookup misses; absence from the task table does not prove orphanhood.
+A new snapshot blocks index reclamation in its collection from revision selection
+through pin publication. Queued deletes check snapshot pins again before removing
+files. Dropped-segment GC clears completed index readiness before deleting files
+and retains the manifest and any task rows for retry.
+Referenced snapshots in summary mode record the selected manifest revisions and
+build IDs without opening segment manifests. Restore and export resolve the
+selected build IDs using those revisions. Exported bundles carry explicit index
+file paths.
+To restore a summary-mode snapshot on an older reader without manifest-backed
+snapshot support, export it on the source version and use the self-contained
+bundle. Older readers can ignore the deferred-file marker in referenced
+snapshots and rebuild the indexes.
+Historical migration, rollback, incompatible snapshot restore and direct manifest
+version adoption are unsupported in this mode. See the
+[index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
 
 ## Local upgrade compatibility
 

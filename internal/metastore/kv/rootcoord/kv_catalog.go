@@ -230,8 +230,7 @@ func buildCreateCollectionChildKvs(coll *model.Collection) (map[string]string, e
 	// save fields info to new path.
 	for _, field := range coll.Fields {
 		k := BuildFieldKey(coll.CollectionID, field.FieldID)
-		fieldInfo := model.MarshalFieldModel(field)
-		v, err := proto.Marshal(fieldInfo)
+		v, err := proto.Marshal(field)
 		if err != nil {
 			return nil, err
 		}
@@ -307,7 +306,9 @@ func (kc *Catalog) loadCollection(ctx context.Context, dbID int64, collectionID 
 			}
 			return nil, err
 		}
-		kc.fixDefaultDBIDConsistency(ctx, info, ts)
+		if err := kc.fixDefaultDBIDConsistency(ctx, info, ts); err != nil {
+			return nil, err
+		}
 		return info, nil
 	}
 	info, err := kc.loadCollectionFromDb(ctx, dbID, collectionID, ts)
@@ -430,7 +431,7 @@ func unmarshalField(value []byte) (*model.Field, error) {
 	if err := proto.Unmarshal(value, info); err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "unmarshal field metadata")
 	}
-	return model.UnmarshalFieldModel(info), nil
+	return info, nil
 }
 
 func unmarshalStructArrayField(value []byte) (*model.StructArrayField, error) {
@@ -438,7 +439,16 @@ func unmarshalStructArrayField(value []byte) (*model.StructArrayField, error) {
 	if err := proto.Unmarshal(value, info); err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "unmarshal struct array field metadata")
 	}
-	return model.UnmarshalStructArrayFieldModel(info), nil
+	// info was just decoded and is owned by nobody else, so the model
+	// keeps its sub-fields instead of copying them, as unmarshalField does.
+	return &model.StructArrayField{
+		FieldID:     info.GetFieldID(),
+		Name:        info.GetName(),
+		Description: info.GetDescription(),
+		Fields:      info.GetFields(),
+		TypeParams:  info.GetTypeParams(),
+		Nullable:    info.GetNullable(),
+	}, nil
 }
 
 func unmarshalFunction(value []byte) (*model.Function, error) {
@@ -494,7 +504,9 @@ func (kc *Catalog) decodeCollection(ctx context.Context, value []byte, ts typeut
 	if err := proto.Unmarshal(value, collMeta); err != nil {
 		return nil, false, merr.WrapErrDataIntegrity(err, "unmarshal collection metadata")
 	}
-	kc.fixDefaultDBIDConsistency(ctx, collMeta, ts)
+	if err := kc.fixDefaultDBIDConsistency(ctx, collMeta, ts); err != nil {
+		return nil, false, err
+	}
 	return model.UnmarshalCollectionModel(collMeta), childMetadataStoredSeparately(collMeta), nil
 }
 
@@ -688,8 +700,7 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 		for _, field := range newColl.Fields {
 			newFieldIDs[field.FieldID] = struct{}{}
 			k := BuildFieldKey(newColl.CollectionID, field.FieldID)
-			fieldInfo := model.MarshalFieldModel(field)
-			v, err := proto.Marshal(fieldInfo)
+			v, err := proto.Marshal(field)
 			if err != nil {
 				return err
 			}
@@ -960,15 +971,18 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 // all collections in default database should be marked with dbID 1.
 // this method also update dbid in meta store when dbid is 0
 // see also: https://github.com/milvus-io/milvus/issues/33608
-func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) {
+func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) error {
 	if collMeta.DbId == util.NonDBID {
 		coll := model.UnmarshalCollectionModel(collMeta)
 		cloned := coll.Clone()
 		cloned.DBID = util.DefaultDBID
-		kc.AlterCollectionDB(ctx, coll, cloned, ts)
+		if err := kc.AlterCollectionDB(ctx, coll, cloned, ts); err != nil {
+			return err
+		}
 
 		collMeta.DbId = util.DefaultDBID
 	}
+	return nil
 }
 
 func (kc *Catalog) listAliasesBefore210(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {

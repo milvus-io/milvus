@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -216,14 +217,13 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(rand.Uint64(), nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -294,10 +294,9 @@ func TestImportUtil_NewImportTasksWithDataTt(t *testing.T) {
 	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
@@ -366,14 +365,13 @@ func TestImportUtil_AssembleRequest(t *testing.T) {
 	task.(*Task).Task.Store(importTaskProto)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -448,14 +446,13 @@ func TestImportUtil_AssembleRequestWithDataTt(t *testing.T) {
 	task.(*Task).Task.Store(importTaskProto)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -544,14 +541,13 @@ func TestImportUtil_L0ImportUsesStorageV2WhenLoonFFIEnabled(t *testing.T) {
 	})
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
@@ -619,7 +615,7 @@ func TestImportUtil_RegroupImportFiles(t *testing.T) {
 
 func TestImportUtil_CheckDiskQuota(t *testing.T) {
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
@@ -632,7 +628,6 @@ func TestImportUtil_CheckDiskQuota(t *testing.T) {
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -716,7 +711,7 @@ func TestImportUtil_DropImportTask(t *testing.T) {
 	cluster.EXPECT().DropImport(mock.Anything, mock.Anything).Return(nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
@@ -817,7 +812,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	mockErr := "mock err"
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
@@ -832,7 +827,6 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -1142,7 +1136,7 @@ func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 	ctx := context.Background()
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
@@ -1155,7 +1149,6 @@ func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Maybe()
 	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
@@ -1288,7 +1281,7 @@ func TestImportTask_MarshalJSON(t *testing.T) {
 func TestLogResultSegmentsInfo(t *testing.T) {
 	// Create mock catalog and broker
 	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	mockCatalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	mt := &meta.Meta{
 		Segments:  meta.NewSegmentsInfo(metacache.NewMetaStore(mockCatalog)),
 		MetaStore: metacache.NewMetaStore(mockCatalog),
@@ -1655,12 +1648,11 @@ func TestImportUtil_AssembleRequestCarriesIDRange(t *testing.T) {
 	task.(*Task).Task.Store(importTaskProto)
 
 	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
@@ -1751,7 +1743,10 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 				assert.Nil(t, req)
 				assert.True(t, errors.Is(err, importid.ErrIDRangeTooSmall),
 					"the sentinel must survive so the scheduler fails the job instead of retrying")
-				assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+				assert.True(t, errors.Is(err, merr.ErrImportSysFailed))
+				assert.True(t, merr.IsMilvusError(err))
+				assert.Equal(t, merr.Code(merr.ErrImportSysFailed), merr.Code(err))
+				assert.False(t, merr.IsRetryableErr(err))
 				assert.Contains(t, err.Error(),
 					fmt.Sprintf("%d rows, %d ids reserved", tc.rows, tc.end-tc.begin))
 				return
@@ -1764,6 +1759,71 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 			}
 			assert.Equal(t, tc.begin, req.GetFiles()[0].GetIdRange().GetBegin())
 			assert.Equal(t, tc.end, req.GetFiles()[0].GetIdRange().GetEnd())
+		})
+	}
+}
+
+func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dataTs        uint64
+		fileRange     *commonpb.IDRange
+		tsErr         error
+		allocNErr     error
+		wantRetryable bool
+		wantErrIs     []error
+	}{
+		{name: "transient AllocTimestamp", tsErr: errors.New("tso rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocTimestamp canceled", tsErr: merr.Wrap(context.Canceled, "tso canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocTimestamp deadline", tsErr: merr.Wrap(context.DeadlineExceeded, "tso timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocTimestamp", tsErr: merr.WrapErrServiceInternalMsg("tso invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocTimestamp", tsErr: merr.WrapErrParameterInvalidMsg("invalid timestamp count"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocTimestamp", tsErr: merr.Wrap(merr.ErrImportSysFailed, "timestamp allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocTimestamp", tsErr: merr.Wrap(merr.ErrServiceNotReady, "tso not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "transient AllocN", dataTs: 1000, allocNErr: errors.New("alloc id rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocN canceled", dataTs: 1000, allocNErr: merr.Wrap(context.Canceled, "alloc id canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocN deadline", dataTs: 1000, allocNErr: merr.Wrap(context.DeadlineExceeded, "alloc id timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocN", dataTs: 1000, allocNErr: merr.WrapErrServiceInternalMsg("alloc id invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocN", dataTs: 1000, allocNErr: merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrImportSysFailed, "ID allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrServiceNotReady, "allocator not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "ErrIDRangeTooSmall", dataTs: 1000, fileRange: &commonpb.IDRange{Begin: 100, End: 105}, wantErrIs: []error{merr.ErrImportSysFailed, importid.ErrIDRangeTooSmall}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := &internalpb.ImportFile{Id: 41, Paths: []string{"input.parquet"}, IdRange: tc.fileRange}
+			job := &Job{ImportJob: &datapb.ImportJob{
+				JobID: 11, CollectionID: 23, Version: internalpb.ImportVersion_ImportVersionV2,
+				State: internalpb.ImportJobState_Importing, DataTs: tc.dataTs, Files: []*internalpb.ImportFile{file},
+			}}
+			task := &Task{}
+			task.Task.Store(&datapb.ImportTaskV2{
+				JobID: 11, TaskID: 32, CollectionID: 23,
+				FileStats: []*datapb.ImportFileStats{{ImportFile: file, TotalRows: 10}},
+			})
+			alloc := allocator.NewMockAllocator(t)
+			if tc.tsErr != nil {
+				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.tsErr).Once()
+			}
+			if tc.allocNErr != nil {
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocNErr).Once()
+			}
+			req, err := AssembleImportRequest(task, job, nil, alloc)
+			require.Error(t, err)
+			require.Nil(t, req)
+			require.Equal(t, merr.Code(tc.wantErrIs[0]), merr.Code(err))
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			if tc.tsErr != nil {
+				require.True(t, errors.Is(err, tc.tsErr))
+				require.Contains(t, err.Error(), "allocate import timestamp")
+			} else {
+				if tc.allocNErr != nil {
+					require.True(t, errors.Is(err, tc.allocNErr))
+				}
+				require.Contains(t, err.Error(), "reserve import log IDs")
+			}
+			for _, target := range tc.wantErrIs {
+				require.True(t, errors.Is(err, target), "expected %v in %v", target, err)
+			}
 		})
 	}
 }
@@ -1929,7 +1989,7 @@ func TestValidateImportFilePathsExternalSource(t *testing.T) {
 			defer params.CommonCfg.StorageType.SwapTempValue(previous)
 			// Source object keys must not be resolved against the target's
 			// filesystem or root; no destination chunk manager is needed.
-			for _, key := range []string{"external_folder/data.parquet", "files/insert_log/data.parquet"} {
+			for _, key := range []string{"external_folder/data.parquet", "files/insert_log/data.parquet", "v1:2026/data.parquet"} {
 				require.NoError(t, ValidateImportFilePaths(nil, []*msgpb.ImportFile{{Paths: []string{key}}}, options))
 			}
 			for _, key := range []string{"", " ", "/data.parquet", "s3://external-bucket/data.parquet"} {
@@ -2156,4 +2216,48 @@ func TestGetV3TaskProgressesFromReshardHashedRows(t *testing.T) {
 	// per-file detail; an in-progress one has none.
 	assert.Equal(t, "2026-01-02T03:04:05Z07:00", byName["[b.parquet]"].GetCompleteTime())
 	assert.Empty(t, byName["[a.parquet]"].GetCompleteTime())
+}
+
+// An import of narrow rows produces segments of about dataCoord.segment.maxRows
+// rows: the byte target is lowered to maxRows rows of the job's measured row
+// size, whatever the schema. Wide rows keep the byte target.
+func TestImportUtil_CapSegmentMaxSizeByRows(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, "4000000"))
+	t.Cleanup(func() { params.Reset(params.DataCoordCfg.SegmentMaxRows.Key) })
+
+	const gb = int64(1024 * 1024 * 1024)
+	pk := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	newJob := func(options []*commonpb.KeyValuePair, fields ...*schemapb.FieldSchema) ImportJob {
+		return &Job{ImportJob: &datapb.ImportJob{
+			JobID:        1,
+			CollectionID: 2,
+			Schema:       &schemapb.CollectionSchema{Fields: append([]*schemapb.FieldSchema{pk}, fields...)},
+			Options:      options,
+		}}
+	}
+	age := &schemapb.FieldSchema{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32}
+	vec := &schemapb.FieldSchema{
+		FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+	}
+
+	// 44 M rows of 12 B: 4 M rows are 48 MB
+	require.Equal(t, int64(48_000_000), CapSegmentMaxSizeByRows(newJob(nil, age), gb, 44_000_000*12, 44_000_000))
+	// 1 M rows of 2 KB: 4 M rows would be 8 GB, the byte target stays
+	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 1_000_000*2048, 1_000_000))
+	// a vector field does not change the rule: 44 B rows are capped, 2 KB rows are not
+	require.Equal(t, int64(4_000_000*44), CapSegmentMaxSizeByRows(newJob(nil, age, vec), gb, 44_000_000*44, 44_000_000))
+	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age, vec), gb, 1_000_000*2048, 1_000_000))
+	// the cap does not follow the byte target
+	require.Equal(t, int64(48_000_000), CapSegmentMaxSizeByRows(newJob(nil, age), 4*gb, 44_000_000*12, 44_000_000))
+	// nothing measured yet
+	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 0, 0))
+	// an L0 import carries deletes, not rows
+	l0 := []*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}}
+	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(l0, age), gb, 44_000_000*12, 44_000_000))
+	// maxRows 0 disables the cap
+	require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, "0"))
+	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 44_000_000*12, 44_000_000))
 }
