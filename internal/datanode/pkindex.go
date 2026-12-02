@@ -20,8 +20,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/cockroachdb/errors"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
@@ -36,34 +34,77 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// lazyStore is the object store of the primary key index compaction executor.
-// It creates the chunk manager on the first task, so that a node whose object
-// storage is not reachable yet still starts. A failed creation is marked
-// pkindex.ErrUnavailable and is not kept: the next task tries again.
+// lazyStore shares one initialization attempt across tasks. Each task can
+// cancel its wait independently; the client uses the node lifetime because
+// credential providers may retain the constructor context. Failed attempts
+// are not cached, so a later task can try initialization again.
 type lazyStore struct {
 	newChunkManager func(ctx context.Context) (storage.ChunkManager, error)
 	ctx             context.Context
-
-	mu    sync.Mutex
-	store *objstore.Store
+	cancel          context.CancelFunc
+	mu              sync.Mutex
+	store           *objstore.Store
+	initializing    *storeInitialization
 }
 
-func (s *lazyStore) get() (*objstore.Store, error) {
+type storeInitialization struct {
+	done  chan struct{}
+	store *objstore.Store
+	err   error
+}
+
+func (s *lazyStore) get(ctx context.Context) (*objstore.Store, error) {
+	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if s.store != nil {
+		store := s.store
+		s.mu.Unlock()
+		return store, nil
+	}
+	attempt := s.initializing
+	if attempt == nil {
+		attempt = &storeInitialization{done: make(chan struct{})}
+		s.initializing = attempt
+		go s.initialize(attempt)
+	}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-attempt.done:
+		return attempt.store, attempt.err
+	}
+}
+
+func (s *lazyStore) initialize(attempt *storeInitialization) {
+	cm, err := s.newChunkManager(s.ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.store != nil {
-		return s.store, nil
-	}
-	cm, err := s.newChunkManager(s.ctx)
 	if err != nil {
-		return nil, errors.Mark(errors.Wrap(err, "create the chunk manager of the primary key index compaction"), pkindex.ErrUnavailable)
+		attempt.err = pkindex.MarkRemote(storage.MapObjectStorageError("pkindex storage", err), "create pkindex chunk manager")
+	} else {
+		attempt.store = objstore.New(cm)
+		s.store = attempt.store
 	}
-	s.store = objstore.New(cm)
-	return s.store, nil
+	s.initializing = nil
+	close(attempt.done)
+}
+
+func (s *lazyStore) close() {
+	s.cancel()
+	s.mu.Lock()
+	attempt := s.initializing
+	s.mu.Unlock()
+	if attempt != nil {
+		<-attempt.done
+	}
 }
 
 func (s *lazyStore) UploadFile(ctx context.Context, key, path string) error {
-	store, err := s.get()
+	store, err := s.get(ctx)
 	if err != nil {
 		return err
 	}
@@ -71,7 +112,7 @@ func (s *lazyStore) UploadFile(ctx context.Context, key, path string) error {
 }
 
 func (s *lazyStore) DownloadFile(ctx context.Context, key, path string) error {
-	store, err := s.get()
+	store, err := s.get(ctx)
 	if err != nil {
 		return err
 	}
@@ -88,20 +129,33 @@ func (node *DataNode) initPKIndexCompaction() error {
 		mlog.Info(node.ctx, "No storage address configured, primary key index compaction is disabled")
 		return nil
 	}
+	storeCtx, cancel := context.WithCancel(node.ctx)
 	store := &lazyStore{
-		ctx: node.ctx,
+		ctx: storeCtx, cancel: cancel,
 		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
 			return node.storageFactory.NewChunkManager(ctx, compaction.CreateStorageConfig())
 		},
 	}
 	cfg := pkcompaction.ConfigFromParams()
-	exec, err := pkcompaction.New(node.ctx, cfg, store)
+	exec, err := pkcompaction.New(storeCtx, cfg, store)
 	if err != nil {
+		cancel()
 		return err
 	}
 	exec.SetNodeID(node.GetNodeID())
 	node.pkindexCompaction = exec
+	node.pkindexCompactionStore = store
 	return nil
+}
+
+// Cancel shared initialization before waiting for executor tasks to exit.
+func (node *DataNode) closePKIndexCompaction() {
+	if node.pkindexCompactionStore != nil {
+		node.pkindexCompactionStore.close()
+	}
+	if node.pkindexCompaction != nil {
+		node.pkindexCompaction.Close()
+	}
 }
 
 // pkindexCompactionSlots returns the slots that the running primary key index

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -242,6 +243,38 @@ type fakeStorageFactory struct {
 	fn    func() (storage.ChunkManager, error)
 }
 
+type cancelStorageFactory struct {
+	entered chan struct{}
+	exited  chan struct{}
+}
+
+func (f *cancelStorageFactory) NewChunkManager(ctx context.Context, _ *indexpb.StorageConfig) (storage.ChunkManager, error) {
+	close(f.entered)
+	<-ctx.Done()
+	close(f.exited)
+	return nil, ctx.Err()
+}
+
+func TestPKIndexCompactionDropDuringStoreInitialization(t *testing.T) {
+	factory := &cancelStorageFactory{make(chan struct{}), make(chan struct{})}
+	node := newLazyStoreNode(t, factory)
+	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
+	<-factory.entered
+	dropped := make(chan struct{})
+	go func() { node.pkindexCompaction.Drop(1); close(dropped) }()
+	var blocked bool
+	select {
+	case <-dropped:
+	case <-time.After(time.Second):
+		blocked = true
+	}
+	// Unblock the old implementation too, before test cleanup.
+	node.cancel()
+	<-factory.exited
+	<-dropped
+	require.False(t, blocked, "task cancellation must interrupt waiting for shared initialization")
+}
+
 func (f *fakeStorageFactory) NewChunkManager(context.Context, *indexpb.StorageConfig) (storage.ChunkManager, error) {
 	f.calls++
 	return f.fn()
@@ -260,7 +293,7 @@ func newLazyStoreNode(t *testing.T, factory StorageFactory) *DataNode {
 	require.NotNil(t, node.pkindexCompaction)
 	node.pkindexCompaction.Start()
 	t.Cleanup(func() {
-		node.pkindexCompaction.Close()
+		node.closePKIndexCompaction()
 		node.cancel()
 	})
 	return node
@@ -326,4 +359,75 @@ func TestPKIndexCompactionLazyStoreCompacts(t *testing.T) {
 	require.Len(t, result.GetOutputs(), 1)
 	assert.EqualValues(t, 3, result.GetOutputs()[0].GetNumEntries())
 	assert.Equal(t, 1, factory.calls)
+}
+
+func TestPKIndexCompactionCloseDuringStoreInitialization(t *testing.T) {
+	factory := &cancelStorageFactory{make(chan struct{}), make(chan struct{})}
+	node := newLazyStoreNode(t, factory)
+	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
+	<-factory.entered
+	closed := make(chan struct{})
+	go func() { node.closePKIndexCompaction(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		node.cancel()
+		<-closed
+		t.Fatal("shutdown did not cancel store initialization")
+	}
+	<-factory.exited
+}
+
+func TestLazyStoreWaitersCancelIndependently(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	entered, release := make(chan struct{}), make(chan struct{})
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	s := &lazyStore{ctx: ctx, cancel: cancel, newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
+		close(entered) // A second initialization would panic.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return cm, nil
+		}
+	}}
+	defer s.close()
+	firstCtx, firstCancel := context.WithCancel(context.Background())
+	defer firstCancel()
+	first := make(chan error, 1)
+	go func() { _, err := s.get(firstCtx); first <- err }()
+	<-entered
+	second := make(chan error, 1)
+	go func() { _, err := s.get(context.Background()); second <- err }()
+	firstCancel()
+	select {
+	case err := <-first:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter did not exit")
+	}
+	require.NoError(t, s.ctx.Err(), "canceling a task must not cancel the shared client's context")
+	close(release)
+	require.NoError(t, <-second)
+	cached, err := s.get(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+}
+
+func TestPKIndexCompactionPermanentStoreError(t *testing.T) {
+	factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) {
+		return nil, minio.ErrorResponse{Code: "AccessDenied", Message: "denied"}
+	}}
+	node := newLazyStoreNode(t, factory)
+	for _, id := range []int64{1, 2} {
+		require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(id))))
+		require.Eventually(t, func() bool {
+			state, _, _, _ := pkindexQuery(t, node, id)
+			return state == taskcommon.Failed
+		}, time.Second, time.Millisecond)
+		_, reason, result, _ := pkindexQuery(t, node, id)
+		require.Contains(t, reason, "denied")
+		require.False(t, result.GetRetriable())
+	}
+	require.Equal(t, 2, factory.calls, "failed initialization must not be cached")
 }

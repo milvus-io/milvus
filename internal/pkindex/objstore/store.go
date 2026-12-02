@@ -57,8 +57,8 @@ func New(cm storage.ChunkManager) *Store {
 //
 // A failure of the local file returns an error marked pkindex.ErrIO. A failure
 // of a remote chunk manager or the object storage returns an error marked
-// pkindex.ErrUnavailable, so the caller can retry it. A failure of a local chunk
-// manager is a local disk failure and returns an error marked pkindex.ErrIO.
+// pkindex.ErrUnavailable if transient; permanent storage errors retain their
+// code. A local chunk manager failure is marked pkindex.ErrIO.
 func (s *Store) UploadFile(ctx context.Context, key, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -98,9 +98,9 @@ func (s *Store) UploadFile(ctx context.Context, key, path string) error {
 // directory after the rename, so the file survives a crash.
 //
 // A missing object returns an error marked pkindex.ErrCorrupted. Any other
-// failure of the chunk manager or the object storage returns an error marked
-// pkindex.ErrUnavailable. A failure of the local disk returns an error marked
-// pkindex.ErrIO.
+// transient failure of the chunk manager or object storage is marked
+// pkindex.ErrUnavailable; permanent storage errors retain their merr code.
+// A failure of the local disk returns an error marked pkindex.ErrIO.
 func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
 	r, err := s.cm.Reader(ctx, key)
 	if err != nil {
@@ -168,7 +168,7 @@ func syncDir(dir string) error {
 }
 
 // markRead marks a missing object as pkindex.ErrCorrupted and any other read
-// failure of the chunk manager as pkindex.ErrUnavailable.
+// failure using the shared remote-store classification.
 func markRead(err error, format string, args ...any) error {
 	if isNotFound(err) {
 		return errors.Mark(errors.Wrapf(err, format, args...), pkindex.ErrCorrupted)
@@ -177,9 +177,9 @@ func markRead(err error, format string, args ...any) error {
 }
 
 // markUnavailable adds context to a failure of the chunk manager or the object
-// storage and marks it as pkindex.ErrUnavailable.
+// storage, preserving permanent error categories.
 func markUnavailable(err error, format string, args ...any) error {
-	return errors.Mark(errors.Wrapf(err, format, args...), pkindex.ErrUnavailable)
+	return pkindex.MarkRemote(storage.MapObjectStorageError("pkindex object", err), format, args...)
 }
 
 // isNotFound reports whether err says that the object does not exist. The

@@ -7067,7 +7067,7 @@ type dataCoordConfig struct {
 
 	ClusteringCompactionSlotUsage        ParamItem `refreshable:"true"`
 	MixCompactionSlotUsage               ParamItem `refreshable:"true"`
-	PKIndexCompactionSlotUsage           ParamItem `refreshable:"true"`
+	PKIndexCompactionSlotUsage           ParamItem `refreshable:"false"`
 	L0DeleteCompactionSlotUsage          ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionSlotUsage ParamItem `refreshable:"true"`
 	IndexTaskSlotUsage                   ParamItem `refreshable:"true"`
@@ -9383,9 +9383,9 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 // /////////////////////////////////////////////////////////////////////////////
 // --- datanode ---
 type dataNodeConfig struct {
-	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"true"`
+	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"false"`
 	PKIndexCompactionParallelism     ParamItem `refreshable:"false"`
-	PKIndexCompactionDiskMargin      ParamItem `refreshable:"true"`
+	PKIndexCompactionDiskMargin      ParamItem `refreshable:"false"`
 
 	FlowGraphMaxQueueLength           ParamItem `refreshable:"false"`
 	FlowGraphMaxParallelism           ParamItem `refreshable:"false"`

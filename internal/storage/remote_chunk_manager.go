@@ -528,6 +528,13 @@ const (
 	ossInvalidAccessKeyId   = "InvalidAccessKeyId.Inactive"
 )
 
+// MapObjectStorageError applies the chunk manager's error mapping to SDK errors
+// returned lazily by a reader or during client initialization. Already mapped
+// errors and context termination pass through unchanged.
+func MapObjectStorageError(fileName string, err error) error {
+	return mapObjectStorageError(fileName, err)
+}
+
 func mapObjectStorageError(fileName string, err error) error {
 	if err == nil {
 		return nil

@@ -315,3 +315,11 @@ func TestExecutorReaperRechecksCandidate(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutorNegativeDiskMargin(t *testing.T) {
+	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), DiskMargin: -1}, blockingStore{release: make(chan struct{})})
+	require.NoError(t, err)
+	defer e.Close()
+	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
+	require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
+}

@@ -77,6 +77,10 @@ type Executor struct {
 // prepares Config.LocalRoot. Call Start to run the deletion of unqueried
 // terminal tasks.
 func New(ctx context.Context, cfg Config, store Store) (*Executor, error) {
+	if cfg.DiskMargin < 0 {
+		mlog.Warn(ctx, "negative pkindex compaction disk margin, using zero", mlog.Int64("diskMargin", cfg.DiskMargin))
+		cfg.DiskMargin = 0
+	}
 	if cfg.TerminalTaskTTL <= 0 {
 		mlog.Warn(ctx, "pkindex compaction terminal task ttl is not positive, using one minute", mlog.Duration("ttl", cfg.TerminalTaskTTL))
 		cfg.TerminalTaskTTL = time.Minute

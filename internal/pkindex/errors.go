@@ -65,10 +65,25 @@ var (
 )
 
 // MarkIO adds context to a failure of a plain file system call and marks it as
-// ErrIO. It is the one form of errors.Mark shared widely enough to be worth a
-// name; the other categories are attached at their single call sites.
+// ErrIO. The original cause remains available through the error chain.
 func MarkIO(err error, format string, args ...any) error {
 	return errors.Mark(errors.Wrapf(err, format, args...), ErrIO)
+}
+
+// MarkRemote adds context to a remote store failure. Permanent storage errors
+// retain their merr category; unknown and transient failures remain retryable.
+// ErrIoFailed is deliberately not permanent: it also covers transient failures.
+func MarkRemote(err error, format string, args ...any) error {
+	err = errors.Wrapf(err, format, args...)
+	for _, target := range []error{
+		merr.ErrIoPermissionDenied, merr.ErrIoBucketNotFound,
+		merr.ErrIoInvalidCredentials, merr.ErrIoEntityTooLarge,
+	} {
+		if errors.Is(err, target) {
+			return err
+		}
+	}
+	return errors.Mark(err, ErrUnavailable)
 }
 
 // ToMerr translates a pkindex error into a merr for a boundary that leaves the

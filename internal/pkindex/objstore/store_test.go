@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func newLocal(t *testing.T) (*storage.LocalChunkManager, string) {
@@ -117,7 +118,8 @@ func TestUploadFilePutObjectFailure(t *testing.T) {
 
 	err = New(cm).UploadFile(context.Background(), "root/1.sst", src)
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	assert.False(t, errors.Is(err, pkindex.ErrUnavailable))
+	assert.True(t, errors.Is(err, merr.ErrIoPermissionDenied))
 	assert.False(t, errors.Is(err, pkindex.ErrIO))
 }
 
@@ -198,6 +200,8 @@ func TestDownloadFileReadFailure(t *testing.T) {
 		corrupted bool
 	}{
 		{"reader error", &failingChunkManager{readerErr: errors.New("connection refused")}, false},
+		{"minio throttle", &failingChunkManager{readErr: minio.ErrorResponse{Code: "SlowDown"}}, false},
+		{"azure busy", &failingChunkManager{readErr: &azcore.ResponseError{ErrorCode: "ServerBusy"}}, false},
 		{"first read error", &failingChunkManager{readErr: errors.New("connection reset")}, false},
 		{"mid copy read error", &failingChunkManager{data: []byte("partial"), readErr: errors.New("connection reset")}, false},
 		{"minio no such key", &failingChunkManager{readErr: minio.ErrorResponse{Code: minioNoSuchKey}}, true},
@@ -217,6 +221,32 @@ func TestDownloadFileReadFailure(t *testing.T) {
 			entries, err := os.ReadDir(dir)
 			require.NoError(t, err)
 			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestPermanentReadErrorsAreNotRetried(t *testing.T) {
+	for _, cause := range []error{
+		merr.ErrIoPermissionDenied, merr.ErrIoBucketNotFound,
+		merr.ErrIoInvalidCredentials, merr.ErrIoEntityTooLarge,
+		minio.ErrorResponse{Code: "AccessDenied"},
+		minio.ErrorResponse{Code: "NoSuchBucket"},
+		&azcore.ResponseError{ErrorCode: "AuthenticationFailed"},
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			for _, lazy := range []bool{false, true} {
+				cm := &failingChunkManager{}
+				if lazy {
+					cm.readErr = cause
+				} else {
+					cm.readerErr = cause
+				}
+				err := New(cm).DownloadFile(context.Background(), "key", filepath.Join(t.TempDir(), "file"))
+				require.Error(t, err)
+				assert.False(t, errors.Is(err, pkindex.ErrUnavailable), "permanent error must retain its category")
+				assert.False(t, errors.Is(err, pkindex.ErrCorrupted))
+				assert.False(t, merr.IsRetryableErr(pkindex.ToMerr(err)))
+			}
 		})
 	}
 }

@@ -99,6 +99,7 @@ func azureServiceURL(host string, useSSL bool) (string, error) {
 // BlobReader is implemented because Azure's stream body does not have ReadAt and Seek interfaces.
 // BlobReader is not concurrency safe.
 type BlobReader struct {
+	ctx             context.Context
 	client          *blockblob.Client
 	position        int64
 	body            io.ReadCloser
@@ -106,20 +107,18 @@ type BlobReader struct {
 	needResetStream bool
 }
 
-func NewBlobReader(client *blockblob.Client, offset int64) (*BlobReader, error) {
-	return &BlobReader{client: client, position: offset, needResetStream: true}, nil
+func NewBlobReader(ctx context.Context, client *blockblob.Client, offset int64) (*BlobReader, error) {
+	return &BlobReader{ctx: ctx, client: client, position: offset, needResetStream: true}, nil
 }
 
 func (b *BlobReader) Read(p []byte) (n int, err error) {
-	ctx := context.TODO()
-
 	if b.needResetStream {
 		opts := &azblob.DownloadStreamOptions{
 			Range: blob.HTTPRange{
 				Offset: b.position,
 			},
 		}
-		object, err := b.client.DownloadStream(ctx, opts)
+		object, err := b.client.DownloadStream(b.ctx, opts)
 		if err != nil {
 			return 0, err
 		}
@@ -148,7 +147,7 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 		Offset: off,
 		Count:  int64(len(p)),
 	}
-	object, err := b.client.DownloadStream(context.Background(), &blob.DownloadStreamOptions{
+	object, err := b.client.DownloadStream(b.ctx, &blob.DownloadStreamOptions{
 		Range: httpRange,
 	})
 	if err != nil {
@@ -159,7 +158,7 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (b *BlobReader) Seek(offset int64, whence int) (int64, error) {
-	props, err := b.client.GetProperties(context.Background(), &blob.GetPropertiesOptions{})
+	props, err := b.client.GetProperties(b.ctx, &blob.GetPropertiesOptions{})
 	if err != nil {
 		return 0, err
 	}
@@ -186,7 +185,7 @@ func (b *BlobReader) Size() (int64, error) {
 }
 
 func (AzureObjectStorage *AzureObjectStorage) GetObject(ctx context.Context, bucketName, objectName string, offset int64, size int64) (FileReader, error) {
-	return NewBlobReader(AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset)
+	return NewBlobReader(ctx, AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset)
 }
 
 func (AzureObjectStorage *AzureObjectStorage) PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64) error {

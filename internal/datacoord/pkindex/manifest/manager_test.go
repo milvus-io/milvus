@@ -324,6 +324,8 @@ func TestUncertainWriteThatApplied(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, p, s := assigned(t, 1)
 			ctx := context.Background()
+			observer := &recordingObserver{}
+			m.SetObserver(observer)
 			for _, req := range tc.before {
 				_, err := m.CommitFlush(ctx, req)
 				require.NoError(t, err)
@@ -338,6 +340,8 @@ func TestUncertainWriteThatApplied(t *testing.T) {
 			assert.Equal(t, tc.version, got.GetVersion())
 			assert.Equal(t, []int64{1}, sstIDs(got))
 			assert.Nil(t, p.LastSave, "the retry does not write")
+			require.NotEmpty(t, observer.versions)
+			require.Equal(t, got.GetVersion(), observer.versions[len(observer.versions)-1], "retry must notify the applied version")
 
 			read, found, err := get(ctx, New(p, s, testRoot), 1, vch)
 			require.NoError(t, err)
@@ -1280,10 +1284,10 @@ func TestManagerObserverAndCurrent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
 	require.NoError(t, err)
-	// an applied retry changes nothing and is not reported
+	// An applied retry reports the current version without another write.
 	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
 	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2}, obs.versions)
+	require.Equal(t, []int64{1, 2, 2}, obs.versions)
 
 	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch})
 	require.NoError(t, err)

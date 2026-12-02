@@ -93,8 +93,9 @@ type DataNode struct {
 
 	externalCollectionManager *external.ExternalCollectionManager
 
-	compactionExecutor compactor.Executor
-	pkindexCompaction  *pkcompaction.Executor
+	compactionExecutor     compactor.Executor
+	pkindexCompaction      *pkcompaction.Executor
+	pkindexCompactionStore *lazyStore
 
 	etcdCli *clientv3.Client
 	address string
@@ -354,9 +355,7 @@ func (node *DataNode) Stop() error {
 			node.importScheduler.Close()
 		}
 
-		if node.pkindexCompaction != nil {
-			node.pkindexCompaction.Close()
-		}
+		node.closePKIndexCompaction()
 
 		if node.externalCollectionManager != nil {
 			node.externalCollectionManager.Close()

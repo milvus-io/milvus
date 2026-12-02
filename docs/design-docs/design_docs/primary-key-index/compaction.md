@@ -465,7 +465,8 @@ message CompactionResult {
 |---|---|---|
 | Data node lost | Query returns `merr.ErrNodeNotFound` | Drop on the node (best effort), back to dispatch with a new ID range |
 | Task unknown to the node (node restart, or TTL expired) | Query state `None` | Back to dispatch with a new ID range |
-| Remote store failure during download or upload | `ErrUnavailable`, `retriable` is true | Back to dispatch with a new ID range |
+| Transient remote store failure during download or upload | `ErrUnavailable`, `retriable` is true | Back to dispatch with a new ID range |
+| Permanent remote store failure (permissions, credentials, missing bucket, oversized object) | Existing storage error code; `retriable` is false | Task fails, vchannel cooldown; an operator must correct the cause |
 | Local disk failure | `ErrIO`, `retriable` is true | Back to dispatch with a new ID range |
 | Not enough free disk | `Create` returns `ServiceUnavailable` | The task stays in Init. The scheduler tries again later |
 | Corrupt or missing input | `ErrCorrupted`, `retriable` is false | Task fails, vchannel cooldown. The manifest refers to a bad object, so an operator must check it |
@@ -496,9 +497,20 @@ A failed task never deletes its outputs. The GC is the only delete path.
   node reads on demand.
 - **Retry cap.** When the task of a vchannel fails again and again, the
   inspector plans the vchannel again after each cooldown. A task that goes back to dispatch has no attempt limit.
-- **Disk admission of waiting tasks.** The disk check counts only the free
-  disk at `Create`. It does not count the tasks that are admitted but not
-  started.
+- **Capacity provisioning.** Every eligible data node must have enough memory
+  and local disk for the plans selected by the policy, including a full
+  space-amplification merge. The scheduler does not select a smaller plan or
+  exclude a node based on its free disk. Disk reservations include waiting
+  tasks, but admission can keep rejecting a plan until operators add capacity.
+  Rejections are logged; scheduler pending-task counts and queueing latency
+  expose tasks that cannot start. Terminal compaction failure counters do not
+  count admission rejections.
+- **Policy updates on quiet vchannels.** Threshold updates are read on the
+  next evaluation; they do not mark all vchannels dirty. A quiet vchannel
+  needs a newer manifest notification (for example, the next flush). A GC
+  notification with the same version is deduplicated, and the next inspector
+  tick alone does not apply the new threshold. Until then, existing tables
+  remain correct, but the new read/space-amplification target is not enforced.
 - **Inspector seed at start.** The inspector starts empty. It learns of a
   vchannel from the next commit or the next GC round. The first GC round
   starts after `dataCoord.pkindex.gc.interval` (1 hour by default).
@@ -525,6 +537,11 @@ A failed task never deletes its outputs. The GC is the only delete path.
 | `dataNode.pkindex.compaction.terminalTaskTTL` | 600 s | Time a finished or failed task waits for a query before the node deletes it. A value of 0 or below gives 1 minute |
 | `dataNode.pkindex.compaction.parallelism` | 4 | Tasks that run at once on one node |
 | `dataNode.pkindex.compaction.diskMargin` | 1 GiB | Free disk a task needs on top of twice its input bytes |
+
+`slot.pkindexCompactionUsage`, `terminalTaskTTL`, `parallelism`, and
+`diskMargin` are read at startup and require component restart. A negative
+`diskMargin` is logged and treated as zero; it must not wrap into an unsigned
+value and reject every task.
 
 ### Outputs selected by GC
 

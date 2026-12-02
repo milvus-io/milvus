@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // MetaStore is the metadata store of the manifest pointers. It also holds the
@@ -203,7 +202,7 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID int
 	next := string(ptrBytes)
 	if err := m.meta.Save(ctx, map[string]string{key: next}, predicates.ValueEqual(key, pointer)); err != nil {
 		m.forget(key)
-		return markUnavailable(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
+		return pkindex.MarkRemote(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
 	}
 	m.mu.Lock()
 	if cur := m.manifests[key]; cur != nil {
@@ -247,7 +246,7 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 		r := &results[i]
 		switch {
 		case err != nil:
-			r.Err = markUnavailable(err, "load manifest pointer %s", key)
+			r.Err = pkindex.MarkRemote(err, "load manifest pointer %s", key)
 		case found[i]:
 			r.Pointer, r.Err = decodePointer(key, values[i])
 		}
@@ -289,6 +288,12 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 		return nil, err
 	}
 	if next == nil {
+		// A previous pointer write may have succeeded but returned a timeout,
+		// skipping the observer. The retry must publish the recovered version
+		// to the Inspector too; repeated versions are deduplicated there.
+		if m.observer != nil && curManifest != nil {
+			m.observer.ManifestChanged(ctx, curManifest)
+		}
 		return curManifest, nil
 	}
 
@@ -298,7 +303,7 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 		return nil, errors.Wrapf(err, "marshal manifest of %s", vchannel)
 	}
 	if err := m.store.Write(ctx, bodyKey, body); err != nil {
-		return nil, markUnavailable(err, "write manifest body %s", bodyKey)
+		return nil, pkindex.MarkRemote(err, "write manifest body %s", bodyKey)
 	}
 	ptrBytes, err := marshal.Marshal(&pkindexpb.ManifestPointer{Version: next.GetVersion(), BodyKey: bodyKey, MaxReclaimedSstId: maxReclaimed})
 	if err != nil {
@@ -314,7 +319,7 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 		// The write may have taken effect. The next commit loads the stored
 		// pointer, and a retry of an applied edit returns its version.
 		m.forget(key)
-		return nil, markUnavailable(err, "write manifest pointer %s version %d", key, next.GetVersion())
+		return nil, pkindex.MarkRemote(err, "write manifest pointer %s version %d", key, next.GetVersion())
 	}
 	m.remember(key, &vchannelManifest{pb: next, pointer: ptr, maxReclaimed: maxReclaimed})
 	if m.observer != nil {
@@ -368,7 +373,7 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 	}
 	ptr, found, err := m.meta.Load(ctx, key)
 	if err != nil {
-		return nil, markUnavailable(err, "load manifest pointer %s", key)
+		return nil, pkindex.MarkRemote(err, "load manifest pointer %s", key)
 	}
 	if !found {
 		return nil, nil
@@ -379,7 +384,7 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 	}
 	body, err := m.store.Read(ctx, p.GetBodyKey())
 	if err != nil {
-		return nil, markUnavailable(err, "read manifest body %s", p.GetBodyKey())
+		return nil, pkindex.MarkRemote(err, "read manifest body %s", p.GetBodyKey())
 	}
 	var mf pkindexpb.Manifest
 	if err := proto.Unmarshal(body, &mf); err != nil {
@@ -405,31 +410,6 @@ func decodePointer(key, value string) (*pkindexpb.ManifestPointer, error) {
 		return nil, errors.Mark(errors.Newf("manifest pointer %s has version %d and body key %q", key, p.GetVersion(), p.GetBodyKey()), pkindex.ErrCorrupted)
 	}
 	return &p, nil
-}
-
-// permanentStoreErrors are the remote store failures that a retry does not
-// fix: the configuration of the store is wrong, or the object is too large.
-// ErrIoFailed is not one of them, because it is also the code of an unknown
-// or transient failure.
-var permanentStoreErrors = []error{
-	merr.ErrIoPermissionDenied,
-	merr.ErrIoBucketNotFound,
-	merr.ErrIoInvalidCredentials,
-	merr.ErrIoEntityTooLarge,
-}
-
-// markUnavailable adds context to a failure of a remote store and marks it as
-// pkindex.ErrUnavailable. A permanent failure (see permanentStoreErrors) is not
-// marked and keeps its merr code. A mark that err already has, such as
-// pkindex.ErrCorrupted for a missing object, stays.
-func markUnavailable(err error, format string, args ...any) error {
-	err = errors.Wrapf(err, format, args...)
-	for _, target := range permanentStoreErrors {
-		if errors.Is(err, target) {
-			return err
-		}
-	}
-	return errors.Mark(err, pkindex.ErrUnavailable)
 }
 
 func (m *Manager) remember(key string, v *vchannelManifest) {
