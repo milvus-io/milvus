@@ -136,7 +136,7 @@ func TestStreamingFlushGroupSortIndexAndHandoff(t *testing.T) {
 	require.Equal(t, model.SegmentChangeStateStaged, s.meta.GetSegmentChangeGroup(ctx, 1, 1).State, "scalar completion does not waive vector readiness")
 	s.indexMeta.Indexes[1][20] = &model.Index{CollectionID: 1, FieldID: 10, IndexID: 20, IndexName: "vector_index"}
 	addIndexServingTask(s, 2, 20, commonpb.IndexState_Finished)
-	inspector.checkAllGroups(ctx)
+	inspector.evaluateStaged(ctx, s.meta.GetSegmentChangeGroup(ctx, 1, 1))
 	failure := mockey.Mock((*kvcatalog.Catalog).Update).Return(context.DeadlineExceeded).Build()
 	t.Cleanup(func() { failure.UnPatch() })
 	failedCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)

@@ -151,6 +151,7 @@ type Meta struct {
 	stagedSegmentToGroup     map[int64]int64
 	supersededSegmentToGroup map[int64]int64
 	segmentChangeSuccessors  map[int64]int
+	groupNotifications       groupNotificationQueue
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -3092,9 +3093,10 @@ func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.Compact
 // recomputeDataView requests an asynchronous DataView snapshot reconciliation
 // for collectionID after a Flushed->Flushed SegmentMeta mutation committed.
 // All reconciliation logic lives inside the DataView manager (deduplicated
-// queue + worker); this is only a nil-safe request forwarder. It is a no-op
-// when DataView management is disabled (nil manager).
+// queue + worker). This also wakes pending groups after artifact completion,
+// including when DataView management is disabled (nil manager).
 func (m *Meta) RecomputeDataView(ctx context.Context, collectionID int64) {
+	m.NotifySegmentChangeGroups(collectionID)
 	// collectionID == 0 (e.g. a 2PC import job without import tasks) would
 	// persist an orphan DataView key that recovery never reclaims; refuse it
 	// at the entry point so no caller can create one.

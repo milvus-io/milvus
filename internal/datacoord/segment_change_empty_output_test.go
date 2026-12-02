@@ -84,7 +84,7 @@ func TestSegmentChangeEmptyOutputs(t *testing.T) {
 			}
 			require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
 			inspector := newSegmentChangeInspector(ctx, m, meta.NewMockAllocator(t))
-			inspector.checkAllGroups(ctx)
+			inspector.evaluateStaged(ctx, g)
 			require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, 10, 1).State)
 			if shape != "no_op" {
 				require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2001).GetState(), "parent remains live until publication")

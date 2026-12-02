@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
@@ -58,6 +59,13 @@ func TestCommitTimestampSuite(t *testing.T) {
 
 type CommitTimestampSuite struct {
 	integration.MiniClusterSuite
+}
+
+// Keep the production reconciliation interval: this suite also restarts
+// MixCoord and verifies that ready outputs publish without two scan ticks.
+func (s *CommitTimestampSuite) SetupSuite() {
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.SegmentChangeCheckInterval.Key, "1")
+	s.MiniClusterSuite.SetupSuite()
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────

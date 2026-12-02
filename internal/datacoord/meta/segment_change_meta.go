@@ -174,6 +174,9 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 		return err
 	}
 	m.segmentChangeGroups[group.GroupID] = group.Clone()
+	if !group.IsTerminal() {
+		m.groupNotifications.add(group.GroupID)
+	}
 	m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
 	if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
 		for _, id := range group.NewSegmentIDs {
@@ -1298,6 +1301,17 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 		}
 		m.dropGroupReferencesLocked(entry.GroupID)
 		m.segmentChangeGroups[entry.GroupID] = entry.Clone()
+		if !entry.IsTerminal() {
+			m.groupNotifications.add(entry.GroupID)
+		}
+		if entry.State == model.SegmentChangeStateCommitted && m.segmentChangeSuccessors[entry.GroupID] > 0 {
+			// A successor can already be READY but waiting for this commit.
+			for id, successor := range m.segmentChangeGroups {
+				if successor.PreviousGroupID == entry.GroupID && !successor.IsTerminal() {
+					m.groupNotifications.add(id)
+				}
+			}
+		}
 		if entry.State == model.SegmentChangeStateStaged || entry.State == model.SegmentChangeStateReady {
 			for _, id := range entry.NewSegmentIDs {
 				m.stagedSegmentToGroup[id] = entry.GroupID

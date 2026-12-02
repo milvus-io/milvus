@@ -534,6 +534,31 @@ Excluded from readiness evaluation:
 - **Members marked compacting**: `SetSegmentsCompacting` does not affect the
   predicate, but publish must re-verify the member is still healthy.
 
+### Inspector scheduling and publication latency
+
+Group publication uses metadata notifications, short pending retries, and a
+separate full reconciliation sweep. Group registration/state changes enqueue
+local group IDs after catalog and memory publication. Index, stats, schema and
+manifest completion notifications join the owning collection's alive groups
+through the post-metadata reconciliation path. Notifications are deduplicated;
+a full wakeup channel retains the IDs, and the consumer always re-reads current
+metadata. A predecessor commit also wakes its waiting successors. Physical
+identities and these scheduling hints stay local on CDC deployments; the WAL
+commit fence and existing publication rules remain authoritative.
+
+On startup the inspector reconciles immediately. An evaluation that persists
+READY re-reads that record and tries publication in the same pass, preserving
+the WAL fence, predecessor, snapshot protection and Phase-2 readiness checks.
+A failed READY write cannot publish from a speculative clone. No additional
+scan interval is required between READY and COMMITTED.
+
+`dataCoord.segmentChange.checkInterval` (default 1 second, restart required)
+retries only pending group IDs, including snapshot/fence waits and readiness
+changes without a notification. `dataCoord.taskCheckInterval` retains the full
+scan and terminal cleanup cadence (default 60 seconds), covering recovery and
+missed notifications without repeatedly cloning the retained terminal history.
+These intervals do not replace sort/stats/index readiness or QueryView handoff.
+
 ### Atomic Publish Transaction (`publishGroup`)
 
 #### 5.4.1 Pseudo-code (locks and I/O points)
@@ -1160,8 +1185,8 @@ Replay safety:
   Query handoff readiness does not delay these durability-based statistics. Segment
   states and group exclusions are read under one metadata lock, including
   after opt-out while existing groups drain.
-- **Terminal group cleanup**: the inspector sweeps terminal groups after each
-  evaluation pass. It keeps the record while the owning compaction task,
+- **Terminal group cleanup**: the inspector sweeps terminal groups during the full
+  reconciliation pass, independently of notifications and short pending retries. It keeps the record while the owning compaction task,
   import job, copy task/job, or external refresh job can still retry. A
   COMMITTED group waits until all superseded segment records have been removed
   by the existing GC, which also enforces snapshot references. FAILED/ABORTED

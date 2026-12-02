@@ -31,7 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
-// This file implements the segment change groupInspector: the periodic driver
+// This file implements the segment change groupInspector: the notification-driven driver
 // of the group state machine (design §4.1):
 //
 //   - STAGED: re-evaluate readiness per member via the shared segmentReadiness
@@ -57,19 +57,21 @@ type segmentChangeInspector struct {
 	mt      *meta.Meta
 	alloc   allocator.Allocator
 	cleaner *segmentChangeCleaner
+	pending map[int64]int64 // group -> collection, owned by the loop; only alive groups
 }
 
 func newSegmentChangeInspector(ctx context.Context, mt *meta.Meta, alloc allocator.Allocator) *segmentChangeInspector {
 	ctx, cancel := context.WithCancel(ctx)
 	return &segmentChangeInspector{
-		ctx:    ctx,
-		cancel: cancel,
-		mt:     mt,
-		alloc:  alloc,
+		ctx:     ctx,
+		cancel:  cancel,
+		mt:      mt,
+		alloc:   alloc,
+		pending: make(map[int64]int64),
 	}
 }
 
-// Start launches the periodic group evaluation loop. It is safe to call with a
+// Start launches notifications and periodic reconciliation. It is safe with a
 // nil meta (no groups can exist, the loop no-ops) and on a dataview-less
 // DataCoord (publishGroup branches internally).
 func (i *segmentChangeInspector) Start() {
@@ -88,36 +90,89 @@ func (i *segmentChangeInspector) Stop() {
 
 func (i *segmentChangeInspector) loop() {
 	defer i.wg.Done()
+	retryInterval := Params.DataCoordCfg.SegmentChangeCheckInterval.GetAsDuration(time.Second)
+	reconcileInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
 	mlog.Info(i.ctx, "start segment change inspector loop",
-		mlog.Int64("intervalSeconds", Params.DataCoordCfg.TaskCheckInterval.GetAsInt64()))
-	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
-	defer ticker.Stop()
+		mlog.Duration("retryInterval", retryInterval), mlog.Duration("reconcileInterval", reconcileInterval))
+	retryTicker := time.NewTicker(retryInterval)
+	defer retryTicker.Stop()
+	reconcileTicker := time.NewTicker(reconcileInterval)
+	defer reconcileTicker.Stop()
+	wake := i.mt.SegmentChangeNotifications()
+	// Recovery must not wait for the first reconciliation tick. Notifications
+	// already recorded during startup remain queued across this scan.
+	i.checkAllGroups(i.ctx)
 	for {
 		select {
 		case <-i.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wake:
+			i.checkNotifiedGroups(i.ctx)
+		case <-retryTicker.C:
+			for id := range i.pending {
+				i.checkGroup(i.ctx, id)
+			}
+		case <-reconcileTicker.C:
 			i.checkAllGroups(i.ctx)
 		}
 	}
 }
 
-// checkAllGroups walks every persisted group once per tick. Groups are cloned
-// by GetSegmentChangeGroupsByCollection, so the state transitions applied here
-// never mutate the table under a reader.
+// Collection completion notifications inspect only already-pending groups.
+// Registrations carry their own IDs, including groups created during a pass.
+func (i *segmentChangeInspector) checkNotifiedGroups(ctx context.Context) {
+	notice := i.mt.TakeSegmentChangeNotifications()
+	ids := make(map[int64]struct{}, len(notice.GroupIDs))
+	for _, id := range notice.GroupIDs {
+		ids[id] = struct{}{}
+	}
+	if len(notice.CollectionIDs) > 0 {
+		collections := make(map[int64]struct{}, len(notice.CollectionIDs))
+		for _, id := range notice.CollectionIDs {
+			collections[id] = struct{}{}
+		}
+		for id, collectionID := range i.pending {
+			if _, changed := collections[collectionID]; changed {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	for id := range ids {
+		i.checkGroup(ctx, id)
+	}
+}
+
+// Full reconciliation and terminal cleanup retain the long scan interval.
 func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
 	groups := i.mt.GetSegmentChangeGroupsByCollection(ctx, 0)
 	for _, g := range groups {
 		switch g.State {
-		case model.SegmentChangeStateStaged:
-			i.evaluateStaged(ctx, g)
-		case model.SegmentChangeStateReady:
-			i.tryPublish(ctx, g)
+		case model.SegmentChangeStateStaged, model.SegmentChangeStateReady:
+			i.checkGroup(ctx, g.GroupID)
 		case model.SegmentChangeStateFailed, model.SegmentChangeStateAborted:
 			i.reclaimGroup(ctx, g)
 		}
 	}
 	i.cleaner.clean(ctx, groups)
+}
+
+func (i *segmentChangeInspector) checkGroup(ctx context.Context, id int64) {
+	g := i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	if g != nil && g.State == model.SegmentChangeStateStaged {
+		i.evaluateStaged(ctx, g)
+		// READY must have been persisted successfully. A failed write or a
+		// concurrent retirement cannot be replaced with our speculative clone.
+		g = i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	}
+	if g != nil && g.State == model.SegmentChangeStateReady {
+		i.tryPublish(ctx, g)
+	}
+	g = i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	if g != nil && !g.IsTerminal() {
+		i.pending[id] = g.CollectionID
+	} else {
+		delete(i.pending, id)
+	}
 }
 
 // evaluateStaged re-evaluates a STAGED group's members with the shared
