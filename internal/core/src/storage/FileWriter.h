@@ -239,7 +239,7 @@ class FileWriter {
 
     ~FileWriter();
 
-    // Synchronously appends bytes, subject to the global disk-write limit.
+    // Synchronously appends bytes on the calling thread.
     void
     SetFdatasyncOnFinish();
 

@@ -1133,10 +1133,10 @@ Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will b
 		DefaultValue: strconv.Itoa(hardware.GetCPUNum()),
 		Doc: `This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
 Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-The same value also limits concurrent synchronous FileWriter disk operations in legacy and index-loading paths.
-For example, set this parameter to 1 to serialize these local file writes.
+Synchronous FileWriter callers execute on their own threads and are not limited by this parameter.
+For example, set this parameter to 1 to serialize tasks in the dedicated local file I/O pool.
 When unset, defaults to the CPU count reported by Milvus at initialization.
-Explicit 0 disables the dedicated pool and the concurrency limit; callers perform local file work directly.`,
+Explicit 0 disables the dedicated pool; async local file work falls back to the async load executor.`,
 		Export: false,
 	}
 	p.DiskWriteNumThreads.Init(base.mgr)

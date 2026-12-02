@@ -1273,7 +1273,7 @@ TEST_F(AsyncIndexEntryReaderTest, ReadEntriesAcceptsDisjointAndEmptyTargets) {
 }
 
 TEST_F(AsyncIndexEntryReaderTest,
-       FileSliceHoldsAdmissionUntilLimitedWriteCompletes) {
+       FileSliceHoldsAdmissionUntilQueuedWriteCompletes) {
     const auto data = GeneratePattern(kStreamSliceAlignment);
     milvus::test::ScopedLoadTransientBudget budget_guard(
         2 * data.size() + 2 * FileWriter::ALIGNMENT_MASK);
@@ -1301,7 +1301,9 @@ TEST_F(AsyncIndexEntryReaderTest,
     direct->SetAutoComplete(false);
     const auto local = GetRootPath() + "/limited_file_slice";
     auto staging = std::make_shared<IndexFileTarget>(local, data.size(), false);
-    auto permit = pool.AcquireWritePermit();
+    std::promise<void> release_worker;
+    auto worker_release = release_worker.get_future().share();
+    bool worker_released = false;
     auto load = std::async(std::launch::async, [&] {
         return folly::coro::blockingWait(ReadEntriesForTest(
             *reader,
@@ -1309,12 +1311,25 @@ TEST_F(AsyncIndexEntryReaderTest,
             milvus::proto::common::LoadPriority::LOW));
     });
     auto drain = folly::makeGuard([&] {
-        permit = {};
+        if (!worker_released) {
+            release_worker.set_value();
+        }
         direct->SetAutoComplete(true);
         for (size_t i = 0; i < direct->DirectReadCalls().size(); ++i)
             direct->Complete(i);
     });
     ASSERT_TRUE(direct->WaitForCallCount(1));
+    // Target preparation has finished; hold the sole worker before the read
+    // completes so its finalization waits in the local I/O queue.
+    std::promise<void> worker_started;
+    auto started = worker_started.get_future();
+    pool.GetExecutor()->add(
+        [worker_started = std::move(worker_started), worker_release]() mutable {
+            worker_started.set_value();
+            worker_release.wait();
+        });
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
     direct->Complete(0);
     EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
@@ -1324,7 +1339,8 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_FALSE(admitted);
     if (admitted)
         budget.Release({1, 1});
-    permit = {};
+    release_worker.set_value();
+    worker_released = true;
     ASSERT_EQ(load.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     auto plan = load.get();
