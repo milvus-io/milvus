@@ -40,6 +40,7 @@ from utils.util_log import test_log as log
 
 
 def object_bytes(storage, bucket, key):
+    """Read a complete object and release its HTTP connection even if the read fails."""
     response = storage.get_object(bucket, key)
     try:
         return response.read()
@@ -48,7 +49,15 @@ def object_bytes(storage, bucket, key):
         response.release_conn()
 
 
+def _object_key_suffix(key, directory):
+    """Return the part after a directory component, including when it is at the bucket root."""
+    _, separator, suffix = ("/" + key).rpartition(f"/{directory}/")
+    assert separator and suffix, (key, directory)
+    return suffix
+
+
 def _data_key(base, path):
+    """Resolve a manifest data path beneath the segment base's _data directory."""
     if path.startswith(base + "/_data/"):
         return path
     # Ordinary writer manifests store a filename relative to base/_data, not
@@ -75,6 +84,11 @@ def _export_request(url, action, payload, db_name, api_key):
 
 
 def export_snapshot(url, collection, snapshot, prefix, db_name, api_key, external_spec=None):
+    """Start a snapshot export and return its job ID as a string.
+
+    Pass the destination prefix and, for external storage, an external spec.
+    Use wait_for_snapshot_export to check the outcome.
+    """
     payload = {"collectionName": collection, "snapshotName": snapshot, "targetS3Path": prefix}
     if external_spec is not None:
         payload["externalSpec"] = external_spec
@@ -86,6 +100,11 @@ def export_snapshot(url, collection, snapshot, prefix, db_name, api_key, externa
 
 
 def wait_for_snapshot_export(url, job_id, db_name, api_key, timeout=300):
+    """Poll the specified export job until it reaches a terminal state.
+
+    Return the progress payload for either Completed or Failed. The caller
+    checks the outcome, and pytest fails if the polling deadline expires.
+    """
     deadline = time.monotonic() + timeout
     progress = None
     while time.monotonic() < deadline:
@@ -180,6 +199,7 @@ def relocate_snapshot_bundle(store, bucket, metadata_uri, source_prefix, target_
 
 
 def _read_object(store, bucket, key):
+    """Read a snapshot object as bytes and release the storage connection."""
     response = store.get_object(bucket, key)
     try:
         return response.read()
@@ -359,6 +379,7 @@ def snapshot_manifest_versions(metadata):
 
 
 def assert_snapshot_objects_unchanged(store, bucket, objects):
+    """Compare each captured object with its original bytes using the same bucket and key."""
     for key, original in objects.items():
         assert _read_object(store, bucket, key) == original, f"Captured snapshot object changed: {key}"
 
@@ -480,6 +501,7 @@ def _segment_header(data, format_version, include_logs=False):
 
 
 def plain_rows(pks, marker_offset=1000):
+    """Generate deterministic rows for the given PKs with a marker and a 16-dimensional vector."""
     return [{"id": pk, "marker": marker_offset + pk, "vec": [(pk * 16 + j) / 4096 for j in range(16)]} for pk in pks]
 
 
@@ -487,6 +509,7 @@ class BatchContext:
     """One test owns every collection, snapshot and copied object it creates."""
 
     def __init__(self, client, store, bucket, node, db="default"):
+        """Set up per-test resource names, job tracking and evidence for the supplied database and bucket."""
         self.client, self.store, self.bucket = client, store, bucket
         self.prefix = f"snapshot_batch_{uuid4().hex}/"
         self.name = "snapshot_batch_" + uuid4().hex[:16]
@@ -498,6 +521,7 @@ class BatchContext:
         self.db = db
 
     def redact(self, value):
+        """Replace registered secret tokens in strings, including nested keys and values."""
         if isinstance(value, dict):
             return {self.redact(key): self.redact(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
@@ -508,9 +532,15 @@ class BatchContext:
         return value
 
     def record(self, kind, **data):
+        """Add an event to this test's evidence after redacting registered tokens."""
         self.events.append(self.redact({"kind": kind, **data}))
 
     def create(self, suffix, extra=(), properties=None, partitions=()):
+        """Create a private collection and return its name.
+
+        Supply extra fields as (name, dtype, options) tuples. Collection
+        properties and named partitions are optional.
+        """
         name = self.name + "_" + suffix
         schema = self.client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -534,6 +564,11 @@ class BatchContext:
         return name
 
     def snapshot(self, source, layout="referenced", protect=3600):
+        """Capture a snapshot of the source collection and return its metadata URI.
+
+        Pass layout="self_contained" to export it to the test's private prefix.
+        The protect value is the compaction protection period in seconds.
+        """
         name = self.name + "_snap_" + str(len(self.snapshots))
         self.snapshots.append((source, name))
         self.client.create_snapshot(name, source, db_name=self.db, compaction_protection_seconds=protect)
@@ -551,28 +586,38 @@ class BatchContext:
         return uri
 
     def put(self, key, data):
+        """Write raw bytes or JSON-encoded data to a key under this test's private prefix."""
         assert key.startswith(self.prefix), key
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
         self.store.put_object(self.bucket, key, io.BytesIO(data), len(data))
 
     def metadata(self, uri):
+        """Decode the snapshot metadata JSON from a URI in this context's bucket."""
         bucket, key = unquote(urlsplit(uri).path.lstrip("/")).split("/", 1)
         assert bucket == self.bucket
         return json.loads(object_bytes(self.store, bucket, key))
 
     def metadata_copy(self, uri, label, mutate):
+        """Apply mutate to a metadata copy, save it under a private prefix, and return its URI."""
         original = self.metadata(uri)
         changed = deepcopy(original)
         mutate(changed)
         old_key = unquote(urlsplit(uri).path.lstrip("/")).split("/", 1)[1]
-        anchor, separator, suffix = old_key.rpartition("/snapshots/")
-        assert separator and anchor and suffix
+        suffix = _object_key_suffix(old_key, "snapshots")
         key = self.prefix + label + "/snapshots/" + suffix
         self.put(key, changed)
         return urlsplit(uri)._replace(path=f"/{self.bucket}/{key}").geturl()
 
     def request(self, target, uri, options=None, files=None, partition=None, label="import"):
+        """Submit an Import and return the decoded create response.
+
+        With no overrides, use the snapshot URI as the only input and
+        auto-commit. Pass files for a custom file list, options to replace
+        the default options, or partition to select a target partition.
+        Track any returned job ID so teardown can preserve resources while
+        it may still be active. Wait for the job separately.
+        """
         opts = {"backup": "true", "source_type": "snapshot", "auto_commit": "true", "timeout": "90s"}
         if options is not None:
             opts = options
@@ -604,6 +649,11 @@ class BatchContext:
         return result
 
     def wait(self, job, timeout=180):
+        """Return terminal progress for the specified Import job.
+
+        Check the job ID in each response. A Completed or Failed job is
+        removed from cleanup tracking. Pytest fails if the deadline expires.
+        """
         headers = {"DB-Name": self.db}
         if cf.param_info.param_token:
             headers["Authorization"] = "Bearer " + cf.param_info.param_token
@@ -628,6 +678,7 @@ class BatchContext:
         pytest.fail(f"Import {job} did not become terminal within {timeout}s")
 
     def import_ok(self, target, uri, rows, options=None, label="positive"):
+        """Submit a snapshot Import, require completion with the expected row count, and return progress."""
         result = self.request(target, uri, options=options, label=label)
         assert result["code"] == 0, self.redact(result)
         progress = self.wait(result["data"]["jobId"])
@@ -635,6 +686,21 @@ class BatchContext:
         return progress
 
     def import_rejected(self, target, uri, *, options=None, files=None, partition=None, label, reason=(), failure=None):
+        """Submit a snapshot import and assert that it fails with a nonempty error.
+
+        Use failure=("create", pattern) to require a nonzero response code,
+        no jobId, and a match against the create response's message.
+        Use failure=("job", pattern) to require an accepted job that reaches
+        Failed and a match against that job's reason. Both use a
+        case-insensitive regular expression search.
+
+        Use reason=["keyword", ...] to accept either stage and require at least
+        one case-insensitive substring match. If both checks are supplied,
+        both must pass.
+
+        Pass the target collection and snapshot URI, or override the input with
+        files. The required label identifies this request in the test evidence.
+        """
         result = self.request(target, uri, options=options, files=files, partition=partition, label=label)
         stage = "create" if result["code"] != 0 else "job"
         if stage == "job":
@@ -655,6 +721,7 @@ class BatchContext:
         self.record("rejected", label=label, stage=stage, reason=message)
 
     def assert_rows(self, name, rows, fields=None):
+        """Load a collection and check exact PKs, projected values and total row count."""
         expected = {row["id"]: row for row in rows}
         assert len(expected) == len(rows)
         fields = list(rows[0]) if fields is None and rows else fields or ["id", "marker", "vec"]
@@ -685,18 +752,21 @@ class BatchContext:
         assert self.client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"] == len(rows)
 
     def reload_assert(self, name, rows, fields=None):
+        """Validate the rows both before and after releasing and reloading the collection."""
         self.assert_rows(name, rows, fields)
         self.client.release_collection(name)
         self.client.load_collection(name)
         self.assert_rows(name, rows, fields)
 
     def close(self):
+        """Run teardown and save any configured evidence even if cleanup raises."""
         try:
             self._cleanup()
         finally:
             self._save_evidence()
 
     def _save_evidence(self):
+        """Write the recorded events to a per-test JSON file when SNAPSHOT_BATCH_EVIDENCE is set."""
         output = os.getenv("SNAPSHOT_BATCH_EVIDENCE")
         if output:
             path = Path(output)
@@ -706,6 +776,7 @@ class BatchContext:
             )
 
     def _cleanup(self):
+        """Remove owned snapshots, collections and objects once no Import or uncertain work is tracked."""
         if self.jobs or self.uncertain:
             log.warning(f"Unknown active work; preserving private resources for {self.node}")
             return
@@ -727,11 +798,13 @@ class SnapshotBatchBase(TestMilvusClientV2Base):
     skip_global_role_cleanup = True
 
     def setup_method(self, method):
+        """Run base pytest setup and initialize the per-test collection and resource group lists."""
         super().setup_method(method)
         self.tear_down_collection_names, self.resource_group_list = [], []
 
     @pytest.fixture
     def batch(self, db_name, minio_host, minio_bucket, request):
+        """Yield a per-test BatchContext and close its context and client during teardown."""
         client = self._client(db_name=db_name)
         cfg = get_minio_config(minio_host, minio_bucket)
         context = BatchContext(client, new_minio_client(cfg), cfg["bucket"], request.node.name, db_name)
@@ -745,6 +818,7 @@ class SnapshotBatchBase(TestMilvusClientV2Base):
 
 
 def avro_manifest(store, bucket, base, version):
+    """Read the single Avro manifest record for the given segment base and version."""
     key = base.rstrip("/") + f"/_metadata/manifest-{version}.avro"
     records = list(fastavro.reader(io.BytesIO(object_bytes(store, bucket, key))))
     assert len(records) == 1
@@ -758,11 +832,14 @@ class _RedactedSpec(str):
     """Serialize normally on the wire, but redact nested pytest argument representations."""
 
     def __repr__(self):
+        """Show a placeholder in diagnostics instead of the external spec."""
         return "<redacted external_spec>"
 
 
 @dataclass(repr=False)
 class ExternalSnapshotBucket:
+    """Hold the private source bucket, its clients and the read and write external specs."""
+
     store: object
     reader: object
     bucket: str
@@ -840,6 +917,7 @@ def _cleanup_source_resources(
     errors = []
 
     def bucket_cleanup():
+        """Delete the private export prefix and remove the bucket only once it is empty."""
         remove_snapshot_export(store, bucket, prefix)
         # Retain unexpected objects; still revoke the no-longer-needed reader below.
         assert not list(store.list_objects(bucket, recursive=True)), bucket
@@ -915,7 +993,7 @@ def assert_source_readonly(source, target_bucket, fingerprints):
 
 
 def assert_external_credentials_rejected(url, target, metadata_uri, options, db_name, api_key):
-    """Inspect raw REST rejection because bulk_import raises before returning its error body."""
+    """Verify that a wrong source secret causes an authentication failure before job creation."""
     __tracebackhide__ = True
     invalid = json.loads(options["external_spec"])
     invalid["extfs"]["access_key_value"] = "invalid-" + uuid4().hex
@@ -937,8 +1015,14 @@ def assert_external_credentials_rejected(url, target, metadata_uri, options, db_
     rejected = response.json()
     assert rejected["code"] != 0, "Invalid source credentials unexpectedly admitted an Import"
     assert not (rejected.get("data") or {}).get("jobId"), "Invalid credentials created an Import job"
-    assert "failed to capture snapshot import source" in rejected.get("message", "").lower(), rejected
-    log.info("SI-FN-16 invalid source credential control: rejected before job admission")
+    _, _, cause = rejected.get("message", "").lower().partition("failed to capture snapshot import source:")
+    auth_error = re.search(
+        r"\b(?:access[ _]?denied|invalidaccesskeyid|signaturedoesnotmatch|"
+        r"request signature we calculated does not match)\b",
+        cause,
+    )
+    assert auth_error, "Expected a source storage authentication or signature error"
+    log.info(f"SI-FN-16 invalid source credential control: rejected before job admission ({auth_error.group()})")
 
 
 def put_target_bucket_decoys(store, bucket, prefix, fingerprints):
@@ -1231,6 +1315,7 @@ def legacy_schema(version):
     if version >= 4:
 
         def visit(node):
+            """Add the V4 fields to each nested AvroFieldBinlog record."""
             if isinstance(node, dict):
                 if node.get("name") == "AvroFieldBinlog":
                     node["fields"][1:1] = [
@@ -1255,12 +1340,12 @@ def copy_legacy_descriptors(batch, uri, layout):
     metadata = batch.metadata(uri)
     original = deepcopy(metadata)
     key = uri.split("/" + batch.bucket + "/", 1)[1]
+    collection_id = _object_key_suffix(key, "snapshots").split("/", 1)[0]
     legacy_root = batch.prefix + "legacy"
     for item in metadata.get("storagev2_manifest_list", []):
         manifest = json.loads(item["manifest"])
         old_base = _snapshot_read_path(manifest["base_path"], original, key, batch.bucket, layout)
-        assert "/insert_log/" in old_base
-        new_base = legacy_root + "/files/insert_log/" + old_base.split("/insert_log/", 1)[1]
+        new_base = legacy_root + "/files/insert_log/" + _object_key_suffix(old_base, "insert_log")
         objects = list(batch.store.list_objects(batch.bucket, prefix=old_base.rstrip("/") + "/", recursive=True))
         assert objects, "Captured V3 data dependencies missing"
         for obj in objects:
@@ -1283,8 +1368,7 @@ def copy_legacy_descriptors(batch, uri, layout):
         for field in record.get("deltalog_files", []):
             for entry in field["binlogs"]:
                 old_path = _snapshot_read_path(entry["log_path"], original, key, batch.bucket, layout)
-                assert "/delta_log/" in old_path
-                new_path = legacy_root + "/files/delta_log/" + old_path.split("/delta_log/", 1)[1]
+                new_path = legacy_root + "/files/delta_log/" + _object_key_suffix(old_path, "delta_log")
                 batch.store.copy_object(batch.bucket, new_path, CopySource(batch.bucket, old_path))
                 assert object_bytes(batch.store, batch.bucket, new_path) == object_bytes(
                     batch.store, batch.bucket, old_path
@@ -1293,7 +1377,6 @@ def copy_legacy_descriptors(batch, uri, layout):
         commits.append(record.get("commit_timestamp", 0))
         output = io.BytesIO()
         fastavro.schemaless_writer(output, legacy_schema(2), record)
-        collection_id = key.rsplit("/snapshots/", 1)[1].split("/", 1)[0]
         descriptor = legacy_root + f"/snapshots/{collection_id}/segments/{record['segment_id']}.avro"
         batch.put(descriptor, output.getvalue())
         metadata["manifest_list"][index] = descriptor
@@ -1538,6 +1621,7 @@ def ownership_runtime_config():
     config = response.json()
 
     def value(key):
+        """Look up a config key in canonical or lowercased form and return its value as text."""
         canonical = re.sub(r"[._/]", "", key.lower())
         raw = config[canonical] if canonical in config else config[key.lower()]
         return str(raw).split("[", 1)[0]
@@ -1560,6 +1644,7 @@ def ownership_rows(threshold):
     lob_pks = {"text_a": set(range(3, 4096, 512)), "text_b": set(range(2, 4096, 512))}
 
     def text(name, pk, kind):
+        """Generate an empty, inline or LOB TEXT value for this field and PK."""
         if kind == 0:
             return ""
         prefix = f"{name}:PK={pk}:"
@@ -1613,6 +1698,7 @@ def owned_bundle_fingerprints(store, bucket, prefix, timeout=60):
 
 
 def assert_owned_index_definition(definitions, index_name, index_type, index_params, mmap):
+    """Check the collection mmap property and exact vector index definition."""
     assert str(definitions["collection"]["properties"]["mmap.enabled"]).lower() == str(mmap).lower()
     assert set(definitions["indexes"]) == {index_name}
     index = definitions["indexes"][index_name]
@@ -1668,7 +1754,7 @@ def inspect_snapshot_ownership(
     minimum_rows,
     layout="referenced",
 ):
-    """Require V3 data/LOB ownership and at least one real, nonempty index artifact."""
+    """Check V3 data/LOB ownership and nonempty index files for every eligible segment."""
     metadata, segments, deletes, captured = read_snapshot_partition_inventory(
         store, bucket, uri, layout=layout, case_id="SI-FN-17"
     )
@@ -1695,7 +1781,8 @@ def inspect_snapshot_ownership(
         "lob_files": set(),
         "index_files": set(),
     }
-    indexed = []
+    eligible_segments = {segment["segment_id"] for segment in segments if segment["num_of_rows"] >= minimum_rows}
+    segments_with_index = set()
     for segment in segments:
         found["segment_ids"].append(segment["segment_id"])
         base, version = versions[segment["segment_id"]]
@@ -1746,23 +1833,24 @@ def inspect_snapshot_ownership(
             assert int(entry["num_rows"]) == segment["num_of_rows"]
             paths = entry["index_file_keys"] if direct_paths is None else direct_paths
             if not paths and int(entry["serialized_size"]) == 0:
-                if segment["num_of_rows"] < minimum_rows:
-                    continue  # Legitimate fake-finished small-segment record, not real artifact evidence.
-                raise IndexEvidencePending("FN-17 eligible segment has not captured nonempty index artifacts")
+                continue  # An empty finished record does not prove an index was built.
             assert int(entry["serialized_size"]) > 0
             keys = _index_objects(base, entry, segment, root, collection_id, layout, root, direct_paths)
             found["index_files"].update(keys)
-            if segment["num_of_rows"] >= minimum_rows:
+            if segment["segment_id"] in eligible_segments:
                 assert entry["index_type"].upper() == index_type, entry
-                indexed.append(segment["segment_id"])
-    if not indexed:
-        raise IndexEvidencePending(f"FN-17 no eligible segment with a registered {index_type} artifact")
+                segments_with_index.add(segment["segment_id"])
+    if not eligible_segments:
+        raise IndexEvidencePending(f"FN-17 snapshot has no segment with at least {minimum_rows} rows")
+    missing_indexes = eligible_segments - segments_with_index
+    if missing_indexes:
+        raise IndexEvidencePending(f"FN-17 missing {index_type} index artifacts for segments {sorted(missing_indexes)}")
     assert found["data_files"] and found["lob_files"] and found["index_files"]
     for kind in ("metadata_files", "data_files", "lob_files", "index_files"):
         for key in found[kind]:
             assert store.stat_object(bucket, key).size > 0, key
         found[kind] = sorted(found[kind])
-    found["indexed_segments"] = sorted(indexed)
+    found["eligible_segments"] = sorted(eligible_segments)
     log.info(f"SI-FN-17 {layout} storage evidence={found}")
     return found
 
@@ -1813,6 +1901,8 @@ INTEGER_BITS = {DataType.INT8: 8, DataType.INT16: 16, DataType.INT32: 32, DataTy
 
 @dataclass(frozen=True)
 class ScalarField:
+    """Describe a scalar or scalar-array fixture field and its schema options."""
+
     name: str
     dtype: DataType
     nullable: bool
@@ -1820,6 +1910,7 @@ class ScalarField:
 
     @property
     def options(self):
+        """Build the schema keyword arguments for this field, including nullable and type limits."""
         options = {"nullable": self.nullable}
         if self.dtype == DataType.ARRAY:
             options.update(element_type=self.element_type, max_capacity=8)
@@ -1844,6 +1935,7 @@ def scalar_fields(group):
 
 
 def _scalar_value(dtype, case, pk):
+    """Generate one of eight input patterns for the given scalar type and PK."""
     if dtype == DataType.BOOL:
         return case % 2 == 0
     if dtype in INTEGER_BITS:
@@ -1854,7 +1946,9 @@ def _scalar_value(dtype, case, pk):
         bounds = np.finfo(precision)
         return float(precision([0, -1.25, 0.1, -0.1, bounds.tiny, bounds.max, -bounds.max, 3.5][case]))
     if dtype in (DataType.VARCHAR, DataType.TEXT):
-        return ["", "ascii", "中文a", "🙂", "a" * 64, "中" * 20 + "🙂", 'quote"slash\\', f"row_{pk}"][case]
+        # Distinct ASCII samples expose swaps between VARCHAR and TEXT columns.
+        ascii_sample = "ascii_text" if dtype == DataType.TEXT else "ascii"
+        return ["", ascii_sample, "中文a", "🙂", "a" * 64, "中" * 20 + "🙂", 'quote"slash\\', f"row_{pk}"][case]
     if dtype == DataType.JSON:
         return [
             {},
@@ -1915,6 +2009,7 @@ def scalar_rows(fields):
 
 
 def _utc(value):
+    """Parse a timezone-aware TIMESTAMPTZ string and return the corresponding UTC datetime."""
     assert isinstance(value, str), value
     timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
     assert timestamp.tzinfo is not None, value
@@ -1922,6 +2017,7 @@ def _utc(value):
 
 
 def _assert_value(actual, expected, dtype):
+    """Compare a returned scalar against the input truth using type-specific equality."""
     if expected is None:
         assert actual is None, (actual, expected)
     elif dtype == DataType.BOOL:

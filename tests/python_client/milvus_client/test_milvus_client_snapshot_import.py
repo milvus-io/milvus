@@ -2533,6 +2533,9 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         if action != "auto":
             if source_case == "normal":
                 updated, inserted = self._snapshot_lifecycle_rows([sentinel["id"], 10001], "during_import")
+                updated["score"] += 1
+                updated["flag"] = not updated["flag"]
+                updated["vec"] = [value + 1.0 for value in updated["vec"]]
                 assert self.upsert(client, target, [deepcopy(updated)])[0]["upsert_count"] == 1
                 assert self.insert(client, target, [deepcopy(inserted)])[0]["insert_count"] == 1
                 expected.update({updated["id"]: updated, inserted["id"]: inserted})
@@ -2878,9 +2881,9 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                         minimum_rows=minimum_rows,
                     )
                     return uri, evidence
-                except IndexEvidencePending:
+                except IndexEvidencePending as exc:
                     self.drop_snapshot(client, snap, name, db_name=db_name)
-                    assert time.monotonic() < deadline, "FN-17 real index artifact NotCovered after 120s"
+                    assert time.monotonic() < deadline, f"FN-17 index evidence NotCovered after 120s: {exc}"
                     time.sleep(min(2, max(0, deadline - time.monotonic())))
 
         try:
@@ -2963,9 +2966,12 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
     def _assert_owned_snapshot_search(self, client, name, rows, index, evidence):
         index_name, index_type, index_params = index
-        indexed = set(evidence["indexed_segments"])
-        loaded = [segment for segment in client.list_loaded_segments(name, timeout=30) if segment.segment_id in indexed]
-        assert {segment.segment_id for segment in loaded} == indexed, loaded
+        eligible = set(evidence["eligible_segments"])
+        loaded = [
+            segment for segment in client.list_loaded_segments(name, timeout=30) if segment.segment_id in eligible
+        ]
+        missing = eligible - {segment.segment_id for segment in loaded}
+        assert not missing, f"FN-17 eligible segments missing from the loaded collection: {sorted(missing)}"
         # QueryView reports the built index type in index_name. The legacy path can report the user name.
         assert all(
             segment.index_id == evidence["index_id"] and segment.index_name in (index_name, index_type)
@@ -3554,6 +3560,10 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             ).json()
             assert response["code"] == 0, response
             last_data = response["data"]
+            returned_job_id = last_data.get("jobId")
+            assert returned_job_id is not None and str(returned_job_id) == str(job_id), (
+                f"Import progress job ID mismatch: requested={job_id}, returned={returned_job_id}"
+            )
             if last_data["state"] != last_state:
                 last_state = last_data["state"]
                 log.info(f"Import job_id={job_id}, state={last_state}")
@@ -3654,7 +3664,7 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
         """
         target: SI-ER-03, a real external collection snapshot is not an Import source
         method: 1. create snapshot-backed external collection 2. refresh/query 3. snapshot and reject Import
-        expected: actual external identity rejected; target sentinel and producer rows unchanged
+        expected: rejected at job creation without a job ID; target sentinel and producer rows unchanged
         """
         source = batch.create("source")
         rows = plain_rows(range(32))
@@ -3692,7 +3702,12 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
         foreign_snapshot = batch.snapshot(external)
         target = batch.create("target")
         batch.client.insert(target, plain_rows([-1]))
-        batch.import_rejected(target, foreign_snapshot, label="SI-ER-03/real_external", reason=["external collection"])
+        batch.import_rejected(
+            target,
+            foreign_snapshot,
+            label="SI-ER-03/real_external",
+            failure=("create", r"external collection snapshots cannot be used as import sources"),
+        )
         batch.reload_assert(target, plain_rows([-1]))
         batch.assert_rows(source, rows)
 
@@ -3821,6 +3836,7 @@ OBJECT_FAILURES = {
     "missing_lob": ("job", r"snapshot LOB does not exist"),
     "corrupt_lob": ("job", r"failed to read TEXT-decoded segment batch.*Malformed file, invalid magic bytes"),
 }
+PARTITION_MAPPING_MAX_BYTES = 64 * 1024
 MAPPING_CREATE_FAILURES = {
     "missing_A": r"partition_mapping must cover every source snapshot partition",
     "missing_empty": r"partition_mapping must cover every source snapshot partition",
@@ -3931,16 +3947,16 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
     @pytest.mark.tags(CaseLabel.L2)
     def test_batch_er02_valid_mapping_control(self, batch):
         """
-        target: SI-ER-02, complete mapping including empty partitions remains valid
+        target: SI-ER-02, accept a complete partition mapping of exactly 64 KiB
         method: 1. Import A/B/C/Empty source using complete mapping 2. verify exact partition PKs/reload
         expected: 32 source rows plus sentinel, X/Y contain their mapped source rows
         """
         _, uri, rows = self._source(batch, partitions=["A", "B", "C", "Empty"])
         target = self._target(batch, partitions=["X", "Y", "Z"])
         mapping = {"_default": "_default", "A": "X", "B": "Y", "C": "Z", "Empty": "Z"}
-        batch.import_ok(
-            target, uri, 32, {**BASE_OPTIONS, "partition_mapping": json.dumps(mapping)}, label="SI-ER-02/control"
-        )
+        raw = json.dumps(mapping).ljust(PARTITION_MAPPING_MAX_BYTES)
+        assert len(raw.encode("utf-8")) == PARTITION_MAPPING_MAX_BYTES
+        batch.import_ok(target, uri, 32, {**BASE_OPTIONS, "partition_mapping": raw}, label="SI-ER-02/control")
         batch.reload_assert(target, plain_rows([-1]) + rows)
         for name, expected in (("X", set(range(16))), ("Y", set(range(16, 32))), ("Z", set())):
             actual = batch.client.query(target, filter="", partition_names=[name], output_fields=["id"], limit=33)
@@ -4064,8 +4080,10 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         elif variant == "duplicate_key":
             raw = raw[:-1] + ',"A":"Y"}'
         elif variant == "oversized_utf8":
-            raw = " " * 65537 + raw
-            assert len(raw.encode()) > 65536
+            # Use valid JSON with fewer characters than the limit and more UTF-8 bytes.
+            raw = json.dumps({**mapping, "A": "中"}, ensure_ascii=False).ljust(PARTITION_MAPPING_MAX_BYTES - 1)
+            assert len(raw) == PARTITION_MAPPING_MAX_BYTES - 1
+            assert len(raw.encode("utf-8")) == PARTITION_MAPPING_MAX_BYTES + 1
         batch.import_rejected(
             target,
             uri,
@@ -4864,7 +4882,7 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
                     np.testing.assert_array_equal(value, expected)
             valid = {pk for pk, row in truth.items() if row[field] is not None}
             for pk in (1, 15, 31):
-                hits = batch.client.search(
+                results = batch.client.search(
                     name,
                     [truth[pk][field]],
                     anns_field=field,
@@ -4878,7 +4896,9 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
                         "params": {"ef": 64} if dtype == DataType.INT8_VECTOR else {},
                     },
                     output_fields=["marker"],
-                )[0]
+                )
+                assert len(results) == 1, (name, field, pk, len(results))
+                hits = results[0]
                 assert len(hits) == 5 and len({hit["id"] for hit in hits}) == 5
                 assert {hit["id"] for hit in hits} <= valid
                 oracle = {
@@ -4904,7 +4924,9 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
                 )
                 scores = []
                 for hit in hits:
-                    assert hit["entity"]["marker"] == truth[hit["id"]]["marker"]
+                    entity = hit["entity"]
+                    assert set(entity) == {"marker"}, (name, field, pk, set(entity))
+                    assert entity["marker"] == truth[hit["id"]]["marker"]
                     expected = distance(
                         dtype, decoded(dtype, truth[pk][field]), decoded(dtype, truth[hit["id"]][field])
                     )
