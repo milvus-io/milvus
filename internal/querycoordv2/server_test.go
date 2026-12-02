@@ -1250,7 +1250,13 @@ func TestInitObserverRetainsFileResource(t *testing.T) {
 		called = true
 	}).Build()
 	defer patch.UnPatch()
-	server := &Server{ctx: t.Context(), nodeMgr: nodes, cluster: cluster, fileResourceObserver: observer}
+	server := &Server{
+		ctx:                  t.Context(),
+		nodeMgr:              nodes,
+		cluster:              cluster,
+		meta:                 &meta.Meta{ResourceManager: meta.NewResourceManager(nil, nodes)},
+		fileResourceObserver: observer,
+	}
 	server.initObserver()
 	assert.True(t, called)
 	assert.NotNil(t, server.resourceObserver)
