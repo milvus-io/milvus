@@ -6259,6 +6259,7 @@ func TestAlterCollection_AllowInsertAutoID_AutoIDFalse(t *testing.T) {
 func TestHighlightTask(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
+	assert.True(t, (&HighlightTask{}).IsSubTask())
 
 	t.Run("basic methods", func(t *testing.T) {
 		task := &HighlightTask{
