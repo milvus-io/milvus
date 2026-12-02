@@ -42,14 +42,15 @@ type stageRequest struct {
 	continuation      bool
 	maxWait           time.Duration
 	enqueued, expires time.Time
-	group             *executionGroup
+	active            int
 	done              chan struct{}
 	err               error
 	search            *scheduledSearch
-	bind              func([]*stageRequest) physicalStage
+	visit             func(context.Context, int) error
 	observation       SQObservation
 	release           func()
-	subscribers       map[*subscription]struct{}
+	owner             *SQHandle
+	result            *stageRequest
 	stopCancel        func() bool
 	timer             *time.Timer
 
@@ -57,22 +58,13 @@ type stageRequest struct {
 	op  string
 }
 
-// A physicalStage binds the inputs and references of a frozen batch. Its optional
-// preparation and indexed task visits run outside the scheduler lock.
-type physicalStage struct {
-	// Optional one-time preparation for a newly merged physical batch.
-	prepare func(context.Context) error
-	visit   func(context.Context, int) error
-	release func()
-}
-
-type executionGroup struct {
-	rank    uint64 // frozen priority of this physical batch
+// A physical task claims one segment from each logical member. Each member
+// keeps its own pinned inputs until its last active task returns.
+type physicalTask struct {
+	members []*stageTask
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	members []*stageRequest
-	physicalStage
-	active int
+	live    int // members still interested, under scheduler.mu
 }
 
 func NewSQScheduler(serverID int64, observers *metrics.SQSchedulerMetrics) *SQScheduler {
@@ -207,10 +199,12 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 			r.rank = r.sequence
 		}
 		r.enqueued, r.expires = now, deadline
-		s.enqueueLocked(r)
 		if h != nil {
-			stages[i] = s.subscribeLocked(h, r, now)
+			r.owner = h
+			r.result = &stageRequest{done: make(chan struct{})}
+			stages[i] = r.result
 		}
+		s.enqueueLocked(r)
 	}
 	s.observeDepth()
 	s.changed.Signal()
@@ -242,7 +236,6 @@ func (s *SQScheduler) removePending(r *stageRequest, outcome string) {
 	count := 0
 	for _, task := range r.entries {
 		if s.queue.remove(task) {
-			task.timing.exit = time.Now()
 			count++
 		}
 	}
@@ -261,47 +254,37 @@ func (s *SQScheduler) finish(r *stageRequest) {
 		if r.release != nil {
 			r.release()
 		}
-		s.publishAll(r, r.err)
+		r.publish()
 		s.observeCompletion(r)
 		close(r.done)
 	}
 }
 
 func (s *SQScheduler) abort(r *stageRequest, err error) {
+	s.failStage(r, err, queueOutcome(err))
+}
+
+func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 	if _, ok := s.requests[r]; !ok || r.err != nil {
 		return
 	}
 	r.err = err
-	outcome := queueOutcome(err)
 	if r.ctx.Err() != nil {
 		outcome = queueOutcome(r.ctx.Err())
 	}
 	s.removePending(r, outcome)
 	s.changed.Broadcast()
-	g := r.group
-	if g == nil {
-		s.finish(r)
-		return
-	}
-	s.publishAll(r, err)
-	if len(g.members) > 1 {
-		// A merged stage owns the representative's inputs independently.
-		now := time.Now()
-		for _, entry := range r.entries {
-			if !entry.timing.start.IsZero() && entry.timing.end.IsZero() {
-				r.observation.ExecutionDuration += now.Sub(entry.timing.start)
-			}
-		}
-		s.finish(r)
-		for _, member := range g.members {
-			if member.err == nil {
-				return
+	r.publish()
+	for _, entry := range r.entries {
+		if task := entry.running; task != nil {
+			task.live--
+			if task.live == 0 {
+				task.cancel(err)
 			}
 		}
 	}
-	g.cancel(err)
-	if g.active == 0 {
-		s.completeGroup(g)
+	if r.active == 0 {
+		s.finish(r)
 	}
 }
 
@@ -318,145 +301,88 @@ func (s *SQScheduler) dispatchLoop() {
 			s.changed.Wait()
 			continue
 		}
-		r := head.request
 		now := time.Now()
+		r := head.request
 		s.checkExpired(r, now)
 		if r.err != nil {
 			continue
 		}
-		g := r.group
-		if g == nil {
-			g = s.freeze(head, now)
+		members := []*stageTask{head}
+		if r.search != nil {
+			nq := r.search.req.GetReq().GetNq()
+			minNQ := nq
+			limit := paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt()
+			probes := s.queue.visitMatches(head, limit, func(candidate *stageTask) bool {
+				next := candidate.request
+				s.checkExpired(next, now)
+				if next.err == nil && canBatch(members, next, nq, minNQ) {
+					members = append(members, candidate)
+					n := next.search.req.Req.Nq
+					nq += n
+					minNQ = min(minNQ, n)
+				}
+				return nq < int64(limit)
+			})
+			s.metrics.SearchGroupProbes.WithLabelValues(s.nodeLabel()).Observe(float64(probes))
+			s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
+			s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
 		}
-		for _, member := range g.members {
-			if s.queue.remove(member.entries[head.index]) {
-				member.entries[head.index].timing.exit = time.Now()
-				member.pending--
-				s.observeExit(member, 1, "dispatched")
-			}
+		ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
+		task := &physicalTask{members: members, ctx: ctx, cancel: cancel, live: len(members)}
+		for _, entry := range members {
+			s.queue.remove(entry)
+			entry.running = task
+			entry.request.active++
+			entry.request.pending--
+			s.observeExit(entry.request, 1, "dispatched")
 		}
 		s.observeDepth()
-		if g.ctx.Err() != nil {
-			continue
-		}
-		g.active++
 		s.slots.acquire(r.gpu)
 		s.observeActive()
 		s.wg.Add(1)
-		go s.executeTask(g, head, g.prepare)
+		go s.executeTask(task)
 	}
 }
 
-func (s *SQScheduler) freeze(head *stageTask, now time.Time) *executionGroup {
-	r := head.request
-	ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
-	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*stageRequest{r}}
-	if r.search != nil && r.search.compat != nil {
-		cfg := &paramtable.Get().QueryNodeCfg
-		nq := r.search.req.GetReq().GetNq()
-		minNQ := nq
-		for _, entry := range s.queue.candidates(head, cfg.MaxGroupNQ.GetAsInt()) {
-			next := entry.request
-			s.checkExpired(next, now)
-			if next.err != nil || next.group != nil || !canBatch(g.members, next, nq, minNQ) {
-				continue
-			}
-			g.members = append(g.members, next)
-			nq += next.search.req.GetReq().GetNq()
-			minNQ = min(minNQ, next.search.req.GetReq().GetNq())
-		}
-	}
-	g.rank = r.rank
-	for _, member := range g.members {
-		g.rank = min(g.rank, member.rank)
-		member.group = g
-	}
-	g.physicalStage = r.bind(g.members)
-	for _, member := range g.members {
-		if member.rank != g.rank || g.prepare != nil {
-			member.rank = g.rank
-			s.queue.refresh(member)
-		}
-	}
-	return g
-}
-
-func (s *SQScheduler) executeTask(g *executionGroup, task *stageTask, prepare func(context.Context) error) {
+func (s *SQScheduler) executeTask(task *physicalTask) {
 	defer s.wg.Done()
 	s.mu.Lock()
 	start := time.Now()
-	for _, member := range g.members {
-		member.entries[task.index].timing.start = start
+	for _, e := range task.members {
+		e.started = start
 	}
 	s.mu.Unlock()
-	err := context.Cause(g.ctx)
-	if err == nil && prepare != nil {
-		err = prepare(g.ctx)
-		if err == nil {
-			s.mu.Lock()
-			g.prepare = nil
-			for _, member := range g.members {
-				s.queue.refresh(member)
-			}
-			s.changed.Broadcast()
-			s.mu.Unlock()
+	head := task.members[0]
+	err := context.Cause(task.ctx)
+	if err == nil {
+		if len(task.members) == 1 {
+			err = head.request.visit(task.ctx, head.index)
+		} else {
+			err = scanMergedSegment(task.ctx, task.members)
 		}
 	}
-	if err == nil {
-		err = g.visit(g.ctx, task.index)
-	}
-	elapsed := time.Since(start)
+	end := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, member := range g.members {
-		member.entries[task.index].timing.end = start.Add(elapsed)
-	}
-	g.active--
-	for _, r := range g.members {
-		if _, live := s.requests[r]; live {
-			r.observation.ExecutionDuration += elapsed
+	for _, e := range task.members {
+		r := e.request
+		e.running = nil
+		r.active--
+		r.observation.ExecutionDuration += end.Sub(start)
+		if err != nil && r.err == nil {
+			s.failStage(r, err, "sibling_failed")
+		} else if r.pending == 0 && r.active == 0 {
+			if r.err == nil {
+				r.err = context.Cause(r.ctx)
+			}
+			s.finish(r)
 		}
 	}
-	if err != nil && g.ctx.Err() == nil {
-		g.cancel(err)
-		for _, member := range g.members {
-			s.removePending(member, "sibling_failed")
-			s.publishAll(member, err)
-		}
-	}
-	s.observeExecution(task.request.op, start)
-	s.slots.release(task.request.gpu)
+	task.cancel(nil)
+	s.observeExecution(head.request.op, start)
+	s.slots.release(head.request.gpu)
 	s.observeActive()
-	if g.active == 0 {
-		pending := false
-		for _, r := range g.members {
-			pending = pending || r.pending > 0
-		}
-		if !pending {
-			s.completeGroup(g)
-		}
-	}
 	s.changed.Broadcast()
-}
-
-func (s *SQScheduler) completeGroup(g *executionGroup) {
-	if g.release != nil {
-		g.release()
-		g.release = nil
-	}
-	for _, r := range g.members {
-		if _, live := s.requests[r]; !live {
-			continue
-		}
-		if r.err == nil {
-			r.err = context.Cause(r.ctx)
-		}
-		if r.err == nil {
-			r.err = context.Cause(g.ctx)
-		}
-		s.finish(r)
-	}
-	g.cancel(nil)
 }
 
 func (s *SQScheduler) Close() {

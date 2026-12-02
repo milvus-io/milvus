@@ -1,25 +1,24 @@
 package sqscheduler
 
 import (
-	"container/list"
+	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // A stageTask is one logical queue entry, such as a segment scan or a local
 // reduction. Each member of a batched Search retains its own entry. Only
-// batchable scans have a non-nil pinned read identity.
+// compatible scans may share the same physical task.
 type stageTask struct {
-	request  *stageRequest
-	index    int
-	timing   taskTiming
-	identity any
-	queued   bool
-	bucket   *list.Element
+	request *stageRequest
+	index   int
+	started time.Time
+	queued  bool
+	running *physicalTask
 }
 
-// Each stage is admitted atomically. Its entries share a rank, resource class
-// and preparation barrier, so the ready heap only needs its first pending entry.
+// Each stage is admitted atomically. Its entries share a rank and resource
+// class, so the ready heap only needs its first pending entry.
 type queuePosition struct {
 	rank, sequence   uint64
 	first, heapIndex int
@@ -34,22 +33,22 @@ type pendingQueue interface {
 	refresh(*stageRequest)
 	peek(gpuAvailable bool) *stageTask
 	remove(*stageTask) bool
-	candidates(*stageTask, int) []*stageTask
+	visitMatches(*stageTask, int, func(*stageTask) bool) int
 	len() int
 }
 
 type handlePendingQueue struct {
-	cpu, gpu  typeutil.IndexedHeap[*stageRequest]
-	bySegment map[any]*list.List
-	depth     int // logical tasks, including stages waiting for merged-vector preparation
+	cpu, gpu typeutil.IndexedHeap[*stageRequest]
+	nqMergeIndex
+	depth int // logical tasks still waiting for dispatch
 }
 
 func newHandlePendingQueue() *handlePendingQueue {
 	setIndex := func(r *stageRequest, i int) { r.heapIndex = i }
 	return &handlePendingQueue{
-		cpu:       typeutil.NewIndexedHeap(earlierStage, setIndex),
-		gpu:       typeutil.NewIndexedHeap(earlierStage, setIndex),
-		bySegment: make(map[any]*list.List),
+		cpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
+		gpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
+		nqMergeIndex: make(nqMergeIndex),
 	}
 }
 
@@ -67,23 +66,15 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 	q.depth += len(r.entries)
 	for _, task := range r.entries {
 		task.queued = true
-		if task.identity == nil {
-			continue
-		}
-		bucket := q.bySegment[task.identity]
-		if bucket == nil {
-			bucket = list.New()
-			q.bySegment[task.identity] = bucket
-		}
-		task.bucket = bucket.PushBack(task)
 	}
+	q.add(r)
 	q.refresh(r)
 }
 
-// Reconcile one stage after admission, preparation, a priority change or drain.
+// Reconcile one stage after admission, a priority change or drain.
 func (q *handlePendingQueue) refresh(r *stageRequest) {
 	h := q.heap(r)
-	ready := r.first < len(r.entries) && (r.group == nil || r.group.prepare == nil)
+	ready := r.first < len(r.entries)
 	switch {
 	case ready && r.heapIndex < 0:
 		h.Push(r)
@@ -125,29 +116,11 @@ func (q *handlePendingQueue) remove(task *stageTask) bool {
 			q.refresh(r)
 		}
 	}
-	if task.bucket != nil {
-		bucket := q.bySegment[task.identity]
-		bucket.Remove(task.bucket)
-		task.bucket = nil
-		if bucket.Len() == 0 {
-			delete(q.bySegment, task.identity)
+	if s := r.search; s != nil && s.bucket != nil && s.reads.Segments[task.index].ReadIdentity != nil {
+		s.pendingReads--
+		if s.pendingReads == 0 {
+			q.nqMergeIndex.remove(r)
 		}
 	}
 	return true
-}
-
-// A higher-ranked primary may have arrived after a compatible follower. Visit
-// unfrozen candidates in bucket order, independently of the dispatch heap.
-func (q *handlePendingQueue) candidates(head *stageTask, limit int) []*stageTask {
-	if head.bucket == nil {
-		return nil
-	}
-	var matches []*stageTask
-	for next := q.bySegment[head.identity].Front(); next != nil && len(matches) < limit; next = next.Next() {
-		task := next.Value.(*stageTask)
-		if task.request.group == nil && task.request != head.request && task.index == head.index {
-			matches = append(matches, task)
-		}
-	}
-	return matches
 }

@@ -170,18 +170,20 @@ func (plan *SearchPlan) parsePlaceholderGroup(blob []byte) (C.CPlaceholderGroup,
 	return group, nil
 }
 
-// ReplacePlaceholderGroup installs the combined vectors before any segment uses the request.
-func (req *SearchRequest) ReplacePlaceholderGroup(blob []byte) error {
+// WithPlaceholderGroup borrows the immutable plan and request metadata for
+// one scan. The callback may use the private placeholders until it returns.
+func (req *SearchRequest) WithPlaceholderGroup(blob []byte, visit func(*SearchRequest) error) error {
 	if len(blob) == 0 {
-		return merr.WrapErrParameterInvalidMsg("empty search request")
+		return merr.WrapErrParameterInvalidMsg("empty search vector placeholder")
 	}
 	group, err := req.plan.parsePlaceholderGroup(blob)
 	if err != nil {
 		return err
 	}
-	deletePlaceholderGroup(unsafe.Pointer(req.cPlaceholderGroup))
-	req.cPlaceholderGroup = group
-	return nil
+	defer deletePlaceholderGroup(unsafe.Pointer(group))
+	scan := *req
+	scan.cPlaceholderGroup = group
+	return visit(&scan)
 }
 
 func (req *SearchRequest) GetNumOfQuery() int64 {

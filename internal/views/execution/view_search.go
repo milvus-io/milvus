@@ -18,7 +18,7 @@ import (
 )
 
 // PreparedViewSearch owns the native plan and placeholders for one logical search.
-// Once batch membership is fixed, every segment reads the same prepared input.
+// Physical NQ batches borrow these inputs without mutating their plans or vectors.
 type PreparedViewSearch struct {
 	search  *Search
 	request *segcore.SearchRequest
@@ -36,33 +36,66 @@ func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req
 
 func (p *PreparedViewSearch) Release() { p.request.Delete() }
 
-// AddMember retains only the follower's Go inputs and result destination.
-func (p *PreparedViewSearch) AddMember(other *PreparedViewSearch) {
-	p.search.AddMember(other.search)
+// SegmentSearchMember identifies the logical input and destination for one
+// member of a physical segment scan, in vector concatenation order.
+type SegmentSearchMember struct {
+	Input *PreparedViewSearch
+	Part  *ViewSearchPart
 }
 
-// PrepareMergedVectors installs the final NQ and placeholders before scans start.
-func (p *PreparedViewSearch) PrepareMergedVectors(ctx context.Context) error {
-	if err := context.Cause(ctx); err != nil {
+// ScanMergedViewSegment uses a private native request. Other segments of any
+// member may be scanning with a different set of vectors at the same time.
+func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember, deferExport bool) error {
+	first := members[0].Input.search
+	merged := NewSearch(ctx, first.collection, first.req, first.serverID)
+	for _, m := range members[1:] {
+		merged.AddMember(m.Input.search)
+	}
+	if err := merged.combinePlaceHolderGroups(); err != nil {
 		return err
 	}
-	if err := p.search.combinePlaceHolderGroups(); err != nil {
+	var raw *segments.SearchResult
+	var bits uint64
+	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
+		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
+		if err != nil {
+			return err
+		}
+		raw = results[0]
+		bits = req.FeatureBits() | segments.ColdReadFeatureBit(raw.GetMetadata().StorageCost.ScannedRemoteBytes)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if err := p.request.ReplacePlaceholderGroup(p.search.placeholderGroup); err != nil {
+	defer raw.Release()
+	slices, err := raw.SplitByNQ(merged.originNqs)
+	if err != nil {
 		return err
 	}
-	p.search.setTakeForOutputAllowed(p.request)
+	// Transfer every native result before the first fallible export. Stage
+	// ownership protects even a canceled member until this worker finishes.
+	for i, m := range members {
+		*m.Part = ViewSearchPart{PreparedViewSearch: m.Input, result: slices[i], segment: segment, scanFeatures: bits}
+	}
+	if !deferExport {
+		for _, m := range members {
+			if err := m.Part.prepareAndExport(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
 // ViewSearchPart owns just the result and frame for one segment.
 type ViewSearchPart struct {
 	*PreparedViewSearch
-	result  *segments.SearchResult
-	frame   *chain.DataFrame
-	count   int64
-	segment segments.Segment
+	result       *segments.SearchResult
+	frame        *chain.DataFrame
+	scanFeatures uint64
+	count        int64
+	segment      segments.Segment
 }
 
 func (p *ViewSearchPart) releaseFrame() {
@@ -114,6 +147,11 @@ func (p *ViewSearchPart) Scan(ctx context.Context, prepared *PreparedViewSearch,
 	if p.request.FilterOnly() || deferExport {
 		return nil
 	}
+	return p.prepareAndExport(ctx)
+}
+
+func (p *ViewSearchPart) prepareAndExport(ctx context.Context) error {
+	var err error
 	p.count, err = prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.PrepareAll)
 	if err != nil {
 		return err
@@ -420,7 +458,7 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 	var bits uint64
 	for i, part := range h.parts {
 		results[i] = part.result
-		bits |= part.request.FeatureBits()
+		bits |= part.request.FeatureBits() | part.scanFeatures
 	}
 	t.attributeStorageCost(results, bits)
 	outputs := make([]*internalpb.SearchResults, len(t.originNqs))

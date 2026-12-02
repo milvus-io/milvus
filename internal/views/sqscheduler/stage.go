@@ -2,7 +2,6 @@ package sqscheduler
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 // the stage inputs through physical completion (including cancellation).
 func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
 	r.gpu, r.continuation, r.release = gpu, continuation, release
-	r.bind = func([]*stageRequest) physicalStage { return physicalStage{visit: visit} }
+	r.visit = visit
 	stages, err := s.submitBatch(h, []*stageRequest{r})
 	if err != nil {
 		if release != nil {
@@ -40,116 +39,28 @@ func finishAfterVisits(count int, visit func(context.Context, int) error, finish
 	}
 }
 
-type taskTiming struct{ exit, start, end time.Time }
-
-func interval(start, end, from, to time.Time) time.Duration {
-	if start.IsZero() {
-		return 0
+// Publish the logical result as soon as its owner can proceed. Physical
+// scans terminate independently and keep every member's inputs until then.
+func (r *stageRequest) publish() {
+	out := r.result
+	if out == nil {
+		return
 	}
-	if end.IsZero() || end.After(to) {
-		end = to
+	r.result = nil
+	if r.err != nil {
+		r.owner.Fail(r.err)
 	}
-	if start.Before(from) {
-		start = from
-	}
-	return max(0, end.Sub(start))
-}
-
-// A joined stage may already have been dispatched. Attribute only the portion
-// a logical subscriber actually waited for.
-func (r *stageRequest) observedSince(from, to time.Time) (out SQObservation) {
-	for _, item := range r.entries {
-		out.QueueDuration += interval(r.enqueued, item.timing.exit, from, to)
-		out.ExecutionDuration += interval(item.timing.start, item.timing.end, from, to)
-	}
-	return out
-}
-
-type subscription struct {
-	handle *SQHandle
-	from   time.Time
-	stage  *stageRequest
-	stop   func() bool
-}
-
-// A subscriber can finish independently while native work retains its inputs.
-func (s *SQScheduler) subscribeLocked(h *SQHandle, r *stageRequest, from time.Time) *stageRequest {
-	f := &stageRequest{done: make(chan struct{})}
-	sub := &subscription{handle: h, from: from, stage: f}
-	select {
-	case <-r.done:
-		s.publish(r, sub, r.err)
-		return f
-	default:
-	}
-	// A worker may have failed before this handle joined a draining shared stage.
-	err := context.Cause(h.ctx)
-	if err == nil && r.group != nil {
-		err = context.Cause(r.group.ctx)
-	}
-	if err != nil {
-		s.publish(r, sub, err)
-		return f
-	}
-	if r.subscribers == nil {
-		r.subscribers = make(map[*subscription]struct{})
-	}
-	r.subscribers[sub] = struct{}{}
-	// A dedicated request already watches the handle in enqueueLocked. Only a
-	// subscriber to independently owned work needs its own cancellation callback.
-	if r.ctx != h.ctx {
-		sub.stop = context.AfterFunc(h.ctx, func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if _, ok := r.subscribers[sub]; ok {
-				s.publish(r, sub, context.Cause(h.ctx))
+	out.err = context.Cause(r.owner.ctx)
+	out.observation = r.observation
+	if r.active > 0 {
+		now := time.Now()
+		for _, e := range r.entries {
+			if e.running != nil && !e.started.IsZero() {
+				out.observation.ExecutionDuration += now.Sub(e.started)
 			}
-		})
-	}
-	return f
-}
-
-func (s *SQScheduler) publishAll(r *stageRequest, err error) {
-	for sub := range r.subscribers {
-		s.publish(r, sub, err)
-	}
-}
-
-func (s *SQScheduler) publish(r *stageRequest, sub *subscription, err error) {
-	delete(r.subscribers, sub)
-	if sub.stop != nil {
-		sub.stop()
-	}
-	if err != nil {
-		sub.handle.Fail(err)
-	}
-	sub.stage.err = context.Cause(sub.handle.ctx)
-	sub.stage.observation = r.observedSince(sub.from, time.Now())
-	close(sub.stage.done)
-}
-
-type sharedStage[T any] struct {
-	mu   sync.Mutex
-	work *Future[T]
-}
-
-func (p *sharedStage[T]) join(h *SQHandle, start func() (*Future[T], error)) (*Future[T], error) {
-	from := time.Now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := context.Cause(h.ctx); err != nil {
-		return nil, err
-	}
-	if p.work == nil {
-		work, err := start()
-		if err != nil {
-			return nil, h.Fail(err)
 		}
-		p.work = work
 	}
-	h.scheduler.mu.Lock()
-	defer h.scheduler.mu.Unlock()
-	return &Future[T]{stage: h.scheduler.subscribeLocked(h, p.work.stage, from), result: p.work.result}, nil
+	close(out.done)
 }
 
 func invalidStage() error { return merr.WrapErrServiceInternalMsg("invalid query stage input") }

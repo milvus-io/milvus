@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
@@ -57,16 +56,14 @@ func awaitDepth(t *testing.T, s *SQScheduler, depth int) {
 
 func blockingRead(ctx context.Context, op string, n int, entered chan<- int, release <-chan struct{}) *stageRequest {
 	r := newStageRequest(ctx, op, n)
-	r.bind = func([]*stageRequest) physicalStage {
-		return physicalStage{visit: func(ctx context.Context, i int) error {
-			entered <- i
-			select {
-			case <-release:
-				return nil
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
-		}}
+	r.visit = func(ctx context.Context, i int) error {
+		entered <- i
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
 	}
 
 	return r
@@ -204,57 +201,8 @@ func TestSQSchedulerPartialExpiryAndFirstCause(t *testing.T) {
 	require.ErrorIs(t, receive(t, r), merr.ErrServiceTooManyRequests)
 	cause := viewerror.NewViewInvalidated("replaced pinned view")
 	r2 := newStageRequest(t.Context(), "query", 3)
-	r2.bind = func([]*stageRequest) physicalStage {
-		return physicalStage{visit: func(context.Context, int) error { return cause }}
-	}
+	r2.visit = func(context.Context, int) error { return cause }
 	require.Same(t, cause, s.enqueue(r2))
-}
-
-func TestSQSchedulerBatchPreparation(t *testing.T) {
-	setExecutionSlots(t, "2")
-	for _, fail := range []bool{false, true} {
-		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
-			s := NewSQScheduler(718, metrics.QueryNodeSQScheduler)
-			defer s.Close()
-			started := make(chan struct{})
-			ready := make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(ready) })
-			defer unblock()
-			scans := make(chan int, 3)
-			r := newStageRequest(t.Context(), "search", 3)
-			cause := viewerror.NewViewInvalidated("prepare failed")
-			r.bind = func([]*stageRequest) physicalStage {
-				return physicalStage{
-					prepare: func(context.Context) error {
-						close(started)
-						<-ready
-						if fail {
-							return cause
-						}
-						return nil
-					},
-					visit: func(_ context.Context, i int) error { scans <- i; return nil },
-				}
-			}
-			done := launchRead(s, r)
-			receive(t, started)
-			// The other pool slot can execute unrelated ready work during preparation.
-			independent := newStageRequest(t.Context(), "query", 1)
-			independent.bind = func([]*stageRequest) physicalStage {
-				return physicalStage{visit: func(context.Context, int) error { return nil }}
-			}
-			require.NoError(t, receive(t, launchRead(s, independent)))
-			require.Empty(t, scans)
-			unblock()
-			if fail {
-				require.Same(t, cause, receive(t, done))
-				require.Empty(t, scans)
-			} else {
-				require.NoError(t, receive(t, done))
-				require.ElementsMatch(t, []int{0, 1, 2}, []int{receive(t, scans), receive(t, scans), receive(t, scans)})
-			}
-		})
-	}
 }
 
 func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
@@ -355,9 +303,7 @@ func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
 			order := make(chan string, 4)
 			newRead := func(name string, n int) *stageRequest {
 				r := newStageRequest(t.Context(), "query", n)
-				r.bind = func([]*stageRequest) physicalStage {
-					return physicalStage{visit: func(ctx context.Context, i int) error { order <- name + strconv.Itoa(i); return nil }}
-				}
+				r.visit = func(ctx context.Context, i int) error { order <- name + strconv.Itoa(i); return nil }
 				return r
 			}
 			a := launchRead(s, newRead("A", 3))
@@ -441,158 +387,12 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 }
 
-func TestSharedStageObservation(t *testing.T) {
-	s := NewSQScheduler(711, metrics.QueryNodeSQScheduler)
-	defer s.Close()
-	first, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	second, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	defer first.Payload.Close()
-	defer second.Payload.Close()
-	var stage sharedStage[int]
-	start := make(chan struct{})
-	finish := make(chan struct{})
-	calls := 0
-	submit := func() (*Future[int], error) {
-		calls++
-		return submitWork(newStageRequest(t.Context(), "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { close(start); <-finish; return nil }, func() int { return 42 }, nil)
-	}
-	a, err := stage.join(first.Payload, submit)
-	require.NoError(t, err)
-	receive(t, start)
-	b, err := stage.join(second.Payload, submit)
-	require.NoError(t, err)
-	first.Payload.Close()
-	out, err := a.Await()
-	require.ErrorIs(t, err, context.Canceled)
-	require.Positive(t, out.Observation.ExecutionDuration)
-	close(finish)
-	result, err := b.Await()
-	require.NoError(t, err)
-	require.Equal(t, 42, result.Payload)
-	require.Positive(t, result.Observation.ExecutionDuration)
-	late, err := stage.join(second.Payload, submit)
-	require.NoError(t, err)
-	res, err := late.Await()
-	require.NoError(t, err)
-	require.Zero(t, res.Observation)
-	require.Equal(t, 1, calls)
-}
-
-func await[T any](f *Future[T], err error) (out SQOutput[T], _ error) {
-	if err != nil {
-		return out, err
-	}
-	return f.Await()
-}
-
 func (s *SQScheduler) enqueue(r *stageRequest) error {
 	if _, err := s.submitBatch(nil, []*stageRequest{r}); err != nil {
 		return err
 	}
 	<-r.done
 	return r.err
-}
-
-func TestSQHandleSiblingFailureDuringSharedReduce(t *testing.T) {
-	setExecutionSlots(t, "2")
-	s := NewSQScheduler(719, metrics.QueryNodeSQScheduler)
-	defer s.Close()
-	h, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	other, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	defer h.Payload.Close()
-	defer other.Payload.Close()
-	var reduce sharedStage[int]
-	started := make(chan struct{})
-	release := make(chan struct{})
-	resume := sync.OnceFunc(func() { close(release) })
-	defer resume()
-	start := func() (*Future[int], error) {
-		return submitWork(newStageRequest(t.Context(), "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { close(started); <-release; return nil }, func() int { return 17 }, nil)
-	}
-	first, err := reduce.join(h.Payload, start)
-	require.NoError(t, err)
-	receive(t, started)
-	survivor, err := reduce.join(other.Payload, start)
-	require.NoError(t, err)
-	cause := viewerror.NewViewInvalidated("sibling read invalidated")
-	sibling, err := submitWork(newStageRequest(h.Payload.ctx, "search", 1), s, h.Payload, false, false, func(context.Context, int) error { return cause }, emptyValue, nil)
-	require.NoError(t, err)
-	receive(t, first.Done())
-	_, err = first.Await()
-	require.Same(t, cause, err)
-	_, err = sibling.Await()
-	require.Same(t, cause, err)
-	h.Payload.Fail(context.Canceled)
-	require.Same(t, cause, context.Cause(h.Payload.ctx))
-	select {
-	case <-survivor.Done():
-		t.Fatal("other RPC lost its subscription")
-	default:
-	}
-	resume()
-	value, err := survivor.Await()
-	require.NoError(t, err)
-	require.Equal(t, 17, value.Payload)
-}
-
-// A failed physical stage may still own an uninterruptible native call when a
-// second RPC joins it. Both subscribers must receive the actual worker error.
-func TestSharedStageFailureBeforeNativeDrain(t *testing.T) {
-	setExecutionSlots(t, "2")
-	s := NewSQScheduler(720, metrics.QueryNodeSQScheduler)
-	defer s.Close()
-	first, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	second, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	defer first.Payload.Close()
-	defer second.Payload.Close()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	defer close(release)
-	cause := viewerror.NewViewInvalidated("scan failed")
-	var stage sharedStage[int]
-	start := func() (*Future[int], error) {
-		return submitWork(newStageRequest(t.Context(), "local_refine", 2), s, nil, true, false, func(_ context.Context, i int) error {
-			if i == 0 {
-				close(entered)
-				<-release
-				return nil
-			}
-			<-entered
-			return cause
-		}, func() int { return 0 }, nil)
-	}
-	a, err := stage.join(first.Payload, start)
-	require.NoError(t, err)
-	receive(t, a.Done())
-	_, err = a.Await()
-	require.Same(t, cause, err)
-	b, err := stage.join(second.Payload, start)
-	require.NoError(t, err)
-	receive(t, b.Done())
-	_, err = b.Await()
-	require.Same(t, cause, err)
-}
-
-func TestSharedStageAdmissionSurvivesLeaderCancellation(t *testing.T) {
-	s := NewSQScheduler(708, metrics.QueryNodeSQScheduler)
-	defer s.Close()
-	first, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	require.NoError(t, err)
-	second, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
-	require.NoError(t, err)
-	gauge := metrics.QueryNodeSQScheduler.OpenHandles.WithLabelValues("708")
-	require.EqualValues(t, 2, testutil.ToFloat64(gauge))
-	var stage sharedStage[int]
-	_, err = stage.join(first.Payload, func() (*Future[int], error) { first.Payload.Close(); return nil, context.Canceled })
-	require.ErrorIs(t, err, context.Canceled)
-	out, err := await(stage.join(second.Payload, func() (*Future[int], error) {
-		return submitWork(newStageRequest(second.Payload.ctx, "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { return nil }, func() int { return 12 }, nil)
-	}))
-	require.NoError(t, err)
-	require.Equal(t, 12, out.Payload)
-	require.EqualValues(t, 1, testutil.ToFloat64(gauge))
-	second.Payload.Close()
-	require.Zero(t, testutil.ToFloat64(gauge))
 }
 
 func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {

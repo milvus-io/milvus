@@ -1,21 +1,85 @@
 package execution
 
 import (
+	"context"
 	"strconv"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestViewSearchRawNQSlices(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 3, TopK: 1})
+	defer ts.Cleanup()
+	raw := ts.SearchResults[0]
+	for _, widths := range [][]int64{nil, {1, 0, 2}, {1, 1}, {2, 2}} {
+		slices, err := raw.SplitByNQ(widths)
+		require.Error(t, err)
+		require.Empty(t, slices)
+	}
+	slices, err := raw.SplitByNQ([]int64{1, 2})
+	require.NoError(t, err)
+	// A slice remains independently usable after the original result is gone.
+	raw.Release()
+	ts.SearchResults = nil
+	for _, r := range slices {
+		r.GetMetadata()
+		r.Release()
+	}
+}
+
+func TestViewSearchMergedScanErrors(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 1, TopK: 1})
+	defer ts.Cleanup()
+	ctx := t.Context()
+	members := make([]SegmentSearchMember, 2)
+	for i := range members {
+		req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 1, 1, ts.Collection.ID())
+		require.NoError(t, err)
+		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
+		require.NoError(t, err)
+		defer prepared.Release()
+		members[i] = SegmentSearchMember{Input: prepared, Part: &ViewSearchPart{}}
+		defer members[i].Part.Release()
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, ScanMergedViewSegment(canceled, ts.Segments[0], members, false), context.Canceled)
+	for _, m := range members {
+		require.Nil(t, m.Part.result)
+	}
+
+	// Force the first export to fail after the split. Both member stages
+	// must already own their result, including the member never exported.
+	var slices []*segcore.SearchResult
+	for _, m := range members {
+		raw, err := ts.Segments[0].Search(ctx, m.Input.request)
+		require.NoError(t, err)
+		slices = append(slices, raw)
+	}
+	split := mockey.Mock((*segcore.SearchResult).SplitByNQ).Return(slices, nil).Build()
+	defer split.UnPatch()
+	export := mockey.Mock((*ViewSearchPart).prepareAndExport).Return(context.Canceled).Build()
+	defer export.UnPatch()
+	require.ErrorIs(t, ScanMergedViewSegment(ctx, ts.Segments[0], members, false), context.Canceled)
+	for i, m := range members {
+		require.Same(t, slices[i], m.Part.result)
+	}
+}
 
 func TestViewSearchAssembleNullableVectors(t *testing.T) {
 	// The first segment supplies rows 10, 30 (null), and 40.
