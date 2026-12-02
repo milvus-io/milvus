@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -137,6 +138,71 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 					require.ErrorIs(t, <-lookupResult, context.Canceled)
 				}
 				require.NoError(t, node.Stop())
+			})
+		})
+	}
+}
+
+func (suite *QueryNodeSuite) TestStopCancelsLookupAfterMixedMigration() {
+	for _, order := range []string{"segment_first", "views_first"} {
+		suite.Run(order, func() {
+			t := suite.T()
+			metaRoot := fmt.Sprintf("milvus-ut/mixed-migration/%d", time.Now().UnixNano())
+			defer suite.etcd.Delete(context.Background(), metaRoot, clientv3.WithPrefix())
+			suite.node = NewQueryNode(context.Background(), suite.factory)
+			suite.prepareMigratingNode(metaRoot, "15")
+			requestTimeout := suite.params.EtcdCfg.RequestTimeout.Key
+			require.NoError(t, suite.params.Save(requestTimeout, "10000"))
+			defer suite.params.Reset(requestTimeout)
+			node := suite.node
+			node.SetQueryViewHandler(qnview.NewQNQueryViewHandler(nil))
+
+			mockey.PatchConvey("a blocked session read lasts only while migration is pending", t, func() {
+				lookup := make(chan context.Context, 1)
+				peers := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, ctx context.Context, _ string) (map[string]*sessionutil.Session, int64, error) {
+					lookup <- ctx
+					<-ctx.Done()
+					return nil, 0, ctx.Err()
+				}).Build()
+				viewsMigrated := make(chan struct{})
+				mockey.Mock((*qnview.QNQueryViewHandler).Close).To(func(_ *qnview.QNQueryViewHandler, ctx context.Context) error {
+					select {
+					case <-viewsMigrated:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}).Build()
+				done := make(chan struct{})
+				go func() { _ = node.Stop(); close(done) }()
+
+				var lookupCtx context.Context
+				select {
+				case lookupCtx = <-lookup:
+				case <-time.After(5 * time.Second):
+					t.Fatal("session lookup did not start")
+				}
+				removeSegment := func() {
+					_, removed := node.manager.Segment.Remove(t.Context(), 200, querypb.DataScope_Historical)
+					require.Equal(t, 1, removed)
+				}
+				first, last := removeSegment, func() { close(viewsMigrated) }
+				if order == "views_first" {
+					first, last = last, first
+				}
+				first()
+				// Leave one resource pending across a polling tick.
+				select {
+				case <-lookupCtx.Done():
+					t.Error("session lookup ended while migration was still pending")
+				case <-time.After(1200 * time.Millisecond):
+				}
+				start := time.Now()
+				last()
+				<-done
+				require.Less(t, time.Since(start), 4*time.Second, "Stop should observe drain on the next polling tick")
+				require.ErrorIs(t, lookupCtx.Err(), context.Canceled)
+				require.Equal(t, 1, peers.Times())
 			})
 		})
 	}

@@ -144,6 +144,8 @@ a node still waiting for QueryViews or legacy resources checks QueryNode session
 A successful lookup with no other non-stopping QueryNode ends migration and
 triggers local withdrawal. With an active peer or a failed lookup, the node
 continues waiting for coordinated migration up to the graceful-stop deadline.
+Once the legacy resources and the QueryView handler have both drained, Stop
+cancels and joins any outstanding session lookup before tearing down the node.
 
 ### 4.2 SN: ResourceManager + Catalog Interaction
 

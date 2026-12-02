@@ -521,6 +521,25 @@ func (node *QueryNode) hasOtherActiveQueryNode(ctx context.Context) (bool, error
 	return false, nil
 }
 
+// waitForNoActiveQueryNode returns when a successful lookup finds no peer or
+// when local migration no longer needs the result.
+func (node *QueryNode) waitForNoActiveQueryNode(ctx context.Context) {
+	for {
+		hasOther, err := node.hasOtherActiveQueryNode(ctx)
+		if ctx.Err() != nil || (err == nil && !hasOther) {
+			return
+		}
+		if err != nil {
+			mlog.Warn(ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // Stop mainly stop QueryNode's query service, historical loop and streaming loop.
 func (node *QueryNode) Stop() error {
 	node.stopOnce.Do(func() {
@@ -559,6 +578,7 @@ func (node *QueryNode) Stop() error {
 			// Integration test is still using it, Remove it in future.
 			migrateTimeout := paramtable.Get().QueryNodeCfg.MigrateDataTimeout.GetAsDurationByParse()
 			migrateDeadline := time.Now().Add(migrateTimeout)
+			var peerCheckDone chan struct{}
 
 		outer:
 			for {
@@ -576,25 +596,25 @@ func (node *QueryNode) Stop() error {
 				}
 				waitCtx := migrationCtx
 				if len(sealedSegments) == 0 && len(growingSegments) == 0 && channelNum == 0 {
-					// Only QueryViews remain. Their completion also interrupts a pending peer lookup.
+					// Only QueryViews remain. Wake as soon as the handler finishes.
 					waitCtx = viewMigrationCtx
 				}
 				if waitCtx.Err() != nil {
 					break outer
 				}
 
-				// After the migrate timeout, stop waiting once every other query node is
-				// stopping too, e.g. the whole cluster is stopping, since no node is left
-				// to take the data. A failed lookup keeps waiting, so a transient etcd
-				// error never skips migration.
-				if time.Now().After(migrateDeadline) {
-					hasOther, err := node.hasOtherActiveQueryNode(waitCtx)
-					if waitCtx.Err() != nil {
-						break outer
-					}
-					if err != nil {
-						mlog.Warn(node.ctx, "failed to check other active query node, keep migrating data", mlog.Err(err))
-					} else if !hasOther {
+				// Keep observing local migration even if the session read stalls.
+				if peerCheckDone == nil && time.Now().After(migrateDeadline) {
+					peerCheckDone = make(chan struct{})
+					go func() {
+						defer close(peerCheckDone)
+						node.waitForNoActiveQueryNode(migrationCtx)
+					}()
+				}
+
+				select {
+				case <-peerCheckDone:
+					if migrationCtx.Err() == nil {
 						mlog.Warn(node.ctx, "migrate data stopped due to no active query node available to accept data",
 							mlog.FieldNodeID(node.GetNodeID()),
 							mlog.Duration("migrateTimeout", migrateTimeout),
@@ -606,12 +626,8 @@ func (node *QueryNode) Stop() error {
 							})),
 							mlog.Int("channelNum", channelNum),
 						)
-						cancelMigration()
-						break outer
 					}
-				}
-
-				select {
+					break outer
 				case <-waitCtx.Done():
 					if migrationCtx.Err() == nil {
 						break outer
@@ -639,6 +655,11 @@ func (node *QueryNode) Stop() error {
 						mlog.Int("channelNum", channelNum),
 					)
 				}
+			}
+
+			cancelMigration()
+			if peerCheckDone != nil {
+				<-peerCheckDone
 			}
 
 			metrics.StoppingBalanceNodeNum.WithLabelValues().Set(0)
