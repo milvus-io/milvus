@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"maps"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
@@ -63,6 +64,10 @@ func (m *PChannelRecoveryManager) pendingMaterializedTargets(source string, thro
 }
 
 type boundInput struct {
+	// Delete replay can lag behind DropPartition while the old query view is in use.
+	// IDs are immutable. Retain mappings for this WAL owner until the binding is released.
+	deletePartitions   map[int64]int64
+	source             string
 	input              *materializedview.Input
 	start              uint64
 	restoredDDLThrough uint64
@@ -77,8 +82,12 @@ func (m *PChannelRecoveryManager) addInput(src string, b boundInput) {
 	defer m.bindingMu.Unlock()
 	if m.inputs == nil {
 		m.inputs = map[string][]boundInput{}
+		m.inputSources = make(map[string]boundInput)
 	}
+	b.source = src
+	b.deletePartitions = maps.Clone(b.input.Partitions)
 	m.inputs[src] = append(m.inputs[src], b)
+	m.inputSources[b.input.Channel] = b
 }
 
 func (m *PChannelRecoveryManager) removeInput(src string, id int64) {
@@ -88,12 +97,34 @@ func (m *PChannelRecoveryManager) removeInput(src string, id int64) {
 	for _, b := range m.inputs[src] {
 		if b.input.CollectionID != id {
 			keep = append(keep, b)
+		} else {
+			delete(m.inputSources, b.input.Channel)
 		}
 	}
 	if len(keep) == 0 {
 		delete(m.inputs, src)
 	} else {
 		m.inputs[src] = keep
+	}
+}
+
+// QueryMVCCChannel resolves the WAL clock for the target's query view.
+func (m *PChannelRecoveryManager) QueryMVCCChannel(channel string) string {
+	if m != nil {
+		m.bindingMu.RLock()
+		source := m.inputSources[channel].source
+		m.bindingMu.RUnlock()
+		if source != "" {
+			return source
+		}
+	}
+	return channel
+}
+
+// ObserveBoundQueryBarrier advances each target after the ordered source prefix has been consumed.
+func (m *PChannelRecoveryManager) ObserveBoundQueryBarrier(ctx context.Context, source string, tick uint64) {
+	for _, b := range m.materializedInputs(source) {
+		b.module.ObserveQueryBarrier(ctx, tick)
 	}
 }
 
@@ -230,7 +261,10 @@ func (m *PChannelRecoveryManager) observeBoundDDL(ctx context.Context, src messa
 			create := message.MustAsImmutableCreatePartitionMessageV1(msg)
 			for _, p := range create.Header().MaterializedViewPartitions {
 				if p.MaterializedViewId == in.CollectionID {
+					m.bindingMu.Lock()
 					in.Partitions[create.Header().PartitionId] = p.TargetPartitionId
+					b.deletePartitions[create.Header().PartitionId] = p.TargetPartitionId
+					m.bindingMu.Unlock()
 					target = messageutil.MaterializedViewPartitionCreate(create, in.Channel, in.CollectionID, p.TargetPartitionId)
 				}
 			}
