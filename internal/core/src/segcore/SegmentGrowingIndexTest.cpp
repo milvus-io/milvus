@@ -40,6 +40,7 @@
 #include "gtest/gtest.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorIndexReader.h"
@@ -55,6 +56,9 @@
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "query/Plan.h"
+#include "query/PlanProto.h"
+#include "query/ExecPlanNodeVisitor.h"
+#include "test_utils/GenExprProto.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/IndexConfigGenerator.h"
@@ -1505,4 +1509,139 @@ TEST_P(GrowingIndexTest, GetVector) {
             }
         }
     }
+}
+
+// Exercise the same factory and reader path used by Expr, including an old
+// query inside the sorted prefix and a latest query spanning the raw tail.
+TEST(GrowingScalarIntegration, BackendQueryBounds) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    config.set_chunk_rows(16);
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto score = schema->AddDebugField("score", DataType::INT64, true);
+    auto other = schema->AddDebugField("other", DataType::INT32);
+    schema->set_primary_field_id(pk);
+    auto first = DataGen(schema, 64, 42);
+    auto tail = DataGen(schema, 13, 43);
+    for (size_t i = 0; i < first.timestamps_.size(); ++i)
+        first.timestamps_[i] = 1000 + i;
+    for (size_t i = 0; i < tail.timestamps_.size(); ++i) {
+        tail.timestamps_[i] = 1064 + i;
+        tail.row_ids_[i] += 64;
+    }
+    auto values = first.get_col<int64_t>(score);
+    const auto tail_values = tail.get_col<int64_t>(score);
+    values.insert(values.end(), tail_values.begin(), tail_values.end());
+    const auto first_valid = first.get_col_valid(score);
+    const auto tail_valid = tail.get_col_valid(score);
+    auto valid = [&](size_t row) {
+        return row < 64 ? first_valid[row] : tail_valid[row - 64];
+    };
+    for (int mode = 0; mode < 4; ++mode) {
+        SCOPED_TRACE(mode);  // raw, B-tree posting, B-tree single, SortedArray
+        config.set_mutable_scalar_index(mode != 0, mode == 2);
+        config.set_mutable_scalar_index_backend(
+            mode == 3 ? MutableScalarIndexBackend::SortedArray
+                      : MutableScalarIndexBackend::BTree,
+            32);
+        auto segment = CreateGrowingSegment(schema, empty_index_meta);
+        auto* growing = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(growing, nullptr);
+        for (const auto* data : {&first, &tail}) {
+            const auto n = data->timestamps_.size();
+            const auto begin = segment->PreInsert(n);
+            segment->Insert(begin,
+                            n,
+                            data->row_ids_.data(),
+                            data->timestamps_.data(),
+                            data->SharedRaw());
+        }
+        ASSERT_FALSE(growing->PinGrowingIndex(nullptr, pk));
+        EXPECT_EQ(static_cast<bool>(growing->PinGrowingIndex(nullptr, other)),
+                  mode == 1 || mode == 2);
+        for (Timestamp ts : {Timestamp{1030}, Timestamp{2000}}) {
+            const auto q = segment->get_active_count(ts);
+            ASSERT_EQ(q, ts == 1030 ? 31 : 77);
+            auto pin = growing->PinGrowingIndex(nullptr, score, q);
+            ASSERT_EQ(static_cast<bool>(pin), mode != 0);
+            if (pin) {
+                EXPECT_EQ(pin.CoveredRowEnd(), 77);
+                EXPECT_EQ(pin.Reader().Count(), mode == 3 ? q : 77);
+            }
+            for (auto op : {proto::plan::LessThan, proto::plan::NotEqual}) {
+                const int64_t threshold = 50;
+                auto* unary = test::GenUnaryRangeExpr(op, threshold);
+                unary->set_allocated_column_info(
+                    test::GenColumnInfo(score.get(),
+                                        proto::schema::Int64,
+                                        false,
+                                        false,
+                                        proto::schema::None,
+                                        true));
+                auto expr_proto = test::GenExpr();
+                expr_proto->set_allocated_unary_range_expr(unary);
+                auto plan = std::make_shared<plan::FilterBitsNode>(
+                    DEFAULT_PLANNODE_ID,
+                    query::ProtoParser(schema).ParseExprs(*expr_proto));
+                const auto result =
+                    query::ExecuteQueryExpr(plan, growing, q, ts);
+                ASSERT_EQ(result.size(), q);
+                for (int64_t row = 0; row < q; ++row)
+                    EXPECT_EQ(result[row],
+                              valid(row) && (op == proto::plan::LessThan
+                                                 ? values[row] < 50
+                                                 : values[row] != 50));
+                exec::OffsetVector offsets{0,
+                                           static_cast<int32_t>(q / 2),
+                                           static_cast<int32_t>(q - 1)};
+                auto gathered =
+                    test::gen_filter_res(plan.get(), growing, q, ts, &offsets);
+                BitsetTypeView bits(gathered->GetRawData(), gathered->size());
+                BitsetTypeView validity(gathered->GetValidRawData(),
+                                        gathered->size());
+                ASSERT_EQ(bits.size(), offsets.size());
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    EXPECT_EQ(validity[i], valid(offsets[i]));
+                    EXPECT_EQ(bits[i] && validity[i], result[offsets[i]]);
+                }
+            }
+        }
+        // Reopen backfills a private owner before registering the new field.
+        if (mode == 3) {
+            auto expanded = std::make_shared<Schema>(*schema);
+            auto added =
+                expanded->AddDebugField("added", DataType::INT64, true);
+            expanded->set_schema_version(schema->get_schema_version() + 1);
+            growing->Reopen(expanded);
+            auto added_pin = growing->PinGrowingIndex(nullptr, added, 31);
+            ASSERT_TRUE(added_pin);
+            EXPECT_EQ(added_pin.CoveredRowEnd(), 77);
+            EXPECT_EQ(added_pin.Reader().Count(), 31);
+            const auto* nulls =
+                dynamic_cast<const index::INullReader*>(&added_pin.Reader());
+            ASSERT_NE(nulls, nullptr);
+            EXPECT_EQ(nulls->IsNull().count(), 31);
+        }
+    }
+}
+
+TEST(GrowingScalarIntegration, SortedArrayLeavesMmapOnRawPath) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    config.set_mutable_scalar_index(true);
+    config.set_mutable_scalar_index_backend(
+        MutableScalarIndexBackend::SortedArray, 32);
+    Schema schema;
+    auto pk = schema.AddDebugField("pk", DataType::INT64);
+    auto score = schema.AddDebugField("score", DataType::INT64);
+    schema.set_primary_field_id(pk);
+    auto manager = storage::MmapManager::GetInstance().GetMmapChunkManager();
+    auto descriptor = manager->Register();
+    ConcurrentVector<int64_t> raw(16, descriptor);
+    GrowingIndexSet indexes;
+    EXPECT_FALSE(indexes.StageAppender(
+        schema, score, empty_index_meta, config, 0, &raw));
+    EXPECT_THROW(MakeGrowingScalarSource(&raw), SegcoreError);
+    manager->UnRegister(descriptor);
 }

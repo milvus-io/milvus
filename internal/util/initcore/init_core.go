@@ -919,8 +919,40 @@ func SetupCoreConfigChangelCallback() {
 }
 
 func InitInterminIndexConfig(params *paramtable.ComponentParam) error {
+	mutableEnabled := params.QueryNodeCfg.MutableScalarIndexEnabled.GetAsBool()
+	mutableFormat := params.QueryNodeCfg.MutableScalarIndexFormat.GetValue()
+	if mutableFormat != "posting" && mutableFormat != "single" {
+		return merr.WrapErrParameterInvalid("posting or single", mutableFormat,
+			"queryNode.segcore.mutableScalarIndex.format")
+	}
+	mutableBackend := params.QueryNodeCfg.MutableScalarIndexBackend.GetValue()
+	var backend C.int32_t
+	switch mutableBackend {
+	case "btree":
+		backend = C.CMutableScalarBTree
+	case "sorted_array":
+		backend = C.CMutableScalarSortedArray
+	default:
+		return merr.WrapErrParameterInvalid("btree or sorted_array", mutableBackend,
+			"queryNode.segcore.mutableScalarIndex.backend")
+	}
+	rebuildValue := params.QueryNodeCfg.MutableScalarIndexSortedArrayRebuildRows.GetValue()
+	rebuildRows, err := strconv.ParseUint(rebuildValue, 10, 32)
+	if err != nil || rebuildRows == 0 {
+		return merr.WrapErrParameterInvalid("integer in [1, 4294967295]", rebuildValue,
+			"queryNode.segcore.mutableScalarIndex.sortedArrayRebuildRows")
+	}
+	status := C.SegcoreSetMutableScalarIndexBackend(backend, C.int64_t(rebuildRows))
+	if err := HandleCStatus(&status, "SegcoreSetMutableScalarIndexBackend failed"); err != nil {
+		return err
+	}
+	C.SegcoreSetMutableScalarIndex(C.bool(mutableEnabled), C.bool(mutableFormat == "single"))
+	mlog.Info(context.TODO(), "growing mutable scalar index configuration",
+		mlog.Bool("enabled", mutableEnabled), mlog.String("backend", mutableBackend),
+		mlog.String("format", mutableFormat), mlog.Uint64("sorted_array_rebuild_rows", rebuildRows))
+
 	targetVersion := C.int64_t(params.QueryNodeCfg.InterimIndexTargetIndexVersion.GetAsInt64())
-	status := C.SegcoreSetInterimIndexTargetVersion(targetVersion)
+	status = C.SegcoreSetInterimIndexTargetVersion(targetVersion)
 	if err := HandleCStatus(&status, "SegcoreSetInterimIndexTargetVersion failed"); err != nil {
 		return err
 	}

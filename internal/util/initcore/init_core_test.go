@@ -37,6 +37,48 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestInitMutableScalarIndexConfig(t *testing.T) {
+	t.Setenv("LOCAL_STORAGE_SIZE", "1")
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+	cfg := &params.QueryNodeCfg
+	t.Cleanup(func() {
+		params.Reset(cfg.MutableScalarIndexBackend.Key)
+		params.Reset(cfg.MutableScalarIndexSortedArrayRebuildRows.Key)
+		params.Reset(cfg.MutableScalarIndexFormat.Key)
+		require.NoError(t, InitInterminIndexConfig(params))
+	})
+	require.Equal(t, "btree", cfg.MutableScalarIndexBackend.GetValue())
+	require.Equal(t, "10000", cfg.MutableScalarIndexSortedArrayRebuildRows.GetValue())
+	for _, tc := range []struct {
+		backend, rows, format string
+		wantErr               bool
+	}{
+		{"btree", "10000", "posting", false},
+		{"btree", "10000", "single", false},
+		{"sorted_array", "32", "posting", false},
+		{"sorted_array", "4294967295", "single", false},
+		{"invalid", "32", "posting", true},
+		{"sorted_array", "0", "posting", true},
+		{"sorted_array", "-1", "posting", true},
+		{"sorted_array", "1.5", "posting", true},
+		{"sorted_array", "4294967296", "posting", true},
+		{"sorted_array", "32", "invalid", true},
+	} {
+		t.Run(tc.backend+"/"+tc.rows+"/"+tc.format, func(t *testing.T) {
+			require.NoError(t, params.Save(cfg.MutableScalarIndexBackend.Key, tc.backend))
+			require.NoError(t, params.Save(cfg.MutableScalarIndexSortedArrayRebuildRows.Key, tc.rows))
+			require.NoError(t, params.Save(cfg.MutableScalarIndexFormat.Key, tc.format))
+			err := InitInterminIndexConfig(params)
+			if tc.wantErr {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestInitSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &paramtable.ComponentParam{}
 	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
