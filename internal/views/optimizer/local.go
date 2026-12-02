@@ -22,7 +22,8 @@ type LocalOptimization struct {
 	SegmentSelection *viewpb.SegmentSelection
 }
 
-// LocalOptimizer plans node-local execution during Phase 2.
+// LocalOptimizer plans node-local execution during Phase 2. Search payloads can
+// share slices and submessages with the RPC. Replace a field before modifying its contents.
 type LocalOptimizer interface {
 	OptimizeSearch(ctx context.Context, req *internalpb.SearchRequest, scope LocalSegmentScope) (LocalOptimization, error)
 	OptimizeRetrieve(ctx context.Context, req *internalpb.RetrieveRequest, scope LocalSegmentScope) (LocalOptimization, error)

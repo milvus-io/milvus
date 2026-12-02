@@ -28,7 +28,10 @@ func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
 		return &viewquery.OpenedReadScope{Release: func() { releases++ }}, nil
 	}).Build()
 	defer pin.UnPatch()
+	vectors, plan := []byte{1, 2, 3}, []byte{4, 5, 6}
 	searchOpt := mockey.Mock(mockey.GetMethod(opt, "OptimizeSearch")).To(func(ctx context.Context, req *internalpb.SearchRequest, _ optimizer.LocalSegmentScope) (optimizer.LocalOptimization, error) {
+		require.Same(t, &vectors[0], &req.PlaceholderGroup[0])
+		require.Same(t, &plan[0], &req.SerializedExprPlan[0])
 		req.Topk = 33
 		return optimizer.LocalOptimization{}, marker
 	}).Build()
@@ -38,7 +41,7 @@ func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
 		return optimizer.LocalOptimization{}, marker
 	}).Build()
 	defer queryOpt.UnPatch()
-	search := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{Topk: 4}}
+	search := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{Topk: 4, PlaceholderGroup: vectors, SerializedExprPlan: plan}}
 	copy := proto.CloneOf(search)
 	_, err := server.SearchOnView(t.Context(), search)
 	require.Same(t, marker, err)
