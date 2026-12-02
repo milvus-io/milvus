@@ -41,8 +41,8 @@ type Server struct {
 	managerService service.ManagerService
 
 	// basic component instances.
-	walManager       walmanager.Manager
-	segmentScheduler *sqscheduler.SQScheduler
+	walManager  walmanager.Manager
+	sqScheduler *sqscheduler.SQScheduler
 }
 
 // Init initializes the streamingnode server.
@@ -72,8 +72,8 @@ func (s *Server) init() {
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")
-	if s.segmentScheduler != nil {
-		s.segmentScheduler.Close()
+	if s.sqScheduler != nil {
+		s.sqScheduler.Close()
 	}
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
@@ -109,7 +109,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
-	s.segmentScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSegmentScheduler)
-	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.segmentScheduler))
+	s.sqScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSQScheduler)
+	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.sqScheduler))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

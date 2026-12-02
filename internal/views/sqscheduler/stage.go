@@ -11,11 +11,10 @@ import (
 
 // submitWork enqueues an already executable batch. The release callback owns
 // the stage inputs through physical completion (including cancellation).
-func submitWork[T any](ctx context.Context, s *SQScheduler, h *SQHandle, op string, count int, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
-	r := newSQRequest(ctx, op, count)
+func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
 	r.gpu, r.continuation, r.release = gpu, continuation, release
-	r.bind = func([]*sqRequest) physicalStage { return physicalStage{visit: visit} }
-	stages, err := s.submitBatch(h, []*sqRequest{r})
+	r.bind = func([]*stageRequest) physicalStage { return physicalStage{visit: visit} }
+	stages, err := s.submitBatch(h, []*stageRequest{r})
 	if err != nil {
 		if release != nil {
 			release()
@@ -41,7 +40,7 @@ func finishAfterVisits(count int, visit func(context.Context, int) error, finish
 	}
 }
 
-type stageTiming struct{ exit, start, end time.Time }
+type taskTiming struct{ exit, start, end time.Time }
 
 func interval(start, end, from, to time.Time) time.Duration {
 	if start.IsZero() {
@@ -58,7 +57,7 @@ func interval(start, end, from, to time.Time) time.Duration {
 
 // A joined stage may already have been dispatched. Attribute only the portion
 // a logical subscriber actually waited for.
-func (r *sqRequest) observedSince(from, to time.Time) (out SQObservation) {
+func (r *stageRequest) observedSince(from, to time.Time) (out SQObservation) {
 	for _, item := range r.entries {
 		out.QueueDuration += interval(r.enqueued, item.timing.exit, from, to)
 		out.ExecutionDuration += interval(item.timing.start, item.timing.end, from, to)
@@ -69,13 +68,13 @@ func (r *sqRequest) observedSince(from, to time.Time) (out SQObservation) {
 type subscription struct {
 	handle *SQHandle
 	from   time.Time
-	stage  *sqRequest
+	stage  *stageRequest
 	stop   func() bool
 }
 
 // A subscriber can finish independently while native work retains its inputs.
-func (s *SQScheduler) subscribeLocked(h *SQHandle, r *sqRequest, from time.Time) *sqRequest {
-	f := &sqRequest{done: make(chan struct{})}
+func (s *SQScheduler) subscribeLocked(h *SQHandle, r *stageRequest, from time.Time) *stageRequest {
+	f := &stageRequest{done: make(chan struct{})}
 	sub := &subscription{handle: h, from: from, stage: f}
 	select {
 	case <-r.done:
@@ -110,13 +109,13 @@ func (s *SQScheduler) subscribeLocked(h *SQHandle, r *sqRequest, from time.Time)
 	return f
 }
 
-func (s *SQScheduler) publishAll(r *sqRequest, err error) {
+func (s *SQScheduler) publishAll(r *stageRequest, err error) {
 	for sub := range r.subscribers {
 		s.publish(r, sub, err)
 	}
 }
 
-func (s *SQScheduler) publish(r *sqRequest, sub *subscription, err error) {
+func (s *SQScheduler) publish(r *stageRequest, sub *subscription, err error) {
 	delete(r.subscribers, sub)
 	if sub.stop != nil {
 		sub.stop()

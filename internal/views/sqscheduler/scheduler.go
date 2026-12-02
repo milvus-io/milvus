@@ -2,36 +2,42 @@ package sqscheduler
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// SQScheduler is shared by Search and Query on one QueryNode or StreamingNode. Queue
-// entries are logical segment reads; a slot runs one physical segment.
+// SQScheduler dispatches ready Search and Query tasks on one worker. Scans,
+// reductions and other stages share its execution slots.
 type SQScheduler struct {
-	mu       sync.Mutex
-	changed  *sync.Cond
-	queue    pendingQueue
-	requests map[*sqRequest]struct{}
-	handles  map[*SQHandle]struct{}
-	pool     segmentExecutionPool
-	canceled chan *sqRequest
-	stop     chan struct{}
-	closed   bool
-	wg       sync.WaitGroup
-	serverID int64
-	metrics  *metrics.SegmentSchedulerMetrics
+	mu            sync.Mutex
+	changed       *sync.Cond
+	resizeWatcher config.EventHandler
+	sequence      uint64 // admission order under mu
+	queue         pendingQueue
+	requests      map[*stageRequest]struct{}
+	handles       map[*SQHandle]struct{}
+	slots         executionSlots
+	canceled      chan *stageRequest
+	stop          chan struct{}
+	closed        bool
+	wg            sync.WaitGroup
+	serverID      int64
+	metrics       *metrics.SQSchedulerMetrics
 }
 
-type sqRequest struct {
+// A stageRequest tracks one submitted stage or one subscriber awaiting its result.
+type stageRequest struct {
+	queuePosition
 	ctx               context.Context
-	entries           []*SegmentSQTask // sorted by segment ID
+	entries           []*stageTask // in stage input order
 	pending           int
 	continuation      bool
 	maxWait           time.Duration
@@ -40,7 +46,7 @@ type sqRequest struct {
 	done              chan struct{}
 	err               error
 	search            *scheduledSearch
-	bind              func([]*sqRequest) physicalStage
+	bind              func([]*stageRequest) physicalStage
 	observation       SQObservation
 	release           func()
 	subscribers       map[*subscription]struct{}
@@ -51,8 +57,8 @@ type sqRequest struct {
 	op  string
 }
 
-// bind is called while freezing a batch. It only binds ready inputs and
-// resource references. Preparation and segment execution run outside the scheduler lock.
+// A physicalStage binds the inputs and references of a frozen batch. Its optional
+// preparation and indexed task visits run outside the scheduler lock.
 type physicalStage struct {
 	// Optional one-time preparation for a newly merged physical batch.
 	prepare func(context.Context) error
@@ -61,28 +67,37 @@ type physicalStage struct {
 }
 
 type executionGroup struct {
+	rank    uint64 // frozen priority of this physical batch
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	members []*sqRequest
+	members []*stageRequest
 	physicalStage
 	active int
 }
 
-func NewSQScheduler(serverID int64, observers *metrics.SegmentSchedulerMetrics) *SQScheduler {
-	return newSQScheduler(serverID, &fifoPendingQueue{}, observers)
+func NewSQScheduler(serverID int64, observers *metrics.SQSchedulerMetrics) *SQScheduler {
+	return newSQScheduler(serverID, newHandlePendingQueue(), observers)
 }
 
-func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SegmentSchedulerMetrics) *SQScheduler {
+func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSchedulerMetrics) *SQScheduler {
 	s := &SQScheduler{
 		queue:    queue,
-		requests: make(map[*sqRequest]struct{}),
+		requests: make(map[*stageRequest]struct{}),
 		handles:  make(map[*SQHandle]struct{}),
-		canceled: make(chan *sqRequest),
+		canceled: make(chan *stageRequest),
 		stop:     make(chan struct{}),
 		serverID: serverID,
 		metrics:  observers,
 	}
 	s.changed = sync.NewCond(&s.mu)
+	s.resizeWatcher = config.NewHandler(fmt.Sprintf("sqscheduler.resize.%p", s), func(_ *config.Event) {
+		s.mu.Lock()
+		s.changed.Signal()
+		s.mu.Unlock()
+	})
+	pt := paramtable.Get()
+	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
+	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -113,8 +128,8 @@ func (s *SQScheduler) cancelLoop() {
 	}
 }
 
-// All state transitions below except native execution happen with mu held.
-func (s *SQScheduler) checkExpired(r *sqRequest, now time.Time) {
+// checkExpired runs under the scheduler lock.
+func (s *SQScheduler) checkExpired(r *stageRequest, now time.Time) {
 	if r.err != nil {
 		return
 	}
@@ -151,9 +166,9 @@ func queueDeadline(ctx context.Context, now time.Time) time.Time {
 	return now.Add(limit)
 }
 
-// submitBatch admits all requests under one lock. Each request keeps its own
-// entries and physical batch membership, but shares the admission timestamp.
-func (s *SQScheduler) submitBatch(h *SQHandle, requests []*sqRequest) ([]*sqRequest, error) {
+// submitBatch atomically admits stages with one enqueue timestamp. Each stage
+// keeps its own tasks and can join a separate physical batch.
+func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*stageRequest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -178,9 +193,19 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*sqRequest) ([]*sqRequ
 	}
 	stages := requests
 	if h != nil {
-		stages = make([]*sqRequest, len(requests))
+		stages = make([]*stageRequest, len(requests))
 	}
 	for i, r := range requests {
+		s.sequence++
+		r.sequence = s.sequence
+		if h != nil {
+			if h.rank == 0 {
+				h.rank = r.sequence
+			}
+			r.rank = h.rank
+		} else if r.rank == 0 {
+			r.rank = r.sequence
+		}
 		r.enqueued, r.expires = now, deadline
 		s.enqueueLocked(r)
 		if h != nil {
@@ -192,9 +217,9 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*sqRequest) ([]*sqRequ
 	return stages, nil
 }
 
-func (s *SQScheduler) enqueueLocked(r *sqRequest) {
+func (s *SQScheduler) enqueueLocked(r *stageRequest) {
 	r.done = make(chan struct{})
-	s.queue.push(r.entries)
+	s.queue.push(r)
 	r.pending = len(r.entries)
 	s.requests[r] = struct{}{}
 	notify := func() {
@@ -213,7 +238,7 @@ func (s *SQScheduler) enqueueLocked(r *sqRequest) {
 	}
 }
 
-func (s *SQScheduler) removePending(r *sqRequest, outcome string) {
+func (s *SQScheduler) removePending(r *stageRequest, outcome string) {
 	count := 0
 	for _, task := range r.entries {
 		if s.queue.remove(task) {
@@ -226,7 +251,7 @@ func (s *SQScheduler) removePending(r *sqRequest, outcome string) {
 	s.observeDepth()
 }
 
-func (s *SQScheduler) finish(r *sqRequest) {
+func (s *SQScheduler) finish(r *stageRequest) {
 	if _, ok := s.requests[r]; ok {
 		delete(s.requests, r)
 		r.stopCancel()
@@ -242,7 +267,7 @@ func (s *SQScheduler) finish(r *sqRequest) {
 	}
 }
 
-func (s *SQScheduler) abort(r *sqRequest, err error) {
+func (s *SQScheduler) abort(r *stageRequest, err error) {
 	if _, ok := s.requests[r]; !ok || r.err != nil {
 		return
 	}
@@ -285,8 +310,11 @@ func (s *SQScheduler) dispatchLoop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for !s.closed {
-		head := s.queue.peek()
-		if head == nil || !s.pool.available(head.request.gpu) {
+		var head *stageTask
+		if s.slots.available(false) {
+			head = s.queue.peek(s.slots.gpuAvailable())
+		}
+		if head == nil {
 			s.changed.Wait()
 			continue
 		}
@@ -312,17 +340,17 @@ func (s *SQScheduler) dispatchLoop() {
 			continue
 		}
 		g.active++
-		s.pool.acquire(r.gpu)
+		s.slots.acquire(r.gpu)
 		s.observeActive()
 		s.wg.Add(1)
-		go s.executeSegment(g, head, g.prepare)
+		go s.executeTask(g, head, g.prepare)
 	}
 }
 
-func (s *SQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup {
+func (s *SQScheduler) freeze(head *stageTask, now time.Time) *executionGroup {
 	r := head.request
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
-	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*sqRequest{r}}
+	g := &executionGroup{ctx: ctx, cancel: cancel, members: []*stageRequest{r}}
 	if r.search != nil && r.search.compat != nil {
 		cfg := &paramtable.Get().QueryNodeCfg
 		nq := r.search.req.GetReq().GetNq()
@@ -338,14 +366,22 @@ func (s *SQScheduler) freeze(head *SegmentSQTask, now time.Time) *executionGroup
 			minNQ = min(minNQ, next.search.req.GetReq().GetNq())
 		}
 	}
+	g.rank = r.rank
 	for _, member := range g.members {
+		g.rank = min(g.rank, member.rank)
 		member.group = g
 	}
 	g.physicalStage = r.bind(g.members)
+	for _, member := range g.members {
+		if member.rank != g.rank || g.prepare != nil {
+			member.rank = g.rank
+			s.queue.refresh(member)
+		}
+	}
 	return g
 }
 
-func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask, prepare func(context.Context) error) {
+func (s *SQScheduler) executeTask(g *executionGroup, task *stageTask, prepare func(context.Context) error) {
 	defer s.wg.Done()
 	s.mu.Lock()
 	start := time.Now()
@@ -359,6 +395,9 @@ func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask, pre
 		if err == nil {
 			s.mu.Lock()
 			g.prepare = nil
+			for _, member := range g.members {
+				s.queue.refresh(member)
+			}
 			s.changed.Broadcast()
 			s.mu.Unlock()
 		}
@@ -386,7 +425,7 @@ func (s *SQScheduler) executeSegment(g *executionGroup, task *SegmentSQTask, pre
 		}
 	}
 	s.observeExecution(task.request.op, start)
-	s.pool.release(task.request.gpu)
+	s.slots.release(task.request.gpu)
 	s.observeActive()
 	if g.active == 0 {
 		pending := false
@@ -421,6 +460,10 @@ func (s *SQScheduler) completeGroup(g *executionGroup) {
 }
 
 func (s *SQScheduler) Close() {
+	// Unregister outside the scheduler lock: a config callback can be acquiring it.
+	pt := paramtable.Get()
+	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
+	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	s.mu.Lock()
 	var handles []*SQHandle
 	if !s.closed {

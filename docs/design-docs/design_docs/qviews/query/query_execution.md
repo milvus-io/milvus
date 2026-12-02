@@ -515,7 +515,7 @@ In production, SN and QN provide their own pinned segment handles to a shared
 Framework. The RPC goroutine coordinates ready stages through one SQHandle.
 Each worker runs a node-local SQScheduler for segment execution and local
 reduction. See the [SQScheduler design](sq_scheduler.md) for the stage APIs,
-admission limits, FIFO dispatch, batching and cancellation contracts.
+admission limits, handle-ordered dispatch, batching and cancellation contracts.
 
 ## 10. Release and Failure Cleanup
 

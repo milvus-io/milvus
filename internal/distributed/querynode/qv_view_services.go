@@ -30,7 +30,7 @@ func (s *Server) registerQueryViewServers() {
 	})
 	var scheduler *sqscheduler.SQScheduler
 	if node != nil {
-		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSegmentScheduler)
+		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSQScheduler)
 		node.SetQueryViewServices(handler, scheduler)
 	}
 	registerQueryViewSyncHandler(s.grpcServer, handler)

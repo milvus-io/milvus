@@ -14,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -24,7 +25,14 @@ func temporaryConfig(t *testing.T, item *paramtable.ParamItem, value string) {
 	t.Cleanup(func() { item.SwapTempValue(old) })
 }
 
-func launchRead(s *SQScheduler, r *sqRequest) <-chan error {
+func setExecutionSlots(t *testing.T, slots string) {
+	t.Helper()
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.CGOPoolSizeRatio, "1")
+	temporaryConfig(t, &cfg.MaxReadConcurrency, slots)
+}
+
+func launchRead(s *SQScheduler, r *stageRequest) <-chan error {
 	result := make(chan error, 1)
 	go func() { result <- s.enqueue(r) }()
 	return result
@@ -47,9 +55,9 @@ func awaitDepth(t *testing.T, s *SQScheduler, depth int) {
 	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.queue.len() == depth }, 5*time.Second, time.Millisecond)
 }
 
-func blockingRead(ctx context.Context, op string, n int, entered chan<- int, release <-chan struct{}) *sqRequest {
-	r := newSQRequest(ctx, op, n)
-	r.bind = func([]*sqRequest) physicalStage {
+func blockingRead(ctx context.Context, op string, n int, entered chan<- int, release <-chan struct{}) *stageRequest {
+	r := newStageRequest(ctx, op, n)
+	r.bind = func([]*stageRequest) physicalStage {
 		return physicalStage{visit: func(ctx context.Context, i int) error {
 			entered <- i
 			select {
@@ -64,11 +72,68 @@ func blockingRead(ctx context.Context, op string, n int, entered chan<- int, rel
 	return r
 }
 
-func TestSegmentSQSharedPoolAndFIFO(t *testing.T) {
+func TestSQSchedulerExecutionCapacity(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "2")
+	temporaryConfig(t, &cfg.MaxReadConcurrency, "3")
+	for _, tc := range []struct {
+		ratio string
+		slots int
+	}{{"2", 6}, {"1.25", 4}, {"0", 1}} {
+		t.Run(tc.ratio, func(t *testing.T) {
+			temporaryConfig(t, &cfg.CGOPoolSizeRatio, tc.ratio)
+			pool := executionSlots{active: tc.slots - 1}
+			require.True(t, pool.available(false))
+			pool.acquire(false)
+			require.False(t, pool.available(false))
+		})
+	}
+}
+
+func TestSQSchedulerResizeWhileRunning(t *testing.T) {
+	pt := paramtable.Get()
+	key := pt.QueryNodeCfg.CGOPoolSizeRatio.Key
+	readKey := pt.QueryNodeCfg.MaxReadConcurrency.Key
+	require.NoError(t, pt.Save(readKey, "0.0001"))
+	require.NoError(t, pt.Save(key, "1"))
+	t.Cleanup(func() {
+		require.NoError(t, pt.Reset(key))
+		require.NoError(t, pt.Reset(readKey))
+	})
+	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	// Two roles in a standalone process can be created before either has a node ID.
+	other := NewSQScheduler(0, metrics.StreamingNodeSQScheduler)
+	other.Close()
+
+	release := make(chan struct{}, 4)
+	started := make(chan int, 4)
+	work := launchRead(s, blockingRead(t.Context(), "query", 4, started, release))
+	require.Equal(t, 0, receive(t, started))
+	awaitDepth(t, s, 3)
+	ratio := strconv.FormatFloat(2.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
+	require.NoError(t, pt.Save(readKey, ratio))
+	require.Equal(t, 1, receive(t, started)) // No completion or new submission to wake dispatch.
+
+	require.NoError(t, pt.Save(key, "0.0001"))
+	release <- struct{}{}
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.slots.active == 1 && s.queue.len() == 2
+	}, time.Second, time.Millisecond)
+	for _, next := range []int{2, 3} {
+		release <- struct{}{}
+		require.Equal(t, next, receive(t, started))
+	}
+	release <- struct{}{}
+	require.NoError(t, receive(t, work))
+}
+
+func TestSQSchedulerSharedPoolAndFIFO(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg
+	setExecutionSlots(t, "2")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "10")
-	s := NewSQScheduler(701, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(701, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	release := make(chan struct{})
 	wideStarted, smallStarted := make(chan int, 6), make(chan int, 1)
@@ -93,11 +158,11 @@ func TestSegmentSQSharedPoolAndFIFO(t *testing.T) {
 	require.NoError(t, receive(t, small))
 }
 
-func TestSegmentSQQueueExitsWhilePoolIsFull(t *testing.T) {
+func TestSQSchedulerQueueExitsWhilePoolIsFull(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
+	setExecutionSlots(t, "1")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "1")
-	s := NewSQScheduler(702, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(702, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	release := make(chan struct{})
 	started := make(chan int, 4)
@@ -123,42 +188,42 @@ func TestSegmentSQQueueExitsWhilePoolIsFull(t *testing.T) {
 	require.ErrorIs(t, s.enqueue(blockingRead(expiring, "query", 2, started, release)), context.DeadlineExceeded)
 	s.Close()
 	require.True(t, viewerror.AsViewError(receive(t, blocker)).IsOnShutdown())
-	require.True(t, viewerror.AsViewError(s.enqueue(newSQRequest(t.Context(), "query", 1))).IsOnShutdown())
+	require.True(t, viewerror.AsViewError(s.enqueue(newStageRequest(t.Context(), "query", 1))).IsOnShutdown())
 }
 
-func TestSegmentSQPartialExpiryAndFirstCause(t *testing.T) {
+func TestSQSchedulerPartialExpiryAndFirstCause(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
+	setExecutionSlots(t, "1")
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
 	temporaryConfig(t, &cfg.MaxQueueWait, "50ms")
-	s := NewSQScheduler(703, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(703, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	started := make(chan int, 2)
 	r := launchRead(s, blockingRead(t.Context(), "search", 2, started, make(chan struct{})))
 	receive(t, started)
 	require.ErrorIs(t, receive(t, r), merr.ErrServiceTooManyRequests)
 	cause := viewerror.NewViewInvalidated("replaced pinned view")
-	r2 := newSQRequest(t.Context(), "query", 3)
-	r2.bind = func([]*sqRequest) physicalStage {
+	r2 := newStageRequest(t.Context(), "query", 3)
+	r2.bind = func([]*stageRequest) physicalStage {
 		return physicalStage{visit: func(context.Context, int) error { return cause }}
 	}
 	require.Same(t, cause, s.enqueue(r2))
 }
 
-func TestSegmentSQBatchPreparation(t *testing.T) {
-	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "2")
+func TestSQSchedulerBatchPreparation(t *testing.T) {
+	setExecutionSlots(t, "2")
 	for _, fail := range []bool{false, true} {
 		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
-			s := NewSQScheduler(718, metrics.QueryNodeSegmentScheduler)
+			s := NewSQScheduler(718, metrics.QueryNodeSQScheduler)
 			defer s.Close()
 			started := make(chan struct{})
 			ready := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(ready) })
 			defer unblock()
 			scans := make(chan int, 3)
-			r := newSQRequest(t.Context(), "search", 3)
+			r := newStageRequest(t.Context(), "search", 3)
 			cause := viewerror.NewViewInvalidated("prepare failed")
-			r.bind = func([]*sqRequest) physicalStage {
+			r.bind = func([]*stageRequest) physicalStage {
 				return physicalStage{
 					prepare: func(context.Context) error {
 						close(started)
@@ -174,8 +239,8 @@ func TestSegmentSQBatchPreparation(t *testing.T) {
 			done := launchRead(s, r)
 			receive(t, started)
 			// The other pool slot can execute unrelated ready work during preparation.
-			independent := newSQRequest(t.Context(), "query", 1)
-			independent.bind = func([]*sqRequest) physicalStage {
+			independent := newStageRequest(t.Context(), "query", 1)
+			independent.bind = func([]*stageRequest) physicalStage {
 				return physicalStage{visit: func(context.Context, int) error { return nil }}
 			}
 			require.NoError(t, receive(t, launchRead(s, independent)))
@@ -192,7 +257,7 @@ func TestSegmentSQBatchPreparation(t *testing.T) {
 	}
 }
 
-func TestSegmentSQBudgetAndGpuSlots(t *testing.T) {
+func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0.5")
 	temporaryConfig(t, &cfg.MaxQueueWait, "0s")
@@ -202,8 +267,8 @@ func TestSegmentSQBudgetAndGpuSlots(t *testing.T) {
 	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(ctx, now))
 	require.True(t, queueDeadline(context.Background(), now).IsZero())
 	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "2")
-	var pool segmentExecutionPool
+	setExecutionSlots(t, "2")
+	var pool executionSlots
 	pool.acquire(true)
 	require.False(t, pool.available(true))
 	require.True(t, pool.available(false))
@@ -211,78 +276,86 @@ func TestSegmentSQBudgetAndGpuSlots(t *testing.T) {
 	require.True(t, pool.available(true))
 }
 
-func TestSegmentSQContinuationUsesSharedFIFO(t *testing.T) {
-	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "1")
-	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "1")
-	s := NewSQScheduler(704, metrics.QueryNodeSegmentScheduler)
+func TestSQSchedulerHandleDispatch(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(704, metrics.QueryNodeSQScheduler)
 	defer s.Close()
-	scanned := make(chan struct{})
-	nextStage := make(chan struct{})
-	r := newSQRequest(t.Context(), "query", 1)
-	post := make(chan int, 2)
-	r.bind = func([]*sqRequest) physicalStage {
-		return physicalStage{visit: func(context.Context, int) error { return nil }}
+	begin := func() *SQHandle {
+		h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+		require.NoError(t, err)
+		return h.Payload
 	}
-	a := make(chan error, 1)
-	go func() {
-		err := s.enqueue(r)
-		close(scanned)
-		<-nextStage
-		if err == nil {
-			_, err = await(submitWork(r.ctx, s, nil, "fetch_fields", 2, true, false, func(ctx context.Context, i int) error { post <- i; return nil }, emptyValue, nil))
-		}
-		a <- err
-	}()
-	receive(t, scanned)
+	b, a := begin(), begin()
+	defer b.Close()
+	defer a.Close()
+	// A is the first handle to submit work, although B began first.
+	first := blockingRead(a.ctx, "search", 1, make(chan int, 1), closedGate())
+	second := blockingRead(a.ctx, "search", 1, make(chan int, 1), closedGate())
+	_, err := s.submitBatch(a, []*stageRequest{first, second})
+	require.NoError(t, err)
+	receive(t, second.done)
+	require.Equal(t, first.rank, second.rank)
+
 	started := make(chan int, 2)
 	release := make(chan struct{})
-	b := launchRead(s, blockingRead(t.Context(), "search", 2, started, release))
-	receive(t, started)
-	close(nextStage)
-	awaitDepth(t, s, 3)
-	close(release)
-	require.NoError(t, receive(t, b))
-	require.NoError(t, receive(t, a))
-	require.Equal(t, 0, receive(t, post))
-	require.Equal(t, 1, receive(t, post))
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	wide := blockingRead(b.ctx, "query", 2, started, release)
+	_, err = s.submitBatch(b, []*stageRequest{wide})
+	require.NoError(t, err)
+	require.Equal(t, 0, receive(t, started)) // B uses a slot between A's stages.
+	require.Less(t, first.rank, wide.rank)
+	fetchStarted := make(chan int, 2)
+	fetch := blockingRead(a.ctx, "fetch_fields", 2, fetchStarted, closedGate())
+	fetch.continuation = true
+	_, err = s.submitBatch(a, []*stageRequest{fetch})
+	require.NoError(t, err)
+	require.Equal(t, first.rank, fetch.rank)
+	release <- struct{}{} // B0 finishes. Both A's fetch and B1 are ready.
+	require.Equal(t, 1, receive(t, started))
+	// B1 holds the only slot: both fetches must already have finished.
+	require.Len(t, fetchStarted, 2)
+	require.Equal(t, 0, <-fetchStarted)
+	require.Equal(t, 1, <-fetchStarted)
+	unblock()
+	receive(t, wide.done)
 }
 
-// Only the test policy changes the primary selection order. Capacity,
-// cleanup and physical execution still belong to the same scheduler.
-type newestFirstQueue struct{ fifoPendingQueue }
-
-func (q *newestFirstQueue) peek() *SegmentSQTask {
-	for e := q.order.Back(); e != nil; e = e.Prev() {
-		task := e.Value.(*SegmentSQTask)
-		if task.ready() {
-			return task
-		}
-	}
-	return nil
+func closedGate() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
 }
 
-func TestSegmentSQReplaceQueuePolicy(t *testing.T) {
-	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "1")
+// Substitute stage selection while retaining segment order inside each stage.
+type newestFirstQueue struct{ *handlePendingQueue }
+
+func (q *newestFirstQueue) push(r *stageRequest) {
+	r.rank = ^r.sequence
+	q.handlePendingQueue.push(r)
+}
+
+func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
+	setExecutionSlots(t, "1")
 	for _, test := range []struct {
 		name   string
 		policy pendingQueue
 		want   []string
 	}{
-		{"fifo", &fifoPendingQueue{}, []string{"A0", "A1", "A2", "B0"}},
-		{"newest first", &newestFirstQueue{}, []string{"B0", "A2", "A1", "A0"}},
+		{"handle FIFO", newHandlePendingQueue(), []string{"A0", "A1", "A2", "B0"}},
+		{"newest first", &newestFirstQueue{newHandlePendingQueue()}, []string{"B0", "A0", "A1", "A2"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s := newSQScheduler(0, test.policy, metrics.QueryNodeSegmentScheduler)
+			s := newSQScheduler(0, test.policy, metrics.QueryNodeSQScheduler)
 			defer s.Close()
 			started := make(chan int, 1)
 			release := make(chan struct{})
 			blocker := launchRead(s, blockingRead(t.Context(), "query", 1, started, release))
 			receive(t, started)
 			order := make(chan string, 4)
-			newRead := func(name string, n int) *sqRequest {
-				r := newSQRequest(t.Context(), "query", n)
-				r.bind = func([]*sqRequest) physicalStage {
+			newRead := func(name string, n int) *stageRequest {
+				r := newStageRequest(t.Context(), "query", n)
+				r.bind = func([]*stageRequest) physicalStage {
 					return physicalStage{visit: func(ctx context.Context, i int) error { order <- name + strconv.Itoa(i); return nil }}
 				}
 				return r
@@ -302,13 +375,13 @@ func TestSegmentSQReplaceQueuePolicy(t *testing.T) {
 	}
 }
 
-func TestSegmentSQReportsQueueAndExecutionSeparately(t *testing.T) {
+func TestSQSchedulerReportsQueueAndExecutionSeparately(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	metrics.RegisterQueryNode(registry)
-	s := NewSQScheduler(706, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(706, metrics.QueryNodeSQScheduler)
 	defer s.Close()
-	wait := metrics.QueryNodeSegmentScheduler.SegmentQueueWait.WithLabelValues("706", "search", "dispatched").(prometheus.Metric)
-	execution := metrics.QueryNodeSegmentScheduler.SegmentExecution.WithLabelValues("706", "search").(prometheus.Metric)
+	wait := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("706", "search", "dispatched").(prometheus.Metric)
+	execution := metrics.QueryNodeSQScheduler.TaskExecution.WithLabelValues("706", "search").(prometheus.Metric)
 	count := func(m prometheus.Metric) uint64 {
 		var point dto.Metric
 		require.NoError(t, m.Write(&point))
@@ -320,7 +393,7 @@ func TestSegmentSQReportsQueueAndExecutionSeparately(t *testing.T) {
 	require.NoError(t, s.enqueue(blockingRead(t.Context(), "search", 3, make(chan int, 3), release)))
 	require.Equal(t, beforeWait+3, count(wait))
 	require.Equal(t, beforeExecution+3, count(execution))
-	for _, gauge := range []*prometheus.GaugeVec{metrics.QueryNodeSegmentScheduler.PendingSegments, metrics.QueryNodeSegmentScheduler.ActiveSegments, metrics.QueryNodeSegmentScheduler.ResidentRequests} {
+	for _, gauge := range []*prometheus.GaugeVec{metrics.QueryNodeSQScheduler.PendingTasks, metrics.QueryNodeSQScheduler.ActiveSlots, metrics.QueryNodeSQScheduler.OpenHandles} {
 		var point dto.Metric
 		require.NoError(t, gauge.WithLabelValues("706").Write(&point))
 		require.Zero(t, point.GetGauge().GetValue())
@@ -331,8 +404,8 @@ func TestSegmentSQReportsQueueAndExecutionSeparately(t *testing.T) {
 }
 
 func TestStageObservationAndHandleClose(t *testing.T) {
-	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "1")
-	s := NewSQScheduler(710, metrics.QueryNodeSegmentScheduler)
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(710, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{Payload: SQMeta{Operation: "query"}})
 	require.NoError(t, err)
@@ -343,7 +416,7 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	gate := make(chan struct{})
 	blocker := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
 	receive(t, entered)
-	f, err := submitWork(h.ctx, s, nil, "fetch_fields", 3, true, false, func(context.Context, int) error { return nil }, emptyValue, nil)
+	f, err := submitWork(newStageRequest(h.ctx, "fetch_fields", 3), s, nil, true, false, func(context.Context, int) error { return nil }, emptyValue, nil)
 	require.NoError(t, err)
 	awaitDepth(t, s, 3)
 	h.Close()
@@ -354,7 +427,7 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	awaitDepth(t, s, 0)
 	close(gate)
 	require.NoError(t, receive(t, blocker))
-	finished, err := submitWork(t.Context(), s, nil, "query_reduce", 2, true, false, func(context.Context, int) error { return nil }, func() int { return 17 }, nil)
+	finished, err := submitWork(newStageRequest(t.Context(), "query_reduce", 2), s, nil, true, false, func(context.Context, int) error { return nil }, func() int { return 17 }, nil)
 	require.NoError(t, err)
 	out2, err := finished.Await()
 	require.NoError(t, err)
@@ -369,7 +442,7 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 }
 
 func TestSharedStageObservation(t *testing.T) {
-	s := NewSQScheduler(711, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(711, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	first, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	second, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
@@ -381,7 +454,7 @@ func TestSharedStageObservation(t *testing.T) {
 	calls := 0
 	submit := func() (*Future[int], error) {
 		calls++
-		return submitWork(t.Context(), s, nil, "search_reduce", 1, true, false, func(context.Context, int) error { close(start); <-finish; return nil }, func() int { return 42 }, nil)
+		return submitWork(newStageRequest(t.Context(), "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { close(start); <-finish; return nil }, func() int { return 42 }, nil)
 	}
 	a, err := stage.join(first.Payload, submit)
 	require.NoError(t, err)
@@ -412,8 +485,8 @@ func await[T any](f *Future[T], err error) (out SQOutput[T], _ error) {
 	return f.Await()
 }
 
-func (s *SQScheduler) enqueue(r *sqRequest) error {
-	if _, err := s.submitBatch(nil, []*sqRequest{r}); err != nil {
+func (s *SQScheduler) enqueue(r *stageRequest) error {
+	if _, err := s.submitBatch(nil, []*stageRequest{r}); err != nil {
 		return err
 	}
 	<-r.done
@@ -421,8 +494,8 @@ func (s *SQScheduler) enqueue(r *sqRequest) error {
 }
 
 func TestSQHandleSiblingFailureDuringSharedReduce(t *testing.T) {
-	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "2")
-	s := NewSQScheduler(719, metrics.QueryNodeSegmentScheduler)
+	setExecutionSlots(t, "2")
+	s := NewSQScheduler(719, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	h, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	other, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
@@ -434,7 +507,7 @@ func TestSQHandleSiblingFailureDuringSharedReduce(t *testing.T) {
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
 	start := func() (*Future[int], error) {
-		return submitWork(t.Context(), s, nil, "search_reduce", 1, true, false, func(context.Context, int) error { close(started); <-release; return nil }, func() int { return 17 }, nil)
+		return submitWork(newStageRequest(t.Context(), "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { close(started); <-release; return nil }, func() int { return 17 }, nil)
 	}
 	first, err := reduce.join(h.Payload, start)
 	require.NoError(t, err)
@@ -442,7 +515,7 @@ func TestSQHandleSiblingFailureDuringSharedReduce(t *testing.T) {
 	survivor, err := reduce.join(other.Payload, start)
 	require.NoError(t, err)
 	cause := viewerror.NewViewInvalidated("sibling read invalidated")
-	sibling, err := submitWork(h.Payload.ctx, s, h.Payload, "search", 1, false, false, func(context.Context, int) error { return cause }, emptyValue, nil)
+	sibling, err := submitWork(newStageRequest(h.Payload.ctx, "search", 1), s, h.Payload, false, false, func(context.Context, int) error { return cause }, emptyValue, nil)
 	require.NoError(t, err)
 	receive(t, first.Done())
 	_, err = first.Await()
@@ -465,8 +538,8 @@ func TestSQHandleSiblingFailureDuringSharedReduce(t *testing.T) {
 // A failed physical stage may still own an uninterruptible native call when a
 // second RPC joins it. Both subscribers must receive the actual worker error.
 func TestSharedStageFailureBeforeNativeDrain(t *testing.T) {
-	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxReadConcurrency, "2")
-	s := NewSQScheduler(720, metrics.QueryNodeSegmentScheduler)
+	setExecutionSlots(t, "2")
+	s := NewSQScheduler(720, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	first, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	second, _ := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
@@ -478,7 +551,7 @@ func TestSharedStageFailureBeforeNativeDrain(t *testing.T) {
 	cause := viewerror.NewViewInvalidated("scan failed")
 	var stage sharedStage[int]
 	start := func() (*Future[int], error) {
-		return submitWork(t.Context(), s, nil, "local_refine", 2, true, false, func(_ context.Context, i int) error {
+		return submitWork(newStageRequest(t.Context(), "local_refine", 2), s, nil, true, false, func(_ context.Context, i int) error {
 			if i == 0 {
 				close(entered)
 				<-release
@@ -501,19 +574,19 @@ func TestSharedStageFailureBeforeNativeDrain(t *testing.T) {
 }
 
 func TestSharedStageAdmissionSurvivesLeaderCancellation(t *testing.T) {
-	s := NewSQScheduler(708, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(708, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	first, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	require.NoError(t, err)
 	second, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	require.NoError(t, err)
-	gauge := metrics.QueryNodeSegmentScheduler.ResidentRequests.WithLabelValues("708")
+	gauge := metrics.QueryNodeSQScheduler.OpenHandles.WithLabelValues("708")
 	require.EqualValues(t, 2, testutil.ToFloat64(gauge))
 	var stage sharedStage[int]
 	_, err = stage.join(first.Payload, func() (*Future[int], error) { first.Payload.Close(); return nil, context.Canceled })
 	require.ErrorIs(t, err, context.Canceled)
 	out, err := await(stage.join(second.Payload, func() (*Future[int], error) {
-		return submitWork(second.Payload.ctx, s, nil, "search_reduce", 1, true, false, func(context.Context, int) error { return nil }, func() int { return 12 }, nil)
+		return submitWork(newStageRequest(second.Payload.ctx, "search_reduce", 1), s, nil, true, false, func(context.Context, int) error { return nil }, func() int { return 12 }, nil)
 	}))
 	require.NoError(t, err)
 	require.Equal(t, 12, out.Payload)
@@ -523,7 +596,7 @@ func TestSharedStageAdmissionSurvivesLeaderCancellation(t *testing.T) {
 }
 
 func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
-	s := NewSQScheduler(713, metrics.QueryNodeSegmentScheduler)
+	s := NewSQScheduler(713, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cause := viewerror.NewViewInvalidated("read invalidated")
@@ -544,4 +617,25 @@ func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
 	released := 0
 	h.own(func() { released++ })
 	require.Equal(t, 1, released)
+}
+
+func TestSQSchedulerFullGPUStillDispatchesCPU(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
+	setExecutionSlots(t, "2")
+	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	started := make(chan int, 2)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	gpu := blockingRead(t.Context(), "search", 2, started, release)
+	gpu.gpu = true
+	done := launchRead(s, gpu)
+	require.Zero(t, receive(t, started))
+	cpu := blockingRead(t.Context(), "query", 1, make(chan int, 1), closedGate())
+	require.NoError(t, receive(t, launchRead(s, cpu)))
+	require.Empty(t, started)
+	unblock()
+	require.NoError(t, receive(t, done))
 }

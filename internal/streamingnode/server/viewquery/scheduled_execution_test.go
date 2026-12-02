@@ -46,6 +46,9 @@ func (h batchGrowingHandle) Borrow() func() {
 }
 
 func TestScheduledGrowingSearchBatch(t *testing.T) {
+	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
+	oldRatio := ratio.SwapTempValue("1")
+	defer ratio.SwapTempValue(oldRatio)
 	cfg := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
 	old := cfg.SwapTempValue("1")
 	defer cfg.SwapTempValue(old)
@@ -152,7 +155,7 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				require.Equal(t, []float32{float32(id), float32(id)}, rows[0].FieldsData[0].GetVectors().GetFloatVector().GetData())
 				require.EqualValues(t, 10, r.result.GetChannelsMvcc()["v1"])
 			}
-			pending := metrics.StreamingNodeSegmentScheduler.PendingSegments.WithLabelValues("715")
+			pending := metrics.StreamingNodeSQScheduler.PendingTasks.WithLabelValues("715")
 			waitDepth := func(n float64) {
 				t.Helper()
 				require.Eventually(t, func() bool { return testutil.ToFloat64(pending) == n }, 5*time.Second, time.Millisecond)
@@ -171,7 +174,7 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 			waitDepth(1)
 			second := launch(t.Context(), tc.version, 2)
 			waitDepth(2)
-			require.EqualValues(t, 1, testutil.ToFloat64(metrics.StreamingNodeSegmentScheduler.ActiveSegments.WithLabelValues("715")))
+			require.EqualValues(t, 1, testutil.ToFloat64(metrics.StreamingNodeSQScheduler.ActiveSlots.WithLabelValues("715")))
 			unblock()
 			if tc.cancel {
 				await(batch)

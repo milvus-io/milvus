@@ -56,8 +56,11 @@ func (s nativeReadable) QuerySegment() segments.Segment   { return s.read }
 
 // Exercise native plan construction, both segment scans, cross-segment refine,
 // Arrow export and the NQ split. Only the provider's pin identity is substituted.
-func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
+func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
+	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
+	oldRatio := ratio.SwapTempValue("1")
+	defer ratio.SwapTempValue(oldRatio)
 	old := cfg.MaxReadConcurrency.SwapTempValue("1")
 	defer cfg.MaxReadConcurrency.SwapTempValue(old)
 	initcore.InitExecExpressionFunctionFactory()
@@ -91,7 +94,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 	borrow := mockey.Mock(qnview.BorrowSearchHandle).To(func(qnview.SealedSegmentHandle) func() { borrows.Add(1); return func() { borrows.Add(-1) } }).Build()
 	defer borrow.UnPatch()
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 3, TransformingTimetick: 2}
-	scheduler := sqscheduler.NewSQScheduler(705, metrics.QueryNodeSegmentScheduler)
+	scheduler := sqscheduler.NewSQScheduler(705, metrics.QueryNodeSQScheduler)
 	defer scheduler.Close()
 	s := NewSegmentTaskExecutor(scheduler)
 	blockQuery := func(t *testing.T, started chan<- int, release <-chan struct{}) <-chan error {
@@ -122,7 +125,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 	}
 	awaitDepth := func(t *testing.T, depth int) {
 		t.Helper()
-		pending := metrics.QueryNodeSegmentScheduler.PendingSegments.WithLabelValues("705")
+		pending := metrics.QueryNodeSQScheduler.PendingTasks.WithLabelValues("705")
 		require.Eventually(t, func() bool { return testutil.ToFloat64(pending) == float64(depth) }, 5*time.Second, time.Millisecond)
 	}
 	t.Run("hybrid admission and failure", func(t *testing.T) {
@@ -160,7 +163,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 			var depthAtSecondPin float64
 			beforePin = func(id int64) {
 				if id == 2 {
-					depthAtSecondPin = testutil.ToFloat64(metrics.QueryNodeSegmentScheduler.PendingSegments.WithLabelValues("705"))
+					depthAtSecondPin = testutil.ToFloat64(metrics.QueryNodeSQScheduler.PendingTasks.WithLabelValues("705"))
 				}
 			}
 			defer func() { beforePin = nil }()
@@ -319,7 +322,7 @@ func TestSegmentSQNativeSearchAndQuery(t *testing.T) {
 		}
 	})
 	t.Run("split native refine across two segments", func(t *testing.T) {
-		execution := metrics.QueryNodeSegmentScheduler.SegmentExecution.WithLabelValues("705", "local_refine").(prometheus.Histogram)
+		execution := metrics.QueryNodeSQScheduler.TaskExecution.WithLabelValues("705", "local_refine").(prometheus.Histogram)
 		var before, after dto.Metric
 		require.NoError(t, execution.Write(&before))
 		result, err := refinedSearch(t)

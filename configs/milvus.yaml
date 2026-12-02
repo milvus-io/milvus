@@ -812,16 +812,11 @@ queryNode:
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
-    # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
-    # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
-    # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
-    # Max read concurrency must greater than or equal to 1, and less than or equal to hardware.GetCPUNum * 100.
-    # (0, 100]
-    maxReadConcurrentRatio: 1
+    maxReadConcurrentRatio: 1 # Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
-      # Legacy policy. QueryView on QueryNode and StreamingNode schedules pinned segments in FIFO order.
+      # Legacy policy. QueryView on QueryNode and StreamingNode dispatches ready work in handle admission order.
       # fifo: A FIFO queue support the schedule.
       # user-task-polling:
       # 	The user's tasks will be polled one by one and scheduled.

@@ -1,51 +1,74 @@
 package sqscheduler
 
-import "container/list"
+import (
+	"container/list"
 
-// SegmentSQTask represents one occurrence of a pinned segment in a request.
-// Distinct callers can therefore cancel their entries independently. A zero
-// read identity denotes work that cannot participate in search batching.
-type SegmentSQTask struct {
-	request  *sqRequest
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// A stageTask is one logical queue entry, such as a segment scan or a local
+// reduction. Each member of a batched Search retains its own entry. Only
+// batchable scans have a non-nil pinned read identity.
+type stageTask struct {
+	request  *stageRequest
 	index    int
-	timing   stageTiming
+	timing   taskTiming
 	identity any
-	fifo     *list.Element
+	queued   bool
 	bucket   *list.Element
 }
 
-func (t *SegmentSQTask) ready() bool {
-	g := t.request.group
-	return g == nil || g.prepare == nil
+// Each stage is admitted atomically. Its entries share a rank, resource class
+// and preparation barrier, so the ready heap only needs its first pending entry.
+type queuePosition struct {
+	rank, sequence   uint64
+	first, heapIndex int
 }
 
-// pendingQueue defines the policy boundary. Implementations choose the next
-// ready primary and maintain a separate lookup for compatible search followers.
+func earlierStage(a, b *stageRequest) bool {
+	return a.rank < b.rank || (a.rank == b.rank && a.sequence < b.sequence)
+}
+
 type pendingQueue interface {
-	push([]*SegmentSQTask)
-	peek() *SegmentSQTask
-	remove(*SegmentSQTask) bool
-	candidates(*SegmentSQTask, int) []*SegmentSQTask
+	push(*stageRequest)
+	refresh(*stageRequest)
+	peek(gpuAvailable bool) *stageTask
+	remove(*stageTask) bool
+	candidates(*stageTask, int) []*stageTask
 	len() int
 }
 
-// fifoPendingQueue is owned by the scheduler. Admission, cancellation and
-// dispatch hold the same scheduler lock while updating it and request state.
-type fifoPendingQueue struct {
-	order     list.List
+type handlePendingQueue struct {
+	cpu, gpu  typeutil.IndexedHeap[*stageRequest]
 	bySegment map[any]*list.List
+	depth     int // logical tasks, including stages waiting for merged-vector preparation
 }
 
-func (q *fifoPendingQueue) len() int { return q.order.Len() }
+func newHandlePendingQueue() *handlePendingQueue {
+	setIndex := func(r *stageRequest, i int) { r.heapIndex = i }
+	return &handlePendingQueue{
+		cpu:       typeutil.NewIndexedHeap(earlierStage, setIndex),
+		gpu:       typeutil.NewIndexedHeap(earlierStage, setIndex),
+		bySegment: make(map[any]*list.List),
+	}
+}
 
-func (q *fifoPendingQueue) push(batch []*SegmentSQTask) {
-	for _, task := range batch {
-		task.fifo = q.order.PushBack(task)
+func (q *handlePendingQueue) heap(r *stageRequest) typeutil.IndexedHeap[*stageRequest] {
+	if r.gpu {
+		return q.gpu
+	}
+	return q.cpu
+}
+
+func (q *handlePendingQueue) len() int { return q.depth }
+
+func (q *handlePendingQueue) push(r *stageRequest) {
+	r.heapIndex = -1
+	q.depth += len(r.entries)
+	for _, task := range r.entries {
+		task.queued = true
 		if task.identity == nil {
 			continue
-		}
-		if q.bySegment == nil {
-			q.bySegment = make(map[any]*list.List)
 		}
 		bucket := q.bySegment[task.identity]
 		if bucket == nil {
@@ -54,24 +77,54 @@ func (q *fifoPendingQueue) push(batch []*SegmentSQTask) {
 		}
 		task.bucket = bucket.PushBack(task)
 	}
+	q.refresh(r)
 }
 
-func (q *fifoPendingQueue) peek() *SegmentSQTask {
-	for e := q.order.Front(); e != nil; e = e.Next() {
-		task := e.Value.(*SegmentSQTask)
-		if task.ready() {
-			return task
+// Reconcile one stage after admission, preparation, a priority change or drain.
+func (q *handlePendingQueue) refresh(r *stageRequest) {
+	h := q.heap(r)
+	ready := r.first < len(r.entries) && (r.group == nil || r.group.prepare == nil)
+	switch {
+	case ready && r.heapIndex < 0:
+		h.Push(r)
+	case ready:
+		h.Fix(r.heapIndex)
+	case r.heapIndex >= 0:
+		h.Remove(r.heapIndex)
+	}
+}
+
+func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
+	var r *stageRequest
+	if q.cpu.Len() > 0 {
+		r = q.cpu.Peek()
+	}
+	if gpuAvailable && q.gpu.Len() > 0 {
+		if gpu := q.gpu.Peek(); r == nil || earlierStage(gpu, r) {
+			r = gpu
 		}
 	}
-	return nil
+	if r == nil {
+		return nil
+	}
+	return r.entries[r.first]
 }
 
-func (q *fifoPendingQueue) remove(task *SegmentSQTask) bool {
-	if task.fifo == nil {
+func (q *handlePendingQueue) remove(task *stageTask) bool {
+	if !task.queued {
 		return false
 	}
-	q.order.Remove(task.fifo)
-	task.fifo = nil
+	task.queued = false
+	q.depth--
+	r := task.request
+	if r.first == task.index {
+		for r.first < len(r.entries) && !r.entries[r.first].queued {
+			r.first++
+		}
+		if r.first == len(r.entries) {
+			q.refresh(r)
+		}
+	}
 	if task.bucket != nil {
 		bucket := q.bySegment[task.identity]
 		bucket.Remove(task.bucket)
@@ -83,15 +136,18 @@ func (q *fifoPendingQueue) remove(task *SegmentSQTask) bool {
 	return true
 }
 
-// candidates visits later entries in the same read-state bucket. The caller
-// still has to validate the plans, MVCC and the complete pinned selection.
-func (q *fifoPendingQueue) candidates(head *SegmentSQTask, limit int) []*SegmentSQTask {
+// A higher-ranked primary may have arrived after a compatible follower. Visit
+// unfrozen candidates in bucket order, independently of the dispatch heap.
+func (q *handlePendingQueue) candidates(head *stageTask, limit int) []*stageTask {
 	if head.bucket == nil {
 		return nil
 	}
-	var matches []*SegmentSQTask
-	for next := head.bucket.Next(); next != nil && len(matches) < limit; next = next.Next() {
-		matches = append(matches, next.Value.(*SegmentSQTask))
+	var matches []*stageTask
+	for next := q.bySegment[head.identity].Front(); next != nil && len(matches) < limit; next = next.Next() {
+		task := next.Value.(*stageTask)
+		if task.request.group == nil && task.request != head.request && task.index == head.index {
+			matches = append(matches, task)
+		}
 	}
 	return matches
 }

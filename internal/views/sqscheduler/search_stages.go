@@ -35,6 +35,7 @@ type SearchHits struct {
 type (
 	RefineSelection struct{ SearchCandidates }
 	searchBatch     struct {
+		rank         uint64 // earliest admitted member; persists if that member cancels
 		reads        *PinnedSegments
 		prepared     *execution.PreparedViewSearch
 		parts        []*execution.ViewSearchPart
@@ -89,7 +90,7 @@ func (h *SQHandle) SubmitSubSearchSegments(input SQInput[[]SearchSegmentsInput])
 			return nil, h.Fail(invalidStage())
 		}
 	}
-	requests := make([]*sqRequest, len(inputs))
+	requests := make([]*stageRequest, len(inputs))
 	for i, in := range inputs {
 		requests[i] = h.searchRequest(in)
 	}
@@ -107,9 +108,9 @@ func (h *SQHandle) SubmitSubSearchSegments(input SQInput[[]SearchSegmentsInput])
 	return futures, nil
 }
 
-func (h *SQHandle) searchRequest(in SearchSegmentsInput) *sqRequest {
+func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	reads, req := in.Reads, in.Plan
-	r := newSQRequest(h.ctx, "search", len(reads.Segments))
+	r := newStageRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{prepared: in.Prepared, h: h, reads: reads, req: req, mvcc: in.MVCC}
 	r.search.prepare(reads.Collection.Schema())
@@ -127,9 +128,9 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *sqRequest {
 	return r
 }
 
-func (s *SQScheduler) bindSearch(members []*sqRequest) physicalStage {
+func (s *SQScheduler) bindSearch(members []*stageRequest) physicalStage {
 	owner := members[0].search
-	b := &searchBatch{prepared: owner.prepared, reads: owner.reads, parts: make([]*execution.ViewSearchPart, len(owner.reads.Segments)), localRefine: owner.localRefine}
+	b := &searchBatch{rank: members[0].group.rank, prepared: owner.prepared, reads: owner.reads, parts: make([]*execution.ViewSearchPart, len(owner.reads.Segments)), localRefine: owner.localRefine}
 	b.ctx, b.cancel = context.WithCancelCause(context.WithoutCancel(owner.h.ctx))
 	b.refs.Store(1 + int64(len(members)))
 	b.owners.Store(int64(len(members)))
@@ -178,7 +179,9 @@ func batchPhase[T any](h *SQHandle, b *searchBatch, stage *sharedStage[T], name 
 		if err := h.retain(&b.refs); err != nil {
 			return nil, err
 		}
-		return submitWork(b.ctx, h.scheduler, nil, name, count, true, b.reads.Collection.IsGpuIndex(), visit, result, b.drop)
+		r := newStageRequest(b.ctx, name, count)
+		r.rank = b.rank
+		return submitWork(r, h.scheduler, nil, true, b.reads.Collection.IsGpuIndex(), visit, result, b.drop)
 	})
 }
 func emptyValue() struct{} { return struct{}{} }

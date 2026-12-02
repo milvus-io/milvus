@@ -50,7 +50,7 @@ func (h *SQHandle) SubmitQuerySegments(in SQInput[QuerySegmentsInput]) (*Future[
 	q := &QueryCandidates{query: query, reads: reads.Retain()}
 	q.refs.Store(2)
 	h.own(q.drop)
-	return submitWork(h.ctx, h.scheduler, h, "query", len(reads.Segments), false, false, q.query.Scan, func() *QueryCandidates { return q }, q.drop)
+	return submitWork(newStageRequest(h.ctx, "query", len(reads.Segments)), h.scheduler, h, false, false, q.query.Scan, func() *QueryCandidates { return q }, q.drop)
 }
 
 type QueryRows struct{ *QueryCandidates }
@@ -77,7 +77,7 @@ func queryPhase[T any](h *SQHandle, q *QueryCandidates, op string, count int, vi
 	if err := h.retain(&q.refs); err != nil {
 		return nil, err
 	}
-	return submitWork(h.ctx, h.scheduler, h, op, count, true, false, visit, result, q.drop)
+	return submitWork(newStageRequest(h.ctx, op, count), h.scheduler, h, true, false, visit, result, q.drop)
 }
 
 func (h *SQHandle) SubmitQueryReduce(in SQInput[*QueryCandidates]) (*Future[QueryRows], error) {

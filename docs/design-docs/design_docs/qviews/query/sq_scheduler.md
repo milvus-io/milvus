@@ -1,97 +1,106 @@
-# QueryView Phase 2 的节点内查询调度
+# Node-local scheduling for QueryView Phase 2
 
-一个 Search RPC 可以命中数千个段。若每个 RPC 各自向底层线程池扇出，仅限制 RPC 数仍会让单个宽请求压满节点，也难以判断时间花在等槽还是执行。QueryView 在每个 QN 和 SN 上各建一个 SQScheduler。该角色上所有 Phase 2 Search 和 Query 共享同一批执行槽，Proxy 继续负责跨 worker 归并和重试。[需求及验收场景](https://github.com/milvus-io/milvus/issues/56134) · [节点执行边界](query_execution.md)
+A single Search RPC can touch thousands of segments. Limiting the number of RPCs still lets one wide request flood the underlying thread pools. It also makes it hard to tell how much time a request spent waiting for capacity. Each QueryNode (QN) and StreamingNode (SN) runs an `SQScheduler`. All Phase 2 Search and Query requests on that worker share its execution slots. Proxy handles cross-worker reduction and retries. [Requirements and acceptance scenarios](https://github.com/milvus-io/milvus/issues/56134) · [Worker execution](query_execution.md)
 
-## 一次 RPC 如何推进
+## RPC lifecycle
 
 ```text
-SearchOnView / QueryOnView（含流式）
-  │
-  ▼
-Framework 准入，持有一个 RPC 名额
-  │
-  ├─ OpenScope，等待 View 与 MVCC 可读
-  ├─ LocalOptimizer，Pin 实际要读的段
-  ├─ 释放拓扑租约，保留固定读引用
-  ▼
-BeginSQ → SQHandle
-  │
-  ├─ 提交就绪阶段 ──→ pending FIFO
-  │                       ↓ 有可用槽
-  │                    execution 算子
-  │                       ↓ 完成或出错
-  ├─ RPC goroutine ←── Future
-  │       ↓ 需要下一阶段时再次提交
-  └─ Close，返回结果，归还 RPC 名额
+SearchOnView / QueryOnView (unary or streaming)
+  |
+  +-- Framework admits the RPC
+  +-- OpenScope waits for the View and MVCC to be readable
+  +-- LocalOptimizer selects segments, then Pin retains them
+  +-- Release the topology lease
+  |
+  +-- BeginSQ returns an SQHandle
+  |     |
+  |     +-- Submit a ready stage to pendingQueue
+  |     +-- Dispatch an operator when a slot is available
+  |     +-- Wake the RPC goroutine through the Future
+  |     +-- Submit the next stage if needed
+  |
+  +-- Close the handle, return the result and release RPC admission
 ```
 
-| 边界 | 接口与责任 |
+| Component | Responsibility |
 | --- | --- |
-| RPC | 服务层检查节点能否服务。公共 Framework 实现 Search、Query、两种流式接口及 Statistics，负责请求校验、准入和协调。流式入口从第一次 Recv 之前占用名额，覆盖分块发送直到返回。流式 Search 接受普通 ANN 和 Group By，Unary Hybrid 可包含多个子查询。 |
-| 读状态 | `SegmentHandleProvider.OpenScope(ctx, ReadScope)` 绑定 shard、View 版本、MVCC 和选段范围，返回带有 `Local`、`Pin` 和 `Release` 的作用域。RPC goroutine 在租约内调用轻量 `LocalOptimizer`，随后 `Pin` 取得独立的 `PinnedSegments`。QN 可根据 PK 统计裁剪 sealed 段，SN 从 growing runtime 获得相应句柄。空选段也要遵循 provider 的有效性检查。 |
-| 逻辑请求 | `BeginSQ(ctx, SQInput[SQMeta])` 为有执行工作的 Search 或 Query 建立一个 `SQHandle`。子查询共用该 handle。各个 `Submit…` 接口接收就绪输入，返回类型化的 `Future[T]`。`Done` 用于等待通知，`Await` 返回阶段结果或错误。`Fail(cause)` 将首个错误传播给关联操作，`Close()` 幂等地取消并释放 handle 持有的引用。 |
-| 调度与执行 | SQScheduler 排队、组批、分配槽和发布完成事件。`internal/views/execution` 实现扫描、精算、归并、回读和编码。协调代码在 RPC goroutine 中等待 Future，工作槽只运行可执行步骤。Search 的 native 请求准备、Query 的准备以及 View/MVCC 等待发生在初扫提交前。 |
-| Statistics | 共用 Framework 准入、OpenScope 和 Pin，在 RPC goroutine 遍历固定句柄的 RowNum。该路径无需 SQHandle 或扫描槽。Phase 1 获取 growing 统计另行调用计数逻辑。 |
+| RPC service and Framework | The service checks whether the node can serve the request. The shared Framework validates, admits and coordinates Search, Query, their streaming variants, and Statistics. A stream holds its admission slot from before the first `Recv` through the last send until the RPC returns. Streaming Search supports ordinary ANN and Group By. Unary Hybrid Search can include multiple subqueries. |
+| Read scope | `SegmentHandleProvider.OpenScope(ctx, ReadScope)` binds the shard, View version, MVCC and segment selection scope. It returns a scope with `Local`, `Pin` and `Release`. Under the topology lease, the RPC goroutine runs the lightweight `LocalOptimizer` and calls `Pin` to acquire independent `PinnedSegments` references. QN can prune sealed segments using primary-key statistics. SN obtains handles from the growing-segment runtime. The provider also validates the scope when the selection is empty. |
+| Logical request | `BeginSQ(ctx, SQInput[SQMeta])` creates one `SQHandle` for a Search or Query with work to execute. Its subqueries share the handle. Each submit method accepts ready inputs and returns a typed `Future[T]`. `Done` signals completion. `Await` returns the stage output or error. `Fail(cause)` propagates the first failure to associated work. `Close()` cancels the handle and releases its references, and is safe to call more than once. |
+| Scheduler and operators | The scheduler queues work, forms batches, reserves slots and reports completion. Operators in `internal/views/execution` scan, refine, reduce, fetch fields and encode results. The RPC goroutine waits for dependencies. A slot runs a stage only once its inputs are ready. Native Search request preparation, Query preparation and View/MVCC waits precede initial scan submission. |
+| Statistics | Statistics shares Framework admission, `OpenScope` and `Pin`. The RPC goroutine reads `RowNum` from the pinned handles without acquiring an SQ handle or scan slot. Phase 1 obtains growing-segment statistics through a separate counting path. |
 
-一次普通 Search 按段初扫，按需执行本节点的候选选择（一个任务）和 LocalRefine（每段一个任务），随后执行 SearchReduce（一个任务）。需要 rerank 时先读取输入再打分。需要返回字段时按有命中行的段回读，由最后一个成功任务组装字段，最终编码并把结果分给各成员。FilterOnly 初扫返回各段计数，可直接结束。Query 按段扫描，节点级 Reduce 占一个槽，随后按需回读并组装，或提交一个结果任务。下游阶段与初扫共用执行池，依赖前一阶段的等待由协调者承担。[Framework](../../../../../internal/views/viewquery/framework.go) · [Search 阶段](../../../../../internal/views/sqscheduler/search_stages.go) · [Query 阶段](../../../../../internal/views/sqscheduler/query_stages.go)
+An ordinary Search scans each segment. If refinement is needed, one worker-local task selects candidates and one task per segment refines them. One SearchReduce task then merges the hits. Reranking first fetches its inputs and then scores them. When the caller requests output fields, the worker fetches rows from segments with hits. The last successful fetch assembles the fields. The worker encodes the results for each batch member. A FilterOnly scan can finish as soon as it has the per-segment counts.
 
-| SQHandle 阶段方法 | 输入、输出与完成条件 |
+Query also scans per segment and uses one slot for worker-local reduction. It then either fetches and assembles fields or submits a single result task. All these stages use the same pool as the scans. [Framework](../../../../../internal/views/viewquery/framework.go) · [Search stages](../../../../../internal/views/sqscheduler/search_stages.go) · [Query stages](../../../../../internal/views/sqscheduler/query_stages.go)
+
+| SQHandle method | Inputs, outputs and completion |
 | --- | --- |
-| `SubmitSearchSegments` / `SubmitSubSearchSegments` | 输入 prepared Search、固定读集合、计划和 MVCC。单请求入口复用批量入口；后者一次接纳全部输入，按输入顺序返回各自的候选 Future。成功提交转移 prepared Search 的所有权，失败时由调用者释放。 |
-| `SubmitRefineSelection` / `SubmitLocalRefine` | 前者从本节点各段候选中选出精算范围，后者按段执行精算。两个阶段均完成后，候选才可进入归并。 |
-| `SubmitSearchReduce` | 将本节点各段候选归并成 SearchHits，记录每个成员的行顺序及来源段偏移。 |
-| `SubmitRerankInputs` / `SubmitRerank` | 为需要 L1 重排的命中读取输入，然后运行一次重排并返回更新后的 SearchHits。 |
-| `SubmitQuerySegments` / `SubmitQueryReduce` | 从固定读集合生成各段的 QueryCandidates，归并后得到 QueryRows，并确定是否需要字段回读。 |
-| `SubmitFetchFields` | SearchHits 和 QueryRows 均可提供字段选择。按涉及的段读取最终行，由最后一个成功的任务组装结果。 |
-| `SubmitSearchResult` / `SubmitQueryResult` | 编码成员的 Search 结果，或完成无需字段回读的 Query。需要回读的 Query 在回读阶段组装最终结果。 |
+| `SubmitSearchSegments` / `SubmitSubSearchSegments` | Accept a prepared Search, pinned read set, plan and MVCC. The single-search method uses the batch method, which admits all inputs atomically and returns one candidate future per input in submission order. Successful submission transfers ownership of the prepared Search. On failure the caller releases it. |
+| `SubmitRefineSelection` / `SubmitLocalRefine` | Select the candidates that need refinement across this worker's segments, then refine them per segment. Both stages must finish before reduction. |
+| `SubmitSearchReduce` | Merge the worker's candidates into `SearchHits`, preserving row order and source segment offsets for each member. |
+| `SubmitRerankInputs` / `SubmitRerank` | Fetch the inputs for hits that need L1 reranking, then rerank once and return updated `SearchHits`. |
+| `SubmitQuerySegments` / `SubmitQueryReduce` | Scan the pinned read set to produce per-segment `QueryCandidates`. Reduce them to `QueryRows` and determine whether to fetch fields. |
+| `SubmitFetchFields` | Accept a field selection from `SearchHits` or `QueryRows`. Fetch the selected rows from each contributing segment. The last successful task assembles the result. |
+| `SubmitSearchResult` / `SubmitQueryResult` | Encode a member's Search result, or finish a Query that needs no field fetch. A Query that fetches fields assembles its result during that stage. |
 
-结果必须保留请求的字段、类型、行顺序和 NQ 边界。已扫描段且零命中时，归并阶段根据固定计划中的输出字段构造零行类型化列，无需提交段回读任务。合批时按成员判断，其他成员的命中行仍按来源段回读。[动态 JSON 回归场景](../../../../../tests/integration/hellomilvus/json_expr_test.go)
+Results preserve the requested fields, types, row order and boundaries between query vectors (NQ). If a scan returns zero hits, reduction uses the pinned plan's output fields to construct typed, zero-row columns. That member needs no field fetch. Other members of the same batch still fetch their hits from the corresponding segments. [Dynamic JSON regression tests](../../../../../tests/integration/hellomilvus/json_expr_test.go)
 
-## 准入、队列与执行并发
+## Admission and execution capacity
 
-| 控制范围 | 配置和默认值 | 何时生效 |
+| Resource | Configuration and default | Behavior |
 | --- | --- | --- |
-| 每个 worker 的在途 RPC | `queryNode.scheduler.unsolvedQueueSize = 1024` | 五个 Phase 2 入口共享计数，到限立即返回 TooManyRequests。非正值放开限制。Hybrid 算一次，调低限额时已准入 RPC 继续。 |
-| Pending 元素 | 每段初扫一个逻辑任务，单次提交原子入队 | 已准入 RPC 可一次提交任意宽度的批次，队列没有独立长度上限。Unary Hybrid 先准备全部可执行子查询，再以同一时间戳一起提交。 |
-| 执行槽 | `queryNode.scheduler.maxReadConcurrentRatio = 1` | 节点 CPU 数乘比例后截断，限制在 1 到 CPU 数的 100 倍之间。每个已派发的物理任务占一个槽，执行返回后归还。 |
-| GPU 槽 | `queryNode.scheduler.maxGpuReadConcurrency = 6` | 带 GPU 标记的工作同时占总槽和 GPU 槽，GPU 槽至少一个。 |
+| In-flight RPCs per worker | `queryNode.scheduler.unsolvedQueueSize = 1024` | All five Phase 2 entry points share the counter. At the limit, admission immediately returns `TooManyRequests`. A nonpositive value disables this limit. A Hybrid Search counts once. Lowering the limit lets admitted RPCs finish. |
+| Pending work | One logical task per segment in an initial scan | An admitted RPC can enqueue a batch of any width atomically. The queue has no separate length limit. Unary Hybrid Search prepares all executable subqueries before submitting them with one enqueue timestamp. |
+| Execution slots | `queryNode.segcore.cgoPoolSizeRatio = 2.0` | SQScheduler follows the existing search execution pool capacity used by the Go SQPool and native executor. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
+| GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | GPU work occupies one execution slot and one GPU slot. The effective GPU limit is at least one. |
 
-例如只有两个槽时，五段 Search A 先占两槽，其余三项等待。此时一个单段 Query B 也能入队。按 FIFO，先前 A 的三个就绪项依次取得释放的槽，随后才轮到 B。该设计限制单请求扇出和多请求的总并发；一个宽请求仍可能延迟其后的小请求，也可能在队列中持有大量读引用。
+Each QN and SN scheduler applies its own slot limit. In standalone mode the two roles share the process's native query pool. A pure Go reduction occupies only an SQ slot on its own worker.
 
-调度器常驻一个 dispatch 循环和一个取消监听循环。dispatch 在同一把锁内选主任务、冻结合批成员、摘除逻辑项和预留物理槽，然后在锁外运行算子。槽位不足时等待状态变化。取消监听由 context 回调或排队计时器唤醒，池满时也能移除待执行项。池检查针对队列选出的第一个就绪主任务；若它需要已满的 GPU 槽，后续 CPU 项也可能等待。[调度循环](../../../../../internal/views/sqscheduler/segment_scheduler.go) · [执行槽计数](../../../../../internal/views/sqscheduler/segment_execution_pool.go)
+Consider a worker with two slots. A five-segment Search A occupies both slots and leaves three tasks pending. A single-segment Query B can still enter the queue. As slots become available, A's three ready tasks dispatch before B because A entered first. A wide request can therefore delay a later small request and retain many pinned reads while queued.
 
-### 队列策略与 NQ 合批
+The scheduler runs a dispatch loop and a cancellation loop. Under one lock, the dispatcher selects the primary task, freezes batch membership, removes the corresponding logical entries and reserves a physical slot. It runs the operator outside the lock and waits for a state change when no eligible slot is available. Context callbacks and queue timers wake the cancellation loop even when the pool is full. When GPU capacity is exhausted, ready CPU work can still use free execution slots. [Dispatch loop](../../../../../internal/views/sqscheduler/scheduler.go) · [Slot accounting](../../../../../internal/views/sqscheduler/execution_slots.go)
 
-`pendingQueue` 的 `push` 追加一批逻辑任务，`peek` 选下一个就绪主任务，`remove` 摘除一个任务，`candidates` 提供查找合批成员的候选，`len` 统计等待项。生产构造器固定选择 FIFO，字段回读、Reduce 与其他就绪任务共用 FIFO。legacy 的 `scheduleReadPolicy.name=user-task-polling`、每用户限额及提前清理时间作用于 legacy 路径。可替换队列的测试验证改动派发次序时仍复用同一套取消、限流及完成逻辑。[队列接口与实现](../../../../../internal/views/sqscheduler/pending_queue.go)
+### Dispatch order across stages
 
-FIFO 维护全局链表和按固定读身份分桶的索引，逻辑任务保存两个链表位置，取消或派发时同步移除。dispatch 以主任务为起点，从同一桶中检查已排队的后继 Search，直接组批，无主动凑批延迟。兼容成员可以随主任务提前出队。合批代表请求在第一个槽内准备合并向量，其余同批段在准备完成前留在队列，其他就绪任务可继续派发。
+Each worker assigns an `SQHandle` a monotonically increasing rank when its first batch successfully enters the queue. Later stages and all subqueries of a Hybrid Search inherit that rank. At each free slot, the dispatcher selects the eligible task with the earliest handle rank. Tasks with the same rank dispatch in enqueue order, subject to readiness and GPU capacity. Independent segments can run in parallel.
 
-- 只对受支持的普通单 placeholder FloatVector ANN 建立合批签名。目标、计划、执行选项、TopK、MVCC 以及按段 ID 排序后的**完整固定读集合**必须兼容。FilterOnly、Group By、iterator、带函数链或 scorer 的计划等独立执行。
-- QN 读身份包含准备好的 sealed 读状态与 collection 绑定，SN 读身份包含 growing CSegment、CCollection 和 DataVersion。任何一个段缺少可比较的身份，或同名段对应的读状态不同，均独立执行。
-- `queryNode.grouping.maxNQ` 默认 64，`nqMergeRatio` 默认 16，限制合并总 NQ 与最小成员 NQ 的比值。`maxDeadlineMergeGap` 默认 50 ms，要求各成员都有 deadline 或都无 deadline；负值关闭该项检查。合并成员按各自 NQ 边界取得独立结果，Query 不参与 NQ 合批。[兼容性检查](../../../../../internal/views/sqscheduler/scheduled_execution.go)
+Suppose A entered before B. While A waits for its last scan, B can use a free slot. Once A submits Reduce, A gets the next eligible slot. B's running scans finish normally. The same rule applies when A later submits field fetches. A shared NQ batch takes the earliest rank among its members when membership freezes. Its later shared stages retain that rank even if the representative member cancels.
 
-## 时间预算、取消与释放
+**Fairness TODO.** An early wide request with a steady supply of ready work can delay a later narrow request. Measure queue time and p99 latency for narrow requests under a mixed workload before deciding whether to bound how long one handle can dispatch ahead of another.
 
-`queryNode.scheduler.maxQueueWaitRatio` 默认 0，非正值关闭额外排队预算。`maxQueueWait` 默认 1s，只有开启比例后才生效。初扫整批提交时读取一次当前时间，对以下适用的时限取最早值。两项均不适用时只遵循 context。
+### Queue representation and NQ batching
 
-- RPC 有 deadline 时，取剩余时间乘以 `min(maxQueueWaitRatio, 1)`。
-- `maxQueueWait > 0` 时，另设这个绝对等待时长。
+The ready queue uses a `typeutil.IndexedHeap` for each resource class, CPU and GPU. An atomically submitted stage occupies one entry in its class's heap, and a cursor identifies its next segment. A stage with 3,000 segments therefore occupies one heap entry and contributes 3,000 logical tasks to queue depth. Dispatch still reserves a slot per physical segment. While a merged batch prepares its vectors, its remaining segments stay pending. They become eligible again once preparation succeeds. The legacy scheduler uses its own `scheduleReadPolicy.name=user-task-polling` policy, per-user limits and early cleanup interval. [Pending queue](../../../../../internal/views/sqscheduler/pending_queue.go)
 
-例如剩余 800 ms、比例 0.25、绝对上限 1 s，本批的初扫预算为 200 ms。到期时只要还有一个逻辑项未派发，该初扫即失败并向整个 handle 传播 TooManyRequests。若全部已派发，最后一个段可以继续执行。后续阶段仍参与排队，但沿用逻辑 RPC 的取消及 deadline，不再设置初扫预算。
+A separate index groups candidate Search tasks by pinned read identity. The dispatcher examines candidates in enqueue order, including candidates that arrived before the selected primary. Compatible members can leave the queue with the primary and share one physical scan per segment. Dispatch and cancellation remove individual entries from the index. The scheduler forms a batch from work already queued without waiting for more requests to arrive.
 
-调用方取消、deadline 到期、预算耗尽、节点关闭及执行错误分别保留原因。任何子查询或阶段出错都会唤醒同一 handle 的等待者。合批中的单个 RPC 取消时，其排队项和订阅可以先结束；仍有有效成员时，共享物理工作继续。物理失败传播给依赖该工作的成员。节点关闭时停止准入、取消 handle，并等待已启动工作退出。View 失效和 Milvus 业务错误沿现有 RPC 映射返回，客户端按既有重试策略处理可重试 View 错误，重规划时丢弃失败 shard attempt 的部分结果。[Handle 和 Future](../../../../../internal/views/sqscheduler/sq_handle.go) · [订阅与错误传播](../../../../../internal/views/sqscheduler/stage.go) · [客户端重试边界](query_client.md)
+- Ordinary single-placeholder FloatVector ANN searches can batch when their targets, plans, execution options, TopK, MVCC and **entire pinned read sets** are compatible. The read sets are compared in segment ID order. FilterOnly, Group By, iterators and plans with function chains or scorers execute independently.
+- On QN the read identity includes the prepared sealed read state and collection binding. On SN it includes the growing CSegment, CCollection and DataVersion. If any segment lacks a comparable identity, or if the same segment ID refers to a different read state, the searches execute independently.
+- `queryNode.grouping.maxNQ` defaults to 64 and caps the total query vectors in a batch. `nqMergeRatio` defaults to 16 and limits total NQ divided by the smallest member NQ. `maxDeadlineMergeGap` defaults to 50 ms. Members must either all lack a deadline or all have deadlines within the allowed gap. A negative value disables the deadline check. Each member receives its own slice of the results according to its NQ. This batching applies only to Search. [Compatibility checks](../../../../../internal/views/sqscheduler/scheduled_execution.go)
 
-拓扑租约只跨本地优化与 Pin。提交成功后阶段保有独立的固定读引用，合批由物理批次接管代表成员的 prepared plan 和读集合。成员取消可以先唤醒 RPC，正在运行的 native 调用仍保有输入，直到最后一个物理使用者退出才释放。这样 View 切换或代表 RPC 提前返回均不会改写在途扫描的读状态。[固定读集合](../../../../../internal/views/sqscheduler/read_set.go)
+## Queue time budgets, cancellation and cleanup
 
-## 观测与验证
+`queryNode.scheduler.maxQueueWaitRatio` defaults to zero. A nonpositive ratio disables the additional queue time budget. `maxQueueWait` defaults to 1 s and applies only when the ratio is enabled. The scheduler samples the time once when admitting an initial scan batch and uses the earliest applicable limit.
 
-`SQInput[T].Payload` 与 `SQOutput[T].Payload` 承载阶段数据，输出另带 `Observation`。`QueueDuration` 和 `ExecutionDuration` 分别累计本订阅观察到的各项排队和执行区间。并发段的耗时可重叠，两者之和不能直接解释为 RPC 墙钟耗时。
+- If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
+- If `maxQueueWait > 0`, also cap the wait at that duration.
 
-| 指标后缀 | 读法 |
+If neither limit applies, the request context governs cancellation. For example, with 800 ms remaining, a ratio of 0.25 and a cap of 1 s, the initial scan has a 200 ms queue budget. If any logical entry is still pending when that budget expires, the scan fails and propagates `TooManyRequests` to its handle. Once all entries have dispatched, the last segment may finish executing. Later stages still queue and obey the RPC's cancellation and deadline. The initial scan budget applies only to the initial scan.
+
+Caller cancellation, deadline expiry, budget exhaustion, worker shutdown and execution errors preserve their causes. Failure of a subquery or stage wakes waiters on the same handle. A canceled batch member can release its pending entries and finish its subscriptions while physical work continues for surviving members. A physical failure reaches every member that depends on that work. On shutdown the worker stops admission, cancels handles and waits for active work to exit. View invalidation and Milvus errors use the existing RPC mappings. The client retries retriable View errors under its existing policy and discards partial results from the failed shard attempt when replanning. [Handle and future](../../../../../internal/views/sqscheduler/sq_handle.go) · [Subscriptions and error propagation](../../../../../internal/views/sqscheduler/stage.go) · [Client retries](query_client.md)
+
+The topology lease covers local optimization and pinning. After successful submission the stage owns independent read references. A physical batch takes ownership of its representative's prepared plan and pinned read set. Canceling a member can wake its RPC immediately, while native calls retain their inputs until the last physical user exits. In-flight scans therefore keep their original read state across View changes and early returns by the representative RPC. [Pinned read sets](../../../../../internal/views/sqscheduler/read_set.go)
+
+## Observability and verification
+
+`SQInput[T].Payload` and `SQOutput[T].Payload` carry stage data. The output also includes an `Observation`. Its `QueueDuration` and `ExecutionDuration` sum the queue and execution intervals observed by that subscription across its tasks. Intervals from parallel segments can overlap, so the sum can exceed the RPC's wall-clock duration.
+
+| Metric suffix | Interpretation |
 | --- | --- |
-| `view_pending_segments` / `view_active_segments` | 等待的逻辑项数 / 占用的物理槽数。合批后多个排队项可共用一个槽。 |
-| `view_resident_requests` | 已 BeginSQ 且尚未 Close 的 handle 数。Framework 入口计数还覆盖获取 View、流式收发及 Statistics。 |
-| `view_segment_queue_wait_ms` / `view_request_queue_wait_ms` | 前者按逻辑项和出队原因采样，可用 histogram 的 count 区分 dispatched、budget_exhausted、deadline、canceled 等。后者记录一次阶段请求中最久的段等待。Framework 入口直接拒绝的 RPC 不进入这两个分布。 |
-| `view_segment_execution_ms` / `search_group_size` / `search_group_nq` | 分别观察物理任务耗时、合批成员数和合计 NQ。QN 与 SN 分角色注册。 |
+| `view_pending_segments` / `view_active_segments` | Logical tasks waiting and physical slots occupied, respectively. A batch can dispatch several logical tasks into one slot. |
+| `view_resident_requests` | Handles between `BeginSQ` and `Close`. Framework admission also covers View acquisition, stream I/O and Statistics. |
+| `view_segment_queue_wait_ms` / `view_request_queue_wait_ms` | The first samples each logical task's wait by exit reason, including dispatched, budget exhausted, deadline and canceled. Histogram counts distinguish these outcomes. The second records the longest segment wait in a stage. RPCs rejected at Framework admission never enter either histogram. |
+| `view_segment_execution_ms` / `search_group_size` / `search_group_nq` | Physical task duration, number of batch members and total NQ, respectively. QN and SN register separate metrics. |
 
-核验控制策略时，固定槽数比较单宽请求与宽窄混合请求；占满池后让排队项取消、过期或部分派发；替换策略检查结果与资源归属；对相同及不同读状态分别验证 NQ 合批、成员取消和按原请求拆分输出。零命中回读还须验证列数和类型。相关入口见 [Framework 准入测试](../../../../../internal/views/viewquery/server_test.go)、[并发、取消和策略测试](../../../../../internal/views/sqscheduler/segment_scheduler_test.go)、[合批判定测试](../../../../../internal/views/sqscheduler/scheduled_execution_test.go) 与 [QN 原生阶段测试](../../../../../internal/querynodev2/viewquery/scheduled_execution_test.go)。
+To verify dispatch, hold slot counts fixed and compare a single wide request with a mix of wide and narrow requests. With the pool full, exercise cancellation and expiry both before dispatch and after partial dispatch. Substituting the queue policy should preserve results and resource ownership. Check NQ batching with equal and different read states, cancel a member, and verify that each caller receives its own results. For zero hits, verify the column count and types. [Framework admission tests](../../../../../internal/views/viewquery/server_test.go) · [Concurrency, cancellation and policy tests](../../../../../internal/views/sqscheduler/scheduler_test.go) · [Batch compatibility tests](../../../../../internal/views/sqscheduler/scheduled_execution_test.go) · [QN native stage tests](../../../../../internal/querynodev2/viewquery/scheduled_execution_test.go)

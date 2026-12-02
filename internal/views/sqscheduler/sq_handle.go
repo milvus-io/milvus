@@ -22,7 +22,7 @@ type SQOutput[T any] struct {
 }
 
 type Future[T any] struct {
-	stage  *sqRequest
+	stage  *stageRequest
 	result func() T
 }
 
@@ -44,6 +44,7 @@ type SQMeta struct {
 
 // A handle owns the input and intermediate resources of one logical RPC.
 type SQHandle struct {
+	rank      uint64 // assigned on first successful admission under scheduler.mu
 	scheduler *SQScheduler
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
