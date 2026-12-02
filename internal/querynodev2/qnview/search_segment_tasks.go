@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -14,10 +15,13 @@ var (
 )
 
 type QNSearchSegmentTask struct {
-	Options *viewpb.SearchExecutionOptions
-	Handle  SealedSegmentHandle
-	Request *internalpb.SearchRequest
-	MVCC    *viewpb.QueryPlanMVCC
+	Hint            *clusteringpb.SegmentSearchHints
+	Binding         *viewpb.ClusterSegmentBinding
+	SnapshotVersion int64
+	Options         *viewpb.SearchExecutionOptions
+	Handle          SealedSegmentHandle
+	Request         *internalpb.SearchRequest
+	MVCC            *viewpb.QueryPlanMVCC
 }
 
 type QNSearchSegmentTasks struct {

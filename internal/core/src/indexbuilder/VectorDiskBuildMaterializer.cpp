@@ -977,6 +977,7 @@ VectorDiskBuildMaterializer::Swap(VectorDiskBuildMaterializer& other) noexcept {
     swap(valid_path_, other.valid_path_);
     swap(offsets_path_, other.offsets_path_);
     swap(scalar_info_path_, other.scalar_info_path_);
+    swap(cluster_data_, other.cluster_data_);
     swap(input_spec_, other.input_spec_);
     swap(builder_, other.builder_);
     swap(op_context_, other.op_context_);
@@ -1015,6 +1016,7 @@ VectorDiskBuildMaterializer::Build() && {
                     .op_context = op_context_,
                     .tensor = input_.get(),
                     .raw_file_complete = !input_,
+                    .cluster_data = cluster_data_,
                 };
                 auto builder = std::move(typed_builder);
                 AssertInfo(builder != nullptr,

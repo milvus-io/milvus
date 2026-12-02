@@ -876,6 +876,9 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	req := &workerpb.CreateJobRequest{
+		ClusterGroupId:            segment.GetClusterGroupId(),
+		ClusterFieldId:            segment.GetClusterFieldId(),
+		ClusterStatsLogs:          segment.GetClusterStatsLogs(),
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
 		BuildID:                   it.BuildID,

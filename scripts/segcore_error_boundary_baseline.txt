@@ -7,6 +7,7 @@ knowhere	internal/core/src/clustering/head_index_c.cpp
 knowhere	internal/core/src/common/BitsetView.h
 knowhere	internal/core/src/common/Chunk.h
 knowhere	internal/core/src/common/ChunkWriter.cpp
+knowhere	internal/core/src/common/ClusterSearchHints.h
 knowhere	internal/core/src/common/Consts.h
 knowhere	internal/core/src/common/FieldData.cpp
 knowhere	internal/core/src/common/FieldData.h
@@ -25,13 +26,17 @@ knowhere	internal/core/src/exec/operator/RescoresNode.cpp
 knowhere	internal/core/src/exec/operator/search-groupby/StrictGroupFilteredSearch.cpp
 knowhere	internal/core/src/exec/operator/Utils.h
 knowhere	internal/core/src/exec/QueryContext.h
+knowhere	internal/core/src/indexbuilder/ClusterStatsInput.h
 knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.cpp
+knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.h
 knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.cpp
+knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.h
 knowhere	internal/core/src/index/contracts/build/VectorBuildInput.h
 knowhere	internal/core/src/index/contracts/query/IVectorReader.h
 knowhere	internal/core/src/index/growing/GrowingVectorSource.h
 knowhere	internal/core/src/index/growing/KnowhereGrowingVectorIndex.cpp
 knowhere	internal/core/src/index/growing/KnowhereGrowingVectorIndex.h
+knowhere	internal/core/src/index/vector/ClusterData.h
 knowhere	internal/core/src/index/vector/KnowhereEngine.cpp
 knowhere	internal/core/src/index/vector/KnowhereEngine.h
 knowhere	internal/core/src/index/vector/RangeSearchParams.cpp

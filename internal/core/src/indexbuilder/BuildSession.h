@@ -112,6 +112,11 @@ struct BuildRequest {
     // Authoritative JSON root for this request. Empty denotes the document
     // root; any path aliases already present in params must match it.
     std::string json_path;
+
+    // Ordered final row-stat logs, already resolved from V1 metadata or V3
+    // manifest by the worker. These are never engine JSON parameters.
+    std::vector<std::string> cluster_stats_files;
+    std::vector<int64_t> cluster_stats_rows;
 };
 
 // Explicit Artifact-or-SkippedEmpty outcome of a build, not an artifact base

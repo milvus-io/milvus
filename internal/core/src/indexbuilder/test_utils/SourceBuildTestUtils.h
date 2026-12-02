@@ -61,7 +61,9 @@ class SourceBuildTest : public ::testing::Test {
             int64_t row_count,
             int64_t dim,
             const Config& params = Config::object(),
-            int32_t scalar_version = 3) const {
+            int32_t scalar_version = 3,
+            int32_t vector_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber()) const {
         proto::indexcgo::BuildIndexInfo info;
         info.set_collectionid(1);
         info.set_partitionid(2);
@@ -71,8 +73,7 @@ class SourceBuildTest : public ::testing::Test {
         info.set_num_rows(row_count);
         info.set_dim(dim);
         info.set_current_scalar_index_version(scalar_version);
-        info.set_current_index_version(
-            knowhere::Version::GetCurrentVersion().VersionNumber());
+        info.set_current_index_version(vector_version);
         auto* schema = info.mutable_field_schema();
         schema->set_fieldid(100);
         schema->set_name("values");

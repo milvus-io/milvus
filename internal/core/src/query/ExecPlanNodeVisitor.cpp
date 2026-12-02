@@ -538,7 +538,9 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     query_context->set_read_schema(read_schema_);
     query_context->set_read_snapshot(segment->CaptureReadSnapshot());
 
-    query_context->set_search_info(node.search_info_);
+    auto search_info = node.search_info_;
+    search_info.cluster_search_hints = cluster_hints_;
+    query_context->set_search_info(search_info);
     query_context->set_placeholder_group(placeholder_group_);
     if (enable_expr_cache_) {
         query_context->set_enable_expr_cache(true);

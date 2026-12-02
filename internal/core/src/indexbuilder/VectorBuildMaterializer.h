@@ -177,6 +177,11 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
 
     void
     FinishInput(size_t rows);
+    void
+    SetClusterData(std::shared_ptr<const knowhere::ClusterData> data) {
+        AssertOpen("set cluster data");
+        cluster_data_ = std::move(data);
+    }
 
     storage::ArtifactPtr
         Build() &&
@@ -247,6 +252,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     size_t physical_elements_{0};
     std::vector<uint8_t> element_validity_;
     std::optional<VectorScalarInfo> scalar_info_;
+    std::shared_ptr<const knowhere::ClusterData> cluster_data_;
     bool consumed_{false};
     State state_;
     milvus::OpContext* op_context_{nullptr};

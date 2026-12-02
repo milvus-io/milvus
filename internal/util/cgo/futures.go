@@ -98,6 +98,12 @@ func Async(ctx context.Context, f CGOAsyncFunction, opts ...Opt) Future {
 		state:     newFutureState(),
 	}
 
+	// A synchronous native scheduling failure has no C future or callback.
+	if cFuturePtr == nil {
+		future.state.IntoReady()
+		cancel()
+		return future
+	}
 	// register the future to do timeout notification (round-robin across shards).
 	idx := registerSeq.Inc() % managerCount
 	futureManagers[idx].Register(future)
@@ -134,6 +140,9 @@ func (f *futureImpl) BlockAndLeakyGet() (unsafe.Pointer, error) {
 	}
 	defer guard.Unlock()
 
+	if f.future == nil {
+		return nil, merr.WrapErrServiceInternalMsg("failed to create native future for %s", f.opts.name)
+	}
 	var ptr unsafe.Pointer
 	var status C.CStatus
 	getCGOCaller().call("future_leak_and_get", func() {
@@ -159,6 +168,9 @@ func (f *futureImpl) Release() {
 	}
 	defer guard.Unlock()
 
+	if f.future == nil {
+		return
+	}
 	// release the future.
 	getCGOCaller().call("future_destroy", func() {
 		C.future_destroy(f.future)

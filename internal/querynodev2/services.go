@@ -903,6 +903,12 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 		node.manager.Collection.Unref(req.GetReq().GetCollectionID(), 1)
 	}()
 
+	// SearchSegments has no QueryView lease. A retried request from a view
+	// client cannot bind its hints to the worker's current segment selection.
+	if len(req.GetClusterHints()) > 0 {
+		req = proto.CloneOf(req)
+		req.ClusterHints = nil
+	}
 	task := tasks.NewSearchTask(searchCtx, collection, node.manager, req, node.serverID)
 
 	if err := node.scheduler.Add(task); err != nil {
