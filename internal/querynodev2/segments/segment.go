@@ -333,7 +333,10 @@ type LocalSegment struct {
 	baseSegment
 	manager SegmentManager
 	ptrLock *state.LoadStateLock
-	ptr     C.CSegmentInterface // TODO: Remove in future, after move load index into segcore package.
+	// readGate lets an index update wait out the reads inside segcore without
+	// being starved by new ones, see state.ReadGate.
+	readGate state.ReadGate
+	ptr      C.CSegmentInterface // TODO: Remove in future, after move load index into segcore package.
 	// always keep same with csegment.RawPtr(), for eaiser to access,
 	csegment segcore.CSegment
 
@@ -679,6 +682,11 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 	}
 	defer s.ptrLock.Unpin()
 
+	if err := s.readGate.RLock(ctx); err != nil {
+		return nil, err
+	}
+	defer s.readGate.RUnlock()
+
 	hasIndex := s.ExistIndex(searchReq.SearchFieldID())
 	log = log.With(zap.Bool("withIndex", hasIndex))
 	log.Debug("search segment...")
@@ -700,6 +708,11 @@ func (s *LocalSegment) retrieve(ctx context.Context, plan *segcore.RetrievePlan,
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
 	defer s.ptrLock.Unpin()
+
+	if err := s.readGate.RLock(ctx); err != nil {
+		return nil, err
+	}
+	defer s.readGate.RUnlock()
 
 	log.Debug("begin to retrieve")
 
@@ -747,6 +760,11 @@ func (s *LocalSegment) retrieveByOffsets(ctx context.Context, plan *segcore.Retr
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
 	defer s.ptrLock.Unpin()
+
+	if err := s.readGate.RLock(ctx); err != nil {
+		return nil, err
+	}
+	defer s.readGate.RUnlock()
 
 	log.Debug("begin to retrieve by offsets")
 	tr := timerecord.NewTimeRecorder("cgoRetrieveByOffsets")
@@ -1357,11 +1375,16 @@ func (s *LocalSegment) UpdateIndexInfo(ctx context.Context, indexInfo *querypb.F
 	}
 	defer s.ptrLock.Unpin()
 
+	// UpdateSealedSegmentIndex takes the exclusive segment lock in segcore.
+	// Hold new reads at the gate so that the lock is free once the reads
+	// already inside segcore are done.
 	var status C.CStatus
+	s.readGate.Lock()
 	GetDynamicPool().Submit(func() (any, error) {
 		status = C.UpdateSealedSegmentIndex(s.ptr, info.cLoadIndexInfo)
 		return nil, nil
 	}).Await()
+	s.readGate.Unlock()
 
 	if err := HandleCStatus(ctx, &status, "UpdateSealedSegmentIndex failed",
 		zap.Int64("collectionID", s.Collection()),
