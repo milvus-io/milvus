@@ -58,6 +58,7 @@ func newViewTestMetaTable(t *testing.T, catalog *mocks.RootCoordCatalog) *MetaTa
 		dbName2Meta: map[string]*model.Database{
 			viewTestDBName: {ID: viewTestDBID, Name: viewTestDBName},
 		},
+		materializedViewsBySource:    make(map[int64]map[int64]struct{}),
 		collID2Meta:                  map[typeutil.UniqueID]*model.Collection{},
 		partitionName2ID:             map[int64]map[string]int64{},
 		availableCollectionCountByDB: map[int64]int{},

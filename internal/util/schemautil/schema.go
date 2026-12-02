@@ -14,6 +14,7 @@ import (
 // SchemaInfo is a helper function wraps *schemapb.CollectionSchema
 // with extra fields mapping and methods
 type SchemaInfo struct {
+	IsMaterializedView bool
 	*schemapb.CollectionSchema
 	FieldMap              *typeutil.ConcurrentMap[string, int64] // field name to id mapping
 	HasPartitionKeyField  bool

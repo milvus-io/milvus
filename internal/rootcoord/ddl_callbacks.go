@@ -79,6 +79,8 @@ func (c *DDLCallback) registerAliasCallbacks() {
 
 // registerCollectionCallbacks registers the collection callbacks.
 func (c *DDLCallback) registerCollectionCallbacks() {
+	registry.RegisterCreateMaterializedViewV1AckCallback(c.createMaterializedViewAck)
+	registry.RegisterDropMaterializedViewV1AckCallback(c.dropMaterializedViewAck)
 	registry.RegisterCreateCollectionV1AckCallback(c.createCollectionV1AckCallback)
 	registry.RegisterAlterCollectionV2AckCallback(c.alterCollectionV2AckCallback)
 	registry.RegisterDropCollectionV1AckCallback(c.dropCollectionV1AckCallback)

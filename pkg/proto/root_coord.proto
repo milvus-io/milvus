@@ -10,6 +10,9 @@ import "proxy.proto";
 import "etcd_meta.proto";
 
 service RootCoord {
+    rpc CreateMaterializedView(milvus.CreateMaterializedViewRequest) returns (milvus.CreateMaterializedViewResponse){}
+    rpc DropMaterializedView(milvus.DropMaterializedViewRequest) returns (milvus.DropMaterializedViewResponse){}
+
   rpc GetComponentStates(milvus.GetComponentStatesRequest) returns (milvus.ComponentStates) {}
   rpc GetTimeTickChannel(internal.GetTimeTickChannelRequest) returns(milvus.StringResponse) {}
   rpc GetStatisticsChannel(internal.GetStatisticsChannelRequest) returns(milvus.StringResponse){}

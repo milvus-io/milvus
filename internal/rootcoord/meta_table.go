@@ -78,6 +78,8 @@ type MetaTableChecker interface {
 
 //go:generate mockery --name=IMetaTable --structname=MockIMetaTable --output=./  --filename=mock_meta_table.go --with-expecter --inpackage
 type IMetaTable interface {
+	ListMaterializedViewsBySource(sourceID int64, includeUnavailable bool) []*model.Collection
+	UpdateInheritedPartition(ctx context.Context, id, sourcePart, targetPart int64, name string, create bool, tt uint64, results map[string]*message.AppendResult) error
 	MetaTableChecker
 
 	GetDatabaseByID(ctx context.Context, dbID int64, ts Timestamp) (*model.Database, error)
@@ -184,9 +186,10 @@ type MetaTable struct {
 
 	tsoAllocator tso.Allocator
 
-	dbName2Meta map[string]*model.Database              // database name ->  db meta
-	dbID2Name   map[int64]string                        // database id -> name, kept by setDatabaseLocked
-	collID2Meta map[typeutil.UniqueID]*model.Collection // collection id -> collection meta
+	dbName2Meta               map[string]*model.Database // database name ->  db meta
+	dbID2Name                 map[int64]string           // database id -> name, kept by setDatabaseLocked
+	materializedViewsBySource map[int64]map[int64]struct{}
+	collID2Meta               map[typeutil.UniqueID]*model.Collection // collection id -> collection meta
 
 	// collViews holds the CollectionInfo published for each collID2Meta
 	// entry. Writers update it under ddLock; CollectionSource reads it
@@ -241,6 +244,7 @@ func (mt *MetaTable) reload() error {
 	mt.quotaDBGeneration++
 	mt.dbID2Name = make(map[int64]string)
 	mt.collID2Meta = make(map[UniqueID]*model.Collection)
+	mt.materializedViewsBySource = make(map[int64]map[int64]struct{})
 	for _, id := range mt.collViews.Keys() {
 		mt.collViews.Remove(id)
 	}
@@ -840,6 +844,13 @@ func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName
 // the model once ddLock is released. The caller must hold ddLock for
 // writing.
 func (mt *MetaTable) setCollectionLocked(coll *model.Collection) {
+	if coll.MaterializedView != nil {
+		source := coll.MaterializedView.GetMeta().GetSourceBinding().GetSourceCollectionId()
+		if mt.materializedViewsBySource[source] == nil {
+			mt.materializedViewsBySource[source] = make(map[int64]struct{})
+		}
+		mt.materializedViewsBySource[source][coll.CollectionID] = struct{}{}
+	}
 	mt.collID2Meta[coll.CollectionID] = coll
 	mt.collViews.Insert(coll.CollectionID, mt.buildCollectionViewLocked(coll))
 	mt.invalidateQuotaMetadataLocked(coll.CollectionID)
@@ -875,6 +886,14 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 // deleteCollectionLocked removes a collection's model and view. The caller
 // must hold ddLock for writing.
 func (mt *MetaTable) deleteCollectionLocked(collectionID UniqueID) {
+	if coll := mt.collID2Meta[collectionID]; coll != nil && coll.MaterializedView != nil {
+		source := coll.MaterializedView.Meta.SourceBinding.SourceCollectionId
+		targets := mt.materializedViewsBySource[source]
+		delete(targets, collectionID)
+		if len(targets) == 0 {
+			delete(mt.materializedViewsBySource, source)
+		}
+	}
 	delete(mt.collID2Meta, collectionID)
 	mt.collViews.Remove(collectionID)
 	mt.invalidateQuotaMetadataLocked(collectionID)
@@ -913,6 +932,7 @@ func (mt *MetaTable) RemoveCollection(ctx context.Context, collectionID UniqueID
 	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	aliases := mt.listAliasesByID(collectionID)
 	newColl := &model.Collection{
+		MaterializedView:  coll.MaterializedView,
 		CollectionID:      collectionID,
 		Partitions:        model.ClonePartitions(coll.Partitions),
 		Fields:            model.CloneFields(coll.Fields),

@@ -1843,6 +1843,14 @@ func (coord *MixCoordMock) CancelRequests(ctx context.Context, in *milvuspb.Canc
 	return &milvuspb.CancelRequestsResponse{Status: merr.Success()}, nil
 }
 
+func (coord *MixCoordMock) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return &milvuspb.CreateMaterializedViewResponse{Status: merr.Success()}, nil
+}
+
+func (coord *MixCoordMock) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error) {
+	return &milvuspb.DropMaterializedViewResponse{Status: merr.Success()}, nil
+}
+
 func (coord *MixCoordMock) ListLoadedSegments(ctx context.Context, in *querypb.ListLoadedSegmentsRequest, opts ...grpc.CallOption) (*querypb.ListLoadedSegmentsResponse, error) {
 	return &querypb.ListLoadedSegmentsResponse{}, nil
 }

@@ -1275,3 +1275,11 @@ func (s *Server) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.G
 func (s *Server) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
 	return s.mixCoord.GetDataViewRetention(ctx, req)
 }
+
+func (s *Server) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return s.mixCoord.CreateMaterializedView(ctx, in)
+}
+
+func (s *Server) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	return s.mixCoord.DropMaterializedView(ctx, in)
+}

@@ -47,6 +47,9 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return err
 	}
 
+	if collMeta.MaterializedView != nil {
+		return merr.WrapErrParameterInvalidMsg("materialized view partitions are inherited")
+	}
 	partID := common.InvalidPartitionID
 	for _, partition := range collMeta.Partitions {
 		if partition.PartitionName == in.GetPartitionName() {
@@ -95,6 +98,24 @@ func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result mes
 		}
 		// drop all historical partition data when the vchannel is acknowledged.
 		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
+			return err
+		}
+	}
+	for _, target := range c.meta.ListMaterializedViewsBySource(header.CollectionId, false) {
+		for _, pair := range target.MaterializedView.Meta.Partitioning.GetInheritSource().Pairs {
+			if pair.SourcePartitionId != header.PartitionId {
+				continue
+			}
+			for _, channel := range target.VirtualChannelNames {
+				if err := c.mixCoord.NotifyDropPartition(ctx, channel, target.CollectionID, []int64{pair.TargetPartitionId}); err != nil {
+					return err
+				}
+			}
+			if err := c.meta.UpdateInheritedPartition(ctx, target.CollectionID, header.PartitionId, pair.TargetPartitionId, body.PartitionName, false, result.GetControlChannelResult().TimeTick, result.Results); err != nil {
+				return err
+			}
+		}
+		if err := c.ExpireCaches(ctx, ce.NewBuilder().WithLegacyProxyCollectionMetaCache(ce.OptLPCMDBName(body.DbName), ce.OptLPCMPartitionName(body.PartitionName), ce.OptLPCMCollectionID(target.CollectionID), ce.OptLPCMMsgType(commonpb.MsgType_DropPartition))); err != nil {
 			return err
 		}
 	}

@@ -1976,6 +1976,14 @@ func (coord *MixCoordMock) CancelRequests(ctx context.Context, in *milvuspb.Canc
 	return &milvuspb.CancelRequestsResponse{Status: merr.Success()}, nil
 }
 
+func (coord *MixCoordMock) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return &milvuspb.CreateMaterializedViewResponse{Status: merr.Success()}, nil
+}
+
+func (coord *MixCoordMock) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error) {
+	return &milvuspb.DropMaterializedViewResponse{Status: merr.Success()}, nil
+}
+
 func (*MixCoordMock) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest, ...grpc.CallOption) (*datapb.GetDataViewRetentionResponse, error) {
 	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
 }
