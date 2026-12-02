@@ -4300,9 +4300,11 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                     if (!enable_async_load) {
                         return folly::coro::blockingWait(std::move(task));
                     }
+                    // The root coroutine can outlive this callback's bound executor.
                     return folly::coro::blockingWait(
-                        folly::coro::co_withExecutor(async_pool.copy(),
-                                                     std::move(task)));
+                        folly::coro::co_withExecutor(
+                            storage::GetDefaultAsyncLoadExecutor(),
+                            std::move(task)));
                 })
                 .semi();
         load_group_futures.emplace_back(std::move(future));

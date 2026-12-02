@@ -521,6 +521,8 @@ ExecutorPriority(AsyncLoadPriority priority) noexcept {
     return folly::Executor::MID_PRI;
 }
 
+}  // namespace
+
 // Returns the process-wide executor shared by async-load operations.
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor() {
@@ -535,8 +537,6 @@ GetDefaultAsyncLoadExecutor() {
     }();
     return folly::getKeepAliveToken(&executor);
 }
-
-}  // namespace
 
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,

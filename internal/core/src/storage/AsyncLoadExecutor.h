@@ -41,6 +41,10 @@ void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
                                std::array<size_t, 3> weights);
 
+// Process-wide pool for coroutine roots; window work uses bound executors below.
+[[nodiscard]] folly::Executor::KeepAlive<>
+GetDefaultAsyncLoadExecutor();
+
 // Configures workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
 // shrinking may wait for running workers. Existing tasks and keep-alives survive.
