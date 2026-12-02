@@ -287,7 +287,11 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		return nil, err
 	}
 
-	for vchannel := range snapshot.WritePathRecovery.VChannels {
+	param.MVCCManager.QueryMVCC().SetFlushChannelResolver(rs.VChannelManager().QueryMVCCChannel)
+	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
+		if state.MaterializedView != nil {
+			continue
+		}
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)

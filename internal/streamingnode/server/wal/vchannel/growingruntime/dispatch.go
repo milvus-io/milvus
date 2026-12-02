@@ -178,7 +178,7 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 }
 
 func (r *Runtime) applyDeleteRequest(ctx context.Context, timeTick uint64, request *msgpb.DeleteRequest) error {
-	if request == nil {
+	if primaryKeyCount(request.GetPrimaryKeys()) == 0 {
 		return nil
 	}
 	return r.deleteFromSegments(ctx, request.GetPartitionID(), storage.ParseIDs2PrimaryKeysBatch(request.GetPrimaryKeys()), deleteTimestampsFromRequest(timeTick, request))
@@ -189,6 +189,9 @@ func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb
 		return nil
 	}
 	for _, block := range entry.GetDelete().GetBlocks() {
+		if primaryKeyCount(block.GetPrimaryKeys()) == 0 {
+			continue
+		}
 		if err := r.deleteFromSegments(ctx, block.GetPartitionId(), storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys()), deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)); err != nil {
 			return err
 		}

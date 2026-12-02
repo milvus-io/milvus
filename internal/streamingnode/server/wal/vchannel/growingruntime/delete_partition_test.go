@@ -203,3 +203,22 @@ func newPartitionDeleteMessage(t *testing.T, partitionID int64, transactional bo
 	require.NoError(t, err)
 	return txn
 }
+
+func TestEmptyDeleteInLiveAndReplay(t *testing.T) {
+	r := newRuntime()
+	defer r.Close()
+	for i, ids := range []*schemapb.IDs{nil, {}, {IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}}} {
+		tick := uint64(50 + i)
+		msg := message.NewDeleteMessageBuilderV1().WithVChannel("target").
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 2}).
+			WithBody(&msgpb.DeleteRequest{PartitionID: 10, PrimaryKeys: ids}).
+			MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(int64(tick)))
+		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg})
+		require.Equal(t, tick, r.AppliedGrowingTimeTick())
+		require.Equal(t, tick, r.AppliedTransformTimeTick())
+		entry := &streamingpb.TransformLogEntry{TimeTick: 50, Entry: &streamingpb.TransformLogEntry_Delete{
+			Delete: &streamingpb.TransformDeleteEntry{Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 10, PrimaryKeys: ids}}},
+		}}
+		require.NoError(t, r.applyTransformLogEntry(t.Context(), entry))
+	}
+}

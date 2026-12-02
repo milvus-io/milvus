@@ -18,6 +18,7 @@ func TestQueryTransformMessageClassification(t *testing.T) {
 		global   bool
 	}{
 		{message.MessageTypeCreateCollection, true, false},
+		{message.MessageTypeCreateMaterializedView, true, false},
 		{message.MessageTypeDelete, true, false},
 		{message.MessageTypeCommitTxn, true, false},
 		{message.MessageTypeCommitImport, true, false},

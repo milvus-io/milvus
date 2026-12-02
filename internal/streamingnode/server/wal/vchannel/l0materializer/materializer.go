@@ -226,10 +226,10 @@ func splitMaterializeGroups(req MaterializeRequest) []materializeGroup {
 		}
 		for _, entry := range req.Entries[begin:end] {
 			for _, block := range entry.GetDelete().GetBlocks() {
-				pks := storage.ParseIDs2PrimaryKeys(block.GetPrimaryKeys())
-				if len(pks) == 0 {
+				if typeutil.GetSizeOfIDs(block.GetPrimaryKeys()) == 0 {
 					continue
 				}
+				pks := storage.ParseIDs2PrimaryKeys(block.GetPrimaryKeys())
 				partitionID := block.GetPartitionId()
 				group := currentByPartition[partitionID]
 				size := tickSizes[partitionID]
