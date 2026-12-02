@@ -437,7 +437,7 @@ func TestShardInterceptorAlterCollectionSkipsPartialSchemaForFunctionManager(t *
 	defer function.GetManager().Release(collectionID, key)
 
 	shardManager := mock_shards.NewMockShardManager(t)
-	shardManager.EXPECT().AlterCollection(mock.Anything).Return(nil, nil)
+	shardManager.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil, nil)
 	impl := &shardInterceptor{shardManager: shardManager}
 	msg := message.NewAlterCollectionMessageBuilderV2().
 		WithVChannel(vchannel).
@@ -809,13 +809,13 @@ func TestShardInterceptor(t *testing.T) {
 		}).
 		WithBody(&messagespb.ManualFlushMessageBody{}).
 		MustBuildMutable().WithTimeTick(1)
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, nil)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
 	assert.NotNil(t, msgID)
 
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, mockErr)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, mockErr)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.Error(t, err)
 	assert.Nil(t, msgID)
@@ -906,14 +906,14 @@ func TestShardInterceptor(t *testing.T) {
 		}).
 		WithBody(&messagespb.SchemaChangeMessageBody{}).
 		MustBuildMutable().WithTimeTick(1)
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, nil)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
 	assert.NotNil(t, msgID)
 
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, mockErr)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, mockErr)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.Error(t, err)
 	assert.Nil(t, msgID)
@@ -925,14 +925,14 @@ func TestShardInterceptor(t *testing.T) {
 		}).
 		WithBody(&messagespb.TruncateCollectionMessageBody{}).
 		MustBuildMutable().WithTimeTick(1)
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, nil)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
 	assert.NotNil(t, msgID)
 
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything).Return(nil, mockErr)
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().FlushAndFenceSegmentAllocUntil(mock.Anything, mock.Anything, mock.Anything).Return(nil, mockErr)
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.Error(t, err)
 	assert.Nil(t, msgID)
@@ -941,7 +941,7 @@ func TestShardInterceptor(t *testing.T) {
 func TestCreateSnapshotSealsSegmentsBeforeAppend(t *testing.T) {
 	manager := &mock_shards.MockShardManager{}
 	sealed := false
-	patch := mockey.Mock(mockey.GetMethod(manager, "FlushAndFenceSegmentAllocUntil")).To(func(collectionID int64, tt uint64) ([]int64, error) {
+	patch := mockey.Mock(mockey.GetMethod(manager, "FlushAndFenceSegmentAllocUntil")).To(func(collectionID int64, tt uint64, checks ...func([]int64) error) ([]int64, error) {
 		assert.Equal(t, int64(100), collectionID)
 		assert.Equal(t, uint64(200), tt)
 		sealed = true

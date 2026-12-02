@@ -3,11 +3,12 @@ package adaptor
 import (
 	"math"
 
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // recordPayloadBudget charges properties in addition to the configured reserve.
@@ -16,18 +17,7 @@ import (
 // and Woodpecker properties. The reserve remains for framing, trace propagation,
 // TimeTick/Txn fields and the two chunk markers added below this calculation.
 func (w *walAdaptorImpl) recordPayloadBudget(msg message.MutableMessage) (int, error) {
-	budget := w.chunkPayloadSize()
-	if budget <= 0 {
-		return 0, nil
-	}
-	for key, value := range msg.IntoMessageProto().GetProperties() {
-		kv := protowire.SizeTag(1) + protowire.SizeBytes(len(key)) + protowire.SizeTag(2) + protowire.SizeBytes(len(value))
-		budget -= 2 * (protowire.SizeTag(4) + protowire.SizeBytes(kv))
-	}
-	if budget <= 0 {
-		return 0, status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget")
-	}
-	return budget, nil
+	return interceptors.RecordPayloadBudget(msg, w.chunkPayloadSize())
 }
 
 // Check admission before interceptors can allocate segments or update delete/CAS
@@ -73,7 +63,7 @@ func (w *walAdaptorImpl) validateRecordProperties(msg message.MutableMessage) er
 	// properties fit within 1 KiB. Leave this admission headroom in addition to
 	// the framing reserve, so adding them cannot exhaust the final payload
 	// budget after shard state has changed.
-	const interceptorPropertyGrowthReserve = 1024
+	const interceptorPropertyGrowthReserve = paramtable.WALRecordPropertyGrowthReserve
 	if budget <= interceptorPropertyGrowthReserve {
 		return status.NewUnrecoverableError("WAL message properties leave no room for interceptor metadata")
 	}

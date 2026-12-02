@@ -73,7 +73,7 @@ func TestOversizedAppendChunksBelowInterceptorChain(t *testing.T) {
 	observer := &countingAppendInterceptor{}
 	w := newFenceTestWAL(t, walImpls, observer)
 
-	const chunkBudget = 2048
+	const chunkBudget = paramtable.MinWALRecordBudget
 	params := paramtable.Get()
 
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key

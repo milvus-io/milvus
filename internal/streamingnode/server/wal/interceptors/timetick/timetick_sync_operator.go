@@ -70,6 +70,7 @@ type timeTickSyncOperator struct {
 	walShutdownOrFenced   atomic.Bool
 	queryBarriers         map[string]uint64 // scoped frontiers for the current serialized Sync
 	lastPublishedTick     uint64
+	lastPublishedChannels []string
 }
 
 // Channel returns the pchannel info.
@@ -119,6 +120,7 @@ func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, per
 	}
 	impl.queryBarriers = barriers
 	impl.lastPublishedTick = 0
+	impl.lastPublishedChannels = nil
 	defer func() { impl.queryBarriers = nil }()
 
 	err = impl.sendTsMsg(ctx, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -136,7 +138,7 @@ func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, per
 		return nil, err
 	}
 	published := make(map[string]uint64)
-	for vchannel := range barriers {
+	for _, vchannel := range impl.lastPublishedChannels {
 		if impl.lastPublishedTick > 0 {
 			published[vchannel] = impl.lastPublishedTick
 		}
@@ -196,6 +198,40 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			builder.WithNotPersisted()
 		}
 		msg = builder.MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(lastConfirmedMessageID)
+		if persist {
+			currentWAL, err := impl.interceptorBuildParam.WAL.GetWithContext(ctx)
+			if err != nil {
+				return err
+			}
+			params := paramtable.Get()
+			limit := params.WALMaxMessageSize(currentWAL.WALName().String())
+			_, reserve := params.PulsarCfg.GetMessageSizeLimitsFor(limit)
+			if limit > 0 {
+				typed := message.MustAsMutableMVCCBarrierMessageV2(msg)
+				msg.WithWALTerm(impl.Channel().Term)
+				fits := func(n int) bool {
+					typed.OverwriteHeader(&message.MVCCBarrierMessageHeader{Vchannels: channels[:n]})
+					budget, err := interceptors.RecordPayloadBudget(msg, limit-reserve)
+					return err == nil && budget > paramtable.WALRecordPropertyGrowthReserve
+				}
+				// Find the largest encodable prefix. Unpublished scopes remain in the
+				// inspector and are serviced by its next heartbeat, with no extra queue.
+				lo, hi := 0, len(channels)
+				for lo < hi {
+					mid := lo + (hi-lo+1)/2
+					if fits(mid) {
+						lo = mid
+					} else {
+						hi = mid - 1
+					}
+				}
+				if lo == 0 {
+					return status.NewUnrecoverableError("one query barrier scope exceeds the physical record budget")
+				}
+				channels = channels[:lo]
+				typed.OverwriteHeader(&message.MVCCBarrierMessageHeader{Vchannels: channels})
+			}
+		}
 	}
 	if !persist {
 		// there's no persisted message, so no need to send persistent time tick message.
@@ -245,6 +281,7 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 
 	impl.ackDetails.Clear()
 	impl.lastPublishedTick = ts
+	impl.lastPublishedChannels = channels
 	return nil
 }
 

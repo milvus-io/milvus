@@ -223,3 +223,13 @@ func TestQueryRuntimeBarrierFollowsObservedEvents(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, captured.ResourceEventBarrier(ctx), context.Canceled)
 }
+
+func (m *recordingModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}
+
+func (m *messageRecordingModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}

@@ -412,3 +412,8 @@ func testGlobalOptimizer(r *QueryRuntime, key string) globalOptimizer {
 	}
 	return o
 }
+
+func (m fakeIDFModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}

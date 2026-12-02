@@ -25,9 +25,16 @@ func (_m *MockShardManager) EXPECT() *MockShardManager_Expecter {
 	return &MockShardManager_Expecter{mock: &_m.Mock}
 }
 
-// AlterCollection provides a mock function with given fields: msg
-func (_m *MockShardManager) AlterCollection(msg message.MutableAlterCollectionMessageV2) ([]int64, error) {
-	ret := _m.Called(msg)
+// AlterCollection provides a mock function with given fields: msg, checks
+func (_m *MockShardManager) AlterCollection(msg message.MutableAlterCollectionMessageV2, checks ...func([]int64) error) ([]int64, error) {
+	_va := make([]interface{}, len(checks))
+	for _i := range checks {
+		_va[_i] = checks[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, msg)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AlterCollection")
@@ -35,19 +42,19 @@ func (_m *MockShardManager) AlterCollection(msg message.MutableAlterCollectionMe
 
 	var r0 []int64
 	var r1 error
-	if rf, ok := ret.Get(0).(func(message.MutableAlterCollectionMessageV2) ([]int64, error)); ok {
-		return rf(msg)
+	if rf, ok := ret.Get(0).(func(message.MutableAlterCollectionMessageV2, ...func([]int64) error) ([]int64, error)); ok {
+		return rf(msg, checks...)
 	}
-	if rf, ok := ret.Get(0).(func(message.MutableAlterCollectionMessageV2) []int64); ok {
-		r0 = rf(msg)
+	if rf, ok := ret.Get(0).(func(message.MutableAlterCollectionMessageV2, ...func([]int64) error) []int64); ok {
+		r0 = rf(msg, checks...)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]int64)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(message.MutableAlterCollectionMessageV2) error); ok {
-		r1 = rf(msg)
+	if rf, ok := ret.Get(1).(func(message.MutableAlterCollectionMessageV2, ...func([]int64) error) error); ok {
+		r1 = rf(msg, checks...)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -62,13 +69,21 @@ type MockShardManager_AlterCollection_Call struct {
 
 // AlterCollection is a helper method to define mock.On call
 //   - msg message.MutableAlterCollectionMessageV2
-func (_e *MockShardManager_Expecter) AlterCollection(msg interface{}) *MockShardManager_AlterCollection_Call {
-	return &MockShardManager_AlterCollection_Call{Call: _e.mock.On("AlterCollection", msg)}
+//   - checks ...func([]int64) error
+func (_e *MockShardManager_Expecter) AlterCollection(msg interface{}, checks ...interface{}) *MockShardManager_AlterCollection_Call {
+	return &MockShardManager_AlterCollection_Call{Call: _e.mock.On("AlterCollection",
+		append([]interface{}{msg}, checks...)...)}
 }
 
-func (_c *MockShardManager_AlterCollection_Call) Run(run func(msg message.MutableAlterCollectionMessageV2)) *MockShardManager_AlterCollection_Call {
+func (_c *MockShardManager_AlterCollection_Call) Run(run func(msg message.MutableAlterCollectionMessageV2, checks ...func([]int64) error)) *MockShardManager_AlterCollection_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(message.MutableAlterCollectionMessageV2))
+		variadicArgs := make([]func([]int64) error, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(func([]int64) error)
+			}
+		}
+		run(args[0].(message.MutableAlterCollectionMessageV2), variadicArgs...)
 	})
 	return _c
 }
@@ -78,7 +93,7 @@ func (_c *MockShardManager_AlterCollection_Call) Return(_a0 []int64, _a1 error) 
 	return _c
 }
 
-func (_c *MockShardManager_AlterCollection_Call) RunAndReturn(run func(message.MutableAlterCollectionMessageV2) ([]int64, error)) *MockShardManager_AlterCollection_Call {
+func (_c *MockShardManager_AlterCollection_Call) RunAndReturn(run func(message.MutableAlterCollectionMessageV2, ...func([]int64) error) ([]int64, error)) *MockShardManager_AlterCollection_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -866,9 +881,16 @@ func (_c *MockShardManager_FlushAllAndFenceSegmentAllocUntil_Call) RunAndReturn(
 	return _c
 }
 
-// FlushAndFenceSegmentAllocUntil provides a mock function with given fields: collectionID, timetick
-func (_m *MockShardManager) FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64) ([]int64, error) {
-	ret := _m.Called(collectionID, timetick)
+// FlushAndFenceSegmentAllocUntil provides a mock function with given fields: collectionID, timetick, checks
+func (_m *MockShardManager) FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64, checks ...func([]int64) error) ([]int64, error) {
+	_va := make([]interface{}, len(checks))
+	for _i := range checks {
+		_va[_i] = checks[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, collectionID, timetick)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
 
 	if len(ret) == 0 {
 		panic("no return value specified for FlushAndFenceSegmentAllocUntil")
@@ -876,19 +898,19 @@ func (_m *MockShardManager) FlushAndFenceSegmentAllocUntil(collectionID int64, t
 
 	var r0 []int64
 	var r1 error
-	if rf, ok := ret.Get(0).(func(int64, uint64) ([]int64, error)); ok {
-		return rf(collectionID, timetick)
+	if rf, ok := ret.Get(0).(func(int64, uint64, ...func([]int64) error) ([]int64, error)); ok {
+		return rf(collectionID, timetick, checks...)
 	}
-	if rf, ok := ret.Get(0).(func(int64, uint64) []int64); ok {
-		r0 = rf(collectionID, timetick)
+	if rf, ok := ret.Get(0).(func(int64, uint64, ...func([]int64) error) []int64); ok {
+		r0 = rf(collectionID, timetick, checks...)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]int64)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(int64, uint64) error); ok {
-		r1 = rf(collectionID, timetick)
+	if rf, ok := ret.Get(1).(func(int64, uint64, ...func([]int64) error) error); ok {
+		r1 = rf(collectionID, timetick, checks...)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -904,13 +926,21 @@ type MockShardManager_FlushAndFenceSegmentAllocUntil_Call struct {
 // FlushAndFenceSegmentAllocUntil is a helper method to define mock.On call
 //   - collectionID int64
 //   - timetick uint64
-func (_e *MockShardManager_Expecter) FlushAndFenceSegmentAllocUntil(collectionID interface{}, timetick interface{}) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
-	return &MockShardManager_FlushAndFenceSegmentAllocUntil_Call{Call: _e.mock.On("FlushAndFenceSegmentAllocUntil", collectionID, timetick)}
+//   - checks ...func([]int64) error
+func (_e *MockShardManager_Expecter) FlushAndFenceSegmentAllocUntil(collectionID interface{}, timetick interface{}, checks ...interface{}) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
+	return &MockShardManager_FlushAndFenceSegmentAllocUntil_Call{Call: _e.mock.On("FlushAndFenceSegmentAllocUntil",
+		append([]interface{}{collectionID, timetick}, checks...)...)}
 }
 
-func (_c *MockShardManager_FlushAndFenceSegmentAllocUntil_Call) Run(run func(collectionID int64, timetick uint64)) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
+func (_c *MockShardManager_FlushAndFenceSegmentAllocUntil_Call) Run(run func(collectionID int64, timetick uint64, checks ...func([]int64) error)) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(int64), args[1].(uint64))
+		variadicArgs := make([]func([]int64) error, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(func([]int64) error)
+			}
+		}
+		run(args[0].(int64), args[1].(uint64), variadicArgs...)
 	})
 	return _c
 }
@@ -920,7 +950,7 @@ func (_c *MockShardManager_FlushAndFenceSegmentAllocUntil_Call) Return(_a0 []int
 	return _c
 }
 
-func (_c *MockShardManager_FlushAndFenceSegmentAllocUntil_Call) RunAndReturn(run func(int64, uint64) ([]int64, error)) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
+func (_c *MockShardManager_FlushAndFenceSegmentAllocUntil_Call) RunAndReturn(run func(int64, uint64, ...func([]int64) error) ([]int64, error)) *MockShardManager_FlushAndFenceSegmentAllocUntil_Call {
 	_c.Call.Return(run)
 	return _c
 }

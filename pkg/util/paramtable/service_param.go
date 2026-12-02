@@ -52,6 +52,13 @@ const (
 	// 256 KiB.
 	minWALMessageSize = 256 * 1024
 
+	// WALRecordPropertyGrowthReserve bounds properties added by TimeTick/Txn
+	// interceptors after admission (including their repeated broker encoding).
+	WALRecordPropertyGrowthReserve = 1024
+	// MinWALRecordBudget leaves space for existing control-message properties,
+	// interceptor growth and a positive payload after the framing reserve.
+	MinWALRecordBudget = 4 * WALRecordPropertyGrowthReserve
+
 	// defaultPulsarMessageReserveSize is the headroom kept outside the plaintext
 	// message body for the streaming message header, cipher metadata/expansion,
 	// properties added before WAL append, and Pulsar message metadata. Sized
@@ -1569,11 +1576,12 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	if maxMessageSize <= 0 {
 		return 0
 	}
-	if messageReserveSize >= minPulsarMessageReserveSize && messageReserveSize < maxMessageSize {
+	if messageReserveSize >= minPulsarMessageReserveSize && messageReserveSize <= maxMessageSize-MinWALRecordBudget {
 		return messageReserveSize
 	}
 	// Bounded WAL configuration is normalized to at least 256 KiB before it
-	// reaches this helper, so the default reserve always fits in production.
+	// reaches this helper, so the default reserve always leaves the minimum
+	// record budget in production.
 	// Keep the smaller-limit branches defensive for direct callers and
 	// rate-limit the persistent misconfiguration warning globally by call site.
 	//
@@ -1583,9 +1591,9 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	// rather than emitting records that are guaranteed to be rejected.
 	fallback := 0
 	switch {
-	case defaultPulsarMessageReserveSize < maxMessageSize:
+	case defaultPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
 		fallback = defaultPulsarMessageReserveSize
-	case minPulsarMessageReserveSize < maxMessageSize:
+	case minPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
 		fallback = minPulsarMessageReserveSize
 	}
 	mlog.RatedWarn(context.TODO(), rate.Limit(1.0/60.0),

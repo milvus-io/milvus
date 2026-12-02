@@ -226,22 +226,31 @@ func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) 
 }
 
 func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) {
+	if err := r.ApplyCatchupEvent(ctx, event); err != nil {
+		panic(merr.Wrap(err, "failed to apply live event to IDF runtime"))
+	}
+}
+
+func (r *Runtime) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for r.refresh != nil && r.refresh.err == nil && len(r.refresh.pending) >= 1024 && !r.closed {
 		r.cond.Wait()
 	}
 	if r.closed {
-		return
+		return nil
 	}
 	if stage := r.refresh; stage != nil && stage.err == nil && stage.includes(event) {
 		stage.pending = append(stage.pending, event)
 	}
 	for _, field := range r.fields {
 		if field.oracle != nil && field.coverage.includes(event) {
-			field.oracle.ApplyLiveEvent(ctx, event)
+			if err := field.oracle.ApplyCatchupEvent(ctx, event); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 func (*Runtime) Advance(qviews.DataVersion) {}
 func (r *Runtime) Close() {

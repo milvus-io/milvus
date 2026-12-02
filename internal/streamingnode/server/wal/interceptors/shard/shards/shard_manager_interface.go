@@ -53,7 +53,9 @@ type ShardManager interface {
 
 	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error)
 
-	FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64) ([]int64, error)
+	// Optional checks see the complete prospective header segment list under the
+	// shard lock, before any flush/fence mutation. Failure preserves shard state.
+	FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64, checks ...func([]int64) error) ([]int64, error)
 
 	FlushAllAndFenceSegmentAllocUntil(timetick uint64) ([]int64, error)
 
@@ -61,8 +63,8 @@ type ShardManager interface {
 
 	// AlterCollection updates collection state and, for schema changes, flushes and
 	// fences segment allocation atomically within one critical region.
-	// Returns the IDs of flushed segments (non-empty only for schema changes).
-	AlterCollection(msg message.MutableAlterCollectionMessageV2) ([]int64, error)
+	// Checks run before schema/flush mutations; returns the flushed segment IDs.
+	AlterCollection(msg message.MutableAlterCollectionMessageV2, checks ...func([]int64) error) ([]int64, error)
 
 	// CheckIfCollectionSchemaVersionMatch validates insert header schema version against in-memory collection state.
 	CheckIfCollectionSchemaVersionMatch(header *message.InsertMessageHeader) (int32, error)

@@ -270,3 +270,8 @@ func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }
+
+func (m *readSchemas) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}

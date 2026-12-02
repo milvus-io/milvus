@@ -319,7 +319,11 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	manualFlushMsg := message.MustAsMutableManualFlushMessageV2(msg)
 	header := manualFlushMsg.Header()
-	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick())
+	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick(), func(ids []int64) error {
+		header.SegmentIds = ids
+		manualFlushMsg.OverwriteHeader(header)
+		return interceptors.CheckRecordProperties(ctx, msg)
+	})
 	if err != nil {
 		if !msg.IsUnreplicable() || msg.ReplicateHeader() != nil || !errors.Is(err, shards.ErrCollectionNotFound) {
 			return nil, status.NewUnrecoverableError(err.Error())
@@ -358,7 +362,11 @@ func (impl *shardInterceptor) handleCreateSnapshotMessage(ctx context.Context, m
 func (impl *shardInterceptor) handleSchemaChange(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	schemaChangeMsg := message.MustAsMutableSchemaChangeMessageV2(msg)
 	header := schemaChangeMsg.Header()
-	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick())
+	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick(), func(ids []int64) error {
+		header.FlushedSegmentIds = ids
+		schemaChangeMsg.OverwriteHeader(header)
+		return interceptors.CheckRecordProperties(ctx, msg)
+	})
 	if err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
@@ -376,7 +384,11 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 
 	// AlterCollection atomically flushes+fences segments (if schema change) and updates
 	// in-memory schema — all within one critical region of the shard manager.
-	segmentIDs, err := impl.shardManager.AlterCollection(putCollectionMsg)
+	segmentIDs, err := impl.shardManager.AlterCollection(putCollectionMsg, func(ids []int64) error {
+		header.FlushedSegmentIds = ids
+		putCollectionMsg.OverwriteHeader(header)
+		return interceptors.CheckRecordProperties(ctx, msg)
+	})
 	if err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
@@ -460,7 +472,11 @@ func (impl *shardInterceptor) handleFlushAllMessage(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleTruncateCollectionMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	truncateCollectionMsg := message.MustAsMutableTruncateCollectionMessageV2(msg)
 	header := truncateCollectionMsg.Header()
-	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick())
+	segmentIDs, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick(), func(ids []int64) error {
+		header.SegmentIds = ids
+		truncateCollectionMsg.OverwriteHeader(header)
+		return interceptors.CheckRecordProperties(ctx, msg)
+	})
 	if err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
 	}

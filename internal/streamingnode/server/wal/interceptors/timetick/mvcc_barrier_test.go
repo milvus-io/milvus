@@ -37,7 +37,9 @@ func TestMVCCBarrierSyncPersistenceAndDelivery(t *testing.T) {
 				buffer := wab.NewWriteAheadBuffer("barrier", resource.Resource().Logger(), 4096, time.Minute, initial)
 				defer buffer.Close()
 				future := syncutil.NewFuture[wal.WAL]()
-				future.Set(&mock_wal.MockWAL{})
+				mockWAL := &mock_wal.MockWAL{}
+				mockWAL.EXPECT().WALName().Return(message.WALNamePulsar).Maybe()
+				future.Set(mockWAL)
 				op := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{MVCCManager: mvcc.NewMVCCManager(ts), ChannelInfo: types.PChannelInfo{Name: "barrier", Term: 1}, WAL: future, LastTimeTickMessage: initial, LastConfirmedMessageID: id, WriteAheadBuffer: buffer})
 				defer op.Close()
 				if busy {

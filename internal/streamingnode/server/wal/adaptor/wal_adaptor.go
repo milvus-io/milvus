@@ -193,10 +193,11 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 
 	// Setup the term of wal.
 	msg = msg.WithWALTerm(w.Channel().Term)
-	if err := w.validateRecordProperties(msg); err != nil {
-		return nil, err
+	// Budget cache reads and writes must be under the WAL lock, like AlterWAL
+	// invalidation. Volatile confirmations never reach the physical backend.
+	if utility.GetNotPersisted(ctx) == nil {
+		ctx = interceptors.WithRecordPropertiesCheck(ctx, w.validateRecordProperties)
 	}
-	ctx = interceptors.WithRecordPropertiesCheck(ctx, w.validateRecordProperties)
 	ctx = redo.WithCallerContext(ctx)
 
 	// we need to promise the state of wal kept consistent with the memory state of streamingnode.

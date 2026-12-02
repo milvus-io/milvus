@@ -258,7 +258,7 @@ ownership protocol is fully integrated. See the
 
 ### Live application failures: current PR decision
 
-The preparation retry protocol above does not apply to live events. In this PR,
+The preparation retry protocol above does not apply to events on a Ready runtime.
 GrowingRuntime and IDF keep their fail-fast behavior: an application error
 panics the SN process. Do not skip the event, advance its MVCC frontier, or retry
 the entire event on the existing runtime. A transaction or multi-segment event
@@ -284,8 +284,12 @@ Known limitation: legacy delegator Delete supports retries and marks failed
 segments offline for QueryCoord repair. New SN live Delete does not implement
 that retry/offline path; a returned Delete error follows the same panic path as
 Insert. Historical Delete replay during Prepare instead returns errors to the
-preparation machinery. Pending live events drained at the end of initialization
-still use live application and can panic.
+preparation machinery. Pending events drained during initialization or staged growing/IDF refresh use
+error-returning catchup application. A failure, including cancellation during
+body decoding, discards the unpublished runtime or staged resources without
+publishing readiness/coverage. An event may have partially modified that private
+state, so it must not be retried on the same instance. Ready live application
+retains the fail-fast behavior above.
 
 RecoveryStorage's existing PoisonedRelease protocol protects persistence/Ack
 completion and WAL retention. QueryRuntime owns plain immutable references,

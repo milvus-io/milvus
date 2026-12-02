@@ -107,11 +107,13 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 		}
 	}
 	initial := r.takeInitialBatch()
-	r.applyBatch(ctx, initial)
+	if err := r.applyInitialBatch(ctx, initial); err != nil {
+		return err
+	}
 	// Serialize the initial watermark with Advance and module event application.
 	r.applyMu.Lock()
 	r.mu.Lock()
-	if r.state == queryRuntimeClosed {
+	if r.state == queryRuntimeClosed || ctx.Err() != nil {
 		r.mu.Unlock()
 		r.applyMu.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -469,3 +471,25 @@ var (
 	runtimePrepareVersion = stage.New("streamingNode", "prepare", "data_version")
 	runtimeInitialize     = stage.New("streamingNode", "prepare", "runtime_initialize")
 )
+
+func (r *QueryRuntime) applyInitialBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	r.mu.Lock()
+	modules := append([]QueryRuntimeModule(nil), r.modules...)
+	r.mu.Unlock()
+	for _, event := range batch {
+		if event.Barrier != nil {
+			event.Barrier()
+			continue
+		}
+		for _, module := range modules {
+			if module != nil {
+				if err := module.ApplyCatchupEvent(ctx, event); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

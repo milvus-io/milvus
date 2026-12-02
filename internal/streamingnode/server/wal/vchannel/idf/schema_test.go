@@ -335,3 +335,36 @@ func TestEmptyRequiredFieldsDoNotCreateBM25Resources(t *testing.T) {
 	require.Empty(t, binding.fields)
 	require.Empty(t, r.fields)
 }
+
+func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
+	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	defer r.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := bm25Insert(t, 20, 2, 11)
+	msg := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: message.MustAsImmutableInsertMessageV1(source).Header().Partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(11).WithLastConfirmedUseMessageID().IntoImmutableMessage(source.MessageID())
+	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
+	resources := mockey.Mock((*Provider).getSealedBM25Resources).To(func(*Provider, context.Context, int64, string, qviews.DataVersion, []int64, uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
+		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg})
+		return nil, nil
+	}).Build()
+	defer resources.UnPatch()
+	var apply func(*oracleRuntime, context.Context, message.ImmutableMessage) error
+	var staged *oracleRuntime
+	application := mockey.Mock((*oracleRuntime).applyLiveMessage).Origin(&apply).To(func(next *oracleRuntime, ctx context.Context, msg message.ImmutableMessage) error {
+		staged = next
+		cancel()
+		return apply(next, ctx, msg)
+	}).Build()
+	defer application.UnPatch()
+	view.RequiredFields = testRequiredFields(view.Schema)
+	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool { install(view); return true }
+	require.NoError(t, r.Prepare(t.Context(), view))
+	binding := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: view.SegmentSnapshot.DataVersion.IntoProto()}}).(*viewBinding)
+	defer binding.Release()
+	require.ErrorIs(t, binding.Prepare(ctx, nil), context.Canceled)
+	require.NotNil(t, staged)
+	require.True(t, staged.closed)
+	require.Nil(t, binding.fields[0].oracle)
+	require.Nil(t, r.refresh)
+}

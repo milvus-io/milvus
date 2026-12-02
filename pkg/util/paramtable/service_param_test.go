@@ -790,3 +790,15 @@ func TestTLSAllowedPath(t *testing.T) {
 		})
 	}
 }
+
+func TestReserveLeavesControlMessageBudget(t *testing.T) {
+	for _, limit := range []int{minWALMessageSize, 2 * 1024 * 1024} {
+		for _, remaining := range []int{1, 1024, MinWALRecordBudget - 1, MinWALRecordBudget} {
+			reserve := normalizePulsarMessageReserve(limit, limit-remaining)
+			assert.GreaterOrEqual(t, limit-reserve, MinWALRecordBudget)
+			if remaining == MinWALRecordBudget {
+				assert.Equal(t, limit-remaining, reserve)
+			}
+		}
+	}
+}

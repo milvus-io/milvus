@@ -858,3 +858,18 @@ func (m *Manager) prepareReady(ctx context.Context, key qviews.QueryViewKey, onR
 	m.mu.Unlock()
 	return m.prepareViewRef(ctx, key, ref, runtime, onReady)
 }
+
+func (m *blockingQueryRuntimeModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}
+
+func (m *gatedQueryRuntimeModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}
+
+func (m *versionedQueryRuntimeModule) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	m.ApplyLiveEvent(ctx, event)
+	return nil
+}

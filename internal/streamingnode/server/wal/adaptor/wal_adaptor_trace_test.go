@@ -68,7 +68,7 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
 	// Leave room for properties as well as the chunk payload.
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
-	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-1024)))
+	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-paramtable.MinWALRecordBudget)))
 	t.Cleanup(func() {
 		assert.NoError(t, params.Reset(reserveSizeKey))
 		assert.NoError(t, params.Reset(maxMessageSizeKey))
@@ -102,7 +102,7 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 		writeMetrics:     writeMetrics,
 	}
 
-	msg := newOversizedTestInsertMessage(t, 1024).
+	msg := newOversizedTestInsertMessage(t, paramtable.MinWALRecordBudget).
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), 1)
@@ -136,7 +136,7 @@ func TestAppendWithOptionalChunkingAlwaysSplitsOversizedPayload(t *testing.T) {
 
 	// A budget both messages below can be compared against: the oversized
 	// insert must exceed it while an ordinary time tick stays well under.
-	const chunkBudget = 2048
+	const chunkBudget = paramtable.MinWALRecordBudget
 	params := paramtable.Get()
 
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key

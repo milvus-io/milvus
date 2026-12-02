@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -53,7 +54,7 @@ func TestChunkBudgetAccountsForLargeProperties(t *testing.T) {
 	}
 }
 
-func TestPropertiesTooLargeRejectedBeforeInterceptors(t *testing.T) {
+func TestPropertiesTooLargeRejectedUnderWALLock(t *testing.T) {
 	resource.InitForTest(t)
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
@@ -71,8 +72,8 @@ func TestPropertiesTooLargeRejectedBeforeInterceptors(t *testing.T) {
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	select {
 	case <-gate.insertEntered:
-		t.Fatal("must reject before interceptor state changes")
 	default:
+		t.Fatal("expected admission after acquiring the interceptor lock")
 	}
 }
 
@@ -128,4 +129,55 @@ func TestAdmissionLeavesRoomForInterceptorProperties(t *testing.T) {
 	_, err = w.Append(t.Context(), raw)
 	require.ErrorContains(t, err, "interceptor metadata")
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}
+
+func TestVolatileBarrierBypassesPhysicalAdmission(t *testing.T) {
+	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("volatile barrier reached backend")
+		return nil, nil
+	})}
+	w := newFenceTestWAL(t, backend)
+	id := walimplstest.NewTestMessageID(1)
+	msg := message.NewMVCCBarrierMessageBuilderV2().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{strings.Repeat("v", 3*1024*1024)}}).WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel().WithNotPersisted().MustBuildMutable().WithTimeTick(2).WithLastConfirmed(id)
+	ctx := utility.WithNotPersisted(t.Context(), &utility.NotPersistedHint{MessageID: id})
+	_, err := w.Append(ctx, msg)
+	require.NoError(t, err)
+	require.Zero(t, w.chunkPayloadSizeAt.Load(), "a volatile append must not touch the physical budget cache")
+}
+
+func TestRecordAdmissionWaitsForWALLock(t *testing.T) {
+	gate := &fenceTestGateInterceptor{insertEntered: make(chan struct{}), releaseInsert: make(chan struct{})}
+	w := newFenceTestWAL(t, &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		return finishFenceTestAppend(ctx, 1), nil
+	})}, gate)
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.Append(t.Context(), newOversizedTestInsertMessage(t, 1).WithTimeTick(2).WithLastConfirmedUseMessageID())
+		done <- err
+	}()
+	waitFenceTestSignal(t, gate.insertEntered)
+	cacheAt := w.chunkPayloadSizeAt.Load()
+	close(gate.releaseInsert)
+	require.NoError(t, waitFenceTestError(t, done))
+	require.Zero(t, cacheAt, "waiting appends cannot publish a budget outside the AlterWAL lock")
+}
+
+func TestMinimumNormalizedBudgetAdmitsControlMessages(t *testing.T) {
+	w := newFenceTestWAL(t, &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		return finishFenceTestAppend(ctx, 1), nil
+	})})
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
+	defer params.Reset(params.PulsarCfg.MessageReserveSize.Key)
+	for _, reserve := range []string{"261120", "258048"} {
+		require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, reserve))
+		w.chunkPayloadSizeAt.Store(0)
+		id := walimplstest.NewTestMessageID(1)
+		tick := message.NewTimeTickMessageBuilderV1().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&message.TimeTickMsg{}).WithAllVChannel().MustBuildMutable().WithTimeTick(2).WithLastConfirmed(id)
+		for _, msg := range []message.MutableMessage{tick, newFenceTestAlterWALMessage()} {
+			_, err := w.Append(t.Context(), msg)
+			require.NoError(t, err)
+		}
+	}
 }

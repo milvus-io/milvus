@@ -572,21 +572,28 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 }
 
 func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) {
+	if err := r.ApplyCatchupEvent(ctx, event); err != nil {
+		panic(merr.Wrap(err, "failed to apply live event to IDF runtime"))
+	}
+}
+
+func (r *oracleRuntime) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	r.mu.RLock()
 	closed := r.closed
 	r.mu.RUnlock()
 	if closed {
-		return
+		return nil
 	}
 	if event.Message != nil {
 		if err := r.applyLiveMessage(ctx, event.Message); err != nil {
-			panic(merr.Wrap(err, "failed to apply live event to IDF oracle runtime"))
+			return err
 		}
-		return
+		return nil
 	}
 	if event.SegmentSealed != nil {
 		r.applySegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
 	}
+	return nil
 }
 
 // The old oracle keeps its historical contributions after a function is

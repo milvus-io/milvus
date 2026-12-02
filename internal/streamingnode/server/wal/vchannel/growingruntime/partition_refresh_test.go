@@ -247,3 +247,40 @@ func TestPreparePartitionsCancellationDuringSnapshotLoad(t *testing.T) {
 		require.Zero(t, r.queryRefs)
 	})
 }
+
+func TestPreparePartitionsCancellationDuringCatchup(t *testing.T) {
+	mockey.PatchConvey("cancel a staged event after snapshot loading, preserving the serving runtime", t, func() {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := newRuntime()
+		defer r.Close()
+		view := walview.VChannelWALView{PartitionIDs: []int64{10}, CaptureQueryView: func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+			install(walview.VChannelWALView{BaseGrowingTimeTick: 10})
+			return true
+		}}
+		require.NoError(t, r.Prepare(t.Context(), view))
+		r.appliedGrowingTimeTick.Store(10)
+		event := walview.VChannelResourceEvent{Message: newTestTransformDeleteMessage(t, "v1", 11)}
+		var staged *Runtime
+		mockey.Mock((*Runtime).prepareSegments).To(func(next *Runtime, _ context.Context, _ walview.VChannelWALView) error {
+			staged = next
+			r.eventMu.Lock()
+			r.refresh.pending = append(r.refresh.pending, event)
+			r.eventMu.Unlock()
+			return nil
+		}).Build()
+		var dispatch func(*Runtime, context.Context, message.ImmutableMessage, bool, bool) error
+		mockey.Mock((*Runtime).dispatchMessage).Origin(&dispatch).To(func(next *Runtime, ctx context.Context, msg message.ImmutableMessage, growing, transform bool) error {
+			cancel()
+			return dispatch(next, ctx, msg, growing, transform)
+		}).Build()
+		require.ErrorIs(t, r.PreparePartitions(ctx, &viewpb.QueryViewMeta{}, []int64{20}), context.Canceled)
+		require.NotNil(t, staged)
+		require.True(t, staged.closed)
+		require.False(t, r.closed)
+		require.False(t, r.partitionLoaded(20))
+		require.True(t, r.partitionLoaded(10))
+		require.EqualValues(t, 10, r.appliedGrowingTimeTick.Load())
+		require.Zero(t, r.queryRefs)
+	})
+}
