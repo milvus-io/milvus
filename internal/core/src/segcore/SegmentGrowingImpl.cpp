@@ -4261,8 +4261,6 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
-    auto pool =
-        ThreadPools::GetMiddleLoadExecutor(op_ctx, load_info_.priority());
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
@@ -4275,6 +4273,9 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                 id_);
             continue;
         }
+        // Keep each bound executor alive until its group's callbacks finish.
+        auto pool =
+            ThreadPools::GetMiddleLoadExecutor(op_ctx, load_info_.priority());
         auto async_pool =
             enable_async_load
                 ? storage::ResolveAsyncLoadExecutor(
@@ -4282,7 +4283,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                 : folly::Executor::KeepAlive<>{};
         auto future =
             folly::via(
-                pool.get(),
+                std::move(pool),
                 [this,
                  column_groups,
                  properties,
