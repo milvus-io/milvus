@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -347,8 +348,7 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		mlog.String("dataType", req.GetFieldType().String()),
 		mlog.Int64("version", req.GetVersion()),
 		mlog.Int64("dim", req.GetDim()),
-		mlog.Float64("trainSizeRatio", req.GetMaxTrainSizeRatio()),
-		mlog.Int64("numClusters", req.GetNumClusters()),
+		mlog.String("mode", req.GetMode().String()),
 		mlog.Int64("taskSlot", req.GetTaskSlot()),
 	)
 
@@ -361,11 +361,19 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		return merr.Status(err), nil
 	}
 
+	if req.GetMode() != clusteringpb.AnalyzeMode_TrainAndAssign && req.GetMode() != clusteringpb.AnalyzeMode_AssignOnly {
+		return merr.Status(merr.WrapErrParameterInvalidMsg("unsupported Analyze mode %s", req.GetMode())), nil
+	}
+	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	if err != nil {
+		return merr.Status(err), nil
+	}
 	taskCtx, taskCancel := context.WithCancel(node.ctx)
 	key := index.Key{ClusterID: req.GetClusterID(), TaskID: req.GetTaskID()}
 	info := &index.AnalyzeTaskInfo{
-		Cancel: taskCancel,
-		State:  indexpb.JobState_JobStateInProgress,
+		Version: req.GetVersion(),
+		Cancel:  taskCancel,
+		State:   indexpb.JobState_JobStateInProgress,
 	}
 	if oldInfo := node.taskManager.LoadOrStoreAnalyzeTask(key.ClusterID, key.TaskID, info); oldInfo != nil {
 		taskCancel()
@@ -374,7 +382,7 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		mlog.Warn(context.TODO(), "duplicated analyze task", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	t := index.NewAnalyzeTask(taskCtx, taskCancel, req, node.taskManager, info, pluginContext, resource)
+	t := index.NewAnalyzeTask(taskCtx, taskCancel, req, cm, node.taskManager, info, pluginContext, resource)
 	ret := merr.Success()
 	if err := node.taskScheduler.TaskQueue.Enqueue(t); err != nil {
 		taskCancel()
@@ -547,6 +555,7 @@ func (node *DataNode) queryAnalyzeTask(ctx context.Context, req *workerpb.QueryJ
 				TaskID:        taskID,
 				State:         info.State,
 				FailReason:    info.FailReason,
+				Version:       info.Version,
 				CentroidsFile: info.CentroidsFile,
 			})
 		}

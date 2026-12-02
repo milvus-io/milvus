@@ -89,10 +89,10 @@ WriteRecordBatchesToV3(
     const SchemaPtr& schema,
     const std::string& base_path,
     const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
-    const std::string& column_group_pattern) {
+    const std::string& column_group_pattern,
+    milvus_storage::api::Properties props = {}) {
     std::filesystem::create_directories(base_path);
     auto loon_schema = schema->ConvertToLoonArrowSchema();
-    milvus_storage::api::Properties props;
     milvus_storage::api::SetValue(
         props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
     milvus_storage::api::SetValue(
@@ -102,8 +102,7 @@ WriteRecordBatchesToV3(
     milvus_storage::api::SetValue(props,
                                   PROPERTY_WRITER_SCHEMA_BASE_PATTERNS,
                                   column_group_pattern.c_str());
-    milvus_storage::api::SetValue(
-        props, PROPERTY_WRITER_FORMAT, LOON_FORMAT_PARQUET);
+    props.try_emplace(PROPERTY_WRITER_FORMAT, std::string(LOON_FORMAT_PARQUET));
     auto shared_properties =
         std::make_shared<const milvus_storage::api::Properties>(
             std::move(props));

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,6 +44,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestGlobalClusterJobErrorsAreTerminal(t *testing.T) {
+	npa := &statsTask{req: &workerpb.CreateStatsRequest{SubJobType: indexpb.StatsSubJob_ClusterNPA}}
+	oom := fmt.Errorf("training: %w", merr.SegcoreError(int32(merr.CodeMemAllocateFailed), "allocator failed"))
+	for _, task := range []Task{&analyzeTask{}, npa} {
+		for _, err := range []error{oom, syscall.ENOMEM, merr.ErrServiceMemoryLimitExceeded, merr.ErrDataIntegrity, merr.SegcoreError(int32(merr.CodeDataFormatBroken), "invalid vector shape")} {
+			require.Equal(t, indexpb.JobState_JobStateFailed, stateFromTaskError(task, err))
+		}
+		require.Equal(t, indexpb.JobState_JobStateRetry, stateFromTaskError(task, errCancel))
+		require.Equal(t, indexpb.JobState_JobStateRetry, stateFromTaskError(task, merr.SegcoreError(int32(merr.CodeS3Error), "temporary storage failure")))
+	}
+	require.Equal(t, indexpb.JobState_JobStateRetry, stateFromTaskError(&statsTask{req: &workerpb.CreateStatsRequest{}}, oom))
+}
 
 func TestGetStateFromError(t *testing.T) {
 	t.Run("sparse conversion limit is terminal but allocation failures retry", func(t *testing.T) {
@@ -761,7 +775,7 @@ func TestIndexTaskGetResource(t *testing.T) {
 	assert.Equal(t, want, NewStatsTask(ctx, cancel,
 		&workerpb.CreateStatsRequest{}, manager, nil, nil, nil, want).GetResource())
 	assert.Equal(t, want, NewAnalyzeTask(ctx, cancel,
-		&workerpb.AnalyzeRequest{}, manager, nil, nil, want).GetResource())
+		&workerpb.AnalyzeRequest{}, nil, manager, nil, nil, want).GetResource())
 
 	// A coordinator that predates the properties books nothing.
 	assert.True(t, NewIndexBuildTask(ctx, cancel,
@@ -769,7 +783,7 @@ func TestIndexTaskGetResource(t *testing.T) {
 	assert.True(t, NewStatsTask(ctx, cancel,
 		&workerpb.CreateStatsRequest{}, manager, nil, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
 	assert.True(t, NewAnalyzeTask(ctx, cancel,
-		&workerpb.AnalyzeRequest{}, manager, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
+		&workerpb.AnalyzeRequest{}, nil, manager, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
 }
 
 func newTestTaskScheduler(ctx context.Context) *TaskScheduler {

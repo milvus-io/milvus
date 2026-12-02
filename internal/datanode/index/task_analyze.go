@@ -19,9 +19,10 @@ package index
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/analyzecgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
@@ -29,7 +30,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
@@ -42,12 +44,15 @@ type analyzeTask struct {
 	cancel context.CancelFunc
 	req    *workerpb.AnalyzeRequest
 
-	tr       *timerecord.TimeRecorder
-	queueDur time.Duration
-	manager  *TaskManager
-	info     *AnalyzeTaskInfo
-	analyze  analyzecgowrapper.CodecAnalyze
-	resource taskcommon.Resource
+	tr                    *timerecord.TimeRecorder
+	queueDur              time.Duration
+	cm                    storage.ChunkManager
+	expectedCentroidsFile string
+	expectedCentroidBytes int64
+	manager               *TaskManager
+	info                  *AnalyzeTaskInfo
+	analyze               analyzecgowrapper.CodecAnalyze
+	resource              taskcommon.Resource
 
 	pluginContext *indexcgopb.StoragePluginContext
 }
@@ -55,6 +60,7 @@ type analyzeTask struct {
 func NewAnalyzeTask(ctx context.Context,
 	cancel context.CancelFunc,
 	req *workerpb.AnalyzeRequest,
+	cm storage.ChunkManager,
 	manager *TaskManager,
 	info *AnalyzeTaskInfo,
 	pluginContext *indexcgopb.StoragePluginContext,
@@ -66,6 +72,7 @@ func NewAnalyzeTask(ctx context.Context,
 		cancel:        cancel,
 		req:           req,
 		manager:       manager,
+		cm:            cm,
 		info:          info,
 		pluginContext: pluginContext,
 		resource:      resource,
@@ -104,99 +111,17 @@ func (at *analyzeTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
-	storageConfig := &clusteringpb.StorageConfig{
-		Address:                     req.GetStorageConfig().GetAddress(),
-		AccessKeyID:                 req.GetStorageConfig().GetAccessKeyID(),
-		SecretAccessKey:             req.GetStorageConfig().GetSecretAccessKey(),
-		UseSSL:                      req.GetStorageConfig().GetUseSSL(),
-		BucketName:                  req.GetStorageConfig().GetBucketName(),
-		RootPath:                    req.GetStorageConfig().GetRootPath(),
-		UseIAM:                      req.GetStorageConfig().GetUseIAM(),
-		IAMEndpoint:                 req.GetStorageConfig().GetIAMEndpoint(),
-		StorageType:                 req.GetStorageConfig().GetStorageType(),
-		UseVirtualHost:              req.GetStorageConfig().GetUseVirtualHost(),
-		Region:                      req.GetStorageConfig().GetRegion(),
-		CloudProvider:               req.GetStorageConfig().GetCloudProvider(),
-		RequestTimeoutMs:            req.GetStorageConfig().GetRequestTimeoutMs(),
-		MaxConnections:              req.GetStorageConfig().GetMaxConnections(),
-		SslCACert:                   req.GetStorageConfig().GetSslCACert(),
-		GcpCredentialJSON:           req.GetStorageConfig().GetGcpCredentialJSON(),
-		SslTlsMinVersion:            req.GetStorageConfig().GetSslTlsMinVersion(),
-		UseCrc32CChecksum:           req.GetStorageConfig().GetUseCrc32CChecksum(),
-		TalonMode:                   req.GetStorageConfig().GetTalonMode(),
-		TalonEnabledStages:          req.GetStorageConfig().GetTalonEnabledStages(),
-		TalonSmallReadThreshold:     req.GetStorageConfig().GetTalonSmallReadThreshold(),
-		TalonCoordinator:            req.GetStorageConfig().GetTalonCoordinator(),
-		TalonNamespace:              req.GetStorageConfig().GetTalonNamespace(),
-		TalonBlockSize:              req.GetStorageConfig().GetTalonBlockSize(),
-		TalonMaxIdlePerAddr:         req.GetStorageConfig().GetTalonMaxIdlePerAddr(),
-		TalonEnableForExternalTable: req.GetStorageConfig().GetTalonEnableForExternalTable(),
-	}
-
-	n := len(req.GetSegmentStats())
-	numRowsMap := make(map[int64]int64, n)
-	segmentInsertFilesMap := make(map[int64]*clusteringpb.InsertFiles, n)
-	manifestPathsMap := make(map[int64]string, n)
-
-	for segID, stats := range req.GetSegmentStats() {
-		numRowsMap[segID] = stats.GetNumRows()
-
-		if manifest := stats.GetManifestPath(); manifest != "" {
-			// StorageV3: forward the manifest string; C++ resolves files via loon.
-			manifestPathsMap[segID] = manifest
-			continue
-		}
-
-		// V1: reconstruct insert-log paths from logIDs.
-		insertFiles := make([]string, 0, len(stats.GetLogIDs()))
-		for _, id := range stats.GetLogIDs() {
-			path := metautil.BuildInsertLogPath(req.GetStorageConfig().RootPath,
-				req.GetCollectionID(), req.GetPartitionID(), segID, req.GetFieldID(), id)
-			insertFiles = append(insertFiles, path)
-		}
-		segmentInsertFilesMap[segID] = &clusteringpb.InsertFiles{InsertFiles: insertFiles}
-	}
-
-	field := req.GetField()
-	if field == nil || field.GetDataType() == schemapb.DataType_None {
-		field = &schemapb.FieldSchema{
-			FieldID:  req.GetFieldID(),
-			Name:     req.GetFieldName(),
-			DataType: req.GetFieldType(),
-		}
-	}
-
-	return &clusteringpb.AnalyzeInfo{
-		ClusterID:       req.GetClusterID(),
-		BuildID:         req.GetTaskID(),
-		CollectionID:    req.GetCollectionID(),
-		PartitionID:     req.GetPartitionID(),
-		Version:         req.GetVersion(),
-		Dim:             req.GetDim(),
-		StorageConfig:   storageConfig,
-		NumClusters:     req.GetNumClusters(),
-		TrainSize:       int64(float64(hardware.GetMemoryCount()) * req.GetMaxTrainSizeRatio()),
-		MinClusterRatio: req.GetMinClusterSizeRatio(),
-		MaxClusterRatio: req.GetMaxClusterSizeRatio(),
-		MaxClusterSize:  req.GetMaxClusterSize(),
-		NumRows:         numRowsMap,
-		InsertFiles:     segmentInsertFilesMap,
-		FieldSchema:     field,
-		ManifestPaths:   manifestPathsMap,
-	}
-}
-
 func (at *analyzeTask) Execute(ctx context.Context) error {
-	var err error
-
 	log := mlog.With(mlog.String("clusterID", at.req.GetClusterID()),
 		mlog.Int64("TaskID", at.req.GetTaskID()), mlog.Int64("Collection", at.req.GetCollectionID()),
 		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()))
 
 	log.Info(ctx, "Begin to build analyze task")
 
-	analyzeInfo := buildAnalyzeInfo(at.req)
+	analyzeInfo, err := at.prepareAnalyzeInfo(ctx)
+	if err != nil {
+		return err
+	}
 
 	at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
 	if err != nil {
@@ -220,10 +145,13 @@ func (at *analyzeTask) PostExecute(ctx context.Context) error {
 	}
 	defer gc()
 
-	centroidsFile, _, _, _, err := at.analyze.GetResult(len(at.req.GetSegmentStats()))
+	centroidsFile, centroidsBytes, err := at.analyze.GetCentroidsMeta()
 	if err != nil {
-		log.Error(ctx, "failed to upload index", mlog.Err(err))
+		log.Error(ctx, "failed to get analyze centroids meta", mlog.Err(err))
 		return err
+	}
+	if at.req.GetMode() == clusteringpb.AnalyzeMode_AssignOnly && (centroidsFile != at.expectedCentroidsFile || centroidsBytes != at.expectedCentroidBytes) {
+		return merr.WrapErrDataIntegrityMsg("AssignOnly centroids meta differs from frozen snapshot")
 	}
 	log.Info(ctx, "analyze result", mlog.String("centroidsFile", centroidsFile))
 
@@ -270,5 +198,51 @@ func (at *analyzeTask) Reset() {
 	at.tr = nil
 	at.queueDur = 0
 	at.manager = nil
+	at.cm = nil
+	at.expectedCentroidsFile = ""
+	at.expectedCentroidBytes = 0
 	at.pluginContext = nil
+}
+
+func (at *analyzeTask) prepareAnalyzeInfo(ctx context.Context) (*clusteringpb.AnalyzeInfo, error) {
+	req := at.req
+	if mode := req.GetMode(); mode != clusteringpb.AnalyzeMode_TrainAndAssign && mode != clusteringpb.AnalyzeMode_AssignOnly {
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported Analyze mode %s", mode)
+	}
+	info := buildAnalyzeInfo(req)
+	if req.GetMode() == clusteringpb.AnalyzeMode_AssignOnly {
+		if at.cm == nil {
+			return nil, merr.WrapErrServiceInternalMsg("missing object store for AssignOnly Analyze task")
+		}
+		ref := req.GetExpectedSnapshot()
+		root := at.cm.RootPath()
+		if _, _, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath()); !ok {
+			return nil, merr.WrapErrDataIntegrityMsg("Analyze snapshot is outside configured storage root")
+		}
+		data, err := at.cm.Read(ctx, ref.GetPath())
+		if err != nil {
+			return nil, merr.Wrap(err, "read frozen Analyze snapshot")
+		}
+		snapshot, err := clusterutil.UnmarshalSnapshot(data)
+		if err != nil {
+			return nil, err
+		}
+		m := snapshot.Metadata()
+		if err := clusterutil.ValidateSnapshotBinding(m, ref); err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "mismatched frozen Analyze snapshot")
+		}
+		if scope := m.GetScope(); scope.GetCollectionId() != req.GetCollectionID() || scope.GetPartitionId() != req.GetPartitionID() || scope.GetFieldId() != req.GetFieldID() {
+			return nil, merr.WrapErrDataIntegrityMsg("AssignOnly snapshot scope differs from Analyze request")
+		}
+		if root != "" && !strings.HasPrefix(m.GetCentroidsFile(), strings.TrimSuffix(root, "/")+"/") {
+			return nil, merr.WrapErrDataIntegrityMsg("AssignOnly centroids file is outside configured storage root")
+		}
+		if int64(len(m.GetClusterIds())) != req.GetNumClusters() || m.GetMetricType() != req.GetMetricType() || m.GetDataType() != info.GetFieldSchema().GetDataType() || m.GetDim() != info.GetDim() {
+			return nil, merr.WrapErrDataIntegrityMsg("AssignOnly input differs from frozen centroid geometry")
+		}
+		info.CentroidsFile = m.GetCentroidsFile()
+		at.expectedCentroidsFile = m.GetCentroidsFile()
+		at.expectedCentroidBytes = m.GetCentroidsFileSize()
+	}
+	return info, nil
 }

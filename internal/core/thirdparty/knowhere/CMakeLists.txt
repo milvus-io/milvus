@@ -31,8 +31,13 @@ endif ()
 
 if ( INDEX_ENGINE STREQUAL "cardinal" )
     set(WITH_CARDINAL ON CACHE BOOL "" FORCE )
+    string(TOUPPER "${INDEX_ENGINE}" MILVUS_CLUSTER_ENGINE_UPPER)
+    set(MILVUS_TEST_CLUSTER_BACKEND ON CACHE INTERNAL "Test the registered vector clustering backend")
+    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "${MILVUS_CLUSTER_ENGINE_UPPER}_KMEANS" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
 else ()
     set(WITH_CARDINAL OFF CACHE BOOL "" FORCE )
+    set(MILVUS_TEST_CLUSTER_BACKEND OFF CACHE INTERNAL "Test the registered vector clustering backend")
+    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
 endif()
 
 if ( WITH_GPU AND NOT WITH_CARDINAL )

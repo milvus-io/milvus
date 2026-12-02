@@ -45,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -143,9 +144,13 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 
 	// don't mark segment level to L2 before clustering compaction after v2.5.0
 
-	if typeutil.IsVectorType(t.GetTaskProto().GetClusteringKeyField().DataType) &&
-		t.GetTaskProto().GetAnalyzeVersion() == 0 { // analyze not finished
-		err = t.doAnalyze()
+	tp := t.GetTaskProto()
+	if typeutil.IsVectorType(tp.GetClusteringKeyField().GetDataType()) && !isGlobalClusterTask(tp) {
+		err = merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires an analyze mode", t.GetTaskID())
+		return
+	}
+	if isGlobalClusterTask(tp) && tp.GetAnalyzeVersion() == 0 {
+		err = t.submitClusterAnalyze()
 		if err != nil {
 			mlog.Warn(context.TODO(), "fail to submit analyze task", mlog.Err(err))
 			err = merr.WrapErrClusteringCompactionSubmitTaskFail("analyze", err)
@@ -417,6 +422,9 @@ func (t *ClusteringCompactionTask) Clean() bool {
 
 func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
+	if typeutil.IsVectorType(taskProto.GetClusteringKeyField().GetDataType()) && !isGlobalClusterTask(taskProto) {
+		return nil, merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires an analyze mode", taskProto.GetPlanID())
+	}
 	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
 	if err != nil {
 		return nil, err
@@ -434,6 +442,8 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		PreferSegmentRows:         taskProto.GetPreferSegmentRows(),
 		AnalyzeResultPath:         path.Join(t.meta.CompactionStorageRoot(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.AnalyzeTaskID, taskProto.AnalyzeVersion)),
 		AnalyzeSegmentIds:         taskProto.GetInputSegments(),
+		AnalyzeMode:               taskProto.GetAnalyzeMode(),
+		ClusterMappingSnapshot:    taskProto.GetMappingSnapshot(),
 		PreAllocatedSegmentIDs:    taskProto.GetPreAllocatedSegmentIDs(),
 		SlotUsage:                 t.GetSlotUsage(),
 		MaxSize:                   taskProto.GetMaxSize(),
@@ -739,6 +749,9 @@ func (t *ClusteringCompactionTask) completeTask() error {
 }
 
 func (t *ClusteringCompactionTask) processAnalyzing() error {
+	if !isGlobalClusterTask(t.GetTaskProto()) {
+		return merr.WrapErrDataIntegrityMsg("analyzing plan %d requires an analyze mode", t.GetTaskID())
+	}
 	analyzeTask := t.analyzeMeta.GetTask(t.GetTaskProto().GetAnalyzeTaskID())
 	if analyzeTask == nil {
 		mlog.Warn(context.TODO(), "analyzeTask not found", mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()))
@@ -748,13 +761,9 @@ func (t *ClusteringCompactionTask) processAnalyzing() error {
 		mlog.Int64("version", analyzeTask.GetVersion()), mlog.String("state", analyzeTask.State.String()))
 	switch analyzeTask.State {
 	case indexpb.JobState_JobStateFinished:
-		if analyzeTask.GetCentroidsFile() == "" {
-			// not retryable, fake finished vector clustering is not supported in opensource
-			return merr.WrapErrClusteringCompactionNotSupportVector()
-		} else {
-			t.GetTaskProto().AnalyzeVersion = analyzeTask.GetVersion()
-			return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
-		}
+		return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), func(p *datapb.CompactionTask) {
+			p.AnalyzeVersion = analyzeTask.GetVersion()
+		})
 	case indexpb.JobState_JobStateFailed:
 		mlog.Warn(context.TODO(), "analyze task fail", mlog.Int64("analyzeID", t.GetTaskProto().GetAnalyzeTaskID()))
 		return merr.WrapErrServiceInternalMsg(analyzeTask.FailReason)
@@ -771,6 +780,12 @@ func (t *ClusteringCompactionTask) doClean() error {
 	{
 		m := t.meta
 		g := m.GetProducerChangeGroup(model.SegmentChangeSourceClustering, t.GetTaskProto().GetPlanID(), t.GetTaskProto().GetChannel())
+		tp := t.GetTaskProto()
+		if isGlobalClusterTask(tp) && tp.GetAnalyzeTaskID() > 0 {
+			if err := t.analyzeMeta.AbortClusterTask(m.CompactionContext(), tp.GetAnalyzeTaskID(), tp.GetAnalyzeMode(), globalTaskScope(tp), t.analyzeScheduler.AbortAndRemoveTask); err != nil {
+				return err
+			}
+		}
 		if g != nil && g.State == model.SegmentChangeStateCommitted && t.GetTaskProto().GetState() != datapb.CompactionTaskState_completed {
 			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
 				return err
@@ -781,6 +796,13 @@ func (t *ClusteringCompactionTask) doClean() error {
 				return err
 			}
 		}
+	}
+	if isGlobalClusterTask(t.GetTaskProto()) {
+		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_cleaned)); err != nil {
+			return err
+		}
+		t.resetSegmentCompacting()
+		return nil
 	}
 	mlog.Info(context.TODO(), "clean task", mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.String("state", t.GetTaskProto().GetState().String()))
@@ -881,26 +903,33 @@ func (t *ClusteringCompactionTask) doClean() error {
 	return nil
 }
 
-func (t *ClusteringCompactionTask) doAnalyze() error {
-	analyzeTask := &indexpb.AnalyzeTask{
-		CollectionID: t.GetTaskProto().GetCollectionID(),
-		PartitionID:  t.GetTaskProto().GetPartitionID(),
-		FieldID:      t.GetTaskProto().GetClusteringKeyField().FieldID,
-		FieldName:    t.GetTaskProto().GetClusteringKeyField().Name,
-		FieldType:    t.GetTaskProto().GetClusteringKeyField().DataType,
-		SegmentIDs:   t.GetTaskProto().GetInputSegments(),
-		TaskID:       t.GetTaskProto().GetAnalyzeTaskID(),
-		State:        indexpb.JobState_JobStateInit,
-	}
-	err := t.analyzeMeta.AddAnalyzeTask(analyzeTask)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to create analyze task", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
-		return err
+func (t *ClusteringCompactionTask) submitClusterAnalyze() error {
+	tp := t.GetTaskProto()
+	analyzeTask := t.analyzeMeta.GetTask(tp.GetAnalyzeTaskID())
+	if analyzeTask == nil {
+		analyzeTask = &indexpb.AnalyzeTask{
+			CollectionID:     tp.GetCollectionID(),
+			PartitionID:      tp.GetPartitionID(),
+			FieldID:          tp.GetClusteringKeyField().GetFieldID(),
+			FieldName:        tp.GetClusteringKeyField().GetName(),
+			FieldType:        tp.GetClusteringKeyField().GetDataType(),
+			SegmentIDs:       tp.GetInputSegments(),
+			TaskID:           tp.GetAnalyzeTaskID(),
+			State:            indexpb.JobState_JobStateInit,
+			Mode:             tp.GetAnalyzeMode(),
+			ExpectedSnapshot: tp.GetExpectedSnapshot(),
+			NumClusters:      tp.GetNumClusters(),
+			MetricType:       tp.GetClusterMetricType(),
+		}
+		if err := t.analyzeMeta.AddAnalyzeTask(analyzeTask); err != nil {
+			mlog.Warn(context.TODO(), "failed to create analyze task", mlog.Int64("planID", tp.GetPlanID()), mlog.Err(err))
+			return err
+		}
 	}
 
 	t.analyzeScheduler.Enqueue(analyze.NewAnalyzeTask(proto.Clone(analyzeTask).(*indexpb.AnalyzeTask), t.meta, t.analyzeMeta))
 
-	mlog.Info(context.TODO(), "submit analyze task", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()))
+	mlog.Info(context.TODO(), "submit analyze task", mlog.Int64("planID", tp.GetPlanID()), mlog.Int64("triggerID", tp.GetTriggerID()), mlog.Int64("collectionID", tp.GetCollectionID()), mlog.Int64("id", tp.GetAnalyzeTaskID()))
 	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing))
 }
 
@@ -1042,4 +1071,20 @@ func (t *ClusteringCompactionTask) NeedReAssignNodeID() bool {
 
 func (t *ClusteringCompactionTask) GetSlotUsage() int64 {
 	return t.GetTaskSlot()
+}
+
+func isGlobalClusterTask(tp *datapb.CompactionTask) bool {
+	return tp != nil && tp.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified
+}
+
+func globalTaskScope(tp *datapb.CompactionTask) *clusteringpb.ClusterScope {
+	if tp == nil {
+		return nil
+	}
+	return &clusteringpb.ClusterScope{
+		CollectionId: tp.GetCollectionID(),
+		PartitionId:  tp.GetPartitionID(),
+		Channel:      tp.GetChannel(),
+		FieldId:      tp.GetClusteringKeyField().GetFieldID(),
+	}
 }

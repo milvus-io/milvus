@@ -50,7 +50,9 @@ func (s *propagationAnalyzeSuite) SetupSuite() {
 	// dispatch interval in which to replace the node after Analyze completes.
 	s.WithMilvusConfig("indexCoord.scheduler.interval", "5000")
 	s.WithMilvusConfig("common.enableVectorClusteringKey", "true")
-	s.WithMilvusConfig("dataCoord.compaction.clustering.minCentroidsNum", "2")
+	s.WithMilvusConfig("dataCoord.compaction.clustering.enable", "true")
+	s.WithMilvusConfig("dataCoord.segmentChange.enabled", "true")
+	s.WithMilvusConfig("dataCoord.globalIndex.clusterRatio", "0.00048828125")
 	s.WithMilvusConfig("dataCoord.compaction.clustering.maxSegmentSizeRatio", "0.0625")
 	s.WithMilvusConfig("dataCoord.compaction.clustering.preferSegmentSizeRatio", "0.0625")
 	s.physicalIndexThreshold = 8192
@@ -86,9 +88,7 @@ func (s *propagationAnalyzeSuite) TestVectorClustering() {
 	inputs := s.sortPropagationInputs(ctx, collection, 1)
 	s.WaitForIndexBuiltWithDB(ctx, s.dbName, collection, "float_vector")
 	s.inspectPropagationRaw(ctx, inputs, collectionID)
-	// Segment size must be an integral MiB. A 1/16 clustering size ratio gives
-	// 4096 * 8 * sizeof(float) / 64 KiB = two actual centroids, avoiding the
-	// production "fake finished" Analyze branch for small collections.
+	// With 4096 input rows and the configured cluster ratio, Analyze trains two centroids.
 	revert := s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.segment.maxSize": "1"})
 	defer revert()
 	analyzeNode := s.coldDataNode(s.fixture)
