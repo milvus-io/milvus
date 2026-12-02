@@ -437,7 +437,10 @@ message CompactionResult {
   keeps the old task and its disk reservation tracked for retry and prevents
   replacement, including retries using the same output ID range.
 - **Cancel.** A task that fails because a cancel stopped its context reports a
-  retriable failure. A cancel is never the fault of the request.
+  retriable failure. A cancel is never the fault of the request. The download
+  loop checks cancellation before each input, and file copying checks between
+  reads and before sync/publication. These checks stop subsequent work; they
+  do not interrupt a file-system read, write or fsync already in progress.
 - **Unknown task.** The node reports `taskcommon.None` for a task that it does
   not know. The coordinator then dispatches the task again.
 - **Terminal TTL.** Each query refreshes the last query time of the task. The
@@ -453,15 +456,21 @@ message CompactionResult {
 ### Local directory
 
 ```
-<localStorage.path>/pkindex_compaction/
+<localStorage.path>/cache/pkindex_compaction/
   <taskID>-<outputIdBegin>/
     in/    inputs, deleted when the run ends
     out/   outputs, each deleted after its upload
 ```
 
 - The output ID begin in the name keeps two attempts of one task apart.
-- The executor deletes the whole root at start. The coordinator dispatches
+- The executor clears this scratch root before its first task. The coordinator dispatches
   the lost tasks again.
+- The root is inside the reserved `cache` namespace, which ordinary local
+  import validation rejects as a source. Cleanup touches only this compaction
+  subtree, not sibling caches. The former top-level `pkindex_compaction`
+  directory is left untouched: it was not reserved against import staging.
+  Operators of earlier development builds may inspect and remove obsolete
+  scratch there manually; no automatic migration or deletion runs there.
 - The name has no node ID, because the node ID changes at each start. Thus
   two data nodes must not share one `localStorage.path`.
 - `Drop` cancels the task and deletes its directory. Uploaded outputs stay in
@@ -513,6 +522,18 @@ A failed task never deletes its outputs. The GC is the only delete path.
   Rejections are logged; scheduler pending-task counts and queueing latency
   expose tasks that cannot start. Terminal compaction failure counters do not
   count admission rejections.
+- **Local publish space.** Disk admission reserves `2 × inputBytes`; this is
+  an estimate, not a hard upper bound. With local storage, publishing an SST
+  copies it to the destination on the same volume before deleting its scratch
+  file. Provision space for this additional copy, output-size variation,
+  concurrent work and retained/orphan objects. For disjoint inputs producing
+  one similarly sized output, additional task usage can approach `3 × inputBytes`.
+  With split outputs, each successful upload removes its scratch file, so the
+  whole output does not remain duplicated. The default 1 GiB margin may cover
+  this extra usage but does not guarantee admission safety. ENOSPC is logged
+  as a retryable local I/O failure; unchanged capacity can lead to repeated
+  failed attempts. This PR does not add local-specific admission accounting
+  or a rename/hard-link upload path.
 - **Open input files.** A merge keeps one reader per input SST until it exits.
   Provision the process/container file-descriptor limit for all concurrently
   executing compactions plus the other DataNode work, as well as memory for

@@ -99,6 +99,11 @@ func (t *task) run(ctx context.Context, store Store) ([]*pkindexpb.SSTRef, error
 		}
 	}()
 	for _, ref := range req.GetInputs() {
+		// A store may finish an in-progress local copy after cancellation.
+		// Do not start downloading another input in that case.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		path := filepath.Join(in, sst.FileName(sst.ID(ref.GetId())))
 		if err := store.DownloadFile(ctx, pkindex.SSTKey(req.GetSstBasePath(), ref.GetId()), path); err != nil {
 			return nil, errors.Wrapf(err, "download input %d", ref.GetId())

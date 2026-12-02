@@ -99,6 +99,17 @@ Generation-zero backend/legacy entries retain `seg_<segment_id>.cache`.
 The cache manager removes `.cache` files on rebuild and does not restore them
 across restarts. These files are not manifests or DataCoord GC objects.
 
+## Primary key compaction scratch
+
+DataNode compaction scratch files live under
+`<localStorage.path>/cache/pkindex_compaction/<taskID>-<outputIdBegin>/`.
+The executor clears only `cache/pkindex_compaction` before its first task and
+removes individual task directories on Drop/reaping. Ordinary local import
+sources cannot use the reserved `cache` namespace. The former top-level
+`<localStorage.path>/pkindex_compaction` was not reserved against caller staging;
+leave it untouched, including during upgrades. Any leftovers from development
+builds require operator inspection before manual cleanup.
+
 ## New-cluster index summary mode
 
 `dataCoord.index.segmentIndexSummariesEnabled` selects an immutable mode at

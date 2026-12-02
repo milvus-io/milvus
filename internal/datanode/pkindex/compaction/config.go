@@ -20,13 +20,14 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Config is what the executor needs from the configuration.
 type Config struct {
 	// LocalRoot is the directory of the task directories. The executor
-	// deletes it at start, so two data nodes must not share one local
+	// clears it before the first task, so two data nodes must not share one local
 	// storage path.
 	LocalRoot string
 	// TerminalTaskTTL is how long a finished or failed task waits for a
@@ -45,7 +46,9 @@ type Config struct {
 func ConfigFromParams() Config {
 	p := paramtable.Get()
 	cfg := Config{
-		LocalRoot:       filepath.Join(p.LocalStorageCfg.Path.GetValue(), "pkindex_compaction"),
+		// Keep disposable files inside the namespace already reserved against
+		// ordinary local import sources. The old top-level path is not ours to clear.
+		LocalRoot:       filepath.Join(p.LocalStorageCfg.Path.GetValue(), common.LocalCacheRootPath, "pkindex_compaction"),
 		TerminalTaskTTL: p.DataNodeCfg.PKIndexCompactionTerminalTaskTTL.GetAsDuration(time.Second),
 		TaskSlot:        p.DataCoordCfg.PKIndexCompactionSlotUsage.GetAsInt64(),
 		Parallelism:     p.DataNodeCfg.PKIndexCompactionParallelism.GetAsInt(),

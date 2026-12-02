@@ -102,6 +102,9 @@ func (s *Store) UploadFile(ctx context.Context, key, path string) error {
 // pkindex.ErrUnavailable; permanent storage errors retain their merr code.
 // A failure of the local disk returns an error marked pkindex.ErrIO.
 func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
+	if err := ctx.Err(); err != nil {
+		return markRead(err, "download %s", key)
+	}
 	r, err := s.cm.Reader(ctx, key)
 	if err != nil {
 		return markRead(err, "open %s", key)
@@ -116,11 +119,17 @@ func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
 	defer os.Remove(tmp.Name()) // no effect after the rename
 
 	w := &recordingWriter{w: tmp}
-	if _, err := io.Copy(w, r); err != nil {
+	if _, err := io.Copy(w, &contextReader{ctx: ctx, reader: r}); err != nil {
 		tmp.Close()
 		if w.err != nil {
 			return pkindex.MarkIO(err, "write %s", tmp.Name())
 		}
+		return markRead(err, "download %s", key)
+	}
+	// A reader may return its last bytes together with EOF after cancellation.
+	// Stop before syncing or publishing that completed copy as well.
+	if err := ctx.Err(); err != nil {
+		tmp.Close()
 		return markRead(err, "download %s", key)
 	}
 	if err := tmp.Sync(); err != nil {
@@ -130,10 +139,29 @@ func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
 	if err := tmp.Close(); err != nil {
 		return pkindex.MarkIO(err, "close %s", tmp.Name())
 	}
+	if err := ctx.Err(); err != nil {
+		return markRead(err, "download %s", key)
+	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return pkindex.MarkIO(err, "rename to %s", path)
 	}
 	return syncDir(dir)
+}
+
+// contextReader checks between reads even when the underlying reader ignores
+// ctx (notably local files). It exposes only Read, so io.Copy cannot bypass the
+// check through an underlying WriterTo. A file-system call already in progress
+// still has to return before cancellation is observed.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }
 
 // recordingWriter records the error of w, so that the caller of io.Copy can

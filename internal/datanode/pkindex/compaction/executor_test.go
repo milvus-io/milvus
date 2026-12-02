@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // dirStore keeps objects as files under a directory: key -> <root>/<key>.
@@ -133,6 +134,65 @@ func TestExecutorRunsACompaction(t *testing.T) {
 	require.False(t, ok)
 	_, err = os.Stat(filepath.Join(e.cfg.LocalRoot, "7-100"))
 	require.True(t, os.IsNotExist(err))
+}
+
+type cancelAfterDownloadStore struct {
+	dirStore
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (s *cancelAfterDownloadStore) DownloadFile(ctx context.Context, key, path string) error {
+	s.calls++
+	err := s.dirStore.DownloadFile(ctx, key, path)
+	s.cancel()
+	return err // successful, valid SST even though the task was canceled
+}
+
+func TestTaskStopsDownloadingAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancelAfterDownloadStore{dirStore: dirStore{root: t.TempDir()}, cancel: cancel}
+	inputs := []*pkindexpb.SSTRef{
+		uploadInput(t, store.dirStore, "b", 2, "a", "new"),
+		uploadInput(t, store.dirStore, "b", 1, "b", "old"),
+	}
+	tk := &task{dir: t.TempDir(), req: &pkindexpb.CompactionRequest{Inputs: inputs, SstBasePath: "b"}}
+	_, err := tk.run(ctx, store)
+	require.True(t, errors.Is(err, context.Canceled))
+	require.Equal(t, 1, store.calls, "do not start the next download after cancellation")
+	require.NoDirExists(t, filepath.Join(tk.dir, "in"))
+}
+
+func TestExecutorScratchRootPreservesImportStaging(t *testing.T) {
+	paramtable.Init()
+	p := paramtable.Get()
+	root := t.TempDir()
+	oldRoot := p.LocalStorageCfg.Path.GetValue()
+	require.NoError(t, p.Save(p.LocalStorageCfg.Path.Key, root))
+	t.Cleanup(func() { require.NoError(t, p.Save(p.LocalStorageCfg.Path.Key, oldRoot)) })
+	staging := filepath.Join(root, "pkindex_compaction", "batch.csv")
+	otherCache := filepath.Join(root, "cache", "other", "keep")
+	staleScratch := filepath.Join(root, "cache", "pkindex_compaction", "old-task", "in.sst")
+	for _, path := range []string{staging, otherCache, staleScratch} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
+	}
+	e, err := New(context.Background(), ConfigFromParams(), dirStore{root: t.TempDir()})
+	require.NoError(t, err)
+	defer e.Close()
+	e.freeDisk = func(string) (uint64, error) { return 0, nil }
+	err = e.Create(context.Background(), &pkindexpb.CompactionRequest{
+		TaskId: 1, Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SstBasePath: "b",
+		OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
+	}, taskcommon.Resource{})
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	for _, path := range []string{staging, otherCache} {
+		got, err := os.ReadFile(path)
+		require.NoError(t, err, "first Create must preserve %s even when admission fails", path)
+		require.Equal(t, "keep", string(got))
+	}
+	require.NoFileExists(t, staleScratch, "only the reserved scratch subtree is cleared")
 }
 
 func TestExecutorFailsOnMissingInput(t *testing.T) {

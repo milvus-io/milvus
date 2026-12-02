@@ -17,6 +17,7 @@
 package objstore
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -140,6 +141,89 @@ func TestDownloadFile(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	assert.Equal(t, "1.sst", entries[0].Name())
+}
+
+func TestDownloadFileLocalCanceledBeforeStart(t *testing.T) {
+	cm, root := newLocal(t)
+	key := filepath.Join(root, "source.sst")
+	require.NoError(t, cm.Write(context.Background(), key, []byte("data")))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dir := t.TempDir()
+	err := New(cm).DownloadFile(ctx, key, filepath.Join(dir, "out.sst"))
+	require.True(t, errors.Is(err, context.Canceled))
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// cancelingReader ignores ctx like a local file, but cancels the caller after
+// its first read. EOF with the last bytes also exercises the post-copy check.
+type cancelingReader struct {
+	storage.FileReader
+	cancel context.CancelFunc
+	read   int
+	eof    bool
+}
+
+func (r *cancelingReader) Read(p []byte) (int, error) {
+	n, err := r.FileReader.Read(p)
+	r.read += n
+	r.cancel()
+	if r.eof {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+type cancelingChunkManager struct {
+	storage.ChunkManager
+	cancel context.CancelFunc
+	reader *cancelingReader
+	eof    bool
+}
+
+func (cm *cancelingChunkManager) Reader(ctx context.Context, key string) (storage.FileReader, error) {
+	r, err := cm.ChunkManager.Reader(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	cm.reader = &cancelingReader{FileReader: r, cancel: cm.cancel, eof: cm.eof}
+	return cm.reader, nil
+}
+
+func TestDownloadFileLocalCanceledDuringCopy(t *testing.T) {
+	for _, eof := range []bool{false, true} {
+		t.Run(map[bool]string{false: "between reads", true: "last read"}[eof], func(t *testing.T) {
+			cm, root := newLocal(t)
+			key := filepath.Join(root, "source.sst")
+			data := bytes.Repeat([]byte("x"), 1<<20)
+			if eof {
+				data = []byte("last block")
+			}
+			require.NoError(t, cm.Write(context.Background(), key, data))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wrapped := &cancelingChunkManager{ChunkManager: cm, cancel: cancel, eof: eof}
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "out.sst")
+			require.NoError(t, os.WriteFile(dst, []byte("previous"), 0o600))
+			err := New(wrapped).DownloadFile(ctx, key, dst)
+			require.True(t, errors.Is(err, context.Canceled))
+			require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+			require.False(t, errors.Is(err, pkindex.ErrCorrupted))
+			if !eof {
+				require.Less(t, wrapped.reader.read, len(data), "stop before copying the whole file")
+			}
+			got, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			require.Equal(t, "previous", string(got))
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "temporary download must be removed")
+		})
+	}
 }
 
 func TestDownloadFileMissingKey(t *testing.T) {
