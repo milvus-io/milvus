@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -60,7 +61,7 @@ func (s *L0CompactionTaskSuite) SetupTest() {
 	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
-	// s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything).Return(nil)
+	// s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 }
 
 func (s *L0CompactionTaskSuite) SetupSubTest() {
@@ -376,7 +377,7 @@ func (s *L0CompactionTaskSuite) generateTestL0Task(state datapb.CompactionTaskSt
 
 func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	s.Run("test pipelining Compaction failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(100, 200, nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_pipelining)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
@@ -402,7 +403,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 				Deltalogs:     deltaLogs,
 			}}
 		}).Times(4)
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(nodeID int64, plan *datapb.CompactionPlan, collectionID int64, _ taskcommon.Resource) error {
@@ -417,7 +418,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test pipelining success", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(100, 200, nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_pipelining)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
@@ -457,7 +458,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 
 	// stay in executing state when GetCompactionPlanResults error except ErrNodeNotFound
 	s.Run("test executing GetCompactionPlanResult fail NodeNotFound", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -472,7 +473,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 
 	// stay in executing state when GetCompactionPlanResults error except ErrNodeNotFound
 	s.Run("test executing GetCompactionPlanResult fail mock error", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -485,7 +486,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test executing with result executing", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -500,7 +501,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test executing with result completed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -514,14 +515,14 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 
 		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
 		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Times(2)
 		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
 
 		t.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
 	})
 	s.Run("test executing with result completed save segment meta failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -541,7 +542,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
 	})
 	s.Run("test executing with result completed save compaction meta failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -555,14 +556,14 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 
 		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
 		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("mock error")).Once()
 
 		t.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
 	})
 
 	s.Run("test executing with result failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -579,7 +580,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.Equal("compaction failed in datanode", t.GetTaskProto().GetFailReason())
 	})
 	s.Run("test executing with result failed save compaction meta failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -590,14 +591,14 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 				PlanID: t.GetTaskProto().GetPlanID(),
 				State:  datapb.CompactionTaskState_failed,
 			}, nil).Once()
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("mock error")).Once()
 
 		t.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
 	})
 
 	s.Run("test metaSaved success", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_meta_saved)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -612,12 +613,12 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test metaSaved failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 		t := s.generateTestL0Task(datapb.CompactionTaskState_meta_saved)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
 
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("mock error")).Once()
 
 		got := t.Process()
 		s.False(got)
@@ -625,7 +626,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test complete drop failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_completed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -639,7 +640,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test complete success", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_completed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -653,7 +654,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test process failed success", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_failed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
@@ -664,7 +665,7 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 	})
 
 	s.Run("test process failed failed", func() {
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_failed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)

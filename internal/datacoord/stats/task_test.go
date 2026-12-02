@@ -679,7 +679,7 @@ func (s *statsTaskSuite) TestUpdateStateAndVersion() {
 	s.Run("update state success", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		err := st.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, "running")
 		s.NoError(err)
 		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
@@ -689,7 +689,7 @@ func (s *statsTaskSuite) TestUpdateStateAndVersion() {
 	s.Run("update state failure", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).
 			Return(errors.New("mock error"))
 		err := st.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "error")
 		s.Error(err)
@@ -698,7 +698,7 @@ func (s *statsTaskSuite) TestUpdateStateAndVersion() {
 	s.Run("update version success", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		err := st.UpdateTaskVersion(100)
 		s.NoError(err)
 		s.Equal(int64(2), st.GetVersion())
@@ -708,7 +708,7 @@ func (s *statsTaskSuite) TestUpdateStateAndVersion() {
 	s.Run("update version failure", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).
 			Return(errors.New("mock error"))
 		err := st.UpdateTaskVersion(200)
 		s.Error(err)
@@ -727,7 +727,7 @@ func (s *statsTaskSuite) TestResetTask() {
 	}, 1, s.mt, s.stm, nil, nil, index.NewIndexEngineVersionManager())
 
 	s.Run("reset success", func() {
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.resetTask(context.Background(), "reset task")
 		s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 		s.Equal("reset task", st.GetFailReason())
@@ -735,7 +735,7 @@ func (s *statsTaskSuite) TestResetTask() {
 	})
 
 	s.Run("reset with update failure", func() {
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).
 			Return(errors.New("mock error"))
 		st.resetTask(context.Background(), "reset task")
 		// State remains unchanged on error
@@ -756,7 +756,7 @@ func (s *statsTaskSuite) TestHandleEmptySegment() {
 	s.Run("handle empty segment success", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		err := st.handleEmptySegment(context.Background())
 		s.NoError(err)
 		s.Equal(indexpb.JobState_JobStateFinished, st.GetState())
@@ -766,7 +766,7 @@ func (s *statsTaskSuite) TestHandleEmptySegment() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		s.stm.catalog = catalog
 		s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).
 			Return(errors.New("mock error"))
 		err := st.handleEmptySegment(context.Background())
 		s.Error(err)
@@ -788,7 +788,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 
 		s.Run("drop task failed", func() {
 			catalog := catalogmocks.NewDataCoordCatalog(s.T())
-			catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error"))
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(errors.New("mock error"))
 			st.statsTaskMeta.catalog = catalog
 			st.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), st.GetTaskResource())
 			s.Equal(indexpb.JobState_JobStateInit, st.GetState())
@@ -797,7 +797,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 		s.Run("drop task success", func() {
 			s.mt.Segments.SetIsCompacting(s.segID, false)
 			catalog := catalogmocks.NewDataCoordCatalog(s.T())
-			catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(nil)
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(nil)
 			st.statsTaskMeta.catalog = catalog
 			st.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), st.GetTaskResource())
 			s.Equal(indexpb.JobState_JobStateNone, st.GetState())
@@ -806,7 +806,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 
 	s.Run("empty segment", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 		st.Meta.Catalog = catalog
 		s.NoError(s.stm.AddStatsTask(st.StatsTask))
@@ -824,7 +824,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 		s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
 		s.mt.Segments.GetSegment(s.segID).NumOfRows = 1000
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error"))
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error"))
 		st.statsTaskMeta.catalog = catalog
 
 		st.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), st.GetTaskResource())
@@ -836,7 +836,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 		s.mt.Segments.SetIsCompacting(s.segID, false)
 		s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 		handler := meta.NewNMockHandler(s.T())
 		handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
@@ -852,7 +852,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 		s.mt.Segments.SetIsCompacting(s.segID, false)
 		s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 		handler := meta.NewNMockHandler(s.T())
 		handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(&meta.CollectionInfo{
@@ -880,9 +880,9 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 		s.mt.Segments.SetIsCompacting(s.segID, false)
 		s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
 		st.statsTaskMeta.catalog = catalog
 
 		cluster := session.NewMockCluster(s.T())
@@ -896,7 +896,7 @@ func (s *statsTaskSuite) TestCreateTaskOnWorker() {
 	s.Run("success case", func() {
 		s.mt.Segments.SetIsCompacting(s.segID, false)
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 
 		var placed taskcommon.Resource
@@ -955,9 +955,11 @@ func (s *statsTaskSuite) TestCreateTaskOnWorkerDropsExternalJSONWithoutV3Manifes
 
 	dropped := make([]int64, 0)
 	catalog := &mockeyDataCoordCatalog{}
-	mockDropStatsTask := mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).To(
-		func(*mockeyDataCoordCatalog, context.Context, int64) error {
-			dropped = append(dropped, taskID)
+	mockDropStatsTask := mockey.Mock((*mockeyDataCoordCatalog).Update).To(
+		func(_ *mockeyDataCoordCatalog, _ context.Context, actions ...metastore.UpdateAction) error {
+			if metastore.Writes(actions, metastore.StatsTaskType) && actions[0].Type == metastore.ActionDelete {
+				dropped = append(dropped, taskID)
+			}
 			return nil
 		}).Build()
 	defer mockDropStatsTask.UnPatch()
@@ -1001,7 +1003,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorker() {
 		}, nil)
 
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 
 		st.QueryTaskOnWorker(cluster)
@@ -1014,7 +1016,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorker() {
 		cluster.EXPECT().DropStats(mock.Anything, mock.Anything).Return(nil)
 
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil)
 		st.statsTaskMeta.catalog = catalog
 
 		// Should skip the query
@@ -1048,7 +1050,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsWhenSegmentDropped() {
 		mt, stm := s.newMeta()
 		mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Dropped
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(nil)
 		stm.catalog = catalog
 		st := newTask(mt, stm)
 
@@ -1066,7 +1068,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsWhenSegmentDropped() {
 		mt, stm := s.newMeta()
 		mt.Segments.DropSegment(s.segID)
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(nil)
 		stm.catalog = catalog
 		st := newTask(mt, stm)
 
@@ -1095,7 +1097,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsWhenSegmentDropped() {
 		mt, stm := s.newMeta()
 		mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Dropped
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(errors.New("mock error"))
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(errors.New("mock error"))
 		stm.catalog = catalog
 		st := newTask(mt, stm)
 
@@ -1684,11 +1686,14 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerDiscardsStaleStatsResult() {
 			origStatsTaskMeta := s.stm
 			droppedStatsTasks := make([]int64, 0)
 			statsCatalog := &mockeyDataCoordCatalog{}
-			mockSaveStatsTask := mockey.Mock((*mockeyDataCoordCatalog).SaveStatsTask).Return(nil).Build()
-			defer mockSaveStatsTask.UnPatch()
-			mockDropStatsTask := mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).To(
-				func(_ *mockeyDataCoordCatalog, _ context.Context, taskID int64) error {
-					droppedStatsTasks = append(droppedStatsTasks, taskID)
+			// saves succeed; stats task deletes are recorded
+			mockDropStatsTask := mockey.Mock((*mockeyDataCoordCatalog).Update).To(
+				func(_ *mockeyDataCoordCatalog, _ context.Context, actions ...metastore.UpdateAction) error {
+					for _, action := range actions {
+						if task, ok := action.Entry.(*indexpb.StatsTask); ok && action.Type == metastore.ActionDelete {
+							droppedStatsTasks = append(droppedStatsTasks, task.GetTaskID())
+						}
+					}
 					return nil
 				}).Build()
 			defer mockDropStatsTask.UnPatch()
@@ -1981,12 +1986,12 @@ func (s *statsTaskSuite) TestObsoleteTaskRetiresBeforeAdmission() {
 			s.Less(price.Memory, int64(100<<30))
 			catalog := catalogmocks.NewDataCoordCatalog(s.T())
 			stm.catalog = catalog
-			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(errors.New("metadata unavailable")).Once()
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(errors.New("metadata unavailable")).Once()
 			s.True(st.CanCompleteOnCoordinator())
 			s.Equal(globalTask.LocalRetry, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 			s.NotNil(stm.GetStatsTask(s.taskID))
-			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(nil).Once()
 			s.True(st.CanCompleteOnCoordinator())
 			s.Equal(globalTask.LocalCompleted, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateNone, st.GetState())
@@ -2002,7 +2007,7 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	s.True(st.CanCompleteOnCoordinator())
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
 	stm.catalog = catalog
-	catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).RunAndReturn(func(ctx context.Context, _ int64) error {
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).RunAndReturn(func(ctx context.Context, _ ...metastore.UpdateAction) error {
 		_, deadline := ctx.Deadline()
 		s.True(deadline)
 		<-ctx.Done()

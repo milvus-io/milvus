@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -347,10 +348,13 @@ func (s *ClusteringCompactionTaskSuite) generateBasicTask(vectorClusteringKey bo
 	}
 
 	compactionTask := &datapb.CompactionTask{
-		PlanID:             1,
-		TriggerID:          19530,
-		CollectionID:       1,
-		PartitionID:        10,
+		PlanID:       1,
+		TriggerID:    19530,
+		CollectionID: 1,
+		PartitionID:  10,
+		// The catalog rejects an empty key component, as in the partition
+		// stats key {coll}/{part}/{channel}/{version}.
+		Channel:            "ch-1",
 		Type:               datapb.CompactionType_ClusteringCompaction,
 		NodeID:             1,
 		State:              datapb.CompactionTaskState_pipelining,
@@ -995,7 +999,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
 		s.NoError(err)
 		partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
-			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.plan.GetChannel(),
+			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.GetTaskProto().GetChannel(),
 			strconv.FormatInt(task.GetTaskProto().GetPlanID(), 10))
 
 		defer func() {
@@ -1041,7 +1045,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
 		s.NoError(err)
 		partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
-			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.plan.GetChannel(),
+			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.GetTaskProto().GetChannel(),
 			strconv.FormatInt(task.GetTaskProto().GetPlanID(), 10))
 
 		defer func() {
@@ -1121,14 +1125,13 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		realCatalog := s.dm.compactionTaskMeta.catalog
 		failing := catalogmocks.NewDataCoordCatalog(s.T())
 		calls := 0
-		failing.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(
-			func(ctx context.Context, t *datapb.CompactionTask) error {
-				calls++
-				if calls == 1 {
-					return merr.WrapErrIoFailed("etcd", errors.New("transient unavailability"))
-				}
-				return realCatalog.SaveCompactionTask(ctx, t)
-			})
+		failing.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(ctx context.Context, t *datapb.CompactionTask) error {
+			calls++
+			if calls == 1 {
+				return merr.WrapErrIoFailed("etcd", errors.New("transient unavailability"))
+			}
+			return realCatalog.Update(ctx, metastore.SaveCompactionTask(t))
+		}))
 		s.dm.compactionTaskMeta.catalog = failing
 		defer func() { s.dm.compactionTaskMeta.catalog = realCatalog }()
 

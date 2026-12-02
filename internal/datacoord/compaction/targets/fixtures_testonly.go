@@ -20,14 +20,17 @@ package targets
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type compactionTargetCatalogUpdate struct {
@@ -48,32 +51,38 @@ func NewCompactionTargetTestCatalog(
 	updates := make([]compactionTargetCatalogUpdate, 0)
 	dropped := make([]int64, 0)
 
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).RunAndReturn(
-		func(context.Context) ([]*datapb.CompactionTarget, error) {
-			return cloneCompactionTargetSlice(records), nil
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).RunAndReturn(
+		func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error) {
+			return metastoremocks.ListResultOf(cloneCompactionTargetSlice(records)), nil
 		}).Maybe()
-	catalog.EXPECT().SaveCompactionTarget(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, record *datapb.CompactionTarget) error {
+	catalog.EXPECT().Get(mock.Anything, metastore.CompactionTargetType, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ *metastore.ModelType, coordinate []string) (any, metastore.Revision, error) {
+			for targetID, record := range stored {
+				if coordinate[0] == strconv.FormatInt(targetID, 10) {
+					return proto.Clone(record), 0, nil
+				}
+			}
+			return nil, 0, merr.WrapErrIoKeyNotFound(coordinate[0])
+		}).Maybe()
+	// A save of a stored target whose state changed is a state update.
+	catalog.EXPECT().Update(mock.Anything, metastoremocks.SaveOf(metastore.CompactionTargetType)).RunAndReturn(
+		metastoremocks.OnSaved(func(_ context.Context, record *datapb.CompactionTarget) error {
+			if old, ok := stored[record.GetTargetID()]; ok &&
+				(old.GetState() != record.GetState() || old.GetInactivatedAtTS() != record.GetInactivatedAtTS()) {
+				updates = append(updates, compactionTargetCatalogUpdate{
+					targetID:        record.GetTargetID(),
+					state:           record.GetState(),
+					inactivatedAtTS: record.GetInactivatedAtTS(),
+				})
+			}
 			stored[record.GetTargetID()] = proto.Clone(record).(*datapb.CompactionTarget)
 			return nil
-		}).Maybe()
-	catalog.EXPECT().UpdateCompactionTargetState(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, targetID int64, state datapb.TargetState, inactivatedAtTS uint64) error {
-			updates = append(updates, compactionTargetCatalogUpdate{
-				targetID:        targetID,
-				state:           state,
-				inactivatedAtTS: inactivatedAtTS,
-			})
-			record := proto.Clone(stored[targetID]).(*datapb.CompactionTarget)
-			record.State = state
-			record.InactivatedAtTS = inactivatedAtTS
-			stored[targetID] = record
-			return nil
-		}).Maybe()
-	catalog.EXPECT().DropCompactionTarget(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, record *datapb.CompactionTarget) error {
-			dropped = append(dropped, record.GetTargetID())
-			delete(stored, record.GetTargetID())
+		})).Maybe()
+	catalog.EXPECT().Update(mock.Anything, metastoremocks.DropOf(metastore.CompactionTargetType)).RunAndReturn(
+		func(_ context.Context, actions ...metastore.UpdateAction) error {
+			targetID := actions[0].Entry.(*datapb.CompactionTarget).GetTargetID()
+			dropped = append(dropped, targetID)
+			delete(stored, targetID)
 			return nil
 		}).Maybe()
 

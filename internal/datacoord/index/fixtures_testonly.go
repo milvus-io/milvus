@@ -174,14 +174,14 @@ func PublishRestartTask(t *testing.T, m *meta.Meta, im *IndexMeta) {
 }
 
 // createTestIndexMeta creates an indexMeta with pre-registered index definitions for testing.
-// If catalog is nil, a default mock catalog (CreateSegmentIndex returns nil) is used.
+// If catalog is nil, a default mock catalog (Update returns nil) is used.
 func CreateTestIndexMeta(t *testing.T, collectionID int64, indexes map[int64]*model.Index, catalog ...metastore.DataCoordCatalog) *IndexMeta {
 	var cat metastore.DataCoordCatalog
 	if len(catalog) > 0 && catalog[0] != nil {
 		cat = catalog[0]
 	} else {
 		mockCat := catalogmocks.NewDataCoordCatalog(t)
-		mockCat.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCat.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 		cat = mockCat
 	}
 

@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 )
 
@@ -82,9 +83,11 @@ func TestChannelCheckpointAcceptance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			catalog := mocks.NewDataCoordCatalog(t)
 			var saved []*msgpb.MsgPosition
-			catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, positions []*msgpb.MsgPosition) error {
-					saved = append(saved, positions...)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).
+				RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+					for _, action := range actions {
+						saved = append(saved, action.Entry.(*msgpb.MsgPosition))
+					}
 					return nil
 				}).Maybe()
 

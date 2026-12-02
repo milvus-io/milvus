@@ -85,51 +85,9 @@ type SegmentEntry struct {
 	AlterEncoding bool
 }
 
-// SegmentIndexEntry targets a single segment's index-task metadata record for
-// deletion. Only the record identity is read.
-type SegmentIndexEntry struct {
-	SegmentIndex *model.SegmentIndex
-}
-
-// ChannelEntry targets a channel's removal tombstone.
-type ChannelEntry struct {
-	Channel string
-}
-
 // CollectionEntry targets a collection and its children.
 type CollectionEntry struct {
 	Collection *model.Collection
-}
-
-// RefreshTaskEntry targets a single external-collection-refresh task. For an
-// ActionAdd, Task is the full task and its record is persisted; for an
-// ActionDelete, TaskID identifies the task record to remove.
-type RefreshTaskEntry struct {
-	Task   *datapb.ExternalCollectionRefreshTask
-	TaskID int64
-}
-
-// RefreshJobEntry targets an external-collection-refresh job. The job is the
-// failover anchor for its tasks: a SaveRefreshJob action must be composed
-// after every AddRefreshTask action for the job (so a persisted job records
-// only persisted tasks), and a DropRefreshJob action after every
-// DropRefreshTask action, so the job lands last either way. For an
-// ActionUpdate, Job is the full job and its record is persisted; for an
-// ActionDelete, JobID identifies the job record to remove.
-type RefreshJobEntry struct {
-	Job   *datapb.ExternalCollectionRefreshJob
-	JobID int64
-}
-
-// PartitionStatsEntry targets a partition-stats info. For an ActionAdd, Info
-// is persisted as a new stats record (compose it before the
-// SavePartitionStatsVersion that repoints the current version to it). For an
-// ActionDelete, Info's record is removed; that removal is the commit marker
-// for a partition-stats-and-analyze-task cleanup and must be composed last,
-// after the analyze task removal and any current-version rollback for the
-// same drop.
-type PartitionStatsEntry struct {
-	Info *datapb.PartitionStatsInfo
 }
 
 // PartitionStatsVersionEntry targets a channel-partition's current
@@ -265,22 +223,6 @@ func UpdateSegment(seg *datapb.SegmentInfo) UpdateAction {
 	return UpdateAction{Type: ActionUpdate, Entry: SegmentEntry{Segment: seg}}
 }
 
-// DropSegmentIndex returns an UpdateAction that removes a segment index
-// metadata record, identified by segIdx's (collection, partition, segment,
-// build) key. Pair it with a segment action to make the retraction of an index
-// artifact from the manifest and the removal of its metadata one atomic write,
-// so no reader can observe an index record whose artifact the visible manifest
-// revision no longer carries.
-func DropSegmentIndex(segIdx *model.SegmentIndex) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: SegmentIndexEntry{SegmentIndex: segIdx}}
-}
-
-// SaveSegmentIndex restores a catalog record atomically with the segment
-// manifest revision that relinquishes its artifact metadata to etcd.
-func SaveSegmentIndex(segIdx *model.SegmentIndex) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: SegmentIndexEntry{SegmentIndex: segIdx}}
-}
-
 // AlterSegment returns an UpdateAction that rewrites an existing segment's
 // record using the legacy AlterSegments encoding. For a Dropped segment it
 // additionally persists the GC-compat binlog KVs a pre-binlog-prefix segment
@@ -290,12 +232,6 @@ func SaveSegmentIndex(segIdx *model.SegmentIndex) UpdateAction {
 // per-segment prefix-existence read this path performs.
 func AlterSegment(seg *datapb.SegmentInfo) UpdateAction {
 	return UpdateAction{Type: ActionUpdate, Entry: SegmentEntry{Segment: seg, AlterEncoding: true}}
-}
-
-// DropChannelFlag returns an UpdateAction that deletes the removal flag of a
-// dropped channel.
-func DropChannelFlag(channel string) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: ChannelEntry{Channel: channel}}
 }
 
 // SaveDataView returns an UpdateAction that persists a DataView snapshot under
@@ -313,48 +249,6 @@ func CreateCollection(coll *model.Collection) UpdateAction {
 // DropCollection returns an UpdateAction that drops coll.
 func DropCollection(coll *model.Collection) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: CollectionEntry{Collection: coll}}
-}
-
-// AddRefreshTask returns an UpdateAction that persists task as a new external-
-// collection-refresh task record.
-func AddRefreshTask(task *datapb.ExternalCollectionRefreshTask) UpdateAction {
-	return UpdateAction{Type: ActionAdd, Entry: RefreshTaskEntry{Task: task}}
-}
-
-// SaveRefreshJob returns an UpdateAction that persists job's record (an
-// upsert). Compose it after every AddRefreshTask action for the job, so the
-// job - the failover anchor - is written last as the commit marker.
-func SaveRefreshJob(job *datapb.ExternalCollectionRefreshJob) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: RefreshJobEntry{Job: job}}
-}
-
-// DropRefreshTask returns an UpdateAction that removes an external-collection
-// -refresh task.
-func DropRefreshTask(taskID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: RefreshTaskEntry{TaskID: taskID}}
-}
-
-// DropRefreshJob returns an UpdateAction that removes an external-collection
-// -refresh job. Compose it after every DropRefreshTask action for the job, so
-// the job - the failover anchor - is removed last.
-func DropRefreshJob(jobID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: RefreshJobEntry{JobID: jobID}}
-}
-
-// AddPartitionStats returns an UpdateAction that persists info as a new
-// partition-stats info record. Compose it before the SavePartitionStatsVersion
-// action that repoints the current version to it, so the version pointer - the
-// commit marker of a clustering-compaction completion - is written last.
-func AddPartitionStats(info *datapb.PartitionStatsInfo) UpdateAction {
-	return UpdateAction{Type: ActionAdd, Entry: PartitionStatsEntry{Info: info}}
-}
-
-// DropPartitionStats returns an UpdateAction that removes a partition-stats
-// info. Compose it last in a partition-stats cleanup, after DropAnalyzeTask
-// and any SavePartitionStatsVersion rollback for the same drop, so it serves
-// as the commit marker.
-func DropPartitionStats(info *datapb.PartitionStatsInfo) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: PartitionStatsEntry{Info: info}}
 }
 
 // SavePartitionStatsVersion returns an UpdateAction that repoints a

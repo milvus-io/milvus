@@ -38,13 +38,14 @@ var AnalyzeTaskType = RegisterModelType(ModelType{
 	Marshal: func(v any) ([]byte, error) {
 		return proto.Marshal(v.(*indexpb.AnalyzeTask))
 	},
-	Unmarshal: func(value []byte) (any, error) {
+	Unmarshal: func(_ []string, value []byte) (any, error) {
 		task := &indexpb.AnalyzeTask{}
 		if err := proto.Unmarshal(value, task); err != nil {
 			return nil, err
 		}
 		return task, nil
 	},
+	CheckCoordinate: true,
 })
 
 // SaveAnalyzeTask returns an UpdateAction that persists task, creating or

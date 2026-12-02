@@ -375,24 +375,29 @@ func recordCoordinateOfKey(root string, t *metastore.ModelType, key string) ([]s
 	return coord, nil
 }
 
-// decodeRecord decodes the record of t stored under key and checks that the
-// record agrees with its key, so a value written under the wrong key fails
-// closed instead of being served under a foreign identity. Errors name the
+// decodeRecord decodes the record of t stored under key and, when t sets
+// CheckCoordinate, checks that the record agrees with its key, so a
+// value written under the wrong key fails closed instead of being served
+// under a foreign identity. Errors name the
 // absolute key under root, so an operator facing a fail-closed startup can
 // find and remove the record.
 func decodeRecord(root string, t *metastore.ModelType, key string, value []byte) (any, error) {
-	v, err := t.Unmarshal(value)
+	want := coordinateOfKey(t, key)
+	v, err := t.Unmarshal(want, value)
 	if err != nil {
 		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
 	}
 	if reflect.TypeOf(v) != t.GoType {
 		return nil, merr.WrapErrServiceInternalMsg("catalog: %s Unmarshal returned %T, want %v", t.Root, v, t.GoType)
 	}
+	if !t.CheckCoordinate {
+		return v, nil
+	}
 	got, err := coordinateOf(t, v)
 	if err != nil {
 		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
 	}
-	if want := coordinateOfKey(t, key); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		return nil, merr.WrapErrDataIntegrityMsg("catalog: %s record at key %s decodes to coordinate %q",
 			t.Root, path.Join(root, key), got)
 	}

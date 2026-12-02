@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -154,7 +155,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 			stats, err := packed.GetManifestStats(published, cfg)
 			require.NoError(t, err)
 			assert.Contains(t, stats, "bloom_filter.100", "migration must preserve unrelated manifest sections")
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			inspector.RunOnceForTest(ctx)

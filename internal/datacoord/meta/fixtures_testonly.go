@@ -681,7 +681,7 @@ func AssertLocalManifestCatalogReadOnly(t *testing.T, catalog *catalogmocks.Data
 	t.Helper()
 	catalog.AssertNotCalled(t, "AlterSegments", mock.Anything, mock.Anything)
 	for _, call := range catalog.Calls {
-		assert.Contains(t, []string{"ListSegments", "ListChannelCheckpoint"}, call.Method,
+		assert.Contains(t, []string{"ListSegments", "List", "Get"}, call.Method,
 			"loading local manifests must not call a catalog mutation")
 	}
 }

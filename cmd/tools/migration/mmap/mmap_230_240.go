@@ -68,7 +68,7 @@ func (m *MmapMigration) MigrateRootCoordCollection(ctx context.Context) {
 
 func (m *MmapMigration) MigrateIndexCoordCollection(ctx context.Context) {
 	// load field indexes
-	fieldIndexes, err := m.datacoordCatalog.ListIndexes(ctx)
+	fieldIndexes, err := metastore.ListValues[*model.Index](ctx, m.datacoordCatalog, metastore.IndexType, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -82,7 +82,7 @@ func (m *MmapMigration) MigrateIndexCoordCollection(ctx context.Context) {
 		return "invalid"
 	}
 
-	alteredIndexes := make([]*model.Index, 0)
+	alteredIndexes := make([]metastore.UpdateAction, 0)
 	for _, index := range fieldIndexes {
 		if !vecindexmgr.GetVecIndexMgrInstance().IsMMapSupported(getIndexType(index.IndexParams)) {
 			continue
@@ -92,10 +92,13 @@ func (m *MmapMigration) MigrateIndexCoordCollection(ctx context.Context) {
 
 		newIndex.UserIndexParams = updateOrAddMmapKey(newIndex.UserIndexParams, common.MmapEnabledKey, "true")
 		newIndex.IndexParams = updateOrAddMmapKey(newIndex.IndexParams, common.MmapEnabledKey, "true")
-		alteredIndexes = append(alteredIndexes, newIndex)
+		alteredIndexes = append(alteredIndexes, metastore.SaveIndex(newIndex))
 	}
 
-	if err := m.datacoordCatalog.AlterIndexes(ctx, alteredIndexes); err != nil {
+	if len(alteredIndexes) == 0 {
+		return
+	}
+	if err := m.datacoordCatalog.Update(ctx, alteredIndexes...); err != nil {
 		panic(err)
 	}
 }

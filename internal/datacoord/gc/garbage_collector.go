@@ -1616,7 +1616,7 @@ func (gc *GarbageCollector) removeDroppedSegmentIndexMeta(ctx context.Context, s
 }
 
 func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-chan gcCmd) {
-	channelCPs, err := gc.Meta.Catalog.ListChannelCheckpoint(ctx)
+	channelCPs, err := metastore.ListChannelCheckpoints(ctx, gc.Meta.Catalog)
 	if err != nil {
 		mlog.Warn(ctx, "recycleChannelCPMeta: failed to list channel checkpoints", mlog.Err(err))
 		return

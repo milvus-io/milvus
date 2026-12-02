@@ -65,23 +65,23 @@ type ImportCheckerSuite struct {
 
 func (s *ImportCheckerSuite) SetupTest() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	s.alloc = allocator.NewMockAllocator(s.T())
 
@@ -144,7 +144,7 @@ func (s *ImportCheckerSuite) SetupTest() {
 		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 	s.jobID = job.GetJobID()
@@ -152,8 +152,8 @@ func (s *ImportCheckerSuite) SetupTest() {
 
 func (s *ImportCheckerSuite) TestLogStats() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	preImportTaskProto := &datapb.PreImportTask{
 		JobID:  s.jobID,
@@ -193,7 +193,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 		return id, id + n, nil
 	})
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
 	s.checker.CheckPendingJob(job)
 	preimportTasks := s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
@@ -210,7 +210,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 			TotalRows: 100,
 		},
 	}
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	for _, t := range preimportTasks {
 		err := s.importMeta.UpdateTask(context.TODO(), t.GetTaskID(),
 			bulkimport.UpdateState(datapb.ImportTaskStateV2_Completed), bulkimport.UpdateFileStats(fileStats))
@@ -241,7 +241,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	// AlterSegments is no longer called from checkIndexBuildingJob (unsetSegmentImporting removed);
 	// the upstream checkImportingJob path may still invoke it. Loosen to .Maybe().
 	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil)
 	targetSegmentIDs := make([]int64, 0)
 	for _, t := range importTasks {
 		segment := &meta.SegmentInfo{
@@ -350,7 +350,7 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	alloc := s.alloc
 	alloc.EXPECT().AllocN(mock.Anything).Return(0, 0, nil)
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(mockErr)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(mockErr)
 
 	s.checker.CheckPendingJob(job)
 	preimportTasks := s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
@@ -367,8 +367,8 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	alloc.ExpectedCalls = nil
 	alloc.EXPECT().AllocN(mock.Anything).Return(0, 0, nil)
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	s.checker.CheckPendingJob(job)
 	preimportTasks = s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(2, len(preimportTasks))
@@ -387,8 +387,8 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	}
 
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(mockErr)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(mockErr)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	job = s.restampSuiteJobRanges()
 	s.checker.CheckPreImportingJob(job)
 	importTasks := s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.ImportTaskType))
@@ -404,8 +404,8 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
 
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	alloc.ExpectedCalls = nil
 	alloc.EXPECT().AllocN(mock.Anything).Return(0, 0, nil)
 	s.checker.CheckPreImportingJob(job)
@@ -416,7 +416,7 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 
 func (s *ImportCheckerSuite) TestCheckTimeout() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
 	taskProto := &datapb.PreImportTask{
 		TaskID: 1,
@@ -512,7 +512,7 @@ func (s *ImportCheckerSuite) TestUpdateJobStateRefusesFailingCommittedJob() {
 
 func (s *ImportCheckerSuite) TestCheckFailure() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:            s.jobID,
@@ -533,13 +533,13 @@ func (s *ImportCheckerSuite) TestCheckFailure() {
 	s.Equal(1, len(tasks))
 
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("mock error"))
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(errors.New("mock error"))
 	s.checker.CheckFailedJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	tasks = s.importMeta.GetTaskByJob(context.TODO(), s.jobID, bulkimport.WithStates(datapb.ImportTaskStateV2_Failed))
 	s.Equal(1, len(tasks))
 
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	s.checker.CheckFailedJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	tasks = s.importMeta.GetTaskByJob(context.TODO(), s.jobID, bulkimport.WithStates(datapb.ImportTaskStateV2_Failed))
 	s.Equal(1, len(tasks))
@@ -549,7 +549,7 @@ func (s *ImportCheckerSuite) TestCheckGC() {
 	mockErr := errors.New("mock err")
 
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:            s.jobID,
@@ -570,7 +570,7 @@ func (s *ImportCheckerSuite) TestCheckGC() {
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(1, len(s.importMeta.GetTaskByJob(context.TODO(), s.jobID)))
 	s.Equal(1, len(s.importMeta.GetJobBy(context.TODO())))
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	err = s.importMeta.UpdateJob(context.TODO(), s.jobID, bulkimport.UpdateJobState(internalpb.ImportJobState_Failed))
 	s.NoError(err)
 
@@ -606,22 +606,22 @@ func (s *ImportCheckerSuite) TestCheckGC() {
 	s.NoError(err)
 
 	// remove task failed
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(mockErr)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(mockErr)
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(1, len(s.importMeta.GetTaskByJob(context.TODO(), s.jobID)))
 	s.Equal(1, len(s.importMeta.GetJobBy(context.TODO())))
 
 	// remove job failed
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(mockErr)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(mockErr)
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(0, len(s.importMeta.GetTaskByJob(context.TODO(), s.jobID)))
 	s.Equal(1, len(s.importMeta.GetJobBy(context.TODO())))
 
 	// normal case
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(0, len(s.importMeta.GetTaskByJob(context.TODO(), s.jobID)))
 	s.Equal(0, len(s.importMeta.GetJobBy(context.TODO())))
@@ -637,23 +637,23 @@ func (s *ImportCheckerSuite) TestCheckGCImportWorkerCleanup() {
 
 func (s *ImportCheckerSuite) checkGCWorkerCleanup(taskType bulkimport.TaskType) {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	s.NoError(s.importMeta.UpdateJob(context.TODO(), s.jobID, bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)))
 	s.manuallyUpdateJob(s.jobID, func(job bulkimport.ImportJob) { job.(*bulkimport.Job).CleanupTs = 1 })
 
 	const taskID, nodeID = int64(1), int64(17)
 	var gcTask bulkimport.ImportTask
 	if taskType == bulkimport.PreImportTaskType {
-		catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropPreImportTask(mock.Anything, taskID).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.PreImportTaskType)).Return(nil).Once()
 		preImport := &bulkimport.PreImportTask{ImportMeta: s.importMeta}
 		preImport.Task.Store(&datapb.PreImportTask{
 			JobID: s.jobID, TaskID: taskID, NodeID: nodeID, State: datapb.ImportTaskStateV2_Failed,
 		})
 		gcTask = preImport
 	} else {
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropImportTask(mock.Anything, taskID).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Once()
 		importing := &bulkimport.Task{ImportMeta: s.importMeta}
 		importing.Task.Store(&datapb.ImportTaskV2{
 			JobID: s.jobID, TaskID: taskID, NodeID: nodeID, State: datapb.ImportTaskStateV2_Failed,
@@ -673,7 +673,7 @@ func (s *ImportCheckerSuite) checkGCWorkerCleanup(taskType bulkimport.TaskType) 
 	s.Equal(nodeID, s.importMeta.GetTask(context.TODO(), taskID).GetNodeID())
 
 	cluster.EXPECT().DropImport(nodeID, taskID).Return(nil).Once()
-	catalog.EXPECT().DropImportJob(mock.Anything, s.jobID).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Nil(s.importMeta.GetTask(context.TODO(), taskID))
 	s.Nil(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -687,8 +687,8 @@ func (s *ImportCheckerSuite) TestCheckGCWorkerNotFound() {
 	s.checker.Cluster = cluster
 	s.checker.Scheduler = task.NewGlobalTaskScheduler(context.TODO(), cluster)
 	cluster.EXPECT().DropImport(int64(17), int64(1)).Return(merr.ErrNodeNotFound).Once()
-	catalog.EXPECT().DropImportTask(mock.Anything, int64(1)).Return(nil).Once()
-	catalog.EXPECT().DropImportJob(mock.Anything, s.jobID).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Nil(s.importMeta.GetTask(context.TODO(), 1))
 	s.Nil(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -703,14 +703,14 @@ func (s *ImportCheckerSuite) TestCheckGCWorkerCleanupPersistenceFailure() {
 	s.checker.Cluster = cluster
 	s.checker.Scheduler = task.NewGlobalTaskScheduler(context.TODO(), cluster)
 	cluster.EXPECT().DropImport(int64(17), int64(1)).Return(nil).Twice()
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("catalog unavailable")).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(errors.New("catalog unavailable")).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.NotNil(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(int64(17), s.importMeta.GetTask(context.TODO(), 1).GetNodeID())
 
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
-	catalog.EXPECT().DropImportTask(mock.Anything, int64(1)).Return(nil).Once()
-	catalog.EXPECT().DropImportJob(mock.Anything, s.jobID).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Nil(s.importMeta.GetTask(context.TODO(), 1))
 	s.Nil(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -732,8 +732,8 @@ func (s *ImportCheckerSuite) TestCheckGCReloadsAssignmentAfterFinalize() {
 		cleanup()
 	}).Once()
 	cluster.EXPECT().DropImport(int64(17), int64(1)).Return(nil).Once()
-	catalog.EXPECT().DropImportTask(mock.Anything, int64(1)).Return(nil).Once()
-	catalog.EXPECT().DropImportJob(mock.Anything, s.jobID).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Nil(s.importMeta.GetTask(context.TODO(), 1))
 	s.Nil(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -744,15 +744,15 @@ func (s *ImportCheckerSuite) TestCheckGCWaitsForFailedStatePersistence() {
 	s.NoError(s.importMeta.UpdateTask(context.TODO(), 1, bulkimport.UpdateState(datapb.ImportTaskStateV2_Pending)))
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("catalog unavailable")).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(errors.New("catalog unavailable")).Once()
 	s.checker.Scheduler = task.NewGlobalTaskScheduler(context.TODO(), nil)
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.NotNil(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(datapb.ImportTaskStateV2_Pending, s.importMeta.GetTask(context.TODO(), 1).GetState())
 
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
-	catalog.EXPECT().DropImportTask(mock.Anything, int64(1)).Return(nil).Once()
-	catalog.EXPECT().DropImportJob(mock.Anything, s.jobID).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Once()
 	s.checker.CheckGC(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Nil(s.importMeta.GetTask(context.TODO(), 1))
 	s.Nil(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -763,8 +763,8 @@ func (s *ImportCheckerSuite) TestCheckGCWaitsForFailedStatePersistence() {
 // step away from removing the job (the only remaining gate is the replicate rollback).
 func (s *ImportCheckerSuite) setupGCReadyFailedJob() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:  s.jobID,
@@ -789,8 +789,8 @@ func (s *ImportCheckerSuite) setupGCReadyFailedJob() {
 func (s *ImportCheckerSuite) TestCheckGCReplicateSourceBroadcastsRollback() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	rollbackCalls := 0
 	rollbackErr := errors.New("broadcast failed")
@@ -819,8 +819,8 @@ func (s *ImportCheckerSuite) TestCheckGCReplicateSourceBroadcastsRollback() {
 func (s *ImportCheckerSuite) TestCheckGCReplicateNotPrimaryProceeds() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error { return broadcaster.ErrNotPrimary }
 	s.checker.Hooks.GetReplicationRole = func(ctx context.Context) (replicateutil.Role, bool, error) {
@@ -835,8 +835,8 @@ func (s *ImportCheckerSuite) TestCheckGCReplicateNotPrimaryProceeds() {
 func (s *ImportCheckerSuite) TestCheckGCNonReplicatingSkipsRollback() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	rollbackCalls := 0
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error {
@@ -858,8 +858,8 @@ func (s *ImportCheckerSuite) TestCheckGCNonReplicatingSkipsRollback() {
 func (s *ImportCheckerSuite) TestCheckGCReplicateCheckCtxIsBounded() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error { return nil }
 	hasDeadline := false
@@ -880,7 +880,7 @@ func (s *ImportCheckerSuite) TestCheckGCReplicateIndeterminateRetainsJob() {
 	// The task-cleanup loop runs before the replication gate, so the task is removed
 	// even though the job itself is retained; DropImportJob must NOT be called.
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
 
 	rollbackCalls := 0
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error {
@@ -901,8 +901,8 @@ func (s *ImportCheckerSuite) TestCheckGCReplicateIndeterminateRetainsJob() {
 func (s *ImportCheckerSuite) TestCheckGCReplicatePermanentRollbackErrRemovesJob() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	rollbackCalls := 0
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error {
@@ -924,8 +924,8 @@ func (s *ImportCheckerSuite) TestCheckGCReplicatePermanentRollbackErrRemovesJob(
 func (s *ImportCheckerSuite) TestCheckGCReplicateRollbackCtxIsBounded() {
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	hasDeadline := false
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error {
@@ -953,8 +953,8 @@ func (s *ImportCheckerSuite) TestCheckGCReplicateNoVchannelsRollbackErrRemovesJo
 
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil)
 
 	s.checker.Hooks.RollbackImport = func(ctx context.Context, job bulkimport.ImportJob) error {
 		return server.broadcastRollbackImportMessage(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: job.GetJobID()}})
@@ -981,10 +981,10 @@ func (s *ImportCheckerSuite) TestStateMachineProgressesWhileGCRollbackParked() {
 
 	s.setupGCReadyFailedJob()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().DropImportTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportTaskType)).Return(nil).Maybe()
 	// Teardown releases the parked rollback, letting the in-flight checkGC run to
 	// completion (RemoveJob, then checkCollection) while the loops shut down.
-	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.ImportJobType)).Return(nil).Maybe()
 	s.checker.Meta.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1})
 
 	rollbackEntered := make(chan struct{}, 1)
@@ -1047,7 +1047,7 @@ func (s *ImportCheckerSuite) TestCheckCollection() {
 	mockErr := errors.New("mock err")
 
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
 	taskProto := &datapb.PreImportTask{
 		JobID:  s.jobID,
@@ -1074,14 +1074,14 @@ func (s *ImportCheckerSuite) TestCheckCollection() {
 	// SaveImportJob failed; a Dropping collection counts as dropped
 	collections.Put(&meta.CollectionInfo{ID: 1, State: etcdpb.CollectionState_CollectionDropping})
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(mockErr)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(mockErr)
 	s.checker.CheckCollection(1, []bulkimport.ImportJob{s.importMeta.GetJob(context.TODO(), s.jobID)})
 	s.Equal(internalpb.ImportJobState_Pending, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 
 	// collection dropped
 	collections.Remove(1)
 	catalog.ExpectedCalls = nil
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	s.checker.CheckCollection(1, []bulkimport.ImportJob{s.importMeta.GetJob(context.TODO(), s.jobID)})
 	s.Equal(internalpb.ImportJobState_Failed, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 }
@@ -1102,7 +1102,7 @@ func (s *ImportCheckerSuite) TestCheckUncommittedJob_AutoCommitTrue() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
 
 	// Put the job into Uncommitted state with auto_commit=true (default).
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	s.manuallyUpdateJob(s.jobID, func(job bulkimport.ImportJob) {
 		job.(*bulkimport.Job).State = internalpb.ImportJobState_Uncommitted
 		job.(*bulkimport.Job).AutoCommit = true
@@ -1179,7 +1179,7 @@ func (s *ImportCheckerSuite) TestCheckUncommittedJob_RepeatedTicks_Safe() {
 
 func (s *ImportCheckerSuite) TestCheckCommittingJob_AllVchannelsDone() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 	// All vchannels committed → expect transition to Completed.
 	s.manuallyUpdateJob(s.jobID, func(job bulkimport.ImportJob) {
@@ -1213,7 +1213,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitFalse()
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	s.checker.CheckPendingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 
@@ -1231,7 +1231,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitFalse()
 		job.(*bulkimport.Job).AutoCommit = false
 	})
 
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	// The range gate runs before the zero-rows exit: a locally empty ranged job still
 	// has to match the peer's ranges, so the first tick parks it in AssigningIDRange.
 	s.checker.CheckPreImportingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
@@ -1256,7 +1256,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitTrue() 
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	s.checker.CheckPendingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 
@@ -1274,7 +1274,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitTrue() 
 		job.(*bulkimport.Job).AutoCommit = true
 	})
 
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	// Same gate-before-zero-rows order as the auto_commit=false case.
 	s.checker.CheckPreImportingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(internalpb.ImportJobState_AssigningIDRange, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
@@ -1291,7 +1291,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitTrue() 
 // tests need: preimport task saves (pending -> completed) and open-ended AllocN.
 func (s *ImportCheckerSuite) enableGateMocks() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	s.alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
 		id := rand.Int63()
 		return id, id + n, nil
@@ -1525,7 +1525,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_PrimaryAssignsWithAlignedFileRows()
 func (s *ImportCheckerSuite) TestIDRangeGate_SecondaryWaitsThenProceeds() {
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	s.setupAutoIDPreImportDone(map[int64]int64{1: 100, 2: 0, 3: 200})
 
 	roleCalls, assignCalls := 0, 0
@@ -1692,7 +1692,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_PermanentAssignErrorFailsJob() {
 func (s *ImportCheckerSuite) TestIDRangeGate_ExcludedJobsProceedWithoutHook() {
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	roleCalls, assignCalls := 0, 0
 	s.checker.Hooks.GetReplicationRole = func(context.Context) (replicateutil.Role, bool, error) {
@@ -1755,7 +1755,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_VersionGateOffUsesLegacyPath() {
 
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	roleCalls, assignCalls := 0, 0
 	s.checker.Hooks.GetReplicationRole = func(context.Context) (replicateutil.Role, bool, error) {
@@ -1856,7 +1856,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_RowCountDivergenceFailsJob() {
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
 	// The job must fail before any Import task exists, so this must NOT fire.
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Maybe()
 	s.setupAutoIDPreImportDone(map[int64]int64{1: 100, 2: 0, 3: 200})
 
 	// Tick 1: preimport done, ranges unset → wait in AssigningIDRange.
@@ -1940,7 +1940,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_MissingStatWaits() {
 func (s *ImportCheckerSuite) TestIDRangeGate_PrimaryFullTransition() {
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	s.setupAutoIDPreImportDone(map[int64]int64{1: 100, 2: 0, 3: 200})
 
 	s.checker.Hooks.GetReplicationRole = func(context.Context) (replicateutil.Role, bool, error) {
@@ -1980,7 +1980,7 @@ func (s *ImportCheckerSuite) TestIDRangeGate_PrimaryFullTransition() {
 func (s *ImportCheckerSuite) TestIDRangeGate_RestartRecovery() {
 	s.enableGateMocks()
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.DataCoordCatalog)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Maybe()
 
 	// Recovered with ranges already applied → proceeds to Importing.
 	s.setupAutoIDPreImportDone(map[int64]int64{1: 100, 2: 0, 3: 200})

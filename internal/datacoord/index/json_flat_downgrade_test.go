@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -41,8 +42,8 @@ import (
 func TestJSONFlatRetirementRetriesAndRestarts(t *testing.T) {
 	ctx := context.Background()
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(merr.ErrServiceUnavailable).Once()
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	m := NewSegmentIndexMeta(catalog)
 	m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
 	m.updateCollectionIndex(jsonFlatDefinition())
@@ -67,7 +68,7 @@ func TestJSONFlatRetirementRetriesAndRestarts(t *testing.T) {
 		assert.Equal(t, model.CloneSegmentIndex(original), got)
 		assert.Equal(t, commonpb.IndexState_InProgress, running.IndexState)
 	}
-	catalog.AssertNumberOfCalls(t, "DropSegmentIndex", 1)
+	catalog.AssertNumberOfCalls(t, "Update", 1)
 	// Recover from the unchanged durable row after a coordinator restart.
 	scheduler := task.NewMockGlobalScheduler(t)
 	var recovered *indexBuildTask

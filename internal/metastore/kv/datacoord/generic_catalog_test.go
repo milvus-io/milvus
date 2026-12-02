@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -363,9 +364,9 @@ func TestCatalog_Conditions(t *testing.T) {
 		{"condition on a subtree", 128, []metastore.UpdateAction{
 			metastore.DeleteSegmentChangeGroupsOfCollection(10).If(metastore.UnchangedSince(7)),
 		}},
-		{"condition on a typed entry", 128, []metastore.UpdateAction{{
-			Type: metastore.ActionDelete, Entry: metastore.ChannelEntry{Channel: "ch"}, Cond: metastore.UnchangedSince(7),
-		}}},
+		{"condition on a typed entry", 128, []metastore.UpdateAction{
+			metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1}).If(metastore.UnchangedSince(7)),
+		}},
 		{"over the txn limit", 1, []metastore.UpdateAction{
 			metastore.SaveSegmentChangeGroup(g1).If(metastore.UnchangedSince(7)), metastore.SaveSegmentChangeGroup(g2),
 		}},

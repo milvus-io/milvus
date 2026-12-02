@@ -51,7 +51,7 @@ func TestReloadLocalManifestPreservesPackedReferences(t *testing.T) {
 	originalFiles := ReadLocalPackedFixtureFiles(t, f.LegacyRoot)
 	catalog := catalogmocks.NewDataCoordCatalog(t)
 	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{f.Segment}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 	mt := NewLocalManifestTestMeta(t, catalog, f.Cm)
 	originalSegment := proto.Clone(f.Segment)
 	for i := 0; i < 2; i++ {
@@ -88,7 +88,7 @@ func TestReloadLocalManifestCommitSegmentManifestCAS(t *testing.T) {
 			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) ([]*datapb.SegmentInfo, error) {
 				return []*datapb.SegmentInfo{stored}, nil
 			}).Twice()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 			mt := NewLocalManifestTestMeta(t, catalog, f.Cm)
 			ctx := context.Background()
 			require.NoError(t, LoadAndNormalize(ctx, mt, []int64{1}))

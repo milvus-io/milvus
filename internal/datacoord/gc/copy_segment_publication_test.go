@@ -48,11 +48,15 @@ type copyCompletionFailCatalog struct {
 	failCompletion bool
 }
 
-func (c *copyCompletionFailCatalog) SaveCopySegmentTask(ctx context.Context, task *datapb.CopySegmentTask) error {
-	if c.failCompletion && task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
-		return errors.New("injected task completion persistence failure")
+// Update fails a write that saves a completed copy-segment task.
+func (c *copyCompletionFailCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	for _, action := range actions {
+		task, ok := action.Entry.(*datapb.CopySegmentTask)
+		if ok && c.failCompletion && task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
+			return errors.New("injected task completion persistence failure")
+		}
 	}
-	return c.DataCoordCatalog.SaveCopySegmentTask(ctx, task)
+	return c.DataCoordCatalog.Update(ctx, actions...)
 }
 
 func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalog, copysegment.CopySegmentMeta, copysegment.CopySegmentTask, *datapb.QueryCopySegmentResponse, *meta.FakeManifestStore) {
@@ -314,15 +318,15 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 		// v3.0.7 persisted the assignment and segment mappings, but
 		// destination BuildIDs were only in the worker request.
 		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 2001, PartitionId: 10}}
-		require.NoError(t, mt.Catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2,
 			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: 1,
-		}))
-		require.NoError(t, mt.Catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+		})))
+		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 			TaskId: task.GetTaskId(), JobId: task.GetJobId(), CollectionId: 100,
 			NodeId: 7, TaskVersion: 1, State: state,
 			IdMappings: mappings,
-		}))
+		})))
 	} else {
 		copies, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
 		require.NoError(t, err)
@@ -448,7 +452,7 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 		}
 	}
 	require.NoFileExists(t, orphan)
-	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 100)
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 100)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.EqualValues(t, 51, rows[0].BuildID)
@@ -525,7 +529,7 @@ func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
 	summaries := restarted.GetSegment(ctx, meta.RestartSegID).GetIndexSummaries()
 	require.Len(t, summaries, 1)
 	require.False(t, summaries[0].GetHasArtifact())
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	select {
