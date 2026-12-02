@@ -37,6 +37,34 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestInitGrowingStringIndexConfig(t *testing.T) {
+	t.Setenv("LOCAL_STORAGE_SIZE", "1")
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+	cfg := &params.QueryNodeCfg
+	t.Cleanup(func() {
+		params.Reset(cfg.GrowingStringIndexEnabled.Key)
+		params.Reset(cfg.GrowingStringIndexRebuildRows.Key)
+		require.NoError(t, InitInterminIndexConfig(params))
+	})
+	require.False(t, cfg.GrowingStringIndexEnabled.GetAsBool())
+	require.Equal(t, "50000", cfg.GrowingStringIndexRebuildRows.GetValue())
+	for _, enabled := range []string{"false", "true"} {
+		require.NoError(t, params.Save(cfg.GrowingStringIndexEnabled.Key, enabled))
+		for _, value := range []string{"1", "50000", "4294967295", "0", "-1", "1.5", "4294967296"} {
+			t.Run(enabled+"/"+value, func(t *testing.T) {
+				require.NoError(t, params.Save(cfg.GrowingStringIndexRebuildRows.Key, value))
+				err := InitInterminIndexConfig(params)
+				if value == "1" || value == "50000" || value == "4294967295" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				}
+			})
+		}
+	}
+}
+
 func TestInitSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &paramtable.ComponentParam{}
 	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))

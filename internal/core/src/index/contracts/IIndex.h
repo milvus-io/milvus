@@ -58,6 +58,15 @@ class IIndex {
     virtual IIndexReaderBasePtr
     CreateReader(milvus::OpContext* op_ctx) const = 0;
 
+    // Optional upper row bound supplied by a growing query. Families that
+    // specialize this factory may return Count() = min(publication, row_end).
+    // Existing families retain their full reader and the consumer clips it.
+    // This is a query visibility bound, not an index-layout boundary.
+    virtual IIndexReaderBasePtr
+    CreateReaderForRows(milvus::OpContext* op_ctx, int64_t row_end) const {
+        return CreateReader(op_ctx);
+    }
+
     /**
      * @brief Request background warmup cancellation; existing readers stay valid.
      * @note Does not cancel demand loads or wait for outstanding I/O to drain.

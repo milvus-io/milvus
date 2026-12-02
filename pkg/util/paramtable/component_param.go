@@ -4823,6 +4823,8 @@ type queryNodeConfig struct {
 	ChunkRows                          ParamItem `refreshable:"false"`
 	FmindexCostRatio                   ParamItem `refreshable:"false"`
 	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
+	GrowingStringIndexEnabled          ParamItem `refreshable:"false"`
+	GrowingStringIndexRebuildRows      ParamItem `refreshable:"false"`
 	InterimIndexNlist                  ParamItem `refreshable:"false"`
 	InterimIndexNProbe                 ParamItem `refreshable:"false"`
 	InterimIndexSubDim                 ParamItem `refreshable:"false"`
@@ -5604,6 +5606,19 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Export: true,
 	}
 	p.EnableInterminSegmentIndex.Init(base.mgr)
+
+	p.GrowingStringIndexEnabled = ParamItem{
+		Key:     "queryNode.segcore.growingStringIndex.enabled",
+		Version: "3.0.0", DefaultValue: "false", Export: true,
+		Doc: "Enable sorted-prefix indexing for heap-backed non-PK VARCHAR growing columns from 100000 rows. Text-match fields retain their existing owner. Requires restart.",
+	}
+	p.GrowingStringIndexEnabled.Init(base.mgr)
+	p.GrowingStringIndexRebuildRows = ParamItem{
+		Key:     "queryNode.segcore.growingStringIndex.rebuildRows",
+		Version: "3.0.0", DefaultValue: "50000", Export: true,
+		Doc: "Accumulated tail rows triggering a complete sorted-prefix rebuild after the first 100000-row build, in [1, 4294967295]. Requires restart.",
+	}
+	p.GrowingStringIndexRebuildRows.Init(base.mgr)
 
 	p.DenseVectorInterminIndexType = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.denseVectorIndexType",

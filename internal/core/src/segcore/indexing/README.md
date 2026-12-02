@@ -42,6 +42,13 @@ Sealed and growing indexes use different ownership and publication mechanisms:
 : Retains a published Index version and a request reader, together with the contiguous coverage
   bound `CoveredRowEnd`.
 
+`MakeGrowingStringSource`
+: Adapts a heap-backed VARCHAR `ConcurrentVector` into borrowed logical-row spans.
+  Each pinned view retains its chunk snapshot and bounds visits to a completed
+  row prefix. Sorted entries hold string views, so both indexed queries and raw
+  tail scans retain the original character storage without copying it. Published
+  rows remain append-only; this adds no scalar raw-data GC.
+
 ## Loading code ownership
 
 `SealedIndexLoader` and `TextMatchIndexLoader` live in this directory. They prepare
@@ -129,7 +136,7 @@ flowchart TB
     reader --> execute["Reader::In / Range / Search"]
     execute --> storage["Concrete reader pins Storage or Engine"]
     storage --> result["bitmap / top-k / iterator"]
-    select --> growing["PinGrowingIndex(op_ctx, field)"]
+    select --> growing["PinGrowingIndex(op_ctx, field, query_row_end)"]
     growing --> snapshot["Index version + request reader + CoveredRowEnd"]
     snapshot --> execute
     select -->|no usable entry| fallback["column scan / brute force"]
@@ -146,6 +153,24 @@ storage, and creating another reader does not duplicate that storage.
 `GrowingIndexSet` solely holds the writable `IGrowingIndex`. The owner can keep accepting appends and
 publish snapshots with higher coverage; an older pin keeps the record it obtained, including the
 reader dependencies, Count, validity/offset mapping, and the coverage bound.
+
+Scalar Expr passes its existing `active_count` through `PinGrowingIndex` and
+`GrowingIndexSet::PinSnapshot` to the owner's optional query-row bound. SortedArray
+uses it to bound both the indexed prefix and borrowed raw-tail scan internally;
+other families retain their existing reader factory and consumer-side clipping.
+No prefix/tail decision is made by Expr.
+
+`queryNode.segcore.growingStringIndex.enabled` selects the sorted string owner for
+heap-backed, non-PK VARCHAR fields without text match, including schema-reopen
+backfill. Below 100,000 accepted rows the owner has no publication and Expr uses
+raw evaluation. The first build publishes a sorted-single generation; subsequent
+builds sort the complete prefix after `rebuildRows` newly appended rows (default
+50,000). The reader combines that prefix with a borrowed raw-tail scan. Flush may
+complete a built prefix, but never bypasses the first-build gate.
+
+Mmap columns retain raw evaluation: descriptor unregistration can retire their
+blocks before the last reader pin. Other field types and specialized owners keep
+their existing paths. No B-tree, grouped layout, or frequency policy is introduced.
 
 `CoveredRowEnd` denotes contiguous coverage of the Segment row range `[0, end)`:
 

@@ -3823,7 +3823,8 @@ class SegmentExpr : public Expr {
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
-            growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
+            growing_index_pin_ =
+                segment_->PinGrowingIndex(op_ctx_, field_id_, active_count_);
             if (!growing_index_pin_) {
                 ClearSelectedIndex();
                 exec_path_ = ExprExecPath::RawData;
@@ -4326,9 +4327,11 @@ class SegmentExpr : public Expr {
         for (size_t i = 0; i < offsets.size(); ++i) {
             const auto offset = offsets[i];
             AssertInfo(
-                offset >= 0 && static_cast<size_t>(offset) < cached_res.size(),
-                "offset {} is outside cached result size {}",
+                offset >= 0 && offset < active_count_ &&
+                    static_cast<size_t>(offset) < cached_res.size(),
+                "offset {} is outside query rows {} or cached result size {}",
                 offset,
+                active_count_,
                 cached_res.size());
             result[i] = cached_res[offset];
             valid_result[i] = cached_valid_res[offset];

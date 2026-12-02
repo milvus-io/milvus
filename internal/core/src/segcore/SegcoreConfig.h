@@ -76,6 +76,26 @@ class SegcoreConfig {
         return interim_index_target_version_;
     }
 
+    void
+    set_growing_string_index(bool enabled, int64_t rebuild_rows = 50000) {
+        if (rebuild_rows <= 0 || rebuild_rows > UINT32_MAX) {
+            ThrowInfo(ConfigInvalid,
+                      "invalid growing string rebuild row count");
+        }
+        enable_growing_string_index_ = enabled;
+        growing_string_index_rebuild_rows_ = rebuild_rows;
+    }
+
+    bool
+    get_enable_growing_string_index() const {
+        return enable_growing_string_index_;
+    }
+
+    int64_t
+    get_growing_string_index_rebuild_rows() const {
+        return growing_string_index_rebuild_rows_;
+    }
+
     int32_t
     get_interim_index_version() const {
         return interim_index_target_version_ == -1
@@ -358,6 +378,8 @@ class SegcoreConfig {
     inline static std::string sparse_ip_index_algo_;
     inline static std::string sparse_bm25_index_algo_;
     inline static bool enable_interim_segment_index_ = false;
+    inline static bool enable_growing_string_index_ = false;
+    inline static int64_t growing_string_index_rebuild_rows_ = 50000;
     inline static int32_t interim_index_target_version_ = -1;
     inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;
