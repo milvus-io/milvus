@@ -1116,7 +1116,8 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 	// No stats file exists during preparation. The first check reads the
 	// stats file created after preparation returns.
 	require.NoError(t, cm.Write(ctx, path, writer.GetBuffer()))
-	require.True(t, bfs[0].PkCandidateExist())
+	require.False(t, bfs[0].PkCandidateExist())
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond)
 	require.True(t, bfs[0].IsResourceCharged())
 	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
 		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
@@ -1124,12 +1125,7 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 
 func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
 	paramtable.Init()
-	params := paramtable.Get()
-	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
-	require.NoError(t, params.Save(lazyConfig.Key, "true"))
-	t.Cleanup(func() { params.Reset(lazyConfig.Key) })
-
-	ctx := context.Background()
+	ctx := t.Context()
 	cm := storage.NewLocalChunkManager()
 	loader := &segmentLoader{cm: cm}
 	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
@@ -1151,26 +1147,44 @@ func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
 			if tc.payload != nil {
 				require.NoError(t, cm.Write(ctx, path, tc.payload))
 			}
-			bfs, err := loader.LoadBloomFilterSetWithSchema(ctx, schema, &querypb.SegmentLoadInfo{
-				SegmentID:    1,
-				PartitionID:  2,
+			info := &querypb.SegmentLoadInfo{
 				ManifestPath: tc.manifestPath,
 				Statslogs: []*datapb.FieldBinlog{{
 					FieldID: pkFieldID,
 					Binlogs: []*datapb.Binlog{{LogPath: path}},
 				}},
+			}
+			err := loader.loadLazyBloomFilter(ctx, info, pkFieldID, func([]*storage.PkStatistics) {
+				t.Fatal("unreadable stats were published")
 			})
-			require.NoError(t, err)
-			require.Len(t, bfs, 1)
-			t.Cleanup(bfs[0].Refund)
-
-			require.False(t, bfs[0].PkCandidateExist())
-			require.Equal(t, []bool{true}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
-				[]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})))
-			require.Zero(t, bfs[0].MemSize())
-			require.False(t, bfs[0].IsResourceCharged())
+			require.Error(t, err)
 		})
 	}
+}
+
+func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
+	paramtable.Init()
+	path := filepath.Join(t.TempDir(), "100")
+	loader := &segmentLoader{cm: storage.NewLocalChunkManager()}
+	reserveErr := merr.WrapErrSegmentRequestResourceFailed("memory", "injected admission failure")
+	reserve := mockey.Mock(reserveBloomFilterMemory).To(func(_ context.Context, size int64, timeout time.Duration) (func(), error) {
+		assert.EqualValues(t, 64, size)
+		assert.Zero(t, timeout)
+		return nil, reserveErr
+	}).Build()
+	defer reserve.UnPatch()
+
+	info := &querypb.SegmentLoadInfo{
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogPath: path, MemorySize: 64}},
+		}},
+	}
+	err := loader.loadLazyBloomFilter(t.Context(), info, 100, func([]*storage.PkStatistics) {
+		t.Fatal("stats were published after failed admission")
+	})
+	require.ErrorIs(t, err, reserveErr)
+	require.Equal(t, 1, reserve.Times())
 }
 
 func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {

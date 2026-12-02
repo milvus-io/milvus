@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -45,14 +46,21 @@ var _ Candidate = (*BloomFilterSet)(nil)
 const (
 	initialBloomFilterRetryDelay = time.Second
 	maxBloomFilterRetryDelay     = 30 * time.Second
+	lazyBloomLoadConcurrency     = 4
 )
+
+// Keep optional Bloom loads separate from the workers that apply Deletes.
+var lazyBloomLoadPool = sync.OnceValue(func() *conc.Pool[struct{}] {
+	return conc.NewPool[struct{}](lazyBloomLoadConcurrency, conc.WithNonBlocking(true))
+})
 
 type lazyBloomFilter struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   atomic.Bool
+	ready  atomic.Bool
 
 	mu         sync.Mutex
+	loading    bool
 	load       func(context.Context, func([]*storage.PkStatistics)) error
 	retryAt    time.Time
 	retryDelay time.Duration
@@ -75,12 +83,11 @@ type BloomFilterSet struct {
 
 // MayPkExist returns whether any bloom filters returns positive.
 func (s *BloomFilterSet) MayPkExist(lc *storage.LocationsCache) bool {
-	s.loadOnDemand()
-	s.statsMutex.RLock()
-	defer s.statsMutex.RUnlock()
-	if s.lazy != nil && len(s.historyStats) == 0 {
+	if !s.tryLoadOnDemand() {
 		return true
 	}
+	s.statsMutex.RLock()
+	defer s.statsMutex.RUnlock()
 	if s.currentStat != nil && s.currentStat.TestLocationCache(lc) {
 		return true
 	}
@@ -95,21 +102,19 @@ func (s *BloomFilterSet) MayPkExist(lc *storage.LocationsCache) bool {
 }
 
 func (s *BloomFilterSet) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
-	s.loadOnDemand()
-	s.statsMutex.RLock()
-	defer s.statsMutex.RUnlock()
-
 	hits := make([]bool, lc.Size())
-	if s.lazy != nil && len(s.historyStats) == 0 {
+	if !s.tryLoadOnDemand() {
 		for i := range hits {
 			hits[i] = true
 		}
 		return hits
 	}
+
+	s.statsMutex.RLock()
+	defer s.statsMutex.RUnlock()
 	if s.currentStat != nil {
 		s.currentStat.BatchPkExist(lc, hits)
 	}
-
 	for _, bf := range s.historyStats {
 		bf.BatchPkExist(lc, hits)
 	}
@@ -140,7 +145,9 @@ func (s *BloomFilterSet) Stats() *storage.PkStatistics {
 
 // PkCandidateExist reports whether bloom filter data has been loaded (current or historical).
 func (s *BloomFilterSet) PkCandidateExist() bool {
-	s.loadOnDemand()
+	if !s.tryLoadOnDemand() {
+		return false
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 	return s.currentStat != nil || len(s.historyStats) > 0
@@ -182,7 +189,9 @@ func (s *BloomFilterSet) UpdatePkCandidate(pks []storage.PrimaryKey) {
 // GetMinPk returns the global minimum PK across all statistics (current + historical).
 // Returns nil if no statistics with a valid MinPK are available.
 func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
-	s.loadOnDemand()
+	if !s.tryLoadOnDemand() {
+		return nil
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 
@@ -207,7 +216,9 @@ func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
 // GetMaxPk returns the global maximum PK across all statistics (current + historical).
 // Returns nil if no statistics with a valid MaxPK are available.
 func (s *BloomFilterSet) GetMaxPk() *storage.PrimaryKey {
-	s.loadOnDemand()
+	if !s.tryLoadOnDemand() {
+		return nil
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 
@@ -351,37 +362,64 @@ func NewLazyBloomFilterSet(ctx context.Context, segmentID, partitionID int64, lo
 	return bfs
 }
 
-func (s *BloomFilterSet) loadOnDemand() {
+// tryLoadOnDemand reports whether the caller can inspect the stats. A cold
+// candidate tries to start a load and lets the current check pass through.
+func (s *BloomFilterSet) tryLoadOnDemand() bool {
 	lazy := s.lazy
-	if lazy == nil || lazy.done.Load() {
-		return
-	}
-	lazy.mu.Lock()
-	defer lazy.mu.Unlock()
-	if lazy.done.Load() || lazy.ctx.Err() != nil || time.Now().Before(lazy.retryAt) {
-		return
+	if lazy == nil || lazy.ready.Load() {
+		return true
 	}
 
-	err := lazy.load(lazy.ctx, func(stats []*storage.PkStatistics) {
-		s.statsMutex.Lock()
-		defer s.statsMutex.Unlock()
-		if lazy.ctx.Err() == nil {
-			s.historyStats = stats
-			s.chargeLocked(lazy.ctx)
-		}
-	})
-	if err == nil {
-		lazy.load = nil
-		lazy.done.Store(true)
-		return
+	lazy.mu.Lock()
+	defer lazy.mu.Unlock()
+	if lazy.ready.Load() {
+		return true
 	}
-	if lazy.ctx.Err() != nil {
+	if lazy.loading || lazy.load == nil || lazy.ctx.Err() != nil || time.Now().Before(lazy.retryAt) {
+		return false
+	}
+
+	future := lazyBloomLoadPool().Submit(func() (struct{}, error) {
+		s.loadBloomFilter()
+		return struct{}{}, nil
+	})
+	if future.Done() && future.Err() != nil {
+		// The pool is saturated. A later check can try again.
+		return false
+	}
+	lazy.loading = true
+	return false
+}
+
+func (s *BloomFilterSet) loadBloomFilter() {
+	lazy := s.lazy
+	err := lazy.ctx.Err()
+	if err == nil {
+		err = lazy.load(lazy.ctx, func(stats []*storage.PkStatistics) {
+			s.statsMutex.Lock()
+			defer s.statsMutex.Unlock()
+			if lazy.ctx.Err() == nil {
+				s.historyStats = stats
+				s.chargeLocked(lazy.ctx)
+				lazy.ready.Store(len(stats) > 0)
+			}
+		})
+	}
+
+	lazy.mu.Lock()
+	lazy.loading = false
+	if err == nil || lazy.ctx.Err() != nil {
+		lazy.load = nil
+		lazy.mu.Unlock()
 		return
 	}
 	lazy.retryDelay = min(max(initialBloomFilterRetryDelay, 2*lazy.retryDelay), maxBloomFilterRetryDelay)
-	lazy.retryAt = time.Now().Add(lazy.retryDelay)
+	retryDelay := lazy.retryDelay
+	lazy.retryAt = time.Now().Add(retryDelay)
+	lazy.mu.Unlock()
+
 	mlog.Warn(lazy.ctx, "failed to load sealed segment bloom filter",
 		mlog.FieldSegmentID(s.segmentID),
-		mlog.Duration("retryDelay", lazy.retryDelay),
+		mlog.Duration("retryDelay", retryDelay),
 		mlog.Err(err))
 }

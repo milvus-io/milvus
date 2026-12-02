@@ -722,7 +722,7 @@ func (loader *segmentLoader) loadBloomFilterSet(ctx context.Context, schema *sch
 		totalMemorySize += memSize
 	}
 
-	release, err := reserveBloomFilterMemory(ctx, totalMemorySize)
+	release, err := reserveBloomFilterMemory(ctx, totalMemorySize, time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -1197,46 +1197,58 @@ func (loader *segmentLoader) newLazyBloomFilterSet(ctx context.Context, info *qu
 		Statslogs:    info.GetStatslogs(),
 	}
 	return pkoracle.NewLazyBloomFilterSet(ctx, info.GetSegmentID(), info.GetPartitionID(), func(ctx context.Context, publish func([]*storage.PkStatistics)) error {
-		// Use a fresh resolver on each attempt so a failed manifest read can retry.
-		resolver := packed.NewStatsResolverFromLoadInfo(statsInfo)
-		paths, err := resolver.BloomFilterPaths(pkFieldID)
-		if err != nil || len(paths) == 0 {
-			return err
-		}
-		memSize, err := resolver.BloomFilterMemorySize(pkFieldID)
-		if err != nil {
-			return err
-		}
-		release, err := reserveBloomFilterMemory(ctx, memSize)
-		if err != nil {
-			return err
-		}
-		defer release()
-
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		stats, err := readBloomFilter(ctx, paths, loader.cm.MultiRead)
-		if err != nil {
-			return err
-		}
-		// The resolver returns either one compound path or the individual paths.
-		// An empty individual file must not leave a partial filter in use.
-		if len(stats) == 0 || (len(paths) > 1 && len(stats) != len(paths)) {
-			return merr.WrapErrServiceInternalMsg("incomplete bloom filter stats")
-		}
-		publish(stats)
-		return nil
+		return loader.loadLazyBloomFilter(ctx, statsInfo, pkFieldID, publish)
 	})
 }
 
-func reserveBloomFilterMemory(ctx context.Context, size int64) (func(), error) {
+func (loader *segmentLoader) loadLazyBloomFilter(
+	ctx context.Context,
+	statsInfo *querypb.SegmentLoadInfo,
+	pkFieldID int64,
+	publish func([]*storage.PkStatistics),
+) error {
+	// Use a fresh resolver on each attempt so a failed manifest read can retry.
+	resolver := packed.NewStatsResolverFromLoadInfo(statsInfo)
+	paths, err := resolver.BloomFilterPaths(pkFieldID)
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	memSize, err := resolver.BloomFilterMemorySize(pkFieldID)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	release, err := reserveBloomFilterMemory(ctx, memSize, 0)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stats, err := readBloomFilter(ctx, paths, loader.cm.MultiRead)
+	if err != nil {
+		return err
+	}
+	// The resolver returns either one compound path or the individual paths.
+	// An empty individual file must not leave a partial filter in use.
+	if len(stats) == 0 || (len(paths) > 1 && len(stats) != len(paths)) {
+		return merr.WrapErrServiceInternalMsg("incomplete bloom filter stats")
+	}
+	publish(stats)
+	return nil
+}
+
+func reserveBloomFilterMemory(ctx context.Context, size int64, timeout time.Duration) (func(), error) {
 	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() || size <= 0 {
 		return func() {}, nil
 	}
 	// Reserve double the estimated size for temporary allocations during decoding.
 	resource := C.CResourceUsage{memory_bytes: C.int64_t(size * 2)}
-	if !C.TryReserveLoadingResourceWithTimeout(resource, 1000) {
+	if !C.TryReserveLoadingResourceWithTimeout(resource, C.int64_t(timeout.Milliseconds())) {
 		return nil, merr.WrapErrSegmentRequestResourceFailed("memory",
 			fmt.Sprintf("failed to reserve loading resource for bloom filters, totalMemorySize = %v MB",
 				logutil.ToMB(float64(size))))

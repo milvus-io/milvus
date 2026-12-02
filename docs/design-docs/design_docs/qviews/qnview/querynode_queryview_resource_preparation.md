@@ -275,12 +275,15 @@ deletes and real-PK filtering remain part of preparation when applicable.
 
 With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
 `false`), ordinary sealed segments register a PK candidate during preparation
-and read its optional Bloom filter stats on the first PK check. This check can
-occur during delete catch-up. A failed read leaves deletes unfiltered. Later PK
-checks can retry after an exponential per-segment backoff from 1 to 30 seconds.
-The candidate reserves loading memory when tiered eviction is enabled and
-accounts for loaded stats. Release
-cancels the candidate and prevents an in-flight read from publishing stats.
+and try to load its optional Bloom filter stats on the first PK check. A
+dedicated pool runs up to four loads, with at most one load per candidate and
+no queued work. During catch-up and live delivery, Delete passes the original
+primary keys and timestamps through until the complete filter is ready.
+The Transform watermark still advances only after Delete application succeeds.
+With tiered eviction enabled, the worker tries once to reserve loading memory
+and charges the completed filter while holding the reservation. Later checks
+can retry a failed attempt after a per-candidate backoff of 1 to 30 seconds.
+Release cancels the candidate and prevents late publication.
 The legacy delegator loads sealed stats before admitting a segment, keeping
 storage reads outside its delete lock.
 
