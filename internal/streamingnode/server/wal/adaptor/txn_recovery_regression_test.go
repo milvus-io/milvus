@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
@@ -22,12 +23,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 // Uses actual durable test-WAL reads and the ordinary scanner. No reader shares
 // the old TxnBuffer, which would hide a bad checkpoint that skips Begin.
 func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	ctx := context.Background()
 	l := newRecoveryTestWAL(t)
 	historical := appendRecoveryTestMessage(t, l, message.MessageTypeTimeTick, 1)
@@ -62,6 +65,7 @@ func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 	_ = stream.Close()
 	manager := txn.NewTxnManager(l.Channel(), snapshot.TxnBuffer.GetUncommittedMessageBuilder())
 	impl := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+		WAL:         syncutil.NewFuture[wal.WAL](),
 		ChannelInfo: l.Channel(), LastTimeTickMessage: barrier,
 		LastConfirmedMessageID: determineLastConfirmedMessageID(barrier.MessageID(), snapshot.TxnBuffer),
 		TxnManager:             manager, MVCCManager: mvcc.NewMVCCManager(barrier.TimeTick()), InitialRecoverSnapshot: snapshot,
@@ -71,7 +75,14 @@ func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 			impl.Close()
 		}
 	}()
-	operator := resource.Resource().TimeTickInspector().MustGetOperator(l.Channel()).(interface{ AckManager() *ack.AckManager })
+	syncOperator := resource.Resource().TimeTickInspector().MustGetOperator(l.Channel())
+	// Exercise the inspector's sync path even when this test finishes before its
+	// timer fires. The unfulfilled WAL future must wait for cancellation safely.
+	syncCtx, cancelSync := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancelSync()
+	syncOperator.Sync(syncCtx, false)
+	require.ErrorIs(t, syncCtx.Err(), context.DeadlineExceeded)
+	operator := syncOperator.(interface{ AckManager() *ack.AckManager })
 	persist := func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		for {
 			id, err := l.Append(ctx, msg)
@@ -142,6 +153,7 @@ func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 	impl.Close()
 	impl = nil
 	reopened := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+		WAL:         syncutil.NewFuture[wal.WAL](),
 		ChannelInfo: l.Channel(), LastTimeTickMessage: end, LastConfirmedMessageID: end.MessageID(),
 		TxnManager: txn.NewTxnManager(l.Channel(), nil), MVCCManager: mvcc.NewMVCCManager(end.TimeTick()),
 		InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnTombstones: results},

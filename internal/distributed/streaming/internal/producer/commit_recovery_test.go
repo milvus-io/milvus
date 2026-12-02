@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -42,6 +44,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				resource.InitForTest(t)
+				t.Cleanup(resource.Resource().TimeTickInspector().Close)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				legacy := mode == "result evicted with legacy producer"
@@ -63,6 +66,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				floor := walimplstest.NewTestMessageID(0)
 				barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 				server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+					WAL:         syncutil.NewFuture[wal.WAL](),
 					ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
 					TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
 				})
@@ -171,11 +175,13 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 					}
 					t.Run(name, func(t *testing.T) {
 						resource.InitForTest(t)
+						t.Cleanup(resource.Resource().TimeTickInspector().Close)
 						manager := txn.NewTxnManager(types.PChannelInfo{Name: t.Name()}, nil)
 						defer manager.FailTxnAtVChannel("", 1)
 						floor := walimplstest.NewTestMessageID(0)
 						barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 						server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+							WAL:         syncutil.NewFuture[wal.WAL](),
 							ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
 							TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
 						})
