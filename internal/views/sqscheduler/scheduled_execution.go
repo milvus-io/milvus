@@ -8,7 +8,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
-	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -17,14 +16,13 @@ import (
 )
 
 type scheduledSearch struct {
-	prepared    *execution.PreparedViewSearch
-	h           *SQHandle
+	nqMembership
 	reads       *PinnedSegments
 	candidate   SearchCandidates
 	localRefine bool
 	req         *querypb.SearchRequest
 	mvcc        *viewpb.QueryPlanMVCC
-	compat      *querypb.SearchRequest
+	compat      *nqSignature
 }
 
 func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
@@ -44,7 +42,7 @@ func (s *scheduledSearch) prepare(schema *schemapb.CollectionSchema) {
 	info := plan.GetVectorAnns().GetQueryInfo()
 	s.localRefine = !req.GetFilterOnly() && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
 	if err == nil && req.Req.Nq < paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
-		s.compat = batchSignature(req, schema, &plan)
+		s.compat = makeNQSignature(batchSignature(req, schema, &plan), s.mvcc)
 	}
 }
 
@@ -90,6 +88,7 @@ func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchem
 		}
 		// Normalize only private message headers. Plan and segment data stay read-only.
 		sig := shallowcopy.Message(req)
+		sig.SegmentIDs = nil
 		sig.Req = shallowcopy.Message(in)
 		sig.Req.PlaceholderGroup = nil
 		if base := in.GetBase(); base != nil {
@@ -102,11 +101,7 @@ func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchem
 	return nil
 }
 
-func canBatch(members []*stageRequest, next *stageRequest, totalNQ, minNQ int64) bool {
-	owner := members[0]
-	if next.search == nil || next.search.compat == nil || len(owner.entries) != len(next.entries) {
-		return false
-	}
+func canBatch(members []*stageTask, next *stageRequest, totalNQ, minNQ int64) bool {
 	cfg := &paramtable.Get().QueryNodeCfg
 	nq := next.search.req.GetReq().GetNq()
 	if nq > cfg.MaxGroupNQ.GetAsInt64()-totalNQ {
@@ -119,16 +114,11 @@ func canBatch(members []*stageRequest, next *stageRequest, totalNQ, minNQ int64)
 	if maxGap >= 0 {
 		deadline, ok := next.ctx.Deadline()
 		for _, m := range members {
-			d, has := m.ctx.Deadline()
+			d, has := m.request.ctx.Deadline()
 			if has != ok || d.Sub(deadline).Abs() > maxGap {
 				return false
 			}
 		}
 	}
-	for i, task := range owner.entries {
-		if task.identity == nil || task.identity != next.entries[i].identity {
-			return false
-		}
-	}
-	return proto.Equal(owner.search.mvcc, next.search.mvcc) && proto.Equal(owner.search.compat, next.search.compat)
+	return true
 }

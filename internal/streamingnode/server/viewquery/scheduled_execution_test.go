@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -29,6 +28,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+type observedGrowingSegment struct {
+	segcore.CSegment
+	beforeSearch func(*segcore.SearchRequest)
+}
+
+func (s observedGrowingSegment) Search(ctx context.Context, req *segcore.SearchRequest) (*segcore.SearchResult, error) {
+	s.beforeSearch(req)
+	return s.CSegment.Search(ctx, req)
+}
 
 type batchGrowingHandle struct {
 	nativeGrowingHandle
@@ -84,8 +93,7 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 			batch, finishBatch := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			finish := sync.OnceFunc(func() { close(finishBatch) })
-			var original func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-			scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&original).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			segment := observedGrowingSegment{CSegment: native, beforeSearch: func(req *segcore.SearchRequest) {
 				if scans.Add(1) == 1 {
 					close(entered)
 					<-release
@@ -94,9 +102,7 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 					close(batch)
 					<-finishBatch
 				}
-				return original(ctx, req, selected)
-			}).Build()
-			defer scan.UnPatch()
+			}}
 			var workers sync.WaitGroup
 			defer workers.Wait()
 			defer finish()
@@ -116,7 +122,7 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				expr, err := proto.Marshal(&plan)
 				require.NoError(t, err)
 				req.SerializedExprPlan = expr
-				handle := batchGrowingHandle{nativeGrowingHandle: nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 3}, collection: collection, segment: native}, version: version, borrows: &borrows}
+				handle := batchGrowingHandle{nativeGrowingHandle: nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 3}, collection: collection, segment: segment}, version: version, borrows: &borrows}
 				ts := snview.NewSNSearchSegmentTasks([]snview.SNSearchSegmentTask{{Handle: handle, Request: req, VChannel: "v1", MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: 10, TransformingTimetick: 1}}})
 				workers.Add(1)
 				go func() {
@@ -180,8 +186,8 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 				await(batch)
 				cancel()
 				require.ErrorIs(t, read(first).err, context.Canceled)
-				// The first scan is waiting to reduce, and the merged scan holds its representative.
-				require.EqualValues(t, 2, borrows.Load())
+				// The first scan is waiting to reduce, and both members own their pinned inputs.
+				require.EqualValues(t, 3, borrows.Load())
 			}
 			finish()
 			if !tc.cancel {

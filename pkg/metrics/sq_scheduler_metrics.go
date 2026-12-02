@@ -13,14 +13,15 @@ var (
 
 // SQSchedulerMetrics records stage and task activity separately for each worker role.
 type SQSchedulerMetrics struct {
-	PendingTasks    *prometheus.GaugeVec
-	ActiveSlots     *prometheus.GaugeVec
-	OpenHandles     *prometheus.GaugeVec
-	TaskQueueWait   *prometheus.HistogramVec
-	StageQueueWait  *prometheus.HistogramVec
-	TaskExecution   *prometheus.HistogramVec
-	SearchGroupNQ   *prometheus.HistogramVec
-	SearchGroupSize *prometheus.HistogramVec
+	PendingTasks      *prometheus.GaugeVec
+	ActiveSlots       *prometheus.GaugeVec
+	OpenHandles       *prometheus.GaugeVec
+	TaskQueueWait     *prometheus.HistogramVec
+	StageQueueWait    *prometheus.HistogramVec
+	TaskExecution     *prometheus.HistogramVec
+	SearchGroupNQ     *prometheus.HistogramVec
+	SearchGroupSize   *prometheus.HistogramVec
+	SearchGroupProbes *prometheus.HistogramVec
 }
 
 func newSQSchedulerMetrics(role string) *SQSchedulerMetrics {
@@ -69,6 +70,11 @@ func newSQSchedulerMetrics(role string) *SQSchedulerMetrics {
 				nodeIDLabelName,
 			}),
 
+		SearchGroupProbes: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: milvusNamespace, Subsystem: role, Name: "view_search_group_probes",
+			Help: "Pending search groups probed per physical segment dispatch.", Buckets: buckets,
+		}, []string{nodeIDLabelName}),
+
 		SearchGroupSize: prometheus.NewHistogramVec(
 			prometheus.HistogramOpts{
 				Namespace: milvusNamespace,
@@ -83,5 +89,5 @@ func newSQSchedulerMetrics(role string) *SQSchedulerMetrics {
 }
 
 func (m *SQSchedulerMetrics) register(registry *prometheus.Registry) {
-	registry.MustRegister(m.PendingTasks, m.ActiveSlots, m.OpenHandles, m.TaskQueueWait, m.StageQueueWait, m.TaskExecution, m.SearchGroupNQ, m.SearchGroupSize)
+	registry.MustRegister(m.PendingTasks, m.ActiveSlots, m.OpenHandles, m.TaskQueueWait, m.StageQueueWait, m.TaskExecution, m.SearchGroupNQ, m.SearchGroupSize, m.SearchGroupProbes)
 }

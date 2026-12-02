@@ -123,18 +123,22 @@ func TestNewSearchRequestPlaceholderOwnership(t *testing.T) {
 		require.Contains(t, err.Error(), "metric type not match")
 		require.Zero(t, cleaned.Load())
 	})
-	t.Run("failed replacement preserves the original vectors", func(t *testing.T) {
+	t.Run("a physical scan borrows the plan and owns separate vectors", func(t *testing.T) {
 		req, err := NewSearchRequest(collection, &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: serializedPlan, MetricType: "L2"}}, placeholderGroupBytes)
 		require.NoError(t, err)
 		defer req.Delete()
 		original := req.PlaceholderGroup()
-		for _, blob := range [][]byte{nil, {0xff}} {
-			require.Error(t, req.ReplacePlaceholderGroup(blob))
+		visit := func(scan *SearchRequest) error {
+			require.Same(t, req.Plan(), scan.Plan())
+			require.NotEqual(t, original, scan.PlaceholderGroup())
 			require.Equal(t, original, req.PlaceholderGroup())
-			require.EqualValues(t, 1, req.GetNumOfQuery())
+			return nil
 		}
-		require.NoError(t, req.ReplacePlaceholderGroup(placeholderGroupBytes))
-		require.NotEqual(t, original, req.PlaceholderGroup())
+		for _, blob := range [][]byte{nil, {0xff}} {
+			require.Error(t, req.WithPlaceholderGroup(blob, visit))
+		}
+		require.NoError(t, req.WithPlaceholderGroup(placeholderGroupBytes, visit))
+		require.Equal(t, original, req.PlaceholderGroup())
 		require.EqualValues(t, 1, req.GetNumOfQuery())
 	})
 }

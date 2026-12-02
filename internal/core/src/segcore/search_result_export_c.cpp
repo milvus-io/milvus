@@ -1537,6 +1537,70 @@ FillFieldsOrderedAsArrowRecordBatchWithInputPlan(
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+SplitSearchResultByNQ(CSearchResult input,
+                      const int64_t* nqs,
+                      int64_t count,
+                      CSearchResult* outputs) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        const auto& src = *static_cast<const milvus::SearchResult*>(input);
+        AssertInfo(!src.HasGroupBy() && !src.element_level_ &&
+                       src.primary_keys_.empty() &&
+                       src.output_fields_data_.empty(),
+                   "NQ split requires an unprepared ordinary ANN result");
+        AssertInfo(src.unity_topK_ >= 0 && src.total_nq_ > 0 &&
+                       src.seg_offsets_.size() == src.distances_.size() &&
+                       (src.unity_topK_ == 0
+                            ? src.seg_offsets_.empty()
+                            : (src.seg_offsets_.size() / src.unity_topK_ ==
+                                   src.total_nq_ &&
+                               src.seg_offsets_.size() % src.unity_topK_ == 0)),
+                   "unexpected ANN result shape");
+        std::vector<std::unique_ptr<milvus::SearchResult>> parts;
+        parts.reserve(count);
+        int64_t offset = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            AssertInfo(nqs[i] > 0 && nqs[i] <= src.total_nq_ - offset,
+                       "invalid NQ slice");
+            auto part = std::make_unique<milvus::SearchResult>();
+            part->total_nq_ = nqs[i];
+            part->unity_topK_ = src.unity_topK_;
+            part->total_data_cnt_ = src.total_data_cnt_;
+            part->segment_ = src.segment_;
+            part->read_lease_ = src.read_lease_;
+            part->read_snapshot_ = src.read_snapshot_;
+            part->resource_pins_ = src.resource_pins_;
+            part->growing_index_pin_ = src.growing_index_pin_;
+            auto begin = offset * src.unity_topK_;
+            offset += nqs[i];
+            auto end = offset * src.unity_topK_;
+            part->seg_offsets_.assign(src.seg_offsets_.begin() + begin,
+                                      src.seg_offsets_.begin() + end);
+            part->distances_.assign(src.distances_.begin() + begin,
+                                    src.distances_.begin() + end);
+            // Attribute the physical scan once, conserving bytes across slices.
+            auto share = [&](int64_t bytes) {
+                auto prefix = [&](int64_t nq) -> int64_t {
+                    return static_cast<__int128>(bytes) * nq / src.total_nq_;
+                };
+                return prefix(offset) - prefix(offset - nqs[i]);
+            };
+            part->search_storage_cost_.scanned_remote_bytes =
+                share(src.search_storage_cost_.scanned_remote_bytes);
+            part->search_storage_cost_.scanned_total_bytes =
+                share(src.search_storage_cost_.scanned_total_bytes);
+            parts.push_back(std::move(part));
+        }
+        AssertInfo(offset == src.total_nq_, "incomplete NQ slices");
+        for (int64_t i = 0; i < count; ++i) {
+            outputs[i] = parts[i].release();
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 void
 GetSearchResultMetadata(CSearchResult c_search_result,
                         bool* has_group_by,

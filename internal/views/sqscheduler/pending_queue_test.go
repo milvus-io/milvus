@@ -1,7 +1,6 @@
 package sqscheduler
 
 import (
-	"context"
 	"slices"
 	"testing"
 
@@ -13,9 +12,6 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	stage := func(rank, order uint64, n int, gpu bool) *stageRequest {
 		r := newStageRequest(t.Context(), "search", n)
 		r.rank, r.sequence, r.gpu = rank, order, gpu
-		for i, entry := range r.entries {
-			entry.identity = i
-		}
 		q.push(r)
 		return r
 	}
@@ -31,13 +27,6 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	require.Same(t, a.entries[0], q.peek(false))
 	head := q.peek(true)
 	require.Same(t, bulk.entries[0], head)
-	// The primary can arrive later than a compatible follower.
-	require.Equal(t, []*stageTask{b.entries[0], a.entries[0]}, q.candidates(head, 2))
-	require.Equal(t, []*stageTask{b.entries[0]}, q.candidates(head, 1))
-	require.Empty(t, q.candidates(&stageTask{}, 4))
-	// A previously frozen search in the bucket cannot consume the probe limit.
-	b.group = &executionGroup{}
-	require.Equal(t, []*stageTask{a.entries[0]}, q.candidates(head, 1))
 	// Cancel a pending occurrence out of order, then drain the stage.
 	require.True(t, q.remove(bulk.entries[1]))
 	require.False(t, q.remove(bulk.entries[1]))
@@ -54,7 +43,7 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	require.Same(t, b.entries[0], q.peek(true))
 	q.remove(b.entries[0])
 	q.remove(a.entries[0])
-	require.Empty(t, q.bySegment)
+	require.Empty(t, q.nqMergeIndex)
 	require.Zero(t, q.len())
 	require.Nil(t, q.peek(true))
 }
@@ -74,23 +63,16 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 	}
 
 	for step := 0; len(flat) > 0; step++ {
-		switch step {
-		case 1: // A merged batch prepares while other work can use its slots.
-			stages[3].group = &executionGroup{physicalStage: physicalStage{prepare: func(context.Context) error { return nil }}}
-			q.refresh(stages[3])
-		case 3: // Remove a pending segment out of order.
+		if step == 3 { // Remove a pending segment out of order.
 			task := stages[4].entries[3]
 			require.True(t, q.remove(task))
 			flat = slices.DeleteFunc(flat, func(x *stageTask) bool { return x == task })
-		case 5:
-			stages[3].group.prepare = nil
-			q.refresh(stages[3])
 		}
 		gpuAvailable := step%3 == 0
 		best := -1
 		for i, task := range flat {
 			r := task.request
-			if (r.gpu && !gpuAvailable) || (r.group != nil && r.group.prepare != nil) {
+			if r.gpu && !gpuAvailable {
 				continue
 			}
 			if best == -1 || r.rank < flat[best].request.rank {
