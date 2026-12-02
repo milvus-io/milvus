@@ -558,6 +558,39 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				assert.Equal(t, kLastBound, bound)
 			}
 		})
+
+		t.Run("test search iterator v2 preserves unrounded boundary score with round_decimal", func(t *testing.T) {
+			for _, metricType := range []string{metric.L2, metric.COSINE} {
+				qt := createIteratorSearchTask(t, metricType, 2)
+				qt.queryInfos[0].RoundDecimal = 0
+				rawScores := []float32{-1.15, -1.25}
+				expectedRounded := []float32{1, 1}
+				if metric.PositivelyRelated(metricType) {
+					rawScores = []float32{2.35, 1.25}
+					expectedRounded = []float32{2, 1}
+				}
+				resultData := &schemapb.SearchResultData{
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
+					Scores:     rawScores,
+					NumQueries: 1,
+				}
+				blob, err := proto.Marshal(resultData)
+				assert.NoError(t, err)
+				qt.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+				qt.resultBuf.Insert(&internalpb.SearchResults{MetricType: metricType, SlicedBlob: blob})
+
+				err = qt.PostExecute(ctx)
+				assert.NoError(t, err)
+				assert.Equal(t, expectedRounded, qt.result.GetResults().GetScores())
+				iterRes := qt.result.GetResults().GetSearchIteratorV2Results()
+				assert.Equal(t, float32(1.25), iterRes.GetLastBound())
+				bound, _, hasPK, pkBytes, _, ok := decodeSearchIterCursor(iterRes.GetCursor())
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, float32(1.25), bound)
+				assert.Equal(t, int64ToBigEndianBytes(20), pkBytes)
+			}
+		})
 	})
 
 	getSearchTaskWithRerank := func(t *testing.T, collName string, funcInput string) *SearchTask {

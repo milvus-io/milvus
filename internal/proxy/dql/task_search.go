@@ -2256,6 +2256,9 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			}
 		}
 	}
+	if t.isIterator && !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+		roundSearchScores(t.result.GetResults(), t.queryInfos[0].GetRoundDecimal())
+	}
 
 	fieldsData := t.result.GetResults().GetFieldsData()
 	for i, fieldData := range fieldsData {
