@@ -50,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -313,6 +314,8 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 			name, suppliedEZK = "encrypted", bulkimport.SnapshotImportTestEZK(10)
 		}
 		t.Run(name, func(t *testing.T) {
+			cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(encrypted).Build()
+			defer cipherEnabled.UnPatch()
 			snapshot := bulkimport.SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
 			if encrypted {
 				snapshot.Collection.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "10"}}
@@ -354,6 +357,84 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 			require.Equal(t, suppliedEZK, ezk, "the original request must not be mutated")
 		})
 	}
+}
+
+func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
+	patchSnapshotImportWAL(t)
+	bulkimport.PatchSnapshotImportInstance(t)
+	ctx := context.Background()
+	validation := mockey.Mock((*ddl.Callbacks).ValidateImportRequest).Return(nil).Build()
+	defer validation.UnPatch()
+	replication := mockey.Mock((*ddl.Callbacks).ValidateImportReplication).Return(nil).Build()
+	defer replication.UnPatch()
+	fileValidation := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).Return(nil).Build()
+	defer fileValidation.UnPatch()
+	api := meta.NewMockBroadcastAPIImpl()
+	start := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(api, nil).Build()
+	defer start.UnPatch()
+	server := seedCollections(&Server{meta: &meta.Meta{ChunkManager: storage.NewLocalChunkManager()}},
+		&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: bulkimport.SnapshotImportTestSchema()})
+
+	t.Run("ordinary backup with ezk rejected when cipher disabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer cipherEnabled.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := []*commonpb.KeyValuePair{
+			{Key: importutilv2.BackupFlag, Value: "true"},
+			{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)},
+		}
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+		require.False(t, merr.IsRetryableErr(err))
+		require.Zero(t, transport.Times(), "rejected ezk import must not reach the WAL")
+	})
+
+	t.Run("ordinary backup with ezk allowed when cipher enabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
+		defer cipherEnabled.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := []*commonpb.KeyValuePair{
+			{Key: importutilv2.BackupFlag, Value: "true"},
+			{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)},
+		}
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.NoError(t, err)
+		require.Equal(t, 1, transport.Times())
+	})
+
+	t.Run("encrypted snapshot with ezk rejected when cipher disabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer cipherEnabled.UnPatch()
+		snapshot := bulkimport.SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+		snapshot.Collection.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "10"}}
+		read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadMetadata).Return(&datapb.SnapshotMetadata{
+			FormatVersion: int32(snapshotstorage.SnapshotFormatVersion), SnapshotInfo: snapshot.SnapshotInfo,
+			Collection: snapshot.Collection, Layout: snapshot.Layout,
+		}, nil).Build()
+		defer read.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := append(bulkimport.SnapshotImportTestOptions(),
+			&commonpb.KeyValuePair{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)})
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+		require.False(t, merr.IsRetryableErr(err))
+		require.Zero(t, transport.Times(), "rejected encrypted snapshot import must not reach the WAL")
+	})
 }
 
 type ImportCallbacksSuite struct {

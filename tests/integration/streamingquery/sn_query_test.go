@@ -282,7 +282,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 	}
 
 	require.NotEmpty(t, searchPlanRPC.GetWorkNodes(), "a nonempty BM25 corpus must not be optimized away after recovery")
-	search, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{ShardId: searchPlanRPC.GetShardId(), Version: searchPlanRPC.GetVersion(), Mvcc: searchPlanRPC.GetMvcc(), LegacyReq: searchPlanRPC.GetLegacySearchRequest()})
+	search, err := queries.SearchOnView(rpcctx, growingSearchRequest(searchPlanRPC, searchPlanRPC.GetLegacySearchRequest()))
 	require.NoError(t, err, "SearchOnView details: %v", status.Convert(err).Details())
 	require.NoError(t, merr.Error(search.GetLegacyResults().GetStatus()))
 	var searchData schemapb.SearchResultData
@@ -317,7 +317,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 		fallbackPlan.GetVectorAnns().GetQueryInfo().Bm25Avgdl = 1
 		fallback.SerializedExprPlan, err = proto.Marshal(&fallbackPlan)
 		require.NoError(t, err)
-		response, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{ShardId: searchPlanRPC.ShardId, Version: searchPlanRPC.Version, Mvcc: searchPlanRPC.Mvcc, LegacyReq: fallback})
+		response, err := queries.SearchOnView(rpcctx, growingSearchRequest(searchPlanRPC, fallback))
 		require.NoError(t, err)
 		require.NoError(t, merr.Error(response.GetLegacyResults().GetStatus()))
 		var data schemapb.SearchResultData
@@ -379,7 +379,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 					require.NoError(t, merr.Error(response.GetLegacyResults().GetStatus()))
 					require.Len(t, response.GetLegacyResults().GetIds().GetIntId().GetData(), 19)
 				case "SearchOnView":
-					search, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{LegacyReq: searchPlanRPC.GetLegacySearchRequest(), ShardId: plan.ShardId, Version: plan.Version, Mvcc: plan.Mvcc})
+					search, err := queries.SearchOnView(rpcctx, growingSearchRequest(plan, searchPlanRPC.GetLegacySearchRequest()))
 					require.NoError(t, err)
 					require.NoError(t, merr.Error(search.GetLegacyResults().GetStatus()))
 				}
@@ -399,6 +399,15 @@ func TestStreamingQueryRPC(t *testing.T) {
 	require.NoError(t, syncer.CloseSend())
 	if finishRetention != nil {
 		finishRetention()
+	}
+}
+
+// Mirror Proxy dispatch when calling the growing worker directly.
+func growingSearchRequest(plan *viewpb.QueryPlan, payload *internalpb.SearchRequest) *viewpb.SearchOnViewRequest {
+	req := proto.CloneOf(payload)
+	req.MvccTimestamp = plan.GetMvcc().GetGrowingTimetick()
+	return &viewpb.SearchOnViewRequest{
+		ShardId: plan.GetShardId(), Version: plan.GetVersion(), Mvcc: plan.GetMvcc(), LegacyReq: req,
 	}
 }
 

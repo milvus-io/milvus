@@ -531,6 +531,7 @@ message FieldIndexInfo {
     index.IndexStorePathVersion index_store_path_version = 14;
     // Resource estimates can describe an artifact without sending its file paths.
     optional bool has_artifact = 15;
+    index.IndexEncryptionState encryption_state = 16;
 }
 
 message JsonStatsInfo {

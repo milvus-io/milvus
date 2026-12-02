@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -5246,11 +5247,11 @@ func TestRESTV2AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -5307,11 +5308,11 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -7654,6 +7655,24 @@ func TestBindCollectionDataMetadataRequiredData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A middleware that already read the body leaves it under gin.BodyBytesKey:
+// httpcompress.RequestBodyMiddleware does so for a decompressed one. Reading
+// the request body again would hold a second copy of an insert that can be as
+// large as proxy.grpc.serverMaxRecvSize.
+func TestBindCollectionDataMetadataReusesCachedBody(t *testing.T) {
+	body := []byte(`{"collectionName":"book","data":[{"id":1}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v2/vectordb/entities/insert",
+		iotest.ErrReader(errors.New("the request body was read a second time")))
+	c.Set(gin.BodyBytesKey, body)
+
+	req := &CollectionDataReq{}
+	require.NoError(t, bindCollectionDataMetadata(c, req))
+	require.Equal(t, "book", req.CollectionName)
+	cached, _ := c.Get(gin.BodyBytesKey)
+	require.Same(t, &body[0], &cached.([]byte)[0], "the cached bytes are used as they are, not copied")
 }
 
 func BenchmarkCollectionDataBinding(b *testing.B) {
