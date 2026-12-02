@@ -6231,6 +6231,103 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithMissingJSONPath() {
 	}
 }
 
+func (s *SearchPipelineSuite) TestOrderByOperatorJSONNullsUseSecondaryKey() {
+	const groupFieldID = 102
+	rows := []struct {
+		id       int64
+		metadata string
+	}{
+		{3, `{}`},
+		{5, `{"price": 7}`},
+		{2, ""}, // SQL NULL
+		{4, `{"price": 0}`},
+		{1, `{"price": null}`},
+	}
+	orderings := []struct {
+		name       string
+		ascending  bool
+		nullsFirst bool
+		want       []int64
+	}{
+		{"asc_nulls_first", true, true, []int64{1, 2, 3, 4, 5}},
+		{"asc_nulls_last", true, false, []int64{4, 5, 1, 2, 3}},
+		{"desc_nulls_first", false, true, []int64{1, 2, 3, 5, 4}},
+		{"desc_nulls_last", false, false, []int64{5, 4, 1, 2, 3}},
+	}
+
+	for _, mode := range []struct {
+		name         string
+		rowsPerGroup int64
+	}{
+		{"regular", 1},
+		{"grouped", 2},
+	} {
+		s.Run(mode.name, func() {
+			var ids, groupKeys []int64
+			var scores []float32
+			var metadata [][]byte
+			var valid []bool
+			for _, row := range rows {
+				for member := range mode.rowsPerGroup {
+					// Group members have IDs that would be separated by a row sort.
+					ids = append(ids, row.id+100*member)
+					groupKeys = append(groupKeys, row.id)
+					scores = append(scores, -float32(len(ids)))
+					metadata = append(metadata, []byte(row.metadata))
+					valid = append(valid, row.metadata != "")
+				}
+			}
+			jsonField := &schemapb.FieldData{
+				Type:      schemapb.DataType_JSON,
+				FieldName: "metadata",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: metadata}},
+				}},
+			}
+			typeutil.SetFieldDataValidData(jsonField, valid)
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids:    testSearchResultIDs(ids...),
+				Scores: scores,
+				Topks:  []int64{int64(len(ids))},
+				FieldsData: []*schemapb.FieldData{
+					jsonField,
+					getFieldData("id", 101, schemapb.DataType_Int64, ids, 0),
+				},
+			}}
+			groupByFieldID := int64(-1)
+			if mode.rowsPerGroup > 1 {
+				groupByFieldID = groupFieldID
+				result.Results.GroupByFieldValues = []*schemapb.FieldData{
+					getFieldData("group_key", groupByFieldID, schemapb.DataType_Int64, groupKeys, 0),
+				}
+			}
+
+			for _, ordering := range orderings {
+				s.Run(ordering.name, func() {
+					op := &orderByOperator{
+						orderByFields: []OrderByField{
+							{FieldName: "metadata", JSONPath: "/price", Ascending: ordering.ascending, NullsFirst: ordering.nullsFirst},
+							{FieldName: "id", Ascending: true},
+						},
+						groupByFieldId: groupByFieldID,
+						groupSize:      mode.rowsPerGroup,
+					}
+					var want []int64
+					for _, id := range ordering.want {
+						for member := range mode.rowsPerGroup {
+							want = append(want, id+100*member)
+						}
+					}
+
+					outputs, err := op.run(context.Background(), s.span, proto.CloneOf(result))
+					s.Require().NoError(err)
+					s.Equal(want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+				})
+			}
+		})
+	}
+}
+
 func (s *SearchPipelineSuite) TestOrderByOperatorDynamicJSONNullOrdering() {
 	result := &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
@@ -7984,6 +8081,59 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
 	s.Equal([]int64{3, 4, 5, 1, 2}, sortedResult.Results.Ids.GetIntId().Data)
 	s.Equal([]int64{2000, 3000, 3000, 1000, 1000},
 		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
+}
+
+func (s *SearchPipelineSuite) TestOrderByOperatorPaginatesNullGroupSeparately() {
+	tests := []struct {
+		dataType schemapb.DataType
+		zero     any
+	}{
+		{schemapb.DataType_Bool, false},
+		{schemapb.DataType_Int8, int32(0)},
+		{schemapb.DataType_Int16, int32(0)},
+		{schemapb.DataType_Int32, int32(0)},
+		{schemapb.DataType_Int64, int64(0)},
+		{schemapb.DataType_Timestamptz, int64(0)},
+		{schemapb.DataType_VarChar, ""},
+	}
+	for _, tt := range tests {
+		s.Run(tt.dataType.String(), func() {
+			groups, err := typeutil.NewFieldDataBuilder(tt.dataType, true, 3)
+			s.Require().NoError(err)
+			// The reducer emits two NULL rows followed by a valid zero-valued group.
+			groupValues := groups.Add(nil).Add(nil).Add(tt.zero).Build()
+			ids := []int64{1, 2, 3}
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: ids},
+				}},
+				Scores: []float32{0.9, 0.8, 0.7},
+				Topks:  []int64{3},
+				FieldsData: []*schemapb.FieldData{{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
+					}},
+				}},
+				GroupByFieldValues: []*schemapb.FieldData{groupValues},
+			}}
+
+			op := &orderByOperator{
+				orderByFields:  []OrderByField{{FieldName: "id", Ascending: true}},
+				groupByFieldId: 100,
+				groupSize:      2,
+				offset:         1,
+				limit:          1,
+			}
+			outputs, err := op.run(context.Background(), s.span, result)
+			s.Require().NoError(err)
+			page := outputs[0].(*milvuspb.SearchResults).GetResults()
+			s.Equal([]int64{3}, page.GetIds().GetIntId().GetData())
+			s.Equal([]int64{1}, page.GetTopks())
+			s.Equal([]bool{true}, typeutil.GetFieldDataValidData(page.GetGroupByFieldValues()[0]))
+		})
+	}
 }
 
 // Test reorderFieldData returns error for unhandled data type
