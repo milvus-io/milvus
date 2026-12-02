@@ -17,7 +17,9 @@ Historical Insert and Delete records remain readable. Independent Delete message
 > Upsert and partial-update requests in 3.1. Writes to namespace-enabled
 > collections are also rejected when the request omits namespace.
 
-Proxy returns an invalid-parameter error before sending any WAL messages. The
+Proxy returns an invalid-parameter error before sending any WAL messages.
+Upsert validates namespace support immediately after resolving the write schema,
+before conditional row selection, including when every row would be skipped. The
 new Insert V2/Upsert producer has no namespace representation or legacy-format
 fallback. Applications using namespace writes cannot continue those writes
 with this 3.1 format. This is a behavior change, not an unimplemented SDK option.
@@ -173,7 +175,7 @@ For receiver admission, the decoded sizing path registers the validated partitio
 
 The Insert/Upsert projection reads PKs, RowIDs, partition indexes, delete effects, mapping, CAS, and column descriptors. It enters the nested rows field and skips ordinary column values without calling full `Body()`. Descriptors contain field IDs, not scalar/vector values. The projection decoder merges selected wire fields directly into their protobuf destinations rather than concatenating them into a temporary encoded buffer. Repeated embedded fields retain protobuf merge semantics. This projection is distinct from the encoder's non-column fields, which participate in complete body encoding.
 
-Immutable readers share the projection through the bounded body cache. Projection and full-body entries share its budget and eviction policy. Accounting covers decoded projection data and reserved derived mappings. Row-selection and nullable-vector position caches belong to the projection and leave with its eviction. Projection entries do not retain the decrypted payload or ordinary column values.
+Immutable readers share the projection through the bounded body cache. Projection and full-body entries share its budget and eviction policy. Accounting covers decoded projection data and reserved derived mappings. Per-column compact mapping space is reserved only for non-array vector columns carrying validity metadata in either supported wire location; scalar and non-nullable columns do not incur per-row mapping charges. Row-selection and nullable-vector position caches belong to the projection and leave with its eviction. Projection entries do not retain the decrypted payload or ordinary column values.
 
 Replacing a mutable payload invalidates its projection. Header-only segment assignment does not invalidate unchanged body data. Replacing delete effects copies other encoded fields, including columns, and encodes the replacement effects. Encryption still covers the complete payload. Projection reads may decrypt the whole payload but skip ordinary column decoding. No partial encryption is introduced.
 

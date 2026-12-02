@@ -8840,19 +8840,71 @@ func TestUpsertPackingPreservesCASAndExplicitEffects(t *testing.T) {
 	}
 }
 
-func TestUpsertNamespaceRejectedBeforePacking(t *testing.T) {
-	for _, kind := range []string{"request", "collection"} {
-		t.Run(kind, func(t *testing.T) {
-			task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, nil)
-			namespace := "tenant"
-			if kind == "request" {
-				task.req.Namespace = &namespace
-			} else {
-				task.schema.EnableNamespace = true
+func TestUpsertNamespaceRejectedBeforeConditionalSelection(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	for _, op := range []milvuspb.WriteCondition_Op{milvuspb.WriteCondition_GT, milvuspb.WriteCondition_GTE} {
+		for _, selection := range []string{"missing", "version", "write"} {
+			for _, namespaceKind := range []string{"request", "collection", "both", "none"} {
+				if selection == "write" && namespaceKind == "none" {
+					continue // Ordinary successful writes have separate execution coverage.
+				}
+				t.Run(op.String()+"/"+selection+"/"+namespaceKind, func(t *testing.T) {
+					task := createTestUpdateTask()
+					version := func(values []int64) *schemapb.FieldData {
+						return &schemapb.FieldData{FieldId: 103, FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
+					}
+					schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "version", DataType: schemapb.DataType_Int64})
+					schema.EnableNamespace = namespaceKind == "collection" || namespaceKind == "both"
+					var err error
+					task.schema, err = newSchemaInfo(schema)
+					require.NoError(t, err)
+					if namespaceKind == "request" || namespaceKind == "both" {
+						namespace := "tenant"
+						task.req.Namespace = &namespace
+						task.req.PartitionName = "tenant"
+					}
+					task.req.FieldsData = append(task.req.FieldsData, version([]int64{1, 2, 3}))
+					task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: op, OnMissing: milvuspb.WriteCondition_SKIP_IF_MISSING}
+					collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(int64(1001), nil).Build()
+					defer collection.UnPatch()
+					info := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(&collectionInfo{Schema: task.schema}, nil).Build()
+					defer info.UnPatch()
+					// Supply the query outcome at preparation's boundary, preserving
+					// the real conditional selector and the all-skipped Execute path.
+					prepare := mockey.Mock((*UpsertTask).prepareUpsert).To(func(task *UpsertTask, _ context.Context) error {
+						ids := partialUpdateCASIDs([]int64{1, 2, 3})
+						oldIDs, oldVersions, found, missing := ids, []int64{2, 3, 4}, []int{0, 1, 2}, []int(nil)
+						switch selection {
+						case "missing":
+							oldIDs, oldVersions, found, missing = partialUpdateCASIDs(nil), nil, nil, []int{0, 1, 2}
+						case "write":
+							oldVersions = []int64{0, 1, 2}
+						}
+						_, _, err := task.selectConditionalRows(ids, oldIDs, []*schemapb.FieldData{version(oldVersions)}, found, missing)
+						return err
+					}).Build()
+					defer prepare.UnPatch()
+					fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+					oldWAL := streaming.WAL()
+					streaming.SetWALForTest(fakeWAL)
+					defer streaming.SetWALForTest(oldWAL)
+					err = task.PreExecute(t.Context())
+					if namespaceKind == "none" {
+						require.NoError(t, err)
+						require.Equal(t, 1, prepare.Times())
+						require.Empty(t, task.partialState.writeRows)
+						require.NoError(t, task.Execute(t.Context()))
+					} else {
+						require.ErrorContains(t, err, "Upsert WAL does not support namespace")
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.Equal(t, merr.InputError, merr.GetErrorType(err))
+						require.Zero(t, prepare.Times(), "reject before querying or filtering rows")
+					}
+					require.Zero(t, fakeWAL.appendCalls)
+				})
 			}
-			_, err := task.packUpsertMessages(t.Context(), nil)
-			require.ErrorContains(t, err, "namespace")
-		})
+		}
 	}
 }
 

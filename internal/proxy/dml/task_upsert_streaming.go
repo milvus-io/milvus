@@ -236,9 +236,6 @@ func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.Cipher
 		mlog.FieldTaskID(ut.ID()),
 		mlog.Duration("get msgStream duration", getMsgStreamDur))
 
-	if err := validateUpsertNamespace(ut.req.Namespace, ut.schema.CollectionSchema); err != nil {
-		return nil, err
-	}
 	msgs, err := repackUpsertMessages(ctx, ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result.GetIDs(), ut.partitionKeys, ut.schema.CollectionSchema, ut.schemaVersion, ez, ut.partialUpdateCASGroups, "", ut.upsertMsg.DeleteMsg.DeleteRequest, ut.BeginTs())
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ReadInsertOrUpsertProjection reads PK, RowID, partition indexes, delete effects,
@@ -87,9 +88,11 @@ func cachedInsertOrUpsertProjection(ctx context.Context, msg interface {
 		if err != nil {
 			return nil, 0, errors.Wrap(ErrMalformedBody, err.Error())
 		}
-		// Include slice storage and column wrappers in addition to encoded values.
+		// Reserve RowIDs and partition selections for all rows. Only nullable
+		// non-array vectors need additional compact mappings; ordinary columns
+		// retain descriptors only.
 		// The shared cache applies its existing object-overhead multiplier.
-		size := proto.Size(body) + 8*len(body.GetRows().GetRowIds().GetData())*(2+len(body.GetRows().GetColumns())) + 4*len(body.GetRows().GetPartitionIndexes()) + 8*UpsertPrimaryKeyCount(body.GetRows().GetPrimaryKeys()) + 192*len(body.GetRows().GetColumns())
+		size := proto.Size(body) + 8*len(body.GetRows().GetRowIds().GetData())*(2+projection.compactMappingColumns) + 4*len(body.GetRows().GetPartitionIndexes()) + 8*UpsertPrimaryKeyCount(body.GetRows().GetPrimaryKeys()) + 192*len(body.GetRows().GetColumns())
 		for _, effect := range body.GetDeleteEffects() {
 			size += 8*UpsertPrimaryKeyCount(effect.GetPrimaryKeys()) + 64
 		}
@@ -141,7 +144,7 @@ func decodeInsertOrUpsertProjectionWithSizes(payload []byte, upsert bool) (*Inse
 			if body.Rows == nil {
 				body.Rows = &InsertRows{}
 			}
-			return decodeInsertRowsProjection(raw, body.Rows, &projection.columnBytes, &projection.columnErr, &projection.hasNullableColumns)
+			return decodeInsertRowsProjection(raw, body.Rows, projection)
 		}
 		if upsert && (number == 2 || number == 3) {
 			return merge.Unmarshal(encoded, body)
@@ -154,7 +157,7 @@ func decodeInsertOrUpsertProjectionWithSizes(payload []byte, upsert bool) (*Inse
 	return projection, err
 }
 
-func decodeInsertRowsProjection(payload []byte, rows *InsertRows, columnBytes *uint64, columnErr *error, hasNullableColumns *bool) error {
+func decodeInsertRowsProjection(payload []byte, rows *InsertRows, projection *InsertOrUpsertProjection) error {
 	merge := proto.UnmarshalOptions{Merge: true}
 	return upsertWireFields(payload, func(number protowire.Number, kind protowire.Type, encoded, value []byte) error {
 		switch number {
@@ -166,9 +169,11 @@ func decodeInsertRowsProjection(payload []byte, rows *InsertRows, columnBytes *u
 			if n < 0 {
 				return protowire.ParseError(n)
 			}
-			if *columnErr == nil {
-				*columnErr = validateColumnWire(raw, (&schemapb.FieldData{}).ProtoReflect().Descriptor(), hasNullableColumns)
+			var hasValidity bool
+			if projection.columnErr == nil {
+				projection.columnErr = validateColumnWire(raw, (&schemapb.FieldData{}).ProtoReflect().Descriptor(), &hasValidity)
 			}
+			projection.hasNullableColumns = projection.hasNullableColumns || hasValidity
 			column := &schemapb.FieldData{}
 			if err := upsertWireFields(raw, func(field protowire.Number, _ protowire.Type, encoded, _ []byte) error {
 				if field == 1 || field == 5 {
@@ -179,7 +184,10 @@ func decodeInsertRowsProjection(payload []byte, rows *InsertRows, columnBytes *u
 				return err
 			}
 			rows.Columns = append(rows.Columns, column)
-			*columnBytes += uint64(len(encoded))
+			projection.columnBytes += uint64(len(encoded))
+			if hasValidity && typeutil.IsSupportedNullableVectorType(column.GetType()) {
+				projection.compactMappingColumns++
+			}
 		case 1, 2, 3, 5, 7:
 			return merge.Unmarshal(encoded, rows)
 		}
@@ -262,14 +270,15 @@ func (m *messageImpl) replaceUpsertPayload(payload []byte) error {
 // retains ordinary column values or plaintext. Eviction releases derived mappings too.
 type InsertOrUpsertProjection struct {
 	*UpsertMessageBody
-	columnBytes        uint64
-	columnErr          error
-	hasNullableColumns bool
-	mu                 sync.Mutex
-	placementKey       string
-	rows               [][]int64
-	placementErr       error
-	compact            map[int64][]int64
+	columnBytes           uint64
+	columnErr             error
+	hasNullableColumns    bool
+	compactMappingColumns int
+	mu                    sync.Mutex
+	placementKey          string
+	rows                  [][]int64
+	placementErr          error
+	compact               map[int64][]int64
 }
 
 func insertOrUpsertProjectionOf(ctx context.Context, msg BasicMessage) (*InsertOrUpsertProjection, *InsertOrUpsertHeader, error) {
