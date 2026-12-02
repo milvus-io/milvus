@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 const defaultLiveEventBufferSize = 1024
@@ -80,7 +81,9 @@ func newQueryRuntime(dispatcher *Dispatcher, modules ...QueryRuntimeModule) *Que
 	return runtime
 }
 
-func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALView) error {
+func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALView) (retErr error) {
+	timer := runtimeInitialize.Begin()
+	defer timer.EndError(&retErr)
 	if r == nil {
 		return nil
 	}
@@ -187,7 +190,9 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 }
 
 // PrepareQueryView fences sealed handoffs before View resources are prepared.
-func (r *QueryRuntime) PrepareQueryView(ctx context.Context) error {
+func (r *QueryRuntime) PrepareQueryView(ctx context.Context) (retErr error) {
+	timer := runtimePrepareVersion.Begin()
+	defer timer.EndError(&retErr)
 	if r == nil {
 		return nil
 	}
@@ -202,9 +207,8 @@ func (r *QueryRuntime) PrepareQueryView(ctx context.Context) error {
 }
 
 // PrepareIndexMeta refreshes a reused runtime before the new view can serve.
-// Hold indexMu across the RPC: an older concurrent preparation must resolve its
-// version against Coord after a newer publication, rather than overwrite it with
-// a response captured earlier. Load-info versions are hashes and cannot be ordered.
+// Serialize preparation of the shared write resources. Exact LoadInfo reads are
+// immutable references; read bindings prepare their own selected index metadata.
 func (r *QueryRuntime) PrepareIndexMeta(ctx context.Context, meta *viewpb.QueryViewMeta, provider LoadInfoProvider) error {
 	version := meta.GetLoadInfoVersion()
 	if version == 0 || provider == nil {
@@ -245,8 +249,8 @@ func (r *QueryRuntime) PrepareIndexMeta(ctx context.Context, meta *viewpb.QueryV
 		return err
 	}
 	for _, module := range r.modules {
-		if indexed, ok := module.(QueryRuntimeIndexModule); ok {
-			if err := indexed.UpdateIndexMeta(ctx, info.IndexInfos); err != nil {
+		if indexed, ok := module.(QueryRuntimeGrowingIndexModule); ok {
+			if err := indexed.PrepareGrowingIndexes(ctx, info.IndexInfos); err != nil {
 				return err
 			}
 		}
@@ -460,3 +464,8 @@ func (r *QueryRuntime) CheckWriteSchemaVersion(version int32) error {
 	})
 	return err
 }
+
+var (
+	runtimePrepareVersion = stage.New("streamingNode", "prepare", "data_version")
+	runtimeInitialize     = stage.New("streamingNode", "prepare", "runtime_initialize")
+)

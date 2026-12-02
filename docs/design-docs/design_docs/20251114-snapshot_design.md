@@ -130,6 +130,13 @@ type StorageV2SegmentManifest struct {
   - is_sorted (whether segment data is sorted by primary key)
 - Uses Avro format to provide schema evolution support
 
+In index summary mode, new referenced snapshots set
+`index_files_from_manifest` in metadata JSON. A build listed in `build_ids`
+without an explicit file record is resolved from the captured StorageV3
+manifest revision by restore and export. The Avro schema is shared with
+existing snapshots. Readers of referenced snapshots need this resolution
+support. Self-contained exports include explicit index file records.
+
 ### Snapshot format compatibility
 
 V0 (missing `format_version`) and V1-V5 manifests use raw Avro binary.
@@ -138,8 +145,11 @@ V3 adds commit timestamp, V4 adds field groups and format, and V5 adds the
 manifest index marker. Existing upstream segment metadata retains that marker.
 
 V6 writes one record per Avro Object Container File (OCF), embedding the full
-writer schema and using the null (uncompressed) codec. The record fields remain
-those of V5; V6 changes the container encoding rather than the segment model.
+writer schema and using the null (uncompressed) codec. Each index record can
+carry an `index_type` string identifying the segment artifact's actual type,
+which may differ from the collection definition. Missing or empty values retain
+the legacy restore behavior. This additive field keeps format version 6;
+historical V0-V5 raw binary writer schemas remain unchanged.
 
 `format_version` is a writer format identifier, not a reader ceiling. OCF
 readers use the embedded writer schema and skip fields absent from the current

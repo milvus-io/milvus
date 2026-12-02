@@ -34,7 +34,7 @@ func NewDirectSegmentTaskExecutorForTest(serverID int64, searchRunner SearchTask
 
 func (e *DirectSegmentTaskExecutor) Search(ctx context.Context, tasks []snview.SNSearchSegmentTask) (*internalpb.SearchResults, error) {
 	collection, selected, handles := searchExecutionScope(tasks)
-	req := buildSNSearchRequest(tasks[0].Request, tasks[0].MVCC, tasks[0].VChannel, handles)
+	req := buildSNSearchRequest(tasks[0].Request, tasks[0].VChannel, handles)
 	mlog.Debug(ctx, "execute streamingnode search segment tasks",
 		mlog.FieldCollectionID(req.GetReq().GetCollectionID()),
 		mlog.FieldVChannel(tasks[0].VChannel),

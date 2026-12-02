@@ -2,7 +2,6 @@ package vchannel
 
 import (
 	"context"
-	"math"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -174,22 +173,17 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 	return minCreateTimeTick - 1
 }
 
-// refreshQueryRetentionLocked pins deletes needed to rebuild every retained
-// segment, including old-view segments already committed to DataCoord.
-func (m *VChannelRecoveryModule) refreshQueryRetentionLocked() {
+// initializeDataViewRetentionLocked restores the origin pin before background GC.
+// Missing legacy metadata stays at zero until Coord supplies a safe frontier.
+func (m *VChannelRecoveryModule) initializeDataViewRetentionLocked() {
 	if m.summaryManager == nil {
 		return
 	}
-	floor := uint64(math.MaxUint64)
-	for _, segment := range m.segments {
-		created := segment.CreateTimeTick()
-		if created == 0 {
-			floor = 0
-			break
-		}
-		floor = min(floor, created-1)
+	var origin uint64
+	if m.vchannelView != nil {
+		origin = m.vchannelView.AssignmentMeta().GetCreateCollectionTimeTick()
 	}
-	m.summaryManager.SetQueryRetention(m.vchannel, floor)
+	m.summaryManager.SetDataViewRetention(m.vchannel, origin)
 }
 
 func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {

@@ -21,19 +21,21 @@ import (
 	"io"
 	"math"
 	"strings"
+	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -49,9 +51,7 @@ type reader struct {
 	storageConfig    *indexpb.StorageConfig
 	schema           *schemapb.CollectionSchema
 	storageVersion   int64
-	importEz         string
 	sourceEncryption SourceEncryption
-	pluginContext    *indexcgopb.StoragePluginContext
 
 	fileSize         *atomic.Int64
 	bufferSize       int
@@ -73,6 +73,7 @@ type reader struct {
 	deleteBudget   int64
 	deleteMask     *rowDeleteMask
 	rawRow         int64
+	v2Input        *snapshotV2Input
 }
 
 // SourceEncryption is resolved by the task's factory, not by each record reader.
@@ -83,22 +84,20 @@ type SourceEncryption struct {
 	PluginContext *indexcgopb.StoragePluginContext
 }
 
-func NewReader(ctx context.Context,
-	cm storage.ChunkManager,
-	schema *schemapb.CollectionSchema,
-	storageConfig *indexpb.StorageConfig,
-	storageVersion int64,
-	paths []string,
-	tsStart,
-	tsEnd uint64,
-	bufferSize int,
-	importEz string,
-	pluginContext *indexcgopb.StoragePluginContext,
+func (s SourceEncryption) readerOption() storage.RwOption {
+	return storage.WithPluginContext(s.PluginContext)
+}
+
+func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema,
+	cfg *indexpb.StorageConfig, version int64, paths []string, start, end uint64, bufferSize int, encryption SourceEncryption,
 ) (*reader, error) {
-	r := newReader(ctx, cm, schema, storageConfig, storageVersion, bufferSize, importEz)
-	r.pluginContext = pluginContext
-	err := r.init(paths, tsStart, tsEnd)
-	if err != nil {
+	r := newReader(ctx, cm, schema, cfg, version, bufferSize)
+	r.sourceEncryption = encryption
+	return r.open(paths, start, end)
+}
+
+func (r *reader) open(paths []string, start, end uint64) (*reader, error) {
+	if err := r.init(paths, start, end); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -125,7 +124,7 @@ func NewStorageV3ManifestReader(ctx context.Context,
 	snapshotDeleteBudget int64,
 	validate func(string) error,
 ) (*reader, error) {
-	r := newReader(ctx, cm, schema, storageConfig, storage.StorageV3, bufferSize, "")
+	r := newReader(ctx, cm, schema, storageConfig, storage.StorageV3, bufferSize)
 	r.sourceEncryption = encryption
 	r.validatePath = validate
 	return initStorageV3ManifestReader(r, manifestPath, tsStart, tsEnd, source, snapshotDeleteBudget, nil)
@@ -142,7 +141,7 @@ func NewStorageV3ManifestReaderWithSharedL0(ctx context.Context, cm storage.Chun
 	if shared == nil {
 		return nil, merr.WrapErrServiceInternalMsg("shared L0 reader requires prepared bitmaps")
 	}
-	r := newReader(ctx, cm, schema, storageConfig, storage.StorageV3, bufferSize, "")
+	r := newReader(ctx, cm, schema, storageConfig, storage.StorageV3, bufferSize)
 	r.sourceEncryption = encryption
 	r.validatePath = validate
 	return initStorageV3ManifestReader(r, manifestPath, tsStart, tsEnd, source, snapshotDeleteBudget, shared)
@@ -220,7 +219,6 @@ func newReader(ctx context.Context,
 	storageConfig *indexpb.StorageConfig,
 	storageVersion int64,
 	bufferSize int,
-	importEz string,
 ) *reader {
 	systemFieldsAbsent := true
 	for _, field := range schema.Fields {
@@ -240,7 +238,6 @@ func newReader(ctx context.Context,
 		fileSize:       atomic.NewInt64(0),
 		bufferSize:     bufferSize,
 		storageConfig:  storageConfig,
-		importEz:       importEz,
 		retryAttempts:  paramtable.Get().CommonCfg.StorageReadRetryAttempts.GetAsUint(),
 	}
 	return r
@@ -293,21 +290,7 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64) error {
 		storage.WithStorageConfig(r.storageConfig),
 	}
 
-	// A caller-resolved plugin context takes precedence over deriving one from
-	// the EZK: the Import V3 reshard source resolves encryption once per task.
-	if r.pluginContext != nil {
-		rwOptions = append(rwOptions, storage.WithPluginContext(r.pluginContext))
-	} else if len(r.importEz) > 0 {
-		ezID, err := hookutil.GetEzIDByImportEzk(r.importEz)
-		if err != nil {
-			return err
-		}
-		pluginContext, err := hookutil.GetCPluginContextByEzID(ezID)
-		if err != nil {
-			return err
-		}
-		rwOptions = append(rwOptions, storage.WithPluginContext(pluginContext))
-	}
+	rwOptions = append(rwOptions, r.sourceEncryption.readerOption())
 
 	rr, err := storage.NewBinlogRecordReader(r.ctx, binlogs, r.schema, rwOptions...)
 	if err != nil {
@@ -395,7 +378,7 @@ func (r *reader) prepareStorageV3Manifest(manifestPath string) ([]storage.RwOpti
 	// Never fall back to destination CMEK properties. A nil context alone does
 	// not prove the source is plaintext; the factory also supplies Encrypted.
 	// The target writer resolves its own key independently.
-	rwOptions = append(rwOptions, storage.WithPluginContext(r.sourceEncryption.PluginContext))
+	rwOptions = append(rwOptions, r.sourceEncryption.readerOption())
 	if typeutil.HasTextField(r.schema) {
 		rwOptions = append(rwOptions, storage.WithResolveTextLob())
 	}
@@ -541,6 +524,7 @@ func (r *reader) collectStorageV3Files(manifestPath string) error {
 func (r *reader) readDelete(deltaLogs []string, tsStart, tsEnd uint64) (map[any]typeutil.Timestamp, error) {
 	v1opts := []storage.RwOption{
 		storage.WithVersion(storage.StorageV1),
+		r.sourceEncryption.readerOption(),
 		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 			return r.multiReadWithRetry(ctx, paths)
 		}),
@@ -548,6 +532,7 @@ func (r *reader) readDelete(deltaLogs []string, tsStart, tsEnd uint64) (map[any]
 	v2opts := []storage.RwOption{
 		storage.WithVersion(storage.StorageV2),
 		storage.WithStorageConfig(r.storageConfig),
+		r.sourceEncryption.readerOption(),
 	}
 
 	deleteData := make(map[any]typeutil.Timestamp)
@@ -634,7 +619,7 @@ func (r *reader) readDeleteV3(
 		return nil, err
 	}
 	if r.snapshotSource != nil {
-		merger, err := NewDeleteMerger(r.cm, r.storageConfig, pkField.GetDataType(), r.retryAttempts, r.deleteBudget)
+		merger, err := NewDeleteMerger(r.cm, r.storageConfig, pkField.GetDataType(), r.retryAttempts, r.deleteBudget, r.sourceEncryption.readerOption())
 		if err != nil {
 			return nil, err
 		}
@@ -643,6 +628,7 @@ func (r *reader) readDeleteV3(
 	options := []storage.RwOption{
 		storage.WithVersion(storage.StorageV3),
 		storage.WithStorageConfig(r.storageConfig),
+		r.sourceEncryption.readerOption(),
 	}
 	// GetDeltaLogPathsFromManifest has already removed zero-entry manifest
 	// markers. Read the remaining physical files through the shared path reader
@@ -719,7 +705,7 @@ func (r *reader) Read() (*storage.InsertData, error) {
 	if r.readErr != nil {
 		return nil, r.readErr
 	}
-	insertData, err := storage.NewInsertDataWithFunctionOutputField(r.schema)
+	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
@@ -745,6 +731,8 @@ func (r *reader) Read() (*storage.InsertData, error) {
 			break
 		}
 		if err != nil {
+			r.readErr = err
+			r.Close()
 			return nil, err
 		}
 		// Validate before any range/delete filter can hide an invalid row.
@@ -776,7 +764,7 @@ func (r *reader) Read() (*storage.InsertData, error) {
 		for _, field := range allFields {
 			fieldData := insertData.Data[field.GetFieldID()]
 			if fieldData == nil {
-				fieldData, err = storage.NewFieldData(field.GetDataType(), field, 1024)
+				fieldData, err = storage.NewFieldDataBuilder(field.GetDataType(), field).WithCapacity(1024).WithMemoryTracking().Build()
 				if err != nil {
 					return nil, err
 				}
@@ -789,7 +777,7 @@ func (r *reader) Read() (*storage.InsertData, error) {
 			}
 			rowNum++
 		}
-		if rowNum%100 == 0 && // Prevent frequent memory check
+		if rowNum%100 == 0 && // Prevent frequent memory check.
 			insertData.GetMemorySize() >= r.bufferSize {
 			break
 		}
@@ -833,5 +821,184 @@ func (r *reader) Close() {
 	if r.snapshotSource != nil {
 		r.deleteData = nil
 		r.deleteMask = nil
+		r.v2Input = nil
+		r.insertLogs = nil
 	}
+}
+
+// snapshotV2Input is immutable after preparation. Bitmap scans and final reads
+// borrow the same ordered groups and physical field set for one task execution.
+// Accounting covers retained inputs and reader path copies, not transient Avro
+// decoding or native buffers (which use the existing row-buffer reservation).
+type snapshotV2Input struct {
+	binlogs []*datapb.FieldBinlog
+	deltas  []string
+	schema  *schemapb.CollectionSchema
+	options []storage.RwOption
+	bytes   int64
+}
+
+func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, budget int64) (*snapshotV2Input, error) {
+	groups := segment.GetBinlogs()
+	if len(groups) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 segment has no binlog groups")
+	}
+	seen := make(map[int64]struct{}, len(groups))
+	chunks := len(groups[0].GetBinlogs())
+	// Validate the entire shape before footer IO. NewBinlogRecordReader indexes
+	// every group by the first group's chunk count, and sorts the outer slice.
+	for _, group := range groups {
+		if group == nil || chunks == 0 || len(group.GetBinlogs()) != chunks {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 binlog groups have empty or unequal chunk counts")
+		}
+		if _, duplicate := seen[group.GetFieldID()]; duplicate {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 contains duplicate column group %d", group.GetFieldID())
+		}
+		seen[group.GetFieldID()] = struct{}{}
+	}
+	input := &snapshotV2Input{bytes: 512}
+	charge := func(n int64) error {
+		if n > budget-input.bytes {
+			return merr.Wrapf(merr.ErrServiceResourceInsufficient, "snapshot V2 inputs exceed reservation (%d bytes)", budget)
+		}
+		input.bytes += n
+		return nil
+	}
+	if err := charge(0); err != nil {
+		return nil, err
+	}
+	copyPath := func(log *datapb.Binlog) (string, error) {
+		if log == nil || strings.TrimSpace(log.GetLogPath()) == "" {
+			return "", merr.WrapErrDataIntegrityMsg("snapshot V2 contains an empty binlog path")
+		}
+		if r.validatePath != nil {
+			if err := r.validatePath(log.GetLogPath()); err != nil {
+				return "", err
+			}
+		}
+		path := snapshotstorage.NormalizeSnapshotObjectPath(log.GetLogPath())
+		// Include string headers, retained slice entries and reader path copies.
+		if err := charge(int64(len(path)) + 64); err != nil {
+			return "", err
+		}
+		return strings.Clone(path), nil
+	}
+	for _, group := range groups {
+		if err := charge(int64(unsafe.Sizeof(datapb.FieldBinlog{})) + 64 + int64(len(group.GetChildFields()))*8); err != nil {
+			return nil, err
+		}
+		copyGroup := &datapb.FieldBinlog{FieldID: group.GetFieldID(), ChildFields: append([]int64(nil), group.GetChildFields()...)}
+		for _, log := range group.GetBinlogs() {
+			path, err := copyPath(log)
+			if err != nil {
+				return nil, err
+			}
+			if err := charge(int64(unsafe.Sizeof(datapb.Binlog{})) + 16); err != nil {
+				return nil, err
+			}
+			copyGroup.Binlogs = append(copyGroup.Binlogs, &datapb.Binlog{LogPath: path})
+		}
+		input.binlogs = append(input.binlogs, copyGroup)
+	}
+	for _, group := range segment.GetDeltalogs() {
+		if group == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 contains a nil delta group")
+		}
+		for _, log := range group.GetBinlogs() {
+			path, err := copyPath(log)
+			if err != nil {
+				return nil, err
+			}
+			input.deltas = append(input.deltas, path)
+		}
+	}
+	options := []storage.RwOption{
+		storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(r.storageConfig),
+		storage.WithBufferSize(32 * 1024 * 1024), r.sourceEncryption.readerOption(),
+	}
+	present, err := storage.PackedBinlogPresentFields(r.ctx, input.binlogs, r.schema, options...)
+	if err != nil {
+		return nil, err
+	}
+	readSchema, err := selectImportFields(r.schema, func(id int64) bool { _, ok := present[id]; return ok })
+	if err != nil {
+		return nil, err
+	}
+	if r.sourceEncryption.Encrypted && typeutil.HasTextField(readSchema) {
+		return nil, merr.WrapErrOperationNotSupportedMsg("CMEK-protected snapshot-source import does not support TEXT/LOB fields")
+	}
+	if err := charge(int64(len(present))*32 + int64(proto.Size(readSchema))*2 + int64(len(readSchema.GetFields())+len(readSchema.GetStructArrayFields()))*256); err != nil {
+		return nil, err
+	}
+	input.schema = readSchema
+	input.options = append(options, storage.WithPresentFields(present))
+	return input, nil
+}
+
+// NewStorageV2SnapshotReader reads exact Avro-listed packed files without a
+// prefix scan. Shared tasks borrow the preparation owned by SnapshotL0Deletes.
+func NewStorageV2SnapshotReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema,
+	cfg *indexpb.StorageConfig, segment *datapb.SegmentDescription, start, end uint64, bufferSize int,
+	encryption SourceEncryption, source *internalpb.SnapshotImportSource, deleteBudget int64,
+	shared *SnapshotL0Deletes, validate func(string) error,
+) (*reader, error) {
+	if source.GetV2Reference() == nil {
+		return nil, merr.WrapErrServiceInternalMsg("snapshot V2 reader requires an Avro reference")
+	}
+	if deleteBudget <= 0 {
+		return nil, merr.Wrapf(merr.ErrServiceResourceInsufficient, "snapshot delete-map budget must be positive")
+	}
+	r := newReader(ctx, cm, schema, cfg, storage.StorageV2, bufferSize)
+	r.sourceEncryption, r.validatePath, r.snapshotSource = encryption, validate, source
+	var input *snapshotV2Input
+	var err error
+	if shared != nil {
+		input, r.deleteMask = shared.v2Inputs[maskKey(source)], shared.masks[maskKey(source)]
+		if input == nil || r.deleteMask == nil {
+			return nil, merr.WrapErrServiceInternalMsg("snapshot task has no prepared V2 input or bitmap")
+		}
+	} else {
+		input, err = r.prepareStorageV2Snapshot(segment, deleteBudget)
+		if err != nil {
+			return nil, err
+		}
+		deleteBudget -= input.bytes
+	}
+	r.v2Input, r.schema = input, input.schema
+	if start != 0 || end != math.MaxUint64 {
+		r.filters = append(r.filters, FilterWithTimeRange(start, end))
+	}
+	r.insertLogs = make(map[int64][]string, len(input.binlogs))
+	for _, group := range input.binlogs {
+		for _, log := range group.Binlogs {
+			r.insertLogs[group.FieldID] = append(r.insertLogs[group.FieldID], log.LogPath)
+		}
+	}
+	if shared == nil {
+		pk, err := typeutil.GetPrimaryFieldSchema(r.schema)
+		if err != nil {
+			return nil, err
+		}
+		merger, err := NewDeleteMerger(cm, cfg, pk.GetDataType(), r.retryAttempts, deleteBudget, r.sourceEncryption.readerOption())
+		if err != nil {
+			return nil, err
+		}
+		r.deleteData, err = merger.Merge(ctx, input.deltas, start, end, true)
+		if err != nil {
+			return nil, err
+		}
+		filter, err := FilterWithDelete(r)
+		if err != nil {
+			return nil, err
+		}
+		r.filters = append(r.filters, filter)
+	}
+	rr, err := storage.NewBinlogRecordReader(ctx, append([]*datapb.FieldBinlog(nil), input.binlogs...), input.schema, input.options...)
+	if err != nil {
+		return nil, err
+	}
+	r.dr = storage.NewDeserializeReader(rr, func(record storage.Record, values []*storage.Value) error {
+		return storage.ValueDeserializerWithSchema(record, values, r.schema, true)
+	})
+	return r, nil
 }

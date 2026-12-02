@@ -67,6 +67,7 @@ var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
 //     Repeated Down pushes update the callback without renewing the lease.
 //   - Other states: SM handles coord push and responds accordingly.
 type SNQueryViewHandler struct {
+	feedback       viewFeedback
 	replicas       *replicaDirectory
 	mu             sync.Mutex
 	closed         bool
@@ -77,6 +78,8 @@ type SNQueryViewHandler struct {
 	resMgr         StreamingNodeResourceManager
 	localOptimizer optimizer.LocalOptimizer
 	leaseDuration  time.Duration
+	// queriesStopped fails new acquisitions once WAL shutdown starts.
+	queriesStopped bool
 }
 
 // recoverSNQueryViewHandler reconstructs the handler from persisted views
@@ -232,6 +235,7 @@ func (h *SNQueryViewHandler) getOrCreateShard(shardID qviews.ShardID) *snShardVi
 			onEmpty:       h.makeOnEmpty(shardID),
 			leaseDuration: h.leaseDuration,
 		}
+		shard.queriesStopped = h.queriesStopped
 		h.shards[shardID] = shard
 	}
 	return shard
@@ -272,6 +276,10 @@ func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID
 			return nil, err
 		}
 		h.mu.Lock()
+		if h.queriesStopped {
+			h.mu.Unlock()
+			return nil, viewerror.NewOnShutdownError("query view handler is shutting down")
+		}
 		var candidates []*snShardView
 		if shard := h.shards[shardID]; shard != nil {
 			candidates = append(candidates, shard)

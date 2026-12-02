@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -374,7 +375,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 			buildCurrentPartitionStatsVersionPath(1, 2, "ch-1"): "90",
 		}, saves)
 		assert.Equal(t, []string{
-			buildAnalyzeTaskKey(55),
+			"datacoord-meta/analyze-task/55",
 			buildPartitionStatsInfoPath(info),
 		}, removals)
 	})
@@ -399,7 +400,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 
 		assert.Empty(t, saves)
 		assert.Equal(t, []string{
-			buildAnalyzeTaskKey(55),
+			"datacoord-meta/analyze-task/55",
 			buildPartitionStatsInfoPath(info),
 		}, removals)
 	})
@@ -492,12 +493,51 @@ func TestCatalog_Update_SegmentIndexRejectsNilAndUnsupportedType(t *testing.T) {
 	err := c.Update(context.TODO(), metastore.DropSegmentIndex(nil))
 	assert.Error(t, err)
 
-	// Only deletion is supported for segment-index entries.
+	assert.Error(t, c.Update(context.TODO(), metastore.SaveSegmentIndex(nil)))
+	// PUT uses ActionUpdate; a separate create-only action is unsupported.
 	err = c.Update(context.TODO(), metastore.UpdateAction{
-		Type:  metastore.ActionUpdate,
+		Type:  metastore.ActionAdd,
 		Entry: metastore.SegmentIndexEntry{SegmentIndex: &model.SegmentIndex{BuildID: 1}},
 	})
 	assert.Error(t, err)
+}
+
+func TestCatalog_Update_IndexRollbackEncodingAndAtomicity(t *testing.T) {
+	ctx := context.TODO()
+	record := &model.SegmentIndex{
+		CollectionID: 2, PartitionID: 3, SegmentID: 1, IndexID: 10, BuildID: 11,
+		IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"file"},
+		IndexVersion: 7, NumRows: 100, CreatedUTCTime: 123, FinishedUTCTime: 456,
+	}
+	legacyKV := mocks.NewMetaKv(t)
+	var legacy map[string]string
+	legacyKV.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, values map[string]string) error {
+		legacy = values
+		return nil
+	}).Once()
+	assert.NoError(t, NewCatalog(legacyKV, "", "").AlterSegmentIndexes(ctx, []*model.SegmentIndex{record}))
+	for _, limit := range []int{1, 128} {
+		kv := mocks.NewMetaKv(t)
+		kv.EXPECT().MaxTxnOps().Return(limit).Maybe()
+		if limit > 1 {
+			kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+				RunAndReturn(func(_ context.Context, values map[string]string, removals []string, _ ...predicates.Predicate) error {
+					assert.Len(t, values, 2)
+					assert.Empty(t, removals)
+					assert.Equal(t, legacy[BuildSegmentIndexKey(2, 3, 1, 11)], values[BuildSegmentIndexKey(2, 3, 1, 11)])
+					assert.Contains(t, values, buildSegmentPath(2, 3, 1))
+					return nil
+				}).Once()
+		}
+		err := NewCatalog(kv, "", "").Update(ctx,
+			metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Dropped}),
+			metastore.SaveSegmentIndex(record))
+		if limit == 1 {
+			assert.ErrorIs(t, err, merr.ErrServiceInternal)
+		} else {
+			assert.NoError(t, err)
+		}
+	}
 }
 
 // The revision that retracts an index artifact and the removal of the record
@@ -591,4 +631,49 @@ func TestCatalog_Update_DataViewEntryEncoding(t *testing.T) {
 	decoded := &viewpb.DataViewOfCollection{}
 	assert.NoError(t, proto.Unmarshal([]byte(value), decoded))
 	assert.True(t, proto.Equal(dv, decoded))
+}
+
+// TestCatalog_Update_ClusteringPublicationFallbackMarkers pins the markers
+// of a clustering publication over the txn limit: the partition stats
+// version pointer and the DataView land in the final txn; the stats info
+// and the group, a migrated type without markers, are flushed before it.
+// Meta publication writes a terminal group in a later Update of its own.
+func TestCatalog_Update_ClusteringPublicationFallbackMarkers(t *testing.T) {
+	metakv := mocks.NewMetaKv(t)
+	metakv.EXPECT().MaxTxnOps().Return(3).Maybe()
+	stats := &datapb.PartitionStatsInfo{CollectionID: 10, PartitionID: 100, VChannel: "ch-1", Version: 5000, SegmentIDs: []int64{1001}}
+	group := newTestCatalogGroup()
+	group.Source = model.SegmentChangeSourceClustering
+	group.SourceJobID = 5000
+	group.GroupID = 5000
+	group.PartitionID = 100
+	group.State = model.SegmentChangeStateCommitted
+	group.PartitionStats = stats
+	view := &viewpb.DataViewOfCollection{CollectionId: 10, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1}}
+	statsKey, _, err := buildPartitionStatsInfoKv(stats)
+	assert.NoError(t, err)
+	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, saves map[string]string) error {
+		assert.Contains(t, saves, statsKey)
+		assert.Contains(t, saves, recordKeyOf(t, metastore.SegmentGroupType, []string{"10", "5000"}))
+		assert.NotContains(t, saves, buildCurrentPartitionStatsVersionPath(10, 100, "ch-1"))
+		return nil
+	}).Once()
+	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, saves map[string]string, _ []string, _ ...predicates.Predicate) error {
+			assert.Len(t, saves, 2)
+			assert.Contains(t, saves, buildCurrentPartitionStatsVersionPath(10, 100, "ch-1"))
+			assert.Contains(t, saves, buildDataViewVersionKey(10, 1, 1))
+			return nil
+		}).Once()
+	c := NewCatalog(metakv, "", "")
+	assert.NoError(t, c.Update(context.TODO(), metastore.AddPartitionStats(stats),
+		metastore.SavePartitionStatsVersion(10, 100, "ch-1", 5000),
+		metastore.SaveSegmentChangeGroup(group), metastore.SaveDataView(view)))
+}
+
+// recordKeyOf is the key of the record of t at coord.
+func recordKeyOf(t *testing.T, typ *metastore.ModelType, coord []string) string {
+	key, err := recordKey(typ, coord)
+	require.NoError(t, err)
+	return key
 }

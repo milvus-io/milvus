@@ -50,13 +50,6 @@ const (
 	ActionDelete
 )
 
-// Entry is a primitive metadata model targeted by an UpdateAction. It is a
-// pure data-model reference - it carries no action verb. Sealed to this
-// package via the unexported isEntry marker.
-type Entry interface {
-	isEntry()
-}
-
 // SegmentEntry targets a single segment.
 //
 // For ActionAdd, Segment is the full new segment: its record and its binlog
@@ -128,11 +121,6 @@ type RefreshJobEntry struct {
 	JobID int64
 }
 
-// AnalyzeTaskEntry targets a single analyze task's removal.
-type AnalyzeTaskEntry struct {
-	TaskID int64
-}
-
 // PartitionStatsEntry targets a partition-stats info. For an ActionAdd, Info
 // is persisted as a new stats record (compose it before the
 // SavePartitionStatsVersion that repoints the current version to it). For an
@@ -165,24 +153,6 @@ type ReplicaKeyEntry struct {
 	ReplicaID    int64
 }
 
-// SegmentChangeGroupEntry targets a segment change group record.
-//
-// For ActionUpdate, Group is the full already-mutated group and its record is
-// persisted. The commit-marker semantics are STATE-qualified (C13): a TERMINAL
-// group (COMMITTED/FAILED/ABORTED) is the visibility marker of a batch publish
-// txn — compose it AFTER the segment/DataView actions so a visible terminal
-// record implies they landed — while an ALIVE group (STAGED/READY) must land
-// BEFORE its staged members (the kv dispatch emits a plain in-order Save for
-// it, and the composite write orders it ahead of the member actions), so a
-// chunked-fallback crash can never leave invisible members with no group
-// record. For ActionDelete, CollectionID/GroupID identify the record to remove
-// (a COMMITTED group cleanup or a collection drop).
-type SegmentChangeGroupEntry struct {
-	Group        *model.SegmentChangeGroup
-	CollectionID int64
-	GroupID      int64
-}
-
 // DataViewEntry targets a persisted DataView snapshot. An ActionAdd writes the
 // snapshot under its immutable version key; the entry is composed into a
 // catalog.Update together with the SegmentMeta actions of the same mutation so
@@ -191,28 +161,90 @@ type DataViewEntry struct {
 	DataView *viewpb.DataViewOfCollection
 }
 
-func (SegmentEntry) isEntry()               {}
-func (SegmentIndexEntry) isEntry()          {}
-func (ChannelEntry) isEntry()               {}
-func (CollectionEntry) isEntry()            {}
-func (RefreshTaskEntry) isEntry()           {}
-func (RefreshJobEntry) isEntry()            {}
-func (AnalyzeTaskEntry) isEntry()           {}
-func (PartitionStatsEntry) isEntry()        {}
-func (PartitionStatsVersionEntry) isEntry() {}
-func (ReplicaEntry) isEntry()               {}
-func (ReplicaKeyEntry) isEntry()            {}
-func (SegmentChangeGroupEntry) isEntry()    {}
-func (DataViewEntry) isEntry()              {}
-
 // UpdateAction is a single composable write against a metastore catalog,
-// applied via that catalog's composite Update. Type and Entry together
-// determine the kv encoding a catalog applies; a catalog that does not
-// recognize an Entry kind (or a Type/Entry combination) for its own metadata
-// domain rejects the action.
+// applied via that catalog's composite Update. Entry is what to write: a
+// value of a registered ModelType, a Subtree, or a typed entry
+// (SegmentEntry, CollectionEntry, ...) of a type not migrated yet. A catalog
+// rejects, before any write, an entry it does not recognize for its own
+// metadata domain or a Type it does not support.
+//
+// For a value of a ModelType, found by the value's Go type, the action says
+// only how to write: the type owns the coordinate and encoding. ActionAdd
+// and ActionUpdate store the value at its coordinate (both replace the
+// record); ActionDelete removes that one record. An ActionDelete of a
+// Subtree removes every record under a prefix. An Update that fits the
+// backend's txn limit is one atomic txn. Over the limit it is split into
+// chunks in the order given, except that the commit-marked ops of the typed
+// entries not migrated yet land in one final txn (see kv/txn.Commit); a
+// value of a model type is never a commit marker, so a write that must land
+// last goes in a later Update.
+//
+// Cond guards the action's own record (see Condition); the zero value is
+// unconditional.
 type UpdateAction struct {
 	Type  ActionType
-	Entry Entry
+	Entry any
+	Cond  Condition
+}
+
+// If returns a copy of a guarded by c.
+func (a UpdateAction) If(c Condition) UpdateAction {
+	a.Cond = c
+	return a
+}
+
+// ConditionKind is the kind of a Condition.
+type ConditionKind int
+
+const (
+	// CondNone is the zero Condition: the action is unconditional.
+	CondNone ConditionKind = iota
+	// CondNotExist holds when the record does not exist.
+	CondNotExist
+	// CondUnchangedSince holds when the record exists and has not changed
+	// after Condition.Revision.
+	CondUnchangedSince
+)
+
+// Condition guards one action of an Update: the Update applies only when the
+// condition of every action holds, checked in the store in the same txn as
+// the writes, and otherwise fails with an error matching
+// predicates.ErrNotMet (pkg/kv/predicates) and writes nothing. An Update
+// with any condition is always one txn: one that does not fit fails without
+// writing.
+//
+// NotExist is accepted by an ActionAdd of a model type value;
+// UnchangedSince by an ActionUpdate or ActionDelete of one. A Subtree and
+// the typed entries of types not migrated yet accept no condition.
+type Condition struct {
+	Kind     ConditionKind
+	Revision Revision
+}
+
+// NotExist returns a Condition that holds when the record does not exist: a
+// create that must not overwrite.
+func NotExist() Condition {
+	return Condition{Kind: CondNotExist}
+}
+
+// UnchangedSince returns a Condition that holds when the record exists and
+// has not changed after revision, a Get revision or a List revision: a
+// read-modify-write of the record read at revision. A record deleted after
+// the read has changed, so it is neither written back nor deleted again.
+// revision must be positive.
+func UnchangedSince(revision Revision) Condition {
+	return Condition{Kind: CondUnchangedSince, Revision: revision}
+}
+
+// Subtree is the Entry of an ActionDelete that removes every record of Type
+// under Coordinate, a prefix of at least one and fewer than Type.Depth
+// components. It removes every key under the prefix, whatever its value, so
+// a corrupt record does not block the cleanup. It is for cascading cleanup
+// after the parent is dead and takes no Condition: a store keeps no revision
+// for a prefix.
+type Subtree struct {
+	Type       *ModelType
+	Coordinate []string
 }
 
 // AddSegment returns an UpdateAction that persists seg as a new segment
@@ -241,6 +273,12 @@ func UpdateSegment(seg *datapb.SegmentInfo) UpdateAction {
 // revision no longer carries.
 func DropSegmentIndex(segIdx *model.SegmentIndex) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: SegmentIndexEntry{SegmentIndex: segIdx}}
+}
+
+// SaveSegmentIndex restores a catalog record atomically with the segment
+// manifest revision that relinquishes its artifact metadata to etcd.
+func SaveSegmentIndex(segIdx *model.SegmentIndex) UpdateAction {
+	return UpdateAction{Type: ActionUpdate, Entry: SegmentIndexEntry{SegmentIndex: segIdx}}
 }
 
 // AlterSegment returns an UpdateAction that rewrites an existing segment's
@@ -303,11 +341,6 @@ func DropRefreshJob(jobID int64) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: RefreshJobEntry{JobID: jobID}}
 }
 
-// DropAnalyzeTask returns an UpdateAction that removes an analyze task.
-func DropAnalyzeTask(taskID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: AnalyzeTaskEntry{TaskID: taskID}}
-}
-
 // AddPartitionStats returns an UpdateAction that persists info as a new
 // partition-stats info record. Compose it before the SavePartitionStatsVersion
 // action that repoints the current version to it, so the version pointer - the
@@ -343,24 +376,4 @@ func SaveReplica(r *querypb.Replica) UpdateAction {
 // ReleaseReplica returns an UpdateAction that removes a replica's kv record.
 func ReleaseReplica(collectionID, replicaID int64) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: ReplicaKeyEntry{CollectionID: collectionID, ReplicaID: replicaID}}
-}
-
-// SaveSegmentChangeGroup returns an UpdateAction that persists g as a segment
-// change group upsert (full-value replace). It is the write used both for a
-// standalone state transition and for composing into a batch write. The kv
-// dispatch makes the commit-marker semantics STATE-qualified (C13): a TERMINAL
-// group (COMMITTED/FAILED/ABORTED) is commit-marked and must be composed AFTER
-// the segment/DataView actions as the visibility marker; an ALIVE group
-// (STAGED/READY) is persisted as a plain in-order Save and must be composed
-// BEFORE its staged member actions so a fallback crash cannot orphan invisible
-// members.
-func SaveSegmentChangeGroup(g *model.SegmentChangeGroup) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: SegmentChangeGroupEntry{Group: g}}
-}
-
-// DeleteSegmentChangeGroup returns an UpdateAction that removes a segment
-// change group record. Compose it after the group's members and superseded
-// segments are fully retired.
-func DeleteSegmentChangeGroup(collectionID, groupID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: SegmentChangeGroupEntry{CollectionID: collectionID, GroupID: groupID}}
 }

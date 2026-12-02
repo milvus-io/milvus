@@ -86,11 +86,9 @@ func executeImportPlan(
 	logAllocator := allocator.NewLocalAllocator(req.GetLogRange().GetBegin(), req.GetLogRange().GetEnd())
 	writerSpec := plan.GetWriter()
 	segmentID := req.GetSegmentId()
-	// The final segment writer must encrypt with the target collection's zone,
-	// never the read/source context (which for a backup import is the source
-	// cluster's zone). Passing no plugin context lets the writer derive the
-	// target zone from the schema properties, matching the V2 import path. The
-	// read paths below keep pluginContext so backup fragments decrypt correctly.
+	// Reshard uses the source context only to read original backup data and
+	// writes fragments with the target collection's context. pluginContext is
+	// the target context used below to read those fragments. The final writer uses that same target snapshot.
 	writerOptions, err := buildImportV3WriterOptions(
 		req.GetStorageConfig(),
 		plan.GetCollectionId(),
@@ -105,7 +103,7 @@ func executeImportPlan(
 	// The packed/manifest writer uploads its stats blobs (PK stats, BM25) through
 	// the BlobsWriter callback, so it needs an uploader even for StorageV2/V3;
 	// without it the writer dereferences a nil callback on the first stats write.
-	writerOptions = append(writerOptions, storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
+	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
 	sources := make([]Source, 0, len(plan.GetFragments()))
 	for _, ref := range plan.GetFragments() {
 		source, err := SourceFromFragment(
@@ -167,6 +165,13 @@ func executeImportPlan(
 			// coordinator persists SegmentInfo from the manifest/stats, not from
 			// FieldBinlog arrays.
 			segmentResult.ManifestPath = manifestPath
+			if provider, ok := writer.(interface {
+				GetFieldLogicalSizes() *datapb.FieldLogicalSizes
+			}); ok {
+				if sizes := provider.GetFieldLogicalSizes(); storage.FieldLogicalSizesCover(sizes, rows) {
+					statistics.FieldLogicalSizes = sizes
+				}
+			}
 		} else {
 			segmentResult.InsertLogs = insertLogs
 			segmentResult.PkLog = statsLog

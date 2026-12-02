@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <arrow/api.h>
+#include <arrow/c/abi.h>
 #include <arrow/array/array_base.h>
 #include <arrow/array/builder_binary.h>
 #include <arrow/array/builder_primitive.h>
@@ -27,6 +28,7 @@
 #include <folly/ScopeGuard.h>
 #include <fmt/core.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
 #include <stdlib.h>
@@ -51,6 +53,7 @@
 #include <utility>
 #include <vector>
 #include "segcore/default_fs.h"
+#include "segcore/retrieve_result_export_c.h"
 
 #include "NamedType/named_type_impl.hpp"
 #include "cachinglayer/Manager.h"
@@ -61,11 +64,13 @@
 #include "common/JsonCastType.h"
 #include "common/LoadInfo.h"
 #include "common/OpContext.h"
+#include "common/PrometheusClient.h"
 #include "common/Schema.h"
 #include "common/Span.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
 #include "common/Utils.h"
+#include "common/VirtualPK.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
@@ -80,6 +85,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/packed/writer.h"
+#include "milvus-storage/transaction/transaction.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
@@ -88,7 +94,7 @@
 #include "query/PlanImpl.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
@@ -100,6 +106,7 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
@@ -124,6 +131,29 @@ IsLazyColumnForTest(const std::shared_ptr<ChunkedColumnInterface>& column) {
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
     EXPECT_NE(proxy, nullptr);
     return proxy != nullptr && proxy->IsLazy();
+}
+
+uint64_t
+QueryStageSampleCount(const std::string& stage, const std::string& result) {
+    for (const auto& family :
+         milvus::monitor::getPrometheusClient().GetRegistry().Collect()) {
+        if (family.name != "internal_core_query_stage_duration_seconds") {
+            continue;
+        }
+        for (const auto& metric : family.metric) {
+            bool matches_stage = false;
+            bool matches_result = false;
+            for (const auto& label : metric.label) {
+                matches_stage |= label.name == "stage" && label.value == stage;
+                matches_result |=
+                    label.name == "result" && label.value == result;
+            }
+            if (matches_stage && matches_result) {
+                return metric.histogram.sample_count;
+            }
+        }
+    }
+    return 0;
 }
 
 class LazyColumnGroupGuard {
@@ -302,18 +332,21 @@ class BlockingMetadataReader : public milvus_storage::api::Reader {
     }
 
     folly::SemiFuture<OpenResult>
-    get_chunk_reader_async(int64_t index,
-                           const std::shared_ptr<std::vector<std::string>>&
-                               columns) const override {
+    get_chunk_reader_async(
+        int64_t index,
+        const std::shared_ptr<std::vector<std::string>>& columns,
+        folly::CancellationToken cancellation) const override {
         ++async_calls;
         if (!block_next_.exchange(false)) {
-            return reader_->get_chunk_reader_async(index, columns);
+            return reader_->get_chunk_reader_async(
+                index, columns, cancellation);
         }
         auto gate = release_.getSemiFuture();
         started_.set_value();
         return std::move(gate).deferValue(
-            [reader = reader_, index, columns](folly::Unit) {
-                return reader->get_chunk_reader(index, columns);
+            [reader = reader_, index, columns, cancellation](folly::Unit) {
+                return reader->get_chunk_reader_async(
+                    index, columns, cancellation);
             });
     }
 
@@ -550,6 +583,19 @@ class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
             test_data_count = 100000;
             fixed_string_width = 32;
         }
+        if (test_name.find("DupPkAcrossChunk") != std::string::npos) {
+            // 1M rows -> several segcore chunks (storage v2: ~1MB parquet row
+            // groups, grouped into chunks by the translator). One PK is
+            // duplicated over the sorted row range [dup_begin, dup_end), which
+            // is wide enough to cover the start of the chunk the chunk-level
+            // binary search visits first and to extend into the chunk before.
+            chunk_num = 10;
+            test_data_count = 100000;
+            fixed_string_width = 32;
+            dup_pk_test = true;
+            dup_begin = 150000;
+            dup_end = 550000;
+        }
 
         schema_ = segcore::GenChunkedSegmentTestSchema(pk_is_string);
 
@@ -598,6 +644,14 @@ class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
             string_data.push_back(MakeStringValue(i));
         }
         std::sort(string_data.begin(), string_data.end());
+        int_pk_data.resize(RowCount());
+        std::iota(int_pk_data.begin(), int_pk_data.end(), 0);
+        if (dup_pk_test) {
+            for (int64_t i = dup_begin; i < dup_end; i++) {
+                string_data[i] = string_data[dup_begin];
+                int_pk_data[i] = int_pk_data[dup_begin];
+            }
+        }
 
         fields = {{"int64", schema_->get_field_id(FieldName("int64"))},
                   {"pk", schema_->get_field_id(FieldName("pk"))},
@@ -617,8 +671,12 @@ class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
                 if (arrow_schema->fields()[i]->type()->id() ==
                     arrow::Type::INT64) {
                     arrow::Int64Builder builder;
-                    auto status =
-                        builder.AppendValues(test_data.data(), test_data_count);
+                    const int64_t* src = test_data.data();
+                    if (dup_pk_test &&
+                        arrow_schema->fields()[i]->name() == "pk") {
+                        src = int_pk_data.data() + start_id;
+                    }
+                    auto status = builder.AppendValues(src, test_data_count);
                     EXPECT_TRUE(status.ok());
                     std::shared_ptr<arrow::Array> array;
                     status = builder.Finish(&array);
@@ -747,8 +805,12 @@ class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
     int test_data_count = 10000;
     size_t fixed_string_width = 0;
     bool test_data_created = false;
+    bool dup_pk_test = false;
+    int64_t dup_begin = 0;  // [dup_begin, dup_end): rows sharing one PK
+    int64_t dup_end = 0;
     std::unordered_map<std::string, FieldId> fields;
     std::vector<std::string> string_data;
+    std::vector<int64_t> int_pk_data;
 };
 
 INSTANTIATE_TEST_SUITE_P(TestChunkSegmentStorageV2,
@@ -771,12 +833,12 @@ class TestLazyManifest : public TestChunkSegmentStorageV2 {
 
 INSTANTIATE_TEST_SUITE_P(TestLazyManifest, TestLazyManifest, testing::Bool());
 
-IndexInventory::RootSlot
-LazyTestIndexSlot(const IndexInventory& inventory, FieldId field) {
+index::IndexPtr
+LazyTestIndexOwner(const IndexInventory& inventory, FieldId field) {
     for (const auto& entry : inventory.Entries(field)) {
         if (entry.kind == IndexKind::Vector) {
             auto copy = inventory;
-            return copy.Drop(entry.key);
+            return copy.Drop(entry.key)->Peek();
         }
     }
     return nullptr;
@@ -861,35 +923,32 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
             ASSERT_TRUE(column->IsLazy());
             if (num_rows == 1) {
                 EXPECT_FALSE(column->IsMaterialized());
-                EXPECT_EQ((LazyTestIndexSlot(snapshot->runtime->indexes, vec) !=
-                           nullptr),
+                EXPECT_EQ((LazyTestIndexOwner(snapshot->runtime->indexes,
+                                              vec) != nullptr),
                           0);
                 EXPECT_FALSE(snapshot->binlog_index_bitset[vec.get() -
                                                            START_USER_FIELDID]);
                 continue;
             }
 
-            ASSERT_TRUE((LazyTestIndexSlot(snapshot->runtime->indexes, vec) !=
+            ASSERT_TRUE((LazyTestIndexOwner(snapshot->runtime->indexes, vec) !=
                          nullptr));
             EXPECT_TRUE(
                 snapshot->binlog_index_bitset[vec.get() - START_USER_FIELDID]);
-            auto slot = LazyTestIndexSlot(snapshot->runtime->indexes, vec);
+            auto slot = LazyTestIndexOwner(snapshot->runtime->indexes, vec);
             ASSERT_NE(slot, nullptr);
             if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 EXPECT_FALSE(column->IsMaterialized());
-                EXPECT_FALSE(slot->IsCached(0));
             } else if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
                 EXPECT_TRUE(column->IsMaterialized());
-                EXPECT_TRUE(slot->IsCached(0));
             }
 
-            auto first =
-                cachinglayer::SemiInlineGet(slot->PinCells(&op_ctx, {0}));
+            auto first = slot->CreateReader(&op_ctx);
+            EXPECT_EQ(first->Count(), num_rows);
             EXPECT_TRUE(column->IsMaterialized());
-            EXPECT_EQ(first->get_cell_of(0)->Count(), num_rows);
-            auto second =
-                cachinglayer::SemiInlineGet(slot->PinCells(&op_ctx, {0}));
-            EXPECT_EQ(first->get_cell_of(0), second->get_cell_of(0));
+            auto second = slot->CreateReader(&op_ctx);
+            EXPECT_NE(first.get(), second.get());
+            EXPECT_EQ(second->Count(), num_rows);
         }
     }
 }
@@ -1033,18 +1092,16 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
 
 TEST_P(TestLazyManifest, LazyManifestMatchCancellationDuringMetadataOpen) {
     LazyColumnGroupGuard lazy_group_guard(true);
-    const auto previous_async =
-        storagev2translator::StorageV2AsyncLoadEnabled();
-    auto restore_async = folly::makeGuard([&] {
-        storagev2translator::SetStorageV2AsyncLoadEnabled(previous_async);
-    });
+    const auto previous_async = milvus::storage::LoadAsyncReadEnabled();
+    auto restore_async = folly::makeGuard(
+        [&] { milvus::storage::SetLoadAsyncReadEnabled(previous_async); });
     auto policies =
         cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
     CacheWarmupPolicyGuard warmup_guard(policies);
     for (bool async_enabled : {false, true}) {
         SCOPED_TRACE(async_enabled);
-        storagev2translator::SetStorageV2AsyncLoadEnabled(async_enabled);
+        milvus::storage::SetLoadAsyncReadEnabled(async_enabled);
         auto schema = GenChunkedSegmentTestSchema(GetParam());
         schema->AddDebugArrayField("items[source]", DataType::INT32, true);
         auto label =
@@ -1231,6 +1288,11 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
         EXPECT_TRUE(IsLazyColumnForTest(column));
     }
 
+    const auto reader_opens =
+        QueryStageSampleCount("manifest_reader_open", "success");
+    const auto translators =
+        QueryStageSampleCount("manifest_translator", "success");
+    const auto slots = QueryStageSampleCount("manifest_cache_slot", "success");
     auto memory_before_materialize = segment_impl->GetMemoryUsageInBytes();
     constexpr int kThreadCount = 16;
     std::atomic<int> ready{0};
@@ -1264,6 +1326,16 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
     }
 
     EXPECT_FALSE(failed.load(std::memory_order_acquire));
+    EXPECT_EQ(QueryStageSampleCount("manifest_reader_open", "success"),
+              reader_opens + 1);
+    EXPECT_EQ(QueryStageSampleCount("manifest_translator", "success"),
+              translators + 1);
+    EXPECT_EQ(QueryStageSampleCount("manifest_cache_slot", "success"),
+              slots + 1);
+    // Warm access must not be reported as another cold reader construction.
+    ASSERT_NE(int64_column->DataOfChunk(nullptr, 0).get(), nullptr);
+    EXPECT_EQ(QueryStageSampleCount("manifest_reader_open", "success"),
+              reader_opens + 1);
     EXPECT_GT(int64_column->DataByteSize(), 0);
     EXPECT_GT(string_column->DataByteSize(), 0);
     // The untouched user-field sibling shares the same Task.
@@ -1462,6 +1534,11 @@ TEST_P(TestLazyManifest, LazyManifestFirstNonCancellationFailureIsRetryable) {
     int64_t first_offset = 0;
     EXPECT_FALSE(column->CellsLoaded(&first_offset, 1));
 
+    auto failed_load_stages = [] {
+        return QueryStageSampleCount("manifest_reader_open", "error") +
+               QueryStageSampleCount("manifest_load_cells", "error");
+    };
+    const auto failures_before = failed_load_stages();
     std::optional<ErrorCode> first_error;
     try {
         (void)column->DataOfChunk(nullptr, 0);
@@ -1500,6 +1577,7 @@ TEST_P(TestLazyManifest, LazyManifestFirstNonCancellationFailureIsRetryable) {
         std::rethrow_exception(unexpected_error);
     }
 
+    EXPECT_GT(failed_load_stages(), failures_before);
     ASSERT_TRUE(first_error.has_value());
     EXPECT_NE(*first_error, ErrorCode::FollyCancel);
     ASSERT_TRUE(operator_error.has_value());
@@ -1559,8 +1637,15 @@ TEST_P(TestLazyManifest,
     ASSERT_GT(column->num_chunks(), 0);
     EXPECT_FALSE(column->CellsLoaded(&first_offset, 1));
 
-    int64_t value = 0;
-    column->BulkPrimitiveValueAt(nullptr, &value, &first_offset, 1);
+    auto take = column->Take(
+        nullptr,
+        ChunkedColumnInterface::TakeOptions{
+            ChunkedColumnInterface::OffsetView::From(&first_offset, 1),
+            ChunkedColumnInterface::TargetType::Int64,
+            nullptr,
+            TakePinPolicy::Batch});
+    ASSERT_NE(take, nullptr);
+    EXPECT_TRUE(take->Get<int64_t>(0).is_valid);
     EXPECT_TRUE(column->CellsLoaded(&first_offset, 1));
 }
 
@@ -1648,6 +1733,32 @@ TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
         std::make_shared<expr::AlwaysTrueExpr>());
     plan->field_ids_ = {fields.at("string1")};
 
+    // Late materialization must use the same real column statistics, not a
+    // schema/default string length. This check must precede bulk field reads.
+    CSegmentInterface c_segment = manifest_segment.get();
+    int32_t segment_index = 0;
+    int64_t segment_offset = 0;
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                            1,
+                                            plan.get(),
+                                            &segment_index,
+                                            &segment_offset,
+                                            1,
+                                            eager_avg_size - 1,
+                                            &out_schema,
+                                            &out_array,
+                                            nullptr);
+    EXPECT_EQ(status.error_code, InvalidParameter);
+    EXPECT_EQ(out_schema.release, nullptr);
+    EXPECT_EQ(out_array.release, nullptr);
+    if (status.error_code != Success) {
+        free(const_cast<char*>(status.error_msg));
+    }
+    EXPECT_EQ(segment_impl->get_fields_avg_size(plan->field_ids_),
+              eager_avg_size);
+
     segment_interface->set_field_avg_size(
         fields.at("string1"), kNumRows, kNumRows);
     try {
@@ -1683,6 +1794,118 @@ TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
         if (expected_valid[i]) {
             EXPECT_EQ(values.data(i), expected[i]) << "row " << i;
         }
+    }
+}
+
+TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    auto schema = std::make_shared<Schema>();
+    const auto type = GetParam() ? DataType::VARCHAR : DataType::INT64;
+    const auto pk = schema->AddDebugField("pk", type, false);
+    schema->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    schema->set_primary_field_id(pk);
+    constexpr int64_t kRows = 64;
+    auto expected = DataGen(schema, kRows, 42);
+    std::vector<proto::plan::GenericValue> values(1);
+    IdArray ids;
+    if (GetParam()) {
+        auto value = expected.get_col<std::string>(pk)[0];
+        values[0].set_string_val(value);
+        ids.mutable_str_id()->add_data(value);
+    } else {
+        auto value = expected.get_col<int64_t>(pk)[0];
+        values[0].set_int64_val(value);
+        ids.mutable_int_id()->add_data(value);
+    }
+    // A fresh index and evicted PK column exercise the real translator load.
+    for (bool query : {false, true}) {
+        SCOPED_TRACE(query);
+        auto path = UniqueManifestTestPath("unsorted_pk_priority");
+        StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+        milvus::test::V3SegmentTestData data(
+            schema,
+            1,
+            kRows,
+            1,
+            TestLocalPath,
+            path,
+            fmt::format("{},{}", pk.get(), TimestampFieldID.get()));
+        auto segment = CreateV3ManifestSegment(
+            data, 3290 + query + 10 * GetParam(), 0, schema);
+        auto* impl = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+        auto runtime = impl->TestCloneMutableRuntimeResourceState();
+        auto column = runtime->fields.at(pk);
+        column->ManualEvictCache();
+        bool loaded = false;
+        class CheckingPkTranslator
+            : public storagev2translator::PkIndexTranslator {
+         public:
+            CheckingPkTranslator(int64_t id,
+                                 std::shared_ptr<ChunkedColumnInterface> column,
+                                 DataType type,
+                                 bool query,
+                                 bool& loaded)
+                : PkIndexTranslator(id, std::move(column), type, false),
+                  query_(query),
+                  loaded_(loaded) {
+            }
+            std::vector<
+                std::pair<cachinglayer::cid_t,
+                          std::unique_ptr<storagev2translator::PkIndexCell>>>
+            get_cells(milvus::OpContext* ctx,
+                      const std::vector<cachinglayer::cid_t>& cids) override {
+                loaded_ = true;
+                if (query_) {
+                    EXPECT_NE(ctx, nullptr);
+                    if (ctx)
+                        EXPECT_EQ(ctx->runtime_load_priority,
+                                  proto::common::LoadPriority::HIGH);
+                } else {
+                    EXPECT_TRUE(ctx == nullptr ||
+                                !ctx->runtime_load_priority.has_value());
+                }
+                return PkIndexTranslator::get_cells(ctx, cids);
+            }
+
+         private:
+            bool query_;
+            bool& loaded_;
+        };
+        runtime->pk_index_slot =
+            cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<storagev2translator::PkIndexCell>(
+                    std::make_unique<CheckingPkTranslator>(
+                        impl->get_segment_id(), column, type, query, loaded));
+        EXPECT_FALSE(runtime->pk_index_slot->IsCached(0));
+        impl->TestPublishRuntimeResourceState(std::move(runtime));
+        if (query) {
+            auto plan = std::make_unique<query::RetrievePlan>(schema);
+            plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+            plan->plan_node_->plannodes_ =
+                milvus::test::CreateRetrievePlanByExpr(
+                    std::make_shared<expr::TermFilterExpr>(
+                        expr::ColumnInfo(pk, type), values));
+            auto result = segment->Retrieve(nullptr,
+                                            plan.get(),
+                                            MAX_TIMESTAMP,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            false);
+            EXPECT_GT(result->offset_size(), 0);
+        } else {
+            BitsetType bits(kRows, false);
+            static_cast<SegmentInternalInterface*>(impl)->search_ids(bits, ids);
+            EXPECT_TRUE(bits[0]);
+        }
+        EXPECT_TRUE(loaded);
     }
 }
 
@@ -2241,6 +2464,100 @@ TEST_P(TestLazyManifest, LazyManifestPkTasksUseRegularLoad) {
     }
 }
 
+TEST_P(TestLazyManifest, LazyManifestReopenInvalidatesExpressionCache) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    const auto base_a = UniqueManifestTestPath("expr_cache_manifest_a");
+    const auto base_b = UniqueManifestTestPath("expr_cache_manifest_b");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_a(fs, base_a);
+    StorageV2TempDirGuard dir_b(fs, base_b);
+    milvus::test::V3SegmentTestData data_a(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        base_a,
+        LazyManifestTestGroupPattern(schema_));
+    milvus::test::V3SegmentTestData data_b(
+        schema_,
+        2,
+        32,
+        128,
+        TestLocalPath,
+        base_b,
+        LazyManifestTestGroupPattern(schema_));
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const auto cache_path = UniqueManifestTestPath("expr_cache_files");
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        exec::ExprResCacheManager::SetEnabled(false);
+        EXPECT_TRUE(cache.SetConfig(exec::CacheConfig{}));
+        boost::filesystem::remove_all(cache_path);
+    });
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        exec::CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = cache_path;
+        config.disk_max_file_size = 1 << 20;
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        ASSERT_TRUE(cache.SetConfig(config));
+        exec::ExprResCacheManager::SetEnabled(true);
+        auto segment = CreateV3ManifestSegment(data_a, 73999);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        proto::plan::GenericValue value;
+        value.set_int64_val(31);
+        auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(fields.at("int64"), DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            value);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, predicate);
+        auto evaluate = [&] {
+            auto lease = sealed->AcquireReadLease(folly::CancellationToken());
+            auto context = std::make_shared<exec::QueryContext>(
+                "manifest-cache", sealed, 64, MAX_TIMESTAMP);
+            context->set_read_snapshot(sealed->CaptureReadSnapshot());
+            context->set_enable_expr_cache(true);
+            context->set_enable_sub_expr_cache_write(false);
+            auto fragment = plan::PlanFragment(filter);
+            auto result =
+                query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
+            auto column =
+                std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
+            return TargetBitmapView(column->GetRawData(), column->size())
+                .count();
+        };
+        // DataGen marks only even rows valid. Of values 0..63, only the
+        // 16 even values above 31 match, leaving 48 excluded rows.
+        ASSERT_EQ(evaluate(), 48);
+        ASSERT_EQ(cache.GetEntryCount(), 1);
+        ASSERT_EQ(evaluate(), 48);
+        auto generation =
+            sealed->CaptureReadSnapshot()->GetExprCacheGeneration();
+        OpContext context;
+        folly::CancellationSource source;
+        source.requestCancellation();
+        context.cancellation_token = source.getToken();
+        EXPECT_ANY_THROW(
+            sealed->Reopen(&context, MakeV3ManifestLoadInfo(data_b, 73999)));
+        EXPECT_EQ(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
+                  generation);
+        EXPECT_EQ(cache.GetEntryCount(), 1);
+        EXPECT_EQ(evaluate(), 48);
+        OpContext active_context;
+        sealed->Reopen(&active_context, MakeV3ManifestLoadInfo(data_b, 73999));
+        EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
+                  generation);
+        EXPECT_EQ(cache.GetEntryCount(), 0);
+        EXPECT_EQ(evaluate(), 64);
+        EXPECT_EQ(cache.GetEntryCount(), 1);
+        EXPECT_EQ(evaluate(), 64);
+    }
+}
+
 TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     LazyColumnGroupGuard lazy_group_guard(true);
     auto warmup_policies =
@@ -2335,9 +2652,12 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
 
     auto read_value = [](const std::shared_ptr<ChunkedColumnInterface>& column,
                          int64_t offset) {
-        int64_t value = -1;
-        column->BulkPrimitiveValueAt(nullptr, &value, &offset, 1);
-        return value;
+        auto take = column->Take(
+            nullptr,
+            ChunkedColumnInterface::TakeOptions{
+                ChunkedColumnInterface::OffsetView::From(&offset, 1),
+                ChunkedColumnInterface::TargetType::Int64});
+        return *take->Get<int64_t>(0).value;
     };
     EXPECT_EQ(read_value(old_column, 40), 40);
 
@@ -2448,9 +2768,12 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
     // keeps the unchanged physical Task for surviving fields.
     auto read_int64 = [](const std::shared_ptr<ChunkedColumnInterface>& column,
                          int64_t offset) {
-        int64_t value = -1;
-        column->BulkPrimitiveValueAt(nullptr, &value, &offset, 1);
-        return value;
+        auto take = column->Take(
+            nullptr,
+            ChunkedColumnInterface::TakeOptions{
+                ChunkedColumnInterface::OffsetView::From(&offset, 1),
+                ChunkedColumnInterface::TargetType::Int64});
+        return *take->Get<int64_t>(0).value;
     };
 
     EXPECT_EQ(read_int64(new_survivor, kOffset), kOffset);
@@ -2533,15 +2856,169 @@ TEST_P(TestLazyManifest, LazyManifestDisabledKeepsEagerColumnGroup) {
     EXPECT_TRUE(lazy_column->IsLazy());
 }
 
+class MilvusTableManifestLoadTest : public testing::Test {
+ protected:
+    static constexpr int64_t kSegmentId = 3193;
+    const FieldId number_{100};
+    const FieldId extra_{101};
+
+    SchemaPtr
+    TargetSchema() {
+        auto schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta(FieldName("number"),
+                                   number_,
+                                   DataType::INT64,
+                                   false,
+                                   std::nullopt,
+                                   "number"));
+        schema->AddField(FieldMeta(FieldName("extra"),
+                                   extra_,
+                                   DataType::VARCHAR,
+                                   64,
+                                   true,
+                                   std::nullopt,
+                                   "extra"));
+        const FieldId pk(102);
+        schema->AddField(FieldName(VIRTUAL_PK_FIELD_NAME),
+                         pk,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->AddField(FieldName("RowID"),
+                         RowFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->AddField(FieldName("Timestamp"),
+                         TimestampFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->set_primary_field_id(pk);
+        schema->set_external_source("s3://test-bucket/snapshot");
+        schema->set_external_spec(R"({"format":"milvus-table"})");
+        return schema;
+    }
+
+    proto::segcore::SegmentLoadInfo
+    WriteManifest(const std::string& path, bool include_extra) {
+        auto source_schema = std::make_shared<Schema>();
+        source_schema->AddField(
+            FieldName("number"), number_, DataType::INT64, false, std::nullopt);
+        arrow::Int64Builder number;
+        EXPECT_TRUE(number.Append(42).ok());
+        std::vector<std::shared_ptr<arrow::Array>> columns{
+            number.Finish().ValueOrDie()};
+        if (include_extra) {
+            source_schema->AddField(FieldMeta(FieldName("extra"),
+                                              FieldId(110),
+                                              DataType::VARCHAR,
+                                              64,
+                                              true,
+                                              std::nullopt));
+            arrow::StringBuilder extra;
+            EXPECT_TRUE(extra.Append("refreshed").ok());
+            columns.push_back(extra.Finish().ValueOrDie());
+        }
+
+        const auto source_path = path + "/source";
+        const auto target_path = path + "/target";
+        auto batch = arrow::RecordBatch::Make(
+            source_schema->ConvertToLoonArrowSchema(), 1, std::move(columns));
+        const auto source_version = milvus::test::WriteRecordBatchesToV3(
+            source_schema,
+            source_path,
+            {batch},
+            include_extra ? "100|110" : "100");
+        auto properties =
+            storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+        auto source =
+            GetLoonManifest(nlohmann::json({{"base_path", source_path},
+                                            {"ver", source_version}})
+                                .dump(),
+                            properties);
+        auto groups = source->columnGroups();
+        for (auto& group : groups) {
+            group = std::make_shared<milvus_storage::api::ColumnGroup>(*group);
+            for (auto& file : group->files) {
+                file.properties[kMilvusTableFieldIdMappingProperty] =
+                    include_extra ? R"({"100":"100","101":"110"})"
+                                  : R"({"100":"100"})";
+            }
+        }
+        auto transaction = milvus_storage::api::transaction::Transaction::Open(
+                               GetDefaultArrowFileSystem(), target_path)
+                               .ValueOrDie();
+        transaction->AppendFiles(groups);
+        auto version = transaction->Commit().ValueOrDie();
+
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(kSegmentId);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_num_of_rows(1);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(
+            nlohmann::json({{"base_path", target_path}, {"ver", version}})
+                .dump());
+        return info;
+    }
+};
+
+TEST_F(MilvusTableManifestLoadTest, LoadSkipsStatsForAnUnboundField) {
+    const auto path = UniqueManifestTestPath("milvus_table_load");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    ChunkedSegmentSealedImpl segment(
+        TargetSchema(), nullptr, SegcoreConfig::default_config(), kSegmentId);
+    auto info = WriteManifest(path, false);
+    auto& stale_stats = (*info.mutable_textstatslogs())[extra_.get()];
+    stale_stats.set_fieldid(extra_.get());
+    stale_stats.add_files("stale-text-index");
+    segment.SetLoadInfo(std::move(info));
+
+    milvus::tracer::TraceContext trace_ctx;
+    ASSERT_NO_THROW(segment.Load(trace_ctx, nullptr));
+    auto state = segment.TestGetPublishedStateSnapshot();
+    EXPECT_FALSE(state->fields->has_field(extra_));
+    EXPECT_FALSE(state->load_info->HasFieldInSchema(extra_));
+    int64_t offset = 0;
+    auto values = segment.bulk_subscript(nullptr, number_, &offset, 1);
+    ASSERT_EQ(values->scalars().long_data().data_size(), 1);
+    EXPECT_EQ(values->scalars().long_data().data(0), 42);
+}
+
+TEST_F(MilvusTableManifestLoadTest, ReopenLoadsNewlyBoundField) {
+    const auto path = UniqueManifestTestPath("milvus_table_reopen");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    ChunkedSegmentSealedImpl segment(
+        TargetSchema(), nullptr, SegcoreConfig::default_config(), kSegmentId);
+    segment.SetLoadInfo(WriteManifest(path + "/old", false));
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    auto before = segment.TestGetPublishedStateSnapshot();
+    ASSERT_FALSE(before->fields->has_field(extra_));
+
+    milvus::OpContext op_ctx;
+    segment.Reopen(&op_ctx, WriteManifest(path + "/new", true));
+
+    auto after = segment.TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->fields->has_field(extra_));
+    EXPECT_FALSE(before->fields->has_field(extra_));
+    ASSERT_TRUE(after->load_info->HasFieldInSchema(extra_));
+    int64_t offset = 0;
+    auto values = segment.bulk_subscript(nullptr, extra_, &offset, 1);
+    ASSERT_EQ(values->scalars().string_data().data_size(), 1);
+    EXPECT_EQ(values->scalars().string_data().data(0), "refreshed");
+}
+
 TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
     for (bool async_enabled : {false, true}) {
         SCOPED_TRACE(async_enabled);
-        const auto previous_async =
-            storagev2translator::StorageV2AsyncLoadEnabled();
+        const auto previous_async = milvus::storage::LoadAsyncReadEnabled();
         auto restore_async = folly::makeGuard([previous_async] {
-            storagev2translator::SetStorageV2AsyncLoadEnabled(previous_async);
+            milvus::storage::SetLoadAsyncReadEnabled(previous_async);
         });
-        storagev2translator::SetStorageV2AsyncLoadEnabled(async_enabled);
+        milvus::storage::SetLoadAsyncReadEnabled(async_enabled);
         LazyColumnGroupGuard lazy_group_guard(true);
         auto policies =
             cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
@@ -2647,29 +3124,36 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
 
         ASSERT_TRUE(fs->Move(hidden_path, parquet_path).ok());
         restore_file.dismiss();
-        int64_t values[4];
-        number_column->BulkPrimitiveValueAt(
-            nullptr, values, offsets, 4, /*small_int_raw_type=*/false);
+        auto take = number_column->Take(
+            nullptr,
+            ChunkedColumnInterface::TakeOptions{
+                ChunkedColumnInterface::OffsetView::From(offsets, 4),
+                ChunkedColumnInterface::TargetType::Int64,
+                nullptr,
+                TakePinPolicy::Batch});
+        ASSERT_NE(take, nullptr);
         for (int i = 0; i < 4; ++i) {
-            EXPECT_EQ(values[i], offsets[i]);
+            EXPECT_EQ(*take->Get<int64_t>(i).value, offsets[i]);
         }
         EXPECT_TRUE(number_column->IsMaterialized());
         // Separate Tasks from the same physical CG materialize independently.
         EXPECT_FALSE(text_column->IsMaterialized());
         auto expected =
             DataGen(source_schema, rows, 42).get_col<std::string>(text);
-        size_t seen = 0;
-        text_column->BulkRawStringAt(
-            nullptr,
-            [&](std::string_view value, size_t i, bool valid) {
-                ASSERT_LT(i, 4);
-                EXPECT_TRUE(valid);
-                EXPECT_EQ(value, expected[offsets[i]]);
-                ++seen;
-            },
-            offsets,
-            4);
-        EXPECT_EQ(seen, 4);
+        auto text_take = text_column->Take(nullptr,
+                                           {OffsetView::From(offsets, 4),
+                                            TargetType::StringView,
+                                            nullptr,
+                                            TakePinPolicy::Batch});
+        ASSERT_NE(text_take, nullptr);
+        ASSERT_EQ(text_take->Size(), 4);
+        const auto items = text_take->Access<std::string_view>();
+        for (size_t i = 0; i < 4; ++i) {
+            const auto item = items[i];
+            EXPECT_TRUE(item.is_valid);
+            ASSERT_TRUE(item.value);
+            EXPECT_EQ(*item.value, expected[offsets[i]]);
+        }
         EXPECT_TRUE(text_column->IsMaterialized());
     }
 }
@@ -4946,4 +5430,335 @@ TEST(ChunkedSegmentSealedStorageV2, PackedFooterFieldIDReadErrorsKeepClass) {
                     .ok());
     ASSERT_TRUE(sink->Close().ok());
     EXPECT_EQ(FooterReadErrorCode(fs, path), ErrorCode::DataFormatBroken);
+}
+
+// Regression: a PK whose rows straddle a chunk boundary of a sorted sealed
+// segment must be found completely by pk == X (pk_range) and pk in [X]
+// (search_ids / TermExpr). pk_lower_bound's chunk-level binary search stops at
+// the first chunk whose [min,max] covers the pk, which is not necessarily the
+// earliest chunk containing it, so rows in the previous chunk are missed.
+TEST_P(TestChunkSegmentStorageV2, DupPkAcrossChunkBoundary) {
+    bool pk_is_string = GetParam();
+    ASSERT_TRUE(dup_pk_test);
+    const int64_t expected = dup_end - dup_begin;
+    auto pk_fid = fields.at("pk");
+    auto pk_type =
+        pk_is_string ? milvus::DataType::VARCHAR : milvus::DataType::INT64;
+
+    // actual chunk layout of the pk column
+    const int64_t num_chunk = segment->num_chunk(pk_fid);
+    std::string layout;
+    std::vector<int64_t> chunk_start(num_chunk + 1);
+    for (int64_t c = 0; c < num_chunk; c++) {
+        chunk_start[c] = segment->num_rows_until_chunk(pk_fid, c);
+        layout += fmt::format("[c{} start={} rows={}]",
+                              c,
+                              chunk_start[c],
+                              segment->chunk_size(pk_fid, c));
+    }
+    chunk_start[num_chunk] = RowCount();
+    std::cout << "pk column chunks=" << num_chunk << " layout=" << layout
+              << " dup_run=[" << dup_begin << "," << dup_end << ")"
+              << std::endl;
+    ASSERT_GE(num_chunk, 3) << layout;
+    // the chunk the chunk-level binary search visits first
+    const int64_t mid = (num_chunk - 1) / 2;
+    ASSERT_GT(mid, 0) << layout;
+    // the duplicated run must start before chunk `mid` and cover its first row,
+    // so pk_lower_bound stops at chunk `mid` although earlier chunks hold the PK
+    ASSERT_LT(dup_begin, chunk_start[mid]) << layout;
+    ASSERT_GT(dup_end, chunk_start[mid]) << layout;
+
+    PkType dup = pk_is_string ? PkType(string_data[dup_begin])
+                              : PkType(int_pk_data[dup_begin]);
+    const int64_t b = dup_end;  // first row after the run (distinct PKs)
+
+    // 1. pk == X  (segment-level pk_range, used by UnaryExpr on sorted pk)
+    {
+        BitsetType bitset(RowCount(), false);
+        BitsetTypeView view(bitset);
+        segment->pk_range(nullptr, proto::plan::OpType::Equal, dup, view);
+        EXPECT_EQ(expected, bitset.count())
+            << "pk_range(Equal) missed rows of a PK run straddling a chunk "
+               "boundary";
+    }
+    // 2. pk in [X]  (segment-level search_ids -> search_pks)
+    {
+        IdArray ids;
+        if (pk_is_string) {
+            ids.mutable_str_id()->add_data(std::get<std::string>(dup));
+        } else {
+            ids.mutable_int_id()->add_data(std::get<int64_t>(dup));
+        }
+        BitsetType bitset(RowCount(), false);
+        segment->search_ids(bitset, ids);
+        EXPECT_EQ(expected, bitset.count())
+            << "search_ids missed rows of a PK run straddling a chunk boundary";
+    }
+    // 3. pk in [X, <another pk in chunk 2>]: two-pointer path with a 2nd key
+    {
+        IdArray ids;
+        if (pk_is_string) {
+            ids.mutable_str_id()->add_data(std::get<std::string>(dup));
+            ids.mutable_str_id()->add_data(string_data[b + 10]);
+        } else {
+            ids.mutable_int_id()->add_data(std::get<int64_t>(dup));
+            ids.mutable_int_id()->add_data(int_pk_data[b + 10]);
+        }
+        BitsetType bitset(RowCount(), false);
+        segment->search_ids(bitset, ids);
+        EXPECT_EQ(expected + 1, bitset.count())
+            << "search_ids (2 keys) missed rows of a PK run straddling a chunk "
+               "boundary";
+    }
+    // 4. expression path pk == X
+    {
+        proto::plan::GenericValue v;
+        if (pk_is_string) {
+            v.set_string_val(std::get<std::string>(dup));
+        } else {
+            v.set_int64_val(std::get<int64_t>(dup));
+        }
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(pk_fid, pk_type), proto::plan::OpType::Equal, v);
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        BitsetType final = query::ExecuteQueryExpr(
+            plan, segment.get(), RowCount(), MAX_TIMESTAMP);
+        EXPECT_EQ(expected, final.count())
+            << "UnaryRangeFilterExpr(pk == X) missed straddling rows";
+    }
+    // 5. expression path pk in [X]
+    {
+        std::vector<proto::plan::GenericValue> vals(1);
+        if (pk_is_string) {
+            vals[0].set_string_val(std::get<std::string>(dup));
+        } else {
+            vals[0].set_int64_val(std::get<int64_t>(dup));
+        }
+        auto expr = std::make_shared<expr::TermFilterExpr>(
+            expr::ColumnInfo(pk_fid, pk_type), vals);
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        BitsetType final = query::ExecuteQueryExpr(
+            plan, segment.get(), RowCount(), MAX_TIMESTAMP);
+        EXPECT_EQ(expected, final.count())
+            << "TermFilterExpr(pk in [X]) missed straddling rows";
+    }
+    // control: a PK fully inside chunk 2 is found
+    {
+        PkType single = pk_is_string ? PkType(string_data[b + 10])
+                                     : PkType(int_pk_data[b + 10]);
+        BitsetType bitset(RowCount(), false);
+        BitsetTypeView view(bitset);
+        segment->pk_range(nullptr, proto::plan::OpType::Equal, single, view);
+        EXPECT_EQ(1, bitset.count());
+    }
+}
+
+// Same layout as DupPkAcrossChunkBoundary; checks the four range branches of
+// pk_range on a PK whose duplicates straddle a chunk boundary.
+//   >= X : rows [dup_begin, N)      > X : rows [dup_end, N)
+//   <= X : rows [0, dup_end)        < X : rows [0, dup_begin)
+TEST_P(TestChunkSegmentStorageV2, DupPkAcrossChunkBoundaryRangeOps) {
+    bool pk_is_string = GetParam();
+    ASSERT_TRUE(dup_pk_test);
+    auto pk_fid = fields.at("pk");
+    auto pk_type =
+        pk_is_string ? milvus::DataType::VARCHAR : milvus::DataType::INT64;
+    const int64_t n = RowCount();
+    PkType dup = pk_is_string ? PkType(string_data[dup_begin])
+                              : PkType(int_pk_data[dup_begin]);
+    proto::plan::GenericValue v;
+    if (pk_is_string) {
+        v.set_string_val(std::get<std::string>(dup));
+    } else {
+        v.set_int64_val(std::get<int64_t>(dup));
+    }
+    struct Case {
+        proto::plan::OpType op;
+        int64_t expected;
+        const char* name;
+    };
+    const Case cases[] = {
+        {proto::plan::OpType::GreaterEqual, n - dup_begin, ">="},
+        {proto::plan::OpType::GreaterThan, n - dup_end, ">"},
+        {proto::plan::OpType::LessEqual, dup_end, "<="},
+        {proto::plan::OpType::LessThan, dup_begin, "<"},
+    };
+    for (const auto& c : cases) {
+        BitsetType bitset(n, false);
+        BitsetTypeView view(bitset);
+        segment->pk_range(nullptr, c.op, dup, view);
+        std::cout << "pk_range(" << c.name << ") count=" << bitset.count()
+                  << " expected=" << c.expected << std::endl;
+        EXPECT_EQ(c.expected, bitset.count()) << "pk_range " << c.name;
+
+        auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(pk_fid, pk_type), c.op, v);
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        BitsetType final =
+            query::ExecuteQueryExpr(plan, segment.get(), n, MAX_TIMESTAMP);
+        EXPECT_EQ(c.expected, final.count())
+            << "UnaryRangeFilterExpr(pk " << c.name << " X)";
+    }
+}
+
+TEST(LazyManifest, EmptyExternalStructViewDoesNotRegisterChildren) {
+    milvus::proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/path");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(milvus::proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    // The primary key is virtual; the empty View selects no user fields.
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_fieldid(200);
+    for (int64_t id : {201, 202}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id);
+        child->set_name(id == 201 ? "items[a]" : "items[b]");
+        child->set_external_field(child->name());
+        child->set_data_type(milvus::proto::schema::DataType::Array);
+        child->set_element_type(milvus::proto::schema::DataType::Int64);
+    }
+    auto schema = Schema::ParseFrom(source);
+
+    auto physical = std::make_shared<Schema>();
+    physical->AddField(FieldMeta(FieldName("items"),
+                                 FieldId(201),
+                                 DataType::INT64,
+                                 true,
+                                 std::nullopt,
+                                 "items"));
+    physical->set_external_source(source.external_source());
+    physical->set_external_spec(source.external_spec());
+    const auto path = UniqueManifestTestPath("empty_external_struct_view");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    constexpr int64_t rows = 8;
+    milvus::test::V3SegmentTestData data(
+        physical, 1, rows, 1, TestLocalPath, path, "items");
+    ASSERT_EQ(data.NumColumnGroups(), 1);
+    // Remove the payload. A correctly empty load scope must never open it,
+    // even though the manifest still contains a real target Struct parent.
+    const auto payload = data.GetColumnGroups()->at(0)->files.front().path;
+    ASSERT_TRUE(fs->DeleteFile(payload).ok());
+    auto layout =
+        std::make_shared<const SealedFieldLayout>(schema, LoadScope({}));
+    ASSERT_TRUE(layout->IsOrdinaryExternalStruct("items"));
+    ASSERT_TRUE(
+        layout->GetOrdinaryStructProjections(schema->get_field_ids()).empty());
+    constexpr int64_t segment_id = 3199;
+    ChunkedSegmentSealedImpl segment(
+        layout, nullptr, SegcoreConfig::default_config(), segment_id);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(segment_id);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(rows);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(data.ManifestPathJson());
+    segment.SetLoadInfo(info);
+    milvus::tracer::TraceContext trace_ctx;
+    ASSERT_NO_THROW(segment.Load(trace_ctx, nullptr));
+    const auto state = segment.TestGetPublishedStateSnapshot();
+    EXPECT_EQ(state->runtime->fields.count(FieldId(201)), 0);
+    EXPECT_EQ(state->runtime->fields.count(FieldId(202)), 0);
+    EXPECT_FALSE(state->fields->has_field(FieldId(201)));
+    EXPECT_FALSE(state->fields->has_field(FieldId(202)));
+}
+
+TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    policies.scalarIndexCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    const FieldId first(100), added(101), pk(102);
+    auto source = std::make_shared<Schema>();
+    source->AddField(FieldMeta(
+        FieldName("first"), first, DataType::INT64, false, std::nullopt));
+    auto expanded = std::make_shared<Schema>(*source);
+    expanded->AddField(FieldMeta(
+        FieldName("added"), added, DataType::INT64, false, std::nullopt));
+    auto fs = GetDefaultArrowFileSystem();
+    auto old_path = UniqueManifestTestPath("deferred_old");
+    auto new_path = UniqueManifestTestPath("deferred_new");
+    StorageV2TempDirGuard old_guard(fs, old_path), new_guard(fs, new_path);
+    milvus::test::V3SegmentTestData old_data(
+        source, 1, 8, 1, TestLocalPath, old_path, "100");
+    milvus::test::V3SegmentTestData new_data(
+        expanded, 1, 8, 1, TestLocalPath, new_path, "100|101");
+    auto target = std::make_shared<Schema>(*expanded);
+    target->set_external_source("s3://bucket/snapshot");
+    target->set_external_spec(R"({"format":"milvus-table"})");
+    target->AddField(FieldMeta(
+        FieldName("__virtual_pk__"), pk, DataType::INT64, false, std::nullopt));
+    target->set_primary_field_id(pk);
+    target->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    target->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    auto segment = CreateSealedSegment(target, nullptr, 3198);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3198);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(8);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(old_data.ManifestPathJson());
+    segment->SetLoadInfo(info);
+    milvus::tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment->Load(trace, nullptr));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->HasFieldInLoadedManifest(added));
+    // A second native caller must not silently discard an index for the newly
+    // bound field while constructing its load-info cache from the old view.
+    auto indexed_segment = CreateSealedSegment(target, nullptr, 3199);
+    auto index_info = info;
+    index_info.set_segmentid(3199);
+    indexed_segment->SetLoadInfo(index_info);
+    ASSERT_NO_THROW(indexed_segment->Load(trace, nullptr));
+    auto* indexed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(indexed_segment.get());
+    ASSERT_NE(indexed, nullptr);
+    index_info.set_manifest_path(new_data.ManifestPathJson());
+    auto* missing_index = index_info.add_index_infos();
+    missing_index->set_fieldid(added.get());
+    missing_index->set_indexid(9001);
+    missing_index->set_buildid(9002);
+    missing_index->set_index_version(1);
+    missing_index->set_enable_index(true);
+    missing_index->add_index_file_paths(new_path + "/missing-index");
+    auto* type = missing_index->add_index_params();
+    type->set_key("index_type");
+    type->set_value("INVERTED");
+    auto* priority = missing_index->add_index_params();
+    priority->set_key(milvus::LOAD_PRIORITY);
+    priority->set_value("HIGH");
+    milvus::OpContext index_ctx;
+    EXPECT_THROW(indexed->Reopen(&index_ctx, index_info), SegcoreError);
+    EXPECT_FALSE(indexed->HasFieldInLoadedManifest(added));
+    info.set_manifest_path(new_data.ManifestPathJson());
+    milvus::OpContext ctx;
+    ASSERT_NO_THROW(sealed->Reopen(&ctx, info));
+    auto state = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(state->load_info->HasFieldInSchema(added));
+    ASSERT_TRUE(state->runtime->fields.count(added));
+    int64_t offsets[] = {0, 2, 7};
+    auto values = segment->bulk_subscript(nullptr, added, offsets, 3);
+    ASSERT_EQ(values->scalars().long_data().data_size(), 3);
+    EXPECT_EQ(values->scalars().long_data().data(1), 2);
 }

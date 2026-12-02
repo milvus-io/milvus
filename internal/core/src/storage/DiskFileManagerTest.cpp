@@ -9,6 +9,8 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "index/test_utils/IndexCacheTestUtils.h"
+
 #include <arrow/result.h>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
@@ -25,7 +27,8 @@
 #include <cstdint>
 #include <exception>
 #include <fstream>
-#include <future>
+#include <functional>
+#include <folly/futures/Future.h>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -82,7 +85,7 @@
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/PayloadReader.h"
-#include "storage/ThreadPool.h"
+#include "storage/ThreadPools.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "storage/artifact/FileSink.h"
@@ -155,21 +158,25 @@ struct PublishedConsumerIndex {
             index::LoaderRegistry::Instance().Lookup(type.family);
         AssertInfo(static_cast<bool>(loader), "storage consumer has no loader");
         if (packed) {
-            return loader.Load(
-                {index::IndexFiles{std::move(context),
-                                   Files(),
-                                   index::PackedIndexStorageConfig{}},
-                 std::move(options)});
+            return loader
+                .Load({index::IndexFiles{std::move(context),
+                                         Files(),
+                                         index::PackedIndexStorageConfig{}},
+                       std::move(options),
+                       milvus::index::test::TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
         }
-        return loader.Load(
-            {index::IndexFiles{
-                 std::move(context),
-                 Files(),
-                 index::LegacyIndexStorageConfig{
-                     type.family == index::families::kVectorDisk
-                         ? storage::V1SourceLayout::DiskFiles
-                         : storage::V1SourceLayout::MemoryEntries}},
-             std::move(options)});
+        return loader
+            .Load({index::IndexFiles{
+                       std::move(context),
+                       Files(),
+                       index::LegacyIndexStorageConfig{
+                           type.family == index::families::kVectorDisk
+                               ? storage::V1SourceLayout::DiskFiles
+                               : storage::V1SourceLayout::MemoryEntries}},
+                   std::move(options),
+                   milvus::index::test::TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
     }
 };
 
@@ -260,6 +267,7 @@ PublishDiskResident(const storage::FileManagerContext& context,
         adapted.value_type,
         context.indexMeta.dim,
         data->IsNullable(),
+        context.fieldDataMeta.field_schema.element_nullable(),
         data->get_num_rows(),
         adapted.family,
         adapted.params);
@@ -700,45 +708,56 @@ compute(int a) {
 }
 
 TEST_F(DiskAnnFileManagerTest, TestThreadPoolBase) {
-    auto thread_pool = std::make_shared<milvus::ThreadPool>(10, "test1");
-    std::cout << "current thread num" << thread_pool->GetThreadNum()
+    auto thread_pool = std::make_shared<folly::CPUThreadPoolExecutor>(
+        std::pair<size_t, size_t>{milvus::ComputeThreadPoolMaxThreads(10), 1},
+        std::make_shared<folly::NamedThreadFactory>("test1"));
+    thread_pool->setThreadDeathTimeout(std::chrono::seconds(2));
+    auto drain_pool = folly::makeGuard([&] { thread_pool->join(); });
+    std::cout << "current thread num" << thread_pool->numActiveThreads()
               << std::endl;
-    auto thread_num_1 = thread_pool->GetThreadNum();
+    auto thread_num_1 = thread_pool->numActiveThreads();
     EXPECT_GT(thread_num_1, 0);
 
-    auto fut = thread_pool->Submit(compute, 10);
-    auto res = fut.get();
+    auto fut = folly::via(thread_pool.get(), std::bind(compute, 10)).semi();
+    auto res = std::move(fut).get();
     EXPECT_EQ(res, 20);
 
-    std::vector<std::future<int>> futs;
+    std::vector<folly::SemiFuture<int>> futs;
     for (int i = 0; i < 10; ++i) {
-        futs.push_back(thread_pool->Submit(compute, i));
+        futs.push_back(
+            folly::via(thread_pool.get(), std::bind(compute, i)).semi());
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    std::cout << "current thread num" << thread_pool->GetThreadNum()
+    std::cout << "current thread num" << thread_pool->numActiveThreads()
               << std::endl;
 
     for (int i = 0; i < 10; ++i) {
-        std::cout << futs[i].get() << std::endl;
+        std::cout << std::move(futs[i]).get() << std::endl;
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5000));
-    std::cout << "current thread num" << thread_pool->GetThreadNum()
+    std::cout << "current thread num" << thread_pool->numActiveThreads()
               << std::endl;
-    auto thread_num_2 = thread_pool->GetThreadNum();
+    auto thread_num_2 = thread_pool->numActiveThreads();
     EXPECT_EQ(thread_num_2, thread_num_1);
 }
 
 TEST_F(DiskAnnFileManagerTest, TestThreadPool) {
-    auto thread_pool = std::make_shared<milvus::ThreadPool>(10, "test");
-    std::vector<std::future<int>> futures;
+    auto thread_pool = std::make_shared<folly::CPUThreadPoolExecutor>(
+        std::pair<size_t, size_t>{milvus::ComputeThreadPoolMaxThreads(10), 1},
+        std::make_shared<folly::NamedThreadFactory>("test"));
+    thread_pool->setThreadDeathTimeout(std::chrono::seconds(2));
+    auto drain_pool = folly::makeGuard([&] { thread_pool->join(); });
+    std::vector<folly::SemiFuture<int>> futures;
     auto start = chrono::system_clock::now();
     for (int i = 0; i < 10; i++) {
         futures.push_back(
-            thread_pool->Submit(test_worker, "test_id" + std::to_string(i)));
+            folly::via(thread_pool.get(),
+                       std::bind(test_worker, "test_id" + std::to_string(i)))
+                .semi());
     }
     for (auto& future : futures) {
-        EXPECT_EQ(future.get(), 1);
+        EXPECT_EQ(std::move(future).get(), 1);
     }
     auto end = chrono::system_clock::now();
     auto duration = chrono::duration_cast<chrono::microseconds>(end - start);
@@ -757,14 +776,22 @@ test_exception(string s) {
 
 TEST_F(DiskAnnFileManagerTest, TestThreadPoolException) {
     try {
-        auto thread_pool = std::make_shared<milvus::ThreadPool>(10, "test");
-        std::vector<std::future<int>> futures;
+        auto thread_pool = std::make_shared<folly::CPUThreadPoolExecutor>(
+            std::pair<size_t, size_t>{milvus::ComputeThreadPoolMaxThreads(10),
+                                      1},
+            std::make_shared<folly::NamedThreadFactory>("test"));
+        thread_pool->setThreadDeathTimeout(std::chrono::seconds(2));
+        auto drain_pool = folly::makeGuard([&] { thread_pool->join(); });
+        std::vector<folly::SemiFuture<int>> futures;
         for (int i = 0; i < 10; i++) {
-            futures.push_back(thread_pool->Submit(
-                test_exception, "test_id" + std::to_string(i)));
+            futures.push_back(
+                folly::via(
+                    thread_pool.get(),
+                    std::bind(test_exception, "test_id" + std::to_string(i)))
+                    .semi());
         }
         for (auto& future : futures) {
-            future.get();
+            std::move(future).get();
         }
     } catch (std::exception& e) {
         EXPECT_EQ(std::string(e.what()), "run time error");
@@ -1220,6 +1247,42 @@ TEST_F(DiskAnnFileManagerTest, CacheOptFieldToDiskOnlyOneCategory) {
         config[VEC_OPT_FIELDS] = opt_fields;
         auto res = file_manager->CacheOptFieldToDisk(config);
         ASSERT_TRUE(res.empty());
+    }
+}
+
+TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
+    const auto type = DataType::VECTOR_SPARSE_U32_F32;
+    FieldDataMeta field_meta = {1, 2, 3, 100};
+    IndexMeta index_meta = {3, 100, 1000, 1, "test", "sparse", type, 0};
+    DiskFileManagerImpl manager(
+        storage::FileManagerContext(field_meta, index_meta, cm_, fs_));
+    std::vector<std::string> paths;
+    for (const uint32_t batch_dim : {17U, 4097U, 33U, 9U}) {
+        knowhere::sparse::SparseRow<float> row(1);
+        row.set_at(0, batch_dim - 1, 1.0f);
+        auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
+        data->FillFieldData(&row, 1);
+        auto payload_reader = std::make_shared<storage::PayloadReader>(data);
+        storage::InsertData insert(payload_reader);
+        insert.SetFieldDataMeta(field_meta);
+        insert.SetTimestamps(0, 100);
+        auto bytes = insert.Serialize(storage::StorageType::Remote);
+        paths.push_back(TestLocalPath + "diskann/sparse_batches/" +
+                        std::to_string(paths.size()));
+        cm_->Write(paths.back(), bytes.data(), bytes.size());
+    }
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = paths;
+    const auto local_path =
+        manager.CacheRawDataToDisk<knowhere::sparse_u32_f32>(config);
+    auto local = LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    uint32_t header[2] = {};
+    local->Read(local_path, 0, header, sizeof(header));
+    EXPECT_EQ(header[0], paths.size());
+    EXPECT_EQ(header[1], 4097U);
+    local->Remove(local_path);
+    for (const auto& path : paths) {
+        cm_->Remove(path);
     }
 }
 
@@ -2199,6 +2262,9 @@ TEST_F(DiskAnnFileManagerTest, BuildAllValidEmptyEmbListDiskIndexFromBinlog) {
     config[milvus::index::DISK_ANN_BUILD_THREAD_NUM] = "1";
 
     auto adapted = DiskConsumerType(file_manager_context, num_rows, config);
+    // Only an embedding-list metric keeps the list layout; an element-level
+    // metric would see no element at all and skip the build.
+    adapted.params[index::METRIC_TYPE] = knowhere::metric::MAX_SIM_L2;
     indexbuilder::BuildRequest request;
     request.family = adapted.family;
     request.params = adapted.params;
@@ -2231,19 +2297,48 @@ TEST_F(DiskAnnFileManagerTest, BuildAllValidEmptyEmbListDiskIndexFromBinlog) {
 
     index::VectorSearchParams search_info;
     search_info.search_params_ = milvus::Config::object();
-    search_info.metric_type_ = knowhere::metric::L2;
+    search_info.metric_type_ = knowhere::metric::MAX_SIM_L2;
     search_info.topk_ = 2;
 
     SearchResult search_result;
-    vector.Search(query_dataset,
-                  search_info,
-                  milvus::BitsetView{},
-                  nullptr,
-                  search_result);
+    vector.Search(
+        query_dataset, search_info, milvus::BitsetView{}, search_result);
     EXPECT_EQ(search_result.total_nq_, num_rows);
     ASSERT_EQ(search_result.seg_offsets_.size(), num_rows * search_info.topk_);
     for (auto offset : search_result.seg_offsets_) {
         EXPECT_EQ(offset, INVALID_SEG_OFFSET);
+    }
+
+    // Before element-level metrics became ordinary vector input, an
+    // element-level (L2, IP, COSINE) build of these lists took the same
+    // embedding-list path and persisted the same empty-list offsets, which
+    // carry no metric. Such an index must load and answer element-level
+    // searches with no hits.
+    for (const auto* metric : {knowhere::metric::L2,
+                               knowhere::metric::IP,
+                               knowhere::metric::COSINE}) {
+        SCOPED_TRACE(metric);
+        auto legacy_reader = published.Open(file_manager_context,
+                                            {{index::METRIC_TYPE, metric}});
+        const auto& legacy =
+            dynamic_cast<const index::IVectorReader&>(*legacy_reader);
+        EXPECT_EQ(legacy_reader->Count(), 0);
+        EXPECT_EQ(legacy.Dim(), dim);
+        auto element_query = knowhere::GenDataSet(1, dim, vec_data.data());
+        index::VectorSearchParams element_search;
+        element_search.search_params_ = {{index::DISK_ANN_QUERY_LIST, 8}};
+        element_search.metric_type_ = metric;
+        element_search.topk_ = 2;
+        SearchResult element_result;
+        legacy.Search(element_query,
+                      element_search,
+                      milvus::BitsetView{},
+                      element_result);
+        EXPECT_EQ(element_result.total_nq_, 1);
+        ASSERT_EQ(element_result.seg_offsets_.size(), element_search.topk_);
+        for (auto offset : element_result.seg_offsets_) {
+            EXPECT_EQ(offset, INVALID_SEG_OFFSET);
+        }
     }
 
     auto files = published.Files();

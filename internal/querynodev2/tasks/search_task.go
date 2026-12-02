@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -52,6 +53,7 @@ type SearchTask struct {
 	ctx              context.Context
 	collection       *segments.Collection
 	segmentManager   *segments.Manager
+	selected         []segments.Segment // pinned by the QueryView caller until Wait returns
 	req              *querypb.SearchRequest
 	result           *internalpb.SearchResults
 	merged           bool
@@ -62,6 +64,7 @@ type SearchTask struct {
 	originTopks      []int64
 	originNqs        []int64
 	others           []*SearchTask
+	queueBudget      scheduler.QueueBudget
 	notifier         chan error
 	serverID         int64
 
@@ -156,8 +159,15 @@ func (t *SearchTask) PreExecute() error {
 	return nil
 }
 
+// NewSearchTaskOnSegments binds execution to the caller's pinned view.
+func NewSearchTaskOnSegments(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, serverID int64) *SearchTask {
+	t := NewSearchTask(ctx, collection, nil, req, serverID)
+	t.selected = selected
+	return t
+}
+
 func (t *SearchTask) Execute() error {
-	return t.execute(nil)
+	return t.execute(t.selected)
 }
 
 // TODO(#40451): move selected-segment search and reduction into the shared
@@ -170,7 +180,15 @@ func (t *SearchTask) ExecuteOnSegments(selected []segments.Segment) error {
 	return t.execute(selected)
 }
 
-func (t *SearchTask) execute(selected []segments.Segment) error {
+func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
+	totalTimer := taskSearchTotal.Begin()
+	var covered time.Duration
+	wallStart := time.Now()
+	defer func() {
+		taskSearchOther.Observe(time.Since(wallStart)-covered, stage.Outcome(retErr))
+		totalTimer.End(retErr)
+	}()
+
 	if t.scheduleSpan != nil {
 		t.scheduleSpan.End()
 	}
@@ -181,6 +199,15 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "SearchTask")
 
 	req := t.req
+	prepareTimer := taskSearchPrepare.Begin()
+	defer func() { prepareTimer.End(retErr) }()
+	prepareStart := time.Now()
+	var prepareFinished bool
+	defer func() {
+		if !prepareFinished {
+			covered += time.Since(prepareStart)
+		}
+	}()
 	err := t.combinePlaceHolderGroups()
 	if err != nil {
 		return err
@@ -206,11 +233,16 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 			return err
 		}
 	}
+	prepareTimer.End(nil)
+	covered += time.Since(prepareStart)
+	prepareFinished = true
 
 	var (
 		results          []*segments.SearchResult
 		searchedSegments []segments.Segment
 	)
+	searchStart := time.Now()
+	searchTimer := taskSegmentSearch.Begin()
 	if selected != nil {
 		searchedSegments = selected
 		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
@@ -233,6 +265,8 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 			req.GetSegmentIDs(),
 		)
 	}
+	searchTimer.End(err)
+	covered += time.Since(searchStart)
 	if selected == nil {
 		defer t.segmentManager.Segment.Unpin(searchedSegments)
 	}
@@ -322,8 +356,11 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 	// side effect of resetting tr.last and would steal part of the span if we
 	// measured the reduce metric off tr.
 	reduceTR := timerecord.NewTimeRecorder("reduce")
-
+	reduceTimer := taskReduceTotal.Begin()
+	reduceStageStart := time.Now()
+	defer func() { covered += time.Since(reduceStageStart); reduceTimer.End(retErr) }()
 	// Mutates results in place; must run before Arrow export.
+	exportPrepareTimer := taskPrepareExport.Begin()
 	allSearchCount, err := segcore.PrepareSearchResultsForExport(
 		t.ctx,
 		searchReq.Plan(),
@@ -332,6 +369,7 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 		t.originNqs,
 		t.originTopks,
 	)
+	exportPrepareTimer.End(err)
 	if err != nil {
 		mlog.Warn(t.ctx, "failed to prepare search results for export", mlog.Err(err))
 		return err
@@ -342,19 +380,26 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 	if preparedChains.l0 != nil {
 		l0InputPlan = preparedChains.l0.inputPlan
 	}
+	arrowExportStart := time.Now()
 	segDFs, err := t.exportSearchResultsAsArrow(results, searchReq.Plan(), l0InputPlan)
+	taskArrowExport.Observe(time.Since(arrowExportStart), stage.Outcome(err))
 	if err != nil {
 		return err
 	}
-	defer func() {
+	releaseSegmentFrames := func() {
 		for _, df := range segDFs {
 			if df != nil {
 				df.Release()
 			}
 		}
-	}()
+		segDFs = nil
+	}
+	defer releaseSegmentFrames()
 
-	if err := t.applyL0Rerank(segDFs, preparedChains.l0, searchedSegments, searchReq); err != nil {
+	rerankTimer := taskL0Rerank.Begin()
+	err = t.applyL0Rerank(segDFs, preparedChains.l0, searchedSegments, searchReq)
+	rerankTimer.End(err)
+	if err != nil {
 		return err
 	}
 
@@ -375,6 +420,9 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 			if err != nil {
 				return err
 			}
+			if i == len(layout.Ranges)-1 {
+				releaseSegmentFrames()
+			}
 			if err := t.processReducedSlice(
 				i,
 				reduced,
@@ -394,6 +442,7 @@ func (t *SearchTask) execute(selected []segments.Segment) error {
 		if err != nil {
 			return err
 		}
+		releaseSegmentFrames()
 		defer func() {
 			if reduced != nil && reduced.DF != nil {
 				reduced.DF.Release()
@@ -481,7 +530,16 @@ func (t *SearchTask) Merge(other *SearchTask) bool {
 	return true
 }
 
+// CanMerge reports whether the search can participate in scheduler batching.
+func (t *SearchTask) CanMerge() bool {
+	return t.selected == nil
+}
+
 func (t *SearchTask) canMerge(other *SearchTask) bool {
+	// Even equal segment IDs may refer to handles from different view versions.
+	if t.selected != nil || other.selected != nil {
+		return false
+	}
 	var (
 		nq        = t.nq
 		topk      = t.topk
@@ -552,6 +610,15 @@ func (t *SearchTask) resetGroup() {
 	t.nq = t.originNqs[0]
 }
 
+func (t *SearchTask) SetQueueBudget(budget scheduler.QueueBudget) { t.queueBudget = budget }
+
+func (t *SearchTask) QueueBudget() scheduler.QueueBudget { return t.queueBudget }
+
+// PruneQueued preserves each member's own expiry and completion error.
+func (t *SearchTask) PruneQueued(now time.Time) (scheduler.Task, int, error) {
+	return t.pruneMembers(func(m *SearchTask) error { return m.queueBudget.ExpiryError(m.ctx, now) })
+}
+
 // PruneCanceled implements scheduler.PrunableTask. It must run before
 // Execute, while every member still holds its own placeholder group.
 //
@@ -560,11 +627,15 @@ func (t *SearchTask) resetGroup() {
 // first of them as the new owner, so that canceling the owner does not end
 // the requests merged behind it.
 func (t *SearchTask) PruneCanceled() (scheduler.Task, int, error) {
+	return t.pruneMembers(func(m *SearchTask) error { return cancellationOf(m.ctx) })
+}
+
+func (t *SearchTask) pruneMembers(expiryError func(*SearchTask) error) (scheduler.Task, int, error) {
 	members := t.members()
 	alive := make([]*SearchTask, 0, len(members))
 	var cause error
 	for _, m := range members {
-		if err := cancellationOf(m.ctx); err != nil {
+		if err := expiryError(m); err != nil {
 			m.finishPruned(err)
 			if cause == nil {
 				cause = err
@@ -577,7 +648,7 @@ func (t *SearchTask) PruneCanceled() (scheduler.Task, int, error) {
 	if dropped == 0 {
 		return t, 0, nil
 	}
-	if cancellationOf(t.ctx) != nil {
+	if len(alive) == 0 || alive[0] != t {
 		// The old owner is finished; drop its references to the survivors.
 		t.resetGroup()
 	}
@@ -786,3 +857,15 @@ func (t *SearchTask) combinePlaceHolderGroups() error {
 	t.placeholderGroup, _ = proto.Marshal(ret)
 	return nil
 }
+
+var (
+	taskSearchTotal   = stage.New("queryNode", "search_task", "total")
+	taskSearchPrepare = stage.New("queryNode", "search_task", "prepare_request")
+	taskSegmentSearch = stage.New("queryNode", "search_task", "segment_search")
+	taskReduceTotal   = stage.New("queryNode", "search_task", "reduce_total")
+	taskPrepareExport = stage.New("queryNode", "search_task", "prepare_export")
+	taskArrowExport   = stage.New("queryNode", "search_task", "arrow_export")
+	taskL0Rerank      = stage.New("queryNode", "search_task", "l0_rerank")
+)
+
+var taskSearchOther = stage.New("queryNode", "search_task", "unattributed")

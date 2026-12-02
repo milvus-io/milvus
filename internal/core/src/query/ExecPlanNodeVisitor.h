@@ -159,6 +159,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         return filter_only_;
     }
 
+    void
+    SetRetrieveCandidateBudget(int64_t max_bytes) {
+        retrieve_candidate_budget_ = max_bytes;
+    }
+
     ExecPlanNodeVisitor&
     SetEnableExprCache(bool enable) {
         enable_expr_cache_ = enable;
@@ -197,6 +202,7 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
 
     bool expr_use_pk_index_ = false;
     bool filter_only_ = false;
+    std::optional<int64_t> retrieve_candidate_budget_;
     bool enable_expr_cache_ = false;
     SchemaPtr read_schema_;
     milvus::tracer::SpanPtr trace_span_ = nullptr;
@@ -275,7 +281,7 @@ ExecuteQueryExpr(std::shared_ptr<milvus::plan::PlanNode> plannode,
                  uint64_t active_count,
                  uint64_t timestamp) {
     return ExecuteQueryExprImpl(
-        std::move(plannode), segment, active_count, timestamp, 0, false);
+        std::move(plannode), segment, active_count, timestamp, 0, true);
 }
 
 // for test use only - with explicit entity_ttl_physical_time_us
@@ -290,7 +296,7 @@ ExecuteQueryExpr(std::shared_ptr<milvus::plan::PlanNode> plannode,
                                 active_count,
                                 timestamp,
                                 entity_ttl_physical_time_us,
-                                false);
+                                true);
 }
 
 // for test use only - pin the sealed read snapshot once per request

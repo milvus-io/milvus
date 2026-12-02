@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
@@ -42,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -52,10 +55,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type DataNodeServicesSuite struct {
@@ -239,7 +244,7 @@ func (s *DataNodeServicesSuite) TestGetCompactionState() {
 			PlanID: 1,
 			State:  datapb.CompactionTaskState_completed,
 		}, nil)
-		s.node.compactionExecutor.Enqueue(mockC)
+		s.node.compactionExecutor.Enqueue(mockC, taskcommon.Resource{})
 
 		mockC2 := compactor.NewMockCompactor(s.T())
 		mockC2.EXPECT().GetCompactionType().Return(datapb.CompactionType_MixCompaction)
@@ -252,7 +257,7 @@ func (s *DataNodeServicesSuite) TestGetCompactionState() {
 			PlanID: 2,
 			State:  datapb.CompactionTaskState_failed,
 		}, nil)
-		s.node.compactionExecutor.Enqueue(mockC2)
+		s.node.compactionExecutor.Enqueue(mockC2, taskcommon.Resource{})
 
 		s.Eventually(func() bool {
 			stat, err := s.node.GetCompactionState(s.ctx, nil)
@@ -509,26 +514,36 @@ func (s *DataNodeServicesSuite) TestResendSegmentStats() {
 	s.Assert().True(merr.Ok(resp.GetStatus()), "empty call, status shall be OK")
 }
 
-// QuerySlot capability advertisement does not require node registration or etcd.
-func TestQuerySlotSegmentRootedIndexCapability(t *testing.T) {
+func TestQuerySlotIncludesQueueBudget(t *testing.T) {
+	paramtable.Init()
+	slots := mockey.Mock(index.CalculateNodeSlots).Return(int64(128)).Build()
+	defer slots.UnPatch()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	node := NewDataNode(ctx)
 	defer node.cancel()
 	node.importScheduler = importv2.NewScheduler(importv2.NewTaskManager())
-	node.importV3Scheduler = importv3.NewScheduler(ctx, func() int64 { return 1 }, importv3.NewMetrics(1))
+	node.importV3Scheduler = importv3.NewScheduler(ctx, nodeTaskCapacity, importv3.NewMetrics(1))
 	defer node.importV3Scheduler.Close()
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
-	resp, err := node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.True(t, resp.GetSegmentRootedIndexes())
-
-	node.UpdateStateCode(commonpb.StateCode_Abnormal)
-	resp, err = node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
-	require.NoError(t, err)
-	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
-	require.False(t, resp.GetSegmentRootedIndexes())
+	for id := int64(1); id <= 3; id++ {
+		task := index.NewIndexBuildTask(ctx, cancel, &workerpb.CreateJobRequest{
+			ClusterID: "queue-budget", BuildID: id, TaskSlot: 64,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+		}, nil, node.taskManager, nil, nil, taskcommon.Resource{})
+		require.NoError(t, node.taskScheduler.TaskQueue.Enqueue(task))
+		resp, err := node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		if id == 3 {
+			require.Zero(t, resp.GetAvailableSlots())
+		} else {
+			require.EqualValues(t, 64, resp.GetAvailableSlots())
+		}
+		if id == 1 {
+			require.Same(t, task, node.taskScheduler.TaskQueue.PopUnissuedTask(true))
+		}
+	}
 }
 
 func (s *DataNodeServicesSuite) TestQuerySlot() {
@@ -545,13 +560,179 @@ func (s *DataNodeServicesSuite) TestQuerySlot() {
 
 	s.Run("normal case", func() {
 		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(16).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(64) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.DataNodeRole).Build()
+		defer roleMock.UnPatch()
+
 		ctx := context.Background()
 		resp, err := s.node.QuerySlot(ctx, nil)
 		s.NoError(err)
 		s.True(merr.Ok(resp.GetStatus()))
 		s.True(resp.GetCopySegmentSharedIndexes())
-		s.True(resp.GetSegmentRootedIndexes())
 		s.NoError(merr.Error(resp.GetStatus()))
+		s.Equal(int64(16), resp.GetTotalCpu())
+		s.Equal(int64(64)<<30, resp.GetTotalMemory())
+		// Nothing is booked on a fresh node, so everything is available.
+		s.Equal(resp.GetTotalCpu(), resp.GetAvailableCpu())
+		s.Equal(resp.GetTotalMemory(), resp.GetAvailableMemory())
+		s.True(resp.GetIdle())
+	})
+
+	s.Run("CPU overcommit is reported while memory remains available", func() {
+		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(16).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(64) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.DataNodeRole).Build()
+		defer roleMock.UnPatch()
+
+		// A detached executor: nothing consumes its task channel, so the
+		// booking stays put for the duration of the assertion.
+		s.node.compactionExecutor = compactor.NewExecutor()
+		mockC := compactor.NewMockCompactor(s.T())
+		mockC.EXPECT().GetPlanID().Return(int64(9527))
+		mockC.EXPECT().GetSlotUsage().Return(int64(8))
+		succeed, err := s.node.compactionExecutor.Enqueue(mockC, taskcommon.Resource{CPU: 20, Memory: 8 << 30})
+		s.True(succeed)
+		s.NoError(err)
+
+		resp, err := s.node.QuerySlot(context.Background(), nil)
+		s.Equal(1, memMock.Times())
+		s.NoError(err)
+		s.True(merr.Ok(resp.GetStatus()))
+		s.Equal(int64(16), resp.GetTotalCpu())
+		s.Equal(int64(-4), resp.GetAvailableCpu())
+		s.Equal(int64(64)<<30, resp.GetTotalMemory())
+		s.Equal(int64(56)<<30, resp.GetAvailableMemory())
+	})
+
+	s.Run("a running refresh task is subtracted", func() {
+		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(16).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(64) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.DataNodeRole).Build()
+		defer roleMock.UnPatch()
+
+		if s.node.externalCollectionManager != nil {
+			s.node.externalCollectionManager.Close()
+		}
+		s.node.externalCollectionManager = external.NewExternalCollectionManager(s.ctx, 1)
+		defer s.node.externalCollectionManager.Close()
+		unblock := make(chan struct{})
+		started := make(chan struct{})
+		err := s.node.externalCollectionManager.SubmitTask("cluster",
+			&datapb.RefreshExternalCollectionTaskRequest{TaskID: 300, CollectionID: 100},
+			taskcommon.Resource{CPU: 1, Memory: 1 << 30},
+			func(context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
+				close(started)
+				<-unblock
+				return &datapb.RefreshExternalCollectionTaskResponse{}, nil
+			})
+		s.NoError(err)
+		// Hold execution open while querying its booking.
+		<-started
+
+		resp, err := s.node.QuerySlot(context.Background(), nil)
+		s.NoError(err)
+		s.True(merr.Ok(resp.GetStatus()))
+		s.Equal(int64(15), resp.GetAvailableCpu())
+		s.Equal(int64(63)<<30, resp.GetAvailableMemory())
+
+		close(unblock)
+		s.Eventually(func() bool {
+			resp, err := s.node.QuerySlot(context.Background(), nil)
+			return err == nil && resp.GetAvailableMemory() == int64(64)<<30
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	s.Run("only task bookings consume the worker memory budget", func() {
+		s.SetupTest()
+		node, t := s.node, s.T()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(16) << 30).Build()
+		defer memMock.UnPatch()
+		usedMock := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(9) << 30).Build()
+		defer usedMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.DataNodeRole).Build()
+		defer roleMock.UnPatch()
+
+		node.compactionExecutor = compactor.NewExecutor()
+		for i, wantGiB := range []int64{16, 10, 4, 0} {
+			if i > 0 {
+				task := compactor.NewMockCompactor(t)
+				task.EXPECT().GetPlanID().Return(int64(i))
+				task.EXPECT().GetSlotUsage().Return(int64(1))
+				ok, err := node.compactionExecutor.Enqueue(task, taskcommon.Resource{CPU: 1, Memory: 6 << 30})
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			resp, err := node.QuerySlot(context.Background(), nil)
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Equal(t, wantGiB<<30, resp.GetAvailableMemory())
+			require.Equal(t, i == 0, resp.GetIdle())
+		}
+	})
+
+	s.Run("standalone discounts the totals", func() {
+		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(16).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(64) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.StandaloneRole).Build()
+		defer roleMock.UnPatch()
+
+		resp, err := s.node.QuerySlot(context.Background(), nil)
+		s.NoError(err)
+		s.True(merr.Ok(resp.GetStatus()))
+		s.Equal(int64(4), resp.GetTotalCpu())
+		s.Equal(int64(16)<<30, resp.GetTotalMemory())
+		s.True(resp.GetIdle())
+	})
+
+	s.Run("standalone floors cpu at one core", func() {
+		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(8) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.StandaloneRole).Build()
+		defer roleMock.UnPatch()
+
+		resp, err := s.node.QuerySlot(context.Background(), nil)
+		s.NoError(err)
+		s.True(merr.Ok(resp.GetStatus()))
+		// 2 * 0.25 rounds down to 0; the floor keeps a whole core offered.
+		s.Equal(int64(1), resp.GetTotalCpu())
+		s.Equal(int64(2)<<30, resp.GetTotalMemory())
+	})
+
+	s.Run("a zero standalone factor retains positive capacity", func() {
+		s.SetupTest()
+		cpuMock := mockey.Mock(hardware.GetCPUNum).Return(16).Build()
+		defer cpuMock.UnPatch()
+		memMock := mockey.Mock(hardware.GetMemoryCount).Return(uint64(64) << 30).Build()
+		defer memMock.UnPatch()
+		roleMock := mockey.Mock(paramtable.GetRole).Return(typeutil.StandaloneRole).Build()
+		defer roleMock.UnPatch()
+
+		key := paramtable.Get().DataNodeCfg.StandaloneSlotRatio.Key
+		paramtable.Get().Save(key, "0")
+		defer paramtable.Get().Reset(key)
+
+		resp, err := s.node.QuerySlot(context.Background(), nil)
+		s.NoError(err)
+		s.True(merr.Ok(resp.GetStatus()))
+		// A reporting worker retains a positive capacity in both dimensions.
+		s.Equal(int64(1), resp.GetTotalMemory())
+		s.Equal(int64(1), resp.GetTotalCpu())
+		s.True(resp.GetIdle())
 	})
 }
 
@@ -578,6 +759,90 @@ func (s *DataNodeServicesSuite) TestDropCompactionPlan() {
 		s.NoError(err)
 		s.True(merr.Ok(status))
 	})
+}
+
+type importContextReceiver struct {
+	hook.Cipher
+	calls []map[string]string
+}
+
+func (c *importContextReceiver) Init(config map[string]string) error {
+	c.calls = append(c.calls, config)
+	return nil
+}
+
+func TestOrdinaryFileImportUsesCollectionKey(t *testing.T) {
+	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
+	entries := []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:bGl2ZQ=="}}
+	cipher := &importContextReceiver{}
+	t.Cleanup(hookutil.SetTestCipher(cipher))
+	for _, options := range [][]*commonpb.KeyValuePair{nil, {{Key: "backup", Value: "true"}}} {
+		keys, err := prepareImportCipher(options, properties, entries, 23)
+		require.NoError(t, err)
+		require.Nil(t, keys.Source)
+		require.Equal(t, "bGl2ZQ==", keys.Target.GetEncryptionKey())
+		require.Equal(t, map[string]string{hookutil.CipherConfigCreateEZ: "17", hookutil.CipherConfigUnsafeEZK: "bGl2ZQ=="}, cipher.calls[len(cipher.calls)-1])
+	}
+}
+
+func (s *DataNodeServicesSuite) TestImportRejectsIncompleteCipherContext() {
+	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
+	options := []*commonpb.KeyValuePair{{Key: "ezk", Value: "eyJlel9pZCI6MTd9"}}
+	entries := []*commonpb.KeyValuePair{{Key: "cipher.ezk", Value: "17:b2xk"}}
+	for kind, req := range map[string]proto.Message{
+		taskcommon.PreImport:   &datapb.PreImportRequest{TaskID: 73, Options: options, Schema: &schemapb.CollectionSchema{Properties: properties}, PluginContext: entries},
+		taskcommon.PreImportV3: &datapb.PreImportRequest{TaskID: 73, Options: options, Schema: &schemapb.CollectionSchema{Properties: properties}, PluginContext: entries},
+		taskcommon.Import:      &datapb.ImportRequest{TaskID: 73, Options: options, Schema: &schemapb.CollectionSchema{Properties: properties}, PluginContext: entries},
+	} {
+		s.Run(kind, func() {
+			payload, err := proto.Marshal(req)
+			s.Require().NoError(err)
+			status, err := s.node.CreateTask(s.ctx, &workerpb.CreateTaskRequest{
+				Properties: map[string]string{taskcommon.ClusterIDKey: "cluster-0", taskcommon.TypeKey: kind},
+				Payload:    payload,
+			})
+			s.Require().NoError(err)
+			s.Contains(status.GetReason(), "missing a target keyset")
+			s.Equal(merr.Code(merr.ErrImportSysFailed), status.GetCode())
+			s.Nil(s.node.importTaskMgr.Get(73))
+		})
+	}
+}
+
+func (s *DataNodeServicesSuite) TestImportRegistersTargetOnly() {
+	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
+	options := []*commonpb.KeyValuePair{{Key: "ezk", Value: "eyJlel9pZCI6MTd9"}}
+	entries := []*commonpb.KeyValuePair{
+		{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:c291cmNl"},
+		{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:dGFyZ2V0"},
+	}
+	for kind, req := range map[string]proto.Message{
+		taskcommon.PreImport: &datapb.PreImportRequest{
+			TaskID: 74, Options: options, Schema: &schemapb.CollectionSchema{Properties: properties},
+			PluginContext: entries, StorageConfig: compaction.CreateStorageConfig(),
+		},
+		taskcommon.Import: &datapb.ImportRequest{
+			TaskID: 75, Options: options, Schema: &schemapb.CollectionSchema{Properties: properties},
+			PluginContext: entries, StorageConfig: compaction.CreateStorageConfig(),
+		},
+	} {
+		s.Run(kind, func() {
+			cipher := &importContextReceiver{}
+			s.T().Cleanup(hookutil.SetTestCipher(cipher))
+
+			payload, err := proto.Marshal(req)
+			s.Require().NoError(err)
+			status, err := s.node.CreateTask(s.ctx, &workerpb.CreateTaskRequest{
+				Properties: map[string]string{taskcommon.ClusterIDKey: "cluster-0", taskcommon.TypeKey: kind},
+				Payload:    payload,
+			})
+			s.Require().NoError(err)
+			s.True(merr.Ok(status), status.GetReason())
+			s.Equal([]map[string]string{
+				{hookutil.CipherConfigCreateEZ: "17", hookutil.CipherConfigUnsafeEZK: "dGFyZ2V0"},
+			}, cipher.calls)
+		})
+	}
 }
 
 func (s *DataNodeServicesSuite) TestCreateTask() {
@@ -717,6 +982,79 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 	})
 }
 
+// TestCreateTaskBooksResourceFromProperties is the end-to-end proof that the
+// estimate DataCoord put in the CreateTask properties reaches the ledger the
+// worker reports back in QuerySlot -- the request payload carries no such
+// fields.
+func (s *DataNodeServicesSuite) TestCreateTaskBooksResourceFromProperties() {
+	// A scheduler that was never started has no consumer goroutine, so what
+	// CreateTask books stays on the ledger for the assertion. Each case gets a
+	// fresh one: the queue admits a single task beyond its slot budget only
+	// while it is empty, so cases must not see each other's queued tasks.
+	storageConfig := &indexpb.StorageConfig{StorageType: "local", RootPath: s.T().TempDir()}
+	original := s.node.taskScheduler
+	defer func() { s.node.taskScheduler = original }()
+	freshScheduler := func() { s.node.taskScheduler = index.NewTaskScheduler(s.ctx, nodeTaskCapacity) }
+
+	createIndexTask := func(buildID int64, extra map[string]string) *commonpb.Status {
+		properties := map[string]string{
+			taskcommon.ClusterIDKey: "cluster-0",
+			taskcommon.TypeKey:      taskcommon.Index,
+			taskcommon.TaskIDKey:    strconv.FormatInt(buildID, 10),
+		}
+		for k, v := range extra {
+			properties[k] = v
+		}
+		payload, err := proto.Marshal(&workerpb.CreateJobRequest{
+			BuildID:       buildID,
+			StorageConfig: storageConfig,
+		})
+		s.NoError(err)
+		status, err := s.node.CreateTask(s.ctx, &workerpb.CreateTaskRequest{
+			Properties: properties,
+			Payload:    payload,
+		})
+		s.NoError(err)
+		return status
+	}
+
+	s.Run("properties carry the estimate", func() {
+		freshScheduler()
+		before := s.node.taskScheduler.TaskQueue.GetUsingResource()
+		status := createIndexTask(9001, map[string]string{
+			taskcommon.CPUKey:    "2",
+			taskcommon.MemoryKey: strconv.FormatInt(1<<30, 10),
+		})
+		s.NoError(merr.CheckRPCCall(status, nil))
+		s.Equal(before.Add(taskcommon.Resource{CPU: 2, Memory: 1 << 30}),
+			s.node.taskScheduler.TaskQueue.GetUsingResource())
+	})
+
+	s.Run("legacy CreateTask books its slot share at ingress", func() {
+		freshScheduler()
+		status := createIndexTask(9002, map[string]string{taskcommon.SlotKey: "1"})
+		s.NoError(merr.CheckRPCCall(status, nil))
+		s.Positive(s.node.taskScheduler.TaskQueue.GetUsingResource().Memory)
+	})
+
+	for _, cpu := range []string{"not-a-number", "-1"} {
+		s.Run("invalid resource cpu="+cpu, func() {
+			freshScheduler()
+			before := s.node.taskScheduler.TaskQueue.GetUsingResource()
+			status := createIndexTask(9003, map[string]string{
+				taskcommon.CPUKey:    cpu,
+				taskcommon.MemoryKey: "1024",
+			})
+			err := merr.CheckRPCCall(status, nil)
+			s.Error(err)
+			// A coordinator/worker protocol error, never blamed on user input.
+			s.ErrorIs(err, merr.ErrServiceInternal)
+			// Nothing was booked for a task that never started.
+			s.Equal(before, s.node.taskScheduler.TaskQueue.GetUsingResource())
+		})
+	}
+}
+
 func (s *DataNodeServicesSuite) TestQueryTask() {
 	s.Run("query pre-import task", func() {
 		req := &workerpb.QueryTaskRequest{
@@ -796,9 +1134,10 @@ func (s *DataNodeServicesSuite) TestQueryTask() {
 	})
 
 	s.Run("query index task with cost", func() {
-		s.node.taskManager.LoadOrStoreIndexTask("cluster-0", 101, &index.IndexTaskInfo{State: commonpb.IndexState_InProgress})
-		s.node.taskManager.StoreIndexTaskExecutionStart("cluster-0", 101, 100, 3)
-		s.node.taskManager.StoreIndexTaskExecutionEndWithState("cluster-0", 101, 180, 80, commonpb.IndexState_Finished, "")
+		attempt := &index.IndexTaskInfo{State: commonpb.IndexState_InProgress}
+		s.node.taskManager.LoadOrStoreIndexTask("cluster-0", 101, attempt)
+		s.node.taskManager.StoreIndexTaskExecutionStart("cluster-0", 101, attempt, 100, 3)
+		s.node.taskManager.StoreIndexTaskExecutionEndWithState("cluster-0", 101, attempt, 180, 80, commonpb.IndexState_Finished, "")
 
 		req := &workerpb.QueryTaskRequest{
 			Properties: map[string]string{
@@ -926,7 +1265,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 		s.node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		defer s.node.UpdateStateCode(commonpb.StateCode_Healthy)
 
-		status, err := s.node.copySegment(s.ctx, &datapb.CopySegmentRequest{}, false)
+		status, err := s.node.copySegment(s.ctx, &datapb.CopySegmentRequest{}, false, taskcommon.Resource{})
 		s.NoError(err)
 		s.Error(merr.CheckRPCCall(status, nil))
 	})
@@ -953,7 +1292,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 			},
 		}
 
-		status, err := s.node.copySegment(s.ctx, req, false)
+		status, err := s.node.copySegment(s.ctx, req, false, taskcommon.Resource{})
 		s.NoError(merr.CheckRPCCall(status, err))
 	})
 
@@ -982,7 +1321,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 			},
 		}
 
-		status, err := s.node.copySegment(s.ctx, req, false)
+		status, err := s.node.copySegment(s.ctx, req, false, taskcommon.Resource{})
 		s.NoError(err)
 		s.Equal(commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
 	})
@@ -1010,7 +1349,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 				{SourceRootPath: "s3://foreign-bucket/foreign-root"},
 			},
 		}
-		status, err := s.node.copySegment(s.ctx, req, true)
+		status, err := s.node.copySegment(s.ctx, req, true, taskcommon.Resource{})
 		s.NoError(err)
 		s.Equal(merr.Code(merr.ErrServiceInternal), status.GetCode())
 	})
@@ -1104,6 +1443,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesForeignSo
 			gotCopier storage.CrossBucketCopier,
 			sourceBucket string,
 			targetBucket string,
+			_ taskcommon.Resource,
 		) importv2.Task {
 			newTaskCalled = true
 			s.True(proto.Equal(req, gotReq))
@@ -1214,6 +1554,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesSameBucke
 			gotCopier storage.CrossBucketCopier,
 			sourceBucket string,
 			targetBucket string,
+			_ taskcommon.Resource,
 		) importv2.Task {
 			s.True(proto.Equal(req, gotReq))
 			s.Same(sourceCM, gotSourceCM)
@@ -1308,6 +1649,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotUsesRawCredential
 			gotCopier storage.CrossBucketCopier,
 			sourceBucket string,
 			targetBucket string,
+			_ taskcommon.Resource,
 		) importv2.Task {
 			sourceStorageConfig = gotSourceStorageConfig
 			s.Same(req, gotReq)
@@ -1321,7 +1663,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotUsesRawCredential
 		}).Build()
 	defer mNewTask.UnPatch()
 
-	status, err := s.node.copySegment(s.ctx, req, true)
+	status, err := s.node.copySegment(s.ctx, req, true, taskcommon.Resource{})
 	s.NoError(merr.CheckRPCCall(status, err))
 	s.Len(factoryConfigs, 1)
 	s.Same(targetStorageConfig, factoryConfigs[0])
@@ -1361,7 +1703,7 @@ func (s *DataNodeServicesSuite) TestQueryCopySegment() {
 		},
 	}
 
-	status, err := s.node.copySegment(s.ctx, createReq, false)
+	status, err := s.node.copySegment(s.ctx, createReq, false, taskcommon.Resource{})
 	s.NoError(merr.CheckRPCCall(status, err))
 
 	s.Run("query existing task", func() {
@@ -1409,7 +1751,7 @@ func (s *DataNodeServicesSuite) TestDropCopySegment() {
 		},
 	}
 
-	status, err := s.node.copySegment(s.ctx, createReq, false)
+	status, err := s.node.copySegment(s.ctx, createReq, false, taskcommon.Resource{})
 	s.NoError(merr.CheckRPCCall(status, err))
 
 	s.Run("drop existing task", func() {
@@ -1470,7 +1812,7 @@ func (s *DataNodeServicesSuite) TestDropCopySegment_CleanupLogic() {
 			}},
 		}
 
-		status, err := s.node.copySegment(s.ctx, createReq, false)
+		status, err := s.node.copySegment(s.ctx, createReq, false, taskcommon.Resource{})
 		s.NoError(merr.CheckRPCCall(status, err))
 
 		// Verify task exists
@@ -1629,7 +1971,7 @@ func (s *DataNodeServicesSuite) TestCreateRefreshExternalCollectionTaskReturnsUp
 		Return([]*datapb.SegmentInfo{patched}).Build()
 	defer mockUpdated.UnPatch()
 
-	status, err := s.node.createRefreshExternalCollectionTask(s.ctx, req)
+	status, err := s.node.createRefreshExternalCollectionTask(s.ctx, req, taskcommon.Resource{})
 	s.NoError(err)
 	s.True(merr.Ok(status))
 	select {
@@ -1929,7 +2271,7 @@ func TestChunkManagerFailureDoesNotLogStorageAccessKey(t *testing.T) {
 		{
 			name: "copy segment",
 			call: func() (*commonpb.Status, error) {
-				return node.copySegment(ctx, &datapb.CopySegmentRequest{TaskID: 6, StorageConfig: storageConfig}, false)
+				return node.copySegment(ctx, &datapb.CopySegmentRequest{TaskID: 6, StorageConfig: storageConfig}, false, taskcommon.Resource{})
 			},
 		},
 	}

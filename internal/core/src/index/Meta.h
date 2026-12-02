@@ -51,6 +51,9 @@ constexpr const char* BITMAP_INDEX_VALID_BITSET = "valid_bitset";
 constexpr const char* INDEX_TYPE = "index_type";
 constexpr const char* METRIC_TYPE = "metric_type";
 constexpr const char* EMB_LIST = "embedding_list";
+// Vector load parameter: the VECTOR_ARRAY field is element-nullable, so a
+// persisted validity bitmap is in the logical element domain.
+constexpr const char* ELEMENT_NULLABLE = "element_nullable";
 constexpr const char* FILE_NAMES = "file_names";
 constexpr const char* HAS_NULL = "has_null";
 constexpr const char* INDEX_NULL_OFFSET = "index_null_offset";
@@ -106,6 +109,7 @@ constexpr const char* WARMUP = "warmup";
 constexpr const char* INDEX_FILES = "index_files";
 constexpr const char* INDEX_SIZE = "index_size";
 constexpr const char* ENABLE_OFFSET_CACHE = "indexoffsetcache.enabled";
+constexpr const char* LEGACY_ROW_DOMAIN_KEY = "legacy_row_domain";
 
 // VecIndex file metas
 constexpr const char* DISK_ANN_PREFIX_PATH = "index_prefix";

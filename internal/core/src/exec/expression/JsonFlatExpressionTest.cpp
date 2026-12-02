@@ -73,7 +73,7 @@ class JsonFlatExpressionTest : public ::testing::Test {
                                  DataType::JSON,
                                  std::move(opened),
                                  DataType::NONE,
-                                 &observed_index_pin_ctx_);
+                                 &observed_reader_ctx_);
     }
 
     void
@@ -86,7 +86,7 @@ class JsonFlatExpressionTest : public ::testing::Test {
     std::vector<std::string> json_data_;
     expr_index::RawFieldFiles raw_files_;
     segcore::SegmentSealedUPtr segment_;
-    OpContext* observed_index_pin_ctx_{nullptr};
+    OpContext* observed_reader_ctx_{nullptr};
 };
 
 class JsonFlatContainsExpressionTest : public ::testing::Test {
@@ -434,7 +434,7 @@ TEST_F(JsonFlatExpressionTest, JSONArrayEqualityFallsBackToRawData) {
 
     EXPECT_EQ(final.count(), 1);
     EXPECT_TRUE(final[6]);
-    EXPECT_EQ(observed_index_pin_ctx_, nullptr);
+    EXPECT_EQ(observed_reader_ctx_, nullptr);
 }
 
 TEST_F(JsonFlatExpressionTest,
@@ -535,6 +535,8 @@ TEST_F(JsonFlatExpressionTest, ReusesValidityAcrossLiteralsAndOperators) {
                     "path=/a:family={}",
                     json_fid_.get(),
                     static_cast<unsigned int>(DataType::DOUBLE))};
+    artifact_key.generation =
+        segment_->CaptureReadSnapshot()->GetExprCacheGeneration();
     exec::ExprResCacheManager::Value artifact;
     artifact.active_count = json_data_.size();
     ASSERT_TRUE(cache.Get(artifact_key, artifact));
@@ -562,7 +564,9 @@ TEST_F(JsonFlatExpressionTest, ReusesValidityAcrossLiteralsAndOperators) {
               1);
     EXPECT_EQ(cache.GetEntryCount(), 8);
 
-    EXPECT_EQ(cache.EraseSegment(segment_->get_segment_id()), 8);
+    auto retired = cache.RetireGeneration(segment_->get_segment_id(),
+                                          artifact_key.generation);
+    EXPECT_EQ(retired.memory.count, 8);
     EXPECT_EQ(cache.GetEntryCount(), 0);
 }
 
@@ -815,6 +819,37 @@ TEST(JsonFlatPrefixSelectionTest, LongerRootBreaksEqualScoreTie) {
     EXPECT_EQ(decision.path, exec::ExprExecPath::ScalarIndex);
     ASSERT_TRUE(decision.key.has_value());
     EXPECT_TRUE(decision.key->identity == narrow.key.identity);
+}
+
+TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
+    const FieldId field_id(101);
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .require_nested = true,
+    };
+    segcore::IndexCapabilityEntry row_entry{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = index::families::kBitmap,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true, .nested = false, .exact = true},
+    };
+    const auto rejected = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {row_entry}));
+    EXPECT_EQ(rejected.path, exec::ExprExecPath::RawData);
+    EXPECT_FALSE(rejected.key.has_value());
+
+    auto nested_entry = row_entry;
+    nested_entry.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    nested_entry.caps.nested = true;
+    nested_entry.caps.exact = false;
+    const auto accepted = exec::DetermineExecPath(
+        requirement,
+        segcore::FieldIndexCapability(field_id, {row_entry, nested_entry}));
+    EXPECT_EQ(accepted.path, exec::ExprExecPath::ScalarIndex);
+    ASSERT_TRUE(accepted.key.has_value());
+    EXPECT_TRUE(accepted.key->identity == nested_entry.key.identity);
 }
 
 }  // namespace milvus::test

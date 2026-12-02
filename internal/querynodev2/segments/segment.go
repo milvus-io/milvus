@@ -59,6 +59,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -85,7 +86,7 @@ type baseSegment struct {
 	version        *atomic.Int64
 
 	segmentType   SegmentType
-	pkCandidate   pkoracle.Candidate // PK candidate: BloomFilterSet for regular collections, ExternalSegmentCandidate for external collections
+	pkCandidate   pkoracle.Candidate // Initialized for growing segments; optional for sealed segments.
 	loadInfo      *atomic.Pointer[querypb.SegmentLoadInfo]
 	skipGrowingBF bool // Skip generating or maintaining BF for growing segments; deletion checks will be handled in segcore.
 	channel       metautil.Channel
@@ -105,12 +106,14 @@ func newBaseSegment(collection *Collection, segmentType SegmentType, version int
 		loadInfo:      atomic.NewPointer[querypb.SegmentLoadInfo](loadInfo),
 		version:       atomic.NewInt64(version),
 		segmentType:   segmentType,
-		pkCandidate:   pkoracle.NewBloomFilterSet(loadInfo.GetSegmentID(), loadInfo.GetPartitionID(), segmentType),
 		channel:       channel,
 		skipGrowingBF: segmentType == SegmentTypeGrowing && paramtable.Get().QueryNodeCfg.SkipGrowingSegmentBF.GetAsBool(),
 
 		resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
 		needUpdatedVersion: atomic.NewInt64(0),
+	}
+	if segmentType == SegmentTypeGrowing {
+		bs.pkCandidate = pkoracle.NewBloomFilterSet(loadInfo.GetSegmentID(), loadInfo.GetPartitionID(), segmentType)
 	}
 	return bs, nil
 }
@@ -505,13 +508,16 @@ func NewSegment(ctx context.Context,
 	)
 
 	var csegment segcore.CSegment
+	submitTime := time.Now()
 	if _, err := GetDynamicPool().Submit(func() (any, error) {
+		createPoolWait.Observe(time.Since(submitTime), stage.Success)
 		var err error
 		csegment, err = collection.CreateCSegment(&segcore.CreateCSegmentRequest{
-			SegmentID:   loadInfo.GetSegmentID(),
-			SegmentType: segmentType,
-			IsSorted:    loadInfo.GetIsSorted(),
-			LoadInfo:    loadInfo,
+			SegmentID:    loadInfo.GetSegmentID(),
+			SegmentType:  segmentType,
+			IsSorted:     loadInfo.GetIsSorted(),
+			LoadInfo:     loadInfo,
+			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
 		})
 		return nil, err
 	}).Await(); err != nil {
@@ -539,7 +545,10 @@ func NewSegment(ctx context.Context,
 		insertCount:     atomic.NewInt64(0),
 	}
 
-	if err := segment.initializeSegment(); err != nil {
+	initializeSegmentStart := time.Now()
+	initializeErr := segment.initializeSegment()
+	createInitialize.Observe(time.Since(initializeSegmentStart), stage.Outcome(initializeErr))
+	if err := initializeErr; err != nil {
 		csegment.Release()
 		return nil, err
 	}
@@ -670,7 +679,7 @@ func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
 // UpdatePkCandidate updates the PK candidate with provided pks and charges resource.
 // Overrides baseSegment.UpdatePkCandidate to handle resource charging for growing segments.
 func (s *LocalSegment) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	if s.skipGrowingBF {
+	if s.skipGrowingBF || s.pkCandidate == nil {
 		return
 	}
 
@@ -791,14 +800,6 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 
 func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, native segcore.CSegment) (*segcore.SearchResult, error) {
 	filterOnly := searchReq.FilterOnly()
-	log := mlog.WithLazy(
-		mlog.Uint64("mvcc", searchReq.MVCC()),
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldSegmentID(s.ID()),
-		mlog.String("segmentType", s.segmentType.String()),
-		mlog.Bool("filterOnly", filterOnly),
-	)
-
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
@@ -806,7 +807,14 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 	defer s.ptrLock.Unpin()
 
 	hasIndex := s.ExistIndex(searchReq.SearchFieldID())
-	log = log.With(mlog.Bool("withIndex", hasIndex))
+	log := mlog.WithLazy(
+		mlog.Uint64("mvcc", searchReq.MVCC()),
+		mlog.FieldCollectionID(s.Collection()),
+		mlog.FieldSegmentID(s.ID()),
+		mlog.String("segmentType", s.segmentType.String()),
+		mlog.Bool("filterOnly", filterOnly),
+		mlog.Bool("withIndex", hasIndex),
+	)
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
@@ -1260,7 +1268,9 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 		return
 	}
 
-	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).TextAndJSONIndexStatsWithBasePaths()
+	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).
+		WithLoadManifest(ctx).
+		WithManifestReadOrigin(packed.ManifestReadPostSync).TextAndJSONIndexStatsWithBasePaths()
 	jsonKeyStats := statsResult.JSONKeyStats
 	if statsResult.Err() != nil {
 		mlog.Warn(ctx, "failed to resolve json key stats from manifest",
@@ -1298,14 +1308,33 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 }
 
 func (s *LocalSegment) Load(ctx context.Context) error {
-	if err := s.csegment.Load(ctx); err != nil {
+	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
+	startedAt := time.Now()
+	err := s.csegment.Load(ctx)
+	if physicalLoadTiming != nil {
+		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
+	}
+	if err != nil {
 		return err
 	}
+	startedAt = time.Now()
 	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	if physicalLoadTiming != nil {
+		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
+	}
 	return nil
 }
 
 func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
+	return s.reopen(ctx, newLoadInfo, nil)
+}
+
+// reopen runs the optional delete replay before publishing newLoadInfo. If the
+// replay fails, the old load info stays reported so the QueryCoord checker can
+// schedule another reopen, independently of the RPC error retry classification.
+// Segcore has already switched views; rows pending deletion can remain visible
+// until a later replay succeeds (permanent source errors require repair).
+func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
 	if !s.ptrLock.PinIfNotReleased() {
 		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
 	}
@@ -1326,6 +1355,11 @@ func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	})
 	if err != nil {
 		return err
+	}
+	if replayDeletes != nil {
+		if err := replayDeletes(); err != nil {
+			return merr.Wrap(err, "replay deltalogs after reopen")
+		}
 	}
 	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
 	if s.relatedDataSize != nil {
@@ -1389,9 +1423,10 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 		return
 	}
 
-	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
-		// erase expr-cache for this segment before deleting C segment
-		C.ExprResCacheEraseSegment(C.int64_t(s.ID()))
+	if s.Type() == SegmentTypeGrowing && paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
+		// Clear growing segments' generation-zero entries. Sealed instances retire their own
+		// generation in DeleteSegment without touching other live read states.
+		C.ExprResCacheEraseLegacySegment(C.int64_t(s.ID()))
 	}
 
 	GetDynamicPool().Submit(func() (any, error) {
@@ -1404,7 +1439,7 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 	// s.manager.SubLogicalResource(usage)
 
 	// Refund PK candidate resource
-	s.pkCandidate.Refund()
+	s.Refund()
 
 	binlogSize := s.binlogSize.Load()
 	if binlogSize > 0 {
@@ -1839,3 +1874,7 @@ func (s *LocalSegment) FlushData(ctx context.Context, startOffset, endOffset int
 		BM25Stats:              bm25Stats,
 	}, nil
 }
+
+var createPoolWait = stage.New("queryNode", "segment_create", "pool_wait")
+
+var createInitialize = stage.New("queryNode", "segment_create", "initialize")

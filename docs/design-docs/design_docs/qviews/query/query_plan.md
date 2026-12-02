@@ -9,6 +9,11 @@ locates the local shard by vchannel and returns its real identity in the plan.
 Matching UpRecovering state waits for local recovery; missing or unusable views
 return the existing View errors.
 
+Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
+unchanged. WAL shutdown stops query acquisition before draining its in-flight
+operations: waiters wake and new acquisitions fail with an on-shutdown error.
+QueryView resources are released only after those operations finish.
+
 Planning first acquires a serving View with the request's exact schema, then
 fixes one MVCC and waits for the runtime's Growing and Transform data visibility.
 It resolves the View's loaded partitions and optimizes against its exact read
@@ -113,15 +118,19 @@ timestamp cannot occupy shared TimeTick sync work. The inspector certifies
 publication; planning separately waits for the selected runtime to apply the
 required frontiers before executing. This slow path retains the conservative
 (B,B) execution pair after establishing coverage.
-This extraction does not enable the Proxy Iterator path or extend historical
-retention.
+Proxy Iterator uses this scalar barrier for snapshot continuation. Historical
+retention is unchanged.
 
 Internal partial-update CAS reads use the ordinary Strong snapshot. Their
 channel ReadTs is max(GrowingMVCC, TransformMVCC): both frontiers come from one
 complete prefix and there are no later query-visible channel changes inside
 that prefix. No extra certificate or requirement that ReadTs reach BeginTs is
-needed. The write path still checks conflicts and retained-history bounds;
-old reads outside the history window fail instead of bypassing validation.
+needed. The write path still checks conflicts and the actual forgotten-write boundary.
+TTL only reclaims PK records: eviction or a budget omission advances that
+boundary to the discarded write's TimeTick, never to current time minus TTL.
+Reads below the boundary fail; equality is valid because that write is already
+in the snapshot. Thus idle snapshots do not expire solely with wall-clock age.
+WAL lifecycle, term and collection/transaction fences remain enforced.
 The client retains successful shard snapshots even for empty results.
 
 DropCollection removes the channel when its complete prefix is published.
@@ -154,7 +163,9 @@ A field analyzer request may carry optional `read_schema_version`. Presence,
 including zero, selects the exact schema and a call-owned function scope, released
 when analysis finishes. Absence retains the existing WAL function-runner path.
 The handler clones and forwards the optional field across assignment retries;
-Proxy highlighting is not switched by this extraction.
+Proxy lexical highlighting uses this exact-schema analyzer binding after search;
+fragment construction runs inside the SN Highlight operation and tag rendering
+runs on Proxy. The response carries fragments rather than detailed tokens.
 
 ## Payload ownership and wire compatibility
 
@@ -209,11 +220,18 @@ Successful transaction bodies record whether Transform consumption is required
 before releasing their in-flight slots. Recovery reconstructs the same
 classification. At a complete ACK prefix, an insert-only commit advances only
 GrowingMVCC; a commit containing Delete advances both frontiers. ACK details
-remain available until WAB.Append and QueryMVCC publication finish. Empty
-transactions retain their existing acceptance behavior and conservative dual
-frontier projection.
+remain available until WAB.Append and QueryMVCC publication finish. The production
+integration rejects transactions with no successful bodies after in-flight appends
+finish.
 
 A published RestoreSnapshot, like CreateCollection, initializes both frontiers
 for its channel. Observing its append alone cannot register a query snapshot;
-late append callbacks cannot overwrite newer published progress. The full
-RestoreSnapshot creation workflow remains separate production integration.
+late append callbacks cannot overwrite newer published progress. The
+RestoreSnapshot creation workflow is wired by the production integration.
+
+## Partition statistics and pruning
+
+[Global segment pruning](../query/segment_pruning.md) defines immutable DataView
+statistics references, SN resource readiness and shared ownership, and per-worker
+Plan selections. Scalar and vector clustering pruning run on SN during Phase 1;
+QN applies the recorded selection before acquiring execution handles.

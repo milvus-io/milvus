@@ -21,8 +21,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 #include <math.h>
 
@@ -43,6 +47,64 @@
 #include "mmap/ColumnOffsetLookup.h"
 
 namespace milvus {
+
+namespace detail {
+
+struct CellLocation {
+    int64_t cell_id = -1;
+    int64_t cell_offset = 0;
+};
+
+enum class OffsetLookupStrategy { PerOffset, BatchBinary, Bucket };
+
+struct OffsetLookupOptions {
+    OffsetLookupStrategy strategy = OffsetLookupStrategy::PerOffset;
+    // Borrow the immutable V1 index rather than rebuilding/copying it per Take.
+    int64_t bucket_order = 0;
+    const std::vector<int64_t>* bucket_cells = nullptr;
+};
+
+// Raw-only geometry. Vortex plans files and compressed Cells independently.
+class RawColumnPlanner final {
+ public:
+    // Production Columns borrow immutable generation metadata; tests may own it.
+    explicit RawColumnPlanner(const std::vector<int64_t>& num_rows_until_cell,
+                              OffsetLookupOptions lookup_options = {});
+    explicit RawColumnPlanner(std::vector<int64_t>&& num_rows_until_cell,
+                              OffsetLookupOptions lookup_options = {});
+
+    CellLocation
+    Locate(int64_t segment_offset) const;
+
+    // Preserve input order and duplicates independently of pin-set deduplication.
+    std::pair<std::vector<int64_t>, std::vector<int64_t>>
+    LocateBatch(OffsetView offsets) const;
+
+    int64_t
+    CellStart(int64_t cell_id) const;
+
+    int64_t
+    CellRows(int64_t cell_id) const;
+
+    int64_t
+    NumCells() const;
+
+    int64_t
+    NumRows() const;
+
+    const std::vector<int64_t>&
+    CellBoundaries() const;
+
+ private:
+    void
+    ValidateBoundaries() const;
+
+    std::shared_ptr<const std::vector<int64_t>> owned_num_rows_until_cell_;
+    const std::vector<int64_t>* num_rows_until_cell_{nullptr};
+    OffsetLookupOptions lookup_options_;
+};
+
+}  // namespace detail
 
 using namespace milvus::cachinglayer;
 
@@ -84,7 +146,43 @@ std::pair<std::vector<milvus::cachinglayer::cid_t>,
                                           vcid_to_cid_arr);
 }
 
-class ChunkedColumnBase : public ChunkedColumnInterface {
+// Shared Raw read implementation, not part of the backend-neutral Column API.
+class RawColumnBase : public ChunkedColumnInterface {
+ public:
+    ScanResult
+    Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override;
+
+    TakeResultPtr
+    Take(milvus::OpContext* op_ctx, TakeOptions options) const override;
+
+ protected:
+    using TakeCellPin = std::function<PinWrapper<Chunk*>(int64_t)>;
+    using TakeCellRead = std::function<Chunk*(int64_t)>;
+    using TakeCellAccess = std::variant<TakeCellPin, TakeCellRead>;
+
+    // Access owns the generation; Batch borrows from retained pins, CurrentCell
+    // returns an owning pin on Cell changes. op_ctx outlives borrowed reads.
+    virtual TakeCellAccess
+    MakeTakeCellAccess(
+        milvus::OpContext* op_ctx,
+        const std::vector<int64_t>* batch_cell_ids = nullptr) const = 0;
+
+    virtual std::optional<DataType>
+    GetDefaultScanDataType() const = 0;
+
+    virtual detail::OffsetLookupOptions
+    GetOffsetLookupOptions() const = 0;
+
+ private:
+    const detail::RawColumnPlanner&
+    Planner() const;
+
+    mutable std::once_flag planner_once_;
+    // Lazy TakeResults share this geometry and retain its generation via access.
+    mutable std::shared_ptr<const detail::RawColumnPlanner> planner_;
+};
+
+class ChunkedColumnBase : public RawColumnBase {
  public:
     explicit ChunkedColumnBase(std::shared_ptr<CacheSlot<Chunk>> slot,
                                const FieldMeta& field_meta)
@@ -231,16 +329,6 @@ class ChunkedColumnBase : public ChunkedColumnInterface {
         ThrowInfo(ErrorCode::Unsupported,
                   "BulkValueAt only supported for ChunkedColumn and "
                   "ProxyChunkColumn");
-    }
-
-    void
-    BulkPrimitiveValueAt(milvus::OpContext* op_ctx,
-                         void* dst,
-                         const int64_t* offsets,
-                         int64_t count,
-                         bool small_int_raw_type = false) override {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "BulkPrimitiveValueAt only supported for ChunkedColumn");
     }
 
     void
@@ -403,15 +491,13 @@ class ChunkedColumnBase : public ChunkedColumnInterface {
     }
 
  protected:
-    std::unique_ptr<ColumnPlanner>
-    BuildPlanner() const override {
+    detail::OffsetLookupOptions
+    GetOffsetLookupOptions() const override {
         auto* meta =
             static_cast<segcore::storagev1translator::CTMeta*>(slot_->meta());
-        return std::make_unique<ColumnPlanner>(
-            meta->num_rows_until_chunk_,
-            OffsetLookupOptions{OffsetLookupStrategy::Bucket,
-                                num_chunks_ > 1 ? meta->virt_chunk_order_ : 0,
-                                &meta->vcid_to_cid_arr_});
+        return {detail::OffsetLookupStrategy::Bucket,
+                num_chunks_ > 1 ? meta->virt_chunk_order_ : 0,
+                &meta->vcid_to_cid_arr_};
     }
 
     std::optional<DataType>
@@ -448,91 +534,6 @@ class ChunkedColumn : public ChunkedColumnBase {
                 offset = chunk->PhysicalOffsetOf(offset);
             }
             fn(chunk->ValueAt(offset), i);
-        }
-    }
-
-    template <typename S, typename T>
-    void
-    BulkPrimitiveValueAtImpl(milvus::OpContext* op_ctx,
-                             void* dst,
-                             const int64_t* offsets,
-                             int64_t count) {
-        static_assert(std::is_fundamental_v<S> && std::is_fundamental_v<T>);
-        auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
-        auto ca = SemiInlineGet(slot_->PinCells(op_ctx, cids));
-        auto typed_dst = static_cast<T*>(dst);
-        for (int64_t i = 0; i < count; i++) {
-            auto chunk = ca->get_cell_of(cids[i]);
-            auto value = chunk->ValueAt(offsets_in_chunk[i]);
-            typed_dst[i] =
-                *static_cast<const S*>(static_cast<const void*>(value));
-        }
-    }
-
-    void
-    BulkPrimitiveValueAt(milvus::OpContext* op_ctx,
-                         void* dst,
-                         const int64_t* offsets,
-                         int64_t count,
-                         bool small_int_raw_type) override {
-        switch (data_type_) {
-            case DataType::INT8: {
-                if (small_int_raw_type) {
-                    BulkPrimitiveValueAtImpl<int8_t, int8_t>(
-                        op_ctx, dst, offsets, count);
-                } else {
-                    BulkPrimitiveValueAtImpl<int8_t, int32_t>(
-                        op_ctx, dst, offsets, count);
-                }
-                break;
-            }
-            case DataType::INT16: {
-                if (small_int_raw_type) {
-                    BulkPrimitiveValueAtImpl<int16_t, int16_t>(
-                        op_ctx, dst, offsets, count);
-                } else {
-                    BulkPrimitiveValueAtImpl<int16_t, int32_t>(
-                        op_ctx, dst, offsets, count);
-                }
-                break;
-            }
-            case DataType::INT32: {
-                BulkPrimitiveValueAtImpl<int32_t, int32_t>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            case DataType::INT64: {
-                BulkPrimitiveValueAtImpl<int64_t, int64_t>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            case DataType::TIMESTAMPTZ: {
-                BulkPrimitiveValueAtImpl<int64_t, int64_t>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            case DataType::FLOAT: {
-                BulkPrimitiveValueAtImpl<float, float>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            case DataType::DOUBLE: {
-                BulkPrimitiveValueAtImpl<double, double>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            case DataType::BOOL: {
-                BulkPrimitiveValueAtImpl<bool, bool>(
-                    op_ctx, dst, offsets, count);
-                break;
-            }
-            default: {
-                ThrowInfo(
-                    ErrorCode::Unsupported,
-                    "BulkScalarValueAt is not supported for unknown scalar "
-                    "data type: {}",
-                    data_type_);
-            }
         }
     }
 
@@ -604,42 +605,6 @@ class ChunkedVariableColumn : public ChunkedColumnBase {
     }
 
     void
-    BulkRawStringAt(milvus::OpContext* op_ctx,
-                    std::function<void(std::string_view, size_t, bool)> fn,
-                    const int64_t* offsets,
-                    int64_t count) const override {
-        if constexpr (!std::is_same_v<T, std::string>) {
-            ThrowInfo(ErrorCode::Unsupported,
-                      "BulkRawStringAt only supported for "
-                      "ChunkedVariableColumn<std::string>");
-        }
-        if (offsets == nullptr) {
-            auto ca = SemiInlineGet(slot_->PinAllCells(op_ctx));
-            for (int64_t i = 0; i < num_rows_; i++) {
-                auto [cid, offset_in_chunk] = GetChunkIDByOffset(i);
-                auto chunk = ca->get_cell_of(cid);
-                auto valid = nullable_ ? chunk->isValid(offset_in_chunk) : true;
-                fn(static_cast<StringChunk*>(chunk)->operator[](
-                       offset_in_chunk),
-                   i,
-                   valid);
-            }
-        } else {
-            auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
-            auto ca = SemiInlineGet(slot_->PinCells(op_ctx, cids));
-            for (int64_t i = 0; i < count; i++) {
-                auto chunk = ca->get_cell_of(cids[i]);
-                auto valid =
-                    nullable_ ? chunk->isValid(offsets_in_chunk[i]) : true;
-                fn(static_cast<StringChunk*>(chunk)->operator[](
-                       offsets_in_chunk[i]),
-                   i,
-                   valid);
-            }
-        }
-    }
-
-    void
     BulkRawBsonAt(milvus::OpContext* op_ctx,
                   std::function<void(BsonView, uint32_t, uint32_t)> fn,
                   const uint32_t* row_offsets,
@@ -673,25 +638,6 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
           is_nested_array_(field_meta.is_native_list_array()),
           has_nullable_element_(field_meta.has_nullable_array_element()),
           field_name_(field_meta.get_name().get()) {
-    }
-
-    void
-    BulkArrayAt(milvus::OpContext* op_ctx,
-                std::function<void(const ArrayView&, size_t)> fn,
-                const int64_t* offsets,
-                int64_t count) const override {
-        if (is_nested_array_) {
-            RejectNullableElements();
-            ThrowInfo(ErrorCode::Unsupported,
-                      "legacy ArrayView API does not support nested ARRAY");
-        }
-        auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
-        auto ca = SemiInlineGet(slot_->PinCells(op_ctx, cids));
-        for (int64_t i = 0; i < count; i++) {
-            auto view = static_cast<ArrayChunk*>(ca->get_cell_of(cids[i]))
-                            ->View(offsets_in_chunk[i]);
-            fn(view, i);
-        }
     }
 
     void
@@ -734,7 +680,6 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
                         std::nullopt) const override {
         AssertInfo(is_nested_array_,
                    "ArrayValueViews requires a recursive ARRAY field");
-        RejectNullableElements();
         auto ca = SemiInlineGet(
             slot_->PinCells(op_ctx, {static_cast<cid_t>(chunk_id)}));
         auto* chunk =
@@ -772,7 +717,6 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
         AssertInfo(is_nested_array_,
                    "ArrayValueViewsByOffsets requires a recursive ARRAY "
                    "field");
-        RejectNullableElements();
         auto ca = SemiInlineGet(
             slot_->PinCells(op_ctx, {static_cast<cid_t>(chunk_id)}));
         auto* chunk =
@@ -788,9 +732,9 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
 
  private:
     void
+    // ArrayValueView exposes element validity; the legacy ArrayView cannot.
     ValidateArrayViewTarget(TargetType target_type) const override {
-        if (target_type == TargetType::ArrayView ||
-            target_type == TargetType::ArrayValueView) {
+        if (target_type == TargetType::ArrayView) {
             RejectNullableElements();
         }
     }

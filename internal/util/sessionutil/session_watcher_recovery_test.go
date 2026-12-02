@@ -19,17 +19,21 @@ package sessionutil
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type recoveringSessionEtcd struct {
 	clientv3.KV
 	clientv3.Watcher
+	getErrors []error
 	getCalls  int
 	revision  int64
 	events    chan clientv3.WatchResponse
@@ -38,8 +42,8 @@ type recoveringSessionEtcd struct {
 
 func (c *recoveringSessionEtcd) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	c.getCalls++
-	if c.getCalls == 1 {
-		return nil, rpctypes.ErrLeaderChanged
+	if c.getCalls <= len(c.getErrors) {
+		return nil, c.getErrors[c.getCalls-1]
 	}
 	return &clientv3.GetResponse{
 		Header: &etcdserverpb.ResponseHeader{Revision: 20},
@@ -75,6 +79,7 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	w, stub := newRecoveringWatcher(ctx, t, clientv3.WatchResponse{Created: true})
+	stub.getErrors = []error{rpctypes.ErrLeaderChanged, status.Error(codes.DeadlineExceeded, "snapshot timed out")}
 
 	rewatched := false
 	w.rewatch = func(sessions map[string]*Session) error {
@@ -83,7 +88,7 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 		return nil
 	}
 	require.NoError(t, w.handleWatchErr(rpctypes.ErrLeaderChanged))
-	require.Equal(t, 2, stub.getCalls)
+	require.Equal(t, 3, stub.getCalls)
 	require.True(t, rewatched)
 	require.EqualValues(t, 20, stub.revision)
 	require.Equal(t, clientv3.WatchChan(stub.events), w.rch)
@@ -94,7 +99,7 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 	}
 
 	require.ErrorIs(t, w.handleWatchErr(rpctypes.ErrPermissionDenied), rpctypes.ErrPermissionDenied)
-	require.Equal(t, 2, stub.getCalls, "permission denied must not retry")
+	require.Equal(t, 3, stub.getCalls, "permission denied must not retry")
 	_, open := <-w.eventCh
 	require.False(t, open)
 }
@@ -111,7 +116,7 @@ func TestSessionWatcher_RejectedWatchRetriesWithoutReplay(t *testing.T) {
 	}
 
 	require.NoError(t, w.handleWatchErr(rejected.Err()))
-	require.Equal(t, 3, stub.getCalls, "the leader change and the rejection each fail one attempt")
+	require.Equal(t, 2, stub.getCalls, "the rejection must trigger another snapshot read")
 	require.Equal(t, 1, replays, "only the created watch replays the sessions")
 }
 
@@ -142,4 +147,20 @@ func TestSessionWatcher_FailedReplayCancelsItsWatch(t *testing.T) {
 	require.Len(t, stub.watchCtxs, 3)
 	require.ErrorIs(t, stub.watchCtxs[1].Err(), context.Canceled, "a re-watch replaces the installed watch")
 	require.NoError(t, stub.watchCtxs[2].Err())
+}
+
+func TestSessionWatcher_DoesNotRetryRewatchCallbackDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	w, stub := newRecoveringWatcher(ctx, t, clientv3.WatchResponse{Created: true})
+	calls := 0
+	w.rewatch = func(map[string]*Session) error {
+		calls++
+		return context.DeadlineExceeded
+	}
+	require.ErrorIs(t, w.handleWatchErr(rpctypes.ErrCompacted), context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+	require.Equal(t, 1, calls)
+	require.Len(t, stub.watchCtxs, 1)
+	require.ErrorIs(t, stub.watchCtxs[0].Err(), context.Canceled)
 }

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -41,6 +42,9 @@ import (
 	"github.com/milvus-io/milvus/internal/tso"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -132,13 +136,14 @@ func buildAlterSchemaAddFunctionReq(dbName, collName string, functionSchema *sch
 }
 
 func TestDDLCallbacksBroadcastAlterCollectionSchema(t *testing.T) {
+	enableFunctionBackfillForTest(t)
 	core := initStreamingSystemAndCore(t)
 
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
 	collectionName := "testCollection" + funcutil.RandomString(10)
 
-	createCollectionForTest(t, ctx, core, dbName, collectionName)
+	createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
 	assertSchemaVersion(t, ctx, core, dbName, collectionName, 0)
 
 	// case 1: action == nil
@@ -795,7 +800,7 @@ func TestDDLCallbacksAlterCollectionSchemaRejectsFunctionOnlyAdd(t *testing.T) {
 	dbName := "testDB" + funcutil.RandomString(10)
 	collectionName := "testCollection" + funcutil.RandomString(10)
 
-	createCollectionForTest(t, ctx, core, dbName, collectionName)
+	createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
 
 	inputFieldBytes, err := proto.Marshal(&schemapb.FieldSchema{
 		Name:     "text_input",
@@ -854,7 +859,7 @@ func TestDDLCallbacksAlterCollectionSchemaAddRejectsStructFieldNameConflicts(t *
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
 	collectionName := "testCollection" + funcutil.RandomString(10)
-	createCollectionForTest(t, ctx, core, dbName, collectionName)
+	createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
 
 	resp, err := core.AddCollectionStructField(ctx, &milvuspb.AddCollectionStructFieldRequest{
 		DbName:                 dbName,
@@ -1017,13 +1022,14 @@ func TestDDLCallbacksAlterCollectionDropFieldWaitsForSchemaDropReady(t *testing.
 }
 
 func TestDDLCallbacksAlterCollectionSchemaAddSkipsSchemaDropReady(t *testing.T) {
+	enableFunctionBackfillForTest(t)
 	core := initStreamingSystemAndCore(t)
 
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
 	collectionName := "testCollection" + funcutil.RandomString(10)
 
-	createCollectionForTest(t, ctx, core, dbName, collectionName)
+	createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
 	varcharFieldSchema := &schemapb.FieldSchema{
 		Name:     "text_input",
 		DataType: schemapb.DataType_VarChar,
@@ -1096,7 +1102,7 @@ func TestBuildSchemaForDropFunctionField(t *testing.T) {
 		require.Contains(t, err.Error(), "function not found")
 	})
 
-	t.Run("dropping the last vector field rejected", func(t *testing.T) {
+	t.Run("dropping the last vector field follows the creation switch", func(t *testing.T) {
 		coll := &model.Collection{
 			Fields: []*model.Field{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -1109,6 +1115,12 @@ func TestBuildSchemaForDropFunctionField(t *testing.T) {
 			SchemaVersion: 1,
 		}
 		_, _, _, err := buildSchemaForDropFunctionField(coll, "embed_func")
+		require.NoError(t, err)
+
+		key := paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key
+		paramtable.Get().Save(key, "false")
+		defer paramtable.Get().Reset(key)
+		_, _, _, err = buildSchemaForDropFunctionField(coll, "embed_func")
 		require.ErrorContains(t, err, "leave no vector field")
 	})
 
@@ -1456,12 +1468,32 @@ func TestAlterCollectionV2AckCallbackUsesHeaderDroppedFieldIDs(t *testing.T) {
 		WithBroadcast([]string{funcutil.GetControlChannel("test")}).
 		MustBuildBroadcast()
 
-	meta := &mockMetaTable{}
-	meta.AlterCollectionFunc = func(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+	published, waited := false, false
+	meta := &MetaTable{}
+	read := mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(&model.Collection{CollectionID: 1, SchemaVersion: 1}, nil).Build()
+	defer read.UnPatch()
+	publish := mockey.Mock((*MetaTable).AlterCollection).To(func(_ *MetaTable, ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+		require.True(t, waited)
+		published = true
 		return nil
-	}
-
+	}).Build()
+	defer publish.UnPatch()
+	previous := qvresource.Resource()
+	qvresource.Init(&qvresource.Resources{
+		BalanceCache: balancercache.New(nil),
+		ShardViews:   &coordview.ShardViewRegistry{},
+	})
+	defer qvresource.Init(previous)
 	mixc := imocks.NewMixCoord(t)
+	handoff := mockey.Mock((*qvresource.Resources).PrepareSchema).To(func(_ *qvresource.Resources, _ context.Context, id int64, old, target *schemapb.CollectionSchema) error {
+		require.False(t, published, "public metadata must stay old during preparation")
+		require.EqualValues(t, 1, id)
+		require.EqualValues(t, 1, old.GetVersion())
+		require.EqualValues(t, 2, target.GetVersion())
+		waited = true
+		return nil
+	}).Build()
+	defer handoff.UnPatch()
 	mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(
 		&indexpb.DescribeIndexResponse{
 			Status: merr.Success(),
@@ -1481,6 +1513,7 @@ func TestAlterCollectionV2AckCallbackUsesHeaderDroppedFieldIDs(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+	require.True(t, waited)
 }
 
 func newBoundIndexTestPlan() (*model.Collection, *schemautil.AlterSchemaAddPlan) {
@@ -2040,7 +2073,13 @@ func TestPrepareAlterSchemaAddStructSubFieldRejectsInvalid(t *testing.T) {
 				&commonpb.KeyValuePair{Key: common.DimKey, Value: "4"},
 				&commonpb.KeyValuePair{Key: common.LocalFormatKey, Value: common.LocalFormatVortex})
 		}},
-		{"capacity mismatch", "items", "same max_capacity", func(f *schemapb.FieldSchema) { f.TypeParams[0].Value = "8" }},
+		{"capacity mismatch", "items", "but struct field items uses 16", func(f *schemapb.FieldSchema) { f.TypeParams[0].Value = "8" }},
+		{"enable_match", "items", "enable_match is not supported on struct sub-field", func(f *schemapb.FieldSchema) {
+			f.TypeParams = append(f.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		}},
+		{"enable_analyzer", "items", "enable_analyzer is not supported on struct sub-field", func(f *schemapb.FieldSchema) {
+			f.TypeParams = append(f.TypeParams, &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			field := validField()
@@ -2055,12 +2094,85 @@ func TestPrepareAlterSchemaAddStructSubFieldRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestPrepareAlterSchemaAddStructSubFieldFillsMaxCapacity(t *testing.T) {
+	t.Run("single level", func(t *testing.T) {
+		field := &schemapb.FieldSchema{Name: "items[added]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+		plan := &schemautil.AlterSchemaAddPlan{Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items", Field: field}
+		require.NoError(t, prepareAlterSchemaAddStructSubField(rootStructSubFieldTestCollection(false), plan))
+		value, ok := common.GetStringValue(field.GetTypeParams(), common.MaxCapacityKey)
+		require.True(t, ok)
+		require.Equal(t, "16", value)
+	})
+
+	newNested := func() *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: "items[nested]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array, ElementNullable: true,
+			TypeSchema: &schemapb.TypeSchema{
+				Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
+					Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}},
+					Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
+						Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64},
+					}},
+				}},
+			},
+		}
+	}
+	t.Run("nested fills the type_schema root only", func(t *testing.T) {
+		field := newNested()
+		plan := &schemautil.AlterSchemaAddPlan{Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items", Field: field}
+		require.NoError(t, prepareAlterSchemaAddStructSubField(rootStructSubFieldTestCollection(false), plan))
+		value, ok := common.GetStringValue(field.GetTypeSchema().GetTypeParams(), common.MaxCapacityKey)
+		require.True(t, ok)
+		require.Equal(t, "16", value)
+		inner, _ := common.GetStringValue(field.GetTypeSchema().GetArrayElement().GetTypeParams(), common.MaxCapacityKey)
+		require.Equal(t, "8", inner)
+	})
+	t.Run("nested mirror must match", func(t *testing.T) {
+		field := newNested()
+		field.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}}
+		plan := &schemautil.AlterSchemaAddPlan{Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items", Field: field}
+		require.ErrorContains(t, prepareAlterSchemaAddStructSubField(rootStructSubFieldTestCollection(false), plan), "but struct field items uses 16")
+	})
+}
+
+// An existing sub-field may carry enable_match or enable_analyzer: earlier
+// versions accepted them. Adding a sub-field to its struct must still succeed;
+// the params are only rejected on the added sub-field.
+func TestPrepareAlterSchemaAddStructSubFieldAllowsStoredTextMatch(t *testing.T) {
+	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
+		t.Run(key, func(t *testing.T) {
+			coll := rootStructSubFieldTestCollection(false)
+			coll.StructArrayFields[0].Fields[0].TypeParams = append(coll.StructArrayFields[0].Fields[0].TypeParams,
+				&commonpb.KeyValuePair{Key: key, Value: "true"})
+			newField := func(params ...*commonpb.KeyValuePair) *schemapb.FieldSchema {
+				return &schemapb.FieldSchema{
+					Name: "items[added]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+					TypeParams: append([]*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}, params...),
+				}
+			}
+
+			plan := &schemautil.AlterSchemaAddPlan{Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items", Field: newField()}
+			require.NoError(t, prepareAlterSchemaAddStructSubField(coll, plan))
+
+			plan = &schemautil.AlterSchemaAddPlan{
+				Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items",
+				Field: newField(&commonpb.KeyValuePair{Key: key, Value: "true"}),
+			}
+			err := prepareAlterSchemaAddStructSubField(coll, plan)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, key+" is not supported on struct sub-field")
+		})
+	}
+}
+
 func TestDDLCallbacksAlterCollectionSchemaAddStructSubField(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
 	collectionName := "testCollection" + funcutil.RandomString(10)
-	createCollectionForTest(t, ctx, core, dbName, collectionName)
+	// The fixture vector field takes field ID 101, so the struct field and its
+	// sub-fields start at 102.
+	createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
 
 	resp, err := core.AddCollectionStructField(ctx, &milvuspb.AddCollectionStructFieldRequest{
 		DbName: dbName, CollectionName: collectionName,
@@ -2108,13 +2220,13 @@ func TestDDLCallbacksAlterCollectionSchemaAddStructSubField(t *testing.T) {
 	require.Len(t, subFields, 5)
 	for i, name := range []string{"profile[new_scalar]", "profile[new_vector]", "profile[new_nested]"} {
 		require.Equal(t, name, subFields[i+2].Name)
-		require.Equal(t, int64(104+i), subFields[i+2].FieldID)
+		require.Equal(t, int64(105+i), subFields[i+2].FieldID)
 		require.True(t, subFields[i+2].Nullable)
 		require.True(t, subFields[i+2].ElementNullable)
 	}
 	require.True(t, subFields[4].TypeSchema.GetNullable())
 	require.True(t, subFields[4].TypeSchema.GetArrayElement().GetNullable())
-	assertMaxFieldIDProperty(t, ctx, core, dbName, collectionName, 106)
+	assertMaxFieldIDProperty(t, ctx, core, dbName, collectionName, 107)
 
 	for _, tc := range []struct {
 		field *schemapb.FieldSchema
@@ -2155,7 +2267,7 @@ func TestDDLCallbacksAlterCollectionSchemaAddStructSubField(t *testing.T) {
 	dropByID := proto.Clone(dropByName).(*milvuspb.AlterCollectionSchemaRequest)
 	dropByID.GetAction().Op = &milvuspb.AlterCollectionSchemaRequest_Action_DropRequest{
 		DropRequest: &milvuspb.AlterCollectionSchemaRequest_DropRequest{
-			Identifier: &milvuspb.AlterCollectionSchemaRequest_DropRequest_FieldId{FieldId: 105},
+			Identifier: &milvuspb.AlterCollectionSchemaRequest_DropRequest_FieldId{FieldId: 106},
 		},
 	}
 	alterResp, err = core.AlterCollectionSchema(ctx, dropByID)
@@ -2164,7 +2276,7 @@ func TestDDLCallbacksAlterCollectionSchemaAddStructSubField(t *testing.T) {
 	coll, err = core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
 	require.Len(t, coll.StructArrayFields[0].Fields, 3)
-	assertMaxFieldIDProperty(t, ctx, core, dbName, collectionName, 106)
+	assertMaxFieldIDProperty(t, ctx, core, dbName, collectionName, 107)
 
 	// A sub-field name equal to a top-level field or to the struct itself
 	// is valid, since the sub-field is stored as profile[x].
@@ -2242,10 +2354,21 @@ func TestBuildSchemaForDropStructSubField(t *testing.T) {
 		})
 	}
 
-	lastVector := newCollection()
-	lastVector.Fields = lastVector.Fields[:1]
+	newLastVector := func() *model.Collection {
+		coll := newCollection()
+		coll.Fields = coll.Fields[:1]
+		return coll
+	}
+	lastVector := newLastVector()
 	_, _, _, err = buildSchemaForDropField(lastVector, "items[vector]", 0)
-	require.ErrorContains(t, err, "would leave no vector field")
+	require.NoError(t, err)
+	func() {
+		key := paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key
+		paramtable.Get().Save(key, "false")
+		defer paramtable.Get().Reset(key)
+		_, _, _, err = buildSchemaForDropField(newLastVector(), "items[vector]", 0)
+		require.ErrorContains(t, err, "would leave no vector field")
+	}()
 
 	for _, role := range []string{"input", "output"} {
 		t.Run("function "+role, func(t *testing.T) {
@@ -2285,7 +2408,7 @@ func TestAlterCollectionSchemaDropKeepsOriginalStructSubField(t *testing.T) {
 	afterAdd := coll.Clone()
 	afterAdd.SchemaVersion = schema.GetVersion()
 	afterAdd.Properties = properties
-	afterAdd.StructArrayFields[0].Fields = append(afterAdd.StructArrayFields[0].Fields, model.UnmarshalFieldModel(subFields[1]))
+	afterAdd.StructArrayFields[0].Fields = append(afterAdd.StructArrayFields[0].Fields, model.CloneField(subFields[1]))
 
 	// Dropping the original sub-field passes the drop builder, which only
 	// rejects the last sub-field, and is then rejected by schema evolution.
@@ -2338,24 +2461,36 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 	// inline index cascade, then capture the synthetic DropIndex callback.
 	initStreamingSystemAndCore(t)
 	registry.ResetRegistration()
+	published := false
 	var droppedIndexIDs []int64
 	registry.RegisterDropIndexV2AckCallback(func(ctx context.Context, result message.BroadcastResultDropIndexMessageV2) error {
+		require.True(t, published, "schema publication must precede index cleanup")
 		droppedIndexIDs = append(droppedIndexIDs, result.Message.Header().IndexIds...)
 		return nil
 	})
 
-	meta := &mockMetaTable{}
-	meta.AlterCollectionFunc = func(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+	// The schema callback reads the published version before preparing the
+	// target. Keep the real unloaded-collection preparation path from the fixture.
+	meta := &MetaTable{}
+	read := mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(&model.Collection{
+		CollectionID: 1, Name: "test", SchemaVersion: 1, UpdateTimestamp: 50,
+	}, nil).Build()
+	defer read.UnPatch()
+	publish := mockey.Mock((*MetaTable).AlterCollection).To(func(_ *MetaTable, _ context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+		require.EqualValues(t, 2, result.Message.MustBody().GetUpdates().GetSchema().GetVersion())
+		published = true
 		return nil
-	}
-	mixc := imocks.NewMixCoord(t)
-	mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+	}).Build()
+	defer publish.UnPatch()
+	mixc := &imocks.MixCoord{}
+	describe := mockey.Mock((*imocks.MixCoord).DescribeIndex).Return(&indexpb.DescribeIndexResponse{
 		Status: merr.Success(),
 		IndexInfos: []*indexpb.IndexInfo{
 			{FieldID: 104, IndexID: 201, IndexName: "items_middle_idx"},
 			{FieldID: 200, IndexID: 202, IndexName: "other_idx"},
 		},
-	}, nil)
+	}, nil).Build()
+	defer describe.UnPatch()
 	core := newTestCore(withMeta(meta), withMixCoord(mixc), withBroker(newValidMockBroker()))
 	controlChannel := funcutil.GetControlChannel("test")
 	raw := message.NewAlterCollectionMessageBuilderV2().
@@ -2377,5 +2512,41 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 		Message: message.MustAsBroadcastAlterCollectionMessageV2(raw),
 		Results: map[string]*message.AppendResult{controlChannel: {TimeTick: 100}},
 	}))
+	require.Equal(t, 1, describe.Times())
 	require.Equal(t, []int64{201}, droppedIndexIDs)
+}
+
+func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	dbName := "testDB" + funcutil.RandomString(10)
+	name := "externalStruct" + funcutil.RandomString(10)
+	status, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	profileStruct := newRootAddStructFieldSchema("profile")
+	profileStruct.ExternalField = "profile"
+	schema := &schemapb.CollectionSchema{
+		Name:           name,
+		ExternalSource: "s3://bucket/data", ExternalSpec: `{"format":"parquet","extfs":{"anonymous":"true","region":"us-east-1","cloud_provider":"aws"}}`,
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{profileStruct},
+	}
+	for _, field := range schema.StructArrayFields[0].Fields {
+		field.Nullable = true
+	}
+	encoded, err := proto.Marshal(schema)
+	require.NoError(t, err)
+	status, err = core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{DbName: dbName, CollectionName: name, Schema: encoded})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	before, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	beforeSchema := before.ToCollectionSchemaPB()
+	field := &schemapb.FieldSchema{
+		Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+	}
+	response, err := core.AlterCollectionSchema(ctx, buildAlterSchemaAddFieldSchemaReq(dbName, name, field, false))
+	require.ErrorIs(t, merr.CheckRPCCall(response.GetAlterStatus(), err), merr.ErrParameterInvalid)
+	after, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(beforeSchema, after.ToCollectionSchemaPB()), "rejected child addition must not change collection metadata")
 }

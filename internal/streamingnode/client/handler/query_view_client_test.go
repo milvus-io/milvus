@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"io"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -41,7 +43,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 			return planResp, nil
 		},
 	}
-	client := newTestHandlerClient(queryPlanService, nil)
+	client := newTestHandlerClient(queryPlanService, nil, nil)
 
 	resp, err := client.QueryViewClient().GetQueryPlan(context.Background(), shardID, planReq)
 
@@ -68,7 +70,7 @@ func TestHandlerClientViewQueryRoutesByStreamingWorkNode(t *testing.T) {
 			return searchResp, nil
 		},
 	}
-	client := newTestHandlerClient(nil, viewQueryService)
+	client := newTestHandlerClient(nil, viewQueryService, nil)
 
 	resp, err := client.QueryViewClient().SearchOnView(context.Background(), types.PChannelInfo{Name: "p0"}, searchReq)
 
@@ -76,14 +78,78 @@ func TestHandlerClientViewQueryRoutesByStreamingWorkNode(t *testing.T) {
 	require.Same(t, searchResp, resp)
 }
 
-func TestHandlerClientConvertsViewQueryRPCError(t *testing.T) {
+func TestHandlerClientSearchOnViewStreamRoutesByStreamingWorkNode(t *testing.T) {
+	searchReq := &viewpb.SearchOnViewRequest{}
+	clientStream := &fakeSearchOnViewClientStream{}
+	viewQueryService := &fakeViewQueryServiceClient{
+		searchOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+			serverID, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, int64(101), serverID)
+			pchannel, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			require.Equal(t, types.PChannelInfo{
+				Name:       "p0",
+				Term:       1,
+				AccessMode: types.AccessModeRW,
+			}, pchannel)
+			clientStream.ctx = ctx
+			return clientStream, nil
+		},
+	}
+	client := newTestHandlerClient(nil, viewQueryService, nil)
+
+	stream, err := client.QueryViewClient().SearchOnViewStream(context.Background(), types.PChannelInfo{Name: "p0"}, searchReq)
+
+	require.NoError(t, err)
+	require.Same(t, searchReq, clientStream.sent.GetRequest())
+	chunk, err := stream.Recv()
+	require.Nil(t, chunk)
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, clientStream.closeCalls)
+}
+
+func TestHandlerClientQueryOnViewStreamRoutesByStreamingWorkNode(t *testing.T) {
+	queryReq := &viewpb.QueryOnViewRequest{}
+	clientStream := &fakeQueryOnViewClientStream{}
+	viewQueryService := &fakeViewQueryServiceClient{
+		queryOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+			serverID, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, int64(101), serverID)
+			pchannel, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			require.Equal(t, types.PChannelInfo{
+				Name:       "p0",
+				Term:       1,
+				AccessMode: types.AccessModeRW,
+			}, pchannel)
+			clientStream.ctx = ctx
+			return clientStream, nil
+		},
+	}
+	client := newTestHandlerClient(nil, viewQueryService, nil)
+
+	stream, err := client.QueryViewClient().QueryOnViewStream(context.Background(), types.PChannelInfo{Name: "p0"}, queryReq)
+
+	require.NoError(t, err)
+	require.Same(t, queryReq, clientStream.sent.GetRequest())
+	chunk, err := stream.Recv()
+	require.Nil(t, chunk)
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, clientStream.closeCalls)
+}
+
+func TestHandlerClientPreservesViewQueryRPCError(t *testing.T) {
 	viewErr := viewerror.NewViewNotFound("missing view")
 	viewQueryService := &fakeViewQueryServiceClient{
 		searchOnView: func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-			return nil, viewerror.NewGRPCStatusFromViewError(viewErr).Err()
+			return nil, viewerror.ConvertViewError(viewpb.ViewQueryService_SearchOnView_FullMethodName, viewerror.NewGRPCStatusFromViewError(viewErr).Err())
 		},
 	}
-	client := newTestHandlerClient(nil, viewQueryService)
+	client := newTestHandlerClient(nil, viewQueryService, nil)
 
 	_, err := client.QueryViewClient().SearchOnView(context.Background(), types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
 
@@ -91,7 +157,25 @@ func TestHandlerClientConvertsViewQueryRPCError(t *testing.T) {
 	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 }
 
-func newTestHandlerClient(queryPlanService viewpb.QueryPlanServiceClient, viewQueryService viewpb.ViewQueryServiceClient) *handlerClientImpl {
+func TestHandlerClientViewSyncRoutesByPChannelAssignment(t *testing.T) {
+	mockey.PatchConvey("view sync uses its current pchannel assignment", t, func() {
+		service := &syncViewRPC{}
+		mockey.Mock((*syncViewRPC).SyncQueryView).To(func(_ *syncViewRPC, ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
+			serverID, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, int64(101), serverID)
+			pchannel, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			require.Equal(t, types.PChannelInfo{Name: "p0", Term: 1, AccessMode: types.AccessModeRW}, pchannel)
+			return &syncViewStream{}, nil
+		}).Build()
+		client := newTestHandlerClient(nil, nil, service)
+		_, err := client.QueryViewSyncClient().SyncQueryView(t.Context(), "p0")
+		require.NoError(t, err)
+	})
+}
+
+func newTestHandlerClient(queryPlanService viewpb.QueryPlanServiceClient, viewQueryService viewpb.ViewQueryServiceClient, viewSyncService viewpb.ViewSyncServiceClient) *handlerClientImpl {
 	client := &handlerClientImpl{
 		lifetime: typeutil.NewLifetime(),
 		watcher: fakeAssignmentWatcher{
@@ -105,6 +189,10 @@ func newTestHandlerClient(queryPlanService viewpb.QueryPlanServiceClient, viewQu
 		owner:            client,
 		queryPlanService: fakeLazyService[viewpb.QueryPlanServiceClient]{service: queryPlanService},
 		viewQueryService: fakeLazyService[viewpb.ViewQueryServiceClient]{service: viewQueryService},
+	}
+	client.queryViewSyncClient = &queryViewSyncClient{
+		owner:           client,
+		viewSyncService: fakeLazyService[viewpb.ViewSyncServiceClient]{service: viewSyncService},
 	}
 	return client
 }
@@ -151,17 +239,151 @@ func (c *fakeQueryPlanServiceClient) GetMVCCTimestamp(ctx context.Context, req *
 }
 
 type fakeViewQueryServiceClient struct {
-	viewpb.ViewQueryServiceClient // Retain the baseline, unused Requery RPC contract.
+	viewpb.ViewQueryServiceClient // Retain the unused Requery RPC contract.
 	searchOnView                  func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
+	searchOnViewStream            func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error)
 	queryOnView                   func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
+	queryOnViewStream             func(context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error)
 }
 
 func (c *fakeViewQueryServiceClient) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest, _ ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
 	return c.searchOnView(ctx, req)
 }
 
+func (c *fakeViewQueryServiceClient) SearchOnViewStream(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+	return c.searchOnViewStream(ctx)
+}
+
 func (c *fakeViewQueryServiceClient) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest, _ ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
 	return c.queryOnView(ctx, req)
+}
+
+func (c *fakeViewQueryServiceClient) QueryOnViewStream(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+	return c.queryOnViewStream(ctx)
+}
+
+type fakeSearchOnViewClientStream struct {
+	ctx        context.Context
+	sent       *viewpb.SearchOnViewStreamRequest
+	closeCalls int
+}
+
+func (s *fakeSearchOnViewClientStream) Send(request *viewpb.SearchOnViewStreamRequest) error {
+	s.sent = request
+	return nil
+}
+
+func (*fakeSearchOnViewClientStream) Recv() (*viewpb.SearchOnViewStreamResponse, error) {
+	return nil, io.EOF
+}
+
+func (*fakeSearchOnViewClientStream) Header() (metadata.MD, error) {
+	return nil, nil
+}
+
+func (*fakeSearchOnViewClientStream) Trailer() metadata.MD {
+	return nil
+}
+
+func (s *fakeSearchOnViewClientStream) CloseSend() error {
+	s.closeCalls++
+	return nil
+}
+
+func (s *fakeSearchOnViewClientStream) Context() context.Context {
+	return s.ctx
+}
+
+func (*fakeSearchOnViewClientStream) SendMsg(interface{}) error {
+	return nil
+}
+
+func (*fakeSearchOnViewClientStream) RecvMsg(interface{}) error {
+	return io.EOF
+}
+
+type fakeQueryOnViewClientStream struct {
+	ctx        context.Context
+	sent       *viewpb.QueryOnViewStreamRequest
+	closeCalls int
+}
+
+func (s *fakeQueryOnViewClientStream) Send(request *viewpb.QueryOnViewStreamRequest) error {
+	s.sent = request
+	return nil
+}
+
+func (*fakeQueryOnViewClientStream) Recv() (*viewpb.QueryOnViewStreamResponse, error) {
+	return nil, io.EOF
+}
+
+func (*fakeQueryOnViewClientStream) Header() (metadata.MD, error) {
+	return nil, nil
+}
+
+func (*fakeQueryOnViewClientStream) Trailer() metadata.MD {
+	return nil
+}
+
+func (s *fakeQueryOnViewClientStream) CloseSend() error {
+	s.closeCalls++
+	return nil
+}
+
+func (s *fakeQueryOnViewClientStream) Context() context.Context {
+	return s.ctx
+}
+
+func (*fakeQueryOnViewClientStream) SendMsg(interface{}) error {
+	return nil
+}
+
+func (*fakeQueryOnViewClientStream) RecvMsg(interface{}) error {
+	return io.EOF
+}
+
+type fakeViewSyncServiceClient struct {
+	syncQueryView func(context.Context) (viewpb.ViewSyncService_SyncQueryViewClient, error)
+}
+
+func (c *fakeViewSyncServiceClient) SyncQueryView(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
+	return c.syncQueryView(ctx)
+}
+
+type noopViewSyncClientStream struct {
+	ctx context.Context
+}
+
+func (s *noopViewSyncClientStream) Send(*viewpb.SyncRequest) error {
+	return nil
+}
+
+func (s *noopViewSyncClientStream) Recv() (*viewpb.SyncResponse, error) {
+	return nil, io.EOF
+}
+
+func (s *noopViewSyncClientStream) Header() (metadata.MD, error) {
+	return nil, nil
+}
+
+func (s *noopViewSyncClientStream) Trailer() metadata.MD {
+	return nil
+}
+
+func (s *noopViewSyncClientStream) CloseSend() error {
+	return nil
+}
+
+func (s *noopViewSyncClientStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *noopViewSyncClientStream) SendMsg(interface{}) error {
+	return nil
+}
+
+func (s *noopViewSyncClientStream) RecvMsg(interface{}) error {
+	return io.EOF
 }
 
 func decodeOutgoingQueryViewPChannel(ctx context.Context) (types.PChannelInfo, error) {

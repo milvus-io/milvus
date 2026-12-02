@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -63,11 +64,13 @@
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
+#include "futures/future_c.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
 #include "mmap/ChunkedColumn.h"
@@ -599,7 +602,14 @@ TEST(test_chunk_segment, ViewReadStateRetainsColumnsAndSharesDeletes) {
         primary->CaptureReadSnapshot());
     auto retained_state = segcore::ChunkedSegmentSealedImpl::ToPublishedState(
         retained->CaptureReadSnapshot());
-    EXPECT_EQ(primary_state, retained_state);
+    // Forks own their cache lifetime while retaining the same immutable
+    // column/index resources. Copying metadata must not duplicate the data.
+    EXPECT_NE(primary_state, retained_state);
+    EXPECT_NE(primary_state->expr_cache_generation,
+              retained_state->expr_cache_generation);
+    EXPECT_EQ(primary_state->fields, retained_state->fields);
+    EXPECT_EQ(primary_state->load_info, retained_state->load_info);
+    EXPECT_EQ(primary_state->runtime, retained_state->runtime);
 
     query::Plan plan(schema);
     plan.target_entries_ = {pk_id, scalar_id};
@@ -622,7 +632,25 @@ TEST(test_chunk_segment, ViewReadStateRetainsColumnsAndSharesDeletes) {
     EXPECT_EQ(retained->get_deleted_count(), 1);
 }
 
-TEST(test_chunk_segment, ViewScopeDoesNotExposePhysicalTTLDependency) {
+TEST(test_chunk_segment, EmptyViewScopeRetainsPrimaryKeyMetadata) {
+    for (auto type : {DataType::INT64, DataType::VARCHAR}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", type);
+        schema->set_primary_field_id(pk);
+        auto layout = std::make_shared<const segcore::SealedFieldLayout>(
+            schema, segcore::LoadScope({}));
+        EXPECT_EQ(layout->get_primary_field_id(), pk);
+        EXPECT_EQ(layout->get_primary_field_type(), type);
+        EXPECT_FALSE(layout->IsFieldInLoadScope(pk));
+        EXPECT_FALSE(layout->ShouldLoadField(pk));
+        segcore::ChunkedSegmentSealedImpl physical(
+            layout, nullptr, segcore::SegcoreConfig::default_config(), 1);
+        auto read = physical.PinReadState();
+        EXPECT_THROW(read->ValidateLogicalFields({pk}), SegcoreError);
+    }
+}
+
+TEST(test_chunk_segment, ViewScopeDoesNotLoadExcludedTTLField) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto ttl = schema->AddDebugField("ttl", DataType::TIMESTAMPTZ);
@@ -630,13 +658,34 @@ TEST(test_chunk_segment, ViewScopeDoesNotExposePhysicalTTLDependency) {
     schema->set_primary_field_id(pk);
     schema->set_ttl_field_id(ttl);
     auto layout = std::make_shared<const segcore::SealedFieldLayout>(
-        schema, segcore::LoadScope({pk.get(), value.get()}));
+        schema,
+        segcore::LoadScope({pk.get(), value.get()}, {pk.get(), value.get()}));
     segcore::ChunkedSegmentSealedImpl physical(
         layout, nullptr, segcore::SegcoreConfig::default_config(), 1);
     auto read = physical.PinReadState();
-    EXPECT_TRUE(layout->ShouldLoadField(ttl));
+    EXPECT_FALSE(layout->IsFieldInLoadScope(ttl));
+    EXPECT_FALSE(layout->ShouldLoadField(ttl));
     EXPECT_NO_THROW(read->ValidateLogicalFields({pk, value}));
     EXPECT_THROW(read->ValidateLogicalFields({ttl}), SegcoreError);
+}
+
+TEST(test_chunk_segment, ViewReadSchemaControlsTTLWithSharedReadState) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto ttl = schema->AddDebugField("ttl", DataType::TIMESTAMPTZ);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_ttl_field_id(ttl);
+    auto layout = std::make_shared<const segcore::SealedFieldLayout>(
+        schema,
+        segcore::LoadScope({pk.get(), ttl.get(), value.get()},
+                           {pk.get(), value.get()}));
+    segcore::ChunkedSegmentSealedImpl physical(
+        layout, nullptr, segcore::SegcoreConfig::default_config(), 1);
+    auto read = physical.PinReadState();
+    // TTL dependencies are eager only when included in the required scope.
+    EXPECT_TRUE(layout->ShouldLoadField(ttl));
+    EXPECT_NO_THROW(read->ValidateLogicalFields({pk, ttl, value}));
 
     // Sharing physical columns must not select the query's TTL policy.
     auto no_ttl = std::make_shared<Schema>();
@@ -1720,6 +1769,75 @@ TEST(test_chunk_segment, InitialSegmentsHavePrivateLoadScopes) {
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(left));
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(right));
     }
+}
+
+TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto dataset = segcore::DataGen(schema, 5, 42);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* base =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    auto schema_proto = schema->ToProto();
+    segcore::Collection collection(&schema_proto);
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    info.set_manifest_path(R"({"ver":3,"base_path":"segment"})");
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    base->SetLoadInfo(info, groups);
+
+    auto reopen = [&](segcore::ChunkedSegmentSealedImpl& read,
+                      const LoonManifest& manifest) {
+        const auto blob = info.SerializeAsString();
+        const int64_t field = pk.get();
+        auto* future = AsyncReopenSealedSegmentWithManifest(
+            {},
+            &read,
+            &collection,
+            reinterpret_cast<const uint8_t*>(blob.data()),
+            blob.size(),
+            &field,
+            1,
+            &manifest);
+        auto release = folly::makeGuard([&] { future_destroy(future); });
+        std::promise<void> ready;
+        auto done = ready.get_future();
+        future_register_ready_callback(
+            future,
+            [](CLockedGoMutex* state) {
+                reinterpret_cast<std::promise<void>*>(state)->set_value();
+            },
+            reinterpret_cast<CLockedGoMutex*>(&ready));
+        done.wait();
+        void* result = nullptr;
+        return future_leak_and_get(future, &result);
+    };
+
+    LoonManifest unused_manifest{};
+    unused_manifest.column_groups.num_of_column_groups = 1;
+    // Import would fail because the nonzero count has no backing array.
+    info.set_manifest_path(R"({"base_path":"segment","ver":3,"size":8})");
+    auto first = base->PinReadState();
+    auto second = first->PinReadState();
+    for (auto* read : {first.get(), second.get()}) {
+        auto status = reopen(*read, unused_manifest);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        EXPECT_EQ(read->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+                  groups);
+    }
+
+    LoonManifest next_manifest{};
+    info.set_manifest_path(R"({"ver":4,"base_path":"segment"})");
+    auto status = reopen(*second, next_manifest);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto next_groups =
+        second->TestGetLoadInfoSnapshot()->GetCachedColumnGroups();
+    EXPECT_NE(next_groups, nullptr);
+    EXPECT_NE(next_groups, groups);
+    EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+              groups);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {
@@ -2995,19 +3113,58 @@ BuildVortexInt64ListArray(const std::vector<VortexInt64ListRow>& rows) {
     return array;
 }
 
+// One row of a nested Array<Array<Int64>> with nullable inner arrays and
+// leaves.
+using VortexInt64NestedRow = std::optional<
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>>>;
+
+std::shared_ptr<arrow::Array>
+BuildVortexInt64NestedArray(const std::vector<VortexInt64NestedRow>& rows) {
+    auto values = std::make_shared<arrow::Int64Builder>();
+    auto inner = std::make_shared<arrow::ListBuilder>(
+        arrow::default_memory_pool(), values);
+    arrow::ListBuilder outer(arrow::default_memory_pool(), inner);
+    for (const auto& row : rows) {
+        if (!row.has_value()) {
+            EXPECT_TRUE(outer.AppendNull().ok());
+            continue;
+        }
+        EXPECT_TRUE(outer.Append().ok());
+        for (const auto& element : *row) {
+            if (!element.has_value()) {
+                EXPECT_TRUE(inner->AppendNull().ok());
+                continue;
+            }
+            EXPECT_TRUE(inner->Append().ok());
+            for (const auto& value : *element) {
+                if (value.has_value()) {
+                    EXPECT_TRUE(values->Append(*value).ok());
+                } else {
+                    EXPECT_TRUE(values->AppendNull().ok());
+                }
+            }
+        }
+    }
+    std::shared_ptr<arrow::Array> array;
+    EXPECT_TRUE(outer.Finish(&array).ok());
+    return array;
+}
+
 VortexColumn::FileInfo
-WriteInt64ListVortexFile(const std::filesystem::path& path,
-                         FieldId field_id,
-                         const std::vector<VortexInt64ListRow>& rows,
-                         int64_t start_index,
-                         const milvus_storage::api::Properties& properties) {
-    auto array = BuildVortexInt64ListArray(rows);
+WriteArrowVortexFile(const std::filesystem::path& path,
+                     FieldId field_id,
+                     const std::shared_ptr<arrow::Array>& array,
+                     int64_t start_index,
+                     const milvus_storage::api::Properties& properties) {
     auto schema = arrow::schema(
         {arrow::field(std::to_string(field_id.get()), array->type(), true)});
     auto batch = arrow::RecordBatch::Make(schema, array->length(), {array});
     auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
     auto writer_result = milvus_storage::vortex::VortexFileWriter::Open(
-        fs, schema, path.string(), properties);
+        fs,
+        schema,
+        path.string(),
+        std::make_shared<const milvus_storage::api::Properties>(properties));
     EXPECT_TRUE(writer_result.ok()) << writer_result.status().ToString();
     if (!writer_result.ok()) {
         return {};
@@ -3030,6 +3187,19 @@ WriteInt64ListVortexFile(const std::filesystem::path& path,
     info.footer_size =
         cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
     return info;
+}
+
+VortexColumn::FileInfo
+WriteInt64ListVortexFile(const std::filesystem::path& path,
+                         FieldId field_id,
+                         const std::vector<VortexInt64ListRow>& rows,
+                         int64_t start_index,
+                         const milvus_storage::api::Properties& properties) {
+    return WriteArrowVortexFile(path,
+                                field_id,
+                                BuildVortexInt64ListArray(rows),
+                                start_index,
+                                properties);
 }
 
 }  // namespace
@@ -3159,4 +3329,162 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
             }
         }
     }
+}
+
+// A nested Array<Array<Int64>> struct sub-field with validity at every level,
+// loaded as Vortex. Row-nullable Vortex output goes through the owned Take with
+// ArrayValueView; the result must equal what BulkArrayValueAt returns for the
+// same rows.
+//   0 [[1, NULL], NULL, []]   1 NULL row   2 []
+//   3 [[NULL], [4, 5]]        4 [[6]]
+TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
+    proto::schema::FieldSchema field_schema;
+    field_schema.set_name("s[nested]");
+    field_schema.set_fieldid(101);
+    field_schema.set_data_type(proto::schema::DataType::Array);
+    field_schema.set_element_type(proto::schema::DataType::Array);
+    field_schema.set_nullable(true);
+    field_schema.set_element_nullable(true);
+    auto* root = field_schema.mutable_type_schema();
+    root->set_nullable(true);
+    auto* inner = root->mutable_array_element();
+    inner->set_nullable(true);
+    auto* leaf = inner->mutable_array_element();
+    leaf->set_nullable(true);
+    leaf->set_leaf_type(proto::schema::DataType::Int64);
+
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto parsed = FieldMeta::ParseFrom(field_schema);
+    const auto field = parsed.get_id();
+    ASSERT_NE(field, pk);
+    schema->AddField(std::move(parsed));
+    const auto& field_meta = (*schema)[field];
+    ASSERT_TRUE(field_meta.is_nested_array());
+    ASSERT_TRUE(field_meta.has_nullable_array_element());
+
+    // DataGen cannot generate nested Arrays; generate the primary key only.
+    auto pk_schema = std::make_shared<Schema>();
+    ASSERT_EQ(pk_schema->AddDebugField("pk", DataType::INT64), pk);
+    pk_schema->set_primary_field_id(pk);
+    constexpr int64_t rows = 5;
+    auto data = segcore::DataGen(pk_schema, rows);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto properties = std::make_shared<milvus_storage::api::Properties>();
+    (*properties)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*properties)[PROPERTY_FS_ROOT_PATH] = std::string("/");
+    auto dir =
+        std::filesystem::temp_directory_path() /
+        ("milvus_segment_vortex_nested_" + std::to_string(::getpid()) + "_" +
+         std::to_string(reinterpret_cast<uintptr_t>(properties.get())));
+    std::filesystem::create_directories(dir);
+    auto dir_guard =
+        folly::makeGuard([&dir] { std::filesystem::remove_all(dir); });
+    using Leaf = std::vector<std::optional<int64_t>>;
+    using Row = std::vector<std::optional<Leaf>>;
+    auto first = WriteArrowVortexFile(
+        dir / "first.vx",
+        field,
+        BuildVortexInt64NestedArray(
+            {Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}}, std::nullopt}),
+        0,
+        *properties);
+    auto second = WriteArrowVortexFile(
+        dir / "second.vx",
+        field,
+        BuildVortexInt64NestedArray(
+            {Row{}, Row{Leaf{std::nullopt}, Leaf{4, 5}}, Row{Leaf{6}}}),
+        2,
+        *properties);
+    std::vector<std::string> field_names{std::to_string(field.get())};
+    auto column_group = std::make_shared<VortexColumnGroup>(
+        std::vector<VortexColumn::FileInfo>{first, second},
+        properties,
+        field_names,
+        field_names.size(),
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+        nullptr);
+    auto column = std::make_shared<VortexColumn>(field,
+                                                 field_meta,
+                                                 std::to_string(field.get()),
+                                                 properties,
+                                                 column_group);
+
+    auto current = sealed->TestGetPublishedStateSnapshot();
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    segcore::ChunkedSegmentSealedImpl::StateDelta initial;
+    initial.fields = current->fields;
+    initial.load_info = current->load_info;
+    initial.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
+    initial.commit_ts = current->commit_ts;
+    auto staged = sealed->TestBuildNextPublishedState(current, initial);
+    segcore::ChunkedSegmentSealedImpl::StateDelta final;
+    final.fields = current->fields;
+    final.load_info = current->load_info;
+    final.commit_ts = current->commit_ts;
+    sealed->TestStageLoadFieldDataThenPublish(field,
+                                              column,
+                                              rows,
+                                              DataType::ARRAY,
+                                              schema,
+                                              runtime,
+                                              staged.get(),
+                                              current,
+                                              final,
+                                              [] {});
+
+    const std::vector<int64_t> offsets{4, 0, 1, 3, 2, 0};
+    auto result = segment->bulk_subscript(
+        nullptr, field, offsets.data(), static_cast<int64_t>(offsets.size()));
+    ASSERT_NE(result, nullptr);
+    const auto& row_valid = GetFieldDataRowValidData(*result);
+    ASSERT_EQ(row_valid.size(), offsets.size());
+    const auto& array_data = result->scalars().array_data();
+    ASSERT_EQ(array_data.data_size(), offsets.size());
+
+    std::vector<ScalarFieldProto> expected(offsets.size());
+    column->BulkArrayValueAt(
+        nullptr,
+        [&](ScalarFieldProto&& value, size_t i) {
+            expected.at(i) = std::move(value);
+        },
+        offsets.data(),
+        offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        SCOPED_TRACE(offsets[i]);
+        EXPECT_EQ(row_valid[i], offsets[i] != 1);
+        if (offsets[i] == 1) {
+            continue;
+        }
+        EXPECT_EQ(array_data.data(i).SerializeAsString(),
+                  expected[i].SerializeAsString());
+    }
+
+    // Row 3: [[NULL], [4, 5]]
+    ArrayValue row3(array_data.data(3), field_meta.get_array_type_schema());
+    auto view = row3.View();
+    ASSERT_FALSE(view.is_null());
+    ASSERT_EQ(view.size(), 2);
+    auto first_inner = view.array_at(0);
+    ASSERT_EQ(first_inner.size(), 1);
+    EXPECT_FALSE(first_inner.is_valid(0));
+    auto second_inner = view.array_at(1);
+    ASSERT_EQ(second_inner.size(), 2);
+    EXPECT_EQ(second_inner.get_data_unchecked<int64_t>(0), 4);
+    EXPECT_EQ(second_inner.get_data_unchecked<int64_t>(1), 5);
+    // Row 0: [[1, NULL], NULL, []]
+    ArrayValue row0(array_data.data(1), field_meta.get_array_type_schema());
+    auto view0 = row0.View();
+    ASSERT_EQ(view0.size(), 3);
+    EXPECT_TRUE(view0.is_valid(0));
+    EXPECT_FALSE(view0.is_valid(1));
+    EXPECT_TRUE(view0.is_valid(2));
+    EXPECT_EQ(view0.array_at(0).get_data_unchecked<int64_t>(0), 1);
+    EXPECT_FALSE(view0.array_at(0).is_valid(1));
+    EXPECT_TRUE(view0.array_at(2).empty());
 }

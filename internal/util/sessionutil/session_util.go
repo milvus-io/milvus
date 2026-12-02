@@ -63,10 +63,6 @@ const (
 
 var errSessionVersionCheckFailure = errors.New("session version check failure")
 
-// transientEtcdErrRetryInterval is how long ProcessActiveStandBy waits before
-// retrying a registration that failed with a transient etcd error.
-var transientEtcdErrRetryInterval = time.Second
-
 // errSessionExpiredAtClientSide is a keepalive deadline cause compared by
 // identity via errors.Is(context.Cause(ctx), ...). It must stay a bare
 // package-level sentinel rather than a merr error: merr's errors.Is walks the
@@ -317,13 +313,13 @@ func NewSessionWithEtcd(ctx context.Context, metaRoot string, client *clientv3.C
 
 // Init will initialize base struct of the Session, including ServerName, ServerID,
 // Address, Exclusive. ServerID is obtained in getServerID.
-func (s *Session) Init(serverName, address string, exclusive bool) {
+func (s *Session) Init(serverName, address string, exclusive bool) error {
 	s.ServerName = serverName
 	s.Address = address
 	s.Exclusive = exclusive
 	serverID, err := s.getServerID()
 	if err != nil {
-		panic(err)
+		return s.wrapContextErr(err)
 	}
 	s.ServerID = serverID
 	s.ServerLabels = getServerLabelsFromEnv(serverName)
@@ -335,6 +331,7 @@ func (s *Session) Init(serverName, address string, exclusive bool) {
 		mlog.Int64("serverID", s.ServerID),
 		mlog.String("address", address),
 	))
+	return nil
 }
 
 // String makes Session struct able to be logged by zap
@@ -342,15 +339,48 @@ func (s *Session) String() string {
 	return fmt.Sprintf("Session:<ServerID: %d, ServerName: %s, Version: %s>", s.ServerID, s.ServerName, s.Version.String())
 }
 
-// Register will process keepAliveResponse to keep alive with etcd.
-func (s *Session) Register() {
+// Register registers the session with etcd and starts the keepalive loop.
+func (s *Session) Register() error {
 	err := s.registerService()
 	if err != nil {
-		s.Logger().Error(s.ctx, "register failed", mlog.Err(err))
-		panic(err)
+		err = s.wrapContextErr(err)
+		if s.ctx.Err() != nil {
+			s.Logger().Info(s.ctx, "register canceled", mlog.Err(err))
+		} else {
+			s.Logger().Error(s.ctx, "register failed", mlog.Err(err))
+		}
+		return err
+	}
+	if err := s.ctx.Err(); err != nil {
+		s.revokeLease()
+		s.Logger().Info(s.ctx, "register canceled", mlog.Err(err))
+		return err
 	}
 	s.UpdateRegistered(true)
 	s.startKeepAliveLoop()
+	return nil
+}
+
+func (s *Session) wrapContextErr(err error) error {
+	if ctxErr := s.ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return merr.Combine(ctxErr, err)
+	}
+	return err
+}
+
+// revokeLease revokes the currently held lease using a short-lived background
+// context so cleanup succeeds even when s.ctx is already canceled.
+func (s *Session) revokeLease() {
+	if s.LeaseID == nil || s.etcdCli == nil {
+		return
+	}
+	leaseID := *s.LeaseID
+	s.LeaseID = nil
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := s.etcdCli.Revoke(ctx, leaseID); err != nil {
+		s.Logger().Warn(ctx, "failed to revoke lease after aborted registration", mlog.Int64("leaseID", int64(leaseID)), mlog.Err(err))
+	}
 }
 
 func (s *Session) GetRegisteredRevision() int64 {
@@ -371,8 +401,8 @@ func (s *Session) isCoordinator() bool {
 }
 
 // checkVersion checks the version of the session and returns the error if the version is not found or expired.
-func (s *Session) checkVersionForCoordinator() (*mvccpb.KeyValue, error) {
-	resp, err := s.etcdCli.Get(s.ctx, s.versionKey)
+func (s *Session) checkVersionForCoordinator(ctx context.Context) (*mvccpb.KeyValue, error) {
+	resp, err := s.etcdCli.Get(ctx, s.versionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -516,7 +546,14 @@ func (s *Session) registerService() error {
 			s.Logger().Error(s.ctx, "register service: failed to grant lease from etcd", mlog.Err(err))
 			return err
 		}
-		s.LeaseID = &resp.ID
+		leaseID := resp.ID
+		s.LeaseID = &leaseID
+		registered := false
+		defer func() {
+			if !registered {
+				s.revokeLease()
+			}
+		}()
 
 		sessionJSON, err := json.Marshal(s)
 		if err != nil {
@@ -528,13 +565,13 @@ func (s *Session) registerService() error {
 			clientv3.Compare(clientv3.Version(completeKey), "=", 0),
 		}
 		ops := []clientv3.Op{
-			clientv3.OpPut(completeKey, string(sessionJSON), clientv3.WithLease(resp.ID)),
+			clientv3.OpPut(completeKey, string(sessionJSON), clientv3.WithLease(leaseID)),
 		}
 
 		// if enable active-standby, we don't need to check the version now,
 		// only check the version when the standby is activated.
 		if s.isCoordinator() && !s.enableActiveStandBy {
-			if ops, compareOps, err = s.getOpsForCoordinator(ops, compareOps, sessionJSON); err != nil {
+			if ops, compareOps, err = s.getOpsForCoordinator(s.ctx, ops, compareOps, sessionJSON); err != nil {
 				return err
 			}
 		}
@@ -547,6 +584,10 @@ func (s *Session) registerService() error {
 		if txnResp != nil && !txnResp.Succeeded {
 			return merr.WrapErrServiceUnavailableMsg("CompareAndSwap failed for session key %s: compare is false", s.ServerName)
 		}
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		registered = true
 		if !s.enableActiveStandBy {
 			s.registeredRevision.Store(txnResp.Header.GetRevision())
 		}
@@ -557,8 +598,8 @@ func (s *Session) registerService() error {
 }
 
 // getOpsForCoordinator gets the ops and compare ops for coordinator.
-func (s *Session) getOpsForCoordinator(ops []clientv3.Op, compareOps []clientv3.Cmp, sessionJSON []byte) ([]clientv3.Op, []clientv3.Cmp, error) {
-	previousVersion, err := s.checkVersionForCoordinator()
+func (s *Session) getOpsForCoordinator(ctx context.Context, ops []clientv3.Op, compareOps []clientv3.Cmp, sessionJSON []byte) ([]clientv3.Op, []clientv3.Cmp, error) {
+	previousVersion, err := s.checkVersionForCoordinator(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -604,6 +645,7 @@ func (s *Session) processKeepAliveResponse() {
 			s.Logger().Error(s.ctx, "failed to revoke lease", mlog.Err(err), mlog.Int64("leaseID", int64(*s.LeaseID)))
 		}
 		s.Logger().Info(s.ctx, "lease revoked successfully", mlog.Int64("leaseID", int64(*s.LeaseID)))
+		liveSessions.Delete(s)
 		s.wg.Done()
 	}()
 
@@ -688,8 +730,31 @@ func (s *Session) checkKeepaliveTTL(nextKeepaliveInstant time.Time) error {
 }
 
 func (s *Session) startKeepAliveLoop() {
+	liveSessions.Store(s, struct{}{})
 	s.wg.Add(1)
 	go s.processKeepAliveResponse()
+}
+
+// liveSessions holds the sessions whose lease this process keeps alive.
+var liveSessions sync.Map
+
+// RevokeLeasesBeforeExit revokes every lease this process keeps alive. A forced
+// exit skips the graceful stop that would revoke them, so without this a
+// standby coordinator waits out the session TTL before it can take over.
+// Call it immediately before exiting: once a lease is gone, a standby may
+// become active.
+func RevokeLeasesBeforeExit(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	liveSessions.Range(func(key, _ any) bool {
+		s := key.(*Session)
+		if _, err := s.etcdCli.Revoke(ctx, *s.LeaseID); err != nil {
+			s.Logger().Warn(ctx, "failed to revoke lease before exit", mlog.Int64("leaseID", int64(*s.LeaseID)), mlog.Err(err))
+			return true
+		}
+		s.Logger().Info(ctx, "lease revoked before exit", mlog.Int64("leaseID", int64(*s.LeaseID)))
+		return true
+	})
 }
 
 // GetSessions will get all sessions registered in etcd.
@@ -747,6 +812,14 @@ func (s *Session) GetSessionsWithVersionRange(prefix string, r semver.Range) (ma
 	return res, resp.Header.Revision, nil
 }
 
+func sessionRequestContext(parent context.Context) (context.Context, context.CancelFunc) {
+	timeout := paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 func (s *Session) GoingStop() error {
 	if s == nil || s.etcdCli == nil || s.LeaseID == nil {
 		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
@@ -757,11 +830,7 @@ func (s *Session) GoingStop() error {
 	}
 
 	completeKey := s.getCompleteKey()
-	timeout := paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	ctx, cancel := sessionRequestContext(s.ctx)
 	defer cancel()
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot
@@ -994,7 +1063,7 @@ func (w *sessionWatcher) handleWatchErr(err error) error {
 	// watcher is stopped: deciding that etcd has been unavailable for too long
 	// belongs to the session keepalive, which exits the process once the lease
 	// really expires. A non-transient failure aborts immediately.
-	if reErr := retry.Do(w.ctx, w.handleReWatch, retry.Attempts(0), retry.RetryErr(etcd.IsRetriableWatchErr)); reErr != nil {
+	if reErr := retry.Handle(w.ctx, w.handleReWatch, retry.Attempts(0)); reErr != nil {
 		if w.ctx.Err() != nil {
 			return w.ctx.Err()
 		}
@@ -1009,10 +1078,10 @@ func (w *sessionWatcher) handleWatchErr(err error) error {
 // sessions (a unary request that also refreshes the etcd auth token), opens a
 // fresh watch stream from the new revision, then replays the sessions through
 // the rewatch hook.
-func (w *sessionWatcher) handleReWatch() (err error) {
+func (w *sessionWatcher) handleReWatch() (retryable bool, err error) {
 	sessions, revision, err := w.s.GetSessions(w.ctx, w.prefix)
 	if err != nil {
-		return err
+		return etcd.IsRequestTimeout(err) || etcd.IsRetriableWatchErr(err), err
 	}
 	// A failed attempt runs again, so its watch must not stay open on w.ctx.
 	watchCtx, cancelWatch := context.WithCancel(w.ctx)
@@ -1024,24 +1093,27 @@ func (w *sessionWatcher) handleReWatch() (err error) {
 	rch := w.s.etcdCli.Watch(watchCtx, path.Join(w.s.metaRoot, DefaultServiceRoot, w.prefix), clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithRev(revision), clientv3.WithCreatedNotify())
 	// Watch returns once the stream is created or rejected. A rejection, e.g. by a
 	// learner, must fail this attempt: the read above keeps succeeding, so without
-	// retry.Do's backoff this would spin and replay the sessions every time.
+	// the recovery backoff this would spin and replay the sessions every time.
 	created := <-rch
 	if err = created.Err(); err != nil {
-		return err
+		return etcd.IsRetriableWatchErr(err), err
 	}
-	if w.ctx.Err() != nil {
-		return w.ctx.Err()
+	if err = w.ctx.Err(); err != nil {
+		return false, err
 	}
 	if w.rewatch == nil {
 		mlog.Warn(w.ctx, "re-watch session service but no rewatch logic provided", mlog.String("prefix", w.prefix))
 	} else if err = w.rewatch(sessions); err != nil {
-		return err
+		return retry.IsRecoverable(err) && etcd.IsRetriableWatchErr(err), err
+	}
+	if err = w.ctx.Err(); err != nil {
+		return false, err
 	}
 	if w.cancelRch != nil {
 		w.cancelRch()
 	}
 	w.rch, w.cancelRch = rch, cancelWatch
-	return nil
+	return false, nil
 }
 
 func (w *sessionWatcher) EventChannel() <-chan *SessionEvent {
@@ -1126,10 +1198,12 @@ func (s *Session) ProcessActiveStandBy(activateFunc func() error) error {
 	}
 
 	registerActiveFn := func() (bool, int64, error) {
+		ctx, cancel := sessionRequestContext(s.ctx)
+		defer cancel()
 		for _, role := range oldRoles {
-			sessions, _, err := s.GetSessions(s.ctx, role)
+			sessions, _, err := s.GetSessions(ctx, role)
 			if err != nil {
-				if etcd.IsRetriableEtcdErr(err) {
+				if etcd.IsRetriableStartupErr(err) {
 					// Do not skip the legacy session check just because etcd is
 					// briefly unavailable; retry the whole registration instead.
 					return false, -1, err
@@ -1165,12 +1239,12 @@ func (s *Session) ProcessActiveStandBy(activateFunc func() error) error {
 		}
 
 		if s.isCoordinator() {
-			if ops, compareOps, err = s.getOpsForCoordinator(ops, compareOps, sessionJSON); err != nil {
+			if ops, compareOps, err = s.getOpsForCoordinator(ctx, ops, compareOps, sessionJSON); err != nil {
 				return false, -1, err
 			}
 		}
 
-		txnResp, err := s.etcdCli.Txn(s.ctx).If(compareOps...).Then(ops...).Else(clientv3.OpGet(s.activeKey)).Commit()
+		txnResp, err := s.etcdCli.Txn(ctx).If(compareOps...).Then(ops...).Else(clientv3.OpGet(s.activeKey)).Commit()
 		if err != nil {
 			mlog.Error(context.TODO(), "register active key to etcd failed", mlog.Err(err))
 			return false, -1, err
@@ -1209,7 +1283,13 @@ func (s *Session) ProcessActiveStandBy(activateFunc func() error) error {
 	}()
 
 	for {
-		registered, revision, err := registerActiveFn()
+		var registered bool
+		var revision int64
+		err := etcd.RetryAtStartup(s.ctx, func() error {
+			var err error
+			registered, revision, err = registerActiveFn()
+			return err
+		})
 		if err != nil {
 			if err == merr.ErrOldSessionExists {
 				// If old session exists, wait and retry
@@ -1220,21 +1300,6 @@ func (s *Session) ProcessActiveStandBy(activateFunc func() error) error {
 				}
 				continue
 			}
-			if etcd.IsRetriableEtcdErr(err) {
-				// etcd is briefly unavailable, e.g. a member restart or a leader
-				// election. Txn is not retried by clientv3, so retry the
-				// registration here; registerActiveFn detects an attempt that
-				// was applied despite the error.
-				mlog.Warn(s.ctx, "register active key hit a transient etcd error, retry", mlog.Err(err))
-				select {
-				case <-time.After(transientEtcdErrRetryInterval):
-				case <-s.ctx.Done():
-					return s.ctx.Err()
-				}
-				continue
-			}
-			// Some error such as ErrLeaseNotFound, is not retryable.
-			// Just return error to stop the standby process and wait for retry.
 			return err
 		}
 		if registered {

@@ -6,6 +6,9 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
+	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -27,9 +30,11 @@ type QueryViewClient interface {
 
 	// SearchOnView executes a QueryView search on the StreamingNode owning the pchannel.
 	SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
+	SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error)
 
 	// QueryOnView executes a QueryView retrieve on the StreamingNode owning the pchannel.
 	QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
+	QueryOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error)
 }
 
 type queryViewClient struct {
@@ -57,29 +62,43 @@ func (hc *handlerClientImpl) QueryViewClient() QueryViewClient {
 }
 
 func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	result, err := executeQueryPlanRPC(ctx, qvc, shardID.VChannel, "QueryPlanService.GetQueryPlan", func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetQueryPlanResponse, error) {
+	result, err := executeQueryPlanRPC(ctx, qvc, shardID.VChannel, viewpb.QueryPlanService_GetQueryPlan_FullMethodName, func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetQueryPlanResponse, error) {
 		return client.GetQueryPlan(ctx, req)
 	})
 	return result, err
 }
 
 func (qvc *queryViewClient) GetMVCCTimestamp(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
-	result, err := executeQueryPlanRPC(ctx, qvc, shardID.VChannel, "QueryPlanService.GetMVCCTimestamp", func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetMVCCTimestampResponse, error) {
+	result, err := executeQueryPlanRPC(ctx, qvc, shardID.VChannel, viewpb.QueryPlanService_GetMVCCTimestamp_FullMethodName, func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetMVCCTimestampResponse, error) {
 		return client.GetMVCCTimestamp(ctx, req)
 	})
 	return result, err
 }
 
 func (qvc *queryViewClient) SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.SearchOnView", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.SearchOnViewResponse, error) {
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_SearchOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.SearchOnViewResponse, error) {
 		return client.SearchOnView(ctx, req)
 	})
 	return result, err
 }
 
+func (qvc *queryViewClient) SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.SearchOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (searchreducestream.ReduceStream, error) {
+		return reduce.NewSearchGRPCReduceStream(ctx, client, req)
+	})
+	return result, err
+}
+
 func (qvc *queryViewClient) QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.QueryOnView", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_QueryOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
 		return client.QueryOnView(ctx, req)
+	})
+	return result, err
+}
+
+func (qvc *queryViewClient) QueryOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.QueryOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (queryreducestream.ReduceStream, error) {
+		return reduce.NewQueryGRPCReduceStream(ctx, client, req)
 	})
 	return result, err
 }
@@ -93,13 +112,13 @@ func executeQueryPlanRPC[T any](
 ) (T, error) {
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
 	logger := mlog.With(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
-	return executeViewRPC(ctx, qvc, logger, pchannel, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
+	return executeViewRPC(ctx, qvc, logger, pchannel, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.queryPlanService.GetService(ctx)
 		if err != nil {
 			return viewRPCResult[T]{}, err
 		}
 		resp, err := call(ctx, client)
-		return viewRPCResult[T]{resp: resp, err: viewerror.ConvertViewError(method, err)}, nil
+		return viewRPCResult[T]{resp: resp, err: err}, nil
 	})
 }
 
@@ -111,13 +130,13 @@ func executeViewQueryRPC[T any](
 	call func(context.Context, viewpb.ViewQueryServiceClient) (T, error),
 ) (T, error) {
 	logger := mlog.With(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
-	return executeViewRPC(ctx, qvc, logger, pchannel.Name, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
+	return executeViewRPC(ctx, qvc, logger, pchannel.Name, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.viewQueryService.GetService(ctx)
 		if err != nil {
 			return viewRPCResult[T]{}, err
 		}
 		resp, err := call(ctx, client)
-		return viewRPCResult[T]{resp: resp, err: viewerror.ConvertViewError(method, err)}, nil
+		return viewRPCResult[T]{resp: resp, err: err}, nil
 	})
 }
 
@@ -126,6 +145,7 @@ func executeViewRPC[T any](
 	qvc *queryViewClient,
 	logger *mlog.Logger,
 	pchannel string,
+	method string,
 	call func(context.Context, *types.PChannelInfoAssigned) (viewRPCResult[T], error),
 ) (T, error) {
 	var zero T

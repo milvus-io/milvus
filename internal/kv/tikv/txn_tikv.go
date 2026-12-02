@@ -21,12 +21,14 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	tikverr "github.com/tikv/client-go/v2/error"
 	tikv "github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/txnkv"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
@@ -38,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	_ "github.com/milvus-io/milvus/pkg/v3/util/resource" // Register the shared protobuf codec before Params starts etcd RPCs.
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -68,11 +71,7 @@ const (
 
 var Params *paramtable.ComponentParam = paramtable.Get()
 
-var (
-	// errPredicateNotMet marks deterministic predicate mismatches inside write transaction builds.
-	errPredicateNotMet = errors.New("predicate not met")
-	errBuildAbort      = errors.New("deterministic build error")
-)
+var errBuildAbort = errors.New("deterministic build error")
 
 func wrapWriteBuildErr(reason string, err error) error {
 	wrapped := merr.WrapErrIoFailedReason(reason, err.Error())
@@ -83,7 +82,7 @@ func wrapWriteBuildErr(reason string, err error) error {
 }
 
 func markPredicateNotMet(err error) error {
-	return markBuildAbort(errors.Mark(err, errPredicateNotMet))
+	return markBuildAbort(errors.Mark(err, predicates.ErrNotMet))
 }
 
 func markBuildAbort(err error) error {
@@ -125,6 +124,11 @@ var (
 	writeTxnRetryAttempts = uint(5)
 	writeTxnRetrySleep    = 200 * time.Millisecond
 )
+
+// pessimisticLockWait is the longest time that one pessimistic lock attempt
+// on the predicate keys waits for another transaction that holds the lock.
+// Declared as a var so tests can lower it.
+var pessimisticLockWait = 3 * time.Second
 
 var EmptyValueByte = []byte(EmptyValueString)
 
@@ -226,8 +230,11 @@ func (kv *txnTiKV) Has(ctx context.Context, key string) (bool, error) {
 	return true, nil
 }
 
+// rollbackOnFailure rolls back a failed transaction when EnableRollback is
+// set, and always rolls back a failed pessimistic transaction, which holds
+// locks that would otherwise stay until their TTL ends.
 func rollbackOnFailure(err *error, txn *transaction.KVTxn) {
-	if *err != nil && EnableRollback == true {
+	if *err != nil && (EnableRollback || txn.IsPessimistic()) {
 		txn.Rollback()
 	}
 }
@@ -496,6 +503,143 @@ func (kv *txnTiKV) RemoveWithPrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// guardsUnwrittenKey reports whether a value or existence predicate targets a
+// key for which written returns false.
+func guardsUnwrittenKey(preds []predicates.Predicate, written func(key string) bool) bool {
+	for _, pred := range preds {
+		switch pred.Target() {
+		case predicates.PredTargetValueEqual, predicates.PredTargetKeyExist, predicates.PredTargetKeyNotExist:
+			if !written(pred.Key()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// beginPredicateTxn prepares txn for preds. TiKV transactions are optimistic,
+// and an optimistic transaction detects a conflict only on the keys that it
+// writes or locks; even a key locked without a write conflicts with every
+// later transaction that locks it. When a value or existence predicate
+// targets a key that the call does not write, as a guard on another record, the transaction
+// becomes pessimistic and takes a pessimistic lock on every predicate key at a
+// fresh timestamp. Concurrent guarded writes then wait for each other instead
+// of failing, and a concurrent change of a guarded key either waits for the
+// lock or is seen by the predicate. It returns the locked values by key, or
+// nil when the transaction stays optimistic.
+func (kv *txnTiKV) beginPredicateTxn(ctx context.Context, txn *transaction.KVTxn, preds []predicates.Predicate, written func(key string) bool) (map[string]tikv.ReturnedValue, error) {
+	if !guardsUnwrittenKey(preds, written) {
+		return nil, nil
+	}
+	if err := checkPredicateShapes(preds); err != nil {
+		return nil, err
+	}
+	txn.SetPessimistic(true)
+	keys := make([][]byte, 0, len(preds))
+	seen := typeutil.NewSet[string]()
+	for _, pred := range preds {
+		key := kv.GetPath(pred.Key())
+		if !seen.Contain(key) {
+			seen.Insert(key)
+			keys = append(keys, []byte(key))
+		}
+	}
+	for {
+		forUpdateTS, err := kv.txn.CurrentTimestamp(oracle.GlobalTxnScope)
+		if err != nil {
+			return nil, merr.WrapErrIoFailedReason("failed to get the timestamp of the predicate lock", err.Error())
+		}
+		lockCtx := tikv.NewLockCtx(forUpdateTS, pessimisticLockWait.Milliseconds(), time.Now())
+		lockCtx.InitReturnValues(len(keys))
+		err = txn.LockKeys(ctx, lockCtx, keys...)
+		if err == nil {
+			return lockCtx.Values, nil
+		}
+		// the key changed after forUpdateTS, for example while the lock
+		// waited for another writer: lock again at a newer timestamp, until
+		// the request times out
+		if tikverr.IsErrWriteConflict(err) && ctx.Err() == nil {
+			continue
+		}
+		return nil, merr.WrapErrIoFailedReason("failed to lock the predicate keys", err.Error())
+	}
+}
+
+// checkPredicateShapes rejects an invalid predicate before any read.
+func checkPredicateShapes(preds []predicates.Predicate) error {
+	for _, pred := range preds {
+		switch pred.Target() {
+		case predicates.PredTargetValueEqual, predicates.PredTargetKeyNotExist, predicates.PredTargetKeyExist:
+		case predicates.PredTargetUnchangedSince:
+			return errUnchangedSinceUnsupported()
+		default:
+			return markBuildAbort(merr.WrapErrParameterInvalid("valid predicate target", fmt.Sprintf("%d", pred.Target())))
+		}
+	}
+	return nil
+}
+
+// checkPredicates evaluates each predicate against txn, or against locked
+// when it is not nil (the values from beginPredicateTxn). It returns an error
+// marked as predicate-not-met when a predicate does not hold, an unmarked IO
+// error when the target key cannot be read, and a build-abort ParameterInvalid
+// error for an invalid predicate, which is rejected before any read.
+func (kv *txnTiKV) checkPredicates(ctx context.Context, txn *transaction.KVTxn, preds []predicates.Predicate, locked map[string]tikv.ReturnedValue) error {
+	for _, pred := range preds {
+		switch pred.Target() {
+		case predicates.PredTargetValueEqual:
+			val, exists, err := kv.readPredicateTarget(ctx, txn, pred, locked)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return markPredicateNotMet(merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), tikverr.ErrNotExist.Error()))
+			}
+			if !pred.IsTrue(decodeValue(val)) {
+				return markPredicateNotMet(merr.WrapErrIoFailedReason("failed to meet predicate", fmt.Sprintf("key=%s, value=%v", pred.Key(), pred.TargetValue())))
+			}
+		case predicates.PredTargetKeyNotExist, predicates.PredTargetKeyExist:
+			wantExists := pred.Target() == predicates.PredTargetKeyExist
+			_, exists, err := kv.readPredicateTarget(ctx, txn, pred, locked)
+			if err != nil {
+				return err
+			}
+			if exists != wantExists {
+				return markPredicateNotMet(merr.WrapErrIoFailedReason("failed to meet predicate", fmt.Sprintf("key=%s, exists=%t", pred.Key(), exists)))
+			}
+		case predicates.PredTargetUnchangedSince:
+			return errUnchangedSinceUnsupported()
+		default:
+			return markBuildAbort(merr.WrapErrParameterInvalid("valid predicate target", fmt.Sprintf("%d", pred.Target())))
+		}
+	}
+	return nil
+}
+
+// errUnchangedSinceUnsupported rejects a revision guard: this KV reports no
+// revision to read at, so no caller holds one to guard with.
+func errUnchangedSinceUnsupported() error {
+	return markBuildAbort(merr.Wrap(merr.ErrServiceUnimplemented, "tikv kv has no revision to guard a write with"))
+}
+
+// readPredicateTarget reads the target key of pred inside txn, or from locked
+// when it is not nil. A missing key returns exists=false and no error; any
+// other read failure is an IO error.
+func (kv *txnTiKV) readPredicateTarget(ctx context.Context, txn *transaction.KVTxn, pred predicates.Predicate, locked map[string]tikv.ReturnedValue) ([]byte, bool, error) {
+	if locked != nil {
+		v := locked[kv.GetPath(pred.Key())]
+		return v.Value, v.Exists, nil
+	}
+	val, err := txn.Get(ctx, []byte(kv.GetPath(pred.Key())))
+	if err != nil {
+		if errors.Is(err, tikverr.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), err.Error())
+	}
+	return val.Value, true, nil
+}
+
 // MultiSaveAndRemove saves the key-value pairs and removes the keys in a transaction.
 func (kv *txnTiKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
 	start := time.Now()
@@ -510,19 +654,14 @@ func (kv *txnTiKV) MultiSaveAndRemove(ctx context.Context, saves map[string]stri
 	removeKeys := typeutil.NewSet(removals...)
 	removals = removeKeys.Complement(saveKeys).Collect()
 
+	written := func(key string) bool { return saveKeys.Contain(key) || removeKeys.Contain(key) }
 	loggingErr = kv.runWriteTxnWithRetry(ctx, "MultiSaveAndRemove", func(txn *transaction.KVTxn) error {
-		for _, pred := range preds {
-			key := kv.GetPath(pred.Key())
-			val, err := txn.Get(ctx, []byte(key))
-			if err != nil {
-				if errors.Is(err, tikverr.ErrNotExist) {
-					return markPredicateNotMet(merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), err.Error()))
-				}
-				return merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), err.Error())
-			}
-			if !pred.IsTrue(val.Value) {
-				return markPredicateNotMet(merr.WrapErrIoFailedReason("failed to meet predicate", fmt.Sprintf("key=%s, value=%v", pred.Key(), pred.TargetValue())))
-			}
+		locked, err := kv.beginPredicateTxn(ctx, txn, preds, written)
+		if err != nil {
+			return err
+		}
+		if err := kv.checkPredicates(ctx, txn, preds, locked); err != nil {
+			return err
 		}
 
 		for _, key := range removals {
@@ -561,19 +700,19 @@ func (kv *txnTiKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[s
 	var loggingErr error
 	defer logWarnOnFailure(&loggingErr, "txnTiKV MultiSaveAndRemoveWithPrefix() error", mlog.Strings("saveKeys", lo.Keys(saves)), mlog.Strings("removes", removals), mlog.Int("saveLength", len(saves)), mlog.Int("removeLength", len(removals)))
 
+	written := func(key string) bool {
+		if _, ok := saves[key]; ok {
+			return true
+		}
+		return lo.SomeBy(removals, func(prefix string) bool { return strings.HasPrefix(key, prefix) })
+	}
 	loggingErr = kv.runWriteTxnWithRetry(ctx, "MultiSaveAndRemoveWithPrefix", func(txn *transaction.KVTxn) error {
-		for _, pred := range preds {
-			key := kv.GetPath(pred.Key())
-			val, err := txn.Get(ctx, []byte(key))
-			if err != nil {
-				if errors.Is(err, tikverr.ErrNotExist) {
-					return markPredicateNotMet(merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), err.Error()))
-				}
-				return merr.WrapErrIoFailedReason(fmt.Sprintf("failed to read predicate target (%s:%v) for MultiSaveAndRemove", pred.Key(), pred.TargetValue()), err.Error())
-			}
-			if !pred.IsTrue(val.Value) {
-				return markPredicateNotMet(merr.WrapErrIoFailedReason("failed to meet predicate", fmt.Sprintf("key=%s, value=%v", pred.Key(), pred.TargetValue())))
-			}
+		locked, err := kv.beginPredicateTxn(ctx, txn, preds, written)
+		if err != nil {
+			return err
+		}
+		if err := kv.checkPredicates(ctx, txn, preds, locked); err != nil {
+			return err
 		}
 
 		// Remove keys with prefix
@@ -676,13 +815,7 @@ func (kv *txnTiKV) WalkWithPrefix(ctx context.Context, prefix string, pagination
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		// Grab value for empty check
-		byteVal := iter.Value()
-		// Check if empty val and replace with placeholder
-		if isEmptyByte(byteVal) {
-			byteVal = []byte{}
-		}
-		err = fn(iter.Key(), byteVal)
+		err = fn(iter.Key(), decodeValue(iter.Value()))
 		if err != nil {
 			return err
 		}
@@ -865,10 +998,21 @@ func (kv *txnTiKV) removeTiKVMeta(ctx context.Context, key string) error {
 	return err
 }
 
+// CompareVersionAndSwap supports only version 0, which etcd gives a key that
+// does not exist: it saves target when key is absent and reports false when key
+// exists, as a save guarded by KeyNotExist. TiKV keeps no per-key version
+// counter, so any other version stays unimplemented.
 func (kv *txnTiKV) CompareVersionAndSwap(ctx context.Context, key string, version int64, target string) (bool, error) {
-	err := errors.Wrap(merr.ErrServiceUnimplemented, "CompareVersionAndSwap is under deprecation")
-	logWarnOnFailure(&err, "Unimplemented")
-	return false, err
+	if version != 0 {
+		err := errors.Wrap(merr.ErrServiceUnimplemented, "CompareVersionAndSwap is under deprecation")
+		logWarnOnFailure(&err, "Unimplemented")
+		return false, err
+	}
+	err := kv.MultiSaveAndRemove(ctx, map[string]string{key: target}, nil, predicates.KeyNotExist(key))
+	if errors.Is(err, predicates.ErrNotMet) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // CheckElapseAndWarn checks the elapsed time and warns if it is too long.
@@ -882,27 +1026,23 @@ func CheckElapseAndWarn(start time.Time, message string, fields ...mlog.Field) b
 	return false
 }
 
-// Since TiKV cannot store empty key values, we assign them a placeholder held by EmptyValue.
-// Upon loading, we need to check if the returned value is the placeholder.
-func isEmptyByte(value []byte) bool {
-	return bytes.Equal(value, EmptyValueByte) || len(value) == 0
-}
-
-// Return an empty string if the value is the Empty placeholder, else return actual string value.
 func convertEmptyByteToString(value []byte) string {
-	if isEmptyByte(value) {
-		return ""
-	}
-	return string(value)
+	return string(decodeValue(value))
 }
 
-// Convert string into EmptyValue if empty else cast to []byte. Will throw error if value is equal
-// to the EmptyValueString.
 func convertEmptyStringToByte(value string) ([]byte, error) {
-	if len(value) == 0 {
+	if value == "" {
 		return EmptyValueByte, nil
-	} else if value == EmptyValueString {
+	}
+	if value == EmptyValueString {
 		return nil, merr.WrapErrParameterInvalidMsg("value for key is reserved by EmptyValue: %s", EmptyValueString)
 	}
 	return []byte(value), nil
+}
+
+func decodeValue(value []byte) []byte {
+	if len(value) == 0 || bytes.Equal(value, EmptyValueByte) {
+		return []byte{}
+	}
+	return value
 }

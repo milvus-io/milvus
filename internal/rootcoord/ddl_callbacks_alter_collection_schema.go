@@ -88,6 +88,10 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	}
 	if plan.HasField() {
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			schema := coll.ToCollectionSchemaPB()
+			if typeutil.IsExternalCollection(schema) && !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+				return merr.WrapErrParameterInvalidMsg("external collection %s does not support adding struct sub-fields", coll.Name)
+			}
 			if err := prepareAlterSchemaAddStructSubField(coll, plan); err != nil {
 				return err
 			}
@@ -129,12 +133,30 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	if err != nil {
 		return err
 	}
+	if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+		if err := alignMilvusTableAddedStructFields(ctx, coll, schema); err != nil {
+			return err
+		}
+		properties = updateMaxFieldIDProperty(properties, maxAssignedFieldIDFromSchema(schema))
+		schema.Properties = properties
+	}
 	if err := validateSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 	if plan.HasFunction() {
 		if err := validator.ValidateFunction(schema, plan.Function.GetName(), true); err != nil {
 			return merr.Wrap(err, "invalid function schema")
+		}
+		// The Coordinator is the authoritative admission boundary: older Proxy
+		// versions or direct callers must not commit an impossible handoff.
+		if err := schemautil.ValidateAddFunctionRequiresStorageV3(); err != nil {
+			return err
+		}
+		if err := schemautil.ValidateAddFunctionInputNotText(schema, plan.Function); err != nil {
+			return err
+		}
+		if typeutil.IsExternalCollection(schema) {
+			return merr.WrapErrParameterInvalidMsg("adding a function to an external collection cannot backfill historical outputs")
 		}
 	}
 	if err := typeutil.ValidateExternalCollectionResolvedSchema(schema); err != nil {
@@ -182,7 +204,7 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 				BoundFieldIndexes: boundFieldIndexes,
 			},
 		}).
-		WithBroadcast(coll.VirtualChannelNames).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)
@@ -346,10 +368,30 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if !field.GetElementNullable() {
 		return merr.WrapErrParameterInvalidMsg("added sub-field %q of struct field %q must set element_nullable=true", originalName, parent.Name)
 	}
-	if err := validateAddedStructSubFieldProperties(originalName, field); err != nil {
+	if err := schemautil.FillAddedStructSubFieldMaxCapacity(model.MarshalStructArrayFieldModel(parent), field); err != nil {
+		return err
+	}
+	validationField := field
+	if typeutil.NewStorageColumnResolver(coll.ToCollectionSchemaPB()).IsMilvusTable() {
+		parentExt := parent.ExternalField
+		if parentExt == "" {
+			parentExt = parent.Name
+		}
+		if field.GetExternalField() == "" {
+			field.ExternalField = storedRootStructSubFieldName(parentExt, originalName)
+		}
+		validationField = typeutil.Clone(field)
+		validationField.ExternalField = ""
+	}
+	if err := validateAddedStructSubFieldProperties(originalName, validationField); err != nil {
 		return err
 	}
 	if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+		return err
+	}
+	// Only the added sub-field: stored siblings may carry these params from an
+	// earlier version, so the merged struct below is not checked for them.
+	if err := schemautil.RejectStructSubFieldTextMatch(field); err != nil {
 		return err
 	}
 	// Segments written before this add have no column for the new sub-field;
@@ -362,7 +404,8 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
 		field.TypeSchema.Nullable = parent.Nullable
 	}
-	merged := proto.Clone(model.MarshalStructArrayFieldModel(parent)).(*schemapb.StructArrayFieldSchema)
+	// MarshalStructArrayFieldModel already deep-copies the sub-fields.
+	merged := model.MarshalStructArrayFieldModel(parent)
 	merged.Fields = append(merged.Fields, proto.Clone(field).(*schemapb.FieldSchema))
 	if err := checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{merged}); err != nil {
 		return err
@@ -449,6 +492,9 @@ func buildAlterSchemaAddSchema(coll *model.Collection, plan *schemautil.AlterSch
 
 // broadcastAlterCollectionSchemaDrop handles DropRequest: dropping fields or functions.
 func (c *Core) broadcastAlterCollectionSchemaDrop(ctx context.Context, broadcaster broadcaster.BroadcastAPI, coll *model.Collection, req *milvuspb.AlterCollectionSchemaRequest) error {
+	if typeutil.IsExternalCollection(coll.ToCollectionSchemaPB()) {
+		return merr.WrapErrOperationNotSupportedMsg("external collections do not support dropping fields or functions")
+	}
 	dropReq := req.GetAction().GetDropRequest()
 	if dropReq == nil {
 		return merr.WrapErrParameterInvalidMsg("drop_request is nil")
@@ -505,7 +551,7 @@ func (c *Core) broadcastAlterCollectionSchemaDrop(ctx context.Context, broadcast
 				Properties: properties,
 			},
 		}).
-		WithBroadcast(coll.VirtualChannelNames).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)
@@ -544,7 +590,7 @@ func buildSchemaForDropField(coll *model.Collection, fieldName string, fieldID i
 			droppedField = f
 			continue
 		}
-		newFields = append(newFields, model.MarshalFieldModel(f))
+		newFields = append(newFields, model.CloneField(f))
 	}
 	if droppedField != nil {
 		// Mirror the proxy guard for direct-coord callers: a field a function
@@ -610,7 +656,8 @@ func buildSchemaForDropField(coll *model.Collection, fieldName string, fieldID i
 			if fn, kind := functionReferencing(coll.Functions, storedName); fn != "" {
 				return nil, nil, nil, merr.WrapErrParameterInvalidMsg("field is referenced by function %s as %s, drop function first", fn, kind)
 			}
-			if typeutil.IsVectorType(sub.DataType) && len(typeutil.GetVectorFieldSchemas(coll.ToCollectionSchemaPB())) <= 1 {
+			if typeutil.IsVectorType(sub.DataType) && len(typeutil.GetVectorFieldSchemas(coll.ToCollectionSchemaPB())) <= 1 &&
+				!paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 				return nil, nil, nil, merr.WrapErrParameterInvalidMsg("cannot drop field %s: it would leave no vector field in the collection", storedName)
 			}
 
@@ -701,21 +748,22 @@ func buildSchemaForDropFunctionField(coll *model.Collection, functionName string
 	}
 
 	// Mirror the proxy guard for direct-coord callers: dropping the output vector
-	// field(s) must not leave the collection with no vector field.
+	// field(s) may leave the collection with no vector field only while such
+	// collections may be created.
 	removedVectors := 0
 	for _, field := range coll.Fields {
 		if _, ok := outputFieldIDSet[field.FieldID]; ok && typeutil.IsVectorType(field.DataType) {
 			removedVectors++
 		}
 	}
-	if removedVectors > 0 && removedVectors >= len(typeutil.GetVectorFieldSchemas(coll.ToCollectionSchemaPB())) {
+	if removedVectors > 0 && removedVectors >= len(typeutil.GetVectorFieldSchemas(coll.ToCollectionSchemaPB())) && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("cannot drop function %s: it would leave no vector field in the collection", functionName)
 	}
 
 	newFields := make([]*schemapb.FieldSchema, 0, len(coll.Fields))
 	for _, field := range coll.Fields {
 		if _, ok := outputFieldIDSet[field.FieldID]; !ok {
-			newFields = append(newFields, model.MarshalFieldModel(field))
+			newFields = append(newFields, model.CloneField(field))
 		}
 	}
 

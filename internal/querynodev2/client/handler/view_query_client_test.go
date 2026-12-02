@@ -2,12 +2,14 @@ package handler
 
 import (
 	"context"
+	"io"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
@@ -43,11 +45,71 @@ func TestClientSearchOnViewRoutesByQueryNodeID(t *testing.T) {
 	require.Same(t, searchResp, resp)
 }
 
-func TestClientConvertsViewQueryRPCError(t *testing.T) {
+func TestClientSearchOnViewStreamRoutesByQueryNodeID(t *testing.T) {
+	searchReq := &viewpb.SearchOnViewRequest{}
+	clientStream := &fakeSearchOnViewClientStream{}
+	service := &fakeViewQueryServiceClient{
+		searchOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+			serverID, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, int64(11), serverID)
+			clientStream.ctx = ctx
+			return clientStream, nil
+		},
+	}
+	client := &clientImpl{
+		lifetime: typeutil.NewLifetime(),
+	}
+	client.queryViewClient = &queryViewClient{
+		owner:   client,
+		service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: service},
+	}
+
+	stream, err := client.QueryViewClient().SearchOnViewStream(context.Background(), 11, searchReq)
+
+	require.NoError(t, err)
+	require.Same(t, searchReq, clientStream.sent.GetRequest())
+	chunk, err := stream.Recv()
+	require.Nil(t, chunk)
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, clientStream.closeCalls)
+}
+
+func TestClientQueryOnViewStreamRoutesByQueryNodeID(t *testing.T) {
+	queryReq := &viewpb.QueryOnViewRequest{}
+	clientStream := &fakeQueryOnViewClientStream{}
+	service := &fakeViewQueryServiceClient{
+		queryOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+			serverID, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, int64(11), serverID)
+			clientStream.ctx = ctx
+			return clientStream, nil
+		},
+	}
+	client := &clientImpl{lifetime: typeutil.NewLifetime()}
+	client.queryViewClient = &queryViewClient{
+		owner:   client,
+		service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: service},
+	}
+
+	stream, err := client.QueryViewClient().QueryOnViewStream(context.Background(), 11, queryReq)
+
+	require.NoError(t, err)
+	require.Same(t, queryReq, clientStream.sent.GetRequest())
+	chunk, err := stream.Recv()
+	require.Nil(t, chunk)
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, clientStream.closeCalls)
+}
+
+func TestClientPreservesViewQueryRPCError(t *testing.T) {
 	viewErr := viewerror.NewViewInvalidated("stale view")
 	service := &fakeViewQueryServiceClient{
 		queryOnView: func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-			return nil, viewerror.NewGRPCStatusFromViewError(viewErr).Err()
+			return nil, viewerror.ConvertViewError(viewpb.ViewQueryService_QueryOnView_FullMethodName, viewerror.NewGRPCStatusFromViewError(viewErr).Err())
 		},
 	}
 	client := &clientImpl{
@@ -62,6 +124,7 @@ func TestClientConvertsViewQueryRPCError(t *testing.T) {
 
 	require.Error(t, err)
 	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	require.Nil(t, viewerror.RPCContextFromDetails(status.Convert(err).Details()))
 }
 
 type fakeLazyService[T any] struct {
@@ -80,12 +143,18 @@ func (s fakeLazyService[T]) Close() {}
 
 type fakeViewQueryServiceClient struct {
 	viewpb.ViewQueryServiceClient
-	searchOnView func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
-	queryOnView  func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
+	searchOnView       func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
+	searchOnViewStream func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error)
+	queryOnView        func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
+	queryOnViewStream  func(context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error)
 }
 
 func (c *fakeViewQueryServiceClient) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest, _ ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
 	return c.searchOnView(ctx, req)
+}
+
+func (c *fakeViewQueryServiceClient) SearchOnViewStream(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+	return c.searchOnViewStream(ctx)
 }
 
 func (c *fakeViewQueryServiceClient) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest, _ ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
@@ -119,4 +188,111 @@ func TestMissingSessionCarriesPreDispatchResolverRevision(t *testing.T) {
 	default:
 		t.Fatal("resolver update lost")
 	}
+}
+
+// Local admission failures must not be attributed to the selected remote node.
+func TestClientAdmissionFailureHasNoRPCContext(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		owner := &clientImpl{lifetime: typeutil.NewLifetime()}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if stopped {
+			owner.lifetime.SetState(typeutil.LifetimeStateStopped)
+		} else {
+			cancel()
+		}
+		client := &queryViewClient{owner: owner}
+		_, err := client.SearchOnView(ctx, 11, &viewpb.SearchOnViewRequest{})
+		require.Error(t, err)
+		require.Nil(t, viewerror.RPCContextFromDetails(status.Convert(err).Details()))
+		if stopped {
+			require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+		} else {
+			require.Same(t, context.Canceled, err)
+		}
+	}
+}
+
+func (c *fakeViewQueryServiceClient) QueryOnViewStream(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+	return c.queryOnViewStream(ctx)
+}
+
+type fakeSearchOnViewClientStream struct {
+	ctx        context.Context
+	sent       *viewpb.SearchOnViewStreamRequest
+	closeCalls int
+}
+
+func (s *fakeSearchOnViewClientStream) Send(request *viewpb.SearchOnViewStreamRequest) error {
+	s.sent = request
+	return nil
+}
+
+func (*fakeSearchOnViewClientStream) Recv() (*viewpb.SearchOnViewStreamResponse, error) {
+	return nil, io.EOF
+}
+
+func (*fakeSearchOnViewClientStream) Header() (metadata.MD, error) {
+	return nil, nil
+}
+
+func (*fakeSearchOnViewClientStream) Trailer() metadata.MD {
+	return nil
+}
+
+func (s *fakeSearchOnViewClientStream) CloseSend() error {
+	s.closeCalls++
+	return nil
+}
+
+func (s *fakeSearchOnViewClientStream) Context() context.Context {
+	return s.ctx
+}
+
+func (*fakeSearchOnViewClientStream) SendMsg(interface{}) error {
+	return nil
+}
+
+func (*fakeSearchOnViewClientStream) RecvMsg(interface{}) error {
+	return io.EOF
+}
+
+type fakeQueryOnViewClientStream struct {
+	ctx        context.Context
+	sent       *viewpb.QueryOnViewStreamRequest
+	closeCalls int
+}
+
+func (s *fakeQueryOnViewClientStream) Send(request *viewpb.QueryOnViewStreamRequest) error {
+	s.sent = request
+	return nil
+}
+
+func (*fakeQueryOnViewClientStream) Recv() (*viewpb.QueryOnViewStreamResponse, error) {
+	return nil, io.EOF
+}
+
+func (*fakeQueryOnViewClientStream) Header() (metadata.MD, error) {
+	return nil, nil
+}
+
+func (*fakeQueryOnViewClientStream) Trailer() metadata.MD {
+	return nil
+}
+
+func (s *fakeQueryOnViewClientStream) CloseSend() error {
+	s.closeCalls++
+	return nil
+}
+
+func (s *fakeQueryOnViewClientStream) Context() context.Context {
+	return s.ctx
+}
+
+func (*fakeQueryOnViewClientStream) SendMsg(interface{}) error {
+	return nil
+}
+
+func (*fakeQueryOnViewClientStream) RecvMsg(interface{}) error {
+	return io.EOF
 }

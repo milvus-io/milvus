@@ -34,7 +34,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,8 +59,8 @@ import (
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/materialize"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
@@ -70,12 +69,12 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
-	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -110,15 +109,16 @@ type QueryNode struct {
 	stopOnce  sync.Once
 
 	// internal components
-	queryViewSegments     atomic.Pointer[qnview.SegmentResourceManager]
-	queryViewHandler      atomic.Pointer[qnview.QNQueryViewHandler]
-	manager               *segments.Manager
-	clusterManager        cluster.Manager
-	pipelineManager       pipeline.Manager
-	subscribingChannels   *typeutil.ConcurrentSet[string]
-	unsubscribingChannels *typeutil.ConcurrentSet[string]
-	delegators            *typeutil.ConcurrentMap[string, delegator.ShardDelegator]
-	serverID              int64
+	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
+	queryViewHandler    atomic.Pointer[qnview.QNQueryViewHandler]
+	manager             *segments.Manager
+	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
+	clusterManager      cluster.Manager
+	pipelineManager     pipeline.Manager
+	// Serializes channel watch/unwatch through mutation and delta publication.
+	channelOperations *channelOperations
+	delegators        *typeutil.ConcurrentMap[string, delegator.ShardDelegator]
+	serverID          int64
 
 	// segment loader
 	loader segments.Loader
@@ -183,7 +183,9 @@ func (node *QueryNode) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("session is nil, the etcd client connection may have failed")
 	}
-	node.session.Init(typeutil.QueryNodeRole, node.address, false)
+	if err := node.session.Init(typeutil.QueryNodeRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.QueryNodeRole, node.session.ServerID)
 	paramtable.SetNodeID(node.session.ServerID)
 	node.serverID = node.session.ServerID
@@ -193,7 +195,9 @@ func (node *QueryNode) initSession() error {
 
 // Register register query node at etcd
 func (node *QueryNode) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	// start liveness check
 	metrics.NumNodes.WithLabelValues(fmt.Sprint(node.GetNodeID()), typeutil.QueryNodeRole).Inc()
 	return nil
@@ -281,14 +285,14 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.diskWriteRateLimiter.middlePriorityRatio", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.Key,
 		config.NewHandler("common.diskWriteRateLimiter.lowPriorityRatio", node.ReconfigDiskFileWriterParams))
-	pt.Watch(pt.QueryNodeCfg.StorageV2CellTargetSizeBytes.Key,
-		config.NewHandler("queryNode.segcore.storageV2.cellTargetSizeBytes", func(evt *config.Event) {
+	pt.Watch(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key,
+		config.NewHandler("queryNode.segcore.load.fieldData.cellTargetSizeBytes", func(evt *config.Event) {
 			if !evt.HasUpdated {
 				return
 			}
-			newBytes := paramtable.Get().QueryNodeCfg.StorageV2CellTargetSizeBytes.GetAsInt64()
-			initcore.UpdateStorageV2CellTargetSizeBytes(newBytes)
-			mlog.Info(node.ctx, "queryNode.segcore.storageV2.cellTargetSizeBytes updated",
+			newBytes := paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64()
+			initcore.UpdateLoadFieldDataCellTargetSizeBytes(newBytes)
+			mlog.Info(node.ctx, "queryNode.segcore.load.fieldData.cellTargetSizeBytes updated",
 				mlog.Int64("bytes", newBytes))
 		}))
 	initcore.RegisterArrowReaderConfigWatchers(pt, "querynode")
@@ -313,6 +317,14 @@ func (node *QueryNode) registerMetricsRequest() {
 	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SystemInfoMetrics,
 		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
 			return getSystemInfoMetrics(ctx, req, node)
+		})
+
+	node.metricsRequest.RegisterMetricsRequest(metricsinfo.NodeMemoryMetrics,
+		func(context.Context, *milvuspb.GetMetricsRequest, gjson.Result) (string, error) {
+			return metricsinfo.MarshalComponentInfos(metricsinfo.NodeMemory{
+				Memory:      hardware.GetMemoryCount(),
+				MemoryUsage: hardware.GetUsedMemoryCount(),
+			})
 		})
 
 	node.metricsRequest.RegisterMetricsRequest(metricsinfo.SegmentKey,
@@ -407,8 +419,7 @@ func (node *QueryNode) Init() error {
 			})
 		})
 		node.delegators = typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
-		node.subscribingChannels = typeutil.NewConcurrentSet[string]()
-		node.unsubscribingChannels = typeutil.NewConcurrentSet[string]()
+		node.channelOperations = newChannelOperations()
 		node.manager = segments.NewManager()
 		node.loader = segments.NewLoader(node.ctx, node.manager, node.chunkManager)
 		node.manager.SetLoader(node.loader)
@@ -444,6 +455,19 @@ func (node *QueryNode) Start() error {
 
 		paramtable.SetCreateTime(time.Now())
 		paramtable.SetUpdateTime(time.Now())
+
+		// Materialize does not follow grpc.client.*: without its own codec it
+		// sends raw what Query would compress. Only worth saying when the
+		// proxies route requests to it.
+		if paramtable.Get().ProxyCfg.MaterializeEnabled.GetAsBool() {
+			if bad := materialize.InvalidSettings(); len(bad) > 0 {
+				mlog.Warn(node.ctx, "unrecognized Materialize settings, using the defaults", mlog.Strings("settings", bad))
+			}
+			if paramtable.Get().QueryNodeGrpcClientCfg.CompressionEnabled.GetAsBool() &&
+				materialize.ResolveCodec() == materialize.CodecNone {
+				mlog.Warn(node.ctx, "grpc compression is on but queryNode.materialize.codec is none, Materialize replies will be sent uncompressed")
+			}
+		}
 
 		// execution-path feature counters (see internal/featureusage)
 		featureusage.SetEnabled(paramtable.Get().CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
@@ -672,21 +696,7 @@ func (node *QueryNode) SetAddress(address string) {
 // hook is otherwise treated exactly as the plug-in is: the same two Init calls
 // with the autoIndex configuration, the same watchers.
 func (node *QueryNode) initHook() error {
-	path := paramtable.Get().QueryNodeCfg.SoPath.GetValue()
-
-	if compiled := extension.InstalledQueryHook(); compiled != nil {
-		if path != "" {
-			mlog.Warn(node.ctx, "queryNode.soPath is ignored, a query hook is compiled into this binary",
-				mlog.String("so_path", path))
-		}
-		return node.useQueryHook(compiled)
-	}
-
-	if path == "" {
-		return merr.WrapErrServiceInternalMsg("fail to set the plugin path")
-	}
-
-	hoo, err := hookutil.LoadPlugin[optimizers.QueryHook](path, "QueryNodePlugin")
+	hoo, err := optimizers.LoadQueryHook()
 	if err != nil {
 		return err
 	}
@@ -698,11 +708,8 @@ func (node *QueryNode) initHook() error {
 // for a plug-in and a compiled-in hook, which is the point: a hook a
 // distribution compiled in must not be a second-class one.
 func (node *QueryNode) useQueryHook(hoo optimizers.QueryHook) error {
-	if err := hoo.Init(paramtable.Get().AutoIndexConfig.AutoIndexSearchConfig.GetValue()); err != nil {
-		return merr.Wrap(err, "fail to init configs for the hook")
-	}
-	if err := hoo.InitTuningConfig(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.GetValue()); err != nil {
-		return merr.Wrap(err, "fail to init tuning configs for the hook")
+	if err := optimizers.InitQueryHook(hoo); err != nil {
+		return err
 	}
 
 	node.queryHook = hoo
@@ -711,31 +718,7 @@ func (node *QueryNode) useQueryHook(hoo optimizers.QueryHook) error {
 }
 
 func (node *QueryNode) handleQueryHookEvent() {
-	onEvent := func(event *config.Event) {
-		if node.queryHook != nil {
-			if err := node.queryHook.Init(event.Value); err != nil {
-				mlog.Error(node.ctx, "failed to refresh hook config", mlog.Err(err))
-			}
-		}
-	}
-	onEvent2 := func(event *config.Event) {
-		if node.queryHook != nil && strings.HasPrefix(event.Key, paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix) {
-			realKey := strings.TrimPrefix(event.Key, paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix)
-			switch event.EventType {
-			case config.CreateType, config.UpdateType:
-				if err := node.queryHook.InitTuningConfig(map[string]string{realKey: event.Value}); err != nil {
-					mlog.Warn(node.ctx, "failed to refresh hook tuning config", mlog.Err(err))
-				}
-			case config.DeleteType:
-				if err := node.queryHook.DeleteTuningConfig(realKey); err != nil {
-					mlog.Warn(node.ctx, "failed to delete hook tuning config", mlog.Err(err))
-				}
-			}
-		}
-	}
-	paramtable.Get().Watch(paramtable.Get().AutoIndexConfig.AutoIndexSearchConfig.Key, config.NewHandler("queryHook", onEvent))
-
-	paramtable.Get().WatchKeyPrefix(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix, config.NewHandler("queryHook2", onEvent2))
+	optimizers.WatchQueryHook(node.ctx, node.queryHook, "queryHook")
 }
 
 // cleanupOrphanedSpilloverFiles removes leftover TEXT LOB spillover files

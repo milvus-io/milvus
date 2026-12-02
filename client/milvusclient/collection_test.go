@@ -578,7 +578,7 @@ func (s *CollectionSuite) TestAddCollectionField() {
 		var header metadata.MD
 		s.NoError(s.client.AddCollectionField(ctx, option, grpc.Header(&header)))
 		s.Equal([]string{"legacy"}, header.Get("fallback-rpc"))
-		_, cached := s.client.collCache.collections.Get(collName)
+		_, cached := s.client.collCache.collections.Get(newCollectionCacheKey(s.client.getCurrentDB(), collName))
 		s.False(cached)
 	})
 
@@ -621,7 +621,7 @@ func (s *CollectionSuite) TestAddCollectionField() {
 		field := entity.NewField().WithName(fieldName).WithDataType(entity.FieldTypeInt64).WithNullable(true)
 		err := s.client.AddCollectionField(ctx, NewAddCollectionFieldOption(collName, field))
 		s.ErrorIs(err, merr.ErrParameterInvalid)
-		_, cached := s.client.collCache.collections.Get(collName)
+		_, cached := s.client.collCache.collections.Get(newCollectionCacheKey(s.client.getCurrentDB(), collName))
 		s.True(cached)
 	})
 
@@ -770,11 +770,11 @@ func (s *CollectionSuite) TestAddCollectionStructField() {
 			WithName("clips").
 			WithDataType(entity.FieldTypeArray).
 			WithElementType(entity.FieldTypeStruct).
-			WithStructSchema(entity.NewStructSchema().WithField(entity.NewField().WithName("tag").WithDataType(entity.FieldTypeVarChar).WithNullable(true)))
+			WithStructSchema(entity.NewStructSchema().WithField(entity.NewField().WithName("tag").WithDataType(entity.FieldTypeVarChar).WithIsPrimaryKey(true)))
 
 		err := s.client.AddCollectionStructField(ctx, NewAddCollectionStructFieldOption(collName, field))
 		s.Error(err)
-		s.Contains(err.Error(), "must not be nullable")
+		s.Contains(err.Error(), "must not be primary key")
 	})
 }
 

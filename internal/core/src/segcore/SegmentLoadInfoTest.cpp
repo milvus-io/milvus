@@ -3317,6 +3317,183 @@ MakeSchemaWithFieldIds(std::initializer_list<int64_t> field_ids) {
 
 }  // namespace
 
+TEST(SealedFieldLayoutTest, ManifestBindingIsIndependentOfLogicalAndOldViews) {
+    auto schema = MakeSchemaWithFieldIds({101, 103});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    auto logical = LoadFieldsFor(schema);
+    auto groups =
+        MakeExternalColumnGroups({{{"101", "103"}, {"file.parquet"}}});
+    groups->front()->files.front().properties["milvus_table.field_id_mapping"] =
+        R"({"101":"103","103":"101"})";
+    SegmentLoadInfo first(
+        MakeManifestProto(R"({"base_path":"target","ver":1})"), logical);
+    first.SetColumnGroupsForTesting(groups);
+    auto bound = first.BindManifestFields(logical);
+    EXPECT_EQ(bound->get_storage_column_name(FieldId(101)), "103");
+    EXPECT_EQ(bound->ResolveColumnFieldIds("101"),
+              (std::vector<FieldId>{FieldId(103)}));
+    EXPECT_EQ(
+        bound->WithIndexMeta(nullptr)->get_storage_column_name(FieldId(103)),
+        "101");
+    EXPECT_EQ(logical->get_storage_column_name(FieldId(101)), "101");
+
+    SegmentLoadInfo recovered(first);
+    auto after_recovery = recovered.BindManifestFields(logical);
+    EXPECT_EQ(after_recovery->get_storage_column_name(FieldId(101)), "103");
+    auto next_groups =
+        MakeExternalColumnGroups({{{"101", "103"}, {"next.parquet"}}});
+    next_groups->front()
+        ->files.front()
+        .properties["milvus_table.field_id_mapping"] =
+        R"({"101":"101","103":"103"})";
+    SegmentLoadInfo next(MakeManifestProto(R"({"base_path":"target","ver":2})"),
+                         logical);
+    next.SetColumnGroupsForTesting(next_groups);
+    next.InheritCachedColumnGroupsFrom(first);
+    auto rebound = next.BindManifestFields(bound);
+    EXPECT_EQ(rebound->get_storage_column_name(FieldId(101)), "101");
+    EXPECT_EQ(bound->get_storage_column_name(FieldId(101)), "103");
+
+    auto expanded = MakeSchemaWithFieldIds({101, 103, 104});
+    expanded->set_external_source("s3://bucket/snapshot");
+    expanded->set_external_spec(R"({"format":"milvus-table"})");
+    auto before_refresh = first.BindManifestFields(LoadFieldsFor(expanded));
+    EXPECT_FALSE(before_refresh->has_field(FieldId(104)));
+    EXPECT_FALSE(before_refresh->ShouldPreload(FieldId(104)));
+    EXPECT_EQ(before_refresh->get_field_ids(), bound->get_field_ids());
+    EXPECT_THROW(before_refresh->get_storage_column_name(FieldId(104)),
+                 SegcoreError);
+    EXPECT_FALSE(recovered.BindManifestFields(LoadFieldsFor(expanded))
+                     ->has_field(FieldId(104)));
+
+    auto refreshed_groups =
+        MakeExternalColumnGroups({{{"101", "103", "105"}, {"next.parquet"}}});
+    refreshed_groups->front()
+        ->files.front()
+        .properties["milvus_table.field_id_mapping"] =
+        R"({"101":"103","103":"101","104":"105"})";
+    SegmentLoadInfo refreshed(
+        MakeManifestProto(R"({"base_path":"target","ver":3})"),
+        LoadFieldsFor(expanded));
+    refreshed.SetColumnGroupsForTesting(refreshed_groups);
+    auto after_refresh = refreshed.BindManifestFields(before_refresh);
+    EXPECT_TRUE(after_refresh->has_field(FieldId(104)));
+    EXPECT_TRUE(after_refresh->ShouldPreload(FieldId(104)));
+    EXPECT_EQ(after_refresh->get_storage_column_name(FieldId(104)), "105");
+    EXPECT_FALSE(before_refresh->has_field(FieldId(104)));
+    EXPECT_EQ(bound->get_storage_column_name(FieldId(101)), "103");
+}
+
+TEST(SealedFieldLayoutTest, LegacyManifestKeepsAddedFieldsUnavailable) {
+    auto schema = MakeSchemaWithFieldIds({101, 103, 104});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    auto logical = LoadFieldsFor(schema);
+    SegmentLoadInfo info(MakeManifestProto(R"({"base_path":"target","ver":1})"),
+                         logical);
+    info.SetColumnGroupsForTesting(MakeExternalColumnGroups(
+        {{{"101", "103", "0", "9223372036854775807"}, {"legacy.parquet"}}}));
+    auto bound = info.BindManifestFields(logical);
+    EXPECT_EQ(bound->get_storage_column_name(FieldId(101)), "101");
+    EXPECT_TRUE(bound->has_field(FieldId(103)));
+    EXPECT_FALSE(bound->has_field(FieldId(104)));
+    EXPECT_FALSE(bound->ShouldPreload(FieldId(104)));
+    EXPECT_THROW(bound->get_storage_column_name(FieldId(104)), SegcoreError);
+    EXPECT_TRUE(logical->has_field(FieldId(104)));
+    for (const auto& invalid :
+         {"not-an-id", "01", "-1", "+101", "", "9223372036854775808"}) {
+        SegmentLoadInfo malformed(
+            MakeManifestProto(R"({"base_path":"target","ver":2})"), logical);
+        malformed.SetColumnGroupsForTesting(
+            MakeExternalColumnGroups({{{invalid}, {"legacy.parquet"}}}));
+        try {
+            (void)malformed.BindManifestFields(logical);
+            FAIL() << "accepted invalid legacy field ID " << invalid;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+    }
+}
+
+TEST(SealedFieldLayoutTest, PrepareForLoadConvertsNewlyBoundFieldIndex) {
+    auto schema = MakeSchemaWithFieldIds({101, 104});
+    schema->set_external_source("s3://bucket/snapshot");
+    schema->set_external_spec(R"({"format":"milvus-table"})");
+    const FieldId added(104);
+    auto logical = LoadFieldsFor(schema);
+    SegmentLoadInfo previous(
+        MakeManifestProto(R"({"base_path":"target","ver":1})"), logical);
+    previous.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"101"}, {"old.parquet"}}}));
+    auto previous_layout = previous.BindManifestFields(logical);
+    ASSERT_FALSE(previous_layout->has_field(added));
+
+    auto next_proto = MakeManifestProto(R"({"base_path":"target","ver":2})");
+    SegmentLoadInfo cached(next_proto, logical);
+    cached.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"101", "104"}, {"new.parquet"}}}));
+    auto* index = next_proto.add_index_infos();
+    index->set_fieldid(added.get());
+    index->set_indexid(201);
+    index->add_index_file_paths("index/201");
+    auto* type = index->add_index_params();
+    type->set_key(milvus::index::INDEX_TYPE);
+    type->set_value(milvus::index::ASCENDING_SORT);
+
+    auto [prepared, fields] =
+        SegmentLoadInfo::PrepareForLoad(next_proto, previous_layout, cached);
+    EXPECT_TRUE(fields->has_field(added));
+    auto indexes = prepared.GetFieldIndexInfos(added);
+    ASSERT_EQ(indexes.size(), 1);
+    EXPECT_EQ(indexes.front().index_id, 201);
+}
+
+TEST(SealedFieldLayoutTest, NamedExternalColumnsDoNotUseLegacyIdentity) {
+    auto schema = MakeSchemaWithFieldIds({101});
+    schema->set_external_source("s3://bucket/data.parquet");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    auto logical = LoadFieldsFor(schema);
+    SegmentLoadInfo info(MakeManifestProto(R"({"base_path":"target","ver":1})"),
+                         logical);
+    info.SetColumnGroupsForTesting(
+        MakeExternalColumnGroups({{{"named_column"}, {"data.parquet"}}}));
+    auto bound = info.BindManifestFields(logical);
+    EXPECT_EQ(bound->get_field_ids(), logical->get_field_ids());
+}
+
+TEST(SealedFieldLayoutTest, PartialScopePreservesColumnGroupLocalFormats) {
+    auto schema = std::make_shared<Schema>();
+    for (int64_t id : {101, 104}) {
+        schema->AddField(FieldMeta(FieldName("field_" + std::to_string(id)),
+                                   FieldId(id),
+                                   DataType::INT64,
+                                   false,
+                                   std::nullopt,
+                                   "",
+                                   LOCAL_FORMAT_VORTEX));
+    }
+    auto partial =
+        std::make_shared<const SealedFieldLayout>(schema, LoadScope({101}));
+    EXPECT_TRUE(partial->IsVortexColumn("104"));
+    EXPECT_FALSE(partial->has_field(FieldId(104)));
+    auto external = std::make_shared<Schema>(*schema);
+    external->set_external_source("s3://bucket/snapshot");
+    external->set_external_spec(R"({"format":"milvus-table"})");
+    auto external_partial =
+        std::make_shared<const SealedFieldLayout>(external, LoadScope({101}));
+    auto mapping = std::make_shared<MilvusTableFieldIdMapping>();
+    mapping->physical_columns = {{101, "103"}, {104, "105"}};
+    mapping->target_fields = {{"103", 101}, {"105", 104}};
+    auto bound = external_partial->WithManifestMapping(mapping);
+    EXPECT_TRUE(bound->IsVortexColumn("105"));
+    EXPECT_FALSE(bound->has_field(FieldId(104)));
+    auto projected = std::make_shared<MilvusTableFieldIdMapping>();
+    projected->physical_columns = {{101, "103"}};
+    projected->target_fields = {{"103", 101}};
+    EXPECT_NO_THROW(external_partial->WithManifestMapping(projected));
+}
+
 TEST_F(SegmentLoadInfoTest, ConstructSkipsIndexInfoForDroppedField) {
     proto::segcore::SegmentLoadInfo p;
     p.set_segmentid(100);
@@ -3565,6 +3742,78 @@ TEST_F(SegmentLoadInfoTest, HasManifestColumnUsesManifestColumnNames) {
     EXPECT_TRUE(info.HasManifestColumn("tenant"));
     EXPECT_FALSE(info.HasManifestColumn("missing"));
     EXPECT_FALSE(info.HasManifestColumn("101"));
+}
+
+TEST_F(SegmentLoadInfoTest, MilvusTableMissingStructColumnsDoNotFillDefaults) {
+    proto::schema::CollectionSchema pb;
+    pb.set_external_source("s3://bucket/snapshot");
+    pb.set_external_spec(R"({"format":"milvus-table"})");
+    auto* pk = pb.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("id");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_external_field("id");
+    auto* parent = pb.add_struct_array_fields();
+    parent->set_fieldid(101);
+    parent->set_name("clips");
+    parent->set_nullable(true);
+    auto* capacity = parent->add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("4");
+    for (int64_t id : {102, 103}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id);
+        child->set_name(id == 102 ? "clips[base]" : "clips[note]");
+        child->set_external_field(child->name());
+        child->set_data_type(proto::schema::Array);
+        child->set_element_type(proto::schema::Int64);
+        child->set_nullable(true);
+        child->set_element_nullable(id == 103);
+        *child->add_type_params() = *capacity;
+    }
+    auto schema = Schema::ParseFrom(pb);
+    for (const bool has_sibling : {false, true}) {
+        SCOPED_TRACE(has_sibling);
+        auto groups =
+            MakeExternalColumnGroups({{{"100"}, {"/external/id.parquet"}}});
+        if (has_sibling) {
+            auto sibling = MakeExternalColumnGroups(
+                {{{"102"}, {"/external/base.parquet"}}});
+            groups->push_back(sibling->at(0));
+        }
+        auto load_proto = MakeManifestProto("/manifest/v1");
+        auto* fake = load_proto.add_binlog_paths();
+        fake->set_fieldid(100);
+        for (auto id : {100, 102, 103}) {
+            fake->add_child_fields(id);
+        }
+        SegmentLoadInfo info(load_proto, schema);
+        info.SetColumnGroupsForTesting(groups);
+        const auto diff = info.GetLoadDiff(LoadFieldsFor(schema));
+        const std::set<FieldId> filled(diff.fields_to_fill_default.begin(),
+                                       diff.fields_to_fill_default.end());
+        const std::set<FieldId> expected;
+        EXPECT_TRUE(filled.empty());
+        EXPECT_TRUE(diff.load_external_manifest);
+        SegmentLoadInfo copied(info);
+        EXPECT_EQ(copied.GetDefaultFilledFieldsForNewInfo(info), expected);
+        auto repeated = copied.ComputeDiff(info, LoadFieldsFor(schema));
+        EXPECT_TRUE(repeated.fields_to_fill_default.empty());
+        auto schema_copy = std::make_shared<Schema>(*schema);
+        Schema assigned;
+        assigned = *schema;
+        EXPECT_EQ(schema_copy->GetStructFieldId("clips"), FieldId(101));
+        EXPECT_EQ(assigned.GetStructFieldId("clips"), FieldId(101));
+        // A later physical column does not change the strict external policy.
+        auto newer =
+            MakeExternalColumnGroups({{{"104"}, {"/external/newer.parquet"}}});
+        groups->push_back(newer->at(0));
+        SegmentLoadInfo corrupt(load_proto, schema);
+        corrupt.SetColumnGroupsForTesting(groups);
+        EXPECT_TRUE(corrupt.GetLoadDiff(LoadFieldsFor(schema))
+                        .fields_to_fill_default.empty());
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, CachedManifestColumnsCanBeInherited) {
@@ -4100,7 +4349,6 @@ TEST(SegmentLoadInfoLifetimeTest, SelectionSurvivesSchemaRetirement) {
     std::weak_ptr<Schema> weak = schema;
     proto::segcore::SegmentLoadInfo info;
     SegmentLoadInfo load(info, schema, LoadScope({id.get()}));
-    load.RestrictToLoadFields(*LoadFieldsFor(schema));
     schema.reset();
     EXPECT_TRUE(weak.expired());
     EXPECT_TRUE(load.HasFieldInSchema(id));
@@ -4113,7 +4361,7 @@ TEST(SealedFieldLayoutTest, ExplicitEmptyScopeDoesNotLoadAllFields) {
     auto schema = std::make_shared<Schema>();
     auto id = schema->AddDebugField("value", DataType::INT64);
     SealedFieldLayout empty(schema, LoadScope({}));
-    SealedFieldLayout selected(schema, LoadScope({id.get()}));
+    SealedFieldLayout selected(schema, LoadScope({id.get()}, {id.get()}));
     EXPECT_FALSE(empty.IsFieldInLoadScope(id));
     EXPECT_FALSE(empty.ShouldLoadField(id));
     EXPECT_TRUE(selected.IsFieldInLoadScope(id));
@@ -4121,12 +4369,84 @@ TEST(SealedFieldLayoutTest, ExplicitEmptyScopeDoesNotLoadAllFields) {
     EXPECT_TRUE(schema->IsFieldInLoadScope(id));
 }
 
+TEST(SealedFieldLayoutTest, CopiedFieldDescriptionsOutliveSchemaAndLayouts) {
+    auto schema = std::make_shared<Schema>();
+    const auto a = schema->AddDebugField("a", DataType::INT64);
+    const auto b = schema->AddDebugField("b", DataType::INT64);
+    schema->set_schema_version(1);
+    auto first =
+        std::make_unique<SealedFieldLayout>(schema, LoadScope({a.get()}));
+    auto second = std::make_unique<SealedFieldLayout>(
+        schema, LoadScope({a.get(), b.get()}));
+    auto group_fields = second->get_field_metas({a});
+    auto column_field = group_fields.at(a);
+    const auto* name = &(*schema)[a].get_name();
+
+    EXPECT_EQ(&(*first)[a].get_name(), name);
+    EXPECT_EQ(&(*second)[a].get_name(), name);
+    EXPECT_EQ(&group_fields.at(a).get_name(), name);
+    EXPECT_EQ(&column_field.get_name(), name);
+    EXPECT_FALSE(first->has_field(b));
+    EXPECT_TRUE(second->has_field(b));
+
+    std::weak_ptr<Schema> weak_schema = schema;
+    schema.reset();
+    EXPECT_FALSE(weak_schema.expired());
+    EXPECT_EQ((*first)[a].get_data_type(), DataType::INT64);
+    EXPECT_EQ((*second)[b].get_name().get(), "b");
+    first.reset();
+    second.reset();
+    EXPECT_TRUE(weak_schema.expired());
+    EXPECT_EQ(column_field.get_name().get(), "a");
+}
+
+TEST(SealedFieldLayoutTest, LatePreparationUsesItsExactSchemaDescription) {
+    proto::schema::CollectionSchema schema_proto;
+    schema_proto.set_version(1);
+    auto* pk = schema_proto.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* field = schema_proto.add_fields();
+    field->set_fieldid(101);
+    field->set_name("b");
+    field->set_data_type(proto::schema::DataType::Int64);
+    field->mutable_default_value()->set_long_data(1);
+    auto old_schema = Schema::ParseFrom(schema_proto);
+    const FieldId b(101);
+    SealedFieldLayout old_layout(old_schema, LoadScope({b.get()}));
+
+    schema_proto.set_version(2);
+    field->mutable_default_value()->set_long_data(2);
+    auto* added = schema_proto.add_fields();
+    added->set_fieldid(102);
+    added->set_name("c");
+    added->set_data_type(proto::schema::DataType::Int64);
+    auto new_schema = Schema::ParseFrom(schema_proto);
+    const FieldId c(102);
+    SealedFieldLayout early(new_schema, LoadScope({b.get(), c.get()}));
+    old_schema.reset();
+    SealedFieldLayout late(new_schema, LoadScope({b.get(), c.get()}));
+
+    EXPECT_NE(&old_layout[b].get_name(), &early[b].get_name());
+    EXPECT_EQ(&early[b].get_name(), &late[b].get_name());
+    EXPECT_EQ(&(*new_schema)[b].get_name(), &late[b].get_name());
+    EXPECT_FALSE(old_layout.has_field(c));
+    EXPECT_TRUE(early.has_field(c));
+    EXPECT_TRUE(late.has_field(c));
+    new_schema.reset();
+    EXPECT_EQ(old_layout[b].default_value()->long_data(), 1);
+    EXPECT_EQ(early[b].default_value()->long_data(), 2);
+    EXPECT_EQ(late[b].default_value()->long_data(), 2);
+}
+
 TEST(SealedFieldLayoutTest, ExplicitScopeIsIndependentOfLegacySchemaScope) {
     auto schema = std::make_shared<Schema>();
     auto a = schema->AddDebugField("a", DataType::INT64);
     auto b = schema->AddDebugField("b", DataType::INT64);
     schema->UpdateLoadFields({a.get()});
-    SealedFieldLayout selected(schema, LoadScope({b.get()}));
+    SealedFieldLayout selected(schema, LoadScope({b.get()}, {b.get()}));
     EXPECT_FALSE(selected.IsFieldInLoadScope(a));
     EXPECT_FALSE(selected.has_field(a));
     EXPECT_EQ(selected.get_field_ids().size(), 1);
@@ -4134,21 +4454,22 @@ TEST(SealedFieldLayoutTest, ExplicitScopeIsIndependentOfLegacySchemaScope) {
     EXPECT_FALSE(schema->IsFieldInLoadScope(b));
 }
 
-TEST(SealedFieldLayoutTest, PhysicalDependenciesDoNotGrantLogicalAccess) {
+TEST(SealedFieldLayoutTest, PhysicalDependenciesDoNotExpandExplicitScope) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto ttl = schema->AddDebugField("expires", DataType::INT64);
     auto value = schema->AddDebugField("value", DataType::INT64);
     schema->set_primary_field_id(pk);
     schema->set_ttl_field_id(ttl);
-    auto scope = LoadScope({value.get()}).WithDependencies(*schema);
+    auto scope =
+        LoadScope({value.get()}, {value.get()}).WithDependencies(*schema);
     EXPECT_FALSE(scope.Contains(pk));
     EXPECT_FALSE(scope.Contains(ttl));
-    EXPECT_TRUE(scope.Requires(pk));
-    EXPECT_TRUE(scope.Requires(ttl));
+    EXPECT_FALSE(scope.Requires(pk));
+    EXPECT_FALSE(scope.Requires(ttl));
     SealedFieldLayout layout(schema, scope);
-    EXPECT_TRUE(layout.ShouldLoadField(pk));
-    EXPECT_TRUE(layout.ShouldLoadField(ttl));
+    EXPECT_FALSE(layout.ShouldLoadField(pk));
+    EXPECT_FALSE(layout.ShouldLoadField(ttl));
     EXPECT_TRUE(layout.ShouldLoadField(value));
 }
 
@@ -4176,4 +4497,56 @@ TEST_F(SegmentLoadInfoTest, PreparedInfoDoesNotRetainFieldLayout) {
     EXPECT_TRUE(target.HasFieldInSchema(FieldId(101)));
     EXPECT_TRUE(diff.indexes_to_load.empty());
     EXPECT_TRUE(diff.indexes_to_drop.empty());
+}
+
+TEST(SealedFieldLayoutTest, EmptyPreloadsKeepSelectedFieldsOnDemand) {
+    auto schema = std::make_shared<Schema>();
+    auto id = schema->AddDebugField("value", DataType::INT64);
+    SealedFieldLayout lazy(schema, LoadScope({id.get()}, {}));
+    EXPECT_TRUE(lazy.IsFieldInLoadScope(id));
+    EXPECT_FALSE(lazy.ShouldLoadField(id));
+    EXPECT_EQ(lazy.WarmupPolicy(id, false, false).second, "disable");
+    SealedFieldLayout legacy(schema, LoadScope::FromLegacySchema(*schema));
+    EXPECT_TRUE(legacy.ShouldLoadField(id));
+}
+
+TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {
+    milvus::proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/path");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(milvus::proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_external_field("id_col");
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_fieldid(200);
+    for (int64_t id : {201, 202}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id);
+        child->set_name(id == 201 ? "items[a]" : "items[b]");
+        child->set_external_field(child->name());
+        child->set_data_type(milvus::proto::schema::DataType::Array);
+        child->set_element_type(milvus::proto::schema::DataType::Int64);
+    }
+    auto schema = Schema::ParseFrom(source);
+    SealedFieldLayout partial(schema, LoadScope({202}, {202}));
+    auto projection =
+        partial.GetOrdinaryStructProjections(schema->get_field_ids());
+    ASSERT_EQ(projection.size(), 1);
+    EXPECT_EQ(projection.at("items").parent_field_id, FieldId(200));
+    EXPECT_EQ(projection.at("items").child_field_ids,
+              std::vector<FieldId>{FieldId(202)});
+    EXPECT_TRUE(partial.GetOrdinaryStructProjections({}).empty());
+    EXPECT_TRUE(partial.GetOrdinaryStructProjections({FieldId(201)}).empty());
+    SealedFieldLayout empty(schema, LoadScope({}));
+    EXPECT_TRUE(
+        empty.GetOrdinaryStructProjections(schema->get_field_ids()).empty());
+    SealedFieldLayout all(schema, LoadScope::FromLegacySchema(*schema));
+    auto all_projection = all.GetOrdinaryStructProjections(all.get_field_ids());
+    ASSERT_EQ(all_projection.size(), 1);
+    EXPECT_EQ(all_projection.at("items").child_field_ids,
+              (std::vector<FieldId>{FieldId(201), FieldId(202)}));
 }

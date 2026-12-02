@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+const chunkReadConcurrency = 4
 
 // chunkIndex mirrors the retained manifest. Membership and snapshots are guarded
 // by Manager.mu; payloads have a separate lock so object I/O never holds it.
@@ -52,7 +55,7 @@ type chunkCache struct {
 }
 
 func newChunkIndex(capacity uint64) *chunkIndex {
-	return &chunkIndex{cache: chunkCache{capacity: capacity, loadSlots: make(chan struct{}, 4)}}
+	return &chunkIndex{cache: chunkCache{capacity: capacity, loadSlots: make(chan struct{}, chunkReadConcurrency)}}
 }
 
 func (i *chunkIndex) newChunk(index *streamingpb.PChannelSummaryChunkIndexEntry, payload *chunkPayload) *indexedChunk {
@@ -71,20 +74,15 @@ func (i *chunkIndex) snapshot(after, through uint64) []*indexedChunk {
 	return append([]*indexedChunk(nil), i.chunks[start:end]...)
 }
 
-func (i *chunkIndex) remove(generation uint64) {
-	n := sort.Search(len(i.chunks), func(n int) bool { return i.chunks[n].GetGeneration() >= generation })
-	if n == len(i.chunks) || i.chunks[n].GetGeneration() != generation {
-		return
-	}
-	chunk := i.chunks[n]
+func (i *chunkIndex) removePrefix(count int) {
 	i.cache.mu.Lock()
-	chunk.retired = true
-	chunk.verified = nil
-	i.cache.evictLocked(chunk)
-	i.cache.mu.Unlock()
-	copy(i.chunks[n:], i.chunks[n+1:])
-	i.chunks[len(i.chunks)-1] = nil
-	i.chunks = i.chunks[:len(i.chunks)-1]
+	defer i.cache.mu.Unlock()
+	for _, chunk := range i.chunks[:count] {
+		chunk.retired = true
+		chunk.verified = nil
+		i.cache.evictLocked(chunk)
+	}
+	i.chunks = slices.Delete(i.chunks, 0, count)
 }
 
 func (c *chunkCache) read(ctx context.Context, store *Store, chunk *indexedChunk) (*chunkPayload, error) {
@@ -230,4 +228,20 @@ func (c *chunkCache) evictLocked(chunk *indexedChunk) {
 	c.bytes -= uint64(cap(chunk.payload.bytes))
 	c.recent.Remove(chunk.recent)
 	chunk.payload, chunk.recent = nil, nil
+}
+
+// retain restores admission/access order after a concurrent recovery batch.
+// The caller already owns this immutable payload under its read pin. Another
+// consumer may have evicted it while newer loads completed out of order.
+func (c *chunkCache) retain(chunk *indexedChunk, payload *chunkPayload) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if chunk.retired {
+		return
+	}
+	if chunk.payload != nil {
+		c.recent.MoveToFront(chunk.recent)
+		return
+	}
+	c.putLocked(chunk, payload)
 }

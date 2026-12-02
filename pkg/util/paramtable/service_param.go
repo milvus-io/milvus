@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -118,7 +119,7 @@ func (p *ServiceParam) init(bt *BaseTable) {
 	p.KafkaCfg.Init(bt)
 	p.RocksmqCfg.Init(bt)
 	p.MinioCfg.Init(bt)
-	p.ProfileCfg.init(bt, p.LocalStorageCfg.Path.GetValue())
+	p.ProfileCfg.init(bt, &p.LocalStorageCfg)
 }
 
 func (p *ServiceParam) RocksmqEnable() bool {
@@ -458,6 +459,26 @@ func (p *EtcdConfig) GetAll() map[string]string {
 	}
 }
 
+// NewClient opens a client owned by the caller. For remote etcd, ctx bounds the client's lifetime.
+func (p *EtcdConfig) NewClient(ctx context.Context) (*clientv3.Client, error) {
+	opts := append(p.ClientOptions(), func(cfg *clientv3.Config) { cfg.Context = ctx })
+	return etcd.CreateEtcdClient(p.UseEmbedEtcd.GetAsBool(), p.EtcdEnableAuth.GetAsBool(),
+		p.EtcdAuthUserName.GetValue(), p.EtcdAuthPassword.GetValue(), p.EtcdUseSSL.GetAsBool(),
+		p.Endpoints.GetAsStrings(), p.EtcdTLSCert.GetValue(), p.EtcdTLSKey.GetValue(),
+		p.EtcdTLSCACert.GetValue(), p.EtcdTLSMinVersion.GetValue(), opts...)
+}
+
+// NewClientAtStartup retries temporary dial and authentication-service failures.
+func (p *EtcdConfig) NewClientAtStartup(ctx context.Context) (*clientv3.Client, error) {
+	var client *clientv3.Client
+	err := etcd.RetryAtStartup(ctx, func() error {
+		var err error
+		client, err = p.NewClient(ctx)
+		return err
+	})
+	return client, err
+}
+
 func (p *EtcdConfig) ClientOptions() []etcd.ClientOption {
 	dialTimeout := p.DialTimeout.GetAsDuration(time.Millisecond)
 	dialKeepAliveTime := p.DialKeepAliveTime.GetAsDuration(time.Millisecond)
@@ -488,6 +509,9 @@ type TiKVConfig struct {
 	TiKVTLSCert      ParamItem          `refreshable:"false"`
 	TiKVTLSKey       ParamItem          `refreshable:"false"`
 	TiKVTLSCACert    ParamItem          `refreshable:"false"`
+	GCEnabled        ParamItem          `refreshable:"true"`
+	GCLifeTime       ParamItem          `refreshable:"true"`
+	GCInterval       ParamItem          `refreshable:"true"`
 }
 
 func (p *TiKVConfig) Init(base *BaseTable) {
@@ -601,6 +625,34 @@ func (p *TiKVConfig) Init(base *BaseTable) {
 		Export:      true,
 	}
 	p.TiKVTLSCACert.Init(base.mgr)
+
+	p.GCEnabled = ParamItem{
+		Key:          "tikv.gc.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc: `Whether MixCoord advances the GC safe point of the TiKV cluster, so that TiKV reclaims old versions of metadata keys.
+Enable it only on a dedicated TiKV cluster whose garbage collection is managed by Milvus.`,
+		Export: true,
+	}
+	p.GCEnabled.Init(base.mgr)
+
+	p.GCLifeTime = ParamItem{
+		Key:          "tikv.gc.lifeTime",
+		Version:      "3.0.0",
+		DefaultValue: "600",
+		Doc:          "seconds, how long TiKV keeps an overwritten or deleted version of a metadata key. A transaction that lasts longer fails.",
+		Export:       true,
+	}
+	p.GCLifeTime.Init(base.mgr)
+
+	p.GCInterval = ParamItem{
+		Key:          "tikv.gc.interval",
+		Version:      "3.0.0",
+		DefaultValue: "600",
+		Doc:          "seconds, how often MixCoord advances the TiKV GC safe point",
+		Export:       true,
+	}
+	p.GCInterval.Init(base.mgr)
 }
 
 type LocalStorageConfig struct {
@@ -626,6 +678,12 @@ It is recommended to change this parameter before starting Milvus for the first 
 		Export:    true,
 	}
 	p.Path.Init(base.mgr)
+}
+
+// startupPath is the canonical root shared by all derived storage paths.
+// Runtime overrides of other settings cannot move existing local files.
+func (p *LocalStorageConfig) startupPath() string {
+	return *p.Path.frozenValue.Load()
 }
 
 func formatLocalStoragePath(value string) string {
@@ -1438,7 +1496,7 @@ Valid values: [auto, enable, disable]`,
 		Key:          "woodpecker.storage.rootPath",
 		Version:      "2.6.0",
 		DefaultValue: "default",
-		Doc:          "The root path of the storage provider. If set to 'default', uses localStorage.path as base directory and creates a woodpecker subdirectory. Otherwise, specifies a custom woodpecker data storage directory.",
+		Doc:          "With 'default', the root is localStorage.path/wp. For embedded local storage, provision localStorage.path and Milvus creates its wp subdirectory. Provision an explicitly configured local root before startup.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}
@@ -2036,6 +2094,7 @@ type MinioConfig struct {
 	UseVirtualHost     ParamItem `refreshable:"false"`
 	RequestTimeoutMs   ParamItem `refreshable:"false"`
 	MaxConnections     ParamItem `refreshable:"false"`
+	CRTQueueSizes      ParamItem `refreshable:"false"`
 	ListObjectsMaxKeys ParamItem `refreshable:"true"`
 	UseCRC32C          ParamItem `refreshable:"false"`
 
@@ -2212,12 +2271,10 @@ aliyun (ecs): https://www.alibabacloud.com/help/en/elastic-compute-service/lates
 		DefaultValue: DefaultMinioCloudProvider,
 		Version:      "2.4.1",
 		Doc: `Cloud Provider of S3. Supports: "aws", "gcp", "aliyun".
-Cloud Provider of Google Cloud Storage. Supports: "gcpnative".
 You can use "aws" for other cloud provider supports S3 API with signature v4, e.g.: minio
 You can use "gcp" for other cloud provider supports S3 API with signature v2
 You can use "aliyun" for other cloud provider uses virtual host style bucket
-You can use "gcpnative" for the Google Cloud Platform provider. Uses service account credentials
-for authentication.
+The legacy "gcpnative" provider is not supported by C++ storage.
 When useIAM enabled, only "aws", "gcp", "aliyun" is supported for now`,
 		Export: true,
 	}
@@ -2290,6 +2347,15 @@ Leave it empty if you want to use AWS default endpoint`,
 	}
 	p.MaxConnections.Init(base.mgr)
 
+	p.CRTQueueSizes = ParamItem{
+		Key:          "minio.crt_queue_sizes",
+		Version:      "3.0.0",
+		DefaultValue: "125",
+		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
+		Export:       true,
+	}
+	p.CRTQueueSizes.Init(base.mgr)
+
 	p.ListObjectsMaxKeys = ParamItem{
 		Key:          "minio.listObjectsMaxKeys",
 		Version:      "2.4.1",
@@ -2337,10 +2403,12 @@ type ProfileConfig struct {
 }
 
 func (p *ProfileConfig) Init(base *BaseTable) {
-	p.init(base, formatLocalStoragePath(base.GetWithDefault("localStorage.path", defaultLocalStoragePath)))
+	var storage LocalStorageConfig
+	storage.Init(base)
+	p.init(base, &storage)
 }
 
-func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
+func (p *ProfileConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 	p.PprofPath = ParamItem{
 		Key:          "profile.pprof.path",
 		Version:      "2.5.5",
@@ -2348,7 +2416,7 @@ func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
 		Doc:          "The folder that storing pprof files, by default will use localStoragePath/pprof",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
-				return path.Join(localStoragePath, "pprof")
+				return path.Join(storage.startupPath(), "pprof")
 			}
 			return v
 		},

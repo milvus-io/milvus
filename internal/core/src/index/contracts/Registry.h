@@ -22,12 +22,13 @@
 #include <string>
 #include <string_view>
 
+#include "folly/coro/Task.h"
 #include "common/Types.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/IndexLoader.h"
 #include "index/IndexLoadInput.h"
 #include "storage/IndexEntryFormat.h"
-#include "index/contracts/query/IIndexReaderBase.h"
+#include "index/contracts/IIndex.h"
 #include "index/contracts/query/ReaderCaps.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
@@ -53,11 +54,14 @@ struct LoaderEntry {
     using DeriveCapsFn = ReaderCaps (*)(const Config&);
     using CreateFn = folly::coro::Task<std::unique_ptr<IndexLoader>> (*)(
         OpenedIndexSource, storage::LoadOptions);
+    using CheckNestedCompatibleFn =
+        folly::coro::Task<bool> (*)(const OpenedIndexSource&, const Config&);
 
     DeriveCapsFn derive_caps{nullptr};
-    // Create parses family metadata into reusable state without retaining an
+    // Create parses family metadata into prepared state without retaining an
     // operation context; IndexLoader::Load supplies its own context.
     CreateFn create{nullptr};
+    CheckNestedCompatibleFn check_nested_compatible{nullptr};
 
     explicit operator bool() const noexcept {
         return derive_caps != nullptr && create != nullptr;
@@ -65,12 +69,12 @@ struct LoaderEntry {
 
     /**
      * @brief Open the requested source, create family state and return a fully
-     * initialized reader.
+     * initialized index owner.
      * @note The call blocks at the cache boundary. When the request selects
      * asynchronous transport, storage I/O still runs through the async loading
      * executor.
      */
-    IIndexReaderBasePtr
+    IndexPtr
     Load(IndexLoadRequest request) const;
 };
 
@@ -91,7 +95,7 @@ concept StaticLoaderProvider =
 /**
  * @brief Select complete family factories and metadata-only capability
  * inspectors.
- * @note Stores stateless function pointers, not opened sources or reader state.
+ * @note Stores stateless function pointers, not opened sources or index state.
  * The top-level load pipeline owns storage opening and source-context cleanup
  * before it invokes the selected family constructor.
  */
@@ -107,7 +111,17 @@ class LoaderRegistry {
     template <StaticLoaderProvider Provider>
     void
     Register() {
-        LoaderEntry entry{&Provider::DeriveCaps, &Provider::Create};
+        LoaderEntry::CheckNestedCompatibleFn check_nested = nullptr;
+        if constexpr (requires(const OpenedIndexSource& source,
+                               const Config& params) {
+                          {
+                              Provider::CheckNestedCompatible(source, params)
+                              } -> std::same_as<folly::coro::Task<bool>>;
+                      }) {
+            check_nested = &Provider::CheckNestedCompatible;
+        }
+        LoaderEntry entry{
+            &Provider::DeriveCaps, &Provider::Create, check_nested};
         RegisterEntry(Provider::kFamily, entry);
     }
 

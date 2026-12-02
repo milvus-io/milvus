@@ -36,6 +36,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "knowhere/build_scheduler.h"
 #include "simdjson/padded_string.h"
 
 namespace milvus::index::test {
@@ -89,6 +90,7 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
     auto materializer = indexbuilder::MakeScalarBuildInputMaterializer(
         DataType::JSON, value_type, raw.size(), adapted.family, adapted.params);
     materializer->Add(RawJsonFieldData(raw));
+    EXPECT_TRUE(materializer->TryReserveBuild());
     auto artifact = std::move(*materializer).Build();
     EXPECT_NE(artifact, nullptr);
     if (!artifact) {
@@ -117,10 +119,10 @@ TEST(JsonProjectedHybridIndexBuilderTest, LowCardinalityStringsSelectBitmap) {
     ASSERT_NO_FATAL_FAILURE(ExpectSelector(persisted, ScalarIndexType::BITMAP));
     const auto& backend = ScalarReaderBackends().Get<std::string_view>(
         "JsonProjectedHybridVarchar");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/x"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/x"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
@@ -136,6 +138,8 @@ TEST(JsonProjectedHybridIndexBuilderTest, LowCardinalityStringsSelectBitmap) {
 }
 
 TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
+    auto reservation = knowhere::BuildScheduler::Instance().TryReserve();
+    ASSERT_TRUE(reservation.has_value());
     std::vector<std::string> raw;
     raw.reserve(1000);
     for (size_t i = 0; i < 1000; ++i) {
@@ -147,10 +151,10 @@ TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
         ExpectSelector(persisted, ScalarIndexType::STLSORT));
     const auto& backend =
         ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/n"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/n"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
@@ -177,10 +181,10 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     ASSERT_NO_FATAL_FAILURE(ExpectSelector(persisted, ScalarIndexType::BITMAP));
     const auto& backend =
         ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/v"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/v"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
