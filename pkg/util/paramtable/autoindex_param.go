@@ -50,6 +50,7 @@ type AutoIndexConfig struct {
 	AutoIndexTypeName      ParamItem  `refreshable:"true"`
 	AutoIndexSearchConfig  ParamItem  `refreshable:"true"`
 	AutoIndexTuningConfig  ParamGroup `refreshable:"true"`
+	IterativeFilterPolicy  ParamItem  `refreshable:"true"`
 
 	ScalarAutoIndexEnable      ParamItem `refreshable:"true"`
 	ScalarAutoIndexParams      ParamItem `refreshable:"true"`
@@ -225,6 +226,12 @@ func (p *AutoIndexConfig) init(base *BaseTable) {
 		Version:   "2.3.0",
 	}
 	p.AutoIndexTuningConfig.Init(base.mgr)
+
+	p.IterativeFilterPolicy = ParamItem{
+		Key:     "autoIndex.params.iterativeFilterPolicy",
+		Version: "3.0.0",
+	}
+	p.IterativeFilterPolicy.Init(base.mgr)
 
 	p.ScalarAutoIndexEnable = ParamItem{
 		Key:          "scalarAutoIndex.enable",

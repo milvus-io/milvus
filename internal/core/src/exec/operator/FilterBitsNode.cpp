@@ -27,12 +27,14 @@
 #include "common/Types.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/OffsetPredicate.h"
 #include "exec/expression/ExprCache.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
+#include "segcore/segcore_init_c.h"
 
 namespace milvus {
 namespace exec {
@@ -97,6 +99,91 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     need_process_rows_ = query_context_->get_active_count();
     num_processed_rows_ = 0;
 
+    const auto* placeholders = query_context_->get_placeholder_group();
+    const auto& info = query_context_->get_search_info();
+    if (placeholders != nullptr && info.inner_iterative_filter) {
+        const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
+        const auto schema = query_context_->get_read_schema();
+        const auto vec_type = (*schema)[info.field_id_].get_data_type();
+        const bool supported_vec_type =
+            vec_type == DataType::VECTOR_FLOAT ||
+            vec_type == DataType::VECTOR_FLOAT16 ||
+            vec_type == DataType::VECTOR_BFLOAT16 ||
+            vec_type == DataType::VECTOR_INT8;
+        const bool supported =
+            query_context_->offset_predicate == nullptr &&
+            need_process_rows_ > 0 &&
+            query_context_->get_segment()->type() == SegmentType::Sealed &&
+            placeholders->size() == 1 && !placeholders->front().element_level_ &&
+            !schema->get_ttl_field_id().has_value() && supported_vec_type &&
+            !info.iterative_filter_execution &&
+            !info.iterator_v2_info_.has_value() &&
+            info.group_by_field_ids_.empty() &&
+            !info.materialized_view_involved && !info.global_refine_enable_ &&
+            exprs_->expr(0)->SupportOffsetInput() &&
+            query_context_->get_segment()->SupportsDeferredFilter(
+                query_context_->get_op_context(),
+                info.field_id_,
+                knowhere::DeferredFilterStrategy::Iterative);
+        if (supported) {
+            auto pred =
+                std::make_shared<OffsetPredicate>(filter->filter(),
+                                                  query_context_);
+            if (is_explicit_hint) {
+                query_context_->offset_predicate = std::move(pred);
+                return;
+            }
+            int32_t sampled_rows = 0;
+            const auto sampled_ratio = pred->SampleFilterRatio(
+                info.auto_iterative_sample_rows, &sampled_rows);
+            if (sampled_ratio.has_value()) {
+                const auto& sp = info.search_params_;
+                CSegmentFilterSampleInput sample_in{};
+                sample_in.segment_rows = need_process_rows_;
+                sample_in.topk = info.topk_;
+                sample_in.filter_ratio = *sampled_ratio;
+                sample_in.sampled_rows = sampled_rows;
+                sample_in.level = 1;
+                if (sp.contains("level") && sp["level"].is_number_integer()) {
+                    sample_in.level =
+                        static_cast<int32_t>(sp["level"].get<int64_t>());
+                }
+                if (sp.contains("for_tuning") &&
+                    sp["for_tuning"].is_boolean()) {
+                    sample_in.for_tuning = sp["for_tuning"].get<bool>();
+                }
+                if (sp.contains("ef") && sp["ef"].is_number_integer()) {
+                    sample_in.has_ef = true;
+                    sample_in.base_ef = sp["ef"].get<int64_t>();
+                }
+                if (sp.contains("search_list") &&
+                    sp["search_list"].is_number_integer()) {
+                    sample_in.has_search_list = true;
+                    sample_in.base_search_list =
+                        sp["search_list"].get<int64_t>();
+                }
+                CSegmentFilterDecision decision{};
+                if (SegcoreEvaluateIterativeDecision(sample_in, &decision) &&
+                    decision.use_iterative) {
+                    if (sample_in.has_ef && decision.ef > 0) {
+                        query_context_->deferred_ef_override = decision.ef;
+                    }
+                    if (sample_in.has_search_list &&
+                        decision.search_list > 0) {
+                        query_context_->deferred_search_list_override =
+                            decision.search_list;
+                    }
+                    query_context_->offset_predicate = std::move(pred);
+                    return;
+                }
+            }
+        }
+        if (is_explicit_hint && need_process_rows_ > 0) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "deferred filtering requires a supported sealed "
+                      "row-level Search");
+        }
+    }
     enable_expr_cache_ = query_context_->get_enable_expr_cache();
     if (enable_expr_cache_) {
         const bool cache_setup_completed = RunExprCacheBestEffort([&]() {
@@ -149,6 +236,14 @@ PhyFilterBitsNode::GetOutput() {
         return nullptr;
     }
 
+    if (query_context_->offset_predicate != nullptr) {
+        // Leave the visibility mask to the normal MVCC operator.
+        num_processed_rows_ = need_process_rows_;
+        return std::make_shared<RowVector>(
+            std::vector<VectorPtr>{std::make_shared<ColumnVector>(
+                TargetBitmap(need_process_rows_),
+                TargetBitmap(need_process_rows_, true))});
+    }
     tracer::AutoSpan span(
         "PhyFilterBitsNode::Execute", tracer::GetRootSpan(), true);
     const bool recording =

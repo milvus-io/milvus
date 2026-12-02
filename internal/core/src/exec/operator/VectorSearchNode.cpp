@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "VectorSearchNode.h"
+#include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -195,15 +196,44 @@ PhyVectorSearchNode::GetOutput() {
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }
+    const auto& predicate = query_context_->offset_predicate;
+    if (search_info_.inner_iterative_filter &&
+        search_info_.auto_iterative_sample_rows <= 0 && predicate == nullptr &&
+        data_cnt > 0) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filtering requires an offset predicate");
+    }
+    if (predicate != nullptr) {
+        if (query_context_->deferred_ef_override.has_value()) {
+            search_info_.search_params_["ef"] =
+                *query_context_->deferred_ef_override;
+        }
+        if (query_context_->deferred_search_list_override.has_value()) {
+            search_info_.search_params_["search_list"] =
+                *query_context_->deferred_search_list_override;
+        }
+        search_view.set_candidate_evaluator(
+            &predicate->view(), knowhere::DeferredFilterStrategy::Iterative);
+    }
     auto op_context = query_context_->get_op_context();
-    segment_->vector_search(search_info_,
-                            src_data,
-                            src_offsets,
-                            num_queries,
-                            query_timestamp_,
-                            search_view,
-                            op_context,
-                            search_result);
+    try {
+        segment_->vector_search(search_info_,
+                                src_data,
+                                src_offsets,
+                                num_queries,
+                                query_timestamp_,
+                                search_view,
+                                op_context,
+                                search_result);
+    } catch (...) {
+        if (predicate != nullptr) {
+            predicate->RethrowIfFailed();
+        }
+        throw;
+    }
+    if (predicate != nullptr) {
+        predicate->RethrowIfFailed();
+    }
     if (search_result.used_interim_index_) {
         MarkFeature(query_context_->get_plan_options().feature_recorder.get(),
                     FeatureBit::InterimIndexSearch);

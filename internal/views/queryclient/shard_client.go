@@ -46,6 +46,7 @@ type shardViewQueryClient struct {
 	queryHook          optimizers.QueryHook
 	maxRetries         int
 	loadChecks         *collectionLoadChecks
+	indexMetaCache     sync.Map
 	replicas           *replicaRouter
 	queryPlanClient    QueryPlanClient
 	queryServiceClient ViewQueryServiceClient
