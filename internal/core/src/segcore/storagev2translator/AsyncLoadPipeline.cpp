@@ -33,7 +33,7 @@
 #include "milvus-storage/common/extend_status.h"
 #include "segcore/Utils.h"
 #include "segcore/storagev2translator/AsyncLoadException.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadAdmissionController.h"
@@ -206,11 +206,11 @@ LoadWindowAsync(const int64_t segment_id,
         }
 
         co_await folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
+            storage::ResolveLoadExecutor(
                 std::move(finalization_executor),
-                storage::ResolveAsyncLoadPriority(
+                storage::ResolveLoadSchedulingPriority(
                     co_await folly::coro::co_current_executor, load_priority),
-                storage::GetAsyncLoadSequence(
+                storage::GetLoadSequence(
                     co_await folly::coro::co_current_executor)),
             FinalizeWindowAsync(segment_id,
                                 std::move(window),
@@ -239,7 +239,7 @@ ReadCellsAsyncImpl(
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
     const milvus::proto::common::LoadPriority load_priority,
-    const storage::LoadAdmissionPriority admission_priority,
+    const storage::LoadSchedulingPriority admission_priority,
     folly::CancellationToken context_cancellation_token) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -270,9 +270,9 @@ ReadCellsAsyncImpl(
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
     auto& admission = storage::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
-        admission_priority == storage::LoadAdmissionPriority::Urgent ? "urgent"
-        : admission_priority == storage::LoadAdmissionPriority::High ? "high"
-                                                                     : "low";
+        admission_priority == storage::LoadSchedulingPriority::Urgent ? "urgent"
+        : admission_priority == storage::LoadSchedulingPriority::High ? "high"
+                                                                      : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "
@@ -284,7 +284,7 @@ ReadCellsAsyncImpl(
         admission.CapacityBytes() >> 20,
         admission.CapacitySlots(),
         priority_name,
-        storage::GetAsyncLoadSequence(work_executor.get()));
+        storage::GetLoadSequence(work_executor.get()));
     const auto shared_consumer =
         std::make_shared<CellReadCallback>(std::move(consume_cell));
     const auto window_failure_state = std::make_shared<WindowFailureState>();
@@ -309,7 +309,7 @@ ReadCellsAsyncImpl(
                 {windows[i].budget_bytes, 1},
                 admission_priority,
                 window_cancellation_token,
-                storage::GetAsyncLoadSequence(work_executor.get()));
+                storage::GetLoadSequence(work_executor.get()));
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -446,11 +446,11 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                CellReadCallback consume_cell,
                AsyncLoadPipelineOptions options) {
     try {
-        auto executor_keep_alive = storage::ResolveAsyncLoadExecutor(
+        auto executor_keep_alive = storage::ResolveLoadExecutor(
             std::move(options.executor), ctx, options.load_priority);
         auto finalization_executor_provider =
             std::move(options.finalization_executor_provider);
-        const auto admission_priority = storage::ResolveAsyncLoadPriority(
+        const auto admission_priority = storage::ResolveLoadSchedulingPriority(
             executor_keep_alive.get(), options.load_priority);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};

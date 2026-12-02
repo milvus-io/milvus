@@ -13,6 +13,7 @@
 #include <folly/ScopeGuard.h>
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadAdmissionController.h"
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
@@ -4278,7 +4279,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
             ThreadPools::GetMiddleLoadExecutor(op_ctx, load_info_.priority());
         auto async_pool =
             enable_async_load
-                ? storage::ResolveAsyncLoadExecutor(
+                ? storage::ResolveLoadExecutor(
                       {}, op_ctx, proto::common::LoadPriority::HIGH)
                 : folly::Executor::KeepAlive<>{};
         auto future =
@@ -4549,7 +4550,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         for (size_t i = 0; i < read_batches.size(); ++i) {
             auto lease = folly::coro::blockingWait(admission.AcquireAsync(
                 {read_batches[i].batch_loading_overhead_bytes, 1},
-                storage::LoadAdmissionPriority::High));
+                storage::LoadSchedulingPriority::High));
             futures.emplace_back(
                 folly::via(&pool, [&, i, lease = std::move(lease)]() mutable {
                     // Release at task completion, even if its future stays alive.

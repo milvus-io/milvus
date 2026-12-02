@@ -28,21 +28,9 @@
 #include "folly/CancellationToken.h"
 #include "folly/coro/Promise.h"
 #include "folly/synchronization/Baton.h"
-#include "storage/ThreadPools.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus::storage {
-
-using LoadAdmissionPriority = AsyncLoadPriority;
-
-// Maps a load thread-pool priority to the load admission class.
-[[nodiscard]] constexpr LoadAdmissionPriority
-LoadAdmissionPriorityForThreadPool(
-    milvus::ThreadPoolPriority priority) noexcept {
-    return priority == milvus::ThreadPoolPriority::LOW
-               ? LoadAdmissionPriority::Low
-               : LoadAdmissionPriority::High;
-}
 
 // Resources reserved together for one load operation. All current production
 // callers request one slot per window, batch, or stream slice.
@@ -105,25 +93,25 @@ class LoadAdmissionController {
     // older sequence_id values run first; 0 follows numbered loads, with FIFO ties.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
     AcquireAsync(LoadAdmissionRequest request,
-                 LoadAdmissionPriority priority,
+                 LoadSchedulingPriority priority,
                  const folly::CancellationToken& cancellation_token = {},
                  uint64_t sequence_id = 0);
 
     // Blocks until the requested reservation is admitted. The caller must not
     // hold inflight work whose completion is needed to release budget.
     void
-    Acquire(LoadAdmissionRequest request, LoadAdmissionPriority priority);
+    Acquire(LoadAdmissionRequest request, LoadSchedulingPriority priority);
 
     // Blocks until admitted or cancelled. False means neither resource was reserved.
     [[nodiscard]] bool
     AcquireUntil(LoadAdmissionRequest request,
-                 LoadAdmissionPriority priority,
+                 LoadSchedulingPriority priority,
                  const folly::CancellationToken& cancellation_token);
 
     // Attempts immediate admission without waiting; refill loops use this to
     // avoid blocking while they still own inflight work.
     [[nodiscard]] bool
-    TryAcquire(LoadAdmissionRequest request, LoadAdmissionPriority priority);
+    TryAcquire(LoadAdmissionRequest request, LoadSchedulingPriority priority);
 
     // Releases exactly the request associated with a successful blocking or
     // TryAcquire admission. Never release a reservation also owned by a lease.
@@ -160,7 +148,7 @@ class LoadAdmissionController {
 
  private:
     friend void
-    SetAsyncLoadSchedulingWeights(int urgent, int high, int low);
+    SetLoadSchedulingWeights(int urgent, int high, int low);
 
     // Shares the executor weights and resets the round. The shared setter calls
     // NotifyCapacityUpdated after releasing its configuration lock.
@@ -191,7 +179,7 @@ class LoadAdmissionController {
         PendingQueue::iterator queue_position{};
         // Initialized only on enqueue, then immutable until resolution.
         Clock::time_point queued_at{};
-        LoadAdmissionPriority priority{LoadAdmissionPriority::High};
+        LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     };
 
     struct PendingResolution {
@@ -214,7 +202,7 @@ class LoadAdmissionController {
 
     [[nodiscard]] bool
     CanAdmitImmediatelyLocked(
-        LoadAdmissionPriority priority,
+        LoadSchedulingPriority priority,
         LoadAdmissionRequest request,
         uint64_t sequence_id = std::numeric_limits<uint64_t>::max());
 
@@ -228,7 +216,7 @@ class LoadAdmissionController {
     // Transfers the single node prepared outside mu_ into its priority queue.
     void
     EnqueuePendingLocked(PendingQueue& prepared,
-                         LoadAdmissionPriority priority);
+                         LoadSchedulingPriority priority);
 
     // Accounts for resources after the caller has checked joint capacity.
     void

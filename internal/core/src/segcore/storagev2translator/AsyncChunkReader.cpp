@@ -28,7 +28,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "milvus-storage/common/extend_status.h"
 #include "segcore/storagev2translator/AsyncLoadException.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 
 namespace milvus::segcore::storagev2translator {
@@ -153,7 +153,7 @@ OpenChunkReadersAsync(const milvus::OpContext* ctx,
                       std::vector<ChunkReaderOpenSpec> specs,
                       AsyncChunkReaderOpenOptions options) {
     try {
-        auto executor = storage::ResolveAsyncLoadExecutor(
+        auto executor = storage::ResolveLoadExecutor(
             std::move(options.executor), ctx, options.load_priority);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};

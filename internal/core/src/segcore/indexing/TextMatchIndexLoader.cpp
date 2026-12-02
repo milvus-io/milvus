@@ -23,7 +23,7 @@
 #include <utility>
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -164,7 +164,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         };
         file_load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     {},
                     &metadata_ctx.ctx,
                     milvus::ResolveLoadPriority(&metadata_ctx.ctx)),

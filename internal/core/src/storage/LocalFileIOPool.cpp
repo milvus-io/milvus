@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
 #include <algorithm>
@@ -38,12 +38,11 @@ RunLocalFileIOAsync(std::function<void()> operation,
     co_await folly::coro::co_withCancellation(
         folly::CancellationToken{},
         folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
+            ResolveLoadExecutor(
                 LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveAsyncLoadPriority(
+                ResolveLoadSchedulingPriority(
                     co_await folly::coro::co_current_executor, priority),
-                GetAsyncLoadSequence(
-                    co_await folly::coro::co_current_executor)),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             run()));
 }
 namespace {
