@@ -8,13 +8,14 @@ from uuid import uuid4
 import grpc
 import pytest
 from common.common_type import CaseLabel
-from common.running_requests import management_clients as management_clients
 from common.running_requests import (
+    ROWS,
     management_records,
     search_collection,
     search_for_management,
     wait_for_requests,
 )
+from common.running_requests import management_clients as management_clients
 from pymilvus import MilvusException
 
 
@@ -28,20 +29,37 @@ def test_client_exit_removes_running_request(exit_kind, management_clients, monk
     original = handler._stub.Search
     ready = Event()
     calls = []
+    deadline_seconds = 3
 
     def capture(*args, **kwargs):
-        kwargs["timeout"] = 1 if exit_kind == "deadline" else 90
+        kwargs["timeout"] = deadline_seconds if exit_kind == "deadline" else 90
         call = original.future(*args, **kwargs)
         calls.append(call)
         ready.set()
         return call.result()
 
-    with search_collection(operator, collection) as vectors, monkeypatch.context() as patch:
+    rows = 3 * ROWS if exit_kind == "deadline" else ROWS
+    with search_collection(operator, collection, rows=rows) as vectors, monkeypatch.context() as patch:
         patch.setattr(handler._stub, "Search", capture)
         with ThreadPoolExecutor(max_workers=1) as pool:
             search = pool.submit(search_for_management, app, collection, vectors, expr)
             assert ready.wait(30), "Search RPC was not issued"
-            row = wait_for_requests(operator, collection, {expr: search})[expr]
+            if exit_kind == "deadline":
+                observation_deadline = monotonic() + deadline_seconds
+                while monotonic() < observation_deadline and not search.done():
+                    matches = [
+                        row
+                        for row in management_records(operator, collection_name=collection)
+                        if row.type == "Search" and row.expr == expr
+                    ]
+                    if matches and not search.done():
+                        (row,) = matches
+                        break
+                    sleep(0.02)
+                else:
+                    pytest.fail("List did not observe the Search before the client deadline")
+            else:
+                row = wait_for_requests(operator, collection, {expr: search})[expr]
             assert row.cancellable
             if exit_kind == "client-cancel":
                 assert calls[0].cancel()

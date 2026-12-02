@@ -87,6 +87,15 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, initialIDs.Len(), first.ResultCount)
 
+		baseline := newIterator(operator.Client)
+		_, err = baseline.Next(ctx)
+		require.NoError(t, err)
+		expected, err := baseline.Next(ctx)
+		require.NoError(t, err)
+		expectedIDs := expected.GetColumn(pk)
+		require.NotNil(t, expectedIDs)
+		require.Equal(t, 16384, expectedIDs.Len())
+
 		before := rpcCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", secondExpr, 0, 0, func(ctx context.Context) error {
 			_, err := target.Next(ctx)
@@ -96,7 +105,17 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
 		next, err := control.Next(ctx)
 		require.NoError(t, err)
-		assertIteratorBatchesDisjoint(t, first.GetColumn(pk), next.GetColumn(pk))
+		require.Equal(t, 16384, next.ResultCount)
+		nextIDs := next.GetColumn(pk)
+		assertIteratorBatchesDisjoint(t, first.GetColumn(pk), nextIDs)
+		require.Equal(t, expectedIDs.Len(), nextIDs.Len())
+		for i := 0; i < expectedIDs.Len(); i++ {
+			expectedID, err := expectedIDs.GetAsInt64(i)
+			require.NoError(t, err)
+			actualID, err := nextIDs.GetAsInt64(i)
+			require.NoError(t, err)
+			require.Equal(t, expectedID, actualID, "second-page primary key at row %d", i)
+		}
 		require.Equal(t, next.ResultCount, next.GetColumn(field).Len())
 	})
 }

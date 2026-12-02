@@ -96,9 +96,9 @@ def check_cancel_external_dql(
         ), data
         return data
 
-    def invoke(client, nq):
-        if transport == "rest-query":
-            payload = {"collectionName": collection, "filter": expr}
+    def invoke(client, nq, filter_expr=expr):
+        if transport == "rest-query" or (transport == "rest" and kind == "Query"):
+            payload = {"collectionName": collection, "filter": filter_expr}
             if kind == "Search":
                 payload.update(
                     data=vectors[:nq].astype("float64").round(6).tolist(),
@@ -129,14 +129,15 @@ def check_cancel_external_dql(
                 vectors[:nq],
                 anns_field="embedding",
                 output_fields=["id"],
-                filter=expr,
+                filter=filter_expr,
                 limit=1,
                 search_params={"metric_type": "L2"},
                 timeout=90,
             )
-        return client.query(collection, filter=expr, output_fields=["id", "embedding"], limit=16_000, timeout=90)
+        return client.query(collection, filter=filter_expr, output_fields=["id", "embedding"], limit=16_000, timeout=90)
 
-    baseline = invoke(operator, 1)
+    control_filter = "id >= 0 and id < 16000" if kind == "Query" else expr
+    baseline = invoke(operator, 1, control_filter)
     if kind == "Search":
         hit = baseline[0][0]
         entity = hit.get("entity", hit)
@@ -144,7 +145,8 @@ def check_cancel_external_dql(
         assert baseline[0][0]["distance"] == pytest.approx(0, abs=1e-5)
     else:
         ids = [int(row["id"]) for row in baseline]
-        assert len(set(ids)) == len(ids) == 16_000
+        expected_ids = set(range(16_000))
+        assert len(ids) == 16_000 and set(ids) == expected_ids
         assert np.allclose([row["embedding"] for row in baseline], vectors[ids])
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -198,10 +200,11 @@ def check_cancel_external_dql(
         assert error.value.code == 3002 and reason in error.value.message
 
     assert all(row.request_id != request_id for row in management_records(operator, collection_name=collection))
-    actual = invoke(operator, 1)
+    actual = invoke(operator, 1, control_filter)
     if kind == "Search":
         assert actual[0][0]["id"] == baseline[0][0]["id"]
         assert actual[0][0]["distance"] == pytest.approx(baseline[0][0]["distance"], abs=1e-5)
     else:
-        assert {row["id"] for row in actual} == set(ids)
-        assert np.allclose([row["embedding"] for row in actual], vectors[[int(row["id"]) for row in actual]])
+        actual_ids = [int(row["id"]) for row in actual]
+        assert len(actual_ids) == len(ids) and set(actual_ids) == expected_ids
+        assert np.allclose([row["embedding"] for row in actual], vectors[actual_ids])
