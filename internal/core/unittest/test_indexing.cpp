@@ -71,6 +71,7 @@
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
 #include "storage/InsertData.h"
+#include "storage/MemFileManagerImpl.h"
 #include "storage/PayloadReader.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
@@ -140,6 +141,40 @@ WriteInsertBinlog(const milvus::FieldDataPtr& field_data,
         log_path, serialized_bytes.data(), serialized_bytes.size());
     return log_path;
 }
+
+milvus::BinarySet
+LegacyEmptyEmbListOffsets(int64_t dim) {
+    constexpr uint64_t count = 1;
+    constexpr size_t offset = 0;
+    constexpr auto bytes = sizeof(dim) + sizeof(count) + sizeof(offset);
+    std::shared_ptr<uint8_t[]> data(new uint8_t[bytes]);
+    auto* ptr = data.get();
+    std::memcpy(ptr, &dim, sizeof(dim));
+    ptr += sizeof(dim);
+    std::memcpy(ptr, &count, sizeof(count));
+    ptr += sizeof(count);
+    std::memcpy(ptr, &offset, sizeof(offset));
+    milvus::BinarySet result;
+    result.Append("empty_emb_list_offsets", data, bytes);
+    return result;
+}
+
+void
+ExpectEmptyEmbListOffsetCount(milvus::BinarySet binary_set, uint64_t expected) {
+    milvus::Assemble(binary_set);
+    const auto data = binary_set.GetByName("empty_emb_list_offsets");
+    ASSERT_NE(data, nullptr);
+    ASSERT_GE(data->size, sizeof(int64_t) + sizeof(uint64_t));
+    uint64_t count = 0;
+    std::memcpy(&count, data->data.get() + sizeof(int64_t), sizeof(count));
+    EXPECT_EQ(count, expected);
+    constexpr auto header = sizeof(int64_t) + sizeof(uint64_t);
+    ASSERT_EQ(data->size, header + expected * sizeof(size_t));
+    EXPECT_TRUE(std::all_of(data->data.get() + header,
+                            data->data.get() + data->size,
+                            [](uint8_t byte) { return byte == 0; }));
+}
+
 }  // namespace
 
 SegcoreError
@@ -859,9 +894,15 @@ TEST(Indexing, HnswEmbListEmptyNullableUsesLogicalIds) {
     auto storage_config = get_default_local_storage_config();
     auto chunk_manager = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
-    auto field_data_meta = milvus::segcore::gen_field_meta(
-        1, 2, 3, 100, DataType::VECTOR_ARRAY, DataType::VECTOR_FLOAT, true);
-    milvus::storage::IndexMeta index_meta{3, 100, 1000, 1};
+    auto field_data_meta =
+        milvus::segcore::gen_field_meta(500083,
+                                        2,
+                                        3,
+                                        100,
+                                        DataType::VECTOR_ARRAY,
+                                        DataType::VECTOR_FLOAT,
+                                        true);
+    milvus::storage::IndexMeta index_meta{3, 100, 5485701, 1};
     index_meta.field_type = DataType::VECTOR_ARRAY;
     index_meta.dim = dim;
     milvus::storage::FileManagerContext file_manager_context(
@@ -900,6 +941,77 @@ TEST(Indexing, HnswEmbListEmptyNullableUsesLogicalIds) {
     std::vector<int64_t> null_ids = {1};
     auto null_ids_ds = GenIdsDataset(null_ids.size(), null_ids.data());
     EXPECT_ANY_THROW(vec_index->GetEmbListByIds(null_ids_ds, metric_type));
+
+    ExpectEmptyEmbListOffsetCount(index->Serialize({}), 3);
+    for (bool legacy : {false, true}) {
+        auto serialized = index->Serialize({});
+        if (legacy) {
+            serialized.binary_map_["empty_emb_list_offsets"] =
+                LegacyEmptyEmbListOffsets(dim).GetByName(
+                    "empty_emb_list_offsets");
+        }
+        storage::MemFileManagerImpl file_manager(file_manager_context);
+        ASSERT_TRUE(file_manager.AddFile(serialized));
+        std::vector<std::string> files;
+        for (const auto& [path, _] : file_manager.GetRemotePathsToFileSize()) {
+            files.push_back(path);
+        }
+        // Historic L2 indexes with a bitmap also describe empty parent lists.
+        for (const auto& load_metric :
+             std::array<MetricType, 2>{metric_type, knowhere::metric::L2}) {
+            create_index_info.metric_type = load_metric;
+            for (bool mmap : {false, true}) {
+                SCOPED_TRACE(legacy);
+                SCOPED_TRACE(load_metric);
+                SCOPED_TRACE(mmap);
+                const auto prefix = TestLocalPath + "empty_emb_list_mmap";
+                Config load_conf{{"index_files", files}, {DIM_KEY, dim}};
+                if (mmap) {
+                    load_conf[index::MMAP_FILE_PATH] = prefix + "/index";
+                    load_conf[index::EMB_LIST_META_PATH] = prefix + "/meta";
+                }
+                auto loaded = index::IndexFactory::GetInstance().CreateIndex(
+                    create_index_info, file_manager_context);
+                ASSERT_NO_THROW(
+                    loaded->Load(tracer::TraceContext{}, load_conf));
+                auto* loaded_vec =
+                    dynamic_cast<index::VectorIndex*>(loaded.get());
+                ASSERT_NE(loaded_vec, nullptr);
+                EXPECT_EQ(loaded_vec->GetValidCount(), 2);
+                EXPECT_EQ(loaded_vec->GetLogicalCount(), 3);
+                EXPECT_EQ(loaded_vec->Count(), 0);
+                const auto [data, offsets] =
+                    loaded_vec->GetEmbListByIds(ids_ds, load_metric);
+                EXPECT_TRUE(data.empty());
+                EXPECT_EQ(offsets, std::vector<size_t>({0, 0, 0}));
+                EXPECT_ANY_THROW(
+                    loaded_vec->GetEmbListByIds(null_ids_ds, load_metric));
+                ExpectEmptyEmbListOffsetCount(loaded->Serialize({}), 3);
+            }
+        }
+    }
+    create_index_info.metric_type = knowhere::metric::L2;
+    auto no_bitmap = index::IndexFactory::GetInstance().CreateIndex(
+        create_index_info, file_manager_context);
+    ASSERT_NO_THROW(no_bitmap->Load(LegacyEmptyEmbListOffsets(dim), {}));
+    ExpectEmptyEmbListOffsetCount(no_bitmap->Serialize({}), 1);
+    create_index_info.metric_type = metric_type;
+    boost::filesystem::remove_all(TestLocalPath + "empty_emb_list_mmap");
+
+    // Exercise the prepared binlog build as well as the direct dataset build.
+    auto field_data = storage::CreateFieldData(
+        DataType::VECTOR_ARRAY, DataType::VECTOR_FLOAT, true, dim);
+    std::vector<milvus::VectorArray> values;
+    values.emplace_back(nullptr, 0, dim, DataType::VECTOR_FLOAT);
+    values.emplace_back(nullptr, 0, dim, DataType::VECTOR_FLOAT);
+    const uint8_t bitmap = 0b101;
+    field_data->FillFieldData(values.data(), &bitmap, valid_data.size(), 0);
+    build_conf[INSERT_FILES_KEY] = std::vector<std::string>{
+        WriteInsertBinlog(field_data, field_data_meta, chunk_manager, 0)};
+    index = index::IndexFactory::GetInstance().CreateIndex(
+        create_index_info, file_manager_context);
+    ASSERT_NO_THROW(index->Build(build_conf));
+    ExpectEmptyEmbListOffsetCount(index->Serialize({}), 3);
 }
 
 TEST(Indexing, HnswEmbListBuildAllNullNullableFromBinlog) {
@@ -1657,6 +1769,81 @@ TEST(Indexing, DiskAnnEmbListBuildWithDataset) {
 
     // Cleanup local index data
     vec_index->CleanLocalData();
+    new_index.reset();
+
+    // Metadata-only direct builds must persist one offset per valid parent.
+    std::array<bool, 3> valid_data{{true, false, true}};
+    auto empty_dataset = knowhere::GenDataSet(0, DIM, nullptr);
+    empty_dataset->SetIdMapData(knowhere::IdMapData::FromValidData(
+        valid_data.data(), valid_data.size()));
+    auto empty_index = index::IndexFactory::GetInstance().CreateIndex(
+        create_index_info, file_manager_context);
+    ASSERT_NO_THROW(empty_index->BuildWithDataset(empty_dataset, build_conf));
+    auto empty_files = empty_index->Upload()->GetIndexFiles();
+    empty_index.reset();
+    storage::DiskFileManagerImpl file_manager(file_manager_context);
+    file_manager.CacheIndexToDisk(empty_files,
+                                  milvus::proto::common::LoadPriority::HIGH);
+    auto local_manager =
+        storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    const auto marker_path =
+        file_manager.GetLocalIndexObjectPrefix() + "/empty_emb_list_offsets";
+    const auto bytes = local_manager->Size(marker_path);
+    std::shared_ptr<uint8_t[]> marker_bytes(new uint8_t[bytes]);
+    local_manager->Read(marker_path, marker_bytes.get(), bytes);
+    BinarySet disk_marker;
+    disk_marker.Append("empty_emb_list_offsets", marker_bytes, bytes);
+    ExpectEmptyEmbListOffsetCount(std::move(disk_marker), 3);
+
+    for (bool legacy : {false, true}) {
+        if (legacy) {
+            const auto marker = LegacyEmptyEmbListOffsets(DIM).GetByName(
+                "empty_emb_list_offsets");
+            local_manager->CreateFile(marker_path);
+            local_manager->Write(
+                marker_path, 0, marker->data.get(), marker->size);
+            file_manager.AddFileOrThrow(marker_path);
+        }
+        for (const auto& load_metric :
+             std::array<MetricType, 2>{metric_type, knowhere::metric::L2}) {
+            create_index_info.metric_type = load_metric;
+            auto loaded = index::IndexFactory::GetInstance().CreateIndex(
+                create_index_info, file_manager_context);
+            auto empty_load = generate_load_conf(index_type, load_metric, 0);
+            empty_load["index_files"] = empty_files;
+            empty_load[DIM_KEY] = DIM;
+            ASSERT_NO_THROW(loaded->Load(tracer::TraceContext{}, empty_load));
+            auto* loaded_vec = dynamic_cast<index::VectorIndex*>(loaded.get());
+            ASSERT_NE(loaded_vec, nullptr);
+            EXPECT_EQ(loaded_vec->GetValidCount(), 2);
+            EXPECT_EQ(loaded_vec->GetLogicalCount(), 3);
+            EXPECT_EQ(loaded_vec->Count(), 0);
+            std::vector<int64_t> valid_ids{0, 2};
+            auto ids = GenIdsDataset(valid_ids.size(), valid_ids.data());
+            const auto [data, loaded_offsets] =
+                loaded_vec->GetEmbListByIds(ids, load_metric);
+            EXPECT_TRUE(data.empty());
+            EXPECT_EQ(loaded_offsets, std::vector<size_t>({0, 0, 0}));
+            int64_t null_id = 1;
+            EXPECT_ANY_THROW(loaded_vec->GetEmbListByIds(
+                GenIdsDataset(1, &null_id), load_metric));
+        }
+    }
+    // A modern L2 zero-element marker without a bitmap stays empty.
+    empty_files.erase(std::remove_if(empty_files.begin(),
+                                     empty_files.end(),
+                                     index::IsValidDataDiskFileSlice),
+                      empty_files.end());
+    auto no_bitmap = index::IndexFactory::GetInstance().CreateIndex(
+        create_index_info, file_manager_context);
+    auto empty_load = generate_load_conf(index_type, knowhere::metric::L2, 0);
+    empty_load["index_files"] = empty_files;
+    empty_load[DIM_KEY] = DIM;
+    ASSERT_NO_THROW(no_bitmap->Load(tracer::TraceContext{}, empty_load));
+    auto* no_bitmap_vec = dynamic_cast<index::VectorIndex*>(no_bitmap.get());
+    ASSERT_NE(no_bitmap_vec, nullptr);
+    EXPECT_FALSE(no_bitmap_vec->HasValidData());
+    EXPECT_EQ(no_bitmap_vec->Count(), 0);
 }
 
 TEST(Indexing, DiskAnnEmbListBuildFromBinlog) {
