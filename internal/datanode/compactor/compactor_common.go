@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"sort"
 	"strconv"
 	"sync"
@@ -235,6 +236,46 @@ func newCompactionSegmentRecordReader(ctx context.Context, segment *datapb.Compa
 	return newCompactionSegmentRecordReaderWithFields(ctx, segment, schema, storageConfig, existingFields, opts...)
 }
 
+func attachCompactionClusterRows(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, reader storage.RecordReader, openErr error, opts []storage.RwOption) (storage.RecordReader, error) {
+	if openErr != nil {
+		return nil, openErr
+	}
+	if !clusterutil.HasClusterOwnership(segment) {
+		return reader, nil
+	}
+	if segment.GetClusterFieldId() <= 0 || segment.GetClusterGroupId() <= 0 {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on compaction segment %d", segment.GetSegmentID())
+	}
+	cfg := storage.GetStorageConfig(opts...)
+	root := cfg.GetRootPath()
+	base := ""
+	if manifest := segment.GetManifest(); manifest != "" {
+		var err error
+		base, _, err = packed.UnmarshalManifestPath(manifest)
+		if err != nil {
+			reader.Close()
+			return nil, err
+		}
+	}
+	paths, rows, err := packed.NewStatsResolver(segment.GetManifest(), cfg).
+		WithClusterStatsLogs(segment.GetClusterStatsLogs()).
+		ClusterRowStats(segment.GetClusterFieldId(), root, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID())
+	if err != nil {
+		reader.Close()
+		return nil, err
+	}
+	if !metautil.MatchesClusterRowStatsPaths(root, base, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), segment.GetClusterFieldId(), paths) {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("foreign row statistics for segment %d", segment.GetSegmentID())
+	}
+	wrapped, err := storage.WithClusterStatsReader(ctx, reader, segment.GetClusterFieldId(), segment.GetClusterGroupId(), paths, rows, opts...)
+	if err != nil {
+		reader.Close()
+	}
+	return wrapped, err
+}
+
 func newTextDecodedCompactionSegmentRecordReader(
 	ctx context.Context,
 	segment *datapb.CompactionSegmentBinlogs,
@@ -258,6 +299,7 @@ func newTextDecodedCompactionSegmentRecordReader(
 		textColumnConfigs,
 		append(opts, storage.WithPresentFields(existingFields))...,
 	)
+	reader, err = attachCompactionClusterRows(ctx, segment, reader, err, opts)
 	return reader, existingFields, err
 }
 
@@ -343,6 +385,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 		// manifest); hand it over so the reader does not re-open the manifest.
 		reader, err := storage.NewManifestRecordReader(ctx, segment.GetManifest(), readSchema,
 			append(opts, storage.WithPresentFields(existingFields))...)
+		reader, err = attachCompactionClusterRows(ctx, segment, reader, err, opts)
 		return reader, existingFields, err
 	}
 
@@ -369,6 +412,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 	// struct sub-fields that were dropped since the segment was written.
 	opts = append(opts, storage.WithPresentFields(existingFields))
 	reader, err := storage.NewBinlogRecordReader(ctx, fieldBinlogs, readSchema, opts...)
+	reader, err = attachCompactionClusterRows(ctx, segment, reader, err, opts)
 	return reader, existingFields, err
 }
 

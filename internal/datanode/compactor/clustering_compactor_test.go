@@ -1073,6 +1073,18 @@ func TestClusteringScalarRejectsMissingColumn(t *testing.T) {
 	require.ErrorContains(t, err, "field 100")
 }
 
+func TestGlobalClusteringFlushableMemory(t *testing.T) {
+	const retained = uint64(8 << 20)
+	for _, version := range []int64{storage.StorageV1, storage.StorageV2, storage.StorageV3} {
+		writer := &MultiSegmentWriter{storageVersion: version, writer: &storage.BinlogValueWriter{BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: retained}}}
+		buffer := newClusterBuffer(0, writer, nil)
+		task := &clusteringCompactionTask{clusterBuffers: []*ClusterBuffer{buffer}, stable: &stableMapping{}}
+		require.EqualValues(t, buffer.pressureBytes(true), task.getBufferTotalUsedMemorySize())
+		task.stable = nil
+		require.EqualValues(t, retained, task.getBufferTotalUsedMemorySize())
+	}
+}
+
 func TestClusterBufferV3BatchUsesWriterSchema(t *testing.T) {
 	schema := clusteringWideSchema()
 	schema.Fields[3].ExternalField = "source_field_101"
