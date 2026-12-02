@@ -471,10 +471,12 @@ func TestRecordPropertiesRecheckedUnderWALLock(t *testing.T) {
 		return nil, nil, nil
 	}))
 	checked := false
-	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func(message.MutableMessage) error {
-		checked = true
-		require.False(t, interceptor.glock.TryLock(), "the backend cannot switch during validation")
-		return expected
+	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func() interceptors.RecordPropertiesCheck {
+		return interceptors.RecordPropertiesCheck{Check: func(message.MutableMessage) error {
+			checked = true
+			require.False(t, interceptor.glock.TryLock(), "the backend cannot switch during validation")
+			return expected
+		}}
 	})
 	_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		t.Fatal("rejected properties reached append")
@@ -484,4 +486,26 @@ func TestRecordPropertiesRecheckedUnderWALLock(t *testing.T) {
 	require.ErrorIs(t, err, expected)
 	require.True(t, interceptor.glock.TryLock())
 	interceptor.glock.Unlock()
+}
+
+func TestRecordBudgetCapturedPerLockAttempt(t *testing.T) {
+	interceptor := newTestInterceptor()
+	budget := 0 // An unbounded backend is a real snapshot, not a missing value.
+	captures := 0
+	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func() interceptors.RecordPropertiesCheck {
+		require.False(t, interceptor.glock.TryLock(), "capture after excluding AlterWAL")
+		captures++
+		captured := budget
+		return interceptors.RecordPropertiesCheck{Budget: captured, Check: func(message.MutableMessage) error { return nil }}
+	})
+	for _, expected := range []int{0, 4096} {
+		_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(attempt context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			require.Equal(t, expected, interceptors.RecordBudget(attempt))
+			budget = 4096
+			require.Equal(t, expected, interceptors.RecordBudget(attempt), "refresh cannot change the admitted attempt")
+			return walimplstest.NewTestMessageID(1), nil
+		})
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, captures, "redo re-enters the lock with the original parent context")
 }

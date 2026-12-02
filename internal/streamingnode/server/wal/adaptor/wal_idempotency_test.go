@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
@@ -55,6 +56,7 @@ func TestWALIdempotencyAppend(t *testing.T) {
 	openerBuilder := registry.MustGetBuilder(
 		message.WALNameTest,
 		idempotency.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
 		timetick.NewInterceptorBuilder(),
 	)
 	opener, err := openerBuilder.Build()
@@ -120,6 +122,7 @@ func TestRecoveryStartsWALSummary(t *testing.T) {
 	openerBuilder := registry.MustGetBuilder(
 		message.WALNameTest,
 		idempotency.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
 		timetick.NewInterceptorBuilder(),
 	)
 	opener, err := openerBuilder.Build()

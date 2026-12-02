@@ -28,7 +28,8 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 	}
 	unlock := r.acquireLockGuard(msg)
 	defer unlock()
-	if err := interceptors.CheckRecordProperties(ctx, msg); err != nil {
+	ctx = interceptors.PrepareRecordPropertiesCheck(ctx)
+	if err := interceptors.CheckRecordProperties(ctx, incomingRecordProperties(msg)); err != nil {
 		return nil, err
 	}
 

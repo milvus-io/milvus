@@ -330,7 +330,7 @@ func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	w.chunkPayloadSizeAt.Store(time.Now().UnixNano())
 	w.chunkPayloadSizeValue.Store(1)
 	m := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(20).WithLastConfirmedUseMessageID()
-	_, err := w.appendWithOptionalChunking(context.Background(), m)
+	_, err := w.appendWithOptionalChunking(context.Background(), m, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 }

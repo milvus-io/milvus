@@ -13,6 +13,18 @@ Broadcaster's ResourceKey lock. PChannel-level messages sent through the CChanne
 
 See [Message Semantic Docs](../message/message.md) for per-message lock requirements.
 
+Physical record admission captures the active backend's effective budget after
+acquiring the WAL lock. Complete-header admission and chunking reuse that value
+through the attempt; config refresh affects subsequent attempts. Redo re-enters
+the lock and captures a fresh budget, including after an intervening AlterWAL.
+
+For replicated flush-type DDL on business VChannels, the entry check excludes
+only source-local segment IDs that the shard interceptor will replace. It checks
+a copy, preserving the incoming message for replication validation. The complete
+local header is still checked before flushing/fencing or updating schema. CChannel
+copies and AlterCollection updates without a schema mask retain their full entry
+check because those paths do not rebuild the segment list.
+
 ## Local flush and replication
 
 Every successfully appended exclusive operation aborts transactions in its lock

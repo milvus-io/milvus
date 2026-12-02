@@ -62,8 +62,9 @@ func (r *insertRowsReader) ReadRows(ctx context.Context, schema *schemapb.Collec
 				result.Base = proto.Clone(body.Base).(*commonpb.MsgBase)
 			}
 			result.Timestamps = make([]uint64, len(body.GetTimestamps()))
+			tt := r.msg.TimeTick()
 			for i := range result.Timestamps {
-				result.Timestamps[i] = r.msg.TimeTick()
+				result.Timestamps[i] = tt
 			}
 			return result, nil
 		}
@@ -81,8 +82,9 @@ func (r *insertRowsReader) ReadRows(ctx context.Context, schema *schemapb.Collec
 		// All-row reads own execution metadata and borrow immutable values, just
 		// like historical Insert. Do not expand a selection or copy every vector.
 		result := &msgpb.InsertRequest{CollectionID: source.GetCollectionID(), NumRows: source.GetNumRows(), Version: msgpb.InsertDataVersion_ColumnBased, RowIDs: source.GetRowIDs(), Timestamps: make([]uint64, source.GetNumRows()), FieldsData: typeutil.CopyFieldDataMetadata(source.GetFieldsData())}
+		tt := r.msg.TimeTick()
 		for i := range result.Timestamps {
-			result.Timestamps[i] = r.msg.TimeTick()
+			result.Timestamps[i] = tt
 		}
 		for _, field := range result.FieldsData {
 			if vectors := field.GetVectors(); vectors != nil && vectors.GetVectorArray() == nil {
@@ -99,12 +101,13 @@ func (r *insertRowsReader) ReadRows(ctx context.Context, schema *schemapb.Collec
 		return result, nil
 	}
 	result := &msgpb.InsertRequest{CollectionID: source.GetCollectionID(), NumRows: uint64(len(rows)), Version: msgpb.InsertDataVersion_ColumnBased, RowIDs: make([]int64, len(rows)), Timestamps: make([]uint64, len(rows))}
+	tt := r.msg.TimeTick()
 	for i, row := range rows {
 		if row < 0 || uint64(row) >= source.GetNumRows() || row >= int64(len(source.GetRowIDs())) {
 			return nil, merr.WrapErrServiceInternalMsg("insert selection is out of range")
 		}
 		result.RowIDs[i] = source.RowIDs[row]
-		result.Timestamps[i] = r.msg.TimeTick()
+		result.Timestamps[i] = tt
 	}
 	result.FieldsData = typeutil.PrepareResultFieldData(source.GetFieldsData(), int64(len(rows)))
 	for index, field := range source.GetFieldsData() {

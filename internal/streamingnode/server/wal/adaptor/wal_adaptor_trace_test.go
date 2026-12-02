@@ -107,7 +107,7 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), 1)
 
-	acknowledgedID, err := w.appendWithOptionalChunking(context.Background(), msg)
+	acknowledgedID, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Equal(t, 2, headAttempts)
 	require.Greater(t, len(persisted), 2)
@@ -161,7 +161,7 @@ func TestAppendWithOptionalChunkingAlwaysSplitsOversizedPayload(t *testing.T) {
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), chunkBudget)
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Greater(t, len(persisted), 1)
 	assert.True(t, message.IsChunkedPayload(persisted[0]))
@@ -181,7 +181,7 @@ func TestAppendWithOptionalChunkingDoesNotChunkWithoutRecordLimit(t *testing.T) 
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	assert.False(t, message.IsChunkedPayload(persisted[0]))
@@ -211,7 +211,7 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextWithAppendImplSpan(t *t
 		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(sourceCtx, msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 
 	spans := exporter.GetSpans()
@@ -259,7 +259,7 @@ func TestAppendWithOptionalChunkingSkipsTraceForTimeTickMessage(t *testing.T) {
 		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(sourceCtx, msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 
 	for _, s := range exporter.GetSpans() {

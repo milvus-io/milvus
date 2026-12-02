@@ -11,20 +11,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// recordPayloadBudget charges properties in addition to the configured reserve.
-// Pulsar's batch metadata repeats the first message's properties, so charge two
-// copies of each encoded KeyValue. This also conservatively covers Kafka headers
-// and Woodpecker properties. The reserve remains for framing, trace propagation,
-// TimeTick/Txn fields and the two chunk markers added below this calculation.
-func (w *walAdaptorImpl) recordPayloadBudget(msg message.MutableMessage) (int, error) {
-	return interceptors.RecordPayloadBudget(msg, w.chunkPayloadSize())
-}
-
 // Check admission before interceptors can allocate segments or update delete/CAS
 // state. Row-write headers grow during assignment: budget the largest encoded
 // binary size and segment ID for each existing partition, without changing msg.
-func (w *walAdaptorImpl) validateRecordProperties(msg message.MutableMessage) error {
-	if w.chunkPayloadSize() <= 0 {
+func validateRecordProperties(msg message.MutableMessage, recordBudget int) error {
+	if recordBudget <= 0 {
 		return nil
 	}
 	upper := msg
@@ -54,7 +45,7 @@ func (w *walAdaptorImpl) validateRecordProperties(msg message.MutableMessage) er
 			typed.OverwriteHeader(header)
 		}
 	}
-	budget, err := w.recordPayloadBudget(upper)
+	budget, err := interceptors.RecordPayloadBudget(upper, recordBudget)
 	if err != nil {
 		return err
 	}

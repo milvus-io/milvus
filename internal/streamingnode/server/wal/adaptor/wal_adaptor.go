@@ -196,7 +196,12 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	// Budget cache reads and writes must be under the WAL lock, like AlterWAL
 	// invalidation. Volatile confirmations never reach the physical backend.
 	if utility.GetNotPersisted(ctx) == nil {
-		ctx = interceptors.WithRecordPropertiesCheck(ctx, w.validateRecordProperties)
+		ctx = interceptors.WithRecordPropertiesCheck(ctx, func() interceptors.RecordPropertiesCheck {
+			budget := w.chunkPayloadSize()
+			return interceptors.RecordPropertiesCheck{Budget: budget, Check: func(msg message.MutableMessage) error {
+				return validateRecordProperties(msg, budget)
+			}}
+		})
 	}
 	ctx = redo.WithCallerContext(ctx)
 
@@ -229,7 +234,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			}
 
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.appendWithOptionalChunking(ctx, msg)
+			msgID, err := w.appendWithOptionalChunking(ctx, msg, interceptors.RecordBudget(ctx))
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				return msgID, err
@@ -288,14 +293,14 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 // watermark over the consecutive acknowledged prefix, and a chunked message
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
-func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage, recordBudget int) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
 	if msg.MessageType() == message.MessageTypeAlterWAL {
 		return w.appendOne(ctx, msg)
 	}
 
-	chunkPayloadSize, err := w.recordPayloadBudget(msg)
+	chunkPayloadSize, err := interceptors.RecordPayloadBudget(msg, recordBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +342,7 @@ const chunkPayloadSizeRefresh = time.Second
 // chunkPayloadSize reports the payload-size budget per WAL record: the active
 // backend's enforced limit, or Woodpecker's configured Milvus chunk threshold,
 // minus reserve headroom for framing and bounded metadata added during append.
-// recordPayloadBudget separately charges the actual properties. A zero value
+// RecordPayloadBudget separately charges the actual properties. A zero value
 // disables chunking because no limit/threshold is
 // configured (RocksMQ or an unrecognized WAL); bounded WAL configuration is
 // normalized to at least 256 KiB before reaching this path.

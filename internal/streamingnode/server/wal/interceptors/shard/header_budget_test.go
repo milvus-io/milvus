@@ -42,10 +42,13 @@ func TestDDLCompleteHeaderAdmissionBeforeMutation(t *testing.T) {
 			budget, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
 			require.NoError(t, err)
 			require.Greater(t, budget, paramtable.WALRecordPropertyGrowthReserve)
-			ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func(msg message.MutableMessage) error {
-				_, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
-				return err
+			ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func() interceptors.RecordPropertiesCheck {
+				return interceptors.RecordPropertiesCheck{Budget: paramtable.MinWALRecordBudget, Check: func(msg message.MutableMessage) error {
+					_, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
+					return err
+				}}
 			})
+			ctx = interceptors.PrepareRecordPropertiesCheck(ctx)
 			_, err = interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 				t.Fatal("rejected DDL reached append")
 				return nil, nil

@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -42,7 +43,7 @@ func TestUpsertAppendAcceptsSupportedFormat(t *testing.T) {
 	previousWAL := message.GetDefaultWALName()
 	message.RegisterDefaultWALName(message.WALNameTest)
 	defer message.RegisterDefaultWALName(previousWAL)
-	opener, err := registry.MustGetBuilder(message.WALNameTest, timetick.NewInterceptorBuilder()).Build()
+	opener, err := registry.MustGetBuilder(message.WALNameTest, lock.NewInterceptorBuilder(), timetick.NewInterceptorBuilder()).Build()
 	require.NoError(t, err)
 	defer opener.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -74,7 +75,7 @@ func TestUpsertAppendAsyncDeliversResult(t *testing.T) {
 	previousWAL := message.GetDefaultWALName()
 	message.RegisterDefaultWALName(message.WALNameTest)
 	defer message.RegisterDefaultWALName(previousWAL)
-	opener, err := registry.MustGetBuilder(message.WALNameTest, timetick.NewInterceptorBuilder()).Build()
+	opener, err := registry.MustGetBuilder(message.WALNameTest, lock.NewInterceptorBuilder(), timetick.NewInterceptorBuilder()).Build()
 	require.NoError(t, err)
 	defer opener.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

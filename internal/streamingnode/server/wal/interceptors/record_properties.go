@@ -11,15 +11,35 @@ import (
 
 type recordPropertiesCheckKey struct{}
 
-// WithRecordPropertiesCheck supplies the active backend's admission check.
-// Lock runs it before write-state mutations, after any concurrent AlterWAL.
-func WithRecordPropertiesCheck(ctx context.Context, check func(message.MutableMessage) error) context.Context {
-	return context.WithValue(ctx, recordPropertiesCheckKey{}, check)
+// RecordPropertiesCheck keeps admission and physical chunking on the same budget.
+type RecordPropertiesCheck struct {
+	Budget int
+	Check  func(message.MutableMessage) error
+}
+
+// WithRecordPropertiesCheck supplies a factory evaluated under the WAL lock.
+// Each redo attempt starts from this parent context and captures a fresh budget.
+func WithRecordPropertiesCheck(ctx context.Context, prepare func() RecordPropertiesCheck) context.Context {
+	return context.WithValue(ctx, recordPropertiesCheckKey{}, prepare)
+}
+
+// PrepareRecordPropertiesCheck captures the active backend/config after locking,
+// before any state changes. Volatile appends have no physical admission factory.
+func PrepareRecordPropertiesCheck(ctx context.Context) context.Context {
+	if prepare, ok := ctx.Value(recordPropertiesCheckKey{}).(func() RecordPropertiesCheck); ok {
+		return context.WithValue(ctx, recordPropertiesCheckKey{}, prepare())
+	}
+	return ctx
+}
+
+// RecordBudget returns the snapshot prepared by the lock interceptor.
+func RecordBudget(ctx context.Context) int {
+	return ctx.Value(recordPropertiesCheckKey{}).(RecordPropertiesCheck).Budget
 }
 
 func CheckRecordProperties(ctx context.Context, msg message.MutableMessage) error {
-	if check, ok := ctx.Value(recordPropertiesCheckKey{}).(func(message.MutableMessage) error); ok {
-		return check(msg)
+	if check, ok := ctx.Value(recordPropertiesCheckKey{}).(RecordPropertiesCheck); ok {
+		return check.Check(msg)
 	}
 	return nil
 }

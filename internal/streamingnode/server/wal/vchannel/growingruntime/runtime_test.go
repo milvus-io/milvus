@@ -474,7 +474,9 @@ func TestInsertTimestampsFromRequestUsesMessageTimeTick(t *testing.T) {
 		NumRows:    3,
 	}
 
-	require.Equal(t, []uint64{100, 100, 100}, insertTimestampsFromRequest(100, request))
+	timestamps := insertTimestampsFromRequest(100, request)
+	require.Equal(t, []uint64{100, 100, 100}, timestamps)
+	require.Same(t, &request.Timestamps[0], &timestamps[0], "reuse owned execution metadata while applying the final TimeTick")
 }
 
 func TestDeleteTimestampsFromTransformLogBlockUsesEntryTimeTick(t *testing.T) {

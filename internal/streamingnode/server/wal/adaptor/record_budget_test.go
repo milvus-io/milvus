@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -31,7 +32,7 @@ func TestChunkBudgetAccountsForLargeProperties(t *testing.T) {
 	w := newFenceTestWAL(t, backend)
 	raw := newOversizedTestInsertMessage(t, 130000).WithTimeTick(100).WithLastConfirmedUseMessageID()
 	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", 80000)
-	id, err := w.appendWithOptionalChunking(t.Context(), raw)
+	id, err := w.appendWithOptionalChunking(t.Context(), raw, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Greater(t, len(chunks), 2)
 	var assembler message.ChunkAssembler
@@ -98,10 +99,10 @@ func TestAdmissionBudgetsFinalPartitionAssignments(t *testing.T) {
 		} else {
 			raw = message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable()
 		}
-		_, err := w.recordPayloadBudget(raw)
+		_, err := interceptors.RecordPayloadBudget(raw, w.chunkPayloadSize())
 		require.NoError(t, err, "unassigned header itself fits")
 		before := raw.Properties().ToRawMap()["_h"]
-		err = w.validateRecordProperties(raw)
+		err = validateRecordProperties(raw, w.chunkPayloadSize())
 		require.Error(t, err, "reserve assignment growth before changing shard state")
 		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 		require.Equal(t, before, raw.Properties().ToRawMap()["_h"])
@@ -122,7 +123,7 @@ func TestAdmissionLeavesRoomForInterceptorProperties(t *testing.T) {
 	// Leave a positive final payload budget, but not enough room for the
 	// properties that TimeTick adds after admission.
 	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", (w.chunkPayloadSize()-512)/2)
-	budget, err := w.recordPayloadBudget(raw)
+	budget, err := interceptors.RecordPayloadBudget(raw, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Positive(t, budget)
 	require.Less(t, budget, 1024)

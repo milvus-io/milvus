@@ -516,7 +516,16 @@ func insertTimestampsFromRequest(timeTick uint64, request *msgpb.InsertRequest) 
 	if rowCount == 0 {
 		rowCount = len(request.GetTimestamps())
 	}
-	return repeatedTimeTicks(timeTick, rowCount)
+	// MaterializeInsertRequest returns owned execution metadata. Reuse its
+	// timestamps, but still replace their values with the final Commit TimeTick.
+	timestamps := request.GetTimestamps()
+	if len(timestamps) != rowCount {
+		return repeatedTimeTicks(timeTick, rowCount)
+	}
+	for i := range timestamps {
+		timestamps[i] = timeTick
+	}
+	return timestamps
 }
 
 func primaryKeyCount(ids *schemapb.IDs) int {
