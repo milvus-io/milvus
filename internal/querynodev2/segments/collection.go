@@ -17,6 +17,7 @@
 package segments
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
@@ -33,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
+	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
@@ -44,6 +47,7 @@ type CollectionManager interface {
 	List() []int64
 	ListWithName() map[int64]string
 	Get(collectionID int64) *Collection
+	UpdateIndexMeta(ctx context.Context, collectionID int64, infos []*indexpb.IndexInfo, version int64) error
 	PutOrRef(collectionID int64, schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, loadMeta *querypb.LoadMetaInfo) error
 	Ref(collectionID int64, count uint32) bool
 	// unref the collection,
@@ -96,12 +100,9 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 		if err := collection.updateSchema(schema); err != nil {
 			return err
 		}
-		// Always update index meta to ensure newly indexed fields are visible
-		// for search plan creation (CollectionIndexMeta::HasField check).
-		if meta != nil {
-			if err := collection.ccollection.UpdateIndexMeta(meta); err != nil {
-				return err
-			}
+		// Both loads and DDL publication can supply the collection index list.
+		if err := collection.updateIndexMeta(meta, loadMeta.GetIndexInfoVersion()); err != nil {
+			return err
 		}
 		collection.Ref(1)
 		return nil
@@ -118,6 +119,19 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	m.collections[collectionID] = collection
 	m.updateMetric()
 	return nil
+}
+
+func (m *collectionManager) UpdateIndexMeta(ctx context.Context, collectionID int64, infos []*indexpb.IndexInfo, version int64) error {
+	if version <= 0 {
+		return merr.WrapErrServiceInternal("index publication requires a positive definition version")
+	}
+	m.mut.RLock()
+	defer m.mut.RUnlock()
+	c := m.collections[collectionID]
+	if c == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is not installed on this worker", collectionID)
+	}
+	return c.updateIndexMeta(ComposeIndexMeta(ctx, infos, c.Schema()), version)
 }
 
 func (m *collectionManager) UpdateSchema(collectionID int64, schema *schemapb.CollectionSchema, _ uint64) error {
@@ -185,11 +199,38 @@ type Collection struct {
 	// but Collection in Manager will be released before assign new replica of new resource group on these node.
 	// so we don't need to update resource group in Collection.
 	// if resource group is not updated, the reference count of collection manager works failed.
-	metricType atomic.String // deprecated
-	schema     atomic.Pointer[schemapb.CollectionSchema]
-	isGpuIndex bool
-	loadFields typeutil.Set[int64]
-	refCount   *atomic.Uint32
+	metricType       atomic.String // deprecated
+	schema           atomic.Pointer[schemapb.CollectionSchema]
+	indexInfoVersion int64
+	isGpuIndex       bool
+	loadFields       typeutil.Set[int64]
+	refCount         *atomic.Uint32
+}
+
+func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta, version int64) error {
+	if meta == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.ccollection == nil {
+		return merr.WrapErrServiceInternal("update index meta on released collection")
+	}
+	// A list read before the applied one can miss an index created since, so
+	// it must not replace the applied one.
+	if version < c.indexInfoVersion || (version > 0 && version == c.indexInfoVersion) {
+		return nil
+	}
+	if !proto.Equal(c.ccollection.IndexMeta(), meta) {
+		if err := c.ccollection.UpdateIndexMeta(meta); err != nil {
+			return err
+		}
+		c.isGpuIndex = collectionRequiresGPU(meta)
+	}
+	c.indexInfoVersion = version
+	return nil
 }
 
 // updateSchema is serialized by collectionManager.mut. Publish the Go schema
@@ -262,6 +303,8 @@ func (c *Collection) Schema() *schemapb.CollectionSchema {
 
 // IsGpuIndex returns a boolean value indicating whether the collection is using a GPU index.
 func (c *Collection) IsGpuIndex() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.isGpuIndex
 }
 
@@ -304,6 +347,15 @@ func (c *Collection) Unref(count uint32) uint32 {
 	return refCount
 }
 
+func collectionRequiresGPU(meta *segcorepb.CollectionIndexMeta) bool {
+	for _, field := range meta.GetIndexMetas() {
+		if gpuIndexRequiresGpu(field.GetIndexParams()) {
+			return true
+		}
+	}
+	return false
+}
+
 // newCollection returns a new Collection
 func NewCollection(collectionID int64, schema *schemapb.CollectionSchema, indexMeta *segcorepb.CollectionIndexMeta, loadMetaInfo *querypb.LoadMetaInfo) (*Collection, error) {
 	/*
@@ -326,19 +378,12 @@ func NewCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 		}
 	}
 
-	isGpuIndex := false
 	req := &segcore.CreateCCollectionRequest{
 		Schema:        loadSchema,
 		LoadFieldList: loadFieldIDs.Collect(),
 	}
-	if indexMeta != nil && len(indexMeta.GetIndexMetas()) > 0 && indexMeta.GetMaxIndexRowCount() > 0 {
+	if indexMeta != nil && (loadMetaInfo.GetIndexInfoVersion() > 0 || (len(indexMeta.GetIndexMetas()) > 0 && indexMeta.GetMaxIndexRowCount() > 0)) {
 		req.IndexMeta = indexMeta
-		for _, indexMeta := range indexMeta.GetIndexMetas() {
-			isGpuIndex = gpuIndexRequiresGpu(indexMeta.GetIndexParams())
-			if isGpuIndex {
-				break
-			}
-		}
 	}
 
 	ccollection, err := segcore.CreateCCollection(req)
@@ -347,16 +392,17 @@ func NewCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 		return nil, err
 	}
 	coll := &Collection{
-		ccollection:   ccollection,
-		id:            collectionID,
-		partitions:    typeutil.NewConcurrentSet[int64](),
-		loadType:      loadMetaInfo.GetLoadType(),
-		dbName:        loadMetaInfo.GetDbName(),
-		dbProperties:  loadMetaInfo.GetDbProperties(),
-		resourceGroup: loadMetaInfo.GetResourceGroup(),
-		refCount:      atomic.NewUint32(0),
-		isGpuIndex:    isGpuIndex,
-		loadFields:    loadFieldIDs,
+		ccollection:      ccollection,
+		id:               collectionID,
+		partitions:       typeutil.NewConcurrentSet[int64](),
+		loadType:         loadMetaInfo.GetLoadType(),
+		dbName:           loadMetaInfo.GetDbName(),
+		dbProperties:     loadMetaInfo.GetDbProperties(),
+		resourceGroup:    loadMetaInfo.GetResourceGroup(),
+		refCount:         atomic.NewUint32(0),
+		isGpuIndex:       collectionRequiresGPU(req.IndexMeta),
+		indexInfoVersion: loadMetaInfo.GetIndexInfoVersion(),
+		loadFields:       loadFieldIDs,
 	}
 	for _, partitionID := range loadMetaInfo.GetPartitionIDs() {
 		coll.partitions.Insert(partitionID)

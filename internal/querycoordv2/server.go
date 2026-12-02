@@ -610,6 +610,12 @@ func (s *Server) UpdateStateCode(code commonpb.StateCode) {
 	log.Ctx(s.ctx).Info("update querycoord state", zap.String("state", code.String()))
 }
 
+func (s *Server) IndexDefinitionsChanged(collectionID int64) {
+	if s.State() == commonpb.StateCode_Healthy {
+		s.targetObserver.IndexDefinitionsChanged(collectionID)
+	}
+}
+
 func (s *Server) State() commonpb.StateCode {
 	return commonpb.StateCode(s.status.Load())
 }

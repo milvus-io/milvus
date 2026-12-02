@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/kv"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
@@ -148,7 +149,7 @@ func (suite *TargetObserverSuite) SetupTest() {
 
 	suite.broker.EXPECT().GetRecoveryInfoV2(mock.Anything, mock.Anything).Return(suite.nextTargetChannels, suite.nextTargetSegments, nil)
 	suite.broker.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	suite.broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	suite.cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 	suite.observer.Start()
 }
@@ -324,7 +325,7 @@ func (suite *TargetObserverSuite) TestIncrementalUpdate_WithNewSegment() {
 	)
 
 	suite.broker.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	suite.broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	suite.cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 
 	// Able to update current if it's not empty
@@ -515,6 +516,46 @@ func TestInitWaitsForCollectionLock(t *testing.T) {
 	assert.Len(t, started, 1)
 }
 
+func TestPublishIndexDefinitionsWithoutTargetChange(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	const collectionID int64 = 1000
+	nodeMgr := session.NewNodeManager()
+	dist := meta.NewDistributionManager(nodeMgr)
+	catalog := mocks.NewQueryCoordCatalog(t)
+	catalog.EXPECT().SaveReplica(mock.Anything, mock.Anything).Return(nil)
+	replicas := meta.NewReplicaManager(nil, catalog)
+	replica := meta.NewReplica(&querypb.Replica{ID: 10, CollectionID: collectionID, Nodes: []int64{1, 2}})
+	if !assert.NoError(t, replicas.Put(ctx, replica)) {
+		return
+	}
+	broker := meta.NewMockBroker(t)
+	cluster := session.NewMockCluster(t)
+	ob := NewTargetObserver(&meta.Meta{CollectionManager: meta.NewCollectionManager(nil), ReplicaManager: replicas},
+		meta.NewMockTargetManager(t), dist, broker, cluster, nodeMgr)
+	assert.False(t, ob.publishIndexDefinitions(ctx, collectionID))
+
+	infos := []*indexpb.IndexInfo{{CollectionID: collectionID, IndexID: 101}}
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, collectionID).Return(infos, 20, nil).Twice()
+	for _, nodeID := range []int64{1, 2} {
+		nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: nodeID}))
+		dist.ChannelDistManager.Update(nodeID, &meta.DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{CollectionID: collectionID, ChannelName: "ch"},
+			Node:         nodeID, View: &meta.LeaderView{ID: nodeID, CollectionID: collectionID, Channel: "ch"},
+		})
+	}
+	match := mock.MatchedBy(func(req *querypb.SyncDistributionRequest) bool {
+		return len(req.GetActions()) == 1 && req.GetActions()[0].GetType() == querypb.SyncType_UpdateIndexMeta &&
+			req.GetLoadMeta().GetIndexInfoVersion() == 20 && len(req.GetIndexInfoList()) == 1 &&
+			req.GetIndexInfoList()[0].GetIndexID() == 101
+	})
+	cluster.EXPECT().SyncDistribution(mock.Anything, int64(1), match).Return(merr.Success(), nil).Twice()
+	cluster.EXPECT().SyncDistribution(mock.Anything, int64(2), match).Return(nil, context.DeadlineExceeded).Once()
+	assert.False(t, ob.publishIndexDefinitions(ctx, collectionID))
+	cluster.EXPECT().SyncDistribution(mock.Anything, int64(2), match).Return(merr.Success(), nil).Once()
+	assert.True(t, ob.publishIndexDefinitions(ctx, collectionID))
+}
+
 // TestShouldUpdateCurrentTarget_ReplicaReadiness tests the replica-based readiness check
 func TestShouldUpdateCurrentTarget_ReplicaReadiness(t *testing.T) {
 	paramtable.Init()
@@ -569,7 +610,7 @@ func TestShouldUpdateCurrentTarget_ReplicaReadiness(t *testing.T) {
 	targetMgr.EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(channelNames).Maybe()
 	targetMgr.EXPECT().GetCollectionTargetVersion(mock.Anything, collectionID, meta.NextTarget).Return(newVersion).Maybe()
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(map[int64]*datapb.SegmentInfo{}).Maybe()
-	broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 
 	// Test case: replica1 (node1) has both channels ready
@@ -699,13 +740,14 @@ func TestShouldUpdateCurrentTarget_OnlyReadyDelegatorsSynced(t *testing.T) {
 	// Return segments for CheckSegmentDataReady
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(targetSegments).Maybe()
 
-	broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 
 	// Track which nodes receive SyncDistribution calls
 	syncedNodes := make([]int64, 0)
 	cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, nodeID int64, req *querypb.SyncDistributionRequest) (*commonpb.Status, error) {
 			syncedNodes = append(syncedNodes, nodeID)
+			assert.Positive(t, req.GetLoadMeta().GetIndexInfoVersion())
 			return merr.Success(), nil
 		}).Maybe()
 
@@ -848,7 +890,7 @@ func TestShouldUpdateCurrentTarget_AllChannelsSynced(t *testing.T) {
 	// Return segments for CheckSegmentDataReady
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(allSegments).Maybe()
 
-	broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 
 	// Node 1 has BOTH channels ready
@@ -987,7 +1029,7 @@ func TestShouldUpdateCurrentTarget_PartialChannelsSynced(t *testing.T) {
 	// Return segments for CheckSegmentDataReady - this will fail since segment distribution is incomplete
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(allSegments).Maybe()
 
-	broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 
 	// Node 1 has ONLY channel-1 ready, channel-2 is NOT ready (missing segment)
@@ -1095,7 +1137,7 @@ func TestShouldUpdateCurrentTarget_NoReadyDelegators(t *testing.T) {
 	// Return segments for CheckSegmentDataReady - this will fail since no segment in distribution
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(targetSegments).Maybe()
 
-	broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
 
 	// Node 1 has channel-1 but NOT ready (missing segment)

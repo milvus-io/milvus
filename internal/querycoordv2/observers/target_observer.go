@@ -84,6 +84,7 @@ type TargetObserver struct {
 
 	initChan chan initRequest
 	// nextTargetLastUpdate map[int64]time.Time
+	pendingIndexUpdates  sync.Map // collection IDs whose index DDL needs publication
 	nextTargetLastUpdate *typeutil.ConcurrentMap[int64, time.Time]
 	updateChan           chan targetUpdateRequest
 	mut                  sync.Mutex                // Guard readyNotifiers
@@ -226,6 +227,7 @@ func (ob *TargetObserver) schedule(ctx context.Context) {
 				}
 				req.Notifier <- err
 			case ReleaseCollection:
+				ob.pendingIndexUpdates.Delete(req.CollectionID)
 				ob.mut.Lock()
 				for _, notifier := range ob.readyNotifiers[req.CollectionID] {
 					close(notifier)
@@ -264,13 +266,53 @@ func (ob *TargetObserver) TriggerUpdateCurrentTarget(collectionID int64) {
 	ob.loadingDispatcher.AddTask(collectionID)
 }
 
+// IndexDefinitionsChanged queues a push without delaying the DDL acknowledgement.
+func (ob *TargetObserver) IndexDefinitionsChanged(collectionID int64) {
+	ob.pendingIndexUpdates.Store(collectionID, struct{}{})
+	ob.loadedDispatcher.AddTask(collectionID)
+}
+
+func (ob *TargetObserver) publishIndexDefinitions(ctx context.Context, collectionID int64) bool {
+	channels := ob.distMgr.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID))
+	if len(channels) == 0 {
+		return false
+	}
+	infos, version, err := ob.broker.ListIndexesWithVersion(ctx, collectionID)
+	if err != nil {
+		log.Ctx(ctx).Warn("failed to read index definitions for publication", zap.Int64("collectionID", collectionID), zap.Error(err))
+		return false
+	}
+	if version == 0 {
+		return false
+	}
+
+	complete := true
+	for _, channel := range channels {
+		replica := ob.meta.GetByCollectionAndNode(ctx, collectionID, channel.Node)
+		if replica == nil || channel.View == nil {
+			complete = false
+			continue
+		}
+		action := &querypb.SyncAction{Type: querypb.SyncType_UpdateIndexMeta}
+		if !ob.syncToDelegator(ctx, replica, channel.View, action, nil, infos, version) {
+			complete = false
+		}
+	}
+	return complete
+}
+
 func (ob *TargetObserver) check(ctx context.Context, collectionID int64) {
 	ob.keylocks.Lock(collectionID)
 	defer ob.keylocks.Unlock(collectionID)
 
+	_, publish := ob.pendingIndexUpdates.LoadAndDelete(collectionID)
 	// if collection release, skip check
 	if ob.meta.GetCollection(ctx, collectionID) == nil {
 		return
+	}
+
+	if publish && !ob.publishIndexDefinitions(ctx, collectionID) {
+		ob.pendingIndexUpdates.Store(collectionID, struct{}{})
 	}
 
 	if ob.shouldUpdateCurrentTarget(ctx, collectionID) {
@@ -489,6 +531,7 @@ func (ob *TargetObserver) shouldUpdateCurrentTarget(ctx context.Context, collect
 func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collectionID int64, collReadyDelegatorList []*meta.DmChannel, newVersion int64) bool {
 	var partitions []int64
 	var indexInfo []*indexpb.IndexInfo
+	var indexInfoVersion int64
 	var err error
 	for _, d := range collReadyDelegatorList {
 		updateVersionAction := ob.genSyncAction(ctx, d.View, newVersion)
@@ -507,14 +550,14 @@ func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collect
 			}
 
 			// Get collection index info
-			indexInfo, err = ob.broker.ListIndexes(ctx, collectionID)
+			indexInfo, indexInfoVersion, err = ob.broker.ListIndexesWithVersion(ctx, collectionID)
 			if err != nil {
 				log.Warn("fail to get index info of collection", zap.Error(err))
 				return false
 			}
 		}
 
-		if !ob.syncToDelegator(ctx, replica, d.View, updateVersionAction, partitions, indexInfo) {
+		if !ob.syncToDelegator(ctx, replica, d.View, updateVersionAction, partitions, indexInfo, indexInfoVersion) {
 			return false
 		}
 	}
@@ -522,7 +565,7 @@ func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collect
 }
 
 func (ob *TargetObserver) syncToDelegator(ctx context.Context, replica *meta.Replica, LeaderView *meta.LeaderView, action *querypb.SyncAction,
-	partitions []int64, indexInfo []*indexpb.IndexInfo,
+	partitions []int64, indexInfo []*indexpb.IndexInfo, indexInfoVersion int64,
 ) bool {
 	replicaID := replica.GetID()
 
@@ -541,10 +584,11 @@ func (ob *TargetObserver) syncToDelegator(ctx context.Context, replica *meta.Rep
 		Channel:      LeaderView.Channel,
 		Actions:      []*querypb.SyncAction{action},
 		LoadMeta: &querypb.LoadMetaInfo{
-			LoadType:      ob.meta.GetLoadType(ctx, LeaderView.CollectionID),
-			CollectionID:  LeaderView.CollectionID,
-			PartitionIDs:  partitions,
-			ResourceGroup: replica.GetResourceGroup(),
+			LoadType:         ob.meta.GetLoadType(ctx, LeaderView.CollectionID),
+			CollectionID:     LeaderView.CollectionID,
+			PartitionIDs:     partitions,
+			IndexInfoVersion: indexInfoVersion,
+			ResourceGroup:    replica.GetResourceGroup(),
 		},
 		Version:       time.Now().UnixNano(),
 		IndexInfoList: indexInfo,
@@ -553,13 +597,8 @@ func (ob *TargetObserver) syncToDelegator(ctx context.Context, replica *meta.Rep
 	defer cancel()
 
 	resp, err := ob.cluster.SyncDistribution(ctx, LeaderView.ID, req)
-	if err != nil {
+	if err := merr.CheckRPCCall(resp, err); err != nil {
 		log.Warn("failed to sync distribution", zap.Error(err))
-		return false
-	}
-
-	if resp.ErrorCode != commonpb.ErrorCode_Success {
-		log.Warn("failed to sync distribution", zap.String("reason", resp.GetReason()))
 		return false
 	}
 

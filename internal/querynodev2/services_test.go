@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v2/util/conc"
@@ -1499,7 +1500,7 @@ func (suite *ServiceSuite) TestSearch_Failed() {
 		CollectionID: suite.collectionID,
 		PartitionIDs: suite.partitionIDs,
 	}
-	indexMeta := suite.node.composeIndexMeta(ctx, mock_segcore.GenTestIndexInfoList(suite.collectionID, schema), schema)
+	indexMeta := segments.ComposeIndexMeta(ctx, mock_segcore.GenTestIndexInfoList(suite.collectionID, schema), schema)
 	suite.node.manager.Collection.PutOrRef(suite.collectionID, schema, indexMeta, LoadMeta)
 
 	// Delegator not found
@@ -2669,6 +2670,54 @@ func (suite *ServiceSuite) TestSyncDistribution_Failed() {
 	status, err := suite.node.SyncDistribution(ctx, req)
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_NotReadyServe, status.GetErrorCode())
+}
+
+func (suite *ServiceSuite) TestSyncDistribution_UpdateVersionSyncsIndexMeta() {
+	ctx := context.Background()
+	suite.TestWatchDmChannelsInt64()
+	suite.TestLoadSegments_Int64()
+
+	collection := suite.node.manager.Collection.Get(suite.collectionID)
+	indexInfos := lo.Map(collection.GetCCollection().IndexMeta().GetIndexMetas(), func(meta *segcorepb.FieldIndexMeta, i int) *indexpb.IndexInfo {
+		return &indexpb.IndexInfo{CollectionID: suite.collectionID, FieldID: meta.GetFieldID(), IndexID: int64(i + 1), IndexParams: meta.GetIndexParams()}
+	})
+	newFieldID := int64(999)
+	indexInfos = append(indexInfos, &indexpb.IndexInfo{CollectionID: suite.collectionID, FieldID: newFieldID, IndexID: 999})
+	req := &querypb.SyncDistributionRequest{
+		Base:         &commonpb.MsgBase{MsgID: rand.Int63(), TargetID: suite.node.session.ServerID},
+		CollectionID: suite.collectionID,
+		Channel:      suite.vchannel,
+		LoadMeta:     &querypb.LoadMetaInfo{PartitionIDs: suite.partitionIDs, IndexInfoVersion: time.Now().UnixNano()},
+		Actions: []*querypb.SyncAction{{
+			Type:          querypb.SyncType_UpdateVersion,
+			TargetVersion: time.Now().UnixMilli(),
+		}},
+		IndexInfoList: indexInfos,
+	}
+
+	status, err := suite.node.SyncDistribution(ctx, req)
+	suite.NoError(merr.CheckRPCCall(status, err))
+	suite.True(lo.ContainsBy(collection.GetCCollection().IndexMeta().GetIndexMetas(), func(meta *segcorepb.FieldIndexMeta) bool {
+		return meta.GetFieldID() == newFieldID
+	}))
+
+	// DDL publication uses its own action even if there is no next target.
+	req.LoadMeta.IndexInfoVersion++
+	req.Actions = []*querypb.SyncAction{{Type: querypb.SyncType_UpdateIndexMeta}}
+	req.IndexInfoList = nil
+	status, err = suite.node.SyncDistribution(ctx, req)
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	suite.Empty(collection.GetCCollection().IndexMeta().GetIndexMetas())
+
+	req.Actions = []*querypb.SyncAction{{Type: querypb.SyncType_UpdateVersion}}
+	// The target version must not move when the workers did not get the list.
+	mockDelegator := delegator.NewMockShardDelegator(suite.T())
+	mockDelegator.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrServiceUnavailableMsg("mocked"))
+	req.Channel = "test_sync_index_meta"
+	suite.node.delegators.Insert(req.Channel, mockDelegator)
+	defer suite.node.delegators.GetAndRemove(req.Channel)
+	status, err = suite.node.SyncDistribution(ctx, req)
+	suite.Error(merr.CheckRPCCall(status, err))
 }
 
 func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {

@@ -265,11 +265,13 @@ message GetIndexStatisticsResponse {
 
 message ListIndexesRequest {
     int64 collectionID = 1;
+    bool with_definition_version = 2;
 }
 
 message ListIndexesResponse {
     common.Status status = 1;
     repeated IndexInfo index_infos = 2;
+    int64 definition_version = 3;
 }
 
 message AnalyzeTask {

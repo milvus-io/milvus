@@ -127,9 +127,10 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	factory         dependency.Factory
+	flushCh                 chan UniqueID
+	notifyIndexChan         chan UniqueID
+	indexDefinitionsChanged func(int64)
+	factory                 dependency.Factory
 
 	session          sessionutil.SessionInterface
 	sessionOwned     bool
@@ -166,6 +167,10 @@ type CollectionNameInfo struct {
 
 // Option utility function signature to set DataCoord server attributes
 type Option func(svr *Server)
+
+func WithIndexDefinitionsChanged(notify func(int64)) Option {
+	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
 	return func(svr *Server) {

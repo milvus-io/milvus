@@ -9,6 +9,7 @@ from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel, CheckTasks
 from pymilvus import AnnSearchRequest, RRFRanker
+from pymilvus.exceptions import MilvusException
 from pymilvus.orm.types import CONSISTENCY_STRONG
 from utils.util_pymilvus import DataType
 
@@ -27,6 +28,44 @@ default_limit = 10
 
 class TestMilvusClientAddFieldFeature(TestMilvusClientV2Base):
     """Test cases for add field feature with CaseLabel.L0"""
+
+    @pytest.mark.tags(CaseLabel.L0)
+    @pytest.mark.parametrize("refresh", [False, True], ids=["ddl-push", "refresh"])
+    def test_search_new_vector_on_existing_null_rows(self, refresh):
+        client = self._client()
+        name = cf.gen_collection_name_by_testcase_name()
+        schema = client.create_schema()
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("old_vec", DataType.FLOAT_VECTOR, dim=2)
+        self.create_collection(client, name, schema=schema)
+        client.insert(name, [{"id": i, "old_vec": [float(i), 1.0]} for i in range(2048)])
+        client.flush(name)
+
+        def create_index(field):
+            params = client.prepare_index_params()
+            params.add_index(field, index_type="IVF_FLAT", metric_type="L2", params={"nlist": 16})
+            client.create_index(name, params, timeout=120)
+
+        create_index("old_vec")
+        client.load_collection(name)
+        client.add_collection_field(name, "new_vec", DataType.FLOAT_VECTOR, dim=2, nullable=True)
+        create_index("new_vec")
+        if refresh:
+            client.refresh_load(name, timeout=120)
+
+        # Refresh must cover the first search. Without refresh, publication is
+        # asynchronous and must converge even if no more segments are loaded.
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                hits = client.search(name, [[7.0, 1.0]], anns_field="new_vec", limit=1, timeout=5)
+            except MilvusException as exc:
+                if refresh or "field new_vec is not loaded" not in exc.message or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+            else:
+                assert hits == [[]]
+                break
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_milvus_client_collection_add_field(self):

@@ -172,6 +172,7 @@ service QueryNode {
     rpc DeleteBatch(DeleteBatchRequest) returns (DeleteBatchResponse) {
     } 
     rpc UpdateSchema(UpdateSchemaRequest) returns (common.Status) {}
+    rpc SyncIndexMeta(SyncIndexMetaRequest) returns (common.Status) {}
 
     rpc RunAnalyzer(RunAnalyzerRequest) returns(milvus.RunAnalyzerResponse){}
     rpc GetHighlight(GetHighlightRequest) returns (GetHighlightResponse){}
@@ -335,6 +336,8 @@ message LoadMetaInfo {
     repeated int64 load_fields = 7;
     repeated common.KeyValuePair db_properties = 8;
     uint64 schema_version = 9; // used for schema change detection.
+    // DataCoord version of the accompanying index definitions. Zero denotes a legacy load.
+    int64 index_info_version = 10;
 }
 
 message WatchDmChannelsRequest {
@@ -754,6 +757,7 @@ enum SyncType {
     Amend = 2;
     UpdateVersion = 3;
     UpdatePartitionStats = 4;
+    UpdateIndexMeta = 5;
 }
 
 message SyncAction {
@@ -995,6 +999,15 @@ message UpdateLoadConfigRequest {
     repeated int64 collectionIDs = 3;
     int32 replica_number = 4;
     repeated string resource_groups = 5;
+}
+
+// SyncIndexMetaRequest carries the collection index list from a shard
+// delegator to the workers that serve the shard.
+message SyncIndexMetaRequest {
+    common.MsgBase base = 1;
+    int64 collectionID = 2;
+    repeated index.IndexInfo index_info_list = 3;
+    int64 index_info_version = 4; // same meaning as LoadMetaInfo.index_info_version
 }
 
 message UpdateSchemaRequest {
