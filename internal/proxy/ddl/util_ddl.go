@@ -899,7 +899,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 	for _, field := range schema.Fields {
 		shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 		if err != nil {
-			return err
+			return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 		}
 		// shoud load field, skip other check
 		if shouldLoad {
@@ -926,7 +926,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		for _, field := range structArrayField.Fields {
 			shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 			if err != nil {
-				return err
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 			}
 			if shouldLoad {
 				if typeutil.IsVectorType(field.ElementType) {
@@ -937,7 +937,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		}
 	}
 
-	if vectorCnt == 0 {
+	if vectorCnt == 0 && typeutil.HasVectorField(schema) {
 		return merr.WrapErrParameterInvalidMsg("cannot config all vector field(s) skip loading")
 	}
 
