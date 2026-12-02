@@ -55,6 +55,7 @@
 #include "common/type_c.h"
 #include "folly/CancellationToken.h"
 #include "folly/FBVector.h"
+#include "folly/SharedMutex.h"
 #include "geos_c.h"
 #include "index/Index.h"
 #include "index/NgramInvertedIndex.h"
@@ -1032,7 +1033,12 @@ class SegmentInternalInterface : public SegmentInterface {
 
     milvus::proto::segcore::SegmentLoadInfo load_info_;
 
-    mutable std::shared_mutex mutex_;
+    // Writer-preferring lock: writers on this mutex are segment lifecycle
+    // events (index attach, field load, reopen) that must not starve behind
+    // continuously arriving searches. glibc's std::shared_mutex favors
+    // readers, so an index attach under sustained search load could wait
+    // for minutes (see #56336).
+    mutable folly::SharedMutex mutex_;
     // fieldID -> std::pair<num_rows, avg_size>
     std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
         variable_fields_avg_size_;  // bytes;

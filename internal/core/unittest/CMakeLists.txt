@@ -84,6 +84,7 @@ set(MILVUS_TEST_FILES
         test_schema_reopen.cpp
         test_growing_concurrent_reopen.cpp
         test_segment_read_lease.cpp
+        test_segment_mutex_writer_priority.cpp
         CipherPluginContextTest.cpp
         )
 
