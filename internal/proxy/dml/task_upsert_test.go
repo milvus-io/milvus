@@ -1125,7 +1125,7 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 	collectionPatch := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
 	defer collectionPatch.UnPatch()
 	partitionPatch := mockey.Mock(repackUpsertMessages).To(
-		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *schemapb.IDs, _ int64) ([]streamingmessage.MutableMessage, error) {
+		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
 			require.Same(t, task.result.IDs, ids)
 			require.Same(t, task.partitionKeys, partitionKeys)
 			require.Equal(t, []int64{20, 10}, ids.GetIntId().Data)
@@ -1153,7 +1153,7 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 
 	var routingIDs *schemapb.IDs
 	repackPatch := mockey.Mock(repackUpsertMessages).To(
-		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *schemapb.IDs, _ int64) ([]streamingmessage.MutableMessage, error) {
+		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
 			routingIDs = ids
 			primaryData, err := typeutil.GetPrimaryFieldData(insertMsg.GetFieldsData(), task.schema.GetFields()[0])
@@ -8897,6 +8897,36 @@ func TestDeletePreExecuteOwnsPreparedKeys(t *testing.T) {
 			}
 			require.Equal(t, want, deleted)
 			require.Same(t, prepared, task.upsertMsg.DeleteMsg.GetPrimaryKeys())
+		})
+	}
+}
+
+func TestUpsertDeleteQuotaFailureDoesNotAppend(t *testing.T) {
+	paramtable.Init()
+	limit := &paramtable.Get().QuotaConfig.MaxDeleteSize
+	oldLimit := limit.SwapTempValue("1")
+	defer limit.SwapTempValue(oldLimit)
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial_%v", partial), func(t *testing.T) {
+			task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, []int64{10})
+			task.req.PartialUpdate = partial
+			fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(fakeWAL)
+			defer streaming.SetWALForTest(oldWAL)
+			if partial {
+				preparePartialUpdateCASTestGroups(t, task)
+			}
+			collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
+			defer collection.UnPatch()
+			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
+			defer partition.UnPatch()
+			err := task.Execute(t.Context())
+			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+			require.ErrorIs(t, merr.Error(task.result.GetStatus()), merr.ErrParameterTooLarge)
+			require.Zero(t, fakeWAL.appendCalls)
+			require.False(t, task.partialState.appendAttempted)
 		})
 	}
 }

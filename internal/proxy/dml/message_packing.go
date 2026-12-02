@@ -53,13 +53,13 @@ func repackInsertMessages(ctx context.Context, cache Cache, channels []string, s
 }
 
 // repackUpsertMessages encodes rows with explicit delete effects and optional CAS.
-func repackUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deleted *schemapb.IDs, deletePartition int64) ([]message.MutableMessage, error) {
-	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, cas, key, deleted, deletePartition, message.MessageTypeUpsert)
+func repackUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64) ([]message.MutableMessage, error) {
+	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, cas, key, deletion, deleteTimestamp, message.MessageTypeUpsert)
 }
 
 // packInsertOrUpsertMessages builds one logical write per nonempty VChannel.
 // Partition placement is independent of the explicit Upsert deletion scope.
-func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deleted *schemapb.IDs, deletePartition int64, typ message.MessageType) ([]message.MutableMessage, error) {
+func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64, typ message.MessageType) ([]message.MutableMessage, error) {
 	hashes, err := typeutil.HashPK2Channels(ids, channels)
 	if err != nil {
 		return nil, err
@@ -83,7 +83,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 	viewSource := &msgpb.InsertRequest{NumRows: source.GetNumRows(), RowIDs: source.GetRowIDs(), Timestamps: source.GetTimestamps(), FieldsData: columns, Version: msgpb.InsertDataVersion_ColumnBased}
 	// Current Proxy deletes refer to preserved existing keys. Group their
 	// occurrences by VChannel in original delete order.
-	deleteOffsets, err := matchUpsertDeletes(ids, deleted, source.HashValues)
+	deleteOffsets, err := matchUpsertDeletes(ids, deletion.GetPrimaryKeys(), source.HashValues)
 	if err != nil {
 		return nil, err
 	}
@@ -118,18 +118,9 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				body.PartialUpdateCas = proof
 			}
 			offsets := deleteOffsets[uint32(channelIndex)]
-			if len(offsets) > 0 {
-				deleteKeys, err := idsByOffsets(deleted, offsets)
-				if err != nil {
-					return nil, err
-				}
-				effect := &messagespb.UpsertDeleteEffect{KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: deleteKeys}}
-				if deletePartition == -1 {
-					effect.Scope = &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}
-				} else {
-					effect.Scope = &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: deletePartition}
-				}
-				body.DeleteEffects = []*messagespb.UpsertDeleteEffect{effect}
+			body.DeleteEffects, err = packUpsertDeleteEffects(ctx, deletion, channel, deleteTimestamp, offsets)
+			if err != nil {
+				return nil, err
 			}
 			encoder, err := fastpb.NewUpsertViewEncoder(body, viewSource, selected)
 			if err != nil {
@@ -149,6 +140,43 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 		result = append(result, built)
 	}
 	return result, nil
+}
+
+// packUpsertDeleteEffects applies the same logical DeleteRequest quota as Delete,
+// before allInsertedKeys compaction or encryption. Only effects are split; the
+// VChannel's rows and tombstones remain in one atomic Upsert message.
+func packUpsertDeleteEffects(ctx context.Context, deletion *msgpb.DeleteRequest, channel string, timestamp uint64, offsets []int) ([]*messagespb.UpsertDeleteEffect, error) {
+	if len(offsets) == 0 {
+		return nil, nil
+	}
+	// Borrow the prepared Proxy metadata without copying PKs or timestamps.
+	// Upsert has no separately allocated Delete MsgID; use its actual Base.
+	template := &msgpb.DeleteRequest{
+		Base: deletion.GetBase(), DbName: deletion.GetDbName(),
+		CollectionName: deletion.GetCollectionName(), PartitionName: deletion.GetPartitionName(),
+		CollectionID: deletion.GetCollectionID(), PartitionID: deletion.GetPartitionID(), ShardName: channel,
+	}
+	limit := paramtable.Get().QuotaConfig.MaxDeleteSize.GetAsInt()
+	var effects []*messagespb.UpsertDeleteEffect
+	for len(offsets) > 0 {
+		count, err := deleteMessageRowCount(ctx, template, deletion.GetPrimaryKeys(), offsets, timestamp, limit)
+		if err != nil {
+			return nil, err
+		}
+		keys, err := idsByOffsets(deletion.GetPrimaryKeys(), offsets[:count])
+		if err != nil {
+			return nil, err
+		}
+		effect := &messagespb.UpsertDeleteEffect{KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: keys}}
+		if deletion.GetPartitionID() == -1 {
+			effect.Scope = &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}
+		} else {
+			effect.Scope = &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: deletion.GetPartitionID()}
+		}
+		effects = append(effects, effect)
+		offsets = offsets[count:]
+	}
+	return effects, nil
 }
 
 // groupRowsByChannel preserves request order within each routed VChannel.
@@ -264,14 +292,14 @@ func matchUpsertDeletes(inserted, deleted *schemapb.IDs, channels []uint32) (map
 }
 
 // deleteMessageRowCount selects a prefix that fits the logical Delete limit.
-// request contains fixed fields, including its allocated MsgID, but no rows yet.
+// request contains fixed fields but no rows yet; timestamp is the Proxy row timestamp.
 // Routing supplies valid PKs and source offsets. No candidate body is encoded.
-func deleteMessageRowCount(ctx context.Context, request *msgpb.DeleteRequest, keys *schemapb.IDs, selected []int, maxDeleteSize int) (int, error) {
+func deleteMessageRowCount(ctx context.Context, request *msgpb.DeleteRequest, keys *schemapb.IDs, selected []int, timestamp uint64, maxDeleteSize int) (int, error) {
 	if maxDeleteSize == -1 {
 		return len(selected), nil
 	}
 	baseSize := proto.Size(request)
-	timestampSize := protowire.SizeVarint(request.Base.Timestamp)
+	timestampSize := protowire.SizeVarint(timestamp)
 	keyBytes := 0
 	for index, row := range selected {
 		var keysSize int
@@ -362,7 +390,7 @@ func repackDeleteMessages(
 					CollectionID: collectionID, PartitionID: partitionID,
 				},
 			}
-			rows, err := deleteMessageRowCount(ctx, msg.DeleteRequest, primaryKeys, selected, maxDeleteSize)
+			rows, err := deleteMessageRowCount(ctx, msg.DeleteRequest, primaryKeys, selected, ts, maxDeleteSize)
 			if err != nil {
 				return nil, 0, err
 			}

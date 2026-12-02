@@ -132,3 +132,74 @@ func BenchmarkInsertRowsPartitionAccounting(b *testing.B) {
 		})
 	}
 }
+
+func interleavedSizingSource(rows, partitions int, nullable bool) (*msgpb.InsertRequest, [][]int64) {
+	source := &msgpb.InsertRequest{NumRows: uint64(rows), RowIDs: make([]int64, rows), Timestamps: make([]uint64, rows)}
+	selections := make([][]int64, partitions)
+	valid := []bool(nil)
+	values := make([]float32, 0, rows*8)
+	for row := range rows {
+		source.RowIDs[row] = int64(row) + 1<<50
+		selections[row%partitions] = append(selections[row%partitions], int64(row))
+		if nullable {
+			valid = append(valid, row%3 != 0)
+		}
+		if !nullable || valid[row] {
+			values = append(values, make([]float32, 8)...)
+		}
+	}
+	source.FieldsData = []*schemapb.FieldData{{FieldId: 101, Type: schemapb.DataType_FloatVector, ValidData: valid, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 8, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: values}}}}}}
+	return source, selections
+}
+
+func sizeInterleavedRows(source *msgpb.InsertRequest, partitions int) ([]uint64, error) {
+	sizer, err := NewInsertRowsSizer(source)
+	if err != nil {
+		return nil, err
+	}
+	for range partitions {
+		sizer.AddPartition()
+	}
+	for row := range source.RowIDs {
+		if err := sizer.AddRow(row, row%partitions); err != nil {
+			return nil, err
+		}
+	}
+	return sizer.Sizes()
+}
+
+func TestInsertRowsSizerInterleavedNullablePartitions(t *testing.T) {
+	source, selections := interleavedSizingSource(65536, 256, true)
+	expected, err := referenceUpsertPartitionSizes(source, selections)
+	require.NoError(t, err)
+	source.Timestamps = nil
+	actual, err := sizeInterleavedRows(source, len(selections))
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+}
+
+func BenchmarkInterleavedNullablePartitionSizing(b *testing.B) {
+	for _, partitions := range []int{1, 256} {
+		for _, nullable := range []bool{false, true} {
+			source, selections := interleavedSizingSource(65536, partitions, nullable)
+			b.Run(fmt.Sprintf("partitions_%d/nullable_%v", partitions, nullable), func(b *testing.B) {
+				b.Run("partition_scans", func(b *testing.B) {
+					b.ReportAllocs()
+					for range b.N {
+						if _, err := UpsertPartitionSizes(source, selections); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+				b.Run("source_order", func(b *testing.B) {
+					b.ReportAllocs()
+					for range b.N {
+						if _, err := sizeInterleavedRows(source, partitions); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			})
+		}
+	}
+}

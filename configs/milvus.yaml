@@ -1578,9 +1578,10 @@ quotaAndLimits:
     maxInsertSize: 67108864
     # maximum protobuf size of each Proxy-side materialized delete message, in bytes,
     # for both delete and upsert tombstones; -1 means no limit. The check runs after
-    # primary keys and timestamps are materialized and routed to a vchannel. It does
-    # not include later streaming-message properties, encryption expansion, chunk
-    # markers, or the broker envelope.
+    # primary keys and Proxy timestamps are routed to a vchannel. Upsert splits delete
+    # effects within one logical message and checks their expanded DeleteRequest size
+    # before allInsertedKeys compaction. The limit excludes later streaming-message
+    # properties, encryption expansion, chunk markers, or the broker envelope.
     maxDeleteSize: 16777216
     maxResourceGroupNumOfQueryNode: 1024 # maximum number of resource groups of query nodes
     maxGroupSize: 10 # maximum size for one single group when doing search group by

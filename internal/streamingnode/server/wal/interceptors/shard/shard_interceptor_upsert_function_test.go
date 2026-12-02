@@ -108,8 +108,8 @@ func TestUpsertFunctionMaterializationGateAndNestedAdapter(t *testing.T) {
 			base.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
 			assignment := &shards.AssignSegmentResult{SegmentID: 123, Acknowledge: atomic.NewInt32(1)}
 			base.EXPECT().AssignSegment(mock.MatchedBy(func(request *shards.AssignSegmentRequest) bool {
-				current := upsertfixture.Insert(message.MustAsMutableUpsertMessageV2(msg).MustBody())
-				return request.TxnSession == nil && request.CollectionID == 1 && request.PartitionID == 2 && request.TimeTick == 10 && request.ModifiedMetrics.Rows == 1 && request.ModifiedMetrics.BinarySize > uint64(proto.Size(current.GetFieldsData()[0]))
+				expectedSize := admissionSizeOracle(t, msg, schema.GetFields()[0], 1)[0]
+				return request.TxnSession == nil && request.CollectionID == 1 && request.PartitionID == 2 && request.TimeTick == 10 && request.ModifiedMetrics.Rows == 1 && request.ModifiedMetrics.BinarySize == expectedSize
 			})).Return(assignment, nil).Once()
 			interceptor := &shardInterceptor{shardManager: shardManager}
 			interceptor.initOpTable()

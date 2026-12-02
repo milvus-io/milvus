@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,10 +33,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -147,7 +153,7 @@ func TestUpsertPackingLargeKeyedWriteAndExplicitEffects(t *testing.T) {
 	cache := NewMockCache(t)
 	cache.EXPECT().GetPartitionID(mock.Anything, "db", "coll", "_default").Return(int64(200), nil)
 	deletion := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 3}}}}
-	rows, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, result.IDs, nil, upsertPackingSchema(), 1, nil, nil, message.IdempotencyKey("large"), deletion, -1)
+	rows, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, result.IDs, nil, upsertPackingSchema(), 1, nil, nil, message.IdempotencyKey("large"), &msgpb.DeleteRequest{PrimaryKeys: deletion, PartitionID: -1}, source.BeginTs())
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	var offsets []uint32
@@ -368,7 +374,7 @@ func TestUpsertPackingDuplicateDeleteOccurrences(t *testing.T) {
 		cache := NewMockCache(t)
 		cache.EXPECT().GetPartitionID(mock.Anything, "db", "coll", "_default").Return(int64(200), nil)
 		result.IDs = keys
-		messages, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, keys, nil, schema, 1, nil, nil, message.IdempotencyKey("duplicate"), keys, -1)
+		messages, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, keys, nil, schema, 1, nil, nil, message.IdempotencyKey("duplicate"), &msgpb.DeleteRequest{PrimaryKeys: keys, PartitionID: -1}, source.BeginTs())
 		require.NoError(t, err)
 		require.Equal(t, 2, calls, "one direct check and one production match for the batch")
 		require.Equal(t, 4*count, visits)
@@ -440,7 +446,7 @@ func TestUpsertPackingLargeDeleteOccurrences(t *testing.T) {
 		defer limit.SwapTempValue(previous)
 		cache := NewMockCache(t)
 		cache.EXPECT().GetPartitionID(mock.Anything, "db", "coll", "_default").Return(int64(200), nil)
-		messages, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, keys, nil, schema, 1, nil, nil, message.IdempotencyKey("boundary"), keys, -1)
+		messages, err := repackUpsertMessages(context.Background(), cache, []string{"p_100v0"}, source, keys, nil, schema, 1, nil, nil, message.IdempotencyKey("boundary"), &msgpb.DeleteRequest{PrimaryKeys: keys, PartitionID: -1}, source.BeginTs())
 		require.NoError(t, err)
 		var gotInts []int64
 		var gotStrings []string
@@ -503,4 +509,128 @@ func upsertWireSize(msg message.MutableMessage) int {
 		size += len(key) + len(value)
 	}
 	return size
+}
+
+// materializedUpsertDeleteSize is an independent protobuf oracle for the Proxy
+// quota, including the prepared metadata and per-row Proxy timestamps.
+func materializedUpsertDeleteSize(deletion *msgpb.DeleteRequest, keys *schemapb.IDs, channel string, timestamp uint64) int {
+	request := proto.Clone(deletion).(*msgpb.DeleteRequest)
+	request.PrimaryKeys = keys
+	request.ShardName = channel
+	request.NumRows = int64(message.UpsertPrimaryKeyCount(keys))
+	request.Timestamps = make([]uint64, request.NumRows)
+	for i := range request.Timestamps {
+		request.Timestamps[i] = timestamp
+	}
+	return proto.Size(request)
+}
+
+func TestUpsertPackingDeleteQuota(t *testing.T) {
+	paramtable.Init()
+	limit := &paramtable.Get().QuotaConfig.MaxDeleteSize
+	old := limit.SwapTempValue("-1")
+	t.Cleanup(func() { limit.SwapTempValue(old) })
+	block, err := aes.NewCipher(make([]byte, 32))
+	require.NoError(t, err)
+	aead, err := cipher.NewGCM(block)
+	require.NoError(t, err)
+	message.RegisterCipher(&upsertMessageTestCipher{aead: aead})
+	const channel = "p_100v0"
+	const timestamp = uint64(1 << 50)
+	for _, stringPK := range []bool{false, true} {
+		for _, partition := range []int64{-1, 200} {
+			for _, encrypted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("string_%v/scope_%d/encrypted_%v", stringPK, partition, encrypted), func(t *testing.T) {
+					source, result := newIdempotentRepackInsertMsg(4)
+					keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{-1, 128, -1, 128}}}}
+					schema := upsertPackingSchema()
+					if stringPK {
+						keys = &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"first", "second", "first", "second"}}}}
+						schema.Fields[0].DataType = schemapb.DataType_VarChar
+					}
+					result.IDs = keys
+					deletion := &msgpb.DeleteRequest{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete, SourceID: 77}, DbName: "db", CollectionName: "coll", PartitionName: "_default", CollectionID: source.CollectionID, PartitionID: partition, PrimaryKeys: keys, NumRows: 4, Timestamps: []uint64{timestamp, timestamp, timestamp, timestamp}}
+					before := proto.Clone(deletion)
+					cache := NewMockCache(t)
+					cache.EXPECT().GetPartitionID(mock.Anything, "db", "coll", "_default").Return(int64(200), nil)
+					var config *message.CipherConfig
+					if encrypted {
+						config = &message.CipherConfig{EzID: 7, CollectionID: 10}
+					}
+					pack := func() []message.MutableMessage {
+						msgs, err := repackUpsertMessages(t.Context(), cache, []string{channel}, source, result.IDs, nil, schema, 1, config, nil, "", deletion, timestamp)
+						require.NoError(t, err)
+						require.Len(t, msgs, 1, "quota splits effects, never the VChannel Upsert")
+						return msgs
+					}
+					limit.SwapTempValue("-1")
+					unlimited := pack()
+					wire := &message.UpsertMessageBody{}
+					// Inspect compaction before normalization for the plaintext case.
+					if !encrypted {
+						require.NoError(t, proto.Unmarshal(unlimited[0].IntoMessageProto().Payload, wire))
+						require.NotNil(t, wire.DeleteEffects[0].GetAllInsertedKeys())
+					}
+					firstTwo, err := idsByOffsets(keys, []int{0, 1})
+					require.NoError(t, err)
+					maximum := materializedUpsertDeleteSize(deletion, firstTwo, channel, timestamp)
+					limit.SwapTempValue(strconv.Itoa(maximum))
+					msgs := pack()
+					typed := message.MustAsMutableUpsertMessageV2(msgs[0])
+					body := typed.MustBody()
+					require.Len(t, body.DeleteEffects, 2)
+					require.EqualValues(t, 4, typed.Header().DeleteRows)
+					require.NoError(t, message.ValidateUpsert(typed.Header(), body, schema.Fields[0]))
+					for _, effect := range body.DeleteEffects {
+						require.True(t, proto.Equal(firstTwo, effect.GetPrimaryKeys()), "preserve duplicates and order")
+						require.Equal(t, maximum, materializedUpsertDeleteSize(deletion, effect.GetPrimaryKeys(), channel, timestamp))
+					}
+					immutable := msgs[0].WithTimeTick(900).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+					requests, err := messageutil.DeleteRequests(t.Context(), immutable)
+					require.NoError(t, err)
+					require.Len(t, requests, 2)
+					for _, request := range requests {
+						require.Equal(t, partition, request.PartitionID)
+						require.Equal(t, []uint64{900, 900}, request.Timestamps, "all effects share final WAL visibility")
+					}
+					require.True(t, proto.Equal(before, deletion))
+				})
+			}
+		}
+	}
+}
+
+func TestUpsertPackingRejectsSingleOversizedDelete(t *testing.T) {
+	paramtable.Init()
+	limit := &paramtable.Get().QuotaConfig.MaxDeleteSize
+	old := limit.SwapTempValue("1024")
+	t.Cleanup(func() { limit.SwapTempValue(old) })
+	source, result := newIdempotentRepackInsertMsg(1)
+	keys := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{strings.Repeat("k", 2048)}}}}
+	result.IDs = keys
+	schema := upsertPackingSchema()
+	schema.Fields[0].DataType = schemapb.DataType_VarChar
+	schema.Fields[0].TypeParams = []*commonpb.KeyValuePair{{Key: "max_length", Value: "4096"}}
+	deletion := &msgpb.DeleteRequest{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete}, DbName: "db", CollectionName: "coll", PartitionName: "_default", CollectionID: source.CollectionID, PartitionID: 200, PrimaryKeys: keys}
+	cache := NewMockCache(t)
+	cache.EXPECT().GetPartitionID(mock.Anything, "db", "coll", "_default").Return(int64(200), nil)
+	const timestamp = uint64(1 << 50)
+	maximum := materializedUpsertDeleteSize(deletion, keys, "p_100v0", timestamp)
+	for _, size := range []int{1024, maximum - 1, maximum, -1} {
+		limit.SwapTempValue(strconv.Itoa(size))
+		msgs, err := repackUpsertMessages(t.Context(), cache, []string{"p_100v0"}, source, result.IDs, nil, schema, 1, nil, nil, "", deletion, timestamp)
+		if size != -1 && size < maximum {
+			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+			require.Nil(t, msgs, "no partial result can be appended")
+		} else {
+			require.NoError(t, err)
+			require.Len(t, msgs, 1)
+		}
+	}
+	limit.SwapTempValue("1")
+	deletion.PrimaryKeys = nil
+	msgs, err := repackUpsertMessages(t.Context(), cache, []string{"p_100v0"}, source, result.IDs, nil, schema, 1, nil, nil, "", deletion, timestamp)
+	require.NoError(t, err, "row-only Upsert has no tombstones to charge")
+	require.Len(t, msgs, 1)
 }

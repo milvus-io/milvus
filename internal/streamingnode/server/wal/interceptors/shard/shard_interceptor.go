@@ -600,7 +600,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if err != nil {
 		return nil, insertOrUpsertBodyDecodeError(err)
 	}
-	selections, err := message.ValidateInsertOrUpsertWithSelections(header, body, primary)
+	_, err = message.ValidateInsertOrUpsertWithSelections(header, body, primary)
 	if err != nil {
 		return nil, status.NewUnrecoverableError("invalid row-write body: %v", err)
 	}
@@ -644,12 +644,28 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		if err != nil {
 			return nil, insertOrUpsertBodyDecodeError(err)
 		}
-		// Borrow all columns for exact selected-row sizing. The view encoder does not
-		// copy vectors or materialize partition-sized FieldData objects.
+		// Visit rows in source order so nullable-vector positions advance once
+		// across all partitions. Use columns after function materialization.
 		primaryColumn := message.UpsertPrimaryKeyColumn(primary, content.GetPrimaryKeys())
 		fields := append(append([]*schemapb.FieldData(nil), content.GetColumns()...), primaryColumn)
-		source := &msgpb.InsertRequest{NumRows: uint64(len(content.GetRowIds().GetData())), RowIDs: content.GetRowIds().GetData(), Timestamps: make([]uint64, len(content.GetRowIds().GetData())), FieldsData: fields, Version: msgpb.InsertDataVersion_ColumnBased}
-		sizes, err = fastpb.UpsertPartitionSizes(source, selections)
+		source := &msgpb.InsertRequest{NumRows: uint64(len(content.GetRowIds().GetData())), RowIDs: content.GetRowIds().GetData(), FieldsData: fields, Version: msgpb.InsertDataVersion_ColumnBased}
+		sizer, err := fastpb.NewInsertRowsSizer(source)
+		if err != nil {
+			return nil, err
+		}
+		for range header.GetPartitions() {
+			sizer.AddPartition()
+		}
+		for row := range source.RowIDs {
+			partition := 0
+			if len(content.PartitionIndexes) > 0 {
+				partition = int(content.PartitionIndexes[row])
+			}
+			if err := sizer.AddRow(row, partition); err != nil {
+				return nil, err
+			}
+		}
+		sizes, err = sizer.Sizes()
 		if err != nil {
 			return nil, err
 		}

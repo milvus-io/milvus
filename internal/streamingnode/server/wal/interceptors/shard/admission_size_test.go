@@ -95,14 +95,21 @@ func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
 	item := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
 	old := item.SwapTempValue("false")
 	defer item.SwapTempValue(old)
-	for _, kind := range []string{"dense", "nullable", "sparse"} {
-		for _, partitions := range []int{1, 2} {
+	for _, kind := range []string{"dense", "nullable", "sparse", "array"} {
+		for _, partitions := range []int{1, 2, 4} {
 			for _, typ := range []message.MessageType{message.MessageTypeInsert, message.MessageTypeUpsert} {
 				t.Run(fmt.Sprintf("%s/partitions_%d/%s", kind, partitions, typ), func(t *testing.T) {
 					keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 8, 7, 9}}}}
 					primary := &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
 					column := &schemapb.FieldData{FieldId: 101, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4, 5, 6, 7, 8}}}}}}
 					switch kind {
+					case "array":
+						column.Type = schemapb.DataType_Array
+						values := &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64}
+						for row := range 4 {
+							values.Data = append(values.Data, &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{int64(row), -1, 128}}}})
+						}
+						column.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: values}}}
 					case "nullable":
 						column.ValidData = []bool{true, false, true, false}
 						column.GetVectors().GetFloatVector().Data = []float32{1, 2, 3, 4}
@@ -110,14 +117,14 @@ func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
 						column.Type = schemapb.DataType_SparseFloatVector
 						column.Field = &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 128, Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Dim: 128, Contents: [][]byte{{1, 0, 0, 0, 0, 0, 128, 63}, {}, {2, 0, 0, 0, 0, 0, 128, 63}, {}}}}}}
 					}
-					source := &msgpb.InsertRequest{NumRows: 4, Version: msgpb.InsertDataVersion_ColumnBased, RowIDs: []int64{1 << 50, 1<<50 + 1, 1<<50 + 2, 1<<50 + 3}, Timestamps: []uint64{10, 10, 10, 10}, FieldsData: []*schemapb.FieldData{column, message.UpsertPrimaryKeyColumn(primary, keys)}}
+					source := &msgpb.InsertRequest{NumRows: 4, Version: msgpb.InsertDataVersion_ColumnBased, RowIDs: []int64{127, 128, 1 << 50, -1}, Timestamps: []uint64{10, 10, 10, 10}, FieldsData: []*schemapb.FieldData{column, message.UpsertPrimaryKeyColumn(primary, keys)}}
 					// Compare admission with omitted sizes against the former producer header.
 					sizer, err := fastpb.NewInsertRowsSizer(source)
 					require.NoError(t, err)
 					assignments := make([]*message.PartitionSegmentAssignment, partitions)
 					rows := &message.InsertRows{PrimaryKeys: keys, RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: source.RowIDs}}}
 					if partitions > 1 {
-						rows.PartitionIndexes = []uint32{0, 1, 0, 1}
+						rows.PartitionIndexes = []uint32{0, uint32(1 % partitions), uint32(2 % partitions), uint32(3 % partitions)}
 					}
 					for i := range assignments {
 						sizer.AddPartition()
@@ -139,6 +146,7 @@ func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
 						require.NoError(t, err)
 						msg = message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, SchemaVersion: proto.Int32(1), Partitions: assignments}).WithBodyEncoder(encoder).MustBuildMutable()
 					}
+					canonicalSizes := admissionSizeOracle(t, msg, primary, partitions)
 					manager := &partitionSizeAdmissionManager{admissionBenchmarkManager: admissionBenchmarkManager{schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{primary}}}}
 					impl := &shardInterceptor{shardManager: manager}
 					_, err = impl.handleInsertOrUpsert(t.Context(), msg.WithTimeTick(10), func(context.Context, message.MutableMessage) (message.MessageID, error) { return nil, nil })
@@ -148,7 +156,7 @@ func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
 					require.NoError(t, err)
 					withoutSizes := manager.requests
 					for i, request := range withoutSizes {
-						require.Positive(t, request.ModifiedMetrics.BinarySize)
+						require.Equal(t, canonicalSizes[i], request.ModifiedMetrics.BinarySize)
 						require.EqualValues(t, 4/partitions, request.ModifiedMetrics.Rows)
 						require.Equal(t, request.ModifiedMetrics.BinarySize, header.Partitions[i].BinarySize)
 					}
@@ -178,4 +186,41 @@ func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Encode each canonical partition independently, normalize its logical RowIDs,
+// and measure protobuf bytes. This oracle does not use either sizing helper.
+func admissionSizeOracle(t *testing.T, msg message.MutableMessage, primary *schemapb.FieldSchema, partitions int) []uint64 {
+	t.Helper()
+	var rows *message.InsertRows
+	if msg.MessageType() == message.MessageTypeInsert {
+		rows = message.MustAsMutableInsertMessageV2(msg).MustBody().Rows
+	} else {
+		rows = message.MustAsMutableUpsertMessageV2(msg).MustBody().Rows
+	}
+	fields := append(append([]*schemapb.FieldData(nil), rows.Columns...), message.UpsertPrimaryKeyColumn(primary, rows.PrimaryKeys))
+	source := &msgpb.InsertRequest{NumRows: uint64(len(rows.GetRowIds().Data)), RowIDs: rows.GetRowIds().Data, Timestamps: make([]uint64, len(rows.GetRowIds().Data)), FieldsData: fields}
+	sizes := make([]uint64, partitions)
+	for partition := range partitions {
+		selected := []int{}
+		ids := []int64{}
+		for row, id := range source.RowIDs {
+			if partitions == 1 || int(rows.PartitionIndexes[row]) == partition {
+				selected = append(selected, row)
+				ids = append(ids, id)
+			}
+		}
+		encoder, err := fastpb.NewUpsertViewEncoder(&message.UpsertMessageBody{Rows: &message.InsertRows{RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: ids}}}}, source, selected)
+		require.NoError(t, err)
+		size, err := encoder.EncodedSize()
+		require.NoError(t, err)
+		payload := make([]byte, size)
+		_, err = encoder.MarshalTo(payload)
+		require.NoError(t, err)
+		body := &message.UpsertMessageBody{}
+		require.NoError(t, proto.Unmarshal(payload, body))
+		require.NoError(t, fastpb.NormalizeInsertOrUpsertBody(body))
+		sizes[partition] = uint64(proto.Size(body.Rows))
+	}
+	return sizes
 }
