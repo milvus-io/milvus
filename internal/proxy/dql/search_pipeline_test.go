@@ -1668,7 +1668,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForEle
 //
 // In current proxy flow this state is unreachable: task_search.go sets
 // identical plan.OutputFieldIds for every sub-request and the hybridSearchPipe
-// is only chosen when needRequery=false, where plan.OutputFieldIds always
+// is only chosen when the requery policy says no, where plan.OutputFieldIds always
 // contains at least the PK. Any deviation means an upstream invariant has
 // been broken — silently corrupting the result (the previous code did
 // `continue`, leaving fewer FieldsData rows than reranked IDs and causing PK
@@ -8200,6 +8200,7 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
 	}
 
 	// Use newSearchPipeline (the actual entry point)
+	task.pipelineDef = selectPipelineDef(task, false)
 	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
@@ -8339,7 +8340,7 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
 	s.Equal([]string{"title"}, reqOp.outputFieldNames)
 }
 
-func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
+func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtx() {
 	// searchWithAggPipe now chains searchReduceOp → aggregateOp, so the task
 	// needs a schema with a PK so searchReduceOp's factory can initialize.
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
@@ -8355,7 +8356,8 @@ func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
 		queryInfos: []*planpb.QueryInfo{{}},
 	}
 
-	pipeline, err := newBuiltInPipeline(task)
+	task.pipelineDef = selectPipelineDef(task, false)
+	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
 	s.Equal(searchWithAggPipe.name, pipeline.name)
@@ -8376,6 +8378,7 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
 		highlighter: nil,
 	}
 
+	task.pipelineDef = selectPipelineDef(task, false)
 	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)

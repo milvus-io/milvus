@@ -492,6 +492,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				MetricType: metricType,
 				SlicedBlob: bytes,
 			})
+			qt.pipelineDef = selectPipelineDef(qt, false)
 			return qt
 		}
 
@@ -919,7 +920,7 @@ func TestSearchTask_NamespacePartitionModeSkipsRequery(t *testing.T) {
 
 		err := task.initSearchRequest(ctx)
 		require.NoError(t, err)
-		require.False(t, task.needRequery)
+		require.False(t, task.pipelineDef.hasRequery())
 	})
 
 	t.Run("hybrid search", func(t *testing.T) {
@@ -960,7 +961,7 @@ func TestSearchTask_NamespacePartitionModeSkipsRequery(t *testing.T) {
 
 		err := task.initAdvancedSearchRequest(ctx)
 		require.NoError(t, err)
-		require.False(t, task.needRequery)
+		require.False(t, task.pipelineDef.hasRequery())
 	})
 }
 
@@ -5368,7 +5369,7 @@ func TestSearchTask_InitSearchRequestWithStructArrayFields(t *testing.T) {
 
 			err := task.initSearchRequest(ctx)
 			assert.NoError(t, err)
-			assert.Equal(t, tt.expectedRequery, task.needRequery, tt.description)
+			assert.Equal(t, tt.expectedRequery, task.pipelineDef.hasRequery(), tt.description)
 		})
 	}
 }
@@ -5444,7 +5445,7 @@ func TestSearchTask_L2DynamicInputProjection(t *testing.T) {
 			originalDynamicFields := append([]string(nil), dynamicFields...)
 			originalUserOutputs := append([]string(nil), userOutputs...)
 			require.NoError(t, task.initSearchRequest(task.ctx))
-			assert.Equal(t, tc.expectedRequery, task.needRequery)
+			assert.Equal(t, tc.expectedRequery, task.pipelineDef.hasRequery())
 			plan := &planpb.PlanNode{}
 			require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, plan))
 			assert.ElementsMatch(t, tc.expected, plan.GetDynamicFields())
@@ -5737,7 +5738,7 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 		task := newTask(newFunctionChainRequest())
 
 		require.NoError(t, task.initSearchRequest(ctx))
-		assert.False(t, task.needRequery)
+		assert.False(t, task.pipelineDef.hasRequery())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, plan))
@@ -5750,7 +5751,7 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 		task := newTask(request)
 
 		require.NoError(t, task.initSearchRequest(ctx))
-		assert.True(t, task.needRequery)
+		assert.True(t, task.pipelineDef.hasRequery())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, plan))
@@ -6065,7 +6066,7 @@ func TestSearchTask_HybridFunctionChainRerankMeta(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{"ts"}, meta.GetInputFieldNames())
 	assert.Equal(t, []int64{101}, meta.GetInputFieldIDs())
-	assert.True(t, task.needRequery)
+	assert.True(t, task.pipelineDef.hasRequery())
 	assert.Equal(t, int64(102), task.GroupByFieldId)
 	assert.Equal(t, int64(2), task.GroupSize)
 
@@ -7011,7 +7012,7 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 				ConsistencyLevel: commonpb.ConsistencyLevel_Session,
 			},
 			schema:                 schemaInfo,
-			translatedOutputFields: []string{"pk", "title"}, // no vector field, so needRequery = false
+			translatedOutputFields: []string{"pk", "title"}, // no vector field, so no requery
 			userDynamicFields:      []string{"user_field1"},
 			tr:                     timerecord.NewTimeRecorder("test"),
 			queryInfos:             []*planpb.QueryInfo{{}},
@@ -7026,8 +7027,8 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 		err := task.initSearchRequest(ctx)
 		assert.NoError(t, err)
 
-		// Verify that needRequery is false (no vector fields in output)
-		assert.False(t, task.needRequery)
+		// Verify that the pipeline has no requery (no vector fields in output)
+		assert.False(t, task.pipelineDef.hasRequery())
 
 		// Deserialize the plan to check DynamicFields
 		plan := &planpb.PlanNode{}
@@ -7092,7 +7093,7 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 		assert.Equal(t, []string{"user_field1"}, plan.DynamicFields)
 	})
 
-	t.Run("highlighter DynamicFields not set when needRequery is true", func(t *testing.T) {
+	t.Run("highlighter DynamicFields not set when the pipeline requeries", func(t *testing.T) {
 		task := &SearchTask{
 			ctx:            ctx,
 			collectionName: "test_highlight_collection",
@@ -7120,7 +7121,7 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 				ConsistencyLevel: commonpb.ConsistencyLevel_Session,
 			},
 			schema:                 schemaInfo,
-			translatedOutputFields: []string{"pk", "embedding"}, // vector field -> needRequery = true
+			translatedOutputFields: []string{"pk", "embedding"}, // vector field -> requery
 			userDynamicFields:      []string{"user_field1"},
 			tr:                     timerecord.NewTimeRecorder("test"),
 			queryInfos:             []*planpb.QueryInfo{{}},
@@ -7135,15 +7136,15 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 		err := task.initSearchRequest(ctx)
 		assert.NoError(t, err)
 
-		// Verify that needRequery is true (vector field in output)
-		assert.True(t, task.needRequery)
+		// Verify that the pipeline requeries (vector field in output)
+		assert.True(t, task.pipelineDef.hasRequery())
 
 		// Deserialize the plan
 		plan := &planpb.PlanNode{}
 		err = proto.Unmarshal(task.SerializedExprPlan, plan)
 		assert.NoError(t, err)
 
-		// When needRequery is true, DynamicFields should NOT be set (the branch is skipped)
+		// When the pipeline requeries, DynamicFields should NOT be set (the branch is skipped)
 		// The DynamicFields will be handled in requery stage instead
 		assert.Empty(t, plan.DynamicFields)
 	})
@@ -8145,7 +8146,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			task := buildTask(tt.outputFields)
 			err := task.initSearchRequest(ctx)
 			assert.NoError(t, err)
-			assert.Equal(t, tt.expectedRequery, task.needRequery, tt.name)
+			assert.Equal(t, tt.expectedRequery, task.pipelineDef.hasRequery(), tt.name)
 		})
 	}
 
@@ -8156,7 +8157,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		task := buildTask([]string{"pk"})
 		err := task.initSearchRequest(ctx)
 		assert.NoError(t, err)
-		assert.True(t, task.needRequery, "policy should be case-insensitive")
+		assert.True(t, task.pipelineDef.hasRequery(), "policy should be case-insensitive")
 	})
 
 	t.Run("outputvector_policy_only_scalar_no_requery", func(t *testing.T) {
@@ -8166,7 +8167,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		task := buildTask([]string{"pk"}) // only pk, no vector, no extra output
 		err := task.initSearchRequest(ctx)
 		assert.NoError(t, err)
-		assert.False(t, task.needRequery, "only pk output should not trigger requery under outputvector policy")
+		assert.False(t, task.pipelineDef.hasRequery(), "only pk output should not trigger requery under outputvector policy")
 	})
 
 	t.Run("search_aggregation_with_iterator_should_fail", func(t *testing.T) {
@@ -8204,11 +8205,128 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 
 		err = task.initSearchRequest(ctx)
 		require.NoError(t, err)
-		require.False(t, task.needRequery)
+		require.False(t, task.pipelineDef.hasRequery())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
+	})
+}
+
+// A search with order_by always requeries, so the first search must not fetch
+// the scalar output fields that the requery fetches again.
+func TestSearchTask_OrderBySkipsOutputFieldsInFirstSearch(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	const (
+		pkFieldID    = int64(100)
+		tsFieldID    = int64(101)
+		priceFieldID = int64(103)
+	)
+	schemaInfo := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "order_by_output_fields",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: tsFieldID, Name: "ts", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+			{FieldID: priceFieldID, Name: "price", DataType: schemapb.DataType_Int64},
+		},
+	})
+
+	newTask := func(orderBy bool) *SearchTask {
+		request := &milvuspb.SearchRequest{
+			CollectionName: "order_by_output_fields",
+			OutputFields:   []string{"ts"},
+			Nq:             1,
+			SearchParams: []*commonpb.KeyValuePair{
+				{Key: AnnsFieldKey, Value: "vec"},
+				{Key: TopKKey, Value: "3"},
+				{Key: common.MetricTypeKey, Value: metric.L2},
+				{Key: ParamsKey, Value: `{"nprobe": 10}`},
+			},
+			SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: nil},
+		}
+		if orderBy {
+			request.SearchParams = append(request.SearchParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: "price:asc"})
+		}
+		translatedOutputFields, _, _, _, _, err := translateOutputFields(request.GetOutputFields(), schemaInfo, true)
+		require.NoError(t, err)
+		outputFieldIDs, err := getOutputFieldIDs(schemaInfo, translatedOutputFields)
+		require.NoError(t, err)
+		return &SearchTask{
+			ctx:            ctx,
+			collectionName: request.GetCollectionName(),
+			SearchRequest: &internalpb.SearchRequest{
+				Base:           &commonpb.MsgBase{},
+				CollectionID:   1,
+				PartitionIDs:   []int64{1},
+				DslType:        commonpb.DslType_BoolExprV1,
+				OutputFieldsId: outputFieldIDs,
+			},
+			request:                request,
+			schema:                 schemaInfo,
+			translatedOutputFields: translatedOutputFields,
+			tr:                     timerecord.NewTimeRecorder("test"),
+			queryInfos:             []*planpb.QueryInfo{{}},
+		}
+	}
+	planOf := func(task *SearchTask) *planpb.PlanNode {
+		plan := &planpb.PlanNode{}
+		require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, plan))
+		return plan
+	}
+
+	t.Run("without order_by the first search fetches output fields", func(t *testing.T) {
+		task := newTask(false)
+		require.NoError(t, task.initSearchRequest(ctx))
+		require.False(t, task.pipelineDef.hasRequery())
+		require.ElementsMatch(t, []int64{pkFieldID, tsFieldID}, planOf(task).GetOutputFieldIds())
+	})
+
+	t.Run("with order_by only the requery fetches output fields", func(t *testing.T) {
+		task := newTask(true)
+		require.NoError(t, task.initSearchRequest(ctx))
+		require.Empty(t, planOf(task).GetOutputFieldIds())
+
+		var requeryFields []string
+		mockTestTo(t, (*requeryOperator).requery, func(_ *requeryOperator, _ context.Context, _ trace.Span, _ *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			requeryFields = outputFields
+			return &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{
+				makeTestInt64Field(pkFieldID, "pk", []int64{1, 2, 3}),
+				makeTestInt64Field(tsFieldID, "ts", []int64{1001, 1002, 1003}),
+				makeTestInt64Field(priceFieldID, "price", []int64{30, 10, 20}),
+			}}, segcore.StorageCost{}, nil
+		})
+
+		p, err := newSearchPipeline(task)
+		require.NoError(t, err)
+		require.Same(t, searchWithOrderByPipe, task.pipelineDef)
+		require.Equal(t, searchWithOrderByPipe.name, p.name)
+
+		// The first search returns only IDs and scores.
+		reduced := []*milvuspb.SearchResults{{
+			Status: &commonpb.Status{},
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       3,
+				Topks:      []int64{3},
+				Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+				Scores:     []float32{0.9, 0.8, 0.7},
+			},
+		}}
+		result, _, err := p.RunFromReduced(ctx, trace.SpanFromContext(ctx), reduced, []searchScoreInfo{{}}, segcore.StorageCost{})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"ts", "price"}, requeryFields)
+		require.Equal(t, []int64{2, 3, 1}, result.GetResults().GetIds().GetIntId().GetData())
+
+		var ts []int64
+		for _, field := range result.GetResults().GetFieldsData() {
+			require.NotEqual(t, "price", field.GetFieldName(), "order_by field is not a user output field")
+			if field.GetFieldName() == "ts" {
+				ts = field.GetScalars().GetLongData().GetData()
+			}
+		}
+		require.Equal(t, []int64{1002, 1003, 1001}, ts)
 	})
 }

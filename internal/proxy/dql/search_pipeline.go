@@ -3752,52 +3752,63 @@ var searchWithOrderByPipe = &pipelineDef{
 	},
 }
 
-func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
-	if t.aggCtx != nil {
-		return newPipeline(searchWithAggPipe, t)
-	}
+// hasRequery reports whether the pipeline fetches field data again by primary key.
+func (d *pipelineDef) hasRequery() bool {
+	return lo.ContainsBy(d.nodes, func(n *nodeDef) bool { return n.opName == requeryOp })
+}
 
-	hasOrderBy := len(t.orderByFields) > 0
-
-	// Common search with order_by: reduce without offset, then order and slice.
-	if !t.GetIsAdvanced() && hasOrderBy {
-		return newPipeline(searchWithOrderByPipe, t)
+// selectPipelineDef picks the built-in pipeline of a search. It reads only
+// what PreExecute decides, so the choice is known before the search is sent.
+// needRequery is the decision of the requery policy.
+func selectPipelineDef(t *SearchTask, needRequery bool) *pipelineDef {
+	switch {
+	case t.aggCtx != nil:
+		return searchWithAggPipe
+	case t.GetIsAdvanced():
+		return selectHybridPipelineDef(t, needRequery)
+	case len(t.orderByFields) > 0:
+		// order_by sorts by scalar fields that the first search may not return,
+		// so this pipeline requeries whatever needRequery says. It reduces
+		// without offset, then orders and slices.
+		return searchWithOrderByPipe
 	}
 
 	hasRerank := t.rerankMeta != nil
-	if !t.GetIsAdvanced() && !t.needRequery && !hasRerank {
-		return newPipeline(searchPipe, t)
+	switch {
+	case needRequery && hasRerank:
+		return searchWithRerankRequeryPipe
+	case needRequery:
+		return searchWithRequeryPipe
+	case hasRerank:
+		return searchWithRerankPipe
+	default:
+		return searchPipe
 	}
-	if !t.GetIsAdvanced() && t.needRequery && !hasRerank {
-		return newPipeline(searchWithRequeryPipe, t)
-	}
-	if !t.GetIsAdvanced() && !t.needRequery && hasRerank {
-		return newPipeline(searchWithRerankPipe, t)
-	}
-	if !t.GetIsAdvanced() && t.needRequery && hasRerank {
-		return newPipeline(searchWithRerankRequeryPipe, t)
-	}
-	if t.GetIsAdvanced() && !t.needRequery {
-		return newPipeline(hybridSearchPipe, t)
-	}
-	if t.GetIsAdvanced() && t.needRequery {
-		if t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
-			// When the function score need field data, we need to requery to fetch the field data before rerank.
-			// The requery will fetch the field data of all search results,
-			// so there's some memory overhead.
-			return newPipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, t)
-		} else {
-			// Otherwise, rerank first and requery only the rows emitted by the reranker.
-			// Hybrid Function Chains use their explicit Limit or the request limit
-			// before requery; legacy paths use their server-built limit.
-			return newPipeline(hybridSearchWithRequeryPipe, t)
-		}
-	}
-	return nil, merr.WrapErrServiceInternal("unsupported pipeline")
 }
 
+func selectHybridPipelineDef(t *SearchTask, needRequery bool) *pipelineDef {
+	if !needRequery {
+		return hybridSearchPipe
+	}
+	if t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
+		// When the function score need field data, we need to requery to fetch the field data before rerank.
+		// The requery will fetch the field data of all search results,
+		// so there's some memory overhead.
+		return hybridSearchWithRequeryAndRerankByFieldDataPipe
+	}
+	// Otherwise, rerank first and requery only the rows emitted by the reranker.
+	// Hybrid Function Chains use their explicit Limit or the request limit
+	// before requery; legacy paths use their server-built limit.
+	return hybridSearchWithRequeryPipe
+}
+
+// newSearchPipeline builds the pipeline selected in PreExecute and appends
+// the nodes that finish the result.
 func newSearchPipeline(t *SearchTask) (*pipeline, error) {
-	p, err := newBuiltInPipeline(t)
+	if t.pipelineDef == nil {
+		return nil, merr.WrapErrServiceInternal("search pipeline is not selected")
+	}
+	p, err := newPipeline(t.pipelineDef, t)
 	if err != nil {
 		return nil, err
 	}

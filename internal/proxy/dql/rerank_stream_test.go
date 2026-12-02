@@ -270,7 +270,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							}
 							require.Equal(t, wantCounts, task.reducedResult.GetResults().GetTopks(), "L2 limit must not truncate ANN candidates")
 						}
-						task.needRequery = tc.requery
+						task.pipelineDef = selectPipelineDef(task, tc.requery)
 						if tc.requery {
 							fields := []*schemapb.FieldData{
 								{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 11, 12, 13, 14}}}}}},
