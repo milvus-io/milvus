@@ -14,8 +14,13 @@ import (
 )
 
 type knowhereConfig struct {
-	Enable     ParamItem  `refreshable:"true"`
-	IndexParam ParamGroup `refreshable:"true"`
+	Enable              ParamItem  `refreshable:"true"`
+	IndexParam          ParamGroup `refreshable:"true"`
+	ClusterType         ParamItem  `refreshable:"true"`
+	AnalyzeParam        ParamGroup `refreshable:"true"`
+	CompactionPlanParam ParamGroup `refreshable:"true"`
+	ClusterIndexType    ParamItem  `refreshable:"true"`
+	ClusterIndexParam   ParamGroup `refreshable:"true"`
 }
 
 const (
@@ -71,6 +76,83 @@ func (p *knowhereConfig) init(base *BaseTable) {
 		Doc:          "When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.",
 	}
 	p.Enable.Init(base.mgr)
+
+	p.ClusterType = ParamItem{
+		Key:          "knowhere.cluster.type",
+		Version:      "3.1.0",
+		DefaultValue: "KMEANS",
+		Export:       true,
+		Doc:          "clustering implementation registered in Knowhere",
+	}
+	p.ClusterType.Init(base.mgr)
+
+	p.AnalyzeParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.analyze.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "parameters passed through to the Knowhere clustering analyze implementation",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.analyze.")
+		},
+	}
+	p.AnalyzeParam.Init(base.mgr)
+
+	p.CompactionPlanParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.compactionPlan.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "parameters passed through to the Knowhere clustering compaction plan implementation",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.compactionPlan.")
+		},
+	}
+	p.CompactionPlanParam.Init(base.mgr)
+
+	p.ClusterIndexType = ParamItem{
+		Key:          "knowhere.cluster.index.index_type",
+		Version:      "3.1.0",
+		DefaultValue: "FLAT",
+		Export:       true,
+		Doc:          "Index type for the snapshot cluster head index",
+	}
+	p.ClusterIndexType.Init(base.mgr)
+
+	p.ClusterIndexParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.index.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "Snapshot cluster head index parameters",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.index.")
+		},
+	}
+	p.ClusterIndexParam.Init(base.mgr)
+}
+
+func (p *knowhereConfig) getClusterSubgroup(subPrefix string) map[string]string {
+	matched := make(map[string]string)
+	for k, v := range p.IndexParam.GetValue() {
+		if len(k) > len(subPrefix) && strings.EqualFold(k[:len(subPrefix)], subPrefix) {
+			matched[k[len(subPrefix):]] = v
+		}
+	}
+	return matched
+}
+
+func (p *knowhereConfig) GetClusterIndexParams() map[string]string {
+	params := p.ClusterIndexParam.GetValue()
+	delete(params, common.MetricTypeKey)
+	delete(params, common.DimKey)
+	params[common.IndexTypeKey] = p.ClusterIndexType.GetValue()
+	return params
+}
+
+func (p *knowhereConfig) GetAnalyzeParams() map[string]string {
+	return p.AnalyzeParam.GetValue()
+}
+
+func (p *knowhereConfig) GetCompactionPlanParams() map[string]string {
+	return p.CompactionPlanParam.GetValue()
 }
 
 func (p *knowhereConfig) getIndexParam(indexType string, stage string) map[string]string {

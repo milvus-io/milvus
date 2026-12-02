@@ -7267,6 +7267,32 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
+	t.Run("vector clustering field follows the collection creation switch", func(t *testing.T) {
+		flag := &paramtable.Get().CommonCfg.EnableVectorClusteringKey
+		old := flag.SwapTempValue("false")
+		defer flag.SwapTempValue(old)
+		field := &schemapb.FieldSchema{Name: "new_vector", DataType: schemapb.DataType_Float16Vector, IsClusteringKey: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}}}
+		assert.ErrorIs(t, validateAddFieldRequest(baseSchema(), field), merr.ErrCollectionVectorClusteringKeyNotAllowed)
+	})
+
+	t.Run("nullable vector field cannot be clustering key", func(t *testing.T) {
+		flag := &paramtable.Get().CommonCfg.EnableVectorClusteringKey
+		old := flag.SwapTempValue("true")
+		defer flag.SwapTempValue(old)
+		field := &schemapb.FieldSchema{Name: "new_vector", DataType: schemapb.DataType_Float16Vector, Nullable: true, IsClusteringKey: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}}}
+		assert.ErrorIs(t, validateAddFieldRequest(baseSchema(), field), merr.ErrParameterInvalid)
+
+		schema := baseSchema()
+		schema.Fields = append(schema.Fields, proto.Clone(field).(*schemapb.FieldSchema))
+		create := &CreateCollectionTask{
+			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: "nullable_vec_cluster"},
+			schema:                  schema,
+		}
+		assert.ErrorIs(t, create.validateClusteringKey(context.Background()), merr.ErrCollectionIllegalSchema)
+	})
+
 	t.Run("timestamptz clustering key", func(t *testing.T) {
 		schema := baseSchema()
 		newField := &schemapb.FieldSchema{

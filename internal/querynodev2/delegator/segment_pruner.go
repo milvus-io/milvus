@@ -70,6 +70,9 @@ func PruneSegments(ctx context.Context,
 	pruneType := "scalar"
 	// currently we only prune based on one column
 	if typeutil.IsVectorType(clusteringKeyField.GetDataType()) {
+		if searchReq == nil || (searchReq.GetFieldId() > 0 && searchReq.GetFieldId() != clusteringKeyField.GetFieldID()) {
+			return
+		}
 		// parse searched vectors
 		var vectorsHolder commonpb.PlaceholderGroup
 		err := proto.Unmarshal(searchReq.GetPlaceholderGroup(), &vectorsHolder)

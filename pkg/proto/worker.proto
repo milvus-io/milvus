@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/workerpb";
 
 import "common.proto";
+import "clustering.proto";
 import "schema.proto";
 import "data_coord.proto";
 import "index_coord.proto";
@@ -117,6 +118,10 @@ message CreateJobRequest {
   // Path format version for index files on object storage.
   // See milvus.proto.index.IndexStorePathVersion for value semantics.
   index.IndexStorePathVersion index_store_path_version = 36;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  int64 cluster_field_id = 46;
+  repeated data.FieldBinlog cluster_stats_logs = 47;
 }
 
 message QueryJobsRequest {
@@ -170,6 +175,9 @@ message AnalyzeRequest {
   int64 max_cluster_size = 17;
   int64 task_slot = 18;
   repeated common.KeyValuePair plugin_context = 19;
+  clustering.AnalyzeMode mode = 20;
+  clustering.ClusterSnapshotRef expected_snapshot = 21;
+  string metric_type = 22;
 }
 
 message CreateStatsRequest {
@@ -214,6 +222,10 @@ message CreateStatsRequest {
   // Absent or false keeps the manifest transaction on the worker. Sort always
   // includes stats in its complete output manifest, regardless of this flag.
   bool enable_manifest_delta = 33;
+  int64 cluster_group_id = 45;
+  repeated data.FieldBinlog cluster_stats_logs = 46;
+  clustering.ClusterSnapshotRef cluster_snapshot = 47;
+  double npa_sample_ratio = 48;
 }
 
 message CreateJobV2Request {
@@ -258,6 +270,7 @@ message AnalyzeResult {
   index.JobState state = 2;
   string fail_reason = 3;
   string centroids_file = 4;
+  int64 version = 6;
 }
 
 message AnalyzeResults {
@@ -280,6 +293,8 @@ message StatsResult {
   map<int64, data.JsonKeyStats> json_key_stats_logs = 13;
   string manifest = 14;
   string base_manifest = 15;
+  int64 npa_sample_rows = 16;
+  int64 npa_hits = 17;
 }
 
 message StatsResults {

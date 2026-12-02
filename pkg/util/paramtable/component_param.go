@@ -6945,6 +6945,11 @@ type dataCoordConfig struct {
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
 	// Clustering Compaction
+	GlobalIndexClusterRatio ParamItem `refreshable:"true"`
+
+	NPASegmentSampleRatio                      ParamItem `refreshable:"true"`
+	GlobalIndexShuffleBudgetRatio              ParamItem `refreshable:"true"`
+	GlobalIndexNPAThreshold                    ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -7896,6 +7901,30 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 		Export:       false,
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
+
+	p.GlobalIndexClusterRatio = ParamItem{
+		Key: "dataCoord.globalIndex.clusterRatio", Version: "3.0.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of input rows used to determine the initial centroid count, in (0, 1].",
+	}
+	p.GlobalIndexClusterRatio.Init(base.mgr)
+
+	p.NPASegmentSampleRatio = ParamItem{
+		Key: "dataCoord.clusteringCompaction.npaSegmentSampleRatio", Version: "3.0.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of physical rows sampled in every nonempty group member, in (0, 1].",
+	}
+	p.NPASegmentSampleRatio.Init(base.mgr)
+
+	p.GlobalIndexShuffleBudgetRatio = ParamItem{
+		Key: "dataCoord.globalIndex.shuffleBudgetRatio", Version: "3.0.0", DefaultValue: "0.25", Export: true,
+		Doc: "Fraction of visible scope rows per shuffle, in (0, 1], with a floor of one preferred segment.",
+	}
+	p.GlobalIndexShuffleBudgetRatio.Init(base.mgr)
+
+	p.GlobalIndexNPAThreshold = ParamItem{
+		Key: "dataCoord.globalIndex.npaThreshold", Version: "3.0.0", DefaultValue: "0.9", Export: true,
+		Doc: "Groups below this NPA may be repaired by a shuffle.",
+	}
+	p.GlobalIndexNPAThreshold.Init(base.mgr)
 
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",

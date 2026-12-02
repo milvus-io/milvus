@@ -1,0 +1,357 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package clusterutil
+
+import (
+	"maps"
+	"slices"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+)
+
+const SnapshotFormatVersion = 1
+
+// EffectiveCentroidsVersion returns the snapshot version that published
+// centroids_file, defaulting zero to the snapshot's own version.
+func EffectiveCentroidsVersion(snapshot *clusteringpb.ClusterStatsSnapshot) int64 {
+	if snapshot == nil {
+		return 0
+	}
+	if snapshot.GetCentroidsVersion() > 0 {
+		return snapshot.GetCentroidsVersion()
+	}
+	return snapshot.GetVersion()
+}
+
+// Contract violations in a coordinator request are internal errors. At an
+// object-storage boundary the same malformed values identify corrupted data.
+type contractError func(string, ...any) error
+
+func ValidateScope(scope *clusteringpb.ClusterScope) error {
+	return validateScope(scope, merr.WrapErrServiceInternalMsg)
+}
+
+func validateScope(scope *clusteringpb.ClusterScope, invalid contractError) error {
+	if scope == nil || scope.GetCollectionId() <= 0 || scope.GetPartitionId() <= 0 || scope.GetFieldId() <= 0 || scope.GetChannel() == "" {
+		return invalid("incomplete cluster scope")
+	}
+	return nil
+}
+
+func ValidateSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot) error {
+	return validateSnapshot(snapshot, merr.WrapErrServiceInternalMsg)
+}
+
+func validateSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot, invalid contractError) error {
+	if snapshot == nil {
+		return invalid("missing cluster snapshot")
+	}
+	if err := validateScope(snapshot.GetScope(), invalid); err != nil {
+		return err
+	}
+	if snapshot.GetFormatVersion() != SnapshotFormatVersion || snapshot.GetVersion() <= 0 {
+		return invalid("invalid cluster snapshot format/version")
+	}
+	if snapshot.GetCentroidsVersion() < 0 || snapshot.GetCentroidsVersion() > snapshot.GetVersion() {
+		return invalid("invalid cluster snapshot centroids version %d for version %d", snapshot.GetCentroidsVersion(), snapshot.GetVersion())
+	}
+	if snapshot.GetMetricType() == "" {
+		return invalid("missing cluster metric %q", snapshot.GetMetricType())
+	}
+	switch snapshot.GetDataType() {
+	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+	default:
+		return invalid("unsupported cluster vector type %s", snapshot.GetDataType())
+	}
+	if snapshot.GetDim() <= 0 || snapshot.GetCentroidsFile() == "" || snapshot.GetCentroidsFileSize() <= 0 || len(snapshot.GetHeadIndexFiles()) == 0 || snapshot.GetClusterCountFile() == "" {
+		return invalid("incomplete cluster snapshot artifacts")
+	}
+	seen := map[string]struct{}{snapshot.GetCentroidsFile(): {}, snapshot.GetClusterCountFile(): {}}
+	if snapshot.GetCentroidsFile() == snapshot.GetClusterCountFile() {
+		return invalid("cluster count file overlaps centroid file")
+	}
+	for _, file := range snapshot.GetHeadIndexFiles() {
+		if file == "" {
+			return invalid("empty cluster head artifact path")
+		}
+		if _, dup := seen[file]; dup {
+			return invalid("duplicate cluster snapshot artifact %q", file)
+		}
+		seen[file] = struct{}{}
+	}
+	if snapshot.GetHeadIndexVersion() <= 0 {
+		return invalid("missing cluster head index version")
+	}
+	headType := snapshot.GetHeadIndexParams()["index_type"]
+	if headType == "" {
+		return invalid("missing cluster head index type %q", headType)
+	}
+	if metric := snapshot.GetHeadIndexParams()["metric_type"]; metric != "" && metric != snapshot.GetMetricType() {
+		return invalid("cluster head metric does not match snapshot")
+	}
+	return validateIdentities(snapshot.GetClusterIds(), snapshot.GetClusterGroupIds(), invalid)
+}
+
+// validateIdentities checks the parallel offset->stable-ID and offset->group arrays.
+func validateIdentities(ids, groups []int64, invalid contractError) error {
+	if len(ids) == 0 || len(ids) != len(groups) {
+		return invalid("cluster key/group arrays are empty or unaligned")
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	for i, id := range ids {
+		if id <= 0 || groups[i] <= 0 {
+			return invalid("nonpositive cluster identity at offset %d", i)
+		}
+		if _, found := seen[id]; found {
+			return invalid("duplicate cluster identity %d", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+// ValidateSnapshotBinding verifies an exact immutable resource reference.
+func ValidateSnapshotBinding(snapshot *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef) error {
+	if err := ValidateSnapshot(snapshot); err != nil {
+		return err
+	}
+	if !metautil.MatchesClusterStatsSnapshotPath(ref) || snapshot.GetVersion() != ref.GetVersion() || !proto.Equal(snapshot.GetScope(), ref.GetScope()) {
+		return merr.WrapErrServiceInternalMsg("cluster snapshot reference does not match scope/version")
+	}
+	return nil
+}
+
+// SegmentClusterMetadata is the common flat metadata on segment catalog records and compaction messages.
+type SegmentClusterMetadata interface {
+	GetClusterGroupId() int64
+	GetClusterFieldId() int64
+	GetClusterStatsLogs() []*datapb.FieldBinlog
+	GetClusterSnapshotVersion() int64
+}
+
+func HasClusterOwnership(seg SegmentClusterMetadata) bool {
+	return seg != nil && (seg.GetClusterGroupId() != 0 || seg.GetClusterFieldId() != 0 || len(seg.GetClusterStatsLogs()) != 0 || seg.GetClusterSnapshotVersion() != 0)
+}
+
+func SameClusterGroup(a, b SegmentClusterMetadata) bool {
+	aHas, bHas := HasClusterOwnership(a), HasClusterOwnership(b)
+	if !aHas && !bHas {
+		return true
+	}
+	if !aHas || !bHas {
+		return false
+	}
+	return a.GetClusterFieldId() > 0 && a.GetClusterGroupId() > 0 &&
+		a.GetClusterFieldId() == b.GetClusterFieldId() &&
+		a.GetClusterGroupId() == b.GetClusterGroupId()
+}
+
+// Mix inputs and outputs share one physical ownership domain.
+type mixInput interface {
+	GetCollectionID() int64
+	GetPartitionID() int64
+	GetInsertChannel() string
+	GetLevel() datapb.SegmentLevel
+	SegmentClusterMetadata
+}
+
+func MixLevel(level datapb.SegmentLevel) datapb.SegmentLevel {
+	if level == datapb.SegmentLevel_Legacy {
+		return datapb.SegmentLevel_L1
+	}
+	return level
+}
+
+func MixOutputLevel[T mixInput](inputs []T) (datapb.SegmentLevel, error) {
+	if len(inputs) == 0 {
+		return 0, merr.WrapErrDataIntegrityMsg("Mix requires at least one input")
+	}
+	first := inputs[0]
+	level := MixLevel(first.GetLevel())
+	for _, input := range inputs {
+		actual := MixLevel(input.GetLevel())
+		if actual != level || (actual != datapb.SegmentLevel_L1 && actual != datapb.SegmentLevel_L2) ||
+			input.GetCollectionID() != first.GetCollectionID() || input.GetPartitionID() != first.GetPartitionID() || input.GetInsertChannel() != first.GetInsertChannel() {
+			return 0, merr.WrapErrDataIntegrityMsg("Mix inputs have different scopes or incompatible levels")
+		}
+		if (actual != datapb.SegmentLevel_L2 && HasClusterOwnership(input)) || !SameClusterGroup(first, input) {
+			return 0, merr.WrapErrDataIntegrityMsg("Mix inputs have incompatible cluster ownership")
+		}
+	}
+	return level, nil
+}
+
+func MinClusterSnapshotVersion[T SegmentClusterMetadata](inputs []T) int64 {
+	if len(inputs) == 0 {
+		return 0
+	}
+	var minVer int64
+	for _, in := range inputs {
+		v := in.GetClusterSnapshotVersion()
+		if v <= 0 {
+			return 0
+		}
+		if minVer == 0 || v < minVer {
+			minVer = v
+		}
+	}
+	return minVer
+}
+
+func ValidateMixOutputCluster(exemplar, output SegmentClusterMetadata, rows int64, isV3 bool) error {
+	if rows < 0 {
+		return merr.WrapErrDataIntegrityMsg("negative Mix output row count")
+	}
+	if output != nil && output.GetClusterSnapshotVersion() < 0 {
+		return merr.WrapErrDataIntegrityMsg("negative Mix output cluster snapshot version %d", output.GetClusterSnapshotVersion())
+	}
+	if isV3 && output != nil && len(output.GetClusterStatsLogs()) > 0 {
+		return merr.WrapErrDataIntegrityMsg("StorageV3 Mix output must not carry V1 cluster stats logs")
+	}
+	if rows == 0 && !HasClusterOwnership(output) {
+		return nil
+	}
+	if !SameClusterGroup(exemplar, output) {
+		return merr.WrapErrDataIntegrityMsg("Mix output lost or changed its cluster ownership")
+	}
+	if HasClusterOwnership(output) && !isV3 {
+		if err := ValidateClusterStatsLogs(output.GetClusterFieldId(), output.GetClusterStatsLogs(), rows); err != nil {
+			return merr.WrapErrDataIntegrity(err, "invalid Mix output cluster stats logs")
+		}
+	}
+	return nil
+}
+
+func ValidateClusterStatsLogs(fieldID int64, logs []*datapb.FieldBinlog, expectedRows int64) error {
+	if fieldID <= 0 || expectedRows < 0 {
+		return merr.WrapErrServiceInternalMsg("invalid segment cluster stats log metadata")
+	}
+	if expectedRows == 0 {
+		if len(logs) != 0 {
+			return merr.WrapErrServiceInternalMsg("zero-row segment has cluster stats logs")
+		}
+		return nil
+	}
+	if len(logs) != 1 || logs[0].GetFieldID() != fieldID || len(logs[0].GetBinlogs()) == 0 {
+		return merr.WrapErrServiceInternalMsg("missing or mismatched cluster stats FieldBinlog")
+	}
+	seenIDs := make(map[int64]struct{}, len(logs[0].GetBinlogs()))
+	seenPaths := make(map[string]struct{}, len(logs[0].GetBinlogs()))
+	remaining := expectedRows
+	for _, b := range logs[0].GetBinlogs() {
+		n := b.GetEntriesNum()
+		if n <= 0 || n > remaining || (b.GetLogID() <= 0 && b.GetLogPath() == "") {
+			return merr.WrapErrServiceInternalMsg("invalid cluster stats binlog chunk")
+		}
+		if b.GetLogID() > 0 {
+			if _, dup := seenIDs[b.GetLogID()]; dup {
+				return merr.WrapErrServiceInternalMsg("duplicate cluster stats logID %d", b.GetLogID())
+			}
+			seenIDs[b.GetLogID()] = struct{}{}
+		}
+		if b.GetLogPath() != "" {
+			if _, dup := seenPaths[b.GetLogPath()]; dup {
+				return merr.WrapErrServiceInternalMsg("duplicate cluster stats log path %q", b.GetLogPath())
+			}
+			seenPaths[b.GetLogPath()] = struct{}{}
+		}
+		remaining -= n
+	}
+	if remaining != 0 {
+		return merr.WrapErrServiceInternalMsg("cluster stats binlogs do not cover %d segment rows", remaining)
+	}
+	return nil
+}
+
+func ValidateRowStatsChunks(paths []string, rows []int64, expectedRows int64) error {
+	if expectedRows < 0 || len(paths) != len(rows) {
+		return merr.WrapErrServiceInternalMsg("unaligned cluster row stats chunks")
+	}
+	seen := make(map[string]struct{}, len(paths))
+	remaining := expectedRows
+	for i, p := range paths {
+		n := rows[i]
+		if p == "" || n <= 0 || n > remaining {
+			return merr.WrapErrServiceInternalMsg("invalid cluster row stats chunk")
+		}
+		if _, dup := seen[p]; dup {
+			return merr.WrapErrServiceInternalMsg("duplicate cluster row stats chunk %q", p)
+		}
+		seen[p] = struct{}{}
+		remaining -= n
+	}
+	if remaining != 0 {
+		return merr.WrapErrServiceInternalMsg("cluster row stats chunks do not cover %d segment rows", remaining)
+	}
+	return nil
+}
+
+// ValidatePublicationArtifacts checks complete keys against the actual store's
+// root and durable attempt, allowing partial manifest updates to reuse
+// unchanged artifacts from prev.
+func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef, root string, planID, attempt int64) error {
+	if err := ValidateSnapshotBinding(snapshot, ref); err != nil {
+		return err
+	}
+	if _, _, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath()); !ok {
+		return merr.WrapErrDataIntegrityMsg("cluster snapshot outside its storage root")
+	}
+	reusedCentroids := prev != nil && snapshot.GetCentroidsFile() == prev.GetCentroidsFile() && snapshot.GetCentroidsFileSize() == prev.GetCentroidsFileSize()
+	if !reusedCentroids && !metautil.IsClusterAttemptObject(root, planID, attempt, snapshot.GetCentroidsFile()) {
+		return merr.WrapErrDataIntegrityMsg("centroid object outside its registered cluster attempt")
+	}
+	reusedHead := prev != nil && slices.Equal(snapshot.GetHeadIndexFiles(), prev.GetHeadIndexFiles())
+	if !reusedHead {
+		for _, key := range snapshot.GetHeadIndexFiles() {
+			if !metautil.IsClusterAttemptObject(root, planID, attempt, key) {
+				return merr.WrapErrDataIntegrityMsg("head object outside its registered cluster attempt")
+			}
+		}
+	}
+	reusedCount := prev != nil && snapshot.GetClusterCountFile() == prev.GetClusterCountFile()
+	if !reusedCount && !metautil.IsClusterAttemptObject(root, planID, attempt, snapshot.GetClusterCountFile()) {
+		return merr.WrapErrDataIntegrityMsg("cluster count object outside its registered cluster attempt")
+	}
+	if reusedCentroids || reusedHead || reusedCount {
+		if !slices.Equal(snapshot.GetClusterIds(), prev.GetClusterIds()) || !slices.Equal(snapshot.GetClusterGroupIds(), prev.GetClusterGroupIds()) {
+			return merr.WrapErrDataIntegrityMsg("partial cluster snapshot changed offset order while reusing positional artifacts")
+		}
+	}
+	if reusedHead {
+		if !reusedCentroids || snapshot.GetHeadIndexVersion() != prev.GetHeadIndexVersion() || !maps.Equal(snapshot.GetHeadIndexParams(), prev.GetHeadIndexParams()) {
+			return merr.WrapErrDataIntegrityMsg("reused cluster head index does not match centroids or head params")
+		}
+	}
+	if prev != nil {
+		wantCentroidsVersion := snapshot.GetVersion()
+		if reusedCentroids {
+			wantCentroidsVersion = EffectiveCentroidsVersion(prev)
+		}
+		if EffectiveCentroidsVersion(snapshot) != wantCentroidsVersion {
+			return merr.WrapErrDataIntegrityMsg("cluster snapshot centroids version %d does not match expected %d", EffectiveCentroidsVersion(snapshot), wantCentroidsVersion)
+		}
+	} else if EffectiveCentroidsVersion(snapshot) != snapshot.GetVersion() {
+		return merr.WrapErrDataIntegrityMsg("initial cluster snapshot centroids version %d does not match version %d", EffectiveCentroidsVersion(snapshot), snapshot.GetVersion())
+	}
+	return nil
+}

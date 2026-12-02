@@ -238,6 +238,10 @@ func (t *CreateCollectionTask) validateClusteringKey(ctx context.Context) error 
 				!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
 				return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(t.CollectionName)
 			}
+			if typeutil.IsVectorType(field.GetDataType()) && field.GetNullable() {
+				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
+					fmt.Sprintf("nullable vector field %s cannot be clustering key", field.Name))
+			}
 			if idx != -1 {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
 					fmt.Sprintf("there are more than one clustering key, field name = %s, %s", t.schema.Fields[idx].Name, field.Name))
@@ -925,6 +929,12 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 		return merr.WrapErrParameterInvalidMsg("not support to add partition key field, field name  = %s", newFieldSchema.GetName())
 	}
 	if newFieldSchema.GetIsClusteringKey() {
+		if typeutil.IsVectorType(newFieldSchema.GetDataType()) && !paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
+			return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(schema.GetName())
+		}
+		if typeutil.IsVectorType(newFieldSchema.GetDataType()) && newFieldSchema.GetNullable() {
+			return merr.WrapErrParameterInvalidMsg("nullable vector field %s cannot be clustering key", newFieldSchema.GetName())
+		}
 		if !typeutil.IsClusteringKeyType(newFieldSchema.GetDataType()) {
 			return merr.WrapErrParameterInvalidMsg(
 				fmt.Sprintf("clustering key field %s has unsupported data type %s",
