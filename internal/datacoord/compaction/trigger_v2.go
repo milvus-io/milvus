@@ -26,6 +26,7 @@ import (
 
 	"github.com/samber/lo"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -41,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
@@ -98,7 +100,7 @@ type CompactionTriggerManager struct {
 
 func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler, inspector CompactionInspector, mt *meta.Meta,
 	indexMeta *index.IndexMeta, compactionTaskMeta *ctask.CompactionTaskMeta, partitionStatsMeta *partitionstats.PartitionStatsMeta, compactionTargetMeta *targets.CompactionTargetMeta,
-	versionManager index.IndexEngineVersionManager,
+	versionManager index.IndexEngineVersionManager, npa ...policy.NPATracker,
 ) *CompactionTriggerManager {
 	m := &CompactionTriggerManager{
 		allocator:            alloc,
@@ -113,6 +115,11 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 
 	m.l0Policy = policy.NewL0CompactionPolicy(mt, alloc)
 	m.clusteringPolicy = policy.NewClusteringCompactionPolicy(mt, compactionTaskMeta, partitionStatsMeta, m.allocator, m.handler)
+	var npaTracker policy.NPATracker
+	if len(npa) > 0 {
+		npaTracker = npa[0]
+	}
+	m.clusteringPolicy.SetGlobalIndexCatalogs(indexMeta, npaTracker)
 	m.singlePolicy = policy.NewSingleCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
 
 	m.forceMergePolicy = policy.NewForceMergeCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
@@ -624,7 +631,28 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 
 	totalSize := policy.RowCappedSize(cv.GetTotalSize(), totalRows, expectedSegmentSize, maxRows)
 	preferSegmentSize := float64(expectedSegmentSize) * paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
-	planID, analyzeTaskID, preAllocatedSegmentIDs, err := allocClusteringCompactionPlanIDs(ctx, m.allocator, totalSize, preferSegmentSize)
+	globalPlan := cv.(*policy.ClusteringSegmentsView).GlobalPlan
+	var planID, analyzeTaskID int64
+	var preAllocatedSegmentIDs *datapb.IDRange
+	if globalPlan != nil {
+		// The legacy ID expansion factor defaults to 10,000. A global plan
+		// records every reserved output in a single catalog transaction.
+		// Bound this explicit reservation to the publication member limit.
+		limit := Params.DataCoordCfg.SegmentChangeGroupMaxMembers.GetAsInt64()
+		if limit <= 0 || limit > math.MaxInt32-2 || estimateResultSegmentCount(totalSize, preferSegmentSize) > limit {
+			log.Warn(ctx, "global cluster plan exceeds publication capacity", mlog.Int64("maxMembers", limit))
+			return
+		}
+		var start, end int64
+		start, end, err = m.allocator.AllocN(limit + 2)
+		if err == nil && (start <= 0 || end-start != limit+2) {
+			err = merr.WrapErrDataIntegrityMsg("invalid cluster publication allocation")
+		}
+		planID, analyzeTaskID = start+limit, start+limit+1
+		preAllocatedSegmentIDs = &datapb.IDRange{Begin: start, End: start + limit}
+	} else {
+		planID, analyzeTaskID, preAllocatedSegmentIDs, err = allocClusteringCompactionPlanIDs(ctx, m.allocator, totalSize, preferSegmentSize)
+	}
 	if err != nil {
 		log.Warn(ctx, "failed to pre-allocate result segment IDs", mlog.Err(err))
 		return
@@ -651,6 +679,15 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		LastStateStartTime:     now,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
 		MaxSize:                expectedSegmentSize,
+	}
+	if globalPlan != nil {
+		task.AnalyzeMode = globalPlan.Mode
+		if globalPlan.ExpectedSnapshot != nil {
+			task.ExpectedSnapshot = proto.Clone(globalPlan.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		}
+		task.ClusterAttempt = 1
+		task.NumClusters = globalPlan.NumClusters
+		task.ClusterMetricType = globalPlan.MetricType
 	}
 	if ctx.Err() != nil {
 		return

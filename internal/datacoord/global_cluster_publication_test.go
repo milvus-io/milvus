@@ -23,13 +23,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/gc"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -971,4 +976,199 @@ func TestGlobalClusterPublicationBadCandidateReleasesClaim(t *testing.T) {
 	(&segmentChangeInspector{mt: m, alloc: meta.NewMockAllocator(t)}).tryPublish(ctx, g)
 	require.Equal(t, model.SegmentChangeStateFailed, m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID).State)
 	require.False(t, m.ClusterOutputReserved(g.NewSegmentIDs[0]))
+}
+
+type versionAwareLowNPA struct {
+	tracker *compaction.ClusterNPATracker
+}
+
+func (v versionAwareLowNPA) SegmentNPA(ctx context.Context, seg *meta.SegmentInfo, ref *clusteringpb.ClusterSnapshotRef, md *clusteringpb.ClusterStatsSnapshot, sampleRatio float64) (float64, bool) {
+	if score, ok := v.tracker.SegmentNPA(ctx, seg, ref, md, sampleRatio); ok {
+		return score, true
+	}
+	return .1, true
+}
+
+func TestGlobalPureRepairSuppressionSurvivesRestart(t *testing.T) {
+	ctx := t.Context()
+	m, training := seedClusterPublication(t)
+	require.NoError(t, m.PublishGroup(ctx, training, meta.NewMockAllocator(t)))
+	current := training.Cluster.PublishedSnapshot
+	// Simulate an older L2 segment assigned under snapshot version 1 (< current.Version=3).
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, func(pack *meta.UpdateSegmentPack) bool {
+		pack.Get(1001).ClusterSnapshotVersion = 1
+		return true
+	}))
+
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.ClusteringCompactionEnable, "true")
+	setSegmentChangeTestParam(t, &Params.CommonCfg.EnableVectorClusteringKey, "true")
+	coll := m.GetCollection(10)
+	coll.Schema = proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
+	coll.Schema.Fields[1].IsClusteringKey = true
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, int64(10)).Return(coll, nil)
+	alloc := meta.NewMockAllocator(t)
+
+	pol := policy.NewClusteringCompactionPolicy(m, ctask.NewTestCompactionTaskMeta(t), nil, alloc, handler)
+	idx, err := index.NewIndexMeta(ctx, m.Catalog, nil)
+	require.NoError(t, err)
+	npa := versionAwareLowNPA{tracker: compaction.NewClusterNPATracker(nil, m, nil, nil)}
+	pol.SetGlobalIndexCatalogs(idx, npa)
+	t.Run("an admitted producer suppresses planning before publication", func(t *testing.T) {
+		p := &datapb.CompactionTask{PlanID: 919, PartitionID: 100, Channel: "ch", Type: datapb.CompactionType_ClusteringCompaction, AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly}
+		require.True(t, pol.CompactionTaskMeta.AdmitClusterProducer(p, false))
+		defer pol.CompactionTaskMeta.ReleaseClusterProducer(p)
+		plans, _, err := pol.TriggerOneCollection(ctx, 10, true)
+		require.NoError(t, err)
+		require.Empty(t, plans)
+	})
+	plans, _, err := pol.TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+
+	candidate := proto.Clone(current).(*clusteringpb.ClusterSnapshotRef)
+	candidate.Version = 4
+	candidate.Path = metautil.BuildClusterStatsSnapshotPath(m.ChunkManager.RootPath(), 10, 100, "ch", 2, 4)
+	g := &model.SegmentChangeGroup{
+		GroupID: 920, SourceJobID: 921, CollectionID: 10, PartitionID: 100, VChannel: "ch",
+		Source: model.SegmentChangeSourceClustering, SupersededSegmentIDs: []int64{1001}, NewSegmentIDs: []int64{1200},
+		Cluster: &model.ClusterChangeState{
+			Attempt:           1,
+			ExpectedSnapshot:  current,
+			CandidateSnapshot: candidate,
+			PublishedSnapshot: candidate,
+			AwaitingOutputs:   true,
+		},
+	}
+	g.Cluster.InputDigest, err = m.FreezeClusterInputs(ctx, g)
+	require.NoError(t, err)
+	g, _, err = m.StageAdmittedChange(ctx, g, true)
+	require.NoError(t, err)
+	// Pure repair assigns segment 1200 against current (ClusterSnapshotVersion = 3).
+	private := clusterTestOutput(t, m, 1001, 1200, 5)
+	g, err = m.MaterializeClusterAttempt(ctx, g, []*meta.SegmentInfo{private})
+	require.NoError(t, err)
+	g, err = m.FinalizeClusterAttempt(ctx, g, current)
+	require.NoError(t, err)
+	g.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+	require.NoError(t, m.PublishGroup(ctx, g, meta.NewMockAllocator(t)))
+
+	collector := &gc.GarbageCollector{Meta: m, Option: gc.GcOption{Cli: m.ChunkManager}}
+	collector.RecycleClusterAttempts(ctx, nil)
+	require.Nil(t, m.GetSegmentChangeGroup(ctx, 10, g.GroupID), "pure repair needs no persistent suppression receipt once ClusterSnapshotVersion is stamped")
+	plans, _, err = pol.TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	loaded := reloadSegmentChangeMeta(t, m)
+	loaded.AddCollection(coll)
+	loaded.DataViewManager, loaded.ChunkManager = m.DataViewManager, m.ChunkManager
+	polLoaded := policy.NewClusteringCompactionPolicy(loaded, ctask.NewTestCompactionTaskMeta(t), nil, alloc, handler)
+	polLoaded.SetGlobalIndexCatalogs(idx, versionAwareLowNPA{tracker: compaction.NewClusterNPATracker(nil, loaded, nil, nil)})
+	plans, _, err = polLoaded.TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, plans, "repaired ClusterSnapshotVersion suppresses re-repair across coordinator restart")
+
+	// A stale segment (ClusterSnapshotVersion=1) joining the group lowers weighted NPA and re-enables repair.
+	extra := clusterTestOutput(t, loaded, 1200, 1250, 20)
+	extra.IsInvisible = false
+	extra.ClusterSnapshotVersion = 1
+	require.NoError(t, loaded.AddSegment(ctx, extra))
+	_, err = loaded.DataViewManager.RecomputeNow(ctx, 10, loaded.LoadableProjection)
+	require.NoError(t, err)
+	plans, _, err = polLoaded.TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+}
+
+func TestLazyClusterCountCalibrationAndSharedGC(t *testing.T) {
+	ctx := t.Context()
+	m, training := seedClusterPublication(t)
+	require.NoError(t, m.PublishGroup(ctx, training, meta.NewMockAllocator(t)))
+	initialRef := training.Cluster.PublishedSnapshot
+	initialPrefix := metautil.ClusterAttemptPrefix(m.ChunkManager.RootPath(), training.SourceJobID, training.Cluster.Attempt)
+
+	// Grow segment 1001 from 5 rows to 10 rows (100% > 25% divergence from cluster_counts=[5])
+	// and write real MCLV RowStats so lazy calibration can scan group 1's RowStats.
+	statsPath := metautil.BuildClusterStatsLogPath(m.ChunkManager.RootPath(), 10, 100, 1001, 2, 45)
+	ids := make([]int64, 10)
+	for i := range ids {
+		ids[i] = 1
+	}
+	rowStats, err := (&clusterutil.VectorRowStats{ClusterIDs: ids, Distances: make([]float32, 10)}).MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, m.ChunkManager.Write(ctx, statsPath, rowStats))
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, func(pack *meta.UpdateSegmentPack) bool {
+		seg := pack.Get(1001)
+		seg.NumOfRows = 10
+		seg.ClusterStatsLogs[0].Binlogs[0].EntriesNum = 10
+		seg.ClusterStatsLogs[0].Binlogs[0].LogPath = statsPath
+		return true
+	}))
+
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.ClusteringCompactionEnable, "true")
+	setSegmentChangeTestParam(t, &Params.CommonCfg.EnableVectorClusteringKey, "true")
+	coll := m.GetCollection(10)
+	coll.Schema = proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
+	coll.Schema.Fields[1].IsClusteringKey = true
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, int64(10)).Return(coll, nil)
+	alloc := meta.NewMockAllocator(t)
+
+	pol := policy.NewClusteringCompactionPolicy(m, ctask.NewTestCompactionTaskMeta(t), nil, alloc, handler)
+	idx, err := index.NewIndexMeta(ctx, m.Catalog, nil)
+	require.NoError(t, err)
+	tracker := compaction.NewClusterNPATracker(nil, m, nil, nil)
+	pol.SetGlobalIndexCatalogs(idx, tracker)
+
+	// Automatic idle sweep calibrates cluster_count_file via a partial manifest update.
+	plans, _, err := pol.TriggerOneCollection(ctx, 10, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	pin, err := m.DataViewManager.Latest(ctx, 10)
+	require.NoError(t, err)
+	part := dataview.ClusterPartition(pin.DataView(), initialRef.Scope)
+	calibratedRef := part.GetClusterStats()[0]
+	pin.Deref()
+	require.Greater(t, calibratedRef.GetVersion(), initialRef.GetVersion())
+
+	raw, err := m.ChunkManager.Read(ctx, calibratedRef.GetPath())
+	require.NoError(t, err)
+	snap, err := clusterutil.UnmarshalSnapshot(raw)
+	require.NoError(t, err)
+	md := snap.Metadata()
+	require.Equal(t, initialPrefix+"centroids", md.GetCentroidsFile(), "partial calibration reuses centroids")
+	require.Equal(t, []string{initialPrefix + "head"}, md.GetHeadIndexFiles(), "partial calibration reuses head index")
+	require.NotEqual(t, initialPrefix+"cluster_counts", md.GetClusterCountFile())
+	countRaw, err := m.ChunkManager.Read(ctx, md.GetClusterCountFile())
+	require.NoError(t, err)
+	counts, err := clusterutil.UnmarshalClusterCounts(countRaw, 1)
+	require.NoError(t, err)
+	require.Equal(t, []int64{10}, counts)
+
+	// Segment 1001 was assigned against initialRef's centroids, so NPA stays 1.0 despite calibratedRef.Version > 3.
+	score, ok := tracker.SegmentNPA(ctx, m.GetSegment(ctx, 1001), calibratedRef, md, 0.1)
+	require.True(t, ok)
+	require.Equal(t, 1.0, score)
+
+	// GC retires initialRef's descriptor and unshared cluster_counts while protecting shared centroids & head!
+	require.NoError(t, m.DataViewManager.GarbageCollect(ctx, 10, 1))
+	collector := &gc.GarbageCollector{Meta: m, Option: gc.GcOption{Cli: m.ChunkManager}}
+	collector.RecycleClusterAttempts(ctx, nil)
+	exists, err := m.ChunkManager.Exist(ctx, initialRef.GetPath())
+	require.NoError(t, err)
+	require.False(t, exists, "retired snapshot descriptor is deleted")
+	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"cluster_counts")
+	require.NoError(t, err)
+	require.False(t, exists, "superseded count file is deleted")
+	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"centroids")
+	require.NoError(t, err)
+	require.True(t, exists, "shared centroids file remains protected")
+	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"head")
+	require.NoError(t, err)
+	require.True(t, exists, "shared head index file remains protected")
 }
