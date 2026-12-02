@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // CollectionDataView is the native (non-proto) DataView of one collection.
@@ -37,6 +39,7 @@ type ShardDataView struct {
 // segments are embedded (not IDs plus an external lookup), so traversal
 // paths read the published LogicalSize directly.
 type PartitionDataView struct {
+	ClusterRefs           []*clusteringpb.ClusterSnapshotRef
 	PartitionStatsVersion int64
 	PartitionID           int64
 	Segments              []*SegmentDataView
@@ -47,6 +50,7 @@ type PartitionDataView struct {
 // SegmentDataView carries physical rows and the scheduling size frozen by the
 // DataView manager. Neither statistic enters the viewpb wire format.
 type SegmentDataView struct {
+	ClusterBinding              *viewpb.ClusterSegmentBinding
 	SegmentID                   int64
 	ManifestVersion             int64
 	TransformStartAfterTimetick uint64

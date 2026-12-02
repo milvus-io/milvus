@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // This file implements the segment change groupInspector: the periodic driver
@@ -131,12 +132,18 @@ func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
 // schema-behind, the C23 fail-fast must still fire this round instead of
 // waiting out the batch until the first member converges (design C23).
 func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.SegmentChangeGroup) {
+	if g.HasCluster() && g.Cluster.CandidateSnapshot != nil && !g.Cluster.Finalized {
+		if !i.mt.ClusterScopeLive(g.Cluster.CandidateSnapshot.GetScope()) {
+			i.abortGroup(ctx, g, "cluster scope dropped before finalization")
+		}
+		return
+	}
 	coll := i.mt.GetCollection(g.CollectionID)
 	if coll == nil || coll.Schema == nil {
 		i.failGroup(ctx, g, "collection dropped or schema-less while staged")
 		return
 	}
-	readiness := i.mt.PrepareReadiness(coll)
+	readiness := i.mt.PrepareGroupReadiness(coll, g)
 	if readiness == nil {
 		i.failGroup(ctx, g, "cannot prepare readiness for collection")
 		return
@@ -218,7 +225,7 @@ func (i *segmentChangeInspector) tryPublish(ctx context.Context, g *model.Segmen
 		i.abortGroup(ctx, g, "collection data views dropped at publish")
 		return
 	}
-	if i.groupUnconvergeable(ctx, g) {
+	if (g.HasCluster() && errors.Is(err, merr.ErrDataIntegrity)) || i.groupUnconvergeable(ctx, g) {
 		i.failGroup(ctx, g, fmt.Sprintf("publish failed: %v", err))
 		return
 	}
@@ -244,7 +251,7 @@ func (i *segmentChangeInspector) groupNoLongerReady(ctx context.Context, g *mode
 	if coll == nil || coll.Schema == nil {
 		return true
 	}
-	readiness := i.mt.PrepareReadiness(coll)
+	readiness := i.mt.PrepareGroupReadiness(coll, g)
 	if readiness == nil {
 		return true
 	}

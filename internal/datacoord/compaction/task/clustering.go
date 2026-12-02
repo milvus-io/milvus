@@ -779,8 +779,11 @@ func (t *ClusteringCompactionTask) resetSegmentCompacting() {
 func (t *ClusteringCompactionTask) doClean() error {
 	{
 		m := t.meta
-		g := m.GetProducerChangeGroup(model.SegmentChangeSourceClustering, t.GetTaskProto().GetPlanID(), t.GetTaskProto().GetChannel())
 		tp := t.GetTaskProto()
+		g := m.GetProducerChangeGroup(model.SegmentChangeSourceClustering, tp.GetPlanID(), tp.GetChannel())
+		if isGlobalClusterTask(tp) && g != nil && (!g.HasCluster() || g.Cluster.Attempt != tp.GetClusterAttempt() || !proto.Equal(g.Cluster.ExpectedSnapshot, tp.GetExpectedSnapshot())) {
+			return nil
+		}
 		if isGlobalClusterTask(tp) && tp.GetAnalyzeTaskID() > 0 {
 			if err := t.analyzeMeta.AbortClusterTask(m.CompactionContext(), tp.GetAnalyzeTaskID(), tp.GetAnalyzeMode(), globalTaskScope(tp), t.analyzeScheduler.AbortAndRemoveTask); err != nil {
 				return err

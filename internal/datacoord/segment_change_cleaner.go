@@ -92,7 +92,7 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 	for len(leaves) > 0 {
 		g := leaves[len(leaves)-1]
 		leaves = leaves[:len(leaves)-1]
-		if !g.IsTerminal() || !c.producerFinished(ctx, g, compactionTasks) || !c.segmentsRetired(ctx, g) {
+		if g.HasCluster() || !g.IsTerminal() || !c.producerFinished(ctx, g, compactionTasks) || !c.segmentsRetired(ctx, g) {
 			continue
 		}
 		if err := c.mt.DeleteSegmentChangeGroup(ctx, g.CollectionID, g.GroupID); err != nil {

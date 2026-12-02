@@ -20,9 +20,12 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -54,10 +57,65 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 	return channels
 }
 
+// ClusterCompactionOwner holds the scheduler exclusion while its publication
+// is waiting for materialization, a private Sort, indexing, or commit.
+type ClusterCompactionOwner struct {
+	PlanID, PartitionID int64
+	Channel             string
+}
+
+func (m *Meta) ActiveClusterCompactionOwners() []ClusterCompactionOwner {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	var owners []ClusterCompactionOwner
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() {
+			owners = append(owners, ClusterCompactionOwner{PlanID: g.SourceJobID, PartitionID: g.PartitionID, Channel: g.VChannel})
+		}
+	}
+	return owners
+}
+
+func clusterSortMatches(g *model.SegmentChangeGroup, t *datapb.CompactionTask, job model.SegmentChangeSortJob) bool {
+	return g != nil && g.HasCluster() && g.Cluster.CandidateSnapshot != nil && t.GetType() == datapb.CompactionType_SortCompaction && g.CollectionID == t.GetCollectionID() &&
+		g.PartitionID == t.GetPartitionID() && g.VChannel == t.GetChannel() && len(t.GetInputSegments()) == 1 && t.GetInputSegments()[0] == job.InputSegmentID &&
+		t.GetPreAllocatedSegmentIDs().GetBegin() == job.OutputSegmentID && job.OutputSegmentID > 0 && job.OutputSegmentID < t.GetPreAllocatedSegmentIDs().GetEnd() &&
+		t.GetClusterOwnerPlanId() == g.SourceJobID && t.GetClusterAttempt() == g.Cluster.Attempt
+}
+
+// PendingClusterSort verifies the precise reservation, including the generation
+// and destination. A task that merely names the owner cannot bypass its lock.
+func PendingClusterSort(g *model.SegmentChangeGroup, t *datapb.CompactionTask) bool {
+	if g == nil || !g.HasCluster() || g.State != model.SegmentChangeStateStaged || g.Cluster.AwaitingOutputs || g.Cluster.Finalized {
+		return false
+	}
+	job, ok := g.Cluster.PendingSorts[t.GetPlanID()]
+	return ok && clusterSortMatches(g, t, job)
+}
+
 // Compaction plan IDs come from the global allocator, so reusing the plan ID
 // as group ID gives retries a durable identity, including empty-output tasks.
 // Inspect this identity before consulting the opt-in flag or parent health.
 func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
+	if task.GetType() == datapb.CompactionType_ClusteringCompaction && task.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
+		g := m.producerChangeGroupLocked(model.SegmentChangeSourceClustering, task.GetPlanID(), task.GetChannel())
+		if g != nil {
+			expectedScope := &clusteringpb.ClusterScope{
+				CollectionId: task.GetCollectionID(),
+				PartitionId:  task.GetPartitionID(),
+				Channel:      task.GetChannel(),
+				FieldId:      task.GetClusteringKeyField().GetFieldID(),
+			}
+			if !g.HasCluster() || g.CollectionID != task.GetCollectionID() || g.PartitionID != task.GetPartitionID() ||
+				g.Cluster.Attempt != task.GetClusterAttempt() ||
+				!proto.Equal(g.Cluster.ExpectedSnapshot, task.GetExpectedSnapshot()) ||
+				!proto.Equal(g.Cluster.CandidateSnapshot.GetScope(), expectedScope) ||
+				(!g.ClusterDropped() && !segmentIDSetEqual(g.SupersededSegmentIDs, task.GetInputSegments())) {
+				return nil, merr.WrapErrDataIntegrityMsg("cluster plan %d conflicts with its durable group", task.GetPlanID())
+			}
+		}
+		return g, nil
+	}
 	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction && task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
 		return nil, nil
 	}
@@ -66,7 +124,7 @@ func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.
 		if task.GetType() == datapb.CompactionType_SortCompaction {
 			for _, candidate := range m.segmentChangeGroups {
 				if job, ok := candidate.SortJobs[task.GetPlanID()]; ok {
-					if candidate.CollectionID != task.GetCollectionID() || !segmentIDSetEqual(task.GetInputSegments(), []int64{job.InputSegmentID}) {
+					if (candidate.HasCluster() && candidate.Cluster.CandidateSnapshot != nil && !clusterSortMatches(candidate, task, job)) || candidate.CollectionID != task.GetCollectionID() || !segmentIDSetEqual(task.GetInputSegments(), []int64{job.InputSegmentID}) {
 						return nil, merr.WrapErrDataIntegrityMsg("sort plan %d conflicts with its group lineage", task.GetPlanID())
 					}
 					return candidate, nil
@@ -115,8 +173,18 @@ func (m *Meta) stagedCompactionResultLocked(task *datapb.CompactionTask, result 
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
 	g, err := m.compactionChangeGroupLocked(task)
-	if err != nil || g == nil {
+	if err != nil {
 		return nil, false, err
+	}
+	if g == nil {
+		if task.GetType() == datapb.CompactionType_SortCompaction && task.GetClusterOwnerPlanId() > 0 {
+			inputs := task.GetInputSegments()
+			if len(inputs) != 1 || !PendingClusterSort(m.segmentChangeGroups[m.stagedSegmentToGroup[inputs[0]]], task) ||
+				len(result.GetSegments()) != 1 || result.GetSegments()[0].GetSegmentID() != task.GetPreAllocatedSegmentIDs().GetBegin() {
+				return nil, true, merr.WrapErrDataIntegrityMsg("private Sort %d result conflicts with its reservation", task.GetPlanID())
+			}
+		}
+		return nil, false, nil
 	}
 	ids := make([]int64, 0, len(result.GetSegments()))
 	for _, output := range result.GetSegments() {
@@ -196,8 +264,16 @@ func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.Co
 func (m *Meta) canSortGroupMemberLocked(id int64) bool {
 	g := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
 	seg := m.Segments.GetSegment(id)
-	return g != nil && g.State == model.SegmentChangeStateStaged && seg != nil && IsFlushState(seg.GetState()) &&
+	clusterBusy := g != nil && g.HasCluster() && (g.Cluster.AwaitingOutputs || g.Cluster.Finalized)
+	return g != nil && g.RequiresSort(true) && !clusterBusy && g.State == model.SegmentChangeStateStaged && seg != nil && IsFlushState(seg.GetState()) &&
 		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !seg.GetIsSortedByNamespace() && !isEmptySegmentChangeOutput(seg)
+}
+
+// SegmentRequiresSort reads the admission policy for a staged cluster member.
+func (m *Meta) SegmentRequiresSort(id int64, defaultEnabled bool) bool {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	return m.segmentChangeGroups[m.stagedSegmentToGroup[id]].RequiresSort(defaultEnabled)
 }
 
 func (m *Meta) GroupSortCandidates(collectionID int64) map[int64]bool {
@@ -217,30 +293,120 @@ func (m *Meta) ReserveGroupSort(task *datapb.CompactionTask) bool {
 		return false
 	}
 	id := task.GetInputSegments()[0]
-	defer m.LockSegments(id)()
-	m.groupMu.RLock()
-	defer m.groupMu.RUnlock()
+	dest := task.GetPreAllocatedSegmentIDs().GetBegin()
+	defer m.LockSegments(id, dest)()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	seg := m.Segments.GetSegment(id)
 	if !m.canSortGroupMemberLocked(id) || seg.IsCompacting || seg.GetCollectionID() != task.GetCollectionID() {
+		return false
+	}
+	g := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
+	if g.HasCluster() && g.Cluster.CandidateSnapshot != nil {
+		if task.GetPartitionID() != g.PartitionID || task.GetChannel() != g.VChannel ||
+			(task.GetClusterOwnerPlanId() != 0 && (task.GetClusterOwnerPlanId() != g.SourceJobID || task.GetClusterAttempt() != g.Cluster.Attempt)) {
+			return false
+		}
+		job := model.SegmentChangeSortJob{InputSegmentID: id, OutputSegmentID: dest}
+		if old, ok := g.Cluster.PendingSorts[task.GetPlanID()]; ok {
+			if old != job {
+				return false
+			}
+		} else {
+			// A persisted child must replay its own pending reservation. Only
+			// fresh work may register a new destination and fence a released job.
+			if task.GetClusterOwnerPlanId() != 0 || task.GetClusterAttempt() != 0 || task.GetPlanID() <= 0 || dest <= 0 || dest >= task.GetPreAllocatedSegmentIDs().GetEnd() ||
+				m.Segments.GetSegment(dest) != nil || m.stagedSegmentToGroup[dest] != 0 || m.supersededSegmentToGroup[dest] != 0 ||
+				m.checkClusterOutputIDsLocked([]int64{dest}) != nil {
+				return false
+			}
+			next := g.Clone()
+			if next.Cluster.PendingSorts == nil {
+				next.Cluster.PendingSorts = make(map[int64]model.SegmentChangeSortJob)
+			}
+			// A released Sort may be retried with a new plan and destination.
+			// Keep the abandoned destination fenced against late uploads.
+			for plan, abandoned := range next.Cluster.PendingSorts {
+				if abandoned.InputSegmentID == id {
+					next.Cluster.UnusedOutputIDs = append(next.Cluster.UnusedOutputIDs, abandoned.OutputSegmentID)
+					delete(next.Cluster.PendingSorts, plan)
+				}
+			}
+			next.Cluster.PendingSorts[task.GetPlanID()] = job
+			if err := m.updateSegmentsInfoAndChangeGroupsMaterializedLocked(m.Ctx, nil, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(next)}, next); err != nil {
+				return false
+			}
+		}
+		task.ClusterOwnerPlanId = g.SourceJobID
+		task.ClusterAttempt = g.Cluster.Attempt
+	} else if task.GetClusterOwnerPlanId() != 0 || task.GetClusterAttempt() != 0 {
 		return false
 	}
 	m.Segments.SetIsCompacting(id, true)
 	return true
 }
 
-func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *SegmentInfo) (bool, error) {
+// ReleaseClusterSortClaim cannot clear a replacement child's in-memory claim
+// when the old Sort finishes cleanup after a retry or coordinator restart.
+func (m *Meta) ReleaseClusterSortClaim(t *datapb.CompactionTask) error {
+	if len(t.GetInputSegments()) != 1 {
+		return nil
+	}
+	id := t.GetInputSegments()[0]
+	defer m.LockSegments(id, t.GetPreAllocatedSegmentIDs().GetBegin())()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
+	current := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
+	if !PendingClusterSort(current, t) {
+		return nil
+	}
+	next := current.Clone()
+	job := next.Cluster.PendingSorts[t.GetPlanID()]
+	delete(next.Cluster.PendingSorts, t.GetPlanID())
+	next.Cluster.UnusedOutputIDs = append(next.Cluster.UnusedOutputIDs, job.OutputSegmentID)
+	if err := m.updateSegmentsInfoAndChangeGroupsMaterializedLocked(m.Ctx, nil, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(next)}, next); err != nil {
+		return err
+	}
+	m.Segments.SetIsCompacting(id, false)
+	return nil
+}
+
+func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *SegmentInfo, result *datapb.CompactionSegment) (bool, error) {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	id := task.GetInputSegments()[0]
 	current := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
 	if current == nil {
+		if task.GetClusterOwnerPlanId() > 0 {
+			return true, merr.WrapErrDataIntegrityMsg("private Sort %d no longer owns group member %d", task.GetPlanID(), id)
+		}
+		if input := m.Segments.GetSegment(id); input != nil && input.GetIsInvisible() {
+			if err := m.checkClusterOutputIDsLocked([]int64{output.GetID()}); err != nil {
+				return true, err
+			}
+		}
 		return false, nil
 	}
 	if !m.canSortGroupMemberLocked(id) || task.GetCollectionID() != current.CollectionID || output.GetCollectionID() != current.CollectionID ||
 		m.Segments.GetSegment(output.GetID()) != nil || m.stagedSegmentToGroup[output.GetID()] != 0 || m.supersededSegmentToGroup[output.GetID()] != 0 {
 		return true, merr.WrapErrDataIntegrityMsg("sort plan %d cannot replace group member %d", task.GetPlanID(), id)
 	}
+	if current.HasCluster() && current.Cluster.CandidateSnapshot != nil {
+		if !PendingClusterSort(current, task) || task.GetPreAllocatedSegmentIDs().GetBegin() != output.GetID() {
+			return true, merr.WrapErrDataIntegrityMsg("cluster Sort %d did not reserve output %d", task.GetPlanID(), output.GetID())
+		}
+		if !isEmptySegmentChangeOutput(output) && !output.GetIsSorted() && !output.GetIsSortedByNamespace() {
+			return true, merr.WrapErrDataIntegrityMsg("private Sort %d returned an unsorted segment", task.GetPlanID())
+		}
+		output.ClusterGroupId = result.GetClusterGroupId()
+		output.ClusterFieldId = result.GetClusterFieldId()
+		output.ClusterStatsLogs = compactResultClusterStatsLogs(result)
+		output.ClusterSnapshotVersion = result.GetClusterSnapshotVersion()
+	}
 	next := current.Clone()
+	if next.HasCluster() {
+		delete(next.Cluster.PendingSorts, task.GetPlanID())
+	}
 	if next.InitialSegmentIDs == nil {
 		next.InitialSegmentIDs = append([]int64(nil), current.NewSegmentIDs...)
 	}

@@ -21,6 +21,8 @@ import (
 	"sort"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -60,12 +62,18 @@ func (m *Meta) ProducerChangeGroup(source model.SegmentChangeSource, jobID int64
 }
 
 func (m *Meta) producerChangeGroupLocked(source model.SegmentChangeSource, jobID int64, channel string) *model.SegmentChangeGroup {
+	var latest *model.SegmentChangeGroup
 	for _, g := range m.segmentChangeGroups {
 		if g.Source == source && g.SourceJobID == jobID && g.VChannel == channel {
-			return g
+			if !g.HasCluster() || g.State == model.SegmentChangeStateCommitted {
+				return g
+			}
+			if latest == nil || g.Cluster.Attempt > latest.Cluster.Attempt {
+				latest = g
+			}
 		}
 	}
-	return nil
+	return latest
 }
 
 func (m *Meta) ProducerChangeGroups(source model.SegmentChangeSource, jobID int64, channel string) []*model.SegmentChangeGroup {
@@ -90,7 +98,7 @@ func (m *Meta) StageExistingChange(ctx context.Context, g *model.SegmentChangeGr
 func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGroup, admitted bool, operators ...UpdateOperator) (*model.SegmentChangeGroup, bool, error) {
 	current := m.GetSegmentChangeGroup(ctx, 0, g.GroupID)
 	if current != nil {
-		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel {
+		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel || !matchesProducerClusterReservation(current, g) {
 			return nil, true, merr.WrapErrDataIntegrityMsg("producer %d conflicts with its registered group", g.SourceJobID)
 		}
 		return current.Clone(), true, nil
@@ -99,11 +107,18 @@ func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGr
 		return nil, false, nil
 	}
 	g = g.Clone()
+	if g.HasCluster() && g.Cluster.CandidateSnapshot != nil {
+		g.Cluster.SortRequired = proto.Bool(EnableSortCompaction())
+	}
 	g.State = model.SegmentChangeStateStaged
 	g.CreateTS = time.Now().Unix()
 	g.InitialSegmentIDs = append([]int64(nil), g.NewSegmentIDs...)
-	for _, id := range g.NewSegmentIDs {
-		operators = append(operators, SetSegmentIsInvisible(id, true), UpdateIsImporting(id, false))
+	// A cluster reservation precedes its segment rows. Materialization writes
+	// the invisible rows later. segmentChangeReferences still locks every ID.
+	if !g.HasCluster() || !g.Cluster.AwaitingOutputs {
+		for _, id := range g.NewSegmentIDs {
+			operators = append(operators, SetSegmentIsInvisible(id, true), UpdateIsImporting(id, false))
+		}
 	}
 	actions := []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(g)}
 	locks, pack, err := m.runOperators(append([]UpdateOperator{m.segmentChangeReferences(ctx, actions)}, operators...))
@@ -116,7 +131,7 @@ func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGr
 	// Another registration may have won while operators waited for a writer
 	// lock. Recover its identity without overwriting its already-staged output.
 	if current := m.segmentChangeGroups[g.GroupID]; current != nil {
-		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel {
+		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel || !matchesProducerClusterReservation(current, g) {
 			return nil, true, merr.WrapErrDataIntegrityMsg("producer %d conflicts with its registered group", g.SourceJobID)
 		}
 		return current.Clone(), true, nil

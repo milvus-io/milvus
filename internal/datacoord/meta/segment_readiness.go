@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -224,4 +225,14 @@ func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo) bool {
 // rather than wait; this predicate only reports the miss.
 func (r *segmentReadiness) SchemaReady(segment *SegmentInfo) bool {
 	return segment.GetSchemaVersion() >= r.SchemaVersion
+}
+
+// PrepareGroupReadiness checks the same Sort contract at both the STAGED and
+// READY checkpoints, including after a coordinator restart.
+func (m *Meta) PrepareGroupReadiness(collection *CollectionInfo, group *model.SegmentChangeGroup) *segmentReadiness {
+	r := m.PrepareReadiness(collection)
+	if r != nil {
+		r.RequireSorted = !collection.IsExternal() && group.RequiresSort(r.RequireSorted)
+	}
+	return r
 }
