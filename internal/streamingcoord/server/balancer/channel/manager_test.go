@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -64,9 +65,9 @@ func TestChannelManager(t *testing.T) {
 
 	ctx := context.Background()
 	// Test recover failure.
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{
 		Version: 1,
 	}, nil)
@@ -393,9 +394,9 @@ func TestAllocVirtualChannels(t *testing.T) {
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 	// Test recover failure.
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil).Maybe()
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil).Maybe()
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Return(nil).Maybe()
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil).Maybe()
@@ -437,9 +438,9 @@ func TestStreamingEnableChecker(t *testing.T) {
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 	// Test recover failure.
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
@@ -476,9 +477,9 @@ func TestMarkStreamingHasEnabledWaitsForListenersBeforePublishing(t *testing.T) 
 	s := sessionutil.NewMockSession(t)
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
@@ -538,9 +539,9 @@ func TestMarkStreamingHasEnabledWakesParkedWaiters(t *testing.T) {
 	s := sessionutil.NewMockSession(t)
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().SaveVersion(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
@@ -595,9 +596,9 @@ func TestChannelManagerWatch(t *testing.T) {
 	s := sessionutil.NewMockSession(t)
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{
 		Version: 1,
 	}, nil)
@@ -642,9 +643,9 @@ func TestChannelManager_AddPChannels(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{
 		Version: 1,
 	}, nil)
@@ -689,9 +690,9 @@ func TestChannelManager_AddPChannelsBeforeFirstWriter(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "test-channel",
-	}, nil)
+	}, nil).Build().UnPatch()
 	// streamingVersion is nil => streaming never enabled
 	catalog.EXPECT().GetVersion(mock.Anything).Return(nil, nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
@@ -719,9 +720,9 @@ func TestAddPChannels_UnavailableInReplication(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{
 		Pchannel: "ch1",
-	}, nil)
+	}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	replicateCfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
@@ -759,7 +760,7 @@ func TestRecovery_NoReplicateConfig_AllAvailable(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
 
@@ -779,7 +780,7 @@ func TestAllocVirtualChannels_SkipsUnavailableChannels(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	replicateCfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
@@ -820,7 +821,7 @@ func TestGetClusterChannels_ExcludesUnavailable(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	replicateCfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
@@ -859,7 +860,7 @@ func TestUpdateReplicateConfiguration_FlipsAvailability(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
 
 	ctx := context.Background()
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "ch1"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	// Initial config: only ch1, ch2 in current cluster
 	replicateCfg := &commonpb.ReplicateConfiguration{
@@ -970,7 +971,7 @@ func TestChannelAssignmentDoesNotWaitForPChannelStats(t *testing.T) {
 	s.EXPECT().GetRegisteredRevision().Return(int64(1))
 	catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
 	resource.InitForTest(resource.OptStreamingCatalog(catalog), resource.OptSession(s))
-	catalog.EXPECT().GetCChannel(mock.Anything).Return(&streamingpb.CChannelMeta{Pchannel: "test-channel"}, nil)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "test-channel"}, nil).Build().UnPatch()
 	catalog.EXPECT().GetVersion(mock.Anything).Return(&streamingpb.StreamingVersion{Version: 1}, nil)
 	catalog.EXPECT().GetReplicateConfiguration(mock.Anything).Return(nil, nil)
 	m, err := RecoverChannelManager(context.Background(), "test-channel")

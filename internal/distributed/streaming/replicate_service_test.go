@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -20,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/mock_handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -1252,13 +1254,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		as.EXPECT().GetReplicateConfiguration(mock.Anything).Return(replicateutil.MustNewConfigHelper(
 			"by-dev", replicateConfig,
 		), nil)
-		as.EXPECT().GetLatestAssignments(mock.Anything).Return(&types.VersionedStreamingNodeAssignments{
-			CChannel: &streamingpb.CChannelAssignment{
-				Meta: &streamingpb.CChannelMeta{
-					Pchannel: "by-dev-rootcoord-dml_0",
-				},
-			},
-		}, nil)
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
 
 		rs := newReplicateService(t, c, h)
 
@@ -1281,13 +1277,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 			"by-dev", replicateConfig,
 		), nil)
 		// Return a different pchannel than expected
-		as.EXPECT().GetLatestAssignments(mock.Anything).Return(&types.VersionedStreamingNodeAssignments{
-			CChannel: &streamingpb.CChannelAssignment{
-				Meta: &streamingpb.CChannelMeta{
-					Pchannel: "by-dev-rootcoord-dml_99",
-				},
-			},
-		}, nil)
+		defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_99_vcchan", nil).Build().UnPatch()
 
 		rs := newReplicateService(t, c, h)
 
@@ -1297,7 +1287,7 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid control channel")
 	})
 
-	t.Run("control_channel_get_assignments_error", func(t *testing.T) {
+	t.Run("control_channel_binding_error", func(t *testing.T) {
 		c := mock_client.NewMockClient(t)
 		as := mock_client.NewMockAssignmentService(t)
 		c.EXPECT().Assignment().Return(as).Maybe()
@@ -1306,14 +1296,14 @@ func TestReplicateServiceControlChannel(t *testing.T) {
 		as.EXPECT().GetReplicateConfiguration(mock.Anything).Return(replicateutil.MustNewConfigHelper(
 			"by-dev", replicateConfig,
 		), nil)
-		as.EXPECT().GetLatestAssignments(mock.Anything).Return(nil, errors.New("assignments unavailable"))
+		defer mockey.Mock(cchannel.Get).Return("", errors.New("binding unavailable")).Build().UnPatch()
 
 		rs := newReplicateService(t, c, h)
 
 		replicateMsgs := createReplicateControlChannelMessages()
 		_, err := rs.Append(context.Background(), replicateMsgs[0])
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "assignments unavailable")
+		assert.Contains(t, err.Error(), "binding unavailable")
 	})
 }
 

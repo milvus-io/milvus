@@ -832,8 +832,7 @@ func (s *Session) SetWALAdvertisement(ctx context.Context, pchannel string, adve
 		return merr.WrapErrServiceUnavailable("WAL advertisement requires a registered StreamingNode")
 	}
 	if pchannel == "" || (advertisement != nil && (advertisement.Pchannel != pchannel || advertisement.WalReplicaId <= 0 ||
-		(advertisement.WriterTerm != nil && advertisement.GetWriterTerm() <= 0) ||
-		(advertisement.IsCchannel && advertisement.WriterTerm == nil))) {
+		(advertisement.WriterTerm != nil && advertisement.GetWriterTerm() <= 0))) {
 		return merr.WrapErrServiceInternalMsg("invalid WAL advertisement for channel %q", pchannel)
 	}
 	return s.updateWALRegistration(ctx, func(record *SessionRaw) (bool, error) {

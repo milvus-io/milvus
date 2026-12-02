@@ -10,13 +10,6 @@ import (
 // All write operation of catalog is reliable, the error will only be returned if the ctx is canceled,
 // otherwise it will retry until success.
 type StreamingCoordCataLog interface {
-	// GetCChannel get the control channel from metastore.
-	GetCChannel(ctx context.Context) (*streamingpb.CChannelMeta, error)
-
-	// SaveCChannel save the control channel to metastore.
-	// Only return error if the ctx is canceled, otherwise it will retry until success.
-	SaveCChannel(ctx context.Context, info *streamingpb.CChannelMeta) error
-
 	// GetVersion get the streaming version from metastore.
 	GetVersion(ctx context.Context) (*streamingpb.StreamingVersion, error)
 

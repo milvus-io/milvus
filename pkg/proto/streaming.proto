@@ -1323,8 +1323,6 @@ message WALAdvertisement {
     int64 wal_replica_id = 2;
     // Present and positive for the writer. Absence advertises a reader.
     optional int64 writer_term = 3;
-    // True only on the active writer for the control PChannel.
-    bool is_cchannel = 4;
 }
 
 // Replica identity stays with this node through a role change.
@@ -1351,8 +1349,6 @@ message SyncWALReplicasRequest {
     // PChannels whose member set is confirmed for the included topology revision.
     // Coord may confirm later by resending the same revision.
     repeated string confirmed_query_memberships = 2;
-    // The fixed catalog mapping lets the serving writer set is_cchannel.
-    CChannelMeta cchannel = 3;
 }
 
 message LocalWALReplica {

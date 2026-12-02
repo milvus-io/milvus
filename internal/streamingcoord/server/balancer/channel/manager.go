@@ -13,6 +13,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -58,7 +59,7 @@ func RecoverChannelManager(ctx context.Context, incomingChannel ...string) (*Cha
 	if err != nil {
 		return nil, err
 	}
-	cchannelMeta, err := recoverCChannelMeta(ctx, incomingChannel...)
+	cchannelMeta, err := cchannel.Initialize(ctx, incomingChannel...)
 	if err != nil {
 		return nil, err
 	}
@@ -116,27 +117,6 @@ func (cm *ChannelManager) getClusterChannels(opts ...GetClusterChannelsOpt) mess
 		Channels:       channels,
 		ControlChannel: funcutil.GetControlChannel(cm.cchannelMeta.Pchannel),
 	}
-}
-
-// recoverCChannelMeta recovers the control channel meta.
-func recoverCChannelMeta(ctx context.Context, incomingChannel ...string) (*streamingpb.CChannelMeta, error) {
-	cchannelMeta, err := resource.Resource().StreamingCatalog().GetCChannel(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if cchannelMeta == nil {
-		if len(incomingChannel) == 0 {
-			return nil, status.NewInner("no incoming channel while no control channel meta found")
-		}
-		cchannelMeta = &streamingpb.CChannelMeta{
-			Pchannel: incomingChannel[0],
-		}
-		if err := resource.Resource().StreamingCatalog().SaveCChannel(ctx, cchannelMeta); err != nil {
-			return nil, err
-		}
-		return cchannelMeta, nil
-	}
-	return cchannelMeta, nil
 }
 
 // recoverChannelNames restores the physical channels. A writer enters the

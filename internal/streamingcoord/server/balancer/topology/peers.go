@@ -44,7 +44,7 @@ func (p *Peers) notifyLocked() {
 	}
 }
 
-func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNodeInfoWithResourceGroup, controller *Controller, control *streamingpb.CChannelMeta) {
+func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNodeInfoWithResourceGroup, controller *Controller) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for id, peer := range p.streams {
@@ -55,7 +55,7 @@ func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNo
 		}
 	}
 	// Membership confirmation uses only reports on the current control streams.
-	req := controller.Request(control, live, p.reports)
+	req := controller.Request(live, p.reports)
 	if req == nil {
 		return
 	}

@@ -59,21 +59,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
-
-func patchSnapshotImportWAL(t *testing.T) {
-	t.Helper()
-	type snapshotWAL struct{ streaming.WALAccesser }
-	control := mockey.Mock((*snapshotWAL).ControlChannel).Return(funcutil.GetControlChannel("snapshot-test")).Build()
-	t.Cleanup(func() { control.UnPatch() })
-	wal := mockey.Mock(streaming.WAL).Return(&snapshotWAL{}).Build()
-	t.Cleanup(func() { wal.UnPatch() })
-}
 
 func TestSnapshotPartitionTargetsValidation(t *testing.T) {
 	ctx := context.Background()
@@ -109,7 +99,6 @@ func TestSnapshotPartitionTargetsValidation(t *testing.T) {
 }
 
 func TestBroadcastSnapshotImportMappedPartitions(t *testing.T) {
-	patchSnapshotImportWAL(t)
 	bulkimport.PatchSnapshotImportInstance(t)
 	ctx := context.Background()
 	snapshot := bulkimport.SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
@@ -174,7 +163,6 @@ func TestBroadcastSnapshotImportMappedPartitions(t *testing.T) {
 }
 
 func TestBroadcastSnapshotImportMultipleTargetPartitions(t *testing.T) {
-	patchSnapshotImportWAL(t)
 	ctx := context.Background()
 	// Exercise the real broadcast path while replacing external validation,
 	// metadata I/O, and WAL transport. Source expansion does not select targets.
@@ -294,7 +282,6 @@ func TestBroadcastImportBoundaryFailures(t *testing.T) {
 }
 
 func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
-	patchSnapshotImportWAL(t)
 	bulkimport.PatchSnapshotImportInstance(t)
 	ctx := context.Background()
 	validation := mockey.Mock((*ddl.Callbacks).ValidateImportRequest).Return(nil).Build()
@@ -360,7 +347,6 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 }
 
 func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
-	patchSnapshotImportWAL(t)
 	bulkimport.PatchSnapshotImportInstance(t)
 	ctx := context.Background()
 	validation := mockey.Mock((*ddl.Callbacks).ValidateImportRequest).Return(nil).Build()

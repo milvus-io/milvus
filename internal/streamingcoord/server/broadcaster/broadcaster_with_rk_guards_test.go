@@ -37,7 +37,6 @@ func TestBroadcastLeavesGuardsWithTheTaskWhenTheAckWaitFails(t *testing.T) {
 	t.Cleanup(releaseAppends)
 
 	operator := mock_streaming.NewMockWALAccesser(t)
-	operator.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 	appendFn := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		<-release
 		resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}

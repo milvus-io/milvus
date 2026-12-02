@@ -21,10 +21,8 @@ import (
 )
 
 const (
-	canonicalCChannelMetaKeyForTest = "streamingcoord-meta/cchannel"
-	legacyCChannelMetaKeyForTest    = canonicalCChannelMetaKeyForTest + "/"
-	canonicalVersionKeyForTest      = "streamingcoord-meta/version"
-	legacyVersionKeyForTest         = canonicalVersionKeyForTest + "/"
+	canonicalVersionKeyForTest = "streamingcoord-meta/version"
+	legacyVersionKeyForTest    = canonicalVersionKeyForTest + "/"
 )
 
 func newTestCatalog(t *testing.T) (metastore.StreamingCoordCataLog, map[string]string, *mock_kv.MockMetaKv) {
@@ -89,7 +87,6 @@ func newTestCatalog(t *testing.T) (metastore.StreamingCoordCataLog, map[string]s
 }
 
 func TestCatalogMetaKeys(t *testing.T) {
-	assert.Equal(t, canonicalCChannelMetaKeyForTest, CChannelMetaKey)
 	assert.Equal(t, canonicalVersionKeyForTest, VersionKey)
 	assert.Equal(t, "streamingcoord-meta/pchannel/by-dev-dml_0", BuildPChannelInfoPath("by-dev-dml_0"))
 }
@@ -110,16 +107,6 @@ func TestCatalog(t *testing.T) {
 	v, err := catalog.GetVersion(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, v.Version, int64(1))
-
-	// CChannel test
-	err = catalog.SaveCChannel(context.Background(), &streamingpb.CChannelMeta{
-		Pchannel: "test",
-	})
-	assert.NoError(t, err)
-
-	assignments, err := catalog.GetCChannel(context.Background())
-	assert.NoError(t, err)
-	assert.Equal(t, assignments.Pchannel, "test")
 
 	// PChannel test
 	err = catalog.SavePChannels(context.Background(), []*streamingpb.PChannelMeta{
@@ -177,130 +164,6 @@ func TestCatalog(t *testing.T) {
 	tasks, err = catalog.ListBroadcastTask(context.Background())
 	assert.Error(t, err)
 	assert.Nil(t, tasks)
-}
-
-func TestCatalog_CChannelMetaKeyCompatibility(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("reads and repairs legacy key", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
-		legacyValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "legacy-channel"})
-		require.NoError(t, err)
-		kvStorage[legacyCChannelMetaKeyForTest] = string(legacyValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		require.NoError(t, err)
-		require.NotNil(t, cchannel)
-		assert.Equal(t, "legacy-channel", cchannel.GetPchannel())
-		assert.Contains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.NotContains(t, kvStorage, legacyCChannelMetaKeyForTest)
-	})
-
-	t.Run("prefers canonical key", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
-		canonicalValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "canonical-channel"})
-		require.NoError(t, err)
-		legacyValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "legacy-channel"})
-		require.NoError(t, err)
-		kvStorage[canonicalCChannelMetaKeyForTest] = string(canonicalValue)
-		kvStorage[legacyCChannelMetaKeyForTest] = string(legacyValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		require.NoError(t, err)
-		require.NotNil(t, cchannel)
-		assert.Equal(t, "canonical-channel", cchannel.GetPchannel())
-		assert.Contains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.NotContains(t, kvStorage, legacyCChannelMetaKeyForTest)
-	})
-
-	t.Run("does not repair when only canonical key exists", func(t *testing.T) {
-		catalog, kvStorage, kv := newTestCatalog(t)
-		canonicalValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "canonical-channel"})
-		require.NoError(t, err)
-		kvStorage[canonicalCChannelMetaKeyForTest] = string(canonicalValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		require.NoError(t, err)
-		require.NotNil(t, cchannel)
-		assert.Equal(t, "canonical-channel", cchannel.GetPchannel())
-		kv.AssertNotCalled(t, "Remove", mock.Anything, legacyCChannelMetaKeyForTest)
-		kv.AssertNotCalled(t, "MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything)
-	})
-
-	t.Run("ignores child keys", func(t *testing.T) {
-		catalog, kvStorage, kv := newTestCatalog(t)
-		childValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "child-channel"})
-		require.NoError(t, err)
-		kvStorage[canonicalCChannelMetaKeyForTest+"/child"] = string(childValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		require.NoError(t, err)
-		assert.Nil(t, cchannel)
-		kv.AssertNotCalled(t, "Remove", mock.Anything, legacyCChannelMetaKeyForTest)
-		kv.AssertNotCalled(t, "MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything)
-	})
-
-	t.Run("ignores sibling keys ending with slash", func(t *testing.T) {
-		catalog, kvStorage, kv := newTestCatalog(t)
-		siblingValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "sibling-channel"})
-		require.NoError(t, err)
-		kvStorage[canonicalCChannelMetaKeyForTest+"-foo/"] = string(siblingValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		require.NoError(t, err)
-		assert.Nil(t, cchannel)
-		kv.AssertNotCalled(t, "Remove", mock.Anything, legacyCChannelMetaKeyForTest)
-		kv.AssertNotCalled(t, "MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything)
-	})
-
-	t.Run("save writes canonical key and removes legacy key", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
-		legacyValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "legacy-channel"})
-		require.NoError(t, err)
-		kvStorage[legacyCChannelMetaKeyForTest] = string(legacyValue)
-
-		err = catalog.SaveCChannel(ctx, &streamingpb.CChannelMeta{Pchannel: "saved-channel"})
-
-		require.NoError(t, err)
-		assert.Contains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.NotContains(t, kvStorage, legacyCChannelMetaKeyForTest)
-		cchannel, err := catalog.GetCChannel(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, cchannel)
-		assert.Equal(t, "saved-channel", cchannel.GetPchannel())
-	})
-
-	t.Run("keeps legacy key when read repair value is invalid", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
-		kvStorage[legacyCChannelMetaKeyForTest] = "invalid"
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		assert.Error(t, err)
-		assert.Nil(t, cchannel)
-		assert.NotContains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.Contains(t, kvStorage, legacyCChannelMetaKeyForTest)
-	})
-
-	t.Run("does not fall back when canonical value is invalid", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
-		legacyValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "legacy-channel"})
-		require.NoError(t, err)
-		kvStorage[canonicalCChannelMetaKeyForTest] = "invalid"
-		kvStorage[legacyCChannelMetaKeyForTest] = string(legacyValue)
-
-		cchannel, err := catalog.GetCChannel(ctx)
-
-		assert.Error(t, err)
-		assert.Nil(t, cchannel)
-		assert.Contains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.Contains(t, kvStorage, legacyCChannelMetaKeyForTest)
-	})
 }
 
 func TestCatalog_VersionMetaKeyCompatibility(t *testing.T) {

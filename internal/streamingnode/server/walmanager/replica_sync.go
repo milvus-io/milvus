@@ -46,7 +46,6 @@ type replicaTarget struct {
 	channel   types.PChannelInfo
 	topology  *streamingpb.WALReplicaTopology
 	confirmed bool
-	control   bool
 }
 
 type localReplica struct {
@@ -145,7 +144,7 @@ func (s *ReplicaControlStream) Sync(req *streamingpb.SyncWALReplicasRequest) (*s
 				channel.AccessMode = types.AccessModeRW
 				channel.Term = t.WriterTerm
 			}
-			targets[t.Pchannel] = replicaTarget{channel: channel, topology: t, confirmed: slices.Contains(req.ConfirmedQueryMemberships, t.Pchannel), control: req.Cchannel.GetPchannel() == t.Pchannel}
+			targets[t.Pchannel] = replicaTarget{channel: channel, topology: t, confirmed: slices.Contains(req.ConfirmedQueryMemberships, t.Pchannel)}
 		}
 	}
 	if revision < c.revision {
@@ -170,8 +169,6 @@ func (s *ReplicaControlStream) Sync(req *streamingpb.SyncWALReplicasRequest) (*s
 			if r.running {
 				r.cancel()
 			}
-		} else if r.target.control != next.control && r.state == streamingpb.LocalWALReplica_RW {
-			r.state = streamingpb.LocalWALReplica_PREPARING
 		}
 		r.target = next
 		updatePublisher(r)
@@ -253,7 +250,7 @@ func (c *ReplicaControl) startLocked(name string, r *localReplica) {
 					c.startLocked(name, next)
 				}
 			}
-		case target.channel != r.target.channel || (w.Channel().AccessMode == types.AccessModeRW && target.control != r.target.control):
+		case target.channel != r.target.channel:
 			c.startLocked(name, r)
 		case w.Channel().AccessMode == types.AccessModeRW:
 			r.state = streamingpb.LocalWALReplica_RW
@@ -392,7 +389,6 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 	ad := &streamingpb.WALAdvertisement{Pchannel: name, WalReplicaId: r.id}
 	if current.Channel().AccessMode == types.AccessModeRW {
 		ad.WriterTerm = proto.Int64(current.Channel().Term)
-		ad.IsCchannel = target.control
 	}
 	c.mu.Lock()
 	if ctx.Err() != nil {

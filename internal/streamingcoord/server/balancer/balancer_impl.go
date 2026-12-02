@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -59,18 +58,15 @@ func RecoverBalancer(
 		return nil, merr.Wrap(err, "recover channel manager")
 	}
 	manager.SetLogger(resource.Resource().Logger().With(mlog.FieldComponent("channel-manager")))
-	control, err := resource.Resource().StreamingCatalog().GetCChannel(ctx)
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	b := &balancerImpl{
-		ctx:                ctx,
-		cancel:             cancel,
-		lifetime:           typeutil.NewLifetime(),
-		provider:           provider,
-		channelMetaManager: manager,
-		controller:         controller, control: control, peers: topology.NewPeers(resource.Resource().ReplicaClient().Sync),
+		ctx:                    ctx,
+		cancel:                 cancel,
+		lifetime:               typeutil.NewLifetime(),
+		provider:               provider,
+		channelMetaManager:     manager,
+		controller:             controller,
+		peers:                  topology.NewPeers(resource.Resource().ReplicaClient().Sync),
 		policy:                 policy,
 		reqCh:                  make(chan *request, 5),
 		backgroundTaskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
@@ -90,7 +86,6 @@ func RecoverBalancer(
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
 	controller *topology.Controller
-	control    *streamingpb.CChannelMeta
 	peers      *topology.Peers
 	mlog.Binder
 
@@ -651,7 +646,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 	}
 	// Reissue the last durable topology even while no node is eligible for a
 	// new placement. A failed catalog CAS is reloaded before the next send.
-	b.peers.Broadcast(b.ctx, live, b.controller, b.control)
+	b.peers.Broadcast(b.ctx, live, b.controller)
 	return false, err
 }
 

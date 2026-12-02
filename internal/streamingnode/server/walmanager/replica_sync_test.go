@@ -64,7 +64,7 @@ func TestReplicaSync(t *testing.T) {
 			s.ServerID = 15
 			return map[string]*sessionutil.Session{"sn": s}, 1, nil
 		}
-		req := &streamingpb.SyncWALReplicasRequest{Topologies: []*streamingpb.WALReplicaTopology{topology}, Cchannel: &streamingpb.CChannelMeta{Pchannel: "p"}}
+		req := &streamingpb.SyncWALReplicasRequest{Topologies: []*streamingpb.WALReplicaTopology{topology}}
 		a, err := controller.Connect()
 		require.NoError(t, err)
 		report, err := a.Sync(req)
@@ -82,7 +82,6 @@ func TestReplicaSync(t *testing.T) {
 		close(resume)
 		ad := <-advertisements
 		require.EqualValues(t, 7, ad.GetWriterTerm())
-		require.True(t, ad.IsCchannel)
 		select {
 		case <-b.Changed():
 		case <-time.After(time.Second):
