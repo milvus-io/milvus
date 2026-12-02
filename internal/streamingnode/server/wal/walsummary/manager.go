@@ -149,29 +149,26 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		return
 	}
 
-	idempotency, insert, resultErr := insertSummaryOf(ctx, msg)
-	if resultErr != nil {
-		m.mu.Lock()
-		failed := m.setTerminalErrorLocked(resultErr)
+	// Inspect coverage before decrypting anything. Persistence may advance the
+	// frontiers while decoding, so recheck under the lock before consuming errors.
+	m.mu.Lock()
+	if m.terminalErr != nil {
 		m.mu.Unlock()
-		if failed {
-			m.reportTerminalError(ctx, resultErr)
-		}
 		return
 	}
+	stage := m.needsStagingLocked(msg)
+	dispatch := msg.TimeTick() > m.readableThrough
+	m.mu.Unlock()
+
+	var idempotency *streamingpb.VChannelSummaryIdempotencyRecord
+	var insert *streamingpb.VChannelSummaryInsertRecord
+	var resultErr, entryErr error
+	if stage {
+		idempotency, insert, resultErr = insertSummaryOf(ctx, msg)
+	}
 	var entry *streamingpb.TransformLogEntry
-	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
-		var err error
-		entry, err = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
-		if err != nil {
-			m.mu.Lock()
-			failed := m.setTerminalErrorLocked(err)
-			m.mu.Unlock()
-			if failed {
-				m.reportTerminalError(ctx, err)
-			}
-			return
-		}
+	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
+		entry, entryErr = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
 	}
 
 	m.mu.Lock()
@@ -179,11 +176,28 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		m.mu.Unlock()
 		return
 	}
+	stage = m.needsStagingLocked(msg)
+	dispatch = msg.TimeTick() > m.readableThrough
+	var payloadErr error
+	if stage {
+		payloadErr = resultErr
+	}
+	if payloadErr == nil && (stage || dispatch) {
+		payloadErr = entryErr
+	}
+	if payloadErr != nil {
+		failed := m.setTerminalErrorLocked(payloadErr)
+		m.mu.Unlock()
+		if failed {
+			m.reportTerminalError(ctx, payloadErr)
+		}
+		return
+	}
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
-	if msg.VChannel() != "" && !funcutil.IsControlChannel(msg.VChannel()) && (idempotency != nil || entry != nil) && msg.TimeTick() > m.restoredTimeTick && msg.TimeTick() > m.durableFrontiers[msg.VChannel()] {
+	if stage && (idempotency != nil || entry != nil) {
 		m.stageRecordLocked(msg, idempotency, insert, entry)
 	}
-	if msg.TimeTick() > m.readableThrough {
+	if dispatch {
 		m.advanceReadableLocked(msg.TimeTick())
 		m.notifyTransformMessageLocked(msg)
 		m.dispatchTransformMessageLocked(msg, entry)
@@ -210,6 +224,11 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	} else if overThreshold {
 		m.requestSeal()
 	}
+}
+
+func (m *Manager) needsStagingLocked(msg message.ImmutableMessage) bool {
+	return msg.VChannel() != "" && !funcutil.IsControlChannel(msg.VChannel()) &&
+		msg.TimeTick() > m.restoredTimeTick && msg.TimeTick() > m.durableFrontiers[msg.VChannel()]
 }
 
 // stageRecordLocked appends one record to the pending span. Caller
@@ -295,8 +314,23 @@ func insertSummaryOf(ctx context.Context, msg message.ImmutableMessage) (*stream
 // is what makes a post-restart duplicate answer with the same primary keys the
 // first attempt returned.
 func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*messagespb.IdempotentInsertResult, string, bool, error) {
+	key := string(message.IdempotencyKeyOf(msg))
+	if msg.MessageType() == message.MessageTypeTxn {
+		if txn := message.AsImmutableTxnMessage(msg); txn != nil {
+			key = string(message.IdempotencyKeyOf(txn.Commit()))
+		}
+	}
+	return insertResultForSummary(ctx, msg, key != "")
+}
+
+// A transaction's commit key determines whether its bodies need results. Body
+// keys alone do not establish a committed idempotency identity.
+func insertResultForSummary(ctx context.Context, msg message.ImmutableMessage, needResult bool) (*messagespb.IdempotentInsertResult, string, bool, error) {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
+		if !needResult {
+			return nil, "", true, nil
+		}
 		switch msg.Version() {
 		case message.VersionOld, message.VersionV1:
 			typed, err := message.AsImmutableInsertMessageV1(msg)
@@ -315,6 +349,9 @@ func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*message
 			panic("unexpected Insert message version")
 		}
 	case message.MessageTypeUpsert:
+		if !needResult {
+			return nil, "", true, nil
+		}
 		result, err := message.BuildInsertOrUpsertResult(ctx, msg)
 		return result, string(message.IdempotencyKeyOf(msg)), true, err
 	case message.MessageTypeTxn:
@@ -325,7 +362,7 @@ func insertResultOf(ctx context.Context, msg message.ImmutableMessage) (*message
 		var results []*messagespb.IdempotentInsertResult
 		hasInsert, missing := false, false
 		err := txn.RangeOver(func(body message.ImmutableMessage) error {
-			result, _, insert, err := insertResultOf(ctx, body)
+			result, _, insert, err := insertResultForSummary(ctx, body, needResult)
 			if err != nil {
 				return err
 			}

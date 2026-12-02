@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_wal"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_utils"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
@@ -22,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func newAssignmentTestManager(t *testing.T, observers ...func(utils.SealSegmentSignal)) (*shardManagerImpl, []*segmentAllocManager) {
@@ -263,4 +266,60 @@ func TestAssignmentLaterPartitionFailuresCanRetryWithoutDoubleCharge(t *testing.
 			}
 		})
 	}
+}
+
+func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
+	manager, segments := newAssignmentTestManager(t)
+	started := make(chan int64, 2)
+	worker := mockey.Mock((*segmentAllocWorker).do).To(func(w *segmentAllocWorker) { started <- w.partitionID }).Build()
+	defer worker.UnPatch()
+	future := syncutil.NewFuture[wal.WAL]()
+	future.Set(mock_wal.NewMockWAL(t))
+	for _, pm := range manager.partitionManagers {
+		pm.segments = nil
+		pm.onAllocating = nil
+		pm.wal = future
+	}
+	requests := []*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)}
+	accounting := mockey.Mock((*stats.StatsManager).AllocRowsBatch).To(func(*stats.StatsManager, []stats.Allocation) error {
+		t.Fatal("waiting batch must not charge any rows")
+		return nil
+	}).Build()
+	defer accounting.UnPatch()
+	_, err := manager.AssignSegments(requests)
+	require.ErrorIs(t, err, ErrWaitForNewSegment)
+	allocated := make(map[int64]bool)
+	for range 2 {
+		select {
+		case partition := <-started:
+			allocated[partition] = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("all missing partitions must start in the first admission round")
+		}
+	}
+	require.Len(t, allocated, 2)
+	for _, segment := range segments {
+		require.Zero(t, segment.AckSem())
+	}
+	accounting.UnPatch()
+	for _, segment := range segments {
+		pm := manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: segment.GetSegmentID()}]
+		close(pm.onAllocating)
+		pm.onAllocating = nil
+		pm.segments = map[int64]*segmentAllocManager{segment.GetSegmentID(): segment}
+	}
+	results, err := manager.AssignSegments(requests)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	for _, result := range results {
+		result.Ack()
+	}
+}
+
+func TestAssignmentWaitDoesNotHideLaterFence(t *testing.T) {
+	manager, _ := newAssignmentTestManager(t)
+	manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: 2}].segments = nil
+	manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: 3}].fencedAssignTimeTick = 200
+	_, err := manager.AssignSegments([]*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)})
+	require.ErrorIs(t, err, ErrFencedAssign)
 }

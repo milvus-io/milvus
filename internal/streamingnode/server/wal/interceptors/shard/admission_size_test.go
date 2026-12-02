@@ -27,7 +27,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -223,4 +225,72 @@ func admissionSizeOracle(t *testing.T, msg message.MutableMessage, primary *sche
 		sizes[partition] = uint64(proto.Size(body.Rows))
 	}
 	return sizes
+}
+
+type errorAdmissionManager struct {
+	admissionBenchmarkManager
+	checkErr, assignErr error
+}
+
+func (m *errorAdmissionManager) CheckIfCollectionSchemaVersionMatch(*message.InsertMessageHeader) (int32, error) {
+	return 1, m.checkErr
+}
+
+func (m *errorAdmissionManager) AssignSegments([]*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+	return nil, m.assignErr
+}
+
+func TestRowWriteAdmissionErrorClassification(t *testing.T) {
+	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	old := gate.SwapTempValue("false")
+	defer gate.SwapTempValue(old)
+	for _, test := range []struct {
+		name                           string
+		check, assign                  error
+		terminal, schemaMismatch, redo bool
+	}{
+		{name: "collection removed", check: shards.ErrCollectionNotFound, terminal: true},
+		{name: "legacy schema sentinel", check: shards.ErrCollectionSchemaNotFound, terminal: true},
+		{name: "partition removed", assign: shards.ErrPartitionNotFound, terminal: true},
+		{name: "schema mismatch", check: shards.ErrCollectionSchemaVersionNotMatch, schemaMismatch: true},
+		{name: "temporary dependency", check: merr.ErrServiceUnavailable},
+		{name: "caller canceled", check: context.Canceled},
+		{name: "allocation pending", assign: shards.ErrWaitForNewSegment, redo: true},
+		{name: "fenced assignment", assign: shards.ErrFencedAssign, redo: true},
+	} {
+		for _, typ := range []message.MessageType{message.MessageTypeInsert, message.MessageTypeUpsert} {
+			t.Run(test.name+"/"+typ.String(), func(t *testing.T) {
+				rows := &message.InsertRows{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}}, RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{8}}}}
+				partitions := []*message.PartitionSegmentAssignment{{PartitionId: 2, Rows: 1}}
+				var msg message.MutableMessage
+				if typ == message.MessageTypeInsert {
+					msg = message.NewInsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, SchemaVersion: proto.Int32(1), Partitions: partitions}).WithBody(&message.InsertMessageBody{Rows: rows}).MustBuildMutable()
+				} else {
+					msg = message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, SchemaVersion: proto.Int32(1), Partitions: partitions}).WithBody(&message.UpsertMessageBody{Rows: rows}).MustBuildMutable()
+				}
+				manager := &errorAdmissionManager{admissionBenchmarkManager: admissionBenchmarkManager{schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}, checkErr: test.check, assignErr: test.assign}
+				impl := &shardInterceptor{shardManager: manager}
+				_, err := impl.handleInsertOrUpsert(t.Context(), msg.WithTimeTick(10), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+					t.Fatal("failed admission must not append")
+					return nil, nil
+				})
+				require.Error(t, err)
+				if test.redo {
+					require.ErrorIs(t, err, redo.ErrRedo)
+					return
+				}
+				if test.schemaMismatch {
+					require.True(t, status.AsStreamingError(err).IsSchemaVersionMismatch())
+					return
+				}
+				require.Equal(t, test.terminal, status.AsStreamingError(err).IsUnrecoverable())
+				cause := test.check
+				if cause == nil {
+					cause = test.assign
+				}
+				require.ErrorIs(t, err, cause)
+			})
+		}
+	}
 }

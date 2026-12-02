@@ -42,6 +42,11 @@ func UpsertPrimaryKeyCount(ids *schemapb.IDs) int {
 // Each selection preserves source order and is shared by every column.
 // For one partition, its nil selection denotes all logical rows.
 func UpsertSelections(header *UpsertMessageHeader, body *UpsertMessageBody) ([][]int64, error) {
+	return upsertSelections(header, body, true)
+}
+
+// Admission needs counts and bounds, but no per-row offset storage.
+func upsertSelections(header *UpsertMessageHeader, body *UpsertMessageBody, collect bool) ([][]int64, error) {
 	invalid := func() ([][]int64, error) { return nil, merr.WrapErrServiceInternalMsg("invalid Upsert row placement") }
 	rows := UpsertPrimaryKeyCount(body.GetRows().GetPrimaryKeys())
 	partitions := header.GetPartitions()
@@ -55,7 +60,10 @@ func UpsertSelections(header *UpsertMessageHeader, body *UpsertMessageBody) ([][
 			return invalid()
 		}
 		// ReadRows already uses nil for all rows; an empty, non-nil slice selects none.
-		return [][]int64{nil}, nil
+		if collect {
+			return [][]int64{nil}, nil
+		}
+		return nil, nil
 	}
 	if len(indexes) != rows {
 		return invalid()
@@ -75,20 +83,27 @@ func UpsertSelections(header *UpsertMessageHeader, body *UpsertMessageBody) ([][
 	if remaining != 0 {
 		return invalid()
 	}
-	result := make([][]int64, len(partitions))
-	storage := make([]int64, rows)
-	for i, p := range partitions {
-		count := int(p.GetRows())
-		result[i] = storage[:0:count]
-		storage = storage[count:]
+	counts := make([]uint64, len(partitions))
+	var result [][]int64
+	if collect {
+		result = make([][]int64, len(partitions))
+		storage := make([]int64, rows)
+		for i, p := range partitions {
+			count := int(p.GetRows())
+			result[i] = storage[:0:count]
+			storage = storage[count:]
+		}
 	}
-	// Capacities sum to the logical row count, so rejecting any overflow also
-	// guarantees every final partition count without another pass.
+	// Expected counts sum to rows, so rejecting an overflow also proves each
+	// final count. The validation-only path uses O(partitions) storage.
 	for row, index := range indexes {
-		if uint64(index) >= uint64(len(partitions)) || len(result[index]) == cap(result[index]) {
+		if uint64(index) >= uint64(len(partitions)) || counts[index] == partitions[index].GetRows() {
 			return invalid()
 		}
-		result[index] = append(result[index], int64(row))
+		counts[index]++
+		if collect {
+			result[index] = append(result[index], int64(row))
+		}
 	}
 	return result, nil
 }
@@ -96,18 +111,22 @@ func UpsertSelections(header *UpsertMessageHeader, body *UpsertMessageBody) ([][
 // ValidateUpsert checks the compound contract. Producers validate column values.
 // Projections contain column descriptors without their values.
 func ValidateUpsert(header *UpsertMessageHeader, body *UpsertMessageBody, primary *schemapb.FieldSchema) error {
-	_, err := ValidateUpsertWithSelections(header, body, primary)
+	_, err := validateUpsert(header, body, primary, false)
 	return err
 }
 
 // ValidateUpsertWithSelections validates the compound contract and returns its
 // row selections. Callers must not change row placement after validation.
 func ValidateUpsertWithSelections(header *UpsertMessageHeader, body *UpsertMessageBody, primary *schemapb.FieldSchema) ([][]int64, error) {
+	return validateUpsert(header, body, primary, true)
+}
+
+func validateUpsert(header *UpsertMessageHeader, body *UpsertMessageBody, primary *schemapb.FieldSchema, collect bool) ([][]int64, error) {
 	invalid := func(reason string) error { return merr.WrapErrServiceInternalMsg("invalid Upsert: %s", reason) }
 	if header.GetCollectionId() <= 0 || header.SchemaVersion == nil || primary == nil || !primary.GetIsPrimaryKey() {
 		return nil, invalid("missing collection, schema version or primary key schema")
 	}
-	selections, err := UpsertSelections(header, body)
+	selections, err := upsertSelections(header, body, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +196,11 @@ func ValidateUpsertWithSelections(header *UpsertMessageHeader, body *UpsertMessa
 // ValidateInsertOrUpsertWithSelections checks a projected Insert/Upsert contract at admission.
 func ValidateInsertOrUpsertWithSelections(header *InsertOrUpsertHeader, body *InsertOrUpsertProjection, primary *schemapb.FieldSchema) ([][]int64, error) {
 	return ValidateUpsertWithSelections(&UpsertMessageHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion, DeleteRows: header.DeleteRows}, body.UpsertMessageBody, primary)
+}
+
+// ValidateInsertOrUpsert validates admission without allocating row selections.
+func ValidateInsertOrUpsert(header *InsertOrUpsertHeader, body *InsertOrUpsertProjection, primary *schemapb.FieldSchema) error {
+	return ValidateUpsert(&UpsertMessageHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion, DeleteRows: header.DeleteRows}, body.UpsertMessageBody, primary)
 }
 
 // BuildInsertOrUpsertResult constructs the insert result from original keys and row offsets

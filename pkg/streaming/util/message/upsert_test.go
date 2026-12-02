@@ -18,6 +18,7 @@ package message_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -245,5 +246,62 @@ func TestUpsertSelectionsSinglePartitionAndInvalidCounts(t *testing.T) {
 		selection, err = message.UpsertSelections(header, body)
 		require.Error(t, err)
 		require.Nil(t, selection)
+	}
+}
+
+func TestUpsertValidationWithoutSelections(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		edit  func(*message.UpsertMessageHeader, *message.UpsertMessageBody)
+		valid bool
+	}{
+		{"interleaved", func(*message.UpsertMessageHeader, *message.UpsertMessageBody) {}, true},
+		{"all rows", func(h *message.UpsertMessageHeader, b *message.UpsertMessageBody) {
+			h.Partitions = h.Partitions[:1]
+			h.Partitions[0].Rows = 3
+			b.Rows.PartitionIndexes = nil
+		}, true},
+		{"out of range", func(_ *message.UpsertMessageHeader, b *message.UpsertMessageBody) { b.Rows.PartitionIndexes[0] = 2 }, false},
+		{"count overflow", func(_ *message.UpsertMessageHeader, b *message.UpsertMessageBody) { b.Rows.PartitionIndexes[0] = 1 }, false},
+		{"duplicate partition", func(h *message.UpsertMessageHeader, _ *message.UpsertMessageBody) { h.Partitions[1].PartitionId = 10 }, false},
+		{"missing row ID", func(_ *message.UpsertMessageHeader, b *message.UpsertMessageBody) { b.Rows.GetRowIds().Data = nil }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, b, pk := upsertFixture()
+			test.edit(h, b)
+			err := message.ValidateUpsert(h, b, pk)
+			_, selectedErr := message.ValidateUpsertWithSelections(h, b, pk)
+			if test.valid {
+				require.NoError(t, err)
+				require.NoError(t, selectedErr)
+			} else {
+				require.Error(t, err)
+				require.EqualError(t, err, selectedErr.Error())
+			}
+		})
+	}
+}
+
+func BenchmarkUpsertAdmissionValidation(b *testing.B) {
+	for _, count := range []int{256, 65536} {
+		h, body, pk := upsertFixture()
+		h.Partitions = make([]*message.PartitionSegmentAssignment, 256)
+		for i := range h.Partitions {
+			h.Partitions[i] = &message.PartitionSegmentAssignment{PartitionId: int64(i + 1), Rows: uint64(count / 256)}
+		}
+		body.Rows.PrimaryKeys.GetIntId().Data = make([]int64, count)
+		body.Rows.GetRowIds().Data = make([]int64, count)
+		body.Rows.PartitionIndexes = make([]uint32, count)
+		for row := range count {
+			body.Rows.PartitionIndexes[row] = uint32(row % 256)
+		}
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := message.ValidateUpsert(h, body, pk); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

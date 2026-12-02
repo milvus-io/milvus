@@ -281,7 +281,14 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	var entries []*streamingpb.TransformLogEntry
 	positions := make(map[uint64]*msgpb.MsgPosition)
 	for _, handle := range t.handles {
-		entry := messageutil.BuildTransformLogEntry(handle.Message(), messageutil.TransformEntryOption{})
+		entry, err := messageutil.ReadTransformLogEntry(ctx, handle.Message(), messageutil.TransformEntryOption{})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			t.poison(ctx, err)
+			return err
+		}
 		if entry != nil && entry.GetDelete() != nil {
 			entries = append(entries, entry)
 			positions[entry.GetTimeTick()] = utility.NewMessagePosition(handle.Message(), m.vchannel)

@@ -227,3 +227,99 @@ func BenchmarkUpsertSummaryDeleteEffects(b *testing.B) {
 		}
 	}
 }
+
+func TestSummaryReadsOnlyNeededPayloads(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		key                         string
+		deletes                     uint64
+		restored, durable, readable uint64
+		terminal, wantDecode        bool
+	}{
+		{name: "keyless insert fact"},
+		{name: "keyed result needed", key: "key", wantDecode: true},
+		{name: "keyless delete needed", deletes: 1, wantDecode: true},
+		{name: "restored and dispatched", key: "key", deletes: 1, restored: 100, readable: 100},
+		{name: "durable and dispatched", key: "key", deletes: 1, durable: 100, readable: 100},
+		{name: "restored still needs dispatch", deletes: 1, restored: 100, readable: 50, wantDecode: true},
+		{name: "dispatched still needs staging", key: "key", deletes: 1, readable: 100, wantDecode: true},
+		{name: "already terminal", key: "key", deletes: 1, terminal: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager, _ := newTestManagerWithStore(t)
+			manager.restoredTimeTick, manager.readableThrough = test.restored, test.readable
+			manager.durableFrontiers["v1"] = test.durable
+			injected := merr.Wrap(merr.ErrIoPermissionDenied, "payload cannot be decrypted")
+			if test.terminal {
+				manager.terminalErr = injected
+			}
+			fatal := 0
+			manager.cfg.OnFatal = func(err error) { require.ErrorIs(t, err, injected); fatal++ }
+			raw := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey(message.IdempotencyKey(test.key)).
+				WithHeader(&message.UpsertMessageHeader{CollectionId: 1, DeleteRows: test.deletes}).WithBody(&message.UpsertMessageBody{}).
+				MustBuildMutable().WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(90)).IntoImmutableMessage(rmq.NewRmqID(100))
+			patch := mockey.Mock(message.ReadInsertOrUpsertProjection).Return((*message.InsertOrUpsertProjection)(nil), injected).Build()
+			defer patch.UnPatch()
+			manager.ObserveMessage(t.Context(), raw)
+			if test.wantDecode {
+				require.Positive(t, patch.Times())
+				require.ErrorIs(t, manager.terminalErr, injected)
+				require.Equal(t, 1, fatal)
+				require.Empty(t, manager.pending)
+			} else {
+				require.Zero(t, patch.Times())
+				require.Zero(t, fatal)
+				if test.name == "keyless insert fact" {
+					require.Len(t, manager.pending, 1)
+					require.NotNil(t, manager.pending[0].insert)
+					require.Nil(t, manager.pending[0].insert.Ids)
+					require.Empty(t, manager.pending[0].idempotency.Key)
+					require.EqualValues(t, 100, manager.readableThrough)
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryKeylessTxnSkipsBodyResults(t *testing.T) {
+	txnCtx := message.TxnContext{TxnID: 1}
+	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("v1").WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable().WithTxnContext(txnCtx).WithTimeTick(1).IntoImmutableMessage(rmq.NewRmqID(1))
+	builder := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin))
+	body := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("body-key").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTxnContext(txnCtx).WithTimeTick(2).IntoImmutableMessage(rmq.NewRmqID(2))
+	builder.Add(body)
+	commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CommitTxnMessageHeader{BodyCnt: 1}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable().WithTxnContext(txnCtx).WithTimeTick(3).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(3))
+	txnMsg, err := builder.Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+	require.NoError(t, err)
+	patch := mockey.Mock(message.ReadInsertOrUpsertProjection).Return((*message.InsertOrUpsertProjection)(nil), merr.ErrIoPermissionDenied).Build()
+	defer patch.UnPatch()
+	keys, fact, err := insertSummaryOf(t.Context(), txnMsg)
+	require.NoError(t, err)
+	require.NotNil(t, fact)
+	require.Nil(t, fact.Ids)
+	require.Empty(t, keys.Key)
+	require.Zero(t, patch.Times())
+	_, _, hasInsert, err := insertResultOf(t.Context(), body)
+	require.True(t, hasInsert)
+	require.ErrorIs(t, err, merr.ErrIoPermissionDenied, "a standalone keyed body still needs its result")
+}
+
+func TestSummaryRechecksCoverageAfterUnlockedDecode(t *testing.T) {
+	manager, _ := newTestManagerWithStore(t)
+	manager.readableThrough = 100
+	manager.cfg.OnFatal = func(error) { t.Fatal("covered decode failure must not disable WAL") }
+	raw := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithIdempotencyKey("key").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(100).WithLastConfirmed(rmq.NewRmqID(90)).IntoImmutableMessage(rmq.NewRmqID(100))
+	patch := mockey.Mock(message.ReadInsertOrUpsertProjection).To(func(context.Context, message.BasicMessage) (*message.InsertOrUpsertProjection, error) {
+		// A background publication covers this message while decryption is in
+		// flight. Taking the lock also proves decoding does not hold it.
+		manager.mu.Lock()
+		manager.durableFrontiers["v1"] = 100
+		manager.mu.Unlock()
+		return nil, merr.ErrIoPermissionDenied
+	}).Build()
+	defer patch.UnPatch()
+	manager.ObserveMessage(t.Context(), raw)
+	require.Equal(t, 1, patch.Times())
+	require.NoError(t, manager.terminalErr)
+	require.Empty(t, manager.pending)
+	require.EqualValues(t, 100, manager.lastObserved)
+}

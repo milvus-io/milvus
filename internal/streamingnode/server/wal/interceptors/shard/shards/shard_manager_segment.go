@@ -1,6 +1,7 @@
 package shards
 
 import (
+	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -234,6 +235,7 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 	defer m.mu.Unlock()
 	selected := make([]*segmentAllocManager, len(requests))
 	allocations := make([]stats.Allocation, len(requests))
+	waiting := false
 	for index, req := range requests {
 		pm := m.partitionManagers[PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID}]
 		if pm == nil {
@@ -243,11 +245,19 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 			req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
 		}
 		segment, err := pm.prepareAssignment(req)
+		if errors.Is(err, ErrWaitForNewSegment) {
+			// Start every missing partition's allocation in this admission round.
+			waiting = true
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		selected[index] = segment
 		allocations[index] = stats.Allocation{SegmentID: selected[index].GetSegmentID(), Modified: req.ModifiedMetrics, RuntimeFlushSize: req.RuntimeFlushSize}
+	}
+	if waiting {
+		return nil, ErrWaitForNewSegment
 	}
 	// A capacity crossing can trigger sealing inside accounting. Hold every
 	// Ack before that notification; failed accounting releases the entire set.

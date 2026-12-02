@@ -582,7 +582,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		return nil, status.NewSchemaVersionMismatch("schema version mismatch, input schema version: %d, collection schema version: %d", header.GetSchemaVersion(), version)
 	}
 	if err != nil {
-		return nil, err
+		return nil, insertOrUpsertMetadataError(err)
 	}
 	schema, err := impl.shardManager.GetWriteSchema(collectionID, msg.VChannel())
 	if err != nil {
@@ -594,13 +594,13 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	primary, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(status.NewUnrecoverableError("row-write schema has no primary key"), err)
 	}
 	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
 		return nil, insertOrUpsertBodyDecodeError(err)
 	}
-	_, err = message.ValidateInsertOrUpsertWithSelections(header, body, primary)
+	err = message.ValidateInsertOrUpsert(header, body, primary)
 	if err != nil {
 		return nil, status.NewUnrecoverableError("invalid row-write body: %v", err)
 	}
@@ -651,7 +651,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		source := &msgpb.InsertRequest{NumRows: uint64(len(content.GetRowIds().GetData())), RowIDs: content.GetRowIds().GetData(), FieldsData: fields, Version: msgpb.InsertDataVersion_ColumnBased}
 		sizer, err := fastpb.NewInsertRowsSizer(source)
 		if err != nil {
-			return nil, err
+			return nil, insertOrUpsertSizingError(err)
 		}
 		for range header.GetPartitions() {
 			sizer.AddPartition()
@@ -662,12 +662,12 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 				partition = int(content.PartitionIndexes[row])
 			}
 			if err := sizer.AddRow(row, partition); err != nil {
-				return nil, err
+				return nil, insertOrUpsertSizingError(err)
 			}
 		}
 		sizes, err = sizer.Sizes()
 		if err != nil {
-			return nil, err
+			return nil, insertOrUpsertSizingError(err)
 		}
 	}
 	session := txn.GetTxnSessionFromContext(ctx)
@@ -684,7 +684,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
-		return nil, err
+		return nil, insertOrUpsertMetadataError(err)
 	}
 	for index, assignment := range assignments {
 		defer assignment.Ack()
@@ -696,6 +696,21 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 
 	return appendOp(ctx, msg)
+}
+
+// Match legacy Insert's terminal metadata classification. Other failures keep
+// their existing retry/cancellation semantics.
+func insertOrUpsertMetadataError(err error) error {
+	if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrCollectionSchemaNotFound, shards.ErrPartitionNotFound) {
+		return errors.Join(status.NewUnrecoverableError("row-write target metadata is missing"), err)
+	}
+	return err
+}
+
+// Sizing only reads the admitted row representation; retrying the same payload
+// cannot repair a structural error. Keep the original cause for diagnostics.
+func insertOrUpsertSizingError(err error) error {
+	return errors.Join(status.NewUnrecoverableError("invalid row-write sizing data"), err)
 }
 
 func insertOrUpsertBodyDecodeError(err error) error {

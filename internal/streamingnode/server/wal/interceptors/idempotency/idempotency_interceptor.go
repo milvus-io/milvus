@@ -700,10 +700,8 @@ func commitResultFromAppendContext(ctx context.Context, msgID message.MessageID,
 	}
 	if insertResult != nil {
 		result.IdempotentResult = insertResult
-		// Use the same buffered result for the original and duplicate response.
-		if extra != nil && extra.Extra == nil {
-			extra.Extra = insertResult
-		}
+		// Retain the result for duplicates. Extra on the original append must
+		// remain unset: Proxy uses its presence to identify a duplicate unit.
 	}
 	return result
 }

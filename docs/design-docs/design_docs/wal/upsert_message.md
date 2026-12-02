@@ -195,3 +195,30 @@ Check decode/decrypt/conversion/apply failures at actual consumers and prove tha
 Confirm legacy history reads, unconditional Insert V2/Upsert generation, no size-induced transaction controls, retained CAS transactions, and physical chunk identity across retries. Simulated session switching and compile-only checks do not establish a real mixed-version rollout or CDC acceptance.
 
 Projection tests must prove ordinary column values are not decoded. Encoding tests must compare complete nested payloads and properties, and verify one logical message per VChannel despite physical chunking. Benchmarks should measure projection, Proxy encoding, scatter, allocations, and WAL bytes under stated encryption and function-materialization conditions. Do not infer end-to-end throughput from isolated encoder results.
+
+
+### Recovery and admission failure boundaries
+
+L0 WAL materialization reads transform entries with the task context. Decode or
+decryption failure poisons the task and its pending handles without advancing the
+checkpoint. Caller cancellation leaves those handles with the owner for shutdown
+cleanup; it does not mark their data as poisoned.
+
+WAL Summary checks staging and dispatch coverage before reading payloads, and
+rechecks coverage under its lock after the reads. Already-covered messages need
+no decryption when neither staging nor dispatch uses them. Keyless row writes
+retain their source positions without rebuilding idempotency results. A Txn's
+commit key controls whether its bodies need result decoding. Keyless delete
+operations still supply transform entries when staging or dispatch needs them.
+
+Admission validation uses partition counters without allocating per-row offset
+arrays. Callers that read selected rows retain the selection-building API. Missing
+receiving segments start allocation for every waiting partition in one admission
+round; rows, bytes and Ack references are not charged until all targets are ready.
+Missing collection/partition metadata and deterministic sizing failures terminate
+the append. Schema mismatch, allocation/fence redo, and transient dependencies
+retain their existing control flow.
+
+Idempotency retains inserted keys and request offsets for duplicate responses in
+its window. A fresh append does not populate response Extra with that result;
+only a duplicate does, preserving Proxy's partial-duplicate diagnostic.

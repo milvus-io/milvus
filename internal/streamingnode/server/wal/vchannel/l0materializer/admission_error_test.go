@@ -159,3 +159,45 @@ func TestWALMaterializerAdmissionErrorWhileCompletionWaits(t *testing.T) {
 	require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
 	require.Len(t, *tasks, 1)
 }
+
+func TestWALMaterializerExecutionDecodeFailurePoisonsWithoutPanic(t *testing.T) {
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	walObserve(m, tracker, walUpsert(100))
+	m.RequestPersistThrough(100)
+	walObserve(m, tracker, walUpsert(110))
+	require.Len(t, *tasks, 1)
+	injected := merr.Wrap(merr.ErrIoPermissionDenied, "decryption unavailable after admission")
+	patch := mockey.Mock(message.ReadInsertOrUpsertProjection).Return((*message.InsertOrUpsertProjection)(nil), injected).Build()
+	defer patch.UnPatch()
+	require.NotPanics(t, func() { require.ErrorIs(t, (*tasks)[0].Execute(t.Context()), injected) })
+	require.Positive(t, patch.Times(), "failure remains active during Execute")
+	require.ErrorIs(t, m.terminalErr, injected)
+	require.Nil(t, m.task)
+	require.Empty(t, m.pending)
+	require.Zero(t, m.pendingBytes)
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.ErrorIs(t, (*tasks)[0].Execute(t.Context()), injected, "terminal task is not rerun")
+}
+
+func TestWALMaterializerExecutionCancellationRetainsHandles(t *testing.T) {
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	walObserve(m, tracker, walUpsert(100))
+	m.RequestPersistThrough(100)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	patch := mockey.Mock(message.ReadInsertOrUpsertProjection).To(func(got context.Context, _ message.BasicMessage) (*message.InsertOrUpsertProjection, error) {
+		require.Same(t, ctx, got)
+		cancel()
+		return nil, got.Err()
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, (*tasks)[0].Execute(ctx), context.Canceled)
+	require.NoError(t, m.terminalErr)
+	require.NotNil(t, m.task)
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	patch.UnPatch()
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
+}

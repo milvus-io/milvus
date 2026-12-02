@@ -85,7 +85,11 @@ func TestUpsertBoundedRetryReturnsOriginalResult(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, rmq.NewRmqID(10), id)
 		require.Equal(t, uint64(42), extra.TimeTick)
-		require.Equal(t, []int64{7}, extra.Extra.(*messagespb.IdempotentInsertResult).Ids.GetIntId().Data)
+		if i == 0 {
+			require.Nil(t, extra.Extra, "a fresh append is not a duplicate")
+		} else {
+			require.Equal(t, []int64{7}, extra.Extra.(*messagespb.IdempotentInsertResult).Ids.GetIntId().Data)
+		}
 	}
 	require.Equal(t, 1, calls)
 	invalid := build()
@@ -154,7 +158,7 @@ func TestSequentialKeyedUpsertTransactionUsesBufferedOriginalResult(t *testing.T
 				require.NoError(t, err)
 				require.Equal(t, id, duplicate)
 				result := extra.Extra.(*messagespb.IdempotentInsertResult)
-				require.True(t, proto.Equal(original.Extra, result))
+				require.Nil(t, original.Extra, "a fresh commit is not a duplicate")
 				require.Len(t, result.RowOffsets, int(count))
 				require.Equal(t, int64(7), result.Ids.GetIntId().Data[0])
 			}
@@ -218,9 +222,13 @@ func TestInsertV2BoundedRetryReturnsOriginalResult(t *testing.T) {
 		require.Equal(t, rmq.NewRmqID(10), id)
 		require.Equal(t, rmq.NewRmqID(9), extra.LastConfirmedMessageID)
 		require.Equal(t, uint64(42), extra.TimeTick)
-		result := extra.Extra.(*messagespb.IdempotentInsertResult)
-		require.Equal(t, []int64{7}, result.Ids.GetIntId().Data)
-		require.Equal(t, []uint32{2}, result.RowOffsets)
+		if key == 7 {
+			require.Nil(t, extra.Extra, "a fresh append is not a duplicate")
+		} else {
+			result := extra.Extra.(*messagespb.IdempotentInsertResult)
+			require.Equal(t, []int64{7}, result.Ids.GetIntId().Data)
+			require.Equal(t, []uint32{2}, result.RowOffsets)
+		}
 	}
 	require.Equal(t, 1, calls)
 	invalid := build(999)
