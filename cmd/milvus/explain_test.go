@@ -102,15 +102,39 @@ func TestExplainCommand(t *testing.T) {
 		assert.Equal(t, "plan: vector_search\nsearch: book_intro (FloatVector) metric=COSINE topk=4\n", stdout.String())
 	})
 
-	t.Run("body from a file", func(t *testing.T) {
-		server.answer = `{"code":0,"data":{}}`
-		path := filepath.Join(t.TempDir(), "search.json")
-		require.NoError(t, os.WriteFile(path, []byte(explainTestBody), 0o600))
-		c := &explain{address: server.URL, format: "json", file: path}
-		var stdout bytes.Buffer
-		require.NoError(t, c.run(strings.NewReader("not read"), &stdout))
-		assert.JSONEq(t, `"book"`, string(server.body["collectionName"]))
-		assert.Equal(t, "{}\n", stdout.String())
+	t.Run("format from a file or an explicit flag", func(t *testing.T) {
+		const jsonPlan = `{"code":0,"data":{"version":1}}`
+		const textPlan = `{"code":0,"data":"plan as text\n"}`
+		for _, tc := range []struct {
+			name, field, flag, wantFormat, response, wantOutput string
+		}{
+			{"default", "", "", "", jsonPlan, "{\n  \"version\": 1\n}\n"},
+			{"file selects text", `, "format":"text"`, "", `"text"`, textPlan, "plan as text\n"},
+			{"flag selects JSON", `, "format":"text"`, "-format=json", `"json"`, jsonPlan, "{\n  \"version\": 1\n}\n"},
+			{"unsupported file format", `, "format":"yaml"`, "", `"yaml"`, `{"code":1100,"message":"unsupported format"}`, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "search.json")
+				body := strings.TrimSuffix(explainTestBody, "}") + tc.field + "}"
+				require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+				args := []string{"milvus", "explain", "-file", path, "-address", server.URL}
+				if tc.flag != "" {
+					args = append(args, tc.flag)
+				}
+				var c explain
+				require.NoError(t, c.formatFlags(args, flag.NewFlagSet("explain", flag.ContinueOnError)))
+				server.answer = tc.response
+				var stdout bytes.Buffer
+				err := c.run(strings.NewReader("not read"), &stdout)
+				if tc.wantOutput == "" {
+					require.ErrorContains(t, err, "1100")
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, tc.wantFormat, string(server.body["format"]))
+				assert.Equal(t, tc.wantOutput, stdout.String())
+			})
+		}
 	})
 
 	t.Run("the server's error is reported with its code", func(t *testing.T) {

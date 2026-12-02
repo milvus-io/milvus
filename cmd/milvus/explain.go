@@ -64,7 +64,14 @@ func (c *explain) execute(args []string, flags *flag.FlagSet) {
 func (c *explain) formatFlags(args []string, flags *flag.FlagSet) error {
 	flags.StringVar(&c.address, "address", "http://localhost:19530", "base URL of the Milvus RESTful API")
 	flags.StringVar(&c.token, "token", "", "credentials sent as a bearer token, e.g. root:Milvus")
-	flags.StringVar(&c.format, "format", httpserver.ExplainFormatJSON, "output format, json or text")
+	flags.Func("format", "override the request's output format (json or text)", func(value string) error {
+		// The REST API treats an explicitly empty format as JSON.
+		if value == "" {
+			value = httpserver.ExplainFormatJSON
+		}
+		c.format = value
+		return nil
+	})
 	flags.StringVar(&c.file, "file", "-", "file holding the search request body, - for stdin")
 	if err := flags.Parse(args[2:]); err != nil {
 		return err
@@ -112,7 +119,15 @@ func (c *explain) run(stdin io.Reader, stdout io.Writer) error {
 	if resp.StatusCode != http.StatusOK || len(ret.Data) == 0 {
 		return fmt.Errorf("unexpected response (HTTP %d): %s", resp.StatusCode, bytes.TrimSpace(payload))
 	}
-	if c.format == httpserver.ExplainFormatText {
+	// Read the format from the same request the server accepted. Invalid
+	// format values have already gone through the usual API error path.
+	var options struct {
+		Format string `json:"format"`
+	}
+	if err := json.Unmarshal(body, &options); err != nil {
+		return err
+	}
+	if options.Format == httpserver.ExplainFormatText {
 		var text *string
 		if err := json.Unmarshal(ret.Data, &text); err != nil || text == nil {
 			return errors.New("invalid explain response: expected a string in data")
@@ -133,10 +148,8 @@ func (c *explain) run(stdin io.Reader, stdout io.Writer) error {
 	return err
 }
 
-// requestBody reads the search body and sets the output format from the
-// flag, replacing a format key the body may carry, since the output branch
-// in run keys on the flag. The other values are forwarded as JSON text
-// rather than Go values, so numbers keep their digits.
+// requestBody forwards the original JSON unless the caller overrides its format.
+// RawMessage keeps large integers intact when rewriting the object.
 func (c *explain) requestBody(stdin io.Reader) ([]byte, error) {
 	src := stdin
 	if c.file != "-" {
@@ -157,6 +170,15 @@ func (c *explain) requestBody(stdin io.Reader) ([]byte, error) {
 	}
 	if body == nil { // a JSON null decodes without error
 		return nil, errors.New("the search request body must be a JSON object, got null")
+	}
+	if c.format == "" {
+		return raw, nil
+	}
+	// The REST binder also accepts case-insensitive spellings of "format".
+	for key := range body {
+		if strings.EqualFold(key, "format") {
+			delete(body, key)
+		}
 	}
 	body["format"], _ = json.Marshal(c.format) // a string always encodes
 	return json.Marshal(body)

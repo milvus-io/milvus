@@ -19,6 +19,7 @@ package main
 import (
 	"os"
 
+	_ "github.com/milvus-io/milvus/cmd/internal/clientstartup" // Configure explain before server packages initialize.
 	"github.com/milvus-io/milvus/cmd/milvus"
 )
 

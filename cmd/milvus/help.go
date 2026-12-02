@@ -77,8 +77,8 @@ milvus explain [flags]
 		Base URL of the Milvus RESTful API.
 	-token ''
 		Credentials, sent as a bearer token, e.g. 'root:Milvus'.
-	-format 'json'
-		Output format: json or text. Replaces a 'format' key in the body.
+	-format 'json' or 'text'
+		Override the request body's format. Defaults to JSON if both are omitted.
 	-file '-'
 		File holding the search request body; '-' reads it from stdin.
 `
