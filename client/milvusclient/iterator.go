@@ -126,6 +126,8 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 		opt.annRequest.WithSearchParam(IteratorSearchLastBoundKey, fmt.Sprintf("%v", iteratorInfo.GetLastBound()))
 		if cursor := iteratorInfo.GetCursor(); cursor != "" {
 			opt.annRequest.WithSearchParam(IteratorSearchCursorKey, cursor)
+		} else {
+			delete(opt.annRequest.searchParam, IteratorSearchCursorKey)
 		}
 
 		resultSets, err := it.client.handleSearchResult(it.schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
