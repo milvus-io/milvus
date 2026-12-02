@@ -157,6 +157,7 @@ func TestApplyL1RerankSortLimitWithOffsetRealignsSources(t *testing.T) {
 				{InputIdx: 3, SegOffset: 240, OriginalIdx: 3},
 			},
 		},
+		Distances: [][]float32{{1.1, 1.2, 1.3, 1.4}, {2.1, 2.2, 2.3, 2.4}},
 	}
 	defer reduced.DF.Release()
 
@@ -222,6 +223,7 @@ func TestApplyL1RerankSortLimitWithOffsetRealignsSources(t *testing.T) {
 			{InputIdx: 3, SegOffset: 230, OriginalIdx: 2},
 		},
 	}, reranked.Sources)
+	assert.Equal(t, [][]float32{{1.1, 1.2}, {2.2, 2.3}}, reranked.Distances)
 	for _, name := range []string{"ts", "temporary_score", l1SourceIndexColumn} {
 		assert.False(t, reranked.DF.HasColumn(name), "column %q must be pruned", name)
 	}

@@ -129,6 +129,11 @@ enum	milvus.proto.plan.VectorType.Float16Vector
 enum	milvus.proto.plan.VectorType.FloatVector
 enum	milvus.proto.plan.VectorType.Int8Vector
 enum	milvus.proto.plan.VectorType.SparseFloatVector
+enum	milvus.proto.plan.VirtualColumn.VirtualColumnDistance
+enum	milvus.proto.plan.VirtualColumn.VirtualColumnInvalid
+enum	milvus.proto.plan.VirtualColumn.VirtualColumnScore
+enum	milvus.proto.plan.VirtualColumn.VirtualColumnSegmentID
+enum	milvus.proto.plan.VirtualColumn.VirtualColumnSegmentOffset
 enum	milvus.proto.schema.DataType.Array
 enum	milvus.proto.schema.DataType.ArrayOfStruct
 enum	milvus.proto.schema.DataType.ArrayOfVector
@@ -1057,6 +1062,7 @@ field	milvus.proto.plan.PlanNode.namespace
 field	milvus.proto.plan.PlanNode.output_field_ids
 field	milvus.proto.plan.PlanNode.plan_options
 field	milvus.proto.plan.PlanNode.predicates
+field	milvus.proto.plan.PlanNode.projection_items
 field	milvus.proto.plan.PlanNode.query
 field	milvus.proto.plan.PlanNode.querynode_function_chains
 field	milvus.proto.plan.PlanNode.score_option
@@ -1064,6 +1070,9 @@ field	milvus.proto.plan.PlanNode.scorers
 field	milvus.proto.plan.PlanNode.vector_anns
 field	milvus.proto.plan.PlanOption.collect_feature_bits
 field	milvus.proto.plan.PlanOption.expr_use_json_stats
+field	milvus.proto.plan.ProjectionItem.data_type
+field	milvus.proto.plan.ProjectionItem.output_id
+field	milvus.proto.plan.ProjectionItem.virtual_column
 field	milvus.proto.plan.QueryInfo.bm25_avgdl
 field	milvus.proto.plan.QueryInfo.group_by_field_id
 field	milvus.proto.plan.QueryInfo.group_by_field_ids
