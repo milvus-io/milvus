@@ -386,9 +386,6 @@ TEST_F(StorageTest, RecordBatchSizeHandlesArrowViewTypes) {
         << "view-typed batch must not be charged its row count";
 }
 
-
-
-
 // A manifest column group whose only field was dropped from the segment
 // schema before recovery is a legal leftover of drop semantics: reloading
 // the growing segment must skip that group instead of failing the whole
@@ -447,10 +444,16 @@ TEST_F(StorageTest, LoadGrowingSegmentSkipsDroppedFieldColumnGroup) {
             extras.data(), nullptr, N, (*full_schema)[FieldId(101)])
             .release());
 
-    const std::string segment_path = test_dir + "/collection/partition/segment_lg";
+    const std::string segment_path =
+        test_dir + "/collection/partition/segment_lg";
     // Keep the dropped field in its own column group to exercise load skipping.
-    auto written_manifest = milvus::test::WriteStorageV3TestRecord(
-        full_schema, *insert_data, row_ids, timestamps, segment_path, "0|1|100,101");
+    auto written_manifest =
+        milvus::test::WriteStorageV3TestRecord(full_schema,
+                                               *insert_data,
+                                               row_ids,
+                                               timestamps,
+                                               segment_path,
+                                               "0|1|100,101");
     ASSERT_TRUE(written_manifest.ok()) << written_manifest.status().ToString();
     const auto manifest_json = written_manifest.ValueOrDie();
 
