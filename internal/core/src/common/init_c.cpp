@@ -283,6 +283,11 @@ SetLoadExecutorThreads(const int threads) {
 }
 
 void
+SetLoadSequenceQueueEnabled(bool enabled) {
+    milvus::storage::SetLoadSequenceQueueEnabled(enabled);
+}
+
+void
 SetLoadSchedulingWeights(int urgent, int high, int low) {
     milvus::storage::SetLoadSchedulingWeights(urgent, high, low);
 }

@@ -132,7 +132,11 @@ SetLoadAsyncReadEnabled(bool enabled);
 CStatus
 SetLoadExecutorThreads(int threads);
 
-// Startup POC CPU task weights; non-positive values restore 32:8:1.
+// Startup-only CPU queue implementation selection; configure before pool creation.
+void
+SetLoadSequenceQueueEnabled(bool enabled);
+
+// CPU task weights; non-positive values restore 32:8:1.
 void
 SetLoadSchedulingWeights(int urgent, int high, int low);
 

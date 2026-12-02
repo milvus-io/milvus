@@ -858,6 +858,67 @@ TEST(AsyncLoadExecutorTest, LocalPoolCreationAndWeightUpdatesStayConsistent) {
     }
 }
 
+// Freeze the worker so order depends on the selected queue, not execution races.
+TEST(AsyncLoadExecutorTest, QueueImplementationIsFixedAtPoolCreation) {
+    auto restore = folly::makeGuard([] { SetLoadSequenceQueueEnabled(true); });
+    for (const bool enabled : {false, true}) {
+        for (const uint8_t priorities : {uint8_t{1}, uint8_t{2}}) {
+            SCOPED_TRACE(enabled);
+            SCOPED_TRACE(priorities);
+            SetLoadSequenceQueueEnabled(enabled);
+            auto pool = MakeLoadPriorityExecutor(
+                {1, 1},
+                std::make_shared<folly::NamedThreadFactory>("queue-choice"),
+                priorities);
+            EXPECT_EQ(pool->getNumPriorities(), enabled ? 3 : priorities);
+            // Changing startup configuration cannot mutate an existing pool.
+            SetLoadSequenceQueueEnabled(!enabled);
+            SetLoadPriorityExecutorWeights(*pool, {32, 8, 1});
+            std::promise<void> started, release;
+            auto gate = release.get_future().share();
+            auto blocker = folly::via(pool.get(), [&] {
+                started.set_value();
+                gate.wait();
+            });
+            auto unblock = folly::makeGuard([&] { release.set_value(); });
+            started.get_future().wait();
+            std::vector<int> order;
+            std::vector<folly::Future<folly::Unit>> work;
+            work.reserve(5);
+            auto submit = [&](LoadSchedulingPriority priority,
+                              uint64_t sequence,
+                              int id) {
+                auto bound = ResolveLoadExecutor(
+                    folly::getKeepAliveToken(pool.get()), priority, sequence);
+                EXPECT_EQ(GetLoadSequence(bound.get()), sequence);
+                EXPECT_EQ(ResolveLoadSchedulingPriority(
+                              bound.get(),
+                              priority == LoadSchedulingPriority::Low
+                                  ? proto::common::LoadPriority::LOW
+                                  : proto::common::LoadPriority::HIGH),
+                          priority);
+                work.push_back(folly::via(
+                    bound.get(), [&order, id] { order.push_back(id); }));
+            };
+            submit(LoadSchedulingPriority::Low, 10, 1);
+            submit(LoadSchedulingPriority::High, 20, 2);
+            submit(LoadSchedulingPriority::Urgent, 30, 3);
+            submit(LoadSchedulingPriority::High, 10, 4);
+            submit(LoadSchedulingPriority::Low, 5, 5);
+            release.set_value();
+            unblock.dismiss();
+            std::move(blocker).get();
+            for (auto& task : work) std::move(task).get();
+            const auto expected = enabled ? std::vector<int>{3, 4, 2, 5, 1}
+                                  : priorities == 1
+                                      ? std::vector<int>{1, 2, 3, 4, 5}
+                                      : std::vector<int>{2, 3, 4, 1, 5};
+            EXPECT_EQ(order, expected);
+            pool->join();
+        }
+    }
+}
+
 TEST(AsyncLoadExecutorTest, WeightUpdateRejectsAnUnrelatedQueue) {
     folly::CPUThreadPoolExecutor unrelated(1);
     EXPECT_THROW(SetLoadPriorityExecutorWeights(unrelated, {2, 1, 1}),

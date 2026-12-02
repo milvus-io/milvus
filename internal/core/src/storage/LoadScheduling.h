@@ -31,13 +31,19 @@ struct OpContext;
 
 namespace milvus::storage {
 
-// A separate queue with the same priority/sequence policy. The caller owns its
+// Startup-only selection for subsequently created pools; existing pools never change.
+// Configure before creating load pools. Admission scheduling is unaffected.
+void
+SetLoadSequenceQueueEnabled(bool enabled);
+
+// A separate queue using the startup-selected implementation. The caller owns its
 // worker factory, sizing, metrics and lifetime (MIDDLE keeps its existing setup).
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
-                         std::shared_ptr<folly::ThreadFactory> thread_factory);
+                         std::shared_ptr<folly::ThreadFactory> thread_factory,
+                         uint8_t default_num_priorities = 2);
 
-// Requires an executor returned by MakeLoadPriorityExecutor.
+// Requires an executor returned by MakeLoadPriorityExecutor; default queues ignore weights.
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
                                std::array<size_t, 3> weights);

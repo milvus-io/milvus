@@ -2612,3 +2612,16 @@ func TestAsyncLoadSchedulingWeights(t *testing.T) {
 	require.NoError(t, pt.Save(item.Key, "8,4,1"))
 	assert.Equal(t, []string{"8", "4", "1"}, item.GetAsStrings())
 }
+
+func TestLoadSequenceQueueEnabled(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSequenceQueueEnabled
+	assert.Equal(t, "queryNode.segcore.load.useSequenceQueue", item.Key)
+	assert.False(t, item.Export)
+	assert.True(t, item.GetAsBool())
+	require.NoError(t, pt.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+	require.NoError(t, pt.Remove(item.Key))
+	assert.True(t, item.GetAsBool())
+}
