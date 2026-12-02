@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -166,5 +168,55 @@ func TestRestoreSegmentRegistrationResumesFromJob(t *testing.T) {
 		segment := m.GetSegment(ctx, id)
 		require.Equal(t, "target", segment.GetInsertChannel())
 		require.EqualValues(t, 123, segment.GetTransformStartAfterTimetick())
+	}
+}
+
+func TestSnapshotRestoreLatencyMetrics_AfterReload(t *testing.T) {
+	ctx := context.Background()
+	copies, mt := NewCopySegmentTaskTestMeta(t, CreateTestCopyTask(100, 2001).(*Task))
+	job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	job.StartTs = uint64(time.Now().Add(-time.Hour).UnixNano())
+	require.NoError(t, copies.AddJob(ctx, job))
+	recovered, err := NewCopySegmentMeta(ctx, mt.Catalog, mt, nil, nil, nil)
+	require.NoError(t, err)
+	before := &dto.Metric{}
+	require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
+	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: mt}
+	checker.publishRestoredCollection(recovered.GetJob(ctx, 100), 10)
+	completed := recovered.GetJob(ctx, 100)
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, completed.GetState())
+	after := &dto.Metric{}
+	require.NoError(t, metrics.CopySegmentJobLatency.Write(after))
+	require.Equal(t, before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+	want := time.Duration(completed.GetCompleteTs() - job.GetStartTs()).Milliseconds()
+	require.Equal(t, float64(want), after.GetHistogram().GetSampleSum()-before.GetHistogram().GetSampleSum())
+}
+
+func TestSnapshotRestoreLatencyMetrics_InvalidStartTime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		startTs uint64
+	}{
+		{name: "missing"},
+		{name: "future", startTs: uint64(time.Now().Add(time.Hour).UnixNano())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			copies, mt := NewCopySegmentTaskTestMeta(t, CreateTestCopyTask(100, 2001).(*Task))
+			started := time.Now()
+			job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+			job.StartTs = tc.startTs
+			require.NoError(t, copies.AddJob(ctx, job))
+			before := &dto.Metric{}
+			require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
+			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: mt}
+			checker.publishRestoredCollection(job, 10)
+			after := &dto.Metric{}
+			require.NoError(t, metrics.CopySegmentJobLatency.Write(after))
+			require.Equal(t, before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+			elapsed := after.GetHistogram().GetSampleSum() - before.GetHistogram().GetSampleSum()
+			require.GreaterOrEqual(t, elapsed, float64(0))
+			require.LessOrEqual(t, elapsed, float64(time.Since(started).Milliseconds()))
+		})
 	}
 }

@@ -73,7 +73,9 @@ func BuildManifestIndexInfo(m *Meta, segment *SegmentInfo, segIdx *model.Segment
 	if segIdx.IndexType != "" {
 		indexType = segIdx.IndexType
 	}
-	var properties map[string]string
+	// Collection parameters describe the current definition, not this build.
+	// Persist only facts reported by the artifact writer.
+	properties := packed.IndexEncryptionProperties(segIdx.EncryptionState)
 	if segIdx.IsSkippedBuild() {
 		properties = map[string]string{packed.ManifestIndexSkippedProperty: "true"}
 	}
@@ -348,6 +350,7 @@ func segmentIndexFromManifest(segment *SegmentInfo, manifestIndex packed.Manifes
 		IndexMemSize:              uint64(manifestIndex.MemSize),
 		CurrentIndexVersion:       manifestIndex.CurrentIndexVersion,
 		CurrentScalarIndexVersion: manifestIndex.CurrentScalarIndexVersion,
+		EncryptionState:           manifestIndex.EncryptionState(),
 		IndexType:                 manifestIndex.IndexType,
 		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
 		ManifestPublished:         true,

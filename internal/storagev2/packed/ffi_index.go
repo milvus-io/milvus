@@ -59,7 +59,8 @@ const ManifestIndexSkippedProperty = "milvus.index.skipped"
 // ManifestIndexInfo identifies a completed index in a StorageV3 manifest.
 // Path is the artifact root, and IndexFileKeys are relative to it. For a
 // skipped build, Path identifies the canonical build directory and there
-// are no file keys. Properties holds entry metadata, such as the skip marker.
+// are no file keys. Properties records the skip marker or facts reported by
+// the artifact writer.
 //
 // The index bytes must already exist before this metadata is published. A
 // manifest transaction only makes the metadata visible atomically with a new
@@ -139,6 +140,7 @@ func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo)
 		NumRows:                   manifestIndex.NumRows,
 		CurrentIndexVersion:       manifestIndex.CurrentIndexVersion,
 		CurrentScalarIndexVersion: manifestIndex.CurrentScalarIndexVersion,
+		EncryptionState:           manifestIndex.EncryptionState(),
 		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
 	}, true
 }
@@ -160,6 +162,30 @@ func ManifestIndexFilePathInfoForSegment(rootPath string, manifestPath string, c
 		return nil, false
 	}
 	return ManifestIndexFilePathInfo(segmentID, entry)
+}
+
+// IndexEncryptionProperties records facts about this artifact, not collection configuration.
+func IndexEncryptionProperties(state indexpb.IndexEncryptionState) map[string]string {
+	switch state {
+	case indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN:
+		return map[string]string{"milvus.index.encryption_state": "plain"}
+	case indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED:
+		return map[string]string{"milvus.index.encryption_state": "encrypted"}
+	default:
+		return nil
+	}
+}
+
+// EncryptionState treats absent or unrecognized historical properties as unknown.
+func (i ManifestIndexInfo) EncryptionState() indexpb.IndexEncryptionState {
+	switch i.Properties["milvus.index.encryption_state"] {
+	case "plain":
+		return indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN
+	case "encrypted":
+		return indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED
+	default:
+		return indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN
+	}
 }
 
 // DropIndexEntry removes one index's metadata from a manifest revision.

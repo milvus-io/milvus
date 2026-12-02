@@ -62,6 +62,8 @@ struct LoadIndexInfo {
     index::ReaderCaps index_caps;
     bool skipped{false};
     std::string uri;
+    // Missing historical metadata preserves the compatibility estimate.
+    std::optional<bool> encrypted;
     IndexVersion index_engine_version;
     proto::schema::FieldSchema schema;
     // Remote pre-compression file size is a loading estimate, not a measurement
