@@ -53,11 +53,13 @@ func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	var loadBlob, schemaBlob []byte
 	var loadPtr *C.uint8_t
 	var schemaPtr unsafe.Pointer
+	var manifest *packed.LoadManifest
 	if !initial {
 		if info != nil {
 			info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
+			manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 		}
-		converted, err := convertToSegcoreSegmentLoadInfo(info, packed.ManifestReadReopen)
+		converted, err := convertToSegcoreSegmentLoadInfo(info, manifest, packed.ManifestReadReopen)
 		if err != nil {
 			return nil, err
 		}
@@ -77,8 +79,9 @@ func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	}
 	defer runtime.KeepAlive(loadBlob)
 	defer runtime.KeepAlive(schemaBlob)
+	defer runtime.KeepAlive(manifest)
 	future := cgo.Async(ctx, func() cgo.CFuturePtr {
-		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), schemaPtr, C.int64_t(len(schemaBlob)), C.uint64_t(schemaVersion)))
+		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), schemaPtr, C.int64_t(len(schemaBlob)), C.uint64_t(schemaVersion), manifest.Native()))
 	}, cgo.WithName("prepare-segment-load-plan"))
 	defer future.Release()
 	ptr, err := future.BlockAndLeakyGet()

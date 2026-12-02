@@ -9100,7 +9100,8 @@ std::unique_ptr<ChunkedSegmentSealedImpl::PreparedLoadPlan>
 ChunkedSegmentSealedImpl::PrepareLoadPlan(
     milvus::OpContext* op_ctx,
     const proto::segcore::SegmentLoadInfo* target,
-    SealedFieldLayoutPtr fields) {
+    SealedFieldLayoutPtr fields,
+    std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
     AssertInfo(target == nullptr || target->segmentid() == id_,
                "load plan target belongs to another segment");
     // Copy only metadata/readiness under the lock. Admission must not keep the
@@ -9132,7 +9133,8 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         target ? *target : current_info->GetProto(),
         fields ? std::move(fields) : current_fields,
         *current_info,
-        read_state_fork_);
+        read_state_fork_,
+        std::move(groups));
     SegmentLoadInfo previous(*current_info);
     if (target) {
         previous.ResolveLegacyBinlogChildFields(current_fields, nullptr);

@@ -42,8 +42,9 @@ func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
 			}
 			stop := errors.New("stop before native call")
 			called := false
-			patch := mockey.Mock(convertToSegcoreSegmentLoadInfo).To(func(input *querypb.SegmentLoadInfo, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+			patch := mockey.Mock(convertToSegcoreSegmentLoadInfo).To(func(input *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 				called = true
+				require.Nil(t, manifest)
 				require.EqualValues(t, 100, input.GetEstimatedBytesPerRow())
 				if operation == "create" {
 					require.Equal(t, packed.ManifestReadCreate, origin)

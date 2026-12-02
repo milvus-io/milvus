@@ -310,11 +310,13 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                             int64_t load_length,
                             const void* schema_blob,
                             int64_t schema_length,
-                            uint64_t schema_version) {
+                            uint64_t schema_version,
+                            const void* manifest) {
     using Plan = milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan;
     std::exception_ptr error;
     std::optional<milvus::proto::segcore::SegmentLoadInfo> info;
     milvus::segcore::SealedFieldLayoutPtr fields;
+    std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups;
     try {
         if (load_blob != nullptr) {
             info.emplace();
@@ -324,6 +326,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                 ParseReopenSchema(schema_blob, schema_length, schema_version);
             fields = std::make_shared<const milvus::segcore::SealedFieldLayout>(
                 schema, milvus::segcore::LoadScope::FromLegacySchema(*schema));
+            column_groups = ImportLoadColumnGroups(manifest);
         }
     } catch (...) {
         error = std::current_exception();
@@ -331,8 +334,11 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
     auto future = milvus::futures::Future<Plan>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [c_segment, info = std::move(info), fields = std::move(fields), error](
-            folly::CancellationToken token) -> Plan* {
+        [c_segment,
+         info = std::move(info),
+         fields = std::move(fields),
+         column_groups = std::move(column_groups),
+         error](folly::CancellationToken token) -> Plan* {
             if (error) {
                 std::rethrow_exception(error);
             }
@@ -342,7 +348,8 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
             AssertInfo(segment != nullptr, "load plan requires sealed segment");
             milvus::OpContext ctx(token);
             return segment
-                ->PrepareLoadPlan(&ctx, info ? &*info : nullptr, fields)
+                ->PrepareLoadPlan(
+                    &ctx, info ? &*info : nullptr, fields, column_groups)
                 .release();
         },
         milvus::futures::PoolType::kLoad);

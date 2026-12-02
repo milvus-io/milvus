@@ -22,15 +22,40 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
+	present, absent := true, false
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, DataType: schemapb.DataType_Int64},
+		{FieldID: 102, DataType: schemapb.DataType_Int64},
+	}}
+	indexType := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
+		{FieldID: 100, IndexID: 1, HasArtifact: &present, IndexParams: indexType},
+		{FieldID: 101, IndexID: 2, HasArtifact: &absent, IndexFilePaths: []string{"ignored"}, IndexParams: indexType},
+		{FieldID: 102, IndexID: 3, IndexFilePaths: []string{"legacy"}, IndexParams: indexType},
+	}}
+	serialized, err := MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false, false)
+	require.NoError(t, err)
+	var request cgopb.BatchLoadResourceRequest
+	require.NoError(t, proto.Unmarshal(serialized, &request))
+	require.Len(t, request.GetSegments()[0].GetIndexes(), 2)
+	require.EqualValues(t, 1, request.GetSegments()[0].GetIndexes()[0].GetIndexID())
+	require.Empty(t, request.GetSegments()[0].GetIndexes()[0].GetIndexFiles())
+	require.EqualValues(t, 3, request.GetSegments()[0].GetIndexes()[1].GetIndexID())
+}
 
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(-1))

@@ -477,6 +477,13 @@ TEST_F(SegmentResourceEstimatorTest, RawIndexPreservesV3ScalarCapacity) {
             index->set_current_scalar_index_version(3);
             (*index->mutable_index_params())["index_type"] = "STL_SORT";
             const auto raw = EstimateSegmentResources(request).segments(0);
+            index->clear_index_files();
+            const auto manifest_backed =
+                EstimateSegmentResources(request).segments(0);
+            EXPECT_EQ(manifest_backed.final_memory_bytes(),
+                      raw.final_memory_bytes());
+            EXPECT_EQ(manifest_backed.final_disk_bytes(),
+                      raw.final_disk_bytes());
             request.set_prefer_field_data_when_index_has_raw_data(true);
             const auto eager = EstimateSegmentResources(request).segments(0);
             EXPECT_EQ(eager.final_memory_bytes() - raw.final_memory_bytes(),

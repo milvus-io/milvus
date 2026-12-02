@@ -161,6 +161,13 @@ func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *que
 	return binlogs, deltalogs
 }
 
+func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
+	if info != nil && info.HasArtifact != nil {
+		return info.GetHasArtifact()
+	}
+	return len(info.GetIndexFilePaths()) > 0
+}
+
 // EstimateBytesPerRow resolves external sampled row sizes before native metadata
 // is captured. Keep the supplied value when no row-size sample is available.
 func EstimateBytesPerRow(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) int64 {

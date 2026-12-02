@@ -115,13 +115,15 @@ typedef struct {
 
 // The caller pins segment until all futures finish and releases the plan.
 // Null load_blob prepares initial Load; otherwise schema is the reopen target.
+// manifest is borrowed only during this call to import its column groups.
 CFuture*
 AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
                             const uint8_t* load_blob,
                             int64_t load_length,
                             const void* schema_blob,
                             int64_t schema_length,
-                            uint64_t schema_version);
+                            uint64_t schema_version,
+                            const void* manifest);
 
 // Reads plan metadata only. request is the existing single-segment estimate
 // protobuf; the returned resource values own no borrowed buffers.

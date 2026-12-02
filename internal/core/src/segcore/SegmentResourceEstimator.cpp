@@ -284,8 +284,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     auto& usage = result.usage;
 
     for (const auto& info : input.indexes()) {
-        if (info.index_files().empty() ||
-            fields.find(info.field().fieldid()) == fields.end()) {
+        // The request includes only artifacts; manifest-backed indexes may omit paths.
+        if (fields.find(info.field().fieldid()) == fields.end()) {
             continue;
         }
         const auto resource = EstimateIndexResourcesFromLoadInfo(info);

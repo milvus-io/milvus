@@ -125,7 +125,7 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 
 		segment.ExternalLazyLoad = segment.ExternalCollection && externalRawDataLoadingCanBeSkipped(schema, loadInfo, options)
 		for _, index := range loadInfo.GetIndexInfos() {
-			if len(index.GetIndexFilePaths()) == 0 {
+			if !hasIndexArtifact(index) {
 				continue
 			}
 			field, err := helper.GetFieldFromID(index.GetFieldID())
