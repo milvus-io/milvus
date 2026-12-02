@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -62,7 +63,7 @@ func TestJSONFlatAssignedRetirementDoesNotBlockWorkerDispatch(t *testing.T) {
 	paramtable.Init()
 	build, im, catalog := assignedJSONFlatSchedulerTask(t)
 	require.Greater(t, build.GetTaskResource().Memory, int64(32<<20))
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	cluster := session.NewMockCluster(t)
 	var round atomic.Int32
 	cluster.EXPECT().QuerySlot().RunAndReturn(func() map[int64]*session.WorkerSlots {
@@ -128,8 +129,8 @@ func TestJSONFlatAssignedCoordinatorRetirementRetriesWithoutWorkers(t *testing.T
 			if failure == "catalog" {
 				catalogCalls = 2
 			}
-			catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).RunAndReturn(
-				func(context.Context, int64, int64, int64, int64) error {
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).RunAndReturn(
+				func(context.Context, ...metastore.UpdateAction) error {
 					if catalogAttempts.Add(1) == 1 && failure == "catalog" {
 						return merr.ErrServiceUnavailable
 					}

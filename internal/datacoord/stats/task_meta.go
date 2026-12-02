@@ -70,7 +70,7 @@ func createSecondaryIndexKey(segmentID UniqueID, subJobType string) string {
 
 func (stm *StatsTaskMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("statsTaskMeta-reloadFromKV")
-	statsTasks, err := stm.catalog.ListStatsTasks(stm.ctx)
+	statsTasks, err := metastore.ListValues[*indexpb.StatsTask](stm.ctx, stm.catalog, metastore.StatsTaskType, nil)
 	if err != nil {
 		mlog.Error(stm.ctx, "statsTaskMeta reloadFromKV load stats tasks failed", mlog.Err(err))
 		return err
@@ -121,7 +121,7 @@ func (stm *StatsTaskMeta) cleanupDeprecatedSortTasks(ctx context.Context, taskID
 			return
 		default:
 		}
-		if err := stm.catalog.DropStatsTask(ctx, id); err != nil {
+		if err := stm.catalog.Update(ctx, metastore.DropStatsTask(id)); err != nil {
 			mlog.RatedWarn(ctx, rate.Limit(10), "drop deprecated sort task failed",
 				mlog.FieldTaskID(id), mlog.Err(err))
 			continue
@@ -176,7 +176,7 @@ func (stm *StatsTaskMeta) AddStatsTask(t *indexpb.StatsTask) error {
 		mlog.Int64("targetSegmentID", t.GetTargetSegmentID()), mlog.String("subJobType", t.GetSubJobType().String()))
 	t.State = indexpb.JobState_JobStateInit
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, t); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(t)); err != nil {
 		mlog.Warn(stm.ctx, "adding stats task failed",
 			mlog.FieldTaskID(taskID),
 			mlog.FieldSegmentID(t.GetSegmentID()),
@@ -204,7 +204,7 @@ func (stm *StatsTaskMeta) DropStatsTask(ctx context.Context, taskID int64) error
 		mlog.Info(ctx, "remove stats task success, task already not exist", mlog.FieldTaskID(taskID))
 		return nil
 	}
-	if err := stm.catalog.DropStatsTask(ctx, taskID); err != nil {
+	if err := stm.catalog.Update(ctx, metastore.DropStatsTask(taskID)); err != nil {
 		mlog.Warn(ctx, "drop stats task failed",
 			mlog.FieldTaskID(taskID),
 			mlog.FieldSegmentID(t.GetSegmentID()),
@@ -233,7 +233,7 @@ func (stm *StatsTaskMeta) UpdateVersion(taskID, nodeID int64) error {
 	cloneT.Version++
 	cloneT.NodeID = nodeID
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, cloneT); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
 		mlog.Warn(stm.ctx, "update stats task version failed",
 			mlog.FieldTaskID(t.GetTaskID()),
 			mlog.FieldSegmentID(t.GetSegmentID()),
@@ -263,7 +263,7 @@ func (stm *StatsTaskMeta) UpdateTaskState(taskID int64, state indexpb.JobState, 
 	cloneT.State = state
 	cloneT.FailReason = failReason
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, cloneT); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
 		mlog.Warn(stm.ctx, "update stats task state failed",
 			mlog.FieldTaskID(t.GetTaskID()),
 			mlog.Err(err))
@@ -289,7 +289,7 @@ func (stm *StatsTaskMeta) UpdateBuildingTask(taskID int64) error {
 	cloneT := proto.Clone(t).(*indexpb.StatsTask)
 	cloneT.State = indexpb.JobState_JobStateInProgress
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, cloneT); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
 		mlog.Warn(stm.ctx, "update stats task state building failed",
 			mlog.FieldTaskID(t.GetTaskID()),
 			mlog.FieldSegmentID(t.GetSegmentID()),
@@ -318,7 +318,7 @@ func (stm *StatsTaskMeta) FinishTask(taskID int64, result *workerpb.StatsResult)
 	cloneT.State = result.GetState()
 	cloneT.FailReason = result.GetFailReason()
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, cloneT); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
 		mlog.Warn(stm.ctx, "finish stats task state failed",
 			mlog.FieldTaskID(t.GetTaskID()),
 			mlog.FieldSegmentID(t.GetSegmentID()),
@@ -418,7 +418,7 @@ func (stm *StatsTaskMeta) MarkTaskCanRecycle(taskID int64) error {
 	cloneT := proto.Clone(t).(*indexpb.StatsTask)
 	cloneT.CanRecycle = true
 
-	if err := stm.catalog.SaveStatsTask(stm.ctx, cloneT); err != nil {
+	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
 		mlog.Warn(stm.ctx, "mark stats task can recycle failed",
 			mlog.FieldTaskID(taskID),
 			mlog.FieldSegmentID(t.GetSegmentID()),

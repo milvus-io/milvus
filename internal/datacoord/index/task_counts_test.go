@@ -82,6 +82,34 @@ func (c *taskCountsCatalog) DropSegmentIndexes(context.Context, []*model.Segment
 func (c *taskCountsCatalog) DropIndex(context.Context, int64, int64) error     { return c.err }
 func (c *taskCountsCatalog) DropIndexes(context.Context, []*model.Index) error { return c.err }
 
+// List serves indexes and segment indexes through ListIndexes and
+// ListSegmentIndexes.
+func (c *taskCountsCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.IndexType:
+		indexes, err := c.ListIndexes(ctx)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	case metastore.SegmentIndexType:
+		collectionID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return res, err
+		}
+		tasks, err := c.ListSegmentIndexes(ctx, collectionID)
+		for _, task := range tasks {
+			res.Values = append(res.Values, task)
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// Update fails with err like every write of this fixture.
+func (c *taskCountsCatalog) Update(context.Context, ...metastore.UpdateAction) error { return c.err }
+
 // The reference retains the old full-scan predicate. Tests compare after every
 // publication, including failed persistence, not just the final aggregate.
 func scanIndexTaskCounts(m *IndexMeta) indexTaskStateCounts {

@@ -79,7 +79,7 @@ type snapshotExportMeta struct {
 }
 
 func NewSnapshotExportMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*snapshotExportMeta, error) {
-	jobs, err := catalog.ListExportSnapshotJobs(ctx)
+	jobs, err := metastore.ListValues[*datapb.ExportSnapshotJob](ctx, catalog, metastore.ExportSnapshotJobType, nil)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to load snapshot export jobs")
 	}
@@ -97,7 +97,7 @@ func NewSnapshotExportMeta(ctx context.Context, catalog metastore.DataCoordCatal
 		if _, exists := meta.jobs.Get(job.GetJobId()); exists {
 			return nil, merr.WrapErrDataIntegrityMsg("duplicate snapshot export job %d", job.GetJobId())
 		}
-		tasks, err := catalog.ListExportSnapshotTasks(ctx, job.GetJobId())
+		tasks, err := metastore.ListExportSnapshotTasks(ctx, catalog, job.GetJobId())
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to load snapshot export tasks")
 		}
@@ -320,10 +320,10 @@ func (m *snapshotExportMeta) DropJob(ctx context.Context, jobID int64) error {
 	m.locks.Lock(jobID)
 	defer m.locks.Unlock(jobID)
 	// Keep the job until its task prefix is removed; a restart can retry cleanup.
-	if err := m.catalog.DropExportSnapshotTasks(ctx, jobID); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropExportSnapshotTasks(jobID)); err != nil {
 		return merr.Wrap(err, "failed to drop snapshot export tasks")
 	}
-	if err := m.catalog.DropExportSnapshotJob(ctx, jobID); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropExportSnapshotJob(jobID)); err != nil {
 		return merr.Wrap(err, "failed to drop snapshot export job")
 	}
 	m.mu.Lock()
@@ -339,7 +339,7 @@ func (m *snapshotExportMeta) DropJob(ctx context.Context, jobID int64) error {
 func (m *snapshotExportMeta) DropUncreatedJob(ctx context.Context, jobID int64) error {
 	m.locks.Lock(jobID)
 	defer m.locks.Unlock(jobID)
-	if err := m.catalog.DropExportSnapshotJob(ctx, jobID); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropExportSnapshotJob(jobID)); err != nil {
 		return merr.Wrap(err, "failed to drop uncertain snapshot export job")
 	}
 	return nil
@@ -388,15 +388,20 @@ func (m *snapshotExportMeta) save(ctx context.Context, jobID int64, job *datapb.
 	if size > 1<<20 {
 		return merr.WrapErrServiceInternalMsg("snapshot export metadata exceeds size limit")
 	}
-	var err error
-	switch {
-	case len(tasks) != 0 || len(removed) != 0:
-		err = m.catalog.SaveExportSnapshotTasks(ctx, jobID, job, tasks, removed)
-	case job != nil:
-		err = m.catalog.SaveExportSnapshotJob(ctx, job)
-	default:
+	actions := make([]metastore.UpdateAction, 0, len(tasks)+len(removed)+1)
+	for _, task := range tasks {
+		actions = append(actions, metastore.SaveExportSnapshotTask(jobID, task))
+	}
+	for _, id := range removed {
+		actions = append(actions, metastore.DropExportSnapshotTask(jobID, id))
+	}
+	if job != nil {
+		actions = append(actions, metastore.SaveExportSnapshotJob(job))
+	}
+	if len(actions) == 0 {
 		return nil
 	}
+	err := m.catalog.Update(ctx, actions...)
 	if err == nil {
 		return nil
 	}

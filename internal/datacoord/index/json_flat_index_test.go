@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -57,7 +58,7 @@ func jsonFlatDefinition() *model.Index {
 
 func TestJSONFlatIndexRecoveryRemovesPendingBuildForDowngrade(t *testing.T) {
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	m := NewSegmentIndexMeta(catalog)
 	m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
 	m.updateCollectionIndex(jsonFlatDefinition())
@@ -90,7 +91,7 @@ func TestJSONFlatIndexRecoveryRemovesUndispatchedBuilds(t *testing.T) {
 	for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_Retry} {
 		t.Run(state.String(), func(t *testing.T) {
 			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 			m := NewSegmentIndexMeta(catalog)
 			m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
 			m.updateCollectionIndex(jsonFlatDefinition())
@@ -197,7 +198,7 @@ func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 	im := NewSegmentIndexMeta(catalog)
 	var schema *schemapb.CollectionSchema
 	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
@@ -273,7 +274,7 @@ func TestJSONFlatBackfillFieldLifecycle(t *testing.T) {
 	work, pending = inspector.scan(ctx)
 	assert.Empty(t, work)
 	assert.Zero(t, pending)
-	rows, err := catalog.ListSegmentIndexes(ctx, flat.CollectionID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, flat.CollectionID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.NotEmpty(t, rows[0].IndexFileKeys)
@@ -289,7 +290,7 @@ func TestJSONFlatBackfillFieldLifecycle(t *testing.T) {
 	_, err = im.StageSegmentIndexMutation(meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: original.BuildID})
 	im.UnlockBuildIDs([]int64{original.BuildID})
 	assert.ErrorIs(t, err, meta.ErrSegmentIndexBackfillSkipped)
-	rows, err = catalog.ListSegmentIndexes(ctx, flat.CollectionID)
+	rows, err = metastore.ListSegmentIndexes(ctx, catalog, flat.CollectionID)
 	require.NoError(t, err)
 	assert.Equal(t, []*model.SegmentIndex{original}, rows)
 }
@@ -576,7 +577,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 				return &meta.CollectionInfo{ID: 1, Schema: schema}, nil
 			}).Maybe()
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
-			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 			scheduler.EXPECT().Enqueue(mock.Anything).Return().Maybe()
 			inspector := NewIndexInspector(context.Background(), nil, nil, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
@@ -591,7 +592,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 				wantCalls = 1
 			}
 			alloc.AssertNumberOfCalls(t, "AllocID", wantCalls)
-			catalog.AssertNumberOfCalls(t, "CreateSegmentIndex", wantCalls)
+			catalog.AssertNumberOfCalls(t, "Update", wantCalls)
 			scheduler.AssertNumberOfCalls(t, "Enqueue", wantCalls)
 			if original != nil {
 				retained, ok := im.GetIndexJob(original.BuildID)
@@ -727,8 +728,8 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 
 func TestJSONFlatCoordinatorRetirementAfterSchedulerRebase(t *testing.T) {
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(merr.ErrServiceUnavailable).Once()
-	catalog.EXPECT().DropSegmentIndex(mock.Anything, int64(1), int64(0), int64(100), int64(1000)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	im := NewSegmentIndexMeta(catalog)
 	im.updateCollectionIndex(jsonFlatDefinition())
 	var schema *schemapb.CollectionSchema

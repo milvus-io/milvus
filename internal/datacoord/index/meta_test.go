@@ -33,7 +33,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
@@ -58,16 +57,16 @@ import (
 func TestReloadFromKV(t *testing.T) {
 	t.Run("ListIndexes_fail", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, errors.New("mock"))
-		catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), errors.New("mock"))
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil).Maybe()
 		_, err := NewIndexMeta(context.TODO(), catalog, []int64{0})
 		assert.Error(t, err)
 	})
 
 	t.Run("ListSegmentIndexes_fails", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, errors.New("mock"))
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{}), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), errors.New("mock"))
 
 		_, err := NewIndexMeta(context.TODO(), catalog, []int64{0})
 		assert.Error(t, err)
@@ -75,21 +74,21 @@ func TestReloadFromKV(t *testing.T) {
 
 	t.Run("ok", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{
 			{
 				CollectionID: 1,
 				IndexID:      1,
 				IndexName:    "dix",
 				CreateTime:   1,
 			},
-		}, nil)
+		}), nil)
 
-		catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.SegmentIndex{
 			{
 				SegmentID: 1,
 				IndexID:   1,
 			},
-		}, nil)
+		}), nil)
 
 		mt, err := NewIndexMeta(context.TODO(), catalog, []int64{0})
 		assert.NoError(t, err)
@@ -110,14 +109,14 @@ func TestReloadFromKV(t *testing.T) {
 		var deadSize uint64 = 3000
 
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{
 			{CollectionID: collID, IndexID: aliveIndexID, IndexName: "alive", IsDeleted: false},
 			{CollectionID: collID, IndexID: deadIndexID, IndexName: "dead", IsDeleted: true},
-		}, nil)
-		catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{
+		}), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.SegmentIndex{
 			{SegmentID: 10, CollectionID: collID, IndexID: aliveIndexID, BuildID: 100, IndexSerializedSize: aliveSize},
 			{SegmentID: 20, CollectionID: collID, IndexID: deadIndexID, BuildID: 200, IndexSerializedSize: deadSize},
-		}, nil)
+		}), nil)
 
 		mt, err := NewIndexMeta(context.TODO(), catalog, []int64{collID})
 		assert.NoError(t, err)
@@ -391,7 +390,7 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 // one-distinct-index-per-field conflict.
 func TestMeta_PlanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("CreateIndex", mock.Anything, mock.Anything).Return(nil)
+	catalog.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 
 	resolvedIndexParams := []*commonpb.KeyValuePair{
@@ -489,10 +488,7 @@ func TestMeta_PlanCreateIndex(t *testing.T) {
 	)
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("CreateIndex",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalog.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 	m := NewSegmentIndexMeta(catalog)
 
@@ -622,10 +618,8 @@ func TestMeta_PlanCreateIndex_NameUniqueness(t *testing.T) {
 	)
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	// NewIndexMeta loads the meta cache, which asks the catalog for its snapshot.
-	catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 
 	m, err := NewIndexMeta(context.Background(), catalog, nil)
@@ -743,10 +737,7 @@ func TestMeta_CreateIndex(t *testing.T) {
 
 	t.Run("success", func(t *testing.T) {
 		sc := catalogmocks.NewDataCoordCatalog(t)
-		sc.On("CreateIndex",
-			mock.Anything,
-			mock.Anything,
-		).Return(nil)
+		sc.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 		m := NewSegmentIndexMeta(sc)
 		err := m.CreateIndex(context.TODO(), indexModel)
@@ -755,10 +746,7 @@ func TestMeta_CreateIndex(t *testing.T) {
 
 	t.Run("save fail", func(t *testing.T) {
 		ec := catalogmocks.NewDataCoordCatalog(t)
-		ec.On("CreateIndex",
-			mock.Anything,
-			mock.Anything,
-		).Return(errors.New("fail"))
+		ec.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(errors.New("fail"))
 
 		m := NewSegmentIndexMeta(ec)
 		indexModel.IndexID = 4
@@ -769,16 +757,10 @@ func TestMeta_CreateIndex(t *testing.T) {
 
 func TestMeta_AddSegmentIndex(t *testing.T) {
 	sc := catalogmocks.NewDataCoordCatalog(t)
-	sc.On("CreateSegmentIndex",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	sc.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 	ec := catalogmocks.NewDataCoordCatalog(t)
-	ec.On("CreateSegmentIndex",
-		mock.Anything,
-		mock.Anything,
-	).Return(errors.New("fail"))
+	ec.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(errors.New("fail"))
 
 	m := NewSegmentIndexMeta(ec)
 	m.SegmentIndexes = typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
@@ -836,6 +818,8 @@ func TestMeta_GetIndexIDByName(t *testing.T) {
 	metakv := mockkv.NewMetaKv(t)
 	metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 	metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 
 	m := NewSegmentIndexMeta(&datacoord.Catalog{MetaKv: metakv})
@@ -891,6 +875,8 @@ func TestMeta_GetSegmentIndexState(t *testing.T) {
 	metakv := mockkv.NewMetaKv(t)
 	metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 	metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 
 	m := NewSegmentIndexMeta(&datacoord.Catalog{MetaKv: metakv})
@@ -1144,15 +1130,9 @@ func TestMeta_MarkIndexAsDeleted(t *testing.T) {
 		indexName = "default_idx"
 	)
 	sc := catalogmocks.NewDataCoordCatalog(t)
-	sc.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalogmocks.ExpectSaves(sc, metastore.IndexType, nil)
 	ec := catalogmocks.NewDataCoordCatalog(t)
-	ec.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(errors.New("fail"))
+	catalogmocks.ExpectSaves(ec, metastore.IndexType, errors.New("fail"))
 
 	m := NewSegmentIndexMeta(sc)
 	m.Indexes = map[UniqueID]map[UniqueID]*model.Index{
@@ -1217,9 +1197,9 @@ func TestIndexDDLDoesNotHoldFieldIndexLockAcrossCatalogIO(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, indexes []*model.Index) error {
-			if indexes[0].CollectionID == 1 {
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).RunAndReturn(
+		func(_ context.Context, actions ...metastore.UpdateAction) error {
+			if actions[0].Entry.(*model.Index).CollectionID == 1 {
 				close(entered)
 				<-release
 			}
@@ -1329,7 +1309,8 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 	)
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType),
+		catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 
 	meta := NewSegmentIndexMeta(catalog)
 	meta.Indexes[collectionID] = map[UniqueID]*model.Index{
@@ -1689,10 +1670,7 @@ func TestMeta_IsIndexExist(t *testing.T) {
 
 func updateSegmentIndexMeta(t *testing.T) *IndexMeta {
 	sc := catalogmocks.NewDataCoordCatalog(t)
-	sc.On("AlterSegmentIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalogmocks.ExpectSaves(sc, metastore.SegmentIndexType, nil)
 
 	indexBuildInfo := NewSegmentIndexBuildInfo()
 	indexBuildInfo.Add(&model.SegmentIndex{
@@ -1759,10 +1737,7 @@ func updateSegmentIndexMeta(t *testing.T) *IndexMeta {
 func TestMeta_UpdateVersion(t *testing.T) {
 	m := updateSegmentIndexMeta(t)
 	ec := catalogmocks.NewDataCoordCatalog(t)
-	ec.On("AlterSegmentIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(errors.New("fail"))
+	catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 
 	t.Run("success", func(t *testing.T) {
 		err := m.UpdateVersion(meta.BuildID, meta.NodeID)
@@ -1799,6 +1774,8 @@ func TestMeta_FinishTask(t *testing.T) {
 		metakv := mockkv.NewMetaKv(t)
 		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 		m.Catalog = &datacoord.Catalog{
 			MetaKv: metakv,
 		}
@@ -1829,7 +1806,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 		t.Helper()
 
 		sc := catalogmocks.NewDataCoordCatalog(t)
-		sc.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+		sc.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 
 		segIdx := &model.SegmentIndex{
 			SegmentID:             meta.SegID,
@@ -1933,10 +1910,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 func TestMeta_BuildIndex(t *testing.T) {
 	m := updateSegmentIndexMeta(t)
 	ec := catalogmocks.NewDataCoordCatalog(t)
-	ec.On("AlterSegmentIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(errors.New("fail"))
+	catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 
 	t.Run("success", func(t *testing.T) {
 		err := m.BuildIndex(meta.BuildID)
@@ -1982,10 +1956,7 @@ func TestMeta_DeleteTask_Error(t *testing.T) {
 
 	t.Run("segment update failed", func(t *testing.T) {
 		ec := catalogmocks.NewDataCoordCatalog(t)
-		ec.On("AlterSegmentIndexes",
-			mock.Anything,
-			mock.Anything,
-		).Return(errors.New("fail"))
+		catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 		m.Catalog = ec
 
 		m.SegmentBuildInfo.Add(&model.SegmentIndex{
@@ -2056,7 +2027,7 @@ func TestRemoveIndex(t *testing.T) {
 		expectedErr := errors.New("error")
 		catalog := catalogmocks.NewDataCoordCatalog(t)
 		catalog.EXPECT().
-			DropIndex(mock.Anything, mock.Anything, mock.Anything).
+			Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).
 			Return(expectedErr)
 
 		m := NewSegmentIndexMeta(catalog)
@@ -2068,7 +2039,7 @@ func TestRemoveIndex(t *testing.T) {
 	t.Run("remove index ok", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)
 		catalog.EXPECT().
-			DropIndex(mock.Anything, mock.Anything, mock.Anything).
+			Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).
 			Return(nil)
 
 		m := &IndexMeta{
@@ -2098,9 +2069,9 @@ func TestRemoveSegmentIndex(t *testing.T) {
 	t.Run("drop segment index fail", func(t *testing.T) {
 		expectedErr := errors.New("error")
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		catalog.EXPECT().
-			DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).
 			Return(expectedErr)
 		m := NewSegmentIndexMeta(catalog)
 		err := m.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
@@ -2120,9 +2091,9 @@ func TestRemoveSegmentIndex(t *testing.T) {
 
 	t.Run("remove segment index ok", func(t *testing.T) {
 		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		catalog.EXPECT().
-			DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).
 			Return(nil)
 
 		m := NewSegmentIndexMeta(catalog)
@@ -2202,7 +2173,7 @@ func TestRemoveSegmentIndexConcurrentCreateDifferentIndex(t *testing.T) {
 		t.Fatal("new index creation did not finish after GC")
 	}
 	require.NoError(t, createErr)
-	rows, err := catalog.ListSegmentIndexes(ctx, old.CollectionID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, old.CollectionID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, created.BuildID, rows[0].BuildID)
@@ -2714,7 +2685,7 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// setup adds one in-progress segment index (size=0).
 	setup := func(t *testing.T) (*IndexMeta, *catalogmocks.DataCoordCatalog) {
 		m, catalog := newMeta(t)
-		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		m.updateSegmentIndex(&model.SegmentIndex{
 			SegmentID:           segID,
 			CollectionID:        collID,
@@ -2752,7 +2723,7 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// alive. RemoveSegmentIndex is the only place the size gets reclaimed.
 	t.Run("RemoveSegmentIndex subtracts when index alive (segment drop)", func(t *testing.T) {
 		m, catalog := setup(t)
-		catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 		finish(t, m, serializedSize)
 		assert.NoError(t, m.RemoveSegmentIndex(context.TODO(), buildID))
 		assert.Equal(t, float64(0), gauge(t),
@@ -2800,9 +2771,9 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// steps can leave it negative.
 	t.Run("DropCollection then GC Remove must not go negative", func(t *testing.T) {
 		m, catalog := setup(t)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropIndex(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(nil)
 		finish(t, m, serializedSize)
 		assert.Equal(t, float64(serializedSize), gauge(t))
 
@@ -2821,7 +2792,7 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// MarkIndexAsDeleted subtracts gauge immediately — alive index only.
 	t.Run("MarkIndexAsDeleted subtracts gauge immediately", func(t *testing.T) {
 		m, catalog := setup(t)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 		// Build finishes — gauge goes up.
 		finish(t, m, serializedSize)
@@ -2839,8 +2810,8 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// change the gauge (GC never touches it).
 	t.Run("GC after MarkIndexAsDeleted is gauge-neutral", func(t *testing.T) {
 		m, catalog := setup(t)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 
 		finish(t, m, serializedSize)
 		// Drop the index — gauge goes to 0.
@@ -2858,7 +2829,7 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// them, so AddSegmentIndex must count them into the gauge itself.
 	t.Run("AddSegmentIndex in Finished state counts preloaded size", func(t *testing.T) {
 		m, catalog := newMeta(t)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 		require.NoError(t, m.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
 			SegmentID:           segID,
@@ -2877,8 +2848,8 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// the size, MarkIndexAsDeleted subtracts it, net zero.
 	t.Run("AddSegmentIndex preloaded then MarkIndexAsDeleted nets zero", func(t *testing.T) {
 		m, catalog := newMeta(t)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 		require.NoError(t, m.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
 			SegmentID:           segID,
@@ -2899,7 +2870,7 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 	// late FinishTask only changes the inactive raw size.
 	t.Run("FinishTask after MarkIndexAsDeleted does not re-add gauge", func(t *testing.T) {
 		m, catalog := setup(t)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 		// Drop the index BEFORE the build finishes — gauge stays 0.
 		require.NoError(t, m.MarkIndexAsDeleted(context.TODO(), collID, []UniqueID{indexID}))
@@ -2919,8 +2890,8 @@ func TestSegmentIndexTaskStatesAlwaysPersistToEtcd(t *testing.T) {
 		t.Run(fmt.Sprintf("manifest=%t", enabled), func(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, enabled)
 			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
-			catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Times(2)
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Times(2)
 			m := &IndexMeta{
 				ctx:              context.TODO(),
 				Catalog:          catalog,
@@ -3150,8 +3121,7 @@ func TestIndexMeta_AllDenseWithDiskIndex_Concurrent(t *testing.T) {
 	}
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	m := &IndexMeta{
 		ctx:     context.TODO(),
 		Catalog: catalog,
@@ -3273,7 +3243,7 @@ func TestIndexMeta_WritersAreCopyOnWrite(t *testing.T) {
 	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
 	ctx := context.Background()
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
 
@@ -3296,7 +3266,7 @@ func TestIndexMeta_WritersAreCopyOnWrite(t *testing.T) {
 func TestIndexMeta_MarkIndexAsDeletedSharesParams(t *testing.T) {
 	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
 	before := m.Indexes[collID][indexID]
@@ -3350,7 +3320,7 @@ func TestUpdateCollectionIndex_SharesParams(t *testing.T) {
 func TestAlterIndex_DoesNotLeakAcrossCollections(t *testing.T) {
 	ctx := context.Background()
 	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-alter-old"))
 	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-alter-old"))

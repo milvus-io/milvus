@@ -27,6 +27,7 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -73,11 +74,11 @@ func TestCompactionUnavailableResult(t *testing.T) {
 					dropped = true
 				}).Return(nil).Once()
 				expected := task.ShadowClone(ctask.SetState(datapb.CompactionTaskState_pipelining), ctask.SetNodeID(meta.NullNodeID))
-				catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-					Run(func(_ context.Context, saved *datapb.CompactionTask) {
+				catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+					Run(mocks.RunSaved(func(_ context.Context, saved *datapb.CompactionTask) {
 						require.True(t, dropped)
 						require.True(t, proto.Equal(expected, saved))
-					}).Return(nil).Once()
+					})).Return(nil).Once()
 
 				task.QueryTaskOnWorker(cluster)
 				require.True(t, proto.Equal(expected, task.GetTaskProto()))
@@ -118,7 +119,7 @@ func TestMixCompactionDeletedErrorAfterSaveFailure(t *testing.T) {
 	cluster.EXPECT().QueryCompaction(int64(20), query).
 		Return(nil, merr.WrapErrCompactionResultNotFound("terminal task has no payload")).Once()
 	cluster.EXPECT().DropCompaction(int64(20), int64(10)).Return(nil).Once()
-	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
 		Return(merr.WrapErrServiceUnavailableMsg("meta unavailable")).Once()
 
 	task.QueryTaskOnWorker(cluster)
@@ -128,10 +129,10 @@ func TestMixCompactionDeletedErrorAfterSaveFailure(t *testing.T) {
 	// This does not assert a particular Hummer error code or the DataNode protocol.
 	cluster.EXPECT().QueryCompaction(int64(20), query).
 		Return(nil, merr.WrapErrServiceInternalMsg("task 10 deleted")).Once()
-	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-		Run(func(_ context.Context, saved *datapb.CompactionTask) {
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+		Run(mocks.RunSaved(func(_ context.Context, saved *datapb.CompactionTask) {
 			require.True(t, proto.Equal(expected, saved))
-		}).Return(nil).Once()
+		})).Return(nil).Once()
 
 	task.QueryTaskOnWorker(cluster)
 	require.True(t, proto.Equal(expected, task.GetTaskProto()))

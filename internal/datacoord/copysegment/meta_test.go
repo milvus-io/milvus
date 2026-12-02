@@ -52,19 +52,19 @@ func (s *CopySegmentMetaSuite) SetupTest() {
 	s.collectionID = 1
 
 	s.catalog = mocks.NewDataCoordCatalog(s.T())
-	s.catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	s.catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	s.broker = broker.NewMockBroker(s.T())
 
@@ -86,19 +86,19 @@ func TestCopySegmentMeta(t *testing.T) {
 
 func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_Success() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(s.T())
 
@@ -113,8 +113,8 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_Success() {
 
 func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_ListJobsError() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, errors.New("list jobs error"))
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), errors.New("list jobs error"))
 
 	copyMeta, err := NewCopySegmentMeta(context.TODO(), catalog, nil, nil, nil, nil)
 	s.Error(err)
@@ -124,9 +124,9 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_ListJobsError() {
 
 func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_ListTasksError() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, errors.New("list tasks error"))
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), errors.New("list tasks error"))
 
 	copyMeta, err := NewCopySegmentMeta(context.TODO(), catalog, nil, nil, nil, nil)
 	s.Error(err)
@@ -136,7 +136,7 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_ListTasksError() {
 
 func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreJobs() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 
 	restoredJobs := []*datapb.CopySegmentJob{
 		{
@@ -151,18 +151,18 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreJobs() {
 		},
 	}
 
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(restoredJobs, nil)
-	catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(restoredJobs), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(s.T())
 
@@ -185,7 +185,7 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreJobs() {
 
 func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreTasks() {
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 
 	restoredTasks := []*datapb.CopySegmentTask{
 		{
@@ -202,18 +202,18 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreTasks() {
 		},
 	}
 
-	catalog.EXPECT().ListCopySegmentJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListCopySegmentTasks(mock.Anything).Return(restoredTasks, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(restoredTasks), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(s.T())
 
@@ -235,7 +235,7 @@ func (s *CopySegmentMetaSuite) TestNewCopySegmentMeta_RestoreTasks() {
 }
 
 func (s *CopySegmentMetaSuite) TestAddJob_Success() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -256,7 +256,7 @@ func (s *CopySegmentMetaSuite) TestAddJob_Success() {
 }
 
 func (s *CopySegmentMetaSuite) TestAddJob_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(errors.New("catalog error"))
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(errors.New("catalog error"))
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -276,7 +276,7 @@ func (s *CopySegmentMetaSuite) TestAddJob_CatalogError() {
 }
 
 func (s *CopySegmentMetaSuite) TestUpdateJob_Success() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
 
 	// Add a job first
 	job := &Job{
@@ -303,7 +303,7 @@ func (s *CopySegmentMetaSuite) TestUpdateJob_Success() {
 }
 
 func (s *CopySegmentMetaSuite) TestUpdateJobInState_AppliesOnlyWhenStateMatches() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -351,8 +351,8 @@ func (s *CopySegmentMetaSuite) TestUpdateJob_NotFound() {
 }
 
 func (s *CopySegmentMetaSuite) TestUpdateJob_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(errors.New("catalog error")).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(errors.New("catalog error")).Once()
 
 	// Add a job first
 	job := &Job{
@@ -374,7 +374,7 @@ func (s *CopySegmentMetaSuite) TestUpdateJob_CatalogError() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetJob() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -396,7 +396,7 @@ func (s *CopySegmentMetaSuite) TestGetJob() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetJobBy() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(3)
 
 	// Add multiple jobs
 	jobs := []*Job{
@@ -448,7 +448,7 @@ func (s *CopySegmentMetaSuite) TestGetJobBy() {
 }
 
 func (s *CopySegmentMetaSuite) TestCountJobBy() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(3)
 
 	// Add multiple jobs
 	for i := 0; i < 3; i++ {
@@ -473,8 +473,8 @@ func (s *CopySegmentMetaSuite) TestCountJobBy() {
 }
 
 func (s *CopySegmentMetaSuite) TestRemoveJob_Success() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentJob(mock.Anything, int64(100)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentJobType)).Return(nil)
 
 	// Add a job
 	job := &Job{
@@ -502,8 +502,8 @@ func (s *CopySegmentMetaSuite) TestRemoveJob_NotFound() {
 }
 
 func (s *CopySegmentMetaSuite) TestRemoveJob_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentJob(mock.Anything, int64(100)).Return(errors.New("catalog error"))
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentJobType)).Return(errors.New("catalog error"))
 
 	// Add a job
 	job := &Job{
@@ -526,7 +526,7 @@ func (s *CopySegmentMetaSuite) TestRemoveJob_CatalogError() {
 }
 
 func (s *CopySegmentMetaSuite) TestAddTask_Success() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
 
 	task := &Task{
 		CopyMeta: s.copyMeta,
@@ -550,7 +550,7 @@ func (s *CopySegmentMetaSuite) TestAddTask_Success() {
 }
 
 func (s *CopySegmentMetaSuite) TestAddTask_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(errors.New("catalog error"))
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(errors.New("catalog error"))
 
 	task := &Task{
 		CopyMeta: s.copyMeta,
@@ -573,7 +573,7 @@ func (s *CopySegmentMetaSuite) TestAddTask_CatalogError() {
 }
 
 func (s *CopySegmentMetaSuite) TestUpdateTask_Success() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 
 	// Add a task first
 	task := &Task{
@@ -604,8 +604,8 @@ func (s *CopySegmentMetaSuite) TestUpdateTask_Success() {
 
 func (s *CopySegmentMetaSuite) TestUpdateTask_SaveFailureLeavesCacheUnchanged() {
 	// AddTask persists fine; the subsequent UpdateTask save fails.
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(errors.New("etcd unavailable")).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(errors.New("etcd unavailable")).Once()
 
 	task := &Task{
 		CopyMeta: s.copyMeta,
@@ -640,7 +640,7 @@ func (s *CopySegmentMetaSuite) TestUpdateTask_NotFound() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetTask() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
 
 	task := &Task{
 		CopyMeta: s.copyMeta,
@@ -665,7 +665,7 @@ func (s *CopySegmentMetaSuite) TestGetTask() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetTaskBy() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
 
 	// Add multiple tasks
 	tasks := []struct {
@@ -711,7 +711,7 @@ func (s *CopySegmentMetaSuite) TestGetTaskBy() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetTasksByJobID() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
 
 	// Create tasks for different jobs
 	tasks := []struct {
@@ -758,7 +758,7 @@ func (s *CopySegmentMetaSuite) TestGetTasksByJobID() {
 }
 
 func (s *CopySegmentMetaSuite) TestGetTasksByCollectionID() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
 
 	// Create tasks for different collections
 	tasks := []struct {
@@ -805,8 +805,8 @@ func (s *CopySegmentMetaSuite) TestGetTasksByCollectionID() {
 }
 
 func (s *CopySegmentMetaSuite) TestSecondaryIndexCleanup() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
 
 	// Add tasks
 	task1 := &Task{
@@ -856,8 +856,8 @@ func (s *CopySegmentMetaSuite) TestSecondaryIndexCleanup() {
 }
 
 func (s *CopySegmentMetaSuite) TestRemoveTask_Success() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, int64(1001)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentTaskType)).Return(nil)
 
 	// Add a task
 	task := &Task{
@@ -888,8 +888,8 @@ func (s *CopySegmentMetaSuite) TestRemoveTask_NotFound() {
 }
 
 func (s *CopySegmentMetaSuite) TestRemoveTask_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, int64(1001)).Return(errors.New("catalog error"))
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CopySegmentTaskType)).Return(errors.New("catalog error"))
 
 	// Add a task
 	task := &Task{
@@ -963,8 +963,8 @@ func (s *CopySegmentMetaSuite) TestUpdateJobStateAndReleaseRef_NotFound() {
 // TestUpdateJobStateAndReleaseRef_CatalogError verifies that if the catalog save fails,
 // job state is preserved (no partial transition).
 func (s *CopySegmentMetaSuite) TestUpdateJobStateAndReleaseRef_CatalogError() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(errors.New("catalog error")).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Once()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(errors.New("catalog error")).Once()
 
 	snapshotName := "snap_err"
 	job := &Job{

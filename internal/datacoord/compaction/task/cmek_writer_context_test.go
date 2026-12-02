@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -94,11 +95,11 @@ func TestCompactionRejectsUnavailableWriterContext(t *testing.T) {
 			alloc.AssertNotCalled(t, "AllocID", mock.Anything)
 
 			cluster := session.NewMockCluster(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, saved *datapb.CompactionTask) error {
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+				RunAndReturn(mocks.OnSaved(func(_ context.Context, saved *datapb.CompactionTask) error {
 					require.Equal(t, datapb.CompactionTaskState_failed, saved.GetState())
 					return nil
-				}).Once()
+				})).Once()
 			task.CreateTaskOnWorker(42, cluster, task.GetTaskResource())
 			require.Equal(t, datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 			alloc.AssertNotCalled(t, "AllocN", mock.Anything)

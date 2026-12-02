@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -2134,7 +2135,7 @@ func (s *CompactionTriggerSuite) SetupTest() {
 	s.vecFieldID = 400
 	s.channel = "dml_0_100v0"
 	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, s.channel, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil)
 
 	seg1 := &meta.SegmentInfo{
 		SegmentInfo:   s.genSeg(1, 60),

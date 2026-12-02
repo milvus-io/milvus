@@ -31,7 +31,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -569,11 +571,9 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	server, catalog, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
 	// All segment metadata succeeds, but the final job write fails.
-	patch := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).
-		When(func(_ *datacoordkv.Catalog, _ context.Context, job *datapb.ImportJob) bool {
-			return job.GetState() == internalpb.ImportJobState_Completed
-		}).
-		Return(context.DeadlineExceeded).Build()
+	patch := failImportJobSave(func(job *datapb.ImportJob) bool {
+		return job.GetState() == internalpb.ImportJobState_Completed
+	})
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	patch.UnPatch()
 	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
@@ -615,7 +615,7 @@ func TestImportCommitCallbackRejectsTimestampBeforeRows(t *testing.T) {
 func TestImportCommitCallbackRetriesCommitPhasePersistence(t *testing.T) {
 	server, _, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
-	patch := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).Return(context.DeadlineExceeded).Build()
+	patch := failImportJobSave(func(*datapb.ImportJob) bool { return true })
 	defer patch.UnPatch()
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	require.Equal(t, internalpb.ImportJobState_Uncommitted, server.importMeta.GetJob(ctx, 1).GetState())
@@ -788,9 +788,10 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 		}
 	}
 	err = func() error {
-		failure := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).
-			When(func(_ *datacoordkv.Catalog, _ context.Context, job *datapb.ImportJob) bool {
-				return job.GetState() == internalpb.ImportJobState_Completed
+		failure := mockey.Mock((*datacoordkv.Catalog).Update).
+			When(func(_ *datacoordkv.Catalog, _ context.Context, actions ...metastore.UpdateAction) bool {
+				job, ok := catalogmocks.SavedValue[*datapb.ImportJob](actions)
+				return ok && job.GetState() == internalpb.ImportJobState_Completed
 			}).
 			Return(context.DeadlineExceeded).Build()
 		defer failure.UnPatch()
@@ -817,7 +818,7 @@ func TestImportCommitTransformFenceSurvivesRecovery(t *testing.T) {
 		WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).
 		IntoImmutableMessage(walimplstest.NewTestMessageID(1))
 	result := message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).Return(context.DeadlineExceeded).Build()
+	failure := failImportJobSave(func(*datapb.ImportJob) bool { return true })
 	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), context.DeadlineExceeded)
 	failure.UnPatch()
 	require.Empty(t, server.importMeta.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
@@ -851,4 +852,19 @@ func TestImportPendingJobCapsFlushCertificate(t *testing.T) {
 		job.(*bulkimport.Job).TransformCommitTimeticks = map[string]uint64{"v1": 200, "v2": 300}
 	}))
 	check(map[string]uint64{"v1": 200, "v2": 300})
+}
+
+// failImportJobSave fails, with context.DeadlineExceeded, every catalog
+// Update that saves an import job matching fail; other Updates run.
+func failImportJobSave(fail func(job *datapb.ImportJob) bool) *mockey.Mocker {
+	var origin func(*datacoordkv.Catalog, context.Context, ...metastore.UpdateAction) error
+	return mockey.Mock((*datacoordkv.Catalog).Update).Origin(&origin).
+		To(func(kc *datacoordkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+			for _, action := range actions {
+				if job, ok := action.Entry.(*datapb.ImportJob); ok && fail(job) {
+					return context.DeadlineExceeded
+				}
+			}
+			return origin(kc, ctx, actions...)
+		}).Build()
 }

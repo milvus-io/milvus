@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -110,7 +111,14 @@ func TestRestoreTargetDeletionRetriesDurableFailure(t *testing.T) {
 		checker, job := newRestoreTargetDropChecker(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, true)
 		mockey.Mock((*restoreCollectionTarget).IsCollectionDropped).Return(true, nil).Build()
 		unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
-		save := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).Return(merr.ErrServiceUnavailable).Build()
+		var updateOrigin func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		save := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&updateOrigin).
+			To(func(kc *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+				if metastore.Writes(actions, metastore.CopySegmentJobType) {
+					return merr.ErrServiceUnavailable
+				}
+				return updateOrigin(kc, ctx, actions...)
+			}).Build()
 		require.False(t, checker.checkRestoreTarget(job))
 		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, checker.CopyMeta.GetJob(t.Context(), job.GetJobId()).GetState())
 		require.Zero(t, unpin.Times())

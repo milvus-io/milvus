@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -109,11 +110,11 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			t.Cleanup(mt.CloseManifestCommitExecutor)
 
 			for id := 0; id < retainedTaskCount; id++ {
-				require.NoError(t, catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+				require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 					TaskId: int64(id + 1), CollectionId: meta.RestartCollID,
 					State:           datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
 					CleanupPrefixes: []string{fmt.Sprintf("%s/index_files/%d/1/10/2001/", root, orphanBase+id)},
-				}))
+				})))
 			}
 			copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, mt, dm.IndexMeta, nil, nil)
 			require.NoError(t, err)

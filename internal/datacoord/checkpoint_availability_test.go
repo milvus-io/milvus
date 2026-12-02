@@ -53,7 +53,7 @@ func TestRecycleChannelCPMetaReadsCollectionView(t *testing.T) {
 				"cluster-rootcoord-dm_1_123v0": nil,
 				"cluster-rootcoord-dm_0_124v0": nil,
 			}
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(checkpoints, nil).Once()
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(checkpoints), nil).Once()
 			if !tc.coll.IsCreated() {
 				// Once per collection, not per channel.
 				catalog.EXPECT().GcConfirm(mock.Anything, mock.Anything, int64(-1)).Return(tc.confirm).Twice()
@@ -64,7 +64,7 @@ func TestRecycleChannelCPMetaReadsCollectionView(t *testing.T) {
 				for _, id := range []int64{123, 124} {
 					catalog.EXPECT().Update(mock.Anything, metastore.DeleteSegmentChangeGroupsOfCollection(id)).Return(nil).Once()
 				}
-				catalog.EXPECT().DropChannelCheckpoint(mock.Anything, mock.Anything).Return(nil).Times(3)
+				catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.ChannelCheckpointType)).Return(nil).Times(3)
 			}
 			store := metacache.NewMetaStore(catalog)
 			if tc.coll != nil {
@@ -92,7 +92,7 @@ func TestRecycleChannelCPMetaSkipsCanceledAndPaused(t *testing.T) {
 	checkpoints := map[string]*msgpb.MsgPosition{
 		"cluster-rootcoord-dm_0_123v0": nil,
 	}
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(checkpoints, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(checkpoints), nil).Twice()
 	store := metacache.NewMetaStore(catalog)
 	m := &meta.Meta{Catalog: catalog, MetaStore: store, ChannelSync: meta.NewChannelSync()}
 	store.LoadChannelCheckpoints(checkpoints)

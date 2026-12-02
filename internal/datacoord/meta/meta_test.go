@@ -2196,14 +2196,14 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 	channel1Entered := make(chan struct{})
 	releaseChannel1 := make(chan struct{})
 	channel2Entered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel1, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel1Entered)
 			<-releaseChannel1
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel2, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel2Entered)
 			return nil
 		}).Once()
@@ -2279,14 +2279,14 @@ func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *tes
 	batchEntered := make(chan struct{})
 	releaseBatch := make(chan struct{})
 	singleEntered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-		RunAndReturn(func(context.Context, []*msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(batchEntered)
 			<-releaseBatch
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(singleEntered)
 			return nil
 		}).Once()
@@ -2316,7 +2316,7 @@ func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *tes
 		case <-batchDone:
 		case <-time.After(3 * time.Second):
 		}
-		t.Fatal("batch update did not enter SaveChannelCheckpoints")
+		t.Fatal("batch update did not enter the catalog Update")
 	}
 
 	singleStarted := make(chan struct{})

@@ -258,90 +258,62 @@ func TestCatalog_Update_DropRefreshJobAndTasks(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.Equal(t, []string{
-		buildExternalCollectionRefreshTaskKey(1001),
-		buildExternalCollectionRefreshTaskKey(1002),
-		buildExternalCollectionRefreshJobKey(1),
+		"datacoord-meta/external-collection-refresh-task/1001",
+		"datacoord-meta/external-collection-refresh-task/1002",
+		"datacoord-meta/external-collection-refresh-job/1",
 	}, removals)
 }
 
-// TestCatalog_Update_RefreshEntries_RejectsUnsupportedType proves a
-// RefreshTaskEntry/RefreshJobEntry paired with an action type it does not
-// implement is rejected, with no KV call. A RefreshTaskEntry supports
-// ActionAdd (save) and ActionDelete (remove); a RefreshJobEntry supports
-// ActionUpdate (save) and ActionDelete (remove).
-func TestCatalog_Update_RefreshEntries_RejectsUnsupportedType(t *testing.T) {
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
-
-	err := c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: metastore.RefreshTaskEntry{TaskID: 1}})
-	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
-
-	err = c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionAdd, Entry: metastore.RefreshJobEntry{JobID: 1}})
-	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
-}
-
-// TestCatalog_Update_AddRefreshTask_RejectsNilTask proves a RefreshTaskEntry
-// ActionAdd with a nil Task is rejected with no KV call.
-func TestCatalog_Update_AddRefreshTask_RejectsNilTask(t *testing.T) {
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
-	err := c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionAdd, Entry: metastore.RefreshTaskEntry{}})
-	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
-}
-
-// TestCatalog_Update_SaveRefreshJob_RejectsNilJob proves a RefreshJobEntry
-// ActionUpdate with a nil Job is rejected with no KV call.
-func TestCatalog_Update_SaveRefreshJob_RejectsNilJob(t *testing.T) {
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
-	err := c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: metastore.RefreshJobEntry{}})
-	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
-}
-
-// TestCatalog_Update_AddRefreshTasksAndSaveJobEncodingMatchesLegacy proves the
-// composite create-side write (AddRefreshTask x N + SaveRefreshJob) persists
-// byte-identical kvs to the legacy per-object catalog methods
-// (SaveExternalCollectionRefreshTask + SaveExternalCollectionRefreshJob), and
-// that the job save lands last among the saves (the commit marker).
-func TestCatalog_Update_AddRefreshTasksAndSaveJobEncodingMatchesLegacy(t *testing.T) {
+// TestCatalog_Update_SaveRefreshTasksAndJobEncodingMatchesLegacy proves the
+// composite create-side write (SaveRefreshTask x N + SaveRefreshJob) persists
+// the legacy keys and proto values in one txn, and that the job, composed
+// last, lands last on the chunked fallback.
+func TestCatalog_Update_SaveRefreshTasksAndJobEncodingMatchesLegacy(t *testing.T) {
 	task1 := &datapb.ExternalCollectionRefreshTask{TaskId: 1001, JobId: 7, CollectionId: 3}
 	task2 := &datapb.ExternalCollectionRefreshTask{TaskId: 1002, JobId: 7, CollectionId: 3}
 	job := &datapb.ExternalCollectionRefreshJob{JobId: 7, CollectionId: 3, TaskIds: []int64{1001, 1002}}
+	encode := func(m proto.Message) string {
+		b, err := proto.Marshal(m)
+		assert.NoError(t, err)
+		return string(b)
+	}
+	jobKey := "datacoord-meta/external-collection-refresh-job/7"
+	legacy := map[string]string{
+		"datacoord-meta/external-collection-refresh-task/1001": encode(task1),
+		"datacoord-meta/external-collection-refresh-task/1002": encode(task2),
+		jobKey: encode(job),
+	}
+	actions := []metastore.UpdateAction{
+		metastore.SaveRefreshTask(task1),
+		metastore.SaveRefreshTask(task2),
+		metastore.SaveRefreshJob(job),
+	}
 
-	// Legacy: three independent Saves.
-	legacySaves := make(map[string]string)
+	// Fits: one MultiSaveAndRemove.
+	var compositeSaves map[string]string
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, k string, v string) error {
-		legacySaves[k] = v
-		return nil
-	}).Times(3)
-	c := NewCatalog(metakv, "", "")
-	assert.NoError(t, c.SaveExternalCollectionRefreshTask(context.TODO(), task1))
-	assert.NoError(t, c.SaveExternalCollectionRefreshTask(context.TODO(), task2))
-	assert.NoError(t, c.SaveExternalCollectionRefreshJob(context.TODO(), job))
-
-	// Composite: one MultiSave.
-	var compositeSaves map[string]string
-	metakv2 := mocks.NewMetaKv(t)
-	metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
 			compositeSaves = saves
 			assert.Empty(t, removals)
 			return nil
 		}).Once()
-	c2 := NewCatalog(metakv2, "", "")
-	assert.NoError(t, c2.Update(context.TODO(),
-		metastore.AddRefreshTask(task1),
-		metastore.AddRefreshTask(task2),
-		metastore.SaveRefreshJob(job)))
+	assert.NoError(t, NewCatalog(metakv, "", "").Update(context.TODO(), actions...))
+	assert.Equal(t, legacy, compositeSaves)
 
-	assert.Equal(t, legacySaves, compositeSaves)
-	assert.Len(t, compositeSaves, 3)
+	// Over the limit: chunks in the caller's order, the job last.
+	var chunks []map[string]string
+	metakv2 := mocks.NewMetaKv(t)
+	metakv2.EXPECT().MaxTxnOps().Return(2).Maybe()
+	metakv2.EXPECT().MultiSave(mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, saves map[string]string) error {
+			chunks = append(chunks, saves)
+			return nil
+		}).Times(2)
+	assert.NoError(t, NewCatalog(metakv2, "", "").Update(context.TODO(), actions...))
+	assert.Len(t, chunks, 2)
+	assert.Equal(t, map[string]string{jobKey: legacy[jobKey]}, chunks[1])
 }
 
 // TestCatalog_Update_DropPartitionStatsAndAnalyzeTask proves the composite
@@ -407,24 +379,24 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 }
 
 // TestCatalog_Update_DropPartitionStats_RejectsNilInfo proves a
-// PartitionStatsEntry with a nil Info is rejected with no KV call.
+// DropPartitionStats of a nil info is rejected with no KV call.
 func TestCatalog_Update_DropPartitionStats_RejectsNilInfo(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	c := NewCatalog(metakv, "", "")
 
-	err := c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionDelete, Entry: metastore.PartitionStatsEntry{}})
+	err := c.Update(context.TODO(), metastore.DropPartitionStats(nil))
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
 }
 
-// TestCatalog_Update_AddPartitionStats_RejectsNilInfo proves a
-// PartitionStatsEntry ActionAdd with a nil Info is rejected with no KV call.
+// TestCatalog_Update_AddPartitionStats_RejectsNilInfo proves an
+// AddPartitionStats of a nil info is rejected with no KV call.
 func TestCatalog_Update_AddPartitionStats_RejectsNilInfo(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	c := NewCatalog(metakv, "", "")
 
-	err := c.Update(context.TODO(), metastore.UpdateAction{Type: metastore.ActionAdd, Entry: metastore.PartitionStatsEntry{}})
+	err := c.Update(context.TODO(), metastore.AddPartitionStats(nil))
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
 }
 
@@ -494,12 +466,6 @@ func TestCatalog_Update_SegmentIndexRejectsNilAndUnsupportedType(t *testing.T) {
 	assert.Error(t, err)
 
 	assert.Error(t, c.Update(context.TODO(), metastore.SaveSegmentIndex(nil)))
-	// PUT uses ActionUpdate; a separate create-only action is unsupported.
-	err = c.Update(context.TODO(), metastore.UpdateAction{
-		Type:  metastore.ActionAdd,
-		Entry: metastore.SegmentIndexEntry{SegmentIndex: &model.SegmentIndex{BuildID: 1}},
-	})
-	assert.Error(t, err)
 }
 
 func TestCatalog_Update_IndexRollbackEncodingAndAtomicity(t *testing.T) {
@@ -509,13 +475,9 @@ func TestCatalog_Update_IndexRollbackEncodingAndAtomicity(t *testing.T) {
 		IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"file"},
 		IndexVersion: 7, NumRows: 100, CreatedUTCTime: 123, FinishedUTCTime: 456,
 	}
-	legacyKV := mocks.NewMetaKv(t)
-	var legacy map[string]string
-	legacyKV.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, values map[string]string) error {
-		legacy = values
-		return nil
-	}).Once()
-	assert.NoError(t, NewCatalog(legacyKV, "", "").AlterSegmentIndexes(ctx, []*model.SegmentIndex{record}))
+	legacyValue, err := proto.Marshal(model.MarshalSegmentIndexModel(record))
+	assert.NoError(t, err)
+	legacy := map[string]string{BuildSegmentIndexKey(2, 3, 1, 11): string(legacyValue)}
 	for _, limit := range []int{1, 128} {
 		kv := mocks.NewMetaKv(t)
 		kv.EXPECT().MaxTxnOps().Return(limit).Maybe()

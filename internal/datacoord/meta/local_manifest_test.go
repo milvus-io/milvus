@@ -179,7 +179,7 @@ func TestReloadLocalManifestPathsReadOnlyAndLazyPersistence(t *testing.T) {
 	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) ([]*datapb.SegmentInfo, error) {
 		return []*datapb.SegmentInfo{stored}, nil
 	}).Times(3)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Times(3)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Times(3)
 	mt := NewLocalManifestTestMeta(t, catalog, cm)
 	expected := packed.MarshalManifestPath(filepath.ToSlash(filepath.Join(root, legacyBase)), 17)
 
@@ -254,7 +254,7 @@ func TestReloadLocalManifestPathsRejectInvalid(t *testing.T) {
 			original := proto.Clone(raw)
 			catalog := catalogmocks.NewDataCoordCatalog(t)
 			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{raw}, nil).Once()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Maybe()
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Maybe()
 			mt := NewLocalManifestTestMeta(t, catalog, storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
 			require.ErrorIs(t, LoadAndNormalize(context.Background(), mt, []int64{1}), merr.ErrDataIntegrity)
 			assert.Nil(t, mt.Segments.GetSegment(3), "invalid metadata must never enter the segment cache")
@@ -286,7 +286,7 @@ func TestReloadLocalManifestPathsBypass(t *testing.T) {
 			original := proto.Clone(raw)
 			catalog := catalogmocks.NewDataCoordCatalog(t)
 			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{raw}, nil).Once()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Once()
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Once()
 			var cm storage.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 			if tc.remote {
 				cm = mocks.NewChunkManager(t)

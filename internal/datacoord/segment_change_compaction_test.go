@@ -260,6 +260,10 @@ type segmentChangeProducerCatalog struct {
 }
 
 func (c *segmentChangeProducerCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if metastore.Writes(actions, metastore.CompactionTaskType) {
+		// compaction task saves are not the composite writes under test
+		return c.DataCoordCatalog.Update(ctx, actions...)
+	}
 	c.writes++
 	if c.writes == 1 {
 		c.beforeRetry()

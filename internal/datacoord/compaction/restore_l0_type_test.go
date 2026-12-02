@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	dctask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -47,7 +48,7 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 		job.CollectionId = 200
 		job.CreatesCollection = true
 		job.IdMappings = []*datapb.CopySegmentIDMapping{{TargetSegmentId: 1}, {TargetSegmentId: 2}}
-		require.NoError(t, catalog.SaveCopySegmentJob(ctx, job))
+		require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(job)))
 		for _, info := range []*datapb.SegmentInfo{
 			{ID: 1, Level: datapb.SegmentLevel_L0},
 			{ID: 2, Level: datapb.SegmentLevel_L1},
@@ -65,7 +66,7 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 			NodeID: 19, InputSegments: []int64{1}, Schema: &schemapb.CollectionSchema{Name: "restored"},
 		}
 		require.NoError(t, tasks.SaveCompactionTask(ctx, plan))
-		jobs, err := catalog.ListCopySegmentJobs(ctx)
+		jobs, err := metastore.ListValues[*datapb.CopySegmentJob](ctx, catalog, metastore.CopySegmentJobType, nil)
 		require.NoError(t, err)
 		tasks, err = ctask.NewCompactionTaskMeta(ctx, catalog)
 		require.NoError(t, err)
@@ -129,7 +130,7 @@ func TestRestoreL0DerivesEmptyTargetSet(t *testing.T) {
 	job.CollectionId = 200
 	job.CreatesCollection = true
 	job.IdMappings = []*datapb.CopySegmentIDMapping{{TargetSegmentId: 1}}
-	require.NoError(t, catalog.SaveCopySegmentJob(ctx, job))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(job)))
 	m.Segments.SetSegment(1, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 1, CollectionID: 200, InsertChannel: "v1", PartitionID: 10,
 		Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, IsImporting: true,

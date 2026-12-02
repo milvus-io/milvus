@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage/localmigrate"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -65,7 +66,7 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 
 	catalog := catalogmocks.NewDataCoordCatalog(t)
 	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{f.Segment}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 	mt := meta.NewLocalManifestTestMeta(t, catalog, f.Cm)
 	for range 2 {
 		report, err = localmigrate.Migrate(t.Context(), f.Root, opts)

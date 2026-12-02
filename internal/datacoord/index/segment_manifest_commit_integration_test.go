@@ -167,7 +167,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 	pending, exists := dm.IndexMeta.GetIndexJob(buildID)
 	require.True(t, exists)
 	require.Equal(t, commonpb.IndexState_InProgress, pending.IndexState)
-	pendingRows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+	pendingRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 	require.NoError(t, err)
 	require.Len(t, pendingRows, 1)
 	require.Equal(t, commonpb.IndexState_InProgress, pendingRows[0].IndexState)
@@ -185,7 +185,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 	require.NoError(t, err)
 	require.Len(t, persistedSegments, 1)
 	require.True(t, persistedSegments[0].GetManifestHasIndex())
-	finishedRows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+	finishedRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 	require.NoError(t, err)
 	require.Empty(t, finishedRows)
 	require.Len(t, persistedSegments[0].GetIndexSummaries(), 1)
@@ -556,14 +556,14 @@ func TestCommitSegmentManifestRetiresIndexEtcdRowWhenGated(t *testing.T) {
 		func(_ *datacoord.Catalog, _ context.Context, actions ...metastore.UpdateAction) error {
 			actionCount = len(actions)
 			for _, action := range actions {
-				entry, ok := action.Entry.(metastore.SegmentIndexEntry)
+				segIdx, ok := action.Entry.(*model.SegmentIndex)
 				if !ok {
 					continue
 				}
 				switch action.Type {
 				case metastore.ActionDelete:
 					indexDeletes++
-					assert.Equal(t, buildID, entry.SegmentIndex.BuildID)
+					assert.Equal(t, buildID, segIdx.BuildID)
 				default:
 					t.Fatal("a manifest-published finished index must retire its etcd task row")
 				}
@@ -893,7 +893,7 @@ func testSummaryModeLateCompletion(t *testing.T, replaceColumn bool) {
 		require.Len(t, entries, 1)
 		require.Equal(t, []string{"new.bin"}, entries[0].IndexFileKeys)
 	}
-	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	dm.IndexMeta.taskCounts.mu.Lock()

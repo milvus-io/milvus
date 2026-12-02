@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -87,7 +88,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 			require.Equal(t, 1, patch.Times(), "legacy worker results must read back the native manifest")
 			require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(2002))
-			persisted, err := catalog.ListSegmentIndexes(ctx, 100)
+			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, 100)
 			require.NoError(t, err)
 			require.Empty(t, persisted)
 			restarted, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, dm.IndexMeta, nil, nil)

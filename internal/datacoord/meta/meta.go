@@ -2391,8 +2391,9 @@ func (m *Meta) BatchSaveDropSegments(ctx context.Context, channel string, modSeg
 		}
 		actions = append(actions, metastore.UpdateSegment(seg.SegmentInfo))
 	}
-	// The flag delete is the visibility marker; it commits last (see
-	// DropChannelFlag -> CommitRemove), after the dropped segments.
+	// The flag delete is the visibility marker. It is the last action and
+	// the segment saves carry no commit marker, so the chunked fallback
+	// lands it after the dropped segments.
 	actions = append(actions, metastore.DropChannelFlag(channel))
 	if err := m.Catalog.Update(ctx, actions...); err != nil {
 		return err

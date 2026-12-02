@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -93,7 +94,7 @@ func TestManifestIndexBackfillRevalidatesSelectedRecord(t *testing.T) {
 			require.Error(t, err)
 			assert.Zero(t, store.CommitCount, "stale candidate must fail before manifest I/O")
 			assert.Equal(t, base, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			assert.NotEmpty(t, rows)
 			assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
@@ -127,7 +128,7 @@ func TestManifestIndexBackfillBatchRevalidatesEveryRecord(t *testing.T) {
 	assert.Zero(t, inspector.execute(ctx, work))
 	assert.Zero(t, store.CommitCount)
 	assert.Equal(t, base, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	for _, record := range records {
@@ -169,7 +170,7 @@ func TestManifestIndexBackfillPublicationPreservesReplacement(t *testing.T) {
 	assert.False(t, m.IndexCatalog.HasBuildInfo(old.BuildID))
 	assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), replacement.BuildID))
 	assert.Equal(t, replacement, m.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, replacement.BuildID, rows[0].BuildID)
@@ -218,7 +219,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 			case "segment drops":
 				assert.ErrorIs(t, err, merr.ErrSegmentNotFound)
 			}
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
@@ -228,7 +229,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 			}
 			inject = false
 			inspector.runOnce(ctx)
-			rows, err = catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err = metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			if scenario == "segment drops" {
 				assert.Len(t, rows, 1, "dropped segment remains owned by GC")
@@ -303,7 +304,7 @@ func TestManifestIndexBackfillConcurrencyAndShutdown(t *testing.T) {
 		t.Fatal("backfill did not stop after draining")
 	}
 	assert.Empty(t, entered, "queued segment groups must not enter manifest I/O after cancellation")
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(rows), 2, "unstarted work must remain durable for the next leader")
 }

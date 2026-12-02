@@ -24,7 +24,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
-	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -67,81 +66,6 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			if err := kc.applySegmentEntry(ctx, b, action.Type, e, publishesSegmentVersion(e.Segment, actions)); err != nil {
 				return err
 			}
-		case metastore.SegmentIndexEntry:
-			if e.SegmentIndex == nil {
-				return merr.WrapErrServiceInternalMsg("datacoord catalog: nil segment index in UpdateAction")
-			}
-			key := BuildSegmentIndexKey(
-				e.SegmentIndex.CollectionID,
-				e.SegmentIndex.PartitionID,
-				e.SegmentIndex.SegmentID,
-				e.SegmentIndex.BuildID,
-			)
-			switch action.Type {
-			case metastore.ActionUpdate:
-				value, err := proto.Marshal(model.MarshalSegmentIndexModel(e.SegmentIndex))
-				if err != nil {
-					return merr.Wrap(err, "encode restored segment index")
-				}
-				b.Save(key, string(value))
-			case metastore.ActionDelete:
-				// Remove, not CommitRemove: an action set containing a segment
-				// index entry never takes the ordered fallback path (see
-				// containsSegmentIndexUpdate below), so there is no visibility
-				// point to mark.
-				b.Remove(key)
-			default:
-				return unsupportedAction(action)
-			}
-		case metastore.ChannelEntry:
-			if action.Type != metastore.ActionDelete {
-				return unsupportedAction(action)
-			}
-			// CommitRemove keeps the flag delete last, so any earlier ops in
-			// this composite write land before it on the ordered fallback path.
-			b.CommitRemove(buildChannelRemovePath(e.Channel))
-		case metastore.RefreshTaskEntry:
-			switch action.Type {
-			case metastore.ActionAdd:
-				// Same encoding as catalog.SaveExternalCollectionRefreshTask.
-				if e.Task == nil {
-					return merr.WrapErrServiceInternalMsg("datacoord catalog: nil refresh task in UpdateAction")
-				}
-				value, err := proto.Marshal(e.Task)
-				if err != nil {
-					return err
-				}
-				b.Save(buildExternalCollectionRefreshTaskKey(e.Task.GetTaskId()), string(value))
-			case metastore.ActionDelete:
-				b.Remove(buildExternalCollectionRefreshTaskKey(e.TaskID))
-			default:
-				return unsupportedAction(action)
-			}
-		case metastore.RefreshJobEntry:
-			switch action.Type {
-			case metastore.ActionUpdate:
-				// Same encoding as catalog.SaveExternalCollectionRefreshJob.
-				// CommitSave marks the job save as the visibility point: the
-				// job is the failover anchor for its tasks, so every
-				// RefreshTaskEntry save above must land before it on the
-				// ordered fallback path.
-				if e.Job == nil {
-					return merr.WrapErrServiceInternalMsg("datacoord catalog: nil refresh job in UpdateAction")
-				}
-				value, err := proto.Marshal(e.Job)
-				if err != nil {
-					return err
-				}
-				b.CommitSave(buildExternalCollectionRefreshJobKey(e.Job.GetJobId()), string(value))
-			case metastore.ActionDelete:
-				// CommitRemove marks the job removal as the visibility point:
-				// the job is the failover anchor for its tasks, so every
-				// RefreshTaskEntry removal above must land before it on the
-				// ordered fallback path.
-				b.CommitRemove(buildExternalCollectionRefreshJobKey(e.JobID))
-			default:
-				return unsupportedAction(action)
-			}
 		case metastore.DataViewEntry:
 			if action.Type != metastore.ActionAdd {
 				return unsupportedAction(action)
@@ -172,52 +96,17 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			}
 			b.CommitSave(buildCurrentPartitionStatsVersionPath(e.CollectionID, e.PartitionID, e.VChannel),
 				strconv.FormatInt(e.Version, 10))
-		case metastore.PartitionStatsEntry:
-			if e.Info == nil {
-				return merr.WrapErrServiceInternalMsg("datacoord catalog: nil partition stats info in UpdateAction")
-			}
-			switch action.Type {
-			case metastore.ActionAdd:
-				// Same encoding as catalog.SavePartitionStatsInfo: clone, then
-				// buildPartitionStatsInfoKv. In a clustering publication
-				// bundle the stats info is a preparatory write; the version
-				// pointer joins the group and DataView in the final commit set.
-				cloned := proto.Clone(e.Info).(*datapb.PartitionStatsInfo)
-				k, v, err := buildPartitionStatsInfoKv(cloned)
-				if err != nil {
-					return err
-				}
-				b.Save(k, v)
-			case metastore.ActionDelete:
-				// CommitRemove marks the partition-stats info removal as the
-				// visibility point for a partition-stats-and-analyze-task
-				// cleanup: the analyze task removal and any
-				// PartitionStatsVersionEntry rollback above must land before it
-				// on the ordered fallback path.
-				b.CommitRemove(buildPartitionStatsInfoPath(e.Info))
-			default:
-				return unsupportedAction(action)
-			}
 		default:
 			return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
 		}
 	}
-	if containsSegmentIndexUpdate(actions) {
+	if metastore.Writes(actions, metastore.SegmentIndexType) {
 		// A segment index removal and the segment manifest pointer that
 		// publishes or retracts its artifact must land together. Refuse a
 		// chunked fallback that could expose only half of the transition.
 		return txn.CommitWithoutFallback(ctx, kc.MetaKv, b)
 	}
 	return txn.Commit(ctx, kc.MetaKv, b)
-}
-
-func containsSegmentIndexUpdate(actions []metastore.UpdateAction) bool {
-	for _, action := range actions {
-		if _, ok := action.Entry.(metastore.SegmentIndexEntry); ok {
-			return true
-		}
-	}
-	return false
 }
 
 // publishesSegmentVersion identifies a first Flush publication. Later compaction

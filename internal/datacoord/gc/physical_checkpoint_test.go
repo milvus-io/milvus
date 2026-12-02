@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	kvstreamingnode "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
@@ -116,9 +117,9 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			channels := []string{pchannel + "_1v0", pchannel + "_2v0", pchannel + "_1v0", "healthy_3v0"}
 			paths := make([]string, len(channels))
 			for i, channel := range channels {
-				marker := kvdatacoord.NonRemoveFlagTomestone
+				marker := metastore.ChannelFlagAdded
 				if tc.removed {
-					marker = kvdatacoord.RemoveFlagTomestone
+					marker = metastore.ChannelFlagRemoved
 				}
 				require.NoError(t, kv.Save(ctx, path.Join(kvdatacoord.ChannelRemovePrefix, channel), marker))
 				// A stale or even dropped historical checkpoint must have no influence.

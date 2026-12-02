@@ -264,46 +264,6 @@ func buildSegmentKv(segment *datapb.SegmentInfo) (string, string, error) {
 	return key, segBytes, nil
 }
 
-func buildCompactionTaskKV(task *datapb.CompactionTask) (string, string, error) {
-	valueBytes, err := proto.Marshal(task)
-	if err != nil {
-		return "", "", merr.WrapErrSerializationFailed(err, "marshal CompactionTask: %d/%d/%d", task.TriggerID, task.PlanID, task.CollectionID)
-	}
-	key := buildCompactionTaskPath(task)
-	return key, string(valueBytes), nil
-}
-
-func buildCompactionTaskPath(task *datapb.CompactionTask) string {
-	return fmt.Sprintf("%s/%s/%d/%d", CompactionTaskPrefix, task.GetType(), task.TriggerID, task.PlanID)
-}
-
-func buildCompactionTargetKV(record *datapb.CompactionTarget) (string, string, error) {
-	valueBytes, err := proto.Marshal(record)
-	if err != nil {
-		return "", "", merr.WrapErrSerializationFailed(err, "marshal CompactionTarget: %d/%d", record.GetTargetID(), record.GetCollectionID())
-	}
-	key := buildCompactionTargetPath(record.GetTargetID())
-	return key, string(valueBytes), nil
-}
-
-func buildCompactionTargetPath(targetID int64) string {
-	return fmt.Sprintf("%s/%d", CompactionTargetPrefix, targetID)
-}
-
-func buildPartitionStatsInfoKv(info *datapb.PartitionStatsInfo) (string, string, error) {
-	valueBytes, err := proto.Marshal(info)
-	if err != nil {
-		return "", "", merr.WrapErrSerializationFailed(err, "marshal collection clustering compaction info: %d", info.CollectionID)
-	}
-	key := buildPartitionStatsInfoPath(info)
-	return key, string(valueBytes), nil
-}
-
-// buildPartitionStatsInfoPath
-func buildPartitionStatsInfoPath(info *datapb.PartitionStatsInfo) string {
-	return fmt.Sprintf("%s/%d/%d/%s/%d", PartitionStatsInfoPrefix, info.CollectionID, info.PartitionID, info.VChannel, info.Version)
-}
-
 func buildCurrentPartitionStatsVersionPath(collID, partID int64, channel string) string {
 	return fmt.Sprintf("%s/%d/%d/%s", PartitionStatsCurrentVersionPrefix, collID, partID, channel)
 }
@@ -343,15 +303,6 @@ func buildFieldStatslogPathPrefix(collectionID typeutil.UniqueID, partitionID ty
 	return fmt.Sprintf("%s/%d/%d/%d/", SegmentStatslogPathPrefix, collectionID, partitionID, segmentID)
 }
 
-// buildChannelRemovePath builds vchannel remove flag path
-func buildChannelRemovePath(channel string) string {
-	return fmt.Sprintf("%s/%s", ChannelRemovePrefix, channel)
-}
-
-func buildChannelCPKey(vChannel string) string {
-	return fmt.Sprintf("%s/%s", ChannelCheckpointPrefix, vChannel)
-}
-
 func BuildIndexKey(collectionID, indexID int64) string {
 	return fmt.Sprintf("%s/%d/%d", util.FieldIndexPrefix, collectionID, indexID)
 }
@@ -360,68 +311,12 @@ func BuildSegmentIndexKey(collectionID, partitionID, segmentID, buildID int64) s
 	return fmt.Sprintf("%s/%d/%d/%d/%d", util.SegmentIndexPrefix, collectionID, partitionID, segmentID, buildID)
 }
 
-func buildSegmentIndexCollectionPrefix(collectionID typeutil.UniqueID) string {
-	return fmt.Sprintf("%s/%d/", util.SegmentIndexPrefix, collectionID)
-}
-
 func buildCollectionPrefix(collectionID typeutil.UniqueID) string {
 	return fmt.Sprintf("%s/%d/", SegmentPrefix, collectionID)
 }
 
 func buildPartitionPrefix(collectionID, partitionID typeutil.UniqueID) string {
 	return fmt.Sprintf("%s/%d/%d/", SegmentPrefix, collectionID, partitionID)
-}
-
-func buildImportJobKey(jobID int64) string {
-	return fmt.Sprintf("%s/%d", ImportJobPrefix, jobID)
-}
-
-func buildImportTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", ImportTaskPrefix, taskID)
-}
-
-func buildReshardTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", ReshardTaskPrefix, taskID)
-}
-
-func buildImportTaskV3Key(taskID int64) string {
-	return fmt.Sprintf("%s/%d", ImportTaskV3Prefix, taskID)
-}
-
-func buildPreImportTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", PreImportTaskPrefix, taskID)
-}
-
-func buildPreImportTaskV3Key(taskID int64) string {
-	return fmt.Sprintf("%s/%d", PreImportTaskV3Prefix, taskID)
-}
-
-func buildCopySegmentJobKey(jobID int64) string {
-	return fmt.Sprintf("%s/%d", CopySegmentJobPrefix, jobID)
-}
-
-func buildCopySegmentTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", CopySegmentTaskPrefix, taskID)
-}
-
-func buildStatsTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", StatsTaskPrefix, taskID)
-}
-
-func buildExternalCollectionRefreshJobKey(jobID int64) string {
-	return fmt.Sprintf("%s/%d", ExternalCollectionRefreshJobPrefix, jobID)
-}
-
-func buildExternalCollectionRefreshTaskKey(taskID int64) string {
-	return fmt.Sprintf("%s/%d", ExternalCollectionRefreshTaskPrefix, taskID)
-}
-
-func buildSnapshotKey(collectionID int64, snapshotID int64) string {
-	return fmt.Sprintf("%s/%d/%d", SnapshotPrefix, collectionID, snapshotID)
-}
-
-func buildExportSnapshotJobKey(jobID int64) string {
-	return fmt.Sprintf("%s/%d", ExportSnapshotJobPrefix, jobID)
 }
 
 func buildDataViewVersionPrefix(collectionID int64) string {

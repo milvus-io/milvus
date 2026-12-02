@@ -158,7 +158,7 @@ func TestSnapshotManager_CreateSnapshot_DrainsIndexGC(t *testing.T) {
 	t.Cleanup(metadata.LoaderCancel)
 	catalog := &snapshotRegistrationCatalogTarget{}
 	metadata.catalog = catalog
-	save := mockey.Mock((*snapshotRegistrationCatalogTarget).SaveSnapshot).Return(nil).Build()
+	save := mockey.Mock((*snapshotRegistrationCatalogTarget).Update).Return(nil).Build()
 	defer save.UnPatch()
 	alloc := &restoreAllocatorTarget{}
 	var nextID atomic.Int64
@@ -2029,9 +2029,10 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 				}
 				return nil
 			}).Build().UnPatch()
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).SaveChannelCheckpoint).To(func(_ context.Context, channel string, _ *msgpb.MsgPosition) error {
+			defer mockey.Mock((*snapshotRegistrationCatalogTarget).Update).To(func(_ context.Context, actions ...metastore.UpdateAction) error {
+				require.True(t, metastore.Writes(actions, metastore.ChannelCheckpointType))
 				checkpoints++
-				require.Equal(t, "dst-ch", channel)
+				require.Equal(t, "dst-ch", actions[0].Entry.(*msgpb.MsgPosition).GetChannelName())
 				return nil
 			}).Build().UnPatch()
 			defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(2001), int64(2002), nil).Build().UnPatch()

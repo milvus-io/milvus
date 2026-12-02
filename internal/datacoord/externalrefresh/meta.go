@@ -111,7 +111,7 @@ func (m *ExternalCollectionRefreshMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("externalCollectionRefreshMeta-reloadFromKV")
 
 	// Load jobs
-	jobs, err := m.catalog.ListExternalCollectionRefreshJobs(m.ctx)
+	jobs, err := metastore.ListValues[*datapb.ExternalCollectionRefreshJob](m.ctx, m.catalog, metastore.RefreshJobType, nil)
 	if err != nil {
 		mlog.Error(m.ctx, "failed to load external collection refresh jobs", mlog.Err(err))
 		return err
@@ -122,7 +122,7 @@ func (m *ExternalCollectionRefreshMeta) reloadFromKV() error {
 	}
 
 	// Load tasks
-	tasks, err := m.catalog.ListExternalCollectionRefreshTasks(m.ctx)
+	tasks, err := metastore.ListValues[*datapb.ExternalCollectionRefreshTask](m.ctx, m.catalog, metastore.RefreshTaskType, nil)
 	if err != nil {
 		mlog.Error(m.ctx, "failed to load external collection refresh tasks", mlog.Err(err))
 		return err
@@ -192,7 +192,7 @@ func (m *ExternalCollectionRefreshMeta) AddJob(job *datapb.ExternalCollectionRef
 		mlog.Int64("collectionID", job.GetCollectionId()),
 		mlog.String("collectionName", job.GetCollectionName()))
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, job); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(job)); err != nil {
 		mlog.Warn(m.ctx, "save refresh job failed",
 			mlog.Int64("jobID", job.GetJobId()),
 			mlog.Err(err))
@@ -332,7 +332,7 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 		return false, nil
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); err != nil {
 		mlog.Warn(m.ctx,
 			opName+" failed",
 			mlog.Int64("jobID", jobID),
@@ -521,7 +521,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 			cloneJob.State = indexpb.JobState_JobStateFailed
 			cloneJob.FailReason = err.Error()
 			cloneJob.EndTime = time.Now().UnixMilli()
-			if saveErr := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); saveErr != nil {
+			if saveErr := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); saveErr != nil {
 				mlog.Warn(m.ctx, "update job state after pre-apply failed",
 					mlog.Int64("jobID", jobID),
 					mlog.Err(saveErr))
@@ -549,7 +549,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 		}
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); err != nil {
 		mlog.Warn(m.ctx, "update job state with pre-apply failed",
 			mlog.Int64("jobID", jobID),
 			mlog.Err(err))
@@ -647,7 +647,7 @@ func (m *ExternalCollectionRefreshMeta) AddTasksToJob(jobID int64, tasks []*data
 	cloneJob := proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
 	actions := make([]metastore.UpdateAction, 0, len(tasks)+1)
 	for _, task := range tasks {
-		actions = append(actions, metastore.AddRefreshTask(task))
+		actions = append(actions, metastore.SaveRefreshTask(task))
 		cloneJob.TaskIds = append(cloneJob.TaskIds, task.GetTaskId())
 	}
 	actions = append(actions, metastore.SaveRefreshJob(cloneJob))
@@ -749,7 +749,7 @@ func (m *ExternalCollectionRefreshMeta) AddTask(task *datapb.ExternalCollectionR
 		mlog.Int64("jobID", task.GetJobId()),
 		mlog.Int64("collectionID", task.GetCollectionId()))
 
-	if err := m.catalog.SaveExternalCollectionRefreshTask(m.ctx, task); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshTask(task)); err != nil {
 		mlog.Warn(m.ctx, "save refresh task failed",
 			mlog.Int64("taskID", task.GetTaskId()),
 			mlog.Err(err))
@@ -941,7 +941,7 @@ func (m *ExternalCollectionRefreshMeta) mutateTask(
 		return false, nil, nil
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshTask(m.ctx, cloneTask); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshTask(cloneTask)); err != nil {
 		mlog.Warn(m.ctx,
 			opName+" failed",
 			mlog.FieldJobID(cloneTask.GetJobId()),

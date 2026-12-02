@@ -137,10 +137,11 @@ func TestAnalyzeTask_ListAndGet(t *testing.T) {
 }
 
 // TestAnalyzeTask_ComposesWithUnmigratedTypes covers a partition-stats
-// cleanup: a registered analyze-task delete and the typed (not migrated)
-// partition-stats actions in one Update. On the chunked fallback the analyze
-// task removal is flushed first; the version pointer and the partition-stats
-// info removal, both commit ops, land together in the final txn.
+// cleanup: the registered analyze-task and partition-stats info deletes and
+// the typed version pointer in one Update. On the chunked fallback, which a
+// cleanup of three ops takes only under a txn limit below three, the
+// removals are flushed first in the caller's order and the version pointer,
+// a commit op, lands last.
 func TestAnalyzeTask_ComposesWithUnmigratedTypes(t *testing.T) {
 	ctx := context.Background()
 	info := &datapb.PartitionStatsInfo{CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 100}
@@ -153,9 +154,8 @@ func TestAnalyzeTask_ComposesWithUnmigratedTypes(t *testing.T) {
 	require.NoError(t, catalog.Update(ctx, actions...))
 	calls := r.recorded()
 	require.Len(t, calls, 2)
-	require.Equal(t, []string{goldenAnalyzeTaskKey}, calls[0].removals)
+	require.Equal(t, []string{goldenAnalyzeTaskKey, buildPartitionStatsInfoPath(info)}, calls[0].removals)
 	require.Empty(t, calls[0].saves)
 	require.Equal(t, map[string]string{buildCurrentPartitionStatsVersionPath(1, 2, "ch-1"): "90"}, calls[1].saves)
-	require.Equal(t, []string{buildPartitionStatsInfoPath(info)}, calls[1].removals,
-		"the commit ops land last, in one txn")
+	require.Empty(t, calls[1].removals, "the commit op lands last")
 }

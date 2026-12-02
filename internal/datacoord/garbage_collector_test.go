@@ -38,7 +38,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -124,20 +126,8 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T)
 	}).Build()
 	defer mock3.UnPatch()
 
-	mock4 := mockey.Mock((*datacoord.Catalog).ListChannelCheckpoint).To(func(c *datacoord.Catalog, ctx context.Context) (map[string]*msgpb.MsgPosition, error) {
-		return map[string]*msgpb.MsgPosition{}, nil
-	}).Build()
-	defer mock4.UnPatch()
-
-	mock5 := mockey.Mock((*datacoord.Catalog).ListIndexes).To(func(c *datacoord.Catalog, ctx context.Context) ([]*model.Index, error) {
-		return []*model.Index{}, nil
-	}).Build()
+	mock5 := patchIndexLists([]*model.Index{}, []*model.SegmentIndex{}, map[string]*msgpb.MsgPosition{})
 	defer mock5.UnPatch()
-
-	mock6 := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).To(func(c *datacoord.Catalog, ctx context.Context, collectionID int64) ([]*model.SegmentIndex, error) {
-		return []*model.SegmentIndex{}, nil
-	}).Build()
-	defer mock6.UnPatch()
 
 	dropSegmentCalled := false
 	var droppedSegment *datapb.SegmentInfo
@@ -236,9 +226,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 		}).Build()
 	defer mock1.UnPatch()
 
-	mock2 := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).To(func(c *datacoord.Catalog, ctx context.Context, collectionID int64) ([]*model.SegmentIndex, error) {
-		return []*model.SegmentIndex{segIdx1, segIdx2}, nil
-	}).Build()
+	mock2 := patchIndexLists(nil, []*model.SegmentIndex{segIdx1, segIdx2}, nil)
 	defer mock2.UnPatch()
 
 	mock3 := mockey.Mock(mt.GetSegment).To(func(ctx context.Context, segmentID int64) *meta.SegmentInfo {
@@ -507,14 +495,8 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
 	mockListLoadedSegments := mockey.Mock((*ServerHandler).ListLoadedSegments).Return([]int64{}, nil).Build()
 	defer mockListLoadedSegments.UnPatch()
 
-	mockListChannelCP := mockey.Mock((*datacoord.Catalog).ListChannelCheckpoint).Return(map[string]*msgpb.MsgPosition{}, nil).Build()
-	defer mockListChannelCP.UnPatch()
-
-	mockListIndexes := mockey.Mock((*datacoord.Catalog).ListIndexes).Return([]*model.Index{}, nil).Build()
+	mockListIndexes := patchIndexLists([]*model.Index{}, []*model.SegmentIndex{}, map[string]*msgpb.MsgPosition{})
 	defer mockListIndexes.UnPatch()
-
-	mockListSegmentIndexes := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).Return([]*model.SegmentIndex{}, nil).Build()
-	defer mockListSegmentIndexes.UnPatch()
 
 	dropSegmentCalled := false
 	mockDropSegment := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
@@ -1742,4 +1724,23 @@ func TestGarbageCollector_recycleUnusedBinlogFiles_TextAndJSONStats_SegmentNil(t
 		"gc/json_stats/3/503/1/100/10/1003/103/shared_key_index/json_file_gc",
 		"gc/json_key_index_log/502/1/100/10/1003/102/json_file_gc",
 	}, removedFiles)
+}
+
+// patchIndexLists patches the catalog's List to return indexes for field
+// indexes, segIndexes for segment indexes and checkpoints for channel
+// checkpoints; a nil argument lists the store.
+func patchIndexLists(indexes []*model.Index, segIndexes []*model.SegmentIndex, checkpoints map[string]*msgpb.MsgPosition) *mockey.Mocker {
+	var origin func(*datacoord.Catalog, context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error)
+	return mockey.Mock((*datacoord.Catalog).List).Origin(&origin).To(
+		func(c *datacoord.Catalog, ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.ListOptions) (metastore.ListResult, error) {
+			switch {
+			case t == metastore.IndexType && indexes != nil:
+				return catalogmocks.ListResultOf(indexes), nil
+			case t == metastore.SegmentIndexType && segIndexes != nil:
+				return catalogmocks.ListResultOf(segIndexes), nil
+			case t == metastore.ChannelCheckpointType && checkpoints != nil:
+				return catalogmocks.ChannelCheckpointsResult(checkpoints), nil
+			}
+			return origin(c, ctx, t, coordinate, opts)
+		}).Build()
 }

@@ -94,9 +94,12 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 		require.True(t, ok)
 		assert.True(t, proto.Equal(&indexpb.AnalyzeTask{TaskID: 55}, task), "%v", task)
 		assert.Equal(t, metastore.ActionDelete, gotActions[1].Type)
-		psEntry, ok := gotActions[1].Entry.(metastore.PartitionStatsEntry)
+		dropped, ok := gotActions[1].Entry.(*datapb.PartitionStatsInfo)
 		require.True(t, ok)
-		assert.Same(t, info, psEntry.Info)
+		assert.True(t, proto.Equal(&datapb.PartitionStatsInfo{
+			CollectionID: info.GetCollectionID(), PartitionID: info.GetPartitionID(),
+			VChannel: info.GetVChannel(), Version: info.GetVersion(),
+		}, dropped), "%v", dropped)
 
 		// Memory updated after success.
 		assert.Nil(t, am.GetTask(55))
@@ -147,9 +150,12 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 			CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 90,
 		}, gotActions[1].Entry)
 		assert.Equal(t, metastore.ActionDelete, gotActions[2].Type)
-		psEntry, ok := gotActions[2].Entry.(metastore.PartitionStatsEntry)
+		dropped, ok := gotActions[2].Entry.(*datapb.PartitionStatsInfo)
 		require.True(t, ok)
-		assert.Same(t, info, psEntry.Info)
+		assert.True(t, proto.Equal(&datapb.PartitionStatsInfo{
+			CollectionID: info.GetCollectionID(), PartitionID: info.GetPartitionID(),
+			VChannel: info.GetVChannel(), Version: info.GetVersion(),
+		}, dropped), "%v", dropped)
 
 		// Memory updated after success: rollback applied, dropped info gone.
 		assert.Equal(t, int64(90), psm.GetCurrentPartitionStatsVersion(1, 2, "ch-1"))

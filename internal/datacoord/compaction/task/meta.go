@@ -81,7 +81,7 @@ func NewCompactionTaskMeta(ctx context.Context, catalog metastore.DataCoordCatal
 
 func (csm *CompactionTaskMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("compactionTaskMeta-reloadFromKV")
-	compactionTasks, err := csm.catalog.ListCompactionTask(csm.ctx)
+	compactionTasks, err := metastore.ListValues[*datapb.CompactionTask](csm.ctx, csm.catalog, metastore.CompactionTaskType, nil)
 	if err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func (csm *CompactionTaskMeta) GetCompactionTasksByTriggerID(triggerID int64) []
 func (csm *CompactionTaskMeta) SaveCompactionTask(ctx context.Context, task *datapb.CompactionTask) error {
 	csm.Lock()
 	defer csm.Unlock()
-	if err := csm.catalog.SaveCompactionTask(ctx, task); err != nil {
+	if err := csm.catalog.Update(ctx, metastore.SaveCompactionTask(task)); err != nil {
 		mlog.Error(ctx, "meta update: update compaction task fail", mlog.Err(err))
 		return err
 	}
@@ -181,7 +181,7 @@ func (csm *CompactionTaskMeta) SaveCompactionTaskMemory(task *datapb.CompactionT
 func (csm *CompactionTaskMeta) DropCompactionTask(ctx context.Context, task *datapb.CompactionTask) error {
 	csm.Lock()
 	defer csm.Unlock()
-	if err := csm.catalog.DropCompactionTask(ctx, task); err != nil {
+	if err := csm.catalog.Update(ctx, metastore.DropCompactionTask(task)); err != nil {
 		mlog.Error(ctx, "meta update: drop compaction task fail", mlog.Int64("triggerID", task.TriggerID), mlog.Int64("planID", task.PlanID), mlog.FieldCollectionID(task.CollectionID), mlog.Err(err))
 		return err
 	}
