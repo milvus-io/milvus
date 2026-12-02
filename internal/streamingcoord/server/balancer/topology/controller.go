@@ -39,6 +39,20 @@ func (c *Controller) Channels() []string {
 	return slices.Sorted(maps.Keys(c.desired))
 }
 
+// WriterNodes returns the destinations already reserved by durable writer grants.
+func (c *Controller) WriterNodes() map[string]int64 {
+	writers := make(map[string]int64, len(c.desired))
+	for name, t := range c.desired {
+		for _, m := range t.Members {
+			if m.WalReplicaId == t.WriterReplicaId {
+				writers[name] = m.NodeId
+				break
+			}
+		}
+	}
+	return writers
+}
+
 // RetryTimer wakes the balance loop while the last broadcast is still converging.
 func (c *Controller) RetryTimer() <-chan time.Time {
 	return c.retryTimer

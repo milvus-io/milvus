@@ -212,6 +212,19 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		third := wait("p", 1)
 		require.Greater(t, third.WriterTerm, second.WriterTerm)
 		require.Equal(t, first.WriterReplicaId, third.WriterReplicaId)
+
+		// A manual grant takes precedence over the current session route.
+		auto := cfg.WALBalancerPolicyAllowRebalance.SwapTempValue("false")
+		defer cfg.WALBalancerPolicyAllowRebalance.SwapTempValue(auto)
+		nodes.mu.Lock()
+		nodes.groups[3] = "primary"
+		nodes.mu.Unlock()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, b.TransferChannels(ctx, balancer.TransferChannelsRequest{
+			SourceNodeID: 1, TargetNodeID: 3, ChannelName: "p",
+		}))
+		require.Greater(t, wait("p", 3).WriterTerm, third.WriterTerm)
 		close(provider.ch)
 	})
 }

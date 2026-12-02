@@ -22,6 +22,29 @@ func assignedTransferChannel(name string, nodeID int64) *channel.PChannelMeta {
 	return m.PChannelMeta
 }
 
+func TestBalanceLayoutDuringHandoff(t *testing.T) {
+	paramtable.Init()
+	old := assignedTransferChannel("moving", 1)
+	gap := channel.NewPChannelMeta("sealed", types.AccessModeRW)
+	stable := assignedTransferChannel("stable", 1)
+	view := &channel.PChannelView{Channels: map[channel.ChannelID]*channel.PChannelMeta{
+		old.ChannelID(): old, gap.ChannelID(): gap, stable.ChannelID(): stable,
+	}}
+	nodes := map[int64]*types.StreamingNodeStatus{1: {}, 2: {}}
+	desired := map[string]int64{"moving": 2, "sealed": 2, "stable": 1}
+	layout := generateCurrentLayout(view, nodes, desired, types.AccessModeRW)
+	layout.Config.AllowRebalance = true
+	for _, ch := range []*channel.PChannelMeta{old, gap} {
+		require.EqualValues(t, 2, layout.ChannelsToNodes[ch.ChannelID()])
+		require.False(t, layout.AllowRebalance(ch.ChannelID()))
+	}
+	require.True(t, layout.AllowRebalance(stable.ChannelID()))
+	delete(nodes, 2)
+	layout = generateCurrentLayout(view, nodes, desired, types.AccessModeRW)
+	require.EqualValues(t, 1, layout.ChannelsToNodes[old.ChannelID()])
+	require.NotContains(t, layout.ChannelsToNodes, gap.ChannelID())
+}
+
 func TestPlanChannelTransfer(t *testing.T) {
 	p1, p2, p3 := assignedTransferChannel("p1", 1), assignedTransferChannel("p2", 1), assignedTransferChannel("p3", 2)
 	view := &channel.PChannelView{
