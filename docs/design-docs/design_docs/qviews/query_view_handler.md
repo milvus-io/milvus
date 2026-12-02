@@ -139,10 +139,11 @@ Views locally and starts final drain; a context error is not proof of completed
 cleanup. Later Close calls join the same shutdown. On normal migration,
 ViewSync stays open through the last Dropped report; final drain closes its
 streams and joins SegmentManager callbacks and shared workers. Only successful
-Close permits the node to destroy segcore. QueryNode's legacy migration loop
-does not wait on or count QueryViews; an empty legacy manager cannot cut short
-the handler's deadline. A QV-only node waits for Coord withdrawal or that deadline,
-without using the legacy no-active-peer shortcut.
+Close permits the node to destroy segcore. After `queryNode.migrateDataTimeout`,
+QueryNode checks for active peers while legacy resources or QueryViews are still
+migrating. A successful lookup with no active peer cancels migration and starts
+local withdrawal. An active peer or an unsuccessful lookup leaves time for
+coordinated migration until the graceful-stop deadline.
 
 ### 4.2 SN: ResourceManager + Catalog Interaction
 
