@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"path"
 	"slices"
 	"sync"
 	"time"
@@ -17,10 +18,12 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -494,7 +497,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		}
 
 		readCtx, cancel := context.WithTimeout(sm.loaderCtx, timeout)
-		snapshotData, err := sm.reader.ReadSnapshot(readCtx, info.GetS3Location(), false)
+		snapshotData, err := sm.readSnapshotReferences(readCtx, info.GetS3Location())
 		cancel()
 		if err != nil {
 			mlog.Warn(sm.loaderCtx, "failed to load RefIndex from S3",
@@ -504,7 +507,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 				mlog.Err(err))
 			refIndex.SetFailed()
 		} else {
-			refIndex.SetLoaded(snapshotData.SegmentIDs, snapshotData.BuildIDs)
+			refIndex.SetLoaded(snapshotData.GCSegmentIDs, snapshotData.BuildIDs)
 			mlog.Info(sm.loaderCtx, "loaded RefIndex from S3",
 				mlog.String("name", info.GetName()),
 				mlog.Int64("id", id))
@@ -514,6 +517,37 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		return true
 	})
 	return changed
+}
+
+func (sm *SnapshotMeta) readSnapshotReferences(ctx context.Context, location string) (*snapshotstorage.SnapshotData, error) {
+	// segment_ids describes the manifest inventory, not every file owner. Read
+	// the manifests while collection GC remains blocked to recover those owners.
+	data, err := sm.reader.ReadSnapshot(ctx, location, true)
+	if err != nil {
+		return nil, err
+	}
+	owners := typeutil.NewUniqueSet(data.SegmentIDs...)
+	for _, segment := range data.Segments {
+		owners.Insert(segment.GetSegmentId())
+		for _, field := range segment.GetDeltalogs() {
+			for _, log := range field.GetBinlogs() {
+				owner := metautil.GetSegmentIDFromDeltaLogPath(log.GetLogPath())
+				segmentRoot := path.Dir(log.GetLogPath())
+				namespace := common.SegmentDeltaLogPath
+				if path.Base(segmentRoot) == "_delta" {
+					owner = metautil.GetSegmentIDFromInsertLogPath(log.GetLogPath())
+					segmentRoot = path.Dir(segmentRoot)
+					namespace = common.SegmentInsertLogPath
+				}
+				if owner <= 0 || path.Base(path.Dir(path.Dir(path.Dir(segmentRoot)))) != namespace {
+					return nil, merr.WrapErrDataIntegrityMsg("cannot determine snapshot deltalog owner")
+				}
+				owners.Insert(owner)
+			}
+		}
+	}
+	data.GCSegmentIDs = owners.Collect()
+	return data, nil
 }
 
 // Close stops the background RefIndex loader goroutine.
@@ -578,6 +612,10 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	slices.Sort(buildIDs)
 	snapshot.SegmentIDs = segmentIDs
 	snapshot.BuildIDs = buildIDs
+	gcSegmentIDs := typeutil.NewUniqueSet(snapshot.GCSegmentIDs...)
+	gcSegmentIDs.Insert(segmentIDs...)
+	snapshot.GCSegmentIDs = gcSegmentIDs.Collect()
+	slices.Sort(snapshot.GCSegmentIDs)
 
 	// Step 2: Phase 1 (Prepare) - Save PENDING state to catalog
 	// This enables GC to cleanup orphan S3 files if subsequent steps fail
@@ -619,14 +657,14 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	// Catalog committed — safe to insert into in-memory cache and register protection.
 	sm.SnapshotID2Info.Insert(snapshot.SnapshotInfo.GetId(), snapshot.SnapshotInfo)
 	sm.SnapshotID2RefIndex.Insert(snapshot.SnapshotInfo.GetId(),
-		NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
+		NewLoadedSnapshotRefIndex(snapshot.GCSegmentIDs, buildIDs))
 	sm.addToSecondaryIndexes(snapshot.SnapshotInfo)
 
 	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
 	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
 	// with CompactionExpireTime==0, because GC protection has no TTL — otherwise the
 	// freshly-created snapshot's referenced files could be deleted by GC.
-	sm.RegisterSnapshotProtection(snapshot.SnapshotInfo, segmentIDs, buildIDs)
+	sm.RegisterSnapshotProtection(snapshot.SnapshotInfo, snapshot.GCSegmentIDs, buildIDs)
 
 	mlog.Info(context.TODO(), "snapshot saved successfully with 2PC",
 		mlog.String("s3Location", metadataFilePath),
