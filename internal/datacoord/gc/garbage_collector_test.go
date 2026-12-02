@@ -5190,3 +5190,40 @@ func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testin
 	require.NoError(t, err)
 	assert.Empty(t, rows, "retry must remove the marker even when metadata is already gone")
 }
+
+func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+	defer gc.Close()
+
+	info := &datapb.SnapshotInfo{
+		Id:               5000,
+		CollectionId:     100,
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: 1,
+	}
+	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	neighborManifestDir, neighborMetadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 50001)
+	neighborManifestPath := snapshotstorage.GetSegmentManifestPath(neighborManifestDir, 1000)
+	for _, file := range []string{manifestPath, metadataPath, neighborManifestPath, neighborMetadataPath} {
+		require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	}
+
+	gc.recycleSnapshots(ctx, nil)
+
+	rows, err := catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.NoFileExists(t, manifestPath)
+	assert.NoFileExists(t, metadataPath)
+	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
+	assert.FileExists(t, neighborMetadataPath)
+}
