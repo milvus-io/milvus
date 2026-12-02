@@ -227,11 +227,17 @@ func (m *SimpleLimiter) ApplyQuotaRequest(req *proxypb.SetRatesRequest) *commonp
 	// effective values directly, rather than reset-to-default then overwrite.
 	if full {
 		state.defaults.Store(&defaults)
+		previousControlled := state.controlled
 		state.controlled = make(map[quotasync.Key]struct{}, len(policies))
-		var replace func(quotasync.Key, *rlinternal.RateLimiterNode)
-		replace = func(k quotasync.Key, node *rlinternal.RateLimiterNode) {
-			m.installQuotaPolicy(k, node, policies[k], defaults)
-			if _, controlled := policies[k]; controlled {
+		var replace func(quotasync.Key, *rlinternal.RateLimiterNode) bool
+		replace = func(k quotasync.Key, node *rlinternal.RateLimiterNode) bool {
+			policy, controlled := policies[k]
+			// A lazy bucket may have been created after the coordinator built this snapshot.
+			if !controlled && hasQuotaScope(previousControlled, k) {
+				return false
+			}
+			m.installQuotaPolicy(k, node, policy, defaults)
+			if controlled {
 				state.controlled[k] = struct{}{}
 				delete(policies, k)
 			}
@@ -246,9 +252,12 @@ func (m *SimpleLimiter) ApplyQuotaRequest(req *proxypb.SetRatesRequest) *commonp
 				case internalpb.RateScope_Partition:
 					next.Partition = id
 				}
-				replace(next, child)
+				if !replace(next, child) {
+					node.GetChildren().Remove(id)
+				}
 				return true
 			})
+			return true
 		}
 		replace(quotasync.Key{Scope: internalpb.RateScope_Cluster}, m.rateLimiter.GetRootLimiters())
 	}
@@ -271,9 +280,6 @@ func (m *SimpleLimiter) ApplyQuotaRequest(req *proxypb.SetRatesRequest) *commonp
 			}
 			parent.GetChildren().Remove(id)
 		}
-	}
-	if full {
-		m.rateLimiter.ClearInvalidLimiterNode(req.RootLimiter)
 	}
 	state.version = target
 	state.ready.Store(true)

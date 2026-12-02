@@ -116,6 +116,46 @@ func TestQuotaSyncLossFallbackAndRelease(t *testing.T) {
 	require.NoError(t, limiter.Check(1, map[int64][]int64{100: nil}, internalpb.RateType_DMLInsert, 1))
 }
 
+func TestQuotaSyncFullPrunesRemovedScopes(t *testing.T) {
+	limiter, publisher, keptCollection := quotaSyncFixture(t)
+	removedCollection := quotasync.Key{Scope: internalpb.RateScope_Collection, DB: 1, Collection: 101}
+	removedPartition := quotasync.Key{Scope: internalpb.RateScope_Partition, DB: 1, Collection: 100, Partition: 1000}
+	lazyDB := quotasync.Key{Scope: internalpb.RateScope_Database, DB: 2}
+
+	publisher.Policies[keptCollection] = &proxypb.Limiter{Rates: []*internalpb.Rate{{Rt: internalpb.RateType_DMLInsert, R: 100}}}
+	publisher.Policies[removedCollection] = denyQuotaPolicy()
+	publisher.Policies[removedPartition] = &proxypb.Limiter{}
+	applyQuotaTest(t, limiter, publisher.Full(), quotasync.Applied)
+	require.NotNil(t, limiter.quotaNode(removedCollection, false))
+	require.NotNil(t, limiter.quotaNode(removedPartition, false))
+	keptBucket, ok := limiter.quotaNode(keptCollection, false).GetLimiters().Get(internalpb.RateType_DMLInsert)
+	require.True(t, ok)
+	now := time.Now()
+	require.True(t, keptBucket.AllowN(now, 1000))
+
+	require.True(t, publisher.PublishPatch(10, nil, map[quotasync.Key]bool{removedCollection: true, removedPartition: true}, publisher.Defaults))
+	full := publisher.Full()
+	// An admission after FULL was built can create a default bucket unknown to the publisher.
+	require.NoError(t, limiter.Check(lazyDB.DB, nil, internalpb.RateType_DMLInsert, 1))
+	lazyNode := limiter.quotaNode(lazyDB, false)
+	require.NotNil(t, lazyNode)
+	lazyBucket, ok := lazyNode.GetLimiters().Get(internalpb.RateType_DMLInsert)
+	require.True(t, ok)
+
+	applyQuotaTest(t, limiter, full, quotasync.Applied)
+	require.Equal(t, publisher.Version, limiter.quotaSync.version)
+	require.Nil(t, limiter.quotaNode(removedCollection, false))
+	require.Nil(t, limiter.quotaNode(removedPartition, false))
+	after, ok := limiter.quotaNode(keptCollection, false).GetLimiters().Get(internalpb.RateType_DMLInsert)
+	require.True(t, ok)
+	require.Same(t, keptBucket, after)
+	require.False(t, after.AllowN(now, 1))
+	require.Same(t, lazyNode, limiter.quotaNode(lazyDB, false))
+	after, ok = lazyNode.GetLimiters().Get(internalpb.RateType_DMLInsert)
+	require.True(t, ok)
+	require.Same(t, lazyBucket, after)
+}
+
 func TestQuotaSyncValidationRestartAndTokens(t *testing.T) {
 	limiter, publisher, key := quotaSyncFixture(t)
 	publisher.Policies[key] = &proxypb.Limiter{Rates: []*internalpb.Rate{{Rt: internalpb.RateType_DMLInsert, R: 100}}}
