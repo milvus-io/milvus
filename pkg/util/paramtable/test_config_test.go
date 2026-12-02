@@ -1,0 +1,249 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package paramtable
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cast"
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v2"
+	yamlv3 "gopkg.in/yaml.v3"
+
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func TestRepositoryTestConfig(t *testing.T) {
+	dir := filepath.Join("..", "..", "..", "configs")
+	t.Setenv("MILVUSCONF", dir)
+	t.Setenv("MILVUS_ENABLE_TEST_CONFIG", "true")
+	data, err := os.ReadFile(filepath.Join(dir, TestConfigFile))
+	require.NoError(t, err)
+	overrides, err := decodeRepositoryOverrides(data)
+	require.NoError(t, err)
+
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	t.Cleanup(base.Manager().Close)
+	params := NewComponentParamForConfigGeneration(base)
+	checkRepositoryOverrides(t, params, overrides)
+}
+
+func checkRepositoryOverrides(t *testing.T, params *ComponentParam, overrides map[string]any) {
+	t.Helper()
+	for key, value := range overrides {
+		require.True(t, isConfigRegistered(params.baseTable.Manager(), key), "unknown setting %q", key)
+		raw := fmt.Sprint(value)
+		coord := &params.DataCoordCfg
+		switch config.FormatKey(key) {
+		case config.FormatKey(params.LogCfg.Level.Key):
+			require.Contains(t, []string{"trace", "debug", "info", "warn", "error", "panic", "fatal"}, strings.ToLower(raw), key)
+		case config.FormatKey(params.DataNodeCfg.StorageFormat.Key):
+			require.Contains(t, []string{specutil.FormatParquet, specutil.FormatVortex}, raw, key)
+		case config.FormatKey(coord.ForceRebuildScalarSegmentIndex.Key),
+			config.FormatKey(coord.BumpSchemaVersionCompactionEnabled.Key),
+			config.FormatKey(coord.EnableAutoCompaction.Key):
+			_, err := strconv.ParseBool(raw)
+			require.NoError(t, err, key)
+		case config.FormatKey(coord.TargetVecIndexVersion.Key), config.FormatKey(coord.TargetScalarIndexVersion.Key):
+			version, err := strconv.ParseInt(raw, 10, 32)
+			require.NoError(t, err, key)
+			if config.FormatKey(key) == config.FormatKey(coord.TargetScalarIndexVersion.Key) && version != -1 {
+				require.GreaterOrEqual(t, version, int64(common.MinimalScalarIndexEngineVersion), key)
+				require.LessOrEqual(t, version, int64(common.MaximumScalarIndexEngineVersion), key)
+			}
+		default:
+			t.Fatalf("add a value check for shared test setting %q in checkRepositoryOverrides", key)
+		}
+	}
+}
+
+// Check the authored document before the deployment decoder can discard duplicate
+// keys or trailing documents. Runtime files keep the usual deployment semantics.
+func decodeRepositoryOverrides(data []byte) (map[string]any, error) {
+	decoder := yamlv3.NewDecoder(bytes.NewReader(data))
+	var doc, trailing yamlv3.Node
+	if err := decoder.Decode(&doc); err != nil {
+		if err == io.EOF {
+			return nil, nil
+		}
+		return nil, err
+	}
+	switch err := decoder.Decode(&trailing); err {
+	case nil:
+		return nil, fmt.Errorf("expected a single YAML document")
+	case io.EOF:
+	default:
+		return nil, err
+	}
+	root := doc.Content[0]
+	if root.Kind == yamlv3.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style == 0 && root.Anchor == "" {
+		return nil, nil // A document marker with no content.
+	}
+	if root.Kind != yamlv3.MappingNode {
+		return nil, fmt.Errorf("expected a configuration mapping at line %d", root.Line)
+	}
+	if err := validateRepositoryYAMLNode(root, true); err != nil {
+		return nil, err
+	}
+
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		return nil, err
+	}
+	overrides := make(map[string]any)
+	seen := typeutil.NewSet[string]()
+	for key, value := range values {
+		if err := collectRepositoryOverride(key, value, overrides, seen); err != nil {
+			return nil, err
+		}
+	}
+	return overrides, nil
+}
+
+func collectRepositoryOverride(key string, value any, overrides map[string]any, seen typeutil.Set[string]) error {
+	if children, ok := value.(map[any]any); ok {
+		if len(children) == 0 {
+			return fmt.Errorf("empty configuration section %q", key)
+		}
+		names := typeutil.NewSet[string]()
+		for child, item := range children {
+			name := cast.ToString(child)
+			if names.Contain(name) {
+				return fmt.Errorf("multiple YAML keys resolve to %q under %q", name, key)
+			}
+			names.Insert(name)
+			if err := collectRepositoryOverride(key+"."+name, item, overrides, seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	identity := config.FormatKey(key)
+	if seen.Contain(identity) {
+		return fmt.Errorf("conflicting configuration key %q", key)
+	}
+	seen.Insert(identity)
+	overrides[key] = value
+	return nil
+}
+
+func validateRepositoryYAMLNode(node *yamlv3.Node, topLevel bool) error {
+	if node.Style&yamlv3.TaggedStyle != 0 && strings.HasPrefix(node.Tag, "!!") {
+		kind := yamlv3.ScalarNode
+		switch node.Tag {
+		case "!!map", "!!set":
+			kind = yamlv3.MappingNode
+		case "!!seq", "!!omap", "!!pairs":
+			kind = yamlv3.SequenceNode
+		}
+		if node.Kind != kind {
+			return fmt.Errorf("YAML tag %s does not match the node kind at line %d", node.Tag, node.Line)
+		}
+	}
+
+	var keys typeutil.Set[string]
+	if node.Kind == yamlv3.MappingNode {
+		keys = typeutil.NewSet[string]()
+	}
+	for i, child := range node.Content {
+		// Walk definitions once. The deployment decoder validates merge sources
+		// and resolves aliases when it reads the original document.
+		if err := validateRepositoryYAMLNode(child, false); err != nil {
+			return err
+		}
+		if keys == nil || i%2 != 0 {
+			continue
+		}
+		key, err := repositoryYAMLKey(child, topLevel)
+		if err != nil {
+			return err
+		}
+		if keys.Contain(key) {
+			return fmt.Errorf("duplicate configuration key at line %d", child.Line)
+		}
+		keys.Insert(key)
+	}
+	return nil
+}
+
+func repositoryYAMLKey(node *yamlv3.Node, topLevel bool) (string, error) {
+	key := node
+	if key.Kind == yamlv3.AliasNode {
+		key = key.Alias
+	}
+	if key.Kind != yamlv3.ScalarNode {
+		return "", fmt.Errorf("expected a scalar configuration key at line %d", node.Line)
+	}
+	if key.Tag == "!!str" && (topLevel || key.Style != 0) {
+		return key.Value, nil
+	}
+
+	// A top-level map has string keys. Nested maps resolve scalar types before
+	// flattening. Use that decoder to check the spelling of keys such as on and 01.
+	encoded, err := yamlv3.Marshal(key)
+	if err != nil {
+		return "", err
+	}
+	var value any
+	if err := yaml.Unmarshal(encoded, &value); err != nil {
+		return "", err
+	}
+	name := key.Value
+	switch decoded := value.(type) {
+	case string:
+		name = decoded // Includes decoded binary strings.
+	case nil:
+		name = ""
+	}
+	if !topLevel && (value == nil || cast.ToString(value) != name) {
+		return "", fmt.Errorf("quote the configuration key at line %d to preserve its spelling", node.Line)
+	}
+	return name, nil
+}
+
+func TestRepositoryOverrideYAML(t *testing.T) {
+	for _, data := range []string{
+		"log: {level: debug, level: warn}",
+		"log.level: warn\nlog: {level: debug}",
+		"log: {level: debug}\n---\nlog: {level: warn}",
+		"null",
+		"log: !!seq {level: debug}",
+		"proxy: {accessLog: {formatters: {01: {format: value}}}}",
+		"proxy.accessLog.formatters: {<<: {1: {format: inherited}}, '1': {format: explicit}}",
+	} {
+		_, err := decodeRepositoryOverrides([]byte(data))
+		require.Error(t, err, data)
+	}
+	for _, data := range []string{"", "# no overrides", "---\n", "{}"} {
+		overrides, err := decodeRepositoryOverrides([]byte(data))
+		require.NoError(t, err)
+		require.Empty(t, overrides)
+	}
+	overrides, err := decodeRepositoryOverrides([]byte("log: {<<: {level: info}, level: debug}\nfeature: !!bool yes"))
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"log.level": "debug", "feature": true}, overrides)
+}
