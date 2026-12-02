@@ -112,7 +112,8 @@ func assertIteratorBatchesDisjoint(t *testing.T, first, second column.Column) {
 		for i := 0; i < batch.Len(); i++ {
 			id, err := batch.GetAsInt64(i)
 			require.NoError(t, err)
-			require.NotContains(t, seen, id, "duplicate primary key across iterator batches")
+			_, duplicate := seen[id]
+			require.False(t, duplicate, "duplicate primary key %v across iterator batches", id)
 			seen[id] = struct{}{}
 		}
 	}

@@ -126,7 +126,22 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	assertRunningSearchSnapshot(t, ctx, mc.Client, running, submitted, firstListStart, firstListEnd)
 	assertRunningSearchFilters(t, ctx, mc.Client, running)
 
-	res, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).WithReason(reason))
+	mismatch, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
+		WithUser(running.User+"_nonmatching").WithReason(reason))
+	require.NoError(t, err)
+	require.Empty(t, mismatch.Canceled)
+	require.Equal(t, []string{running.ID}, mismatch.NotFound)
+	require.Empty(t, mismatch.Undetermined)
+	stillRunning, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(schema.CollectionName))
+	require.NoError(t, err)
+	requireRunningRequestOwnerAnswer(t, stillRunning, running.ProxyID)
+	require.True(t, slices.ContainsFunc(stillRunning.Requests, func(row *entity.RunningRequest) bool {
+		return row.ID == running.ID && row.User == running.User && row.State == "Running"
+	}), "Search must remain running after Cancel with a nonmatching owner")
+
+	res, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
+		WithUser(running.User).WithReason(reason))
 	common.CheckErr(t, err, true)
 	if slices.Contains(res.NotFound, running.ID) {
 		// Distinguish a missed cancellation window from a live request that

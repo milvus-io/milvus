@@ -88,7 +88,20 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	}
 	result, err := mc.ListRunningRequests(ctx, option)
 	require.NoError(t, err)
+	requireRunningRequestOwnerAnswer(t, result, proxyID)
 	for _, row := range result.Requests {
 		require.NotEqual(t, id, row.ID)
 	}
+}
+
+func requireRunningRequestOwnerAnswer(t *testing.T, result *client.ListRunningRequestsResult, proxyID int64) {
+	t.Helper()
+	for _, node := range result.NodeResults {
+		if node.NodeID == proxyID {
+			require.NoError(t, node.Err, "owning Proxy %d", proxyID)
+			require.False(t, node.Unimplemented, "owning Proxy %d", proxyID)
+			return
+		}
+	}
+	t.Fatalf("List did not include an outcome for owning Proxy %d", proxyID)
 }

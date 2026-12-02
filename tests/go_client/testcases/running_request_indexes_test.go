@@ -109,11 +109,11 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 			require.InDeltaSlice(t, baseline[0].Scores, actual[0].Scores, 1e-5)
 			// Binary and text scores can tie. Verify unique IDs and keep
 			// every baseline hit whose score is better than the cutoff.
-			actualIDs := make(map[any]struct{}, topK)
+			actualIDs := make(map[any]float32, topK)
 			for i := 0; i < topK; i++ {
 				id, err := actual[0].IDs.Get(i)
 				require.NoError(t, err)
-				actualIDs[id] = struct{}{}
+				actualIDs[id] = actual[0].Scores[i]
 			}
 			require.Len(t, actualIDs, topK)
 			descending := test.name == "sparse" || test.name == "bm25"
@@ -124,16 +124,18 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 					require.LessOrEqual(t, actual[0].Scores[i-1], actual[0].Scores[i])
 				}
 			}
-			baselineIDs := make(map[any]bool, topK)
+			baselineIDs := make(map[any]float32, topK)
 			for i := 0; i < topK; i++ {
 				id, err := baseline[0].IDs.Get(i)
 				require.NoError(t, err)
-				baselineIDs[id] = true
+				baselineIDs[id] = baseline[0].Scores[i]
 			}
-			for id := range actualIDs {
-				if baselineIDs[id] {
+			for id, score := range actualIDs {
+				if expected, ok := baselineIDs[id]; ok {
+					require.InDelta(t, expected, score, 1e-5, "score for ID %v", id)
 					continue
 				}
+				require.InDelta(t, baseline[0].Scores[topK-1], score, 1e-5, "cutoff score for ID %v", id)
 				literal := fmt.Sprint(id)
 				if value, ok := id.(string); ok {
 					literal = strconv.Quote(value)

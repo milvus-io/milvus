@@ -37,6 +37,7 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	close(start)
 
 	var ids []string
+	owners := make(map[int64]bool)
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
@@ -46,9 +47,11 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 			require.False(t, node.Unimplemented)
 		}
 		ids = ids[:0]
+		clear(owners)
 		for _, row := range listed.Requests {
 			if _, ok := calls[row.Expr]; ok {
 				ids = append(ids, row.ID)
+				owners[row.ProxyID] = true
 			}
 		}
 		if len(ids) == len(calls) {
@@ -91,11 +94,17 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	}
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 	require.NoError(t, err)
+	for owner := range owners {
+		requireRunningRequestOwnerAnswer(t, listed, owner)
+	}
 	for _, row := range listed.Requests {
 		require.NotContains(t, ids, row.ID)
 	}
 }
 
+// assertRunningSearchCancelIsolation checks two public requests with distinct
+// filters. QueryNode merged-member isolation is covered by
+// TestPruneCanceledDropsCanceledMember and TestPruneCanceledRegroupsWhenOwnerIsCanceled.
 func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *client.Client, collection string, vectors []entity.Vector) {
 	t.Helper()
 	ctx, stop := context.WithCancel(ctx)

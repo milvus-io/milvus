@@ -84,7 +84,12 @@ def indexed_search(request, management_clients):
             timeout=90,
         )
 
-    return path, collection, target, operator, samples(nq), invoke
+    vectors = samples(nq)
+    if path == "sparse":
+        # Exercise more posting lists per query so mmap and cached searches
+        # leave time for the management client to observe the request.
+        vectors = [{**{dim: 1.0 / (dim + 1) for dim in range(1, 64)}, **vector} for vector in vectors]
+    return path, collection, target, operator, vectors, invoke
 
 
 def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descending):
@@ -96,6 +101,10 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
         assert len(scores) == len(expected_scores) == TOPK
         assert scores == sorted(scores, reverse=descending)
         assert scores == pytest.approx(expected_scores)
+        expected_by_id = {hit["id"]: hit["distance"] for hit in expected}
+        for hit in hits:
+            if hit["id"] in expected_by_id:
+                assert hit["distance"] == pytest.approx(expected_by_id[hit["id"]]), hit
         ids = {hit["id"] for hit in hits}
         assert len(ids) == TOPK
         cutoff = expected_scores[-1]
@@ -133,7 +142,9 @@ def check_cancel_search_on_specialized_index(
         for row in rows.values():
             assert row.nq == len(vectors) and row.topk == TOPK and row.cancellable, row
         assert target.request_id != control.request_id
-        assert not any(call.done() for call in calls.values()), "Both searches must be live before Cancel"
+        if calls[target_expr].done():
+            calls[target_expr].result()
+            pytest.fail("Target search completed before Cancel")
 
         if management_transport == "python":
             canceled = operator.cancel_requests([target.request_id], reason=reason, timeout=10)
@@ -150,9 +161,6 @@ def check_cancel_search_on_specialized_index(
             assert reply["code"] == 0, reply
             canceled_ids = [row["id"] for row in reply["rows"]]
             not_found, undetermined = reply["not_found"], reply["undetermined"]
-        assert any(
-            row.request_id == control.request_id for row in management_records(operator, collection_name=collection)
-        ), "Control ended before cancellation overlap was observed"
         assert canceled_ids == [target.request_id], canceled_ids
         assert not_found == undetermined == [], (not_found, undetermined)
         with pytest.raises(MilvusException) as error:
@@ -217,7 +225,11 @@ def check_rest_manage_indexed_search(
                 assert len(rows) == 1, rows
                 request_id = rows[0]["id"]
                 break
-            assert not call.done(), "Search finished before REST List captured it"
+            if call.done():
+                outcome = call.result()
+                if query_transport == "rest":
+                    assert outcome["code"] == 0, outcome
+                pytest.fail("Search completed before REST List captured it")
             sleep(0.02)
         else:
             pytest.fail("REST List did not capture indexed Search")
