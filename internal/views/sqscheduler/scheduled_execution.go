@@ -26,10 +26,10 @@ type scheduledSearch struct {
 	compat      *querypb.SearchRequest
 }
 
-func newSQRequest(ctx context.Context, op string, count int) *sqRequest {
-	r := &sqRequest{ctx: ctx, op: op, entries: make([]*SegmentSQTask, count)}
+func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
+	r := &stageRequest{ctx: ctx, op: op, entries: make([]*stageTask, count)}
 	for i := range r.entries {
-		r.entries[i] = &SegmentSQTask{request: r, index: i}
+		r.entries[i] = &stageTask{request: r, index: i}
 	}
 	return r
 }
@@ -101,7 +101,7 @@ func batchSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSchem
 	return nil
 }
 
-func canBatch(members []*sqRequest, next *sqRequest, totalNQ, minNQ int64) bool {
+func canBatch(members []*stageRequest, next *stageRequest, totalNQ, minNQ int64) bool {
 	owner := members[0]
 	if next.search == nil || next.search.compat == nil || len(owner.entries) != len(next.entries) {
 		return false

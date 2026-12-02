@@ -377,7 +377,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSearchGroupNQ = QueryNodeSegmentScheduler.SearchGroupNQ
+	QueryNodeSearchGroupNQ = QueryNodeSQScheduler.SearchGroupNQ
 
 	QueryNodeSearchNQ = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -425,7 +425,7 @@ var (
 			fieldIDLabelName,
 		})
 
-	QueryNodeSearchGroupSize = QueryNodeSegmentScheduler.SearchGroupSize
+	QueryNodeSearchGroupSize = QueryNodeSQScheduler.SearchGroupSize
 
 	QueryNodeSearchHitSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
@@ -1010,7 +1010,7 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeReadTaskExecuteDuration)
 	registry.MustRegister(QueryNodeReadTaskConcurrency)
 	registry.MustRegister(QueryNodeEstimateCPUUsage)
-	QueryNodeSegmentScheduler.register(registry)
+	QueryNodeSQScheduler.register(registry)
 	registry.MustRegister(QueryNodeSearchNQ)
 	registry.MustRegister(QueryNodeEvictedReadReqCount)
 	registry.MustRegister(QueryNodeSearchGroupTopK)

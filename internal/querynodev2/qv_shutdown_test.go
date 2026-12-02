@@ -42,7 +42,7 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 				node := NewQueryNode(context.Background(), nil)
 				node.UpdateStateCode(commonpb.StateCode_Healthy)
 				node.session = &sessionutil.Session{}
-				scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+				scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
 				defer scheduler.Close()
 				node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 				mockey.Mock((*sessionutil.Session).GoingStop).Return(nil).Build()
@@ -166,7 +166,7 @@ func (suite *QueryNodeSuite) TestStopCancelsLookupAfterMixedMigration() {
 			require.NoError(t, suite.params.Save(requestTimeout, "10000"))
 			defer suite.params.Reset(requestTimeout)
 			node := suite.node
-			scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+			scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
 			defer scheduler.Close()
 			node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 
@@ -250,7 +250,7 @@ func (suite *QueryNodeSuite) TestStopDrainsReadyViewWithoutPeers() {
 		managerClosed := mockey.Mock((*qnview.SegmentResourceManager).Close).Return().Build()
 		nativeClosed := mockey.Mock((*QueryNode).CloseSegcore).Return().Build()
 		h := qnview.NewQNQueryViewHandler(&qnview.SegmentResourceManager{})
-		scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSegmentScheduler)
+		scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
 		defer scheduler.Close()
 		node.SetQueryViewServices(h, scheduler)
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{

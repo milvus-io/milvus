@@ -42,7 +42,7 @@ func (h nativeGrowingHandle) Collection() *segcore.CCollection { return h.collec
 func (h nativeGrowingHandle) Segment() segcore.CSegment        { return h.segment }
 
 func testGrowingScheduler(t *testing.T) *Scheduler {
-	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSegmentScheduler)
+	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSQScheduler)
 	t.Cleanup(pool.Close)
 	return NewScheduler(NewSegmentTaskExecutor(pool))
 }
@@ -118,6 +118,9 @@ func TestQueryTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 	// Force both offset reads through the same slot. Mockey's Origin trampoline
 	// writes its function pointer on entry, so it also requires serialized calls.
+	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
+	oldRatio := ratio.SwapTempValue("1")
+	defer ratio.SwapTempValue(oldRatio)
 	slots := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
 	oldSlots := slots.SwapTempValue("1")
 	defer slots.SwapTempValue(oldSlots)
