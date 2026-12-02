@@ -102,7 +102,7 @@ CheckCachedStringProjection(const char* backend_name,
                                 storage::AsyncIndexEntryReader>(
                                 folly::coro::blockingWait(
                                     folly::coro::co_withExecutor(
-                                        storage::ResolveAsyncLoadExecutor(
+                                        storage::ResolveLoadExecutor(
                                             {},
                                             proto::common::LoadPriority::HIGH),
                                         storage::AsyncIndexEntryReader::Open(

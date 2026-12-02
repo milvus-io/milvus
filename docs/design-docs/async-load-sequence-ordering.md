@@ -84,6 +84,24 @@ loads use the same binding, creating an operation context when callers have
 none. `RunLocalFileIOAsync` and `AsyncLoadPipeline` forward the bound priority
 and sequence into `LocalFileIOPool`.
 
+## Implementation ownership
+
+`storage/LoadScheduling.h/.cpp` owns the shared task queue, executor bindings
+and process-wide scheduling weights. ASYNC_LOAD, MIDDLE and LocalFileIOPool
+instantiate independent queues from this implementation. The shared weight
+setter updates existing pools and admission; lazy pool creation takes the latest
+weight snapshot without creating the default async pool.
+
+`storage/AsyncLoadExecutor.h/.cpp` only manages the default async pool's thread
+factory, worker count and lifetime. `storage/LoadPriority.h` defines the local
+three-class priority and the two-class reader projection without depending on
+executor implementation headers.
+
+Weight updates are serialized, but the separate queues do not switch atomically.
+The snapshot lock is released before taking any pool-owner lock; creation reads
+the snapshot while holding its own owner lock. Admission callbacks run after the
+configuration locks are released. Task submission does not read configuration.
+
 ## Configuration
 
 ```yaml
@@ -92,6 +110,9 @@ queryNode:
     load:
       schedulingWeights: "32,8,1"
 ```
+
+This setting is not exported in the generated default YAML; add it manually
+when overriding the defaults.
 
 The three positive integers control the `URGENT`, `HIGH` and `LOW` classes in
 that order. Invalid values fall back to `32,8,1`. The CPU scheduler counts

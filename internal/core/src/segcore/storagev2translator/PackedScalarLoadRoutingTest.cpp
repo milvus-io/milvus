@@ -37,7 +37,7 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "storage/LoadConfig.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/Util.h"
@@ -355,7 +355,7 @@ TEST_F(PackedScalarLoadRoutingTest,
                             source, {}, plan, &FinishPayload, &operation);
                         return folly::coro::blockingWait(
                             folly::coro::co_withExecutor(
-                                storage::ResolveAsyncLoadExecutor(
+                                storage::ResolveLoadExecutor(
                                     {},
                                     priority == 0
                                         ? proto::common::LoadPriority::HIGH

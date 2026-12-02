@@ -21,7 +21,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadConfig.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
@@ -226,12 +226,11 @@ LoaderEntry::Load(IndexLoadRequest request) const {
     auto* context = request.options.op_ctx;
     auto cache = std::move(request.cache);
     auto prepare = CreateIndexLoader(*this, std::move(request));
-    auto loader =
-        use_async
-            ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                  storage::ResolveAsyncLoadExecutor({}, context, priority),
-                  std::move(prepare)))
-            : folly::coro::blockingWait(std::move(prepare));
+    auto loader = use_async
+                      ? folly::coro::blockingWait(folly::coro::co_withExecutor(
+                            storage::ResolveLoadExecutor({}, context, priority),
+                            std::move(prepare)))
+                      : folly::coro::blockingWait(std::move(prepare));
     // Synchronous warmup must not block the executor that loads its cells.
     return loader->Load(context, cache);
 }

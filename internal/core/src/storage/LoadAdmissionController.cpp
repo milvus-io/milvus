@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "log/Log.h"
 #include "folly/OperationCancelled.h"
 #include "monitor/Monitor.h"
 #include "storage/LoadOverheadController.h"
@@ -100,7 +101,7 @@ LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
 folly::coro::Future<LoadAdmissionLease>
 LoadAdmissionController::AcquireAsync(
     const LoadAdmissionRequest request,
-    const LoadAdmissionPriority priority,
+    const LoadSchedulingPriority priority,
     const folly::CancellationToken& cancellation_token,
     uint64_t sequence_id) {
     if (sequence_id == 0) {
@@ -175,7 +176,7 @@ LoadAdmissionController::AcquireAsync(
 
 void
 LoadAdmissionController::Acquire(const LoadAdmissionRequest request,
-                                 const LoadAdmissionPriority priority) {
+                                 const LoadSchedulingPriority priority) {
     const bool admitted = AcquireUntil(request, priority, {});
     AssertInfo(admitted, "Blocking load admission was not admitted");
 }
@@ -183,7 +184,7 @@ LoadAdmissionController::Acquire(const LoadAdmissionRequest request,
 bool
 LoadAdmissionController::AcquireUntil(
     const LoadAdmissionRequest request,
-    const LoadAdmissionPriority priority,
+    const LoadSchedulingPriority priority,
     const folly::CancellationToken& cancellation_token) {
     PendingResolution resolution;
     bool admitted = false;
@@ -246,7 +247,7 @@ LoadAdmissionController::AcquireUntil(
 
 bool
 LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request,
-                                    const LoadAdmissionPriority priority) {
+                                    const LoadSchedulingPriority priority) {
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
@@ -382,11 +383,7 @@ LoadAdmissionController::RefreshSlotPolicy() {
 void
 LoadAdmissionController::SetSchedulingWeights(std::array<size_t, 3> weights) {
     std::lock_guard lock(mu_);
-    weights_ =
-        std::all_of(
-            weights.begin(), weights.end(), [](size_t w) { return w > 0; })
-            ? weights
-            : std::array<size_t, 3>{32, 8, 1};
+    weights_ = weights;
     next_priority_ = 0;
     remaining_ = weights_[0];
 }
@@ -501,7 +498,7 @@ LoadAdmissionController::SelectPriorityLocked(size_t candidate) {
 
 bool
 LoadAdmissionController::CanAdmitImmediatelyLocked(
-    const LoadAdmissionPriority priority,
+    const LoadSchedulingPriority priority,
     const LoadAdmissionRequest request,
     const uint64_t sequence_id) {
     if (!CanAcquireCapacityLocked(request)) {
@@ -521,7 +518,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(
 
 void
 LoadAdmissionController::EnqueuePendingLocked(
-    PendingQueue& prepared, const LoadAdmissionPriority priority) {
+    PendingQueue& prepared, const LoadSchedulingPriority priority) {
     auto& queue = pending_[static_cast<size_t>(priority)];
     const auto position = prepared.begin();
     const auto pending = position->second;
@@ -602,10 +599,10 @@ void
 LoadAdmissionController::ObserveQueueWait(const PendingAdmission& pending,
                                           const Clock::time_point finished_at) {
     using namespace milvus::monitor;
-    const bool high = pending.priority == LoadAdmissionPriority::High;
+    const bool high = pending.priority == LoadSchedulingPriority::High;
     const bool admitted = pending.state == PendingAdmission::State::Admitted;
     auto& histogram =
-        pending.priority == LoadAdmissionPriority::Urgent
+        pending.priority == LoadSchedulingPriority::Urgent
             ? (admitted
                    ? internal_load_admission_queue_wait_seconds_urgent_admitted
                    : internal_load_admission_queue_wait_seconds_urgent_cancelled)

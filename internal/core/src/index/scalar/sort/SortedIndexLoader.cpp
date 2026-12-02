@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/sort/SortedIndexLoader.h"
@@ -369,11 +369,11 @@ ReadEntryVector(bool use_async,
     if (!use_async)
         co_return co_await run_io();
     co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor(
+        storage::ResolveLoadExecutor(
             storage::LocalFileIOPool::GetInstance().GetExecutor(),
-            storage::ResolveAsyncLoadPriority(
+            storage::ResolveLoadSchedulingPriority(
                 co_await folly::coro::co_current_executor, priority),
-            storage::GetAsyncLoadSequence(
+            storage::GetLoadSequence(
                 co_await folly::coro::co_current_executor)),
         run_io());
 }
@@ -437,11 +437,11 @@ MapEntry(bool use_async,
     if (!use_async)
         co_return co_await run_io();
     co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor(
+        storage::ResolveLoadExecutor(
             storage::LocalFileIOPool::GetInstance().GetExecutor(),
-            storage::ResolveAsyncLoadPriority(
+            storage::ResolveLoadSchedulingPriority(
                 co_await folly::coro::co_current_executor, priority),
-            storage::GetAsyncLoadSequence(
+            storage::GetLoadSequence(
                 co_await folly::coro::co_current_executor)),
         run_io());
 }

@@ -36,7 +36,7 @@
 #include "folly/coro/AsyncScope.h"
 #include "folly/coro/Task.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/IndexEntryFormat.h"
@@ -458,12 +458,11 @@ PrepareTargetsAsync(const std::vector<EntryLoadPlan>& entries,
         ThrowIfCancelled(cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
         co_await folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
+            ResolveLoadExecutor(
                 LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveAsyncLoadPriority(
+                ResolveLoadSchedulingPriority(
                     co_await folly::coro::co_current_executor, priority),
-                GetAsyncLoadSequence(
-                    co_await folly::coro::co_current_executor)),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             PrepareFileTargetAsync(target, priority, cancellation_token));
         ThrowIfCancelled(cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
@@ -520,11 +519,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     ThrowIfCancelled(operation_cancellation_token,
                      "AsyncIndexEntryReader::PlanValidation");
     ValidatePlan(Directory(), entries);
-    auto work_executor = ResolveAsyncLoadExecutor(
+    auto work_executor = ResolveLoadExecutor(
         {},
-        ResolveAsyncLoadPriority(co_await folly::coro::co_current_executor,
-                                 priority),
-        GetAsyncLoadSequence(co_await folly::coro::co_current_executor));
+        ResolveLoadSchedulingPriority(co_await folly::coro::co_current_executor,
+                                      priority),
+        GetLoadSequence(co_await folly::coro::co_current_executor));
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
     co_await PrepareTargetsAsync(
@@ -546,7 +545,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         operation_cancellation_token, failure_state->Token());
     auto& budget = LoadAdmissionController::GetInstance();
     auto budget_priority =
-        ResolveAsyncLoadPriority(work_executor.get(), priority);
+        ResolveLoadSchedulingPriority(work_executor.get(), priority);
     // This closure stays alive until every slice has joined below.
     auto read_slice = [this, priority](
                           std::shared_ptr<EntryState> state,
@@ -644,7 +643,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                 {slice.admission_bytes, 1},
                 budget_priority,
                 effective_cancellation_token,
-                GetAsyncLoadSequence(work_executor.get()));
+                GetLoadSequence(work_executor.get()));
             if (failure_state->FirstError() != nullptr) {
                 break;
             }
@@ -687,12 +686,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     }
     if (!cleanup_targets.empty()) {
         co_await folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
+            ResolveLoadExecutor(
                 LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveAsyncLoadPriority(
+                ResolveLoadSchedulingPriority(
                     co_await folly::coro::co_current_executor, priority),
-                GetAsyncLoadSequence(
-                    co_await folly::coro::co_current_executor)),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             FinishFileTargetsAsync(cleanup_targets,
                                    operation_cancellation_token));
     }

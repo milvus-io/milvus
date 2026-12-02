@@ -1425,7 +1425,7 @@ TEST_P(ManifestGroupTranslatorTest,
     auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, storage::LoadAdmissionPriority::High);
+    budget.Acquire({1, 1}, storage::LoadSchedulingPriority::High);
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
     folly::CPUThreadPoolExecutor caller(1);
     folly::CancellationSource cancellation;

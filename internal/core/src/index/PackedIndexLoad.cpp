@@ -24,7 +24,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "common/OpContext.h"
 #include "storage/LoadConfig.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
 
@@ -107,11 +107,10 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
         use_async,
         priority,
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
-    return use_async
-               ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                     storage::ResolveAsyncLoadExecutor({}, op_ctx, priority),
-                     std::move(task)))
-               : folly::coro::blockingWait(std::move(task));
+    return use_async ? folly::coro::blockingWait(folly::coro::co_withExecutor(
+                           storage::ResolveLoadExecutor({}, op_ctx, priority),
+                           std::move(task)))
+                     : folly::coro::blockingWait(std::move(task));
 }
 
 }  // namespace milvus::index

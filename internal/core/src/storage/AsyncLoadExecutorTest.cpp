@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
@@ -72,8 +73,7 @@ TEST(AsyncLoadExecutorTest, MiddleOrdersOlderCompletionBeforeNewFields) {
                    proto::common::LoadPriority configured =
                        proto::common::LoadPriority::HIGH) {
         auto executor = ThreadPools::GetMiddleLoadExecutor(ctx, configured);
-        EXPECT_EQ(GetAsyncLoadSequence(executor.get()),
-                  ctx ? ctx->sequence_id : 0);
+        EXPECT_EQ(GetLoadSequence(executor.get()), ctx ? ctx->sequence_id : 0);
         work.push_back(
             folly::via(executor.get(), [&order, id] { order.push_back(id); }));
     };
@@ -99,7 +99,7 @@ TEST(AsyncLoadExecutorTest, MiddleUsesIndependentWeightedRoundsAndUpdates) {
     auto& middle = ThreadPools::GetExecutor(MIDDLE);
     auto ratio = MIDDLE_PRIORITY_THREAD_CORE_COEFFICIENT.load();
     auto restore = folly::makeGuard([&] {
-        SetAsyncLoadSchedulingWeights(32, 8, 1);
+        SetLoadSchedulingWeights(32, 8, 1);
         ThreadPools::ResizeThreadPool(MIDDLE, ratio);
     });
     ThreadPools::ResizeThreadPool(MIDDLE, 1.0F / CPU_NUM);
@@ -113,14 +113,14 @@ TEST(AsyncLoadExecutorTest, MiddleUsesIndependentWeightedRoundsAndUpdates) {
         });
         auto unblock = folly::makeGuard([&] { release.set_value(); });
         started.get_future().wait();
-        SetAsyncLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
         std::vector<int> order;
         std::vector<folly::Future<folly::Unit>> work;
         for (int cls = 2; cls >= 0; --cls) {
-            auto priority = std::array{AsyncLoadPriority::Urgent,
-                                       AsyncLoadPriority::High,
-                                       AsyncLoadPriority::Low}[cls];
-            auto executor = ResolveAsyncLoadExecutor(
+            auto priority = std::array{LoadSchedulingPriority::Urgent,
+                                       LoadSchedulingPriority::High,
+                                       LoadSchedulingPriority::Low}[cls];
+            auto executor = ResolveLoadExecutor(
                 folly::getKeepAliveToken(&middle), priority, 7);
             for (int i = 0; i < weights[cls] * 2; ++i) {
                 work.push_back(folly::via(
@@ -130,7 +130,7 @@ TEST(AsyncLoadExecutorTest, MiddleUsesIndependentWeightedRoundsAndUpdates) {
         // Consume the ASYNC_LOAD queue while MIDDLE is blocked. It must not
         // consume MIDDLE's quotas, even for an identical priority/sequence key.
         folly::via(
-            ResolveAsyncLoadExecutor({}, AsyncLoadPriority::Urgent, 7).get(),
+            ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent, 7).get(),
             [] {})
             .get();
         release.set_value();
@@ -147,66 +147,66 @@ TEST(AsyncLoadExecutorTest, MiddleUsesIndependentWeightedRoundsAndUpdates) {
 
 TEST(AsyncLoadExecutorTest, MiddleBindingSurvivesForeignThreadAndPoolSwitch) {
     auto& middle = ThreadPools::GetExecutor(MIDDLE);
-    auto source = ResolveAsyncLoadExecutor({}, AsyncLoadPriority::Urgent, 123);
-    auto destination = ResolveAsyncLoadExecutor(
+    auto source = ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent, 123);
+    auto destination = ResolveLoadExecutor(
         folly::getKeepAliveToken(&middle),
-        ResolveAsyncLoadPriority(source.get(),
-                                 proto::common::LoadPriority::HIGH),
-        GetAsyncLoadSequence(source.get()));
+        ResolveLoadSchedulingPriority(source.get(),
+                                      proto::common::LoadPriority::HIGH),
+        GetLoadSequence(source.get()));
     auto task =
-        []() -> folly::coro::Task<std::pair<uint64_t, AsyncLoadPriority>> {
+        []() -> folly::coro::Task<std::pair<uint64_t, LoadSchedulingPriority>> {
         auto* executor = co_await folly::coro::co_current_executor;
         co_return std::make_pair(
-            GetAsyncLoadSequence(executor),
-            ResolveAsyncLoadPriority(executor,
-                                     proto::common::LoadPriority::HIGH));
+            GetLoadSequence(executor),
+            ResolveLoadSchedulingPriority(executor,
+                                          proto::common::LoadPriority::HIGH));
     };
     auto result = std::async(std::launch::async, [&] {
                       return folly::coro::blockingWait(
                           task().scheduleOn(destination.copy()));
                   }).get();
     EXPECT_EQ(result.first, 123);
-    EXPECT_EQ(result.second, AsyncLoadPriority::Urgent);
-    auto back = ResolveAsyncLoadExecutor({}, result.second, result.first);
-    EXPECT_EQ(GetAsyncLoadSequence(back.get()), 123);
-    EXPECT_EQ(
-        ResolveAsyncLoadPriority(back.get(), proto::common::LoadPriority::LOW),
-        AsyncLoadPriority::Urgent);
+    EXPECT_EQ(result.second, LoadSchedulingPriority::Urgent);
+    auto back = ResolveLoadExecutor({}, result.second, result.first);
+    EXPECT_EQ(GetLoadSequence(back.get()), 123);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(back.get(),
+                                            proto::common::LoadPriority::LOW),
+              LoadSchedulingPriority::Urgent);
 }
 
 #ifdef __linux__
 TEST(AsyncLoadExecutorTest, LocalPrioritySurvivesLegacyRebinding) {
     folly::ManualExecutor custom;
-    auto urgent = ResolveAsyncLoadExecutor(
-        folly::getKeepAliveToken(&custom), AsyncLoadPriority::Urgent, 42);
-    EXPECT_EQ(ResolveAsyncLoadPriority(urgent.get(),
-                                       proto::common::LoadPriority::LOW),
-              AsyncLoadPriority::Urgent);
-    EXPECT_EQ(GetAsyncLoadSequence(urgent.get()), 42);
-    auto rebound = ResolveAsyncLoadExecutor(urgent.copy(),
-                                            proto::common::LoadPriority::HIGH);
-    EXPECT_EQ(ResolveAsyncLoadPriority(rebound.get(),
-                                       proto::common::LoadPriority::HIGH),
-              AsyncLoadPriority::Urgent);
-    EXPECT_EQ(GetAsyncLoadSequence(rebound.get()), 42);
-    auto high = ResolveAsyncLoadExecutor(folly::getKeepAliveToken(&custom),
-                                         AsyncLoadPriority::High);
-    EXPECT_EQ(
-        ResolveAsyncLoadPriority(high.get(), proto::common::LoadPriority::HIGH),
-        AsyncLoadPriority::High);
+    auto urgent = ResolveLoadExecutor(
+        folly::getKeepAliveToken(&custom), LoadSchedulingPriority::Urgent, 42);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(urgent.get(),
+                                            proto::common::LoadPriority::LOW),
+              LoadSchedulingPriority::Urgent);
+    EXPECT_EQ(GetLoadSequence(urgent.get()), 42);
+    auto rebound =
+        ResolveLoadExecutor(urgent.copy(), proto::common::LoadPriority::HIGH);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(rebound.get(),
+                                            proto::common::LoadPriority::HIGH),
+              LoadSchedulingPriority::Urgent);
+    EXPECT_EQ(GetLoadSequence(rebound.get()), 42);
+    auto high = ResolveLoadExecutor(folly::getKeepAliveToken(&custom),
+                                    LoadSchedulingPriority::High);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(high.get(),
+                                            proto::common::LoadPriority::HIGH),
+              LoadSchedulingPriority::High);
     auto demoted =
-        ResolveAsyncLoadExecutor(high.copy(), proto::common::LoadPriority::LOW);
-    EXPECT_EQ(ResolveAsyncLoadPriority(demoted.get(),
-                                       proto::common::LoadPriority::LOW),
-              AsyncLoadPriority::Low);
+        ResolveLoadExecutor(high.copy(), proto::common::LoadPriority::LOW);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(demoted.get(),
+                                            proto::common::LoadPriority::LOW),
+              LoadSchedulingPriority::Low);
     auto explicit_demotion =
-        ResolveAsyncLoadExecutor(urgent.copy(), AsyncLoadPriority::Low);
-    EXPECT_EQ(ResolveAsyncLoadPriority(explicit_demotion.get(),
-                                       proto::common::LoadPriority::LOW),
-              AsyncLoadPriority::Low);
-    EXPECT_EQ(
-        ResolveAsyncLoadPriority(nullptr, proto::common::LoadPriority::LOW),
-        AsyncLoadPriority::Low);
+        ResolveLoadExecutor(urgent.copy(), LoadSchedulingPriority::Low);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(explicit_demotion.get(),
+                                            proto::common::LoadPriority::LOW),
+              LoadSchedulingPriority::Low);
+    EXPECT_EQ(ResolveLoadSchedulingPriority(nullptr,
+                                            proto::common::LoadPriority::LOW),
+              LoadSchedulingPriority::Low);
 }
 
 TEST(AsyncLoadExecutorTest, DefaultWorkersUseNice19ForBothPriorities) {
@@ -220,15 +220,15 @@ TEST(AsyncLoadExecutorTest, DefaultWorkersUseNice19ForBothPriorities) {
     };
     for (const auto priority : {proto::common::LoadPriority::HIGH,
                                 proto::common::LoadPriority::LOW}) {
-        EXPECT_EQ(worker_nice(ResolveAsyncLoadExecutor({}, priority)), 19);
+        EXPECT_EQ(worker_nice(ResolveLoadExecutor({}, priority)), 19);
     }
     EXPECT_EQ(getpriority(PRIO_PROCESS, 0), caller_nice);
 
     folly::CPUThreadPoolExecutor custom(1);
-    EXPECT_EQ(worker_nice(
-                  ResolveAsyncLoadExecutor(folly::getKeepAliveToken(&custom),
-                                           proto::common::LoadPriority::HIGH)),
-              caller_nice);
+    EXPECT_EQ(
+        worker_nice(ResolveLoadExecutor(folly::getKeepAliveToken(&custom),
+                                        proto::common::LoadPriority::HIGH)),
+        caller_nice);
 }
 #endif
 
@@ -238,7 +238,7 @@ TEST(AsyncLoadExecutorTest, ResizesExistingExecutorWithQueuedWork) {
         folly::makeGuard([&]() { SetAsyncLoadThreadPoolSize(previous); });
     SetAsyncLoadThreadPoolSize(1);
     auto executor =
-        ResolveAsyncLoadExecutor({}, milvus::proto::common::LoadPriority::HIGH);
+        ResolveLoadExecutor({}, milvus::proto::common::LoadPriority::HIGH);
     std::promise<void> release;
     auto released = release.get_future().share();
     std::promise<void> first_started;
@@ -317,8 +317,7 @@ TEST(AsyncLoadExecutorTest, OrdersPriorityThenSequenceWithStableTies) {
     SetAsyncLoadThreadPoolSize(1);
     std::promise<void> blocked, release, finished;
     auto released = release.get_future().share();
-    auto executor =
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH);
+    auto executor = ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH);
     executor->add([&] {
         blocked.set_value();
         released.wait();
@@ -335,7 +334,7 @@ TEST(AsyncLoadExecutorTest, OrdersPriorityThenSequenceWithStableTies) {
     };
     const auto submit =
         [&](proto::common::LoadPriority priority, uint64_t sequence, int id) {
-            ResolveAsyncLoadExecutor({}, priority, sequence)->add([&, id] {
+            ResolveLoadExecutor({}, priority, sequence)->add([&, id] {
                 record(id);
             });
         };
@@ -343,11 +342,11 @@ TEST(AsyncLoadExecutorTest, OrdersPriorityThenSequenceWithStableTies) {
     const OpContext older;
     const OpContext newer;
     submit(proto::common::LoadPriority::LOW, low.sequence_id, 5);
-    auto bound = ResolveAsyncLoadExecutor(
+    auto bound = ResolveLoadExecutor(
         {}, proto::common::LoadPriority::LOW, newer.sequence_id);
-    auto rebound = ResolveAsyncLoadExecutor(std::move(bound),
-                                            proto::common::LoadPriority::HIGH);
-    EXPECT_EQ(GetAsyncLoadSequence(rebound.get()), newer.sequence_id);
+    auto rebound = ResolveLoadExecutor(std::move(bound),
+                                       proto::common::LoadPriority::HIGH);
+    EXPECT_EQ(GetLoadSequence(rebound.get()), newer.sequence_id);
     rebound->add([&] { record(2); });
     submit(proto::common::LoadPriority::HIGH, 0, 4);
     submit(proto::common::LoadPriority::HIGH, older.sequence_id, 1);
@@ -361,12 +360,12 @@ TEST(AsyncLoadExecutorTest, OrdersPriorityThenSequenceWithStableTies) {
 
 TEST(AsyncLoadExecutorTest, QueuedTaskKeepsBoundExecutorAlive) {
     folly::ManualExecutor base;
-    auto bound = ResolveAsyncLoadExecutor(
-        folly::getKeepAliveToken(&base), AsyncLoadPriority::High, 42);
+    auto bound = ResolveLoadExecutor(
+        folly::getKeepAliveToken(&base), LoadSchedulingPriority::High, 42);
     auto* executor = bound.get();
     bool ran = false;
     bound->add([&] {
-        EXPECT_EQ(GetAsyncLoadSequence(executor), 42);
+        EXPECT_EQ(GetLoadSequence(executor), 42);
         ran = true;
     });
     bound.reset();
@@ -380,19 +379,19 @@ TEST(AsyncLoadExecutorTest, WeightedPrioritiesKeepSequenceAndMakeProgress) {
     const int previous = GetAsyncLoadThreadPoolSize();
     auto restore = folly::makeGuard([&] {
         SetAsyncLoadThreadPoolSize(previous);
-        SetAsyncLoadSchedulingWeights(32, 8, 1);
+        SetLoadSchedulingWeights(32, 8, 1);
     });
     SetAsyncLoadThreadPoolSize(1);
     for (const auto weights : {std::array{1, 1, 1},
                                std::array{32, 8, 1},
                                std::array{8, 2, 1},
                                std::array{0, 1, 1}}) {
-        SetAsyncLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
         const auto effective = weights[0] > 0 ? weights : std::array{32, 8, 1};
         for (int burst = 0; burst < 2; ++burst) {
             std::promise<void> blocked, release, finished;
             auto released = release.get_future().share();
-            ResolveAsyncLoadExecutor({}, AsyncLoadPriority::High)->add([&] {
+            ResolveLoadExecutor({}, LoadSchedulingPriority::High)->add([&] {
                 blocked.set_value();
                 released.wait();
             });
@@ -400,15 +399,15 @@ TEST(AsyncLoadExecutorTest, WeightedPrioritiesKeepSequenceAndMakeProgress) {
             auto unblock = folly::makeGuard([&] { release.set_value(); });
             std::vector<std::pair<int, int>> order;
             order.reserve(192);
-            const std::array priorities{AsyncLoadPriority::Urgent,
-                                        AsyncLoadPriority::High,
-                                        AsyncLoadPriority::Low};
+            const std::array priorities{LoadSchedulingPriority::Urgent,
+                                        LoadSchedulingPriority::High,
+                                        LoadSchedulingPriority::Low};
             // Enqueue later loads first, so sequence ordering is tested separately
             // from both priority selection and enqueue order.
             for (int cls = 2; cls >= 0; --cls) {
                 for (int seq : {2, 1}) {
                     auto executor =
-                        ResolveAsyncLoadExecutor({}, priorities[cls], seq);
+                        ResolveLoadExecutor({}, priorities[cls], seq);
                     for (int n = 0; n < 32; ++n) {
                         executor->add([&, cls, seq, n] {
                             order.emplace_back(cls, (seq - 1) * 32 + n);
@@ -451,22 +450,22 @@ TEST(AsyncLoadExecutorTest, WeightedPrioritySurvivesCoroutineResumption) {
     auto urgent = [&]() -> folly::coro::Task<void> {
         suspended.set_value();
         co_await resume;
-        EXPECT_EQ(
-            GetAsyncLoadSequence(co_await folly::coro::co_current_executor), 9);
+        EXPECT_EQ(GetLoadSequence(co_await folly::coro::co_current_executor),
+                  9);
         order.push_back(0);
     };
     auto task = folly::coro::co_withExecutor(
-                    ResolveAsyncLoadExecutor({}, AsyncLoadPriority::Urgent, 9),
+                    ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent, 9),
                     urgent())
                     .start();
     suspended.get_future().get();
-    ResolveAsyncLoadExecutor({}, AsyncLoadPriority::High)->add([&] {
+    ResolveLoadExecutor({}, LoadSchedulingPriority::High)->add([&] {
         blocked.set_value();
         released.wait();
     });
     blocked.get_future().get();
     auto unblock = folly::makeGuard([&] { release.set_value(); });
-    ResolveAsyncLoadExecutor({}, AsyncLoadPriority::High, 1)->add([&] {
+    ResolveLoadExecutor({}, LoadSchedulingPriority::High, 1)->add([&] {
         order.push_back(1);
         done.set_value();
     });
@@ -490,21 +489,18 @@ TEST(AsyncLoadExecutorTest, CoroutineResumeAndExecutorSwitchRetainSequence) {
     std::vector<int> order;
     order.reserve(2);
     auto old_load = [&]() -> folly::coro::Task<void> {
-        EXPECT_EQ(
-            GetAsyncLoadSequence(co_await folly::coro::co_current_executor),
-            10);
+        EXPECT_EQ(GetLoadSequence(co_await folly::coro::co_current_executor),
+                  10);
         auto on_other = [&]() -> folly::coro::Task<void> {
             EXPECT_EQ(
-                GetAsyncLoadSequence(co_await folly::coro::co_current_executor),
-                10);
+                GetLoadSequence(co_await folly::coro::co_current_executor), 10);
             co_return;
         };
         co_await folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
+            ResolveLoadExecutor(
                 folly::getKeepAliveToken(&other),
                 proto::common::LoadPriority::HIGH,
-                GetAsyncLoadSequence(
-                    co_await folly::coro::co_current_executor)),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             on_other());
         suspended.set_value();
         co_await resume;
@@ -512,23 +508,21 @@ TEST(AsyncLoadExecutorTest, CoroutineResumeAndExecutorSwitchRetainSequence) {
     };
     auto old_result = std::async(std::launch::async, [&] {
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 10),
+            ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 10),
             old_load()));
     });
     suspended.get_future().get();
-    auto executor =
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH);
+    auto executor = ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH);
     executor->add([&] {
         blocked.set_value();
         released.wait();
     });
     blocked.get_future().get();
     auto unblock = folly::makeGuard([&] { release.set_value(); });
-    ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 20)
-        ->add([&] {
-            order.push_back(2);
-            later_done.set_value();
-        });
+    ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 20)->add([&] {
+        order.push_back(2);
+        later_done.set_value();
+    });
     // The producer has no load context; the resuming executor must supply it.
     resume.post();
     release.set_value();
@@ -551,10 +545,10 @@ TEST(AsyncLoadExecutorTest, ConcurrentSubmissionsAndGroupReactivation) {
     // Several independently created adapters share the same load and priority.
     for (size_t i = 0; i < producers; ++i) {
         executors.push_back(
-            ResolveAsyncLoadExecutor({},
-                                     i < 4 ? proto::common::LoadPriority::HIGH
-                                           : proto::common::LoadPriority::LOW,
-                                     100 + i % 2));
+            ResolveLoadExecutor({},
+                                i < 4 ? proto::common::LoadPriority::HIGH
+                                      : proto::common::LoadPriority::LOW,
+                                100 + i % 2));
     }
     for (int round = 0; round < 8; ++round) {
         std::vector<std::atomic<int>> seen(total);
@@ -600,8 +594,7 @@ TEST(AsyncLoadExecutorTest, RecreatedBindingsKeepEqualSequenceFifo) {
     SetAsyncLoadThreadPoolSize(1);
     std::promise<void> started, release, done;
     auto released = release.get_future().share();
-    auto first =
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 10);
+    auto first = ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 10);
     first->add([&] {
         started.set_value();
         released.wait();
@@ -612,7 +605,7 @@ TEST(AsyncLoadExecutorTest, RecreatedBindingsKeepEqualSequenceFifo) {
     constexpr int count = 1024;
     seen.reserve(count);
     for (int i = 0; i < count; ++i) {
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 10)
+        ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 10)
             ->add([&, i] {
                 seen.push_back(i);
                 if (seen.size() == count) {
@@ -655,22 +648,36 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
         co_await RunLocalFileIOAsync([out, id] { out->push_back(id); },
                                      fallback);
     };
-    auto submit = [&](AsyncLoadPriority priority,
+    auto submit = [&](LoadSchedulingPriority priority,
                       uint64_t seq,
                       proto::common::LoadPriority fallback,
                       int id) {
-        auto source = ResolveAsyncLoadExecutor({}, priority, seq);
+        auto source = ResolveLoadExecutor({}, priority, seq);
         work.push_back(folly::coro::co_withExecutor(
                            source.copy(), run_io(&order, id, fallback))
                            .start());
     };
-    submit(AsyncLoadPriority::Low, 5, proto::common::LoadPriority::LOW, 50);
-    submit(AsyncLoadPriority::High, 0, proto::common::LoadPriority::HIGH, 40);
-    submit(AsyncLoadPriority::High, 20, proto::common::LoadPriority::HIGH, 30);
-    submit(AsyncLoadPriority::High, 10, proto::common::LoadPriority::HIGH, 20);
-    submit(AsyncLoadPriority::High, 10, proto::common::LoadPriority::HIGH, 21);
+    submit(
+        LoadSchedulingPriority::Low, 5, proto::common::LoadPriority::LOW, 50);
+    submit(
+        LoadSchedulingPriority::High, 0, proto::common::LoadPriority::HIGH, 40);
+    submit(LoadSchedulingPriority::High,
+           20,
+           proto::common::LoadPriority::HIGH,
+           30);
+    submit(LoadSchedulingPriority::High,
+           10,
+           proto::common::LoadPriority::HIGH,
+           20);
+    submit(LoadSchedulingPriority::High,
+           10,
+           proto::common::LoadPriority::HIGH,
+           21);
     // Bound Urgent must survive RunLocalFileIOAsync even with LOW fallback.
-    submit(AsyncLoadPriority::Urgent, 99, proto::common::LoadPriority::LOW, 10);
+    submit(LoadSchedulingPriority::Urgent,
+           99,
+           proto::common::LoadPriority::LOW,
+           10);
 
     // Wait for all 6 submissions to be queued behind the blocker.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -695,7 +702,7 @@ TEST(AsyncLoadExecutorTest,
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
     auto restore = folly::makeGuard([&] {
-        SetAsyncLoadSchedulingWeights(32, 8, 1);
+        SetLoadSchedulingWeights(32, 8, 1);
         pool.Configure(0);
     });
     auto io_executor = pool.GetExecutor();
@@ -712,15 +719,15 @@ TEST(AsyncLoadExecutorTest,
         auto unblock = folly::makeGuard([&] { release.set_value(); });
         started.get_future().wait();
 
-        SetAsyncLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
         std::vector<int> order;
         std::vector<folly::Future<folly::Unit>> work;
         for (int cls = 2; cls >= 0; --cls) {
-            auto priority = std::array{AsyncLoadPriority::Urgent,
-                                       AsyncLoadPriority::High,
-                                       AsyncLoadPriority::Low}[cls];
+            auto priority = std::array{LoadSchedulingPriority::Urgent,
+                                       LoadSchedulingPriority::High,
+                                       LoadSchedulingPriority::Low}[cls];
             auto executor =
-                ResolveAsyncLoadExecutor(io_executor.copy(), priority, 7);
+                ResolveLoadExecutor(io_executor.copy(), priority, 7);
             for (int i = 0; i < weights[cls] * 2; ++i) {
                 work.push_back(folly::via(
                     executor.get(), [&order, cls] { order.push_back(cls); }));
@@ -728,7 +735,7 @@ TEST(AsyncLoadExecutorTest,
         }
         // Consuming ASYNC_LOAD must not consume LocalFileIOPool's quotas.
         folly::via(
-            ResolveAsyncLoadExecutor({}, AsyncLoadPriority::Urgent, 7).get(),
+            ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent, 7).get(),
             [] {})
             .get();
         release.set_value();
@@ -745,9 +752,9 @@ TEST(AsyncLoadExecutorTest,
 
 TEST(AsyncLoadExecutorTest, ReusesMatchingRequestContextAndRebindsOnMismatch) {
     auto exec_same =
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 42);
+        ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 42);
     auto exec_diff_seq =
-        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH, 43);
+        ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH, 43);
     milvus::OpContext ctx_same({}, 42);
     auto exec_middle = ThreadPools::GetMiddleLoadExecutor(&ctx_same);
 
@@ -787,6 +794,74 @@ TEST(AsyncLoadExecutorTest, ReusesMatchingRequestContextAndRebindsOnMismatch) {
     EXPECT_EQ(reused_ctx, initial_ctx);
     EXPECT_NE(diff_seq_ctx, initial_ctx);
     EXPECT_NE(diff_pool_ctx, initial_ctx);
+}
+
+TEST(AsyncLoadExecutorTest, LocalPoolCreationAndWeightUpdatesStayConsistent) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(0);
+    auto restore = folly::makeGuard([&] {
+        SetLoadSchedulingWeights(32, 8, 1);
+        pool.Configure(0);
+    });
+    SetLoadSchedulingWeights(2, 1, 1);
+    EXPECT_FALSE(pool.GetExecutor());
+
+    // Exercise both lazy creation and creation racing the shared configuration.
+    for (const bool concurrent : {false, true}) {
+        if (concurrent) {
+            auto creator = std::async(std::launch::async, [&] {
+                for (int i = 0; i < 32; ++i) {
+                    pool.Configure(0);
+                    pool.Configure(1);
+                }
+            });
+            auto updater = std::async(std::launch::async, [] {
+                for (int i = 0; i < 32; ++i) {
+                    SetLoadSchedulingWeights(1, 1, 1);
+                    SetLoadSchedulingWeights(2, 1, 1);
+                }
+            });
+            creator.get();
+            updater.get();
+        } else {
+            pool.Configure(1);
+        }
+        auto executor = pool.GetExecutor();
+        ASSERT_TRUE(executor);
+        std::promise<void> started, release;
+        auto gate = release.get_future().share();
+        auto blocker = folly::via(executor.get(), [&] {
+            started.set_value();
+            gate.wait();
+        });
+        auto unblock = folly::makeGuard([&] { release.set_value(); });
+        started.get_future().wait();
+        std::vector<int> order;
+        std::vector<folly::Future<folly::Unit>> work;
+        for (int cls = 2; cls >= 0; --cls) {
+            const auto priority = std::array{LoadSchedulingPriority::Urgent,
+                                             LoadSchedulingPriority::High,
+                                             LoadSchedulingPriority::Low}[cls];
+            auto bound = ResolveLoadExecutor(executor.copy(), priority, 7);
+            for (int i = 0; i < (cls == 0 ? 4 : 2); ++i) {
+                work.push_back(folly::via(
+                    bound.get(), [&order, cls] { order.push_back(cls); }));
+            }
+        }
+        release.set_value();
+        unblock.dismiss();
+        std::move(blocker).get();
+        for (auto& future : work) {
+            std::move(future).get();
+        }
+        EXPECT_EQ(order, (std::vector<int>{0, 0, 1, 2, 0, 0, 1, 2}));
+    }
+}
+
+TEST(AsyncLoadExecutorTest, WeightUpdateRejectsAnUnrelatedQueue) {
+    folly::CPUThreadPoolExecutor unrelated(1);
+    EXPECT_THROW(SetLoadPriorityExecutorWeights(unrelated, {2, 1, 1}),
+                 milvus::SegcoreError);
 }
 
 }  // namespace

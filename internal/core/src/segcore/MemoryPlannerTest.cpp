@@ -407,7 +407,7 @@ TEST(LoadCellBatchesAsync, ReleasesBatchBudgetBeforeResultConsumption) {
     auto acquire_future = std::async(
         std::launch::async, [&budget, token = cancel_source.getToken()] {
             return budget.AcquireUntil(
-                {2, 1}, milvus::storage::LoadAdmissionPriority::High, token);
+                {2, 1}, milvus::storage::LoadSchedulingPriority::High, token);
         });
     bool acquired = false;
     if (acquire_future.wait_for(std::chrono::seconds(2)) ==
@@ -501,8 +501,8 @@ TEST(LoadCellBatchesAsync, KeepsBudgetWhileSharedBatchTablesRemain) {
         }));
     }
 
-    auto acquired =
-        budget.TryAcquire({1, 1}, milvus::storage::LoadAdmissionPriority::High);
+    auto acquired = budget.TryAcquire(
+        {1, 1}, milvus::storage::LoadSchedulingPriority::High);
     EXPECT_FALSE(acquired)
         << "batch budget was released while a shared Arrow buffer remained";
     if (acquired) {
@@ -633,7 +633,7 @@ TEST(LoadCellBatchesAsync, CancellationWhileWaitingForBudgetSkipsRead) {
     auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadAdmissionPriority::High);
+    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
     auto cleanup = folly::makeGuard([&budget, old_capacity]() {
         budget.Release({1, 1});
         budget.SetCapacityBytes(old_capacity);
@@ -698,7 +698,7 @@ TEST(LoadCellBatchesAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
     auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadAdmissionPriority::High);
+    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
     auto budget_cleanup = folly::makeGuard([&budget, old_capacity]() {
         budget.Release({1, 1});
         budget.SetCapacityBytes(old_capacity);
@@ -786,7 +786,7 @@ TEST(LoadCellBatchesAsync, BudgetWaitLeavesSingleExecutorWorkerResponsive) {
     auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
     const auto previous_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadAdmissionPriority::High);
+    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
     bool budget_held = true;
     auto restore = folly::makeGuard([&] {
         if (budget_held) {

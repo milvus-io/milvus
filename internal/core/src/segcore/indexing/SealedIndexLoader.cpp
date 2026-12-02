@@ -21,7 +21,7 @@
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LoadConfig.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
@@ -83,7 +83,7 @@ MakeRemoteSource(const index::IndexFamily& requested_family,
     }
     const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
     return folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({}, options.op_ctx, priority),
+        storage::ResolveLoadExecutor({}, options.op_ctx, priority),
         storage::V1RemoteSource::OpenAsync(
             context,
             remote_paths,
@@ -235,7 +235,7 @@ SealedIndexLoader::SealedIndexLoader(
         if (*file_manager_context_.use_async_load) {
             resolved_family =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         {}, &metadata_ctx.ctx, priority),
                     index::ResolveLoadFamilyAsync(
                         adapted.family, *source, config_)));
@@ -263,7 +263,7 @@ SealedIndexLoader::SealedIndexLoader(
         const bool is_compatible_nested =
             *file_manager_context_.use_async_load
                 ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                      storage::ResolveAsyncLoadExecutor(
+                      storage::ResolveLoadExecutor(
                           {}, &metadata_ctx.ctx, priority),
                       folly::coro::co_withCancellation(token,
                                                        std::move(check))))
@@ -308,7 +308,7 @@ SealedIndexLoader::SealedIndexLoader(
                    !index_load_info_.index_files.empty()) {
             resources.request =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         storage::LocalFileIOPool::GetInstance().GetExecutor(),
                         &metadata_ctx.ctx,
                         priority),
@@ -351,7 +351,7 @@ SealedIndexLoader::SealedIndexLoader(
         metadata_options.enable_mmap = index_load_info_.enable_mmap;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     storage::LocalFileIOPool::GetInstance().GetExecutor(),
                     &metadata_ctx.ctx,
                     priority),

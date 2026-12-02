@@ -32,7 +32,7 @@
 #include <folly/executors/FunctionScheduler.h>
 
 #include "common/Common.h"
-#include "common/OpContext.h"
+#include "storage/LoadPriority.h"
 namespace milvus {
 
 const int DEFAULT_CPU_NUM = 1;
@@ -104,24 +104,6 @@ PriorityForLoad(const std::string& priority_str) {
     return milvus::proto::common::LoadPriority::HIGH;
 }
 
-// Internal OpContext value for Search demand loads. Never send it as a proto priority.
-inline constexpr int32_t kUrgentRuntimeLoadPriority = 2;
-
-// Two-class readers service Urgent as High.
-inline milvus::proto::common::LoadPriority
-ResolveLoadPriority(const milvus::OpContext* ctx,
-                    milvus::proto::common::LoadPriority configured_priority =
-                        milvus::proto::common::LoadPriority::HIGH) {
-    if (ctx == nullptr || !ctx->runtime_load_priority) {
-        return configured_priority;
-    }
-    const auto priority = *ctx->runtime_load_priority;
-    return priority == milvus::proto::common::LoadPriority::HIGH ||
-                   priority == kUrgentRuntimeLoadPriority
-               ? milvus::proto::common::LoadPriority::HIGH
-               : milvus::proto::common::LoadPriority::LOW;
-}
-
 class ThreadPools {
  public:
     // Process-wide executor; submit work with folly::via(...).semi().
@@ -181,6 +163,19 @@ class ThreadPools {
     static std::mutex resize_mutex_;
     static std::atomic<int64_t> load_executor_workers_;
 };
+
+namespace storage {
+
+// Maps a load thread-pool priority to the load admission class.
+[[nodiscard]] constexpr LoadSchedulingPriority
+LoadAdmissionPriorityForThreadPool(
+    milvus::ThreadPoolPriority priority) noexcept {
+    return priority == milvus::ThreadPoolPriority::LOW
+               ? LoadSchedulingPriority::Low
+               : LoadSchedulingPriority::High;
+}
+
+}  // namespace storage
 
 }  // namespace milvus
 

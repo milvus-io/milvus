@@ -14,7 +14,7 @@
 //
 
 #include "ThreadPools.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 
 #include <math.h>
 #include <atomic>
@@ -276,7 +276,7 @@ folly::Executor::KeepAlive<>
 ThreadPools::GetMiddleLoadExecutor(
     const milvus::OpContext* ctx,
     proto::common::LoadPriority configured_priority) {
-    return storage::ResolveAsyncLoadExecutor(
+    return storage::ResolveLoadExecutor(
         folly::getKeepAliveToken(&GetExecutor(MIDDLE)),
         ctx,
         ResolveLoadPriority(ctx, configured_priority));

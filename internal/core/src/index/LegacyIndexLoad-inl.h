@@ -19,7 +19,7 @@
 #include "folly/ScopeGuard.h"
 #include "common/OpContext.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
 
@@ -66,7 +66,7 @@ RunLegacyLoad(LegacyIndexSource& source,
     co_return co_await folly::coro::co_withCancellation(
         token,
         folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor({}, context, priority), run()));
+            storage::ResolveLoadExecutor({}, context, priority), run()));
 }
 
 }  // namespace milvus::index

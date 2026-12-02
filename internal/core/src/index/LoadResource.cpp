@@ -42,7 +42,7 @@
 #include "storage/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/PluginLoader.h"
@@ -282,7 +282,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         };
         const auto type =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, op_ctx, priority),
+                storage::ResolveLoadExecutor({}, op_ctx, priority),
                 read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         if (type.size() != sizeof(uint8_t)) {

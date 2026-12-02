@@ -6533,7 +6533,7 @@ user-task-polling:
 		Version:      "3.0.1",
 		DefaultValue: "32,8,1",
 		Doc:          "CPU task-count and admission request-count weights in URGENT,HIGH,LOW order. Three positive int32 values; restart QueryNode to apply.",
-		Export:       true,
+		Export:       false,
 		Formatter: func(v string) string {
 			parts := strings.Split(v, ",")
 			valid := len(parts) == 3

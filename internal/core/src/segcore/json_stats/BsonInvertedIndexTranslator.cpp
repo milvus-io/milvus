@@ -37,7 +37,7 @@
 #include "segcore/Utils.h"
 #include "index/IndexLoadContext.h"
 #include "storage/DiskFileManagerImpl.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadConfig.h"
@@ -96,7 +96,7 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
                     *prepared_source_);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
+            storage::ResolveLoadExecutor(
                 {}, &load_ctx.ctx, milvus::ResolveLoadPriority(&load_ctx.ctx)),
             inspect()));
         if (meta_.cache_warmup_policy ==
@@ -240,7 +240,7 @@ BsonInvertedIndexTranslator::get_cells_async(
         // Files are absolute remote paths (basePath already prepended by caller)
         if (use_async) {
             index = co_await folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, &load_ctx.ctx, priority),
+                storage::ResolveLoadExecutor({}, &load_ctx.ctx, priority),
                 load());
         } else {
             index = co_await load();

@@ -383,7 +383,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadAdmissionPriority::High));
+            {0, 1}, storage::LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
         EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
