@@ -163,6 +163,10 @@ func TestParseSelectItem_Aggregates(t *testing.T) {
 		{"min(a) as lo", "min(a)", "min", "a", "lo"},
 		{"Max(a)", "Max(a)", "max", "a", ""},
 		{"count(*) AS n", "count(*)", "count", "*", "n"},
+		{"var_pop(price)", "var_pop(price)", "var_pop", "price", ""},
+		{"Var_Samp( price ) AS v", "Var_Samp( price )", "var_samp", "price", "v"},
+		{"STDDEV_POP(price) as s", "STDDEV_POP(price)", "stddev_pop", "price", "s"},
+		{"stddev_samp(price)", "stddev_samp(price)", "stddev_samp", "price", ""},
 		// Parsed here; the binder rejects everything but count for "*".
 		{"sum(*)", "sum(*)", "sum", "*", ""},
 		// The argument may be a contextual keyword or an aggregate name.
@@ -187,10 +191,13 @@ func TestParseSelectItem_Aggregates(t *testing.T) {
 // the pattern accepts whose argument is a possible field name, "*", or empty
 // must parse to the same operator and argument, and keep its text as the
 // output name.
-var legacyAggregationPattern = regexp.MustCompile(`(?i)^(sum|count|avg|min|max)\s*\(\s*([\w\*]*)\s*\)$`)
+var legacyAggregationPattern = regexp.MustCompile(`(?i)^(sum|count|avg|min|max|var_pop|var_samp|stddev_pop|stddev_samp)\s*\(\s*([\w\*]*)\s*\)$`)
 
 func TestParseSelectItem_AggregateMatchesLegacyPattern(t *testing.T) {
-	ops := []string{"count", "COUNT", "Count", "sum", "SUM", "avg", "Avg", "min", "MIN", "max", "mAx"}
+	ops := []string{
+		"count", "COUNT", "Count", "sum", "SUM", "avg", "Avg", "min", "MIN", "max", "mAx",
+		"var_pop", "VAR_SAMP", "stddev_pop", "Stddev_Samp",
+	}
 	args := []string{"", "*", "a", "price", "_x", "A1", "count", "as", "iso", "threshold", "match_all"}
 	gaps := []string{"", " ", "  ", "\t", "\n", " \t\n"}
 	checked := 0

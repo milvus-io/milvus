@@ -258,6 +258,15 @@ func bindOutputFields(outputFields []string, schema *schemaInfo, isSearch bool) 
 		structArrayNameToFields[subStruct.Name] = subStruct.Fields
 	}
 
+	// Every field name of the schema; an alias may not equal any of them.
+	fieldNames := make(map[string]bool, len(allFieldNameMap)+len(structArrayNameToFields))
+	for name := range allFieldNameMap {
+		fieldNames[name] = true
+	}
+	for name := range structArrayNameToFields {
+		fieldNames[name] = true
+	}
+
 	names := newOutputNameSet()
 	seenSource := make(map[string]bool)
 	seenAggregates := make(map[[2]string]bool)
@@ -318,7 +327,11 @@ func bindOutputFields(outputFields []string, schema *schemaInfo, isSearch bool) 
 		seenSource[source] = true
 		if item.Alias != "" {
 			hasAlias = true
-			if err := validateOutputAlias(item, primaryFieldName, isSearch); err != nil {
+			if err := validateOutputAlias(item, aliasChecks{
+				fieldNames:          fieldNames,
+				hasStructArrayField: len(structArrayNameToFields) > 0,
+				isSearch:            isSearch,
+			}); err != nil {
 				return nil, err
 			}
 		}
