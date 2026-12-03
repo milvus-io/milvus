@@ -7736,8 +7736,7 @@ ChunkedSegmentSealedImpl::BuildInterimIndexes(
     futures.reserve(groups.size());
     try {
         for (const auto& fields : groups) {
-            std::vector<
-                std::pair<FieldId, std::shared_ptr<ChunkStorage>>>
+            std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>
                 columns;
             columns.reserve(fields.size());
             for (const auto field : fields) {
@@ -8381,75 +8380,6 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer,
     milvus::monitor::SegmentLoadTiming* timing) {
-    const auto current = CapturePublishedState();
-    // Retained indexes use the entry snapshot. New/replacement indexes use the
-    // target's cached metadata capability unless a prepared request overrides it.
-    std::unordered_set<FieldId> index_raw_fields;
-    if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
-        std::unordered_set<FieldId> binlogs_replaced_fields;
-        for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-            binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
-        }
-        index_raw_fields.reserve(schema_snapshot->get_field_ids().size());
-        for (const auto field : schema_snapshot->get_field_ids()) {
-            if (SystemProperty::Instance().IsSystem(field)) {
-                continue;
-            }
-            const auto loaded = diff.indexes_to_load.find(field);
-            const auto replaced = diff.indexes_to_replace.find(field);
-            const auto* infos =
-                loaded != diff.indexes_to_load.end()        ? &loaded->second
-                : replaced != diff.indexes_to_replace.end() ? &replaced->second
-                                                            : nullptr;
-            bool has_raw = false;
-            const bool sorted_pk =
-                is_sorted_by_pk_ &&
-                schema_snapshot->get_primary_field_id() == field;
-            if (infos != nullptr && !sorted_pk) {
-                const bool metadata_only = std::none_of(
-                    infos->begin(), infos->end(), [](const auto& info) {
-                        return info.load_resource_request.has_value();
-                    });
-                if (metadata_only) {
-                    has_raw = segment_load_info.FieldIndexHasRawData(field);
-                } else {
-                    // The field-wide cache cannot isolate a prepared override
-                    // from other indexes on the same field.
-                    for (const auto& info : *infos) {
-                        const auto request =
-                            info.load_resource_request.has_value()
-                                ? *info.load_resource_request
-                                : index::IndexLoadResource(
-                                      info.field_type,
-                                      info.element_type,
-                                      info.index_engine_version,
-                                      info.index_size,
-                                      info.index_params,
-                                      info.enable_mmap,
-                                      info.num_rows,
-                                      info.dim);
-                        has_raw |= index::CanUseIndexRawDataForField(
-                            info.field_type, request.has_raw_data);
-                    }
-                }
-            } else if (!diff.indexes_to_drop.contains(field)) {
-                has_raw = HasIndexRawDataFromState(*current, field);
-                // A retained interim index binds the column it was built
-                // from. When the binlogs change, the column is reloaded and
-                // the interim index is rebuilt, so the interim's raw-data
-                // claim must not skip the reload. A retained persisted index
-                // keeps its claim.
-                if (has_raw && binlogs_replaced_fields.contains(field) &&
-                    get_bit_if_present(current->binlog_index_bitset, field) &&
-                    !get_bit_if_present(current->index_ready_bitset, field)) {
-                    has_raw = false;
-                }
-            }
-            if (has_raw) {
-                index_raw_fields.insert(field);
-            }
-        }
-    }
     milvus::tracer::TraceContext trace_ctx;
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(
@@ -8472,6 +8402,33 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                          op_ctx,
                          true,
                          committer);
+    }
+
+    // Index batches have resolved capabilities, including prepared requests.
+    std::unordered_set<FieldId> index_raw_fields;
+    if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
+        std::unordered_set<FieldId> binlogs_replaced_fields;
+        for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
+            binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
+        }
+        const auto& staged = *committer.staged_state();
+        index_raw_fields.reserve(schema_snapshot->get_field_ids().size());
+        for (const auto field : schema_snapshot->get_field_ids()) {
+            const bool pending_drop = diff.indexes_to_drop.contains(field) &&
+                                      !diff.indexes_to_load.contains(field) &&
+                                      !diff.indexes_to_replace.contains(field);
+            if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
+                !HasIndexRawDataFromState(staged, field)) {
+                continue;
+            }
+            // An interim index bound to the old column cannot skip its replacement.
+            if (binlogs_replaced_fields.contains(field) &&
+                get_bit_if_present(staged.binlog_index_bitset, field) &&
+                !get_bit_if_present(staged.index_ready_bitset, field)) {
+                continue;
+            }
+            index_raw_fields.insert(field);
+        }
     }
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(

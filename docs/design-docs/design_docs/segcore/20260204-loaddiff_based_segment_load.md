@@ -389,13 +389,13 @@ introducing cross-category asynchronous fan-out or dispatching the overall load
 orchestration to ASYNC_LOAD.
 
 1. Compute field actions, default fills, Text builds, and interim groups from the
-   target metadata and immutable input snapshot. Before executing batches, resolve
-   index raw-data capabilities using target metadata, explicit prepared requests,
-   and retained indexes. A replaced column cannot be skipped because its old
-   interim index still carries raw data.
+   target metadata and immutable input snapshot.
 2. Execute the existing preparation batches in order: formal indexes, manifest
    column groups, Text LOB metadata, and field binlogs. Each batch retains its
    existing internal parallelism and waits for completion before the next batch.
+   After the formal-index batches, use the resolved raw-data capabilities in
+   staged state to decide which binlogs can be skipped. Exclude indexes pending
+   removal and interim indexes bound to columns being replaced.
    Manifest preparation retains the existing reader-open dependency and external
    system-field synthesis after column-group loading.
 3. Build struct offsets, load pre-built Text and JSON stats indexes, fill defaults,

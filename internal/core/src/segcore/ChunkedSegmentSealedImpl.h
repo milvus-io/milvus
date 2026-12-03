@@ -2865,11 +2865,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     bool
-    TestGenerateInterimIndex(
-        FieldId field_id,
-        int64_t num_rows,
-        const std::shared_ptr<ChunkStorage>& loaded_column,
-        milvus::OpContext* op_ctx = nullptr) {
+    TestGenerateInterimIndex(FieldId field_id,
+                             int64_t num_rows,
+                             const std::shared_ptr<ChunkStorage>& loaded_column,
+                             milvus::OpContext* op_ctx = nullptr) {
         auto current = CapturePublishedState();
         auto layout = current->fields;
         if (!layout->has_field(field_id) ||

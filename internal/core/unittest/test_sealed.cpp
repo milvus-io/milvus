@@ -5175,7 +5175,7 @@ TEST(SealedSegmentLoad, LoadPublishesDefaultFilledStateAfterCompact) {
         sealed->TestGetSegmentLoadInfo()->IsFieldFilledWithDefault(new_field));
 }
 
-TEST(SealedSegmentLoad, CachedIndexCapabilitySkipsUnavailableRawBinlog) {
+TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
     LazyIndexSlotConfigGuard enabled(true);
     auto& config = SegcoreConfig::default_config();
     const auto prefer_field_data =
@@ -5247,6 +5247,17 @@ TEST(SealedSegmentLoad, CachedIndexCapabilitySkipsUnavailableRawBinlog) {
     for (auto& binlog : *target.mutable_binlog_paths()) {
         if (binlog.fieldid() == scalar.get()) {
             binlog.mutable_binlogs(0)->set_log_path("/replacement-raw-missing");
+        }
+    }
+    ASSERT_NO_THROW(sealed->Reopen(&context, target));
+    EXPECT_TRUE(sealed->HasIndex(scalar));
+    EXPECT_FALSE(sealed->HasFieldData(scalar));
+
+    // A retained persisted index still supplies raw data when only binlogs change.
+    for (auto& binlog : *target.mutable_binlog_paths()) {
+        if (binlog.fieldid() == scalar.get()) {
+            binlog.mutable_binlogs(0)->set_log_path(
+                "/retained-index-raw-missing");
         }
     }
     ASSERT_NO_THROW(sealed->Reopen(&context, target));
