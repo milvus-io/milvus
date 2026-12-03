@@ -62,8 +62,8 @@ func TestUpsertBM25LiveAndSnapshotUseSameInsertContent(t *testing.T) {
 	runtime, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema, CollectionID: 1, VChannel: "v1"}, nil, true)
 	require.NoError(t, err)
 	defer runtime.Close()
-	runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw})
-	runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: txn})
+	require.NoError(t, runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}))
+	require.NoError(t, runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: txn}))
 	for _, segmentID := range []int64{20, 21} {
 		require.EqualValues(t, 1, runtime.growingStore.segments[segmentID].stats[102].NumRow())
 		require.EqualValues(t, 2, runtime.growingStore.segments[segmentID].stats[102].GetAvgdl())

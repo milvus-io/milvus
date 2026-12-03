@@ -259,8 +259,9 @@ ownership protocol is fully integrated. See the
 ### Live application failures: current PR decision
 
 The preparation retry protocol above does not apply to events on a Ready runtime.
-GrowingRuntime and IDF keep their fail-fast behavior: an application error
-panics the SN process. Do not skip the event, advance its MVCC frontier, or retry
+GrowingRuntime and IDF return application errors from `ApplyLiveEvent`;
+`QueryRuntime`'s Ready live drain panics the SN process on error. Do not skip
+the event, advance its MVCC frontier, or retry
 the entire event on the existing runtime. A transaction or multi-segment event
 may already have modified earlier segments/modules; segcore Insert reserves row
 offsets and writes columns without a whole-event rollback guarantee.
@@ -284,12 +285,18 @@ Known limitation: legacy delegator Delete supports retries and marks failed
 segments offline for QueryCoord repair. New SN live Delete does not implement
 that retry/offline path; a returned Delete error follows the same panic path as
 Insert. Historical Delete replay during Prepare instead returns errors to the
-preparation machinery. Pending events drained during initialization or staged growing/IDF refresh use
-error-returning catchup application. A failure, including cancellation during
+preparation machinery. Initialization catchup uses the same error-returning
+`ApplyLiveEvent` interface and batch loop as Ready live drain. Staged IDF refresh
+also calls `ApplyLiveEvent` on its unpublished oracles; staged growing refresh
+uses the internal event dispatch on its private runtime. A failure, including cancellation during
 body decoding, discards the unpublished runtime or staged resources without
 publishing readiness/coverage. An event may have partially modified that private
 state, so it must not be retried on the same instance. Ready live application
-retains the fail-fast behavior above.
+retains the fail-fast behavior above. Catchup keeps the preparation context;
+Ready live drain uses `context.Background()` so preparation cancellation cannot
+cancel application to serving resources. A serving parent may have unpublished
+staged resources; their publication status, rather than the parent's Ready state,
+determines whether the caller returns the error or panics.
 
 RecoveryStorage's existing PoisonedRelease protocol protects persistence/Ack
 completion and WAL retention. QueryRuntime owns plain immutable references,

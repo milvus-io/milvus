@@ -571,13 +571,7 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	return nil
 }
 
-func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) {
-	if err := r.ApplyCatchupEvent(ctx, event); err != nil {
-		panic(merr.Wrap(err, "failed to apply live event to IDF runtime"))
-	}
-}
-
-func (r *oracleRuntime) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	r.mu.RLock()
 	closed := r.closed
 	r.mu.RUnlock()

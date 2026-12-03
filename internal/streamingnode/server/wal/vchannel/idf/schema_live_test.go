@@ -50,7 +50,7 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 		return message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(original.Header()).WithBody(body).
 			MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(int64(tick)))
 	}
-	r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: insert(20, 10, true)})
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: insert(20, 10, true)}))
 	require.EqualValues(t, 1, r.growingStore.segments[20].stats[102].NumRow())
 	next := proto.Clone(schema).(*schemapb.CollectionSchema)
 	next.Version = 2
@@ -60,10 +60,10 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 		CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
 	}).WithBody(&message.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: next}}).
 		MustBuildMutable().WithTimeTick(11).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(11))
-	r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: alter})
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: alter}))
 	raw := insert(21, 12, false)
 	before := proto.Clone(message.MustAsImmutableInsertMessageV1(raw).MustBody())
-	require.NotPanics(t, func() { r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}) })
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}))
 	require.EqualValues(t, 1, r.schema.GetVersion(), "read semantics cannot follow the write frontier")
 	require.EqualValues(t, 1, r.growingStore.segments[20].stats[102].NumRow(), "old contribution remains retained")
 	require.Zero(t, r.growingStore.segments[21].stats[102].NumRow(), "removed function cannot consume new writes")

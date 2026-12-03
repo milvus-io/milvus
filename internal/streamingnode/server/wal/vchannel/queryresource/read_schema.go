@@ -51,9 +51,12 @@ func (r *readSchemas) Prepare(_ context.Context, view walview.VChannelWALView) e
 	r.capture = view.CaptureQueryView
 	return nil
 }
-func (*readSchemas) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
-func (*readSchemas) Advance(qviews.DataVersion)                                    {}
-func (*readSchemas) Close()                                                        {} // View guards own the pool references.
+
+func (*readSchemas) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
+func (*readSchemas) Advance(qviews.DataVersion) {}
+func (*readSchemas) Close()                     {} // View guards own the pool references.
 func (r *readSchemas) BindView(meta *viewpb.QueryViewMeta) QueryViewResource {
 	return &readSchemaBinding{module: r, meta: meta}
 }
@@ -270,8 +273,3 @@ func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }
-
-func (m *readSchemas) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
-	m.ApplyLiveEvent(ctx, event)
-	return nil
-}

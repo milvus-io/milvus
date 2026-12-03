@@ -7,18 +7,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) {
-	if err := r.ApplyCatchupEvent(ctx, event); err != nil {
-		panic(merr.Wrap(err, "failed to apply live event to growing runtime"))
-	}
-}
-
-// ApplyCatchupEvent applies to an unpublished runtime. On failure its owner must
-// discard the runtime; an event may have already changed some of its segments.
-func (r *Runtime) ApplyCatchupEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+// ApplyLiveEvent applies an ordered event during catchup or live drain. On error,
+// its owner must discard unpublished resources or panic for a serving runtime;
+// the event may have already changed some of its segments.
+func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if r == nil {
 		return nil
 	}
@@ -46,12 +40,6 @@ func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResource
 		r.markSegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
 	}
 	return nil
-}
-
-func (r *Runtime) applyLiveMessage(ctx context.Context, msg message.ImmutableMessage) {
-	if err := r.applyMessage(ctx, msg); err != nil {
-		panic(merr.Wrap(err, "failed to apply live message to growing runtime"))
-	}
 }
 
 func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage) error {

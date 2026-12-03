@@ -15,7 +15,7 @@ type canceledCatchupModule struct {
 	applied int
 }
 
-func (m *canceledCatchupModule) ApplyCatchupEvent(ctx context.Context, _ walview.VChannelResourceEvent) error {
+func (m *canceledCatchupModule) ApplyLiveEvent(ctx context.Context, _ walview.VChannelResourceEvent) error {
 	m.applied++
 	m.cancel()
 	return ctx.Err()

@@ -107,7 +107,7 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 		}
 	}
 	initial := r.takeInitialBatch()
-	if err := r.applyInitialBatch(ctx, initial); err != nil {
+	if err := r.applyBatch(ctx, initial); err != nil {
 		return err
 	}
 	// Serialize the initial watermark with Advance and module event application.
@@ -415,7 +415,12 @@ func (r *QueryRuntime) drainReady() {
 		if !ok {
 			return
 		}
-		r.applyBatch(context.Background(), batch)
+		// Ready resources may already be visible to queries. Keep live application
+		// independent of preparation cancellation, and fail critically on error:
+		// an event may have partially mutated multiple modules.
+		if err := r.applyBatch(context.Background(), batch); err != nil {
+			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
+		}
 	}
 }
 
@@ -433,7 +438,7 @@ func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) 
 	return batch, true
 }
 
-func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) {
+func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 	r.mu.Lock()
@@ -446,10 +451,13 @@ func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelR
 		}
 		for _, module := range modules {
 			if module != nil {
-				module.ApplyLiveEvent(ctx, event)
+				if err := module.ApplyLiveEvent(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	return nil
 }
 
 // CheckWriteSchemaVersion checks WAL application after the event barrier.
@@ -471,25 +479,3 @@ var (
 	runtimePrepareVersion = stage.New("streamingNode", "prepare", "data_version")
 	runtimeInitialize     = stage.New("streamingNode", "prepare", "runtime_initialize")
 )
-
-func (r *QueryRuntime) applyInitialBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
-	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
-	r.mu.Lock()
-	modules := append([]QueryRuntimeModule(nil), r.modules...)
-	r.mu.Unlock()
-	for _, event := range batch {
-		if event.Barrier != nil {
-			event.Barrier()
-			continue
-		}
-		for _, module := range modules {
-			if module != nil {
-				if err := module.ApplyCatchupEvent(ctx, event); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}

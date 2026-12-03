@@ -29,7 +29,7 @@ func TestCatchupCancellationDoesNotAdvanceFrontiers(t *testing.T) {
 			defer r.Close()
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			require.ErrorIs(t, r.ApplyCatchupEvent(ctx, walview.VChannelResourceEvent{Message: msg}), context.Canceled)
+			require.ErrorIs(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg}), context.Canceled)
 			require.Zero(t, r.appliedGrowingTimeTick.Load())
 			require.Zero(t, r.appliedTransformTimeTick.Load())
 			// A Txn may already have applied an earlier body; the owner discards all state.

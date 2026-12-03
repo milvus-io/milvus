@@ -15,9 +15,11 @@ import (
 // serialized application path. Advance must not wait for owner callbacks or I/O.
 type QueryRuntimeModule interface {
 	Prepare(context.Context, walview.VChannelWALView) error
-	// ApplyCatchupEvent may fail; the unpublished runtime must then be discarded.
-	ApplyCatchupEvent(context.Context, walview.VChannelResourceEvent) error
-	ApplyLiveEvent(context.Context, walview.VChannelResourceEvent)
+	// ApplyLiveEvent may partially apply an event before returning an error.
+	// The caller must discard unpublished resources on error, or panic if they
+	// are already serving queries. A failed event must not be skipped or retried
+	// on the same resources.
+	ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error
 	Advance(qviews.DataVersion)
 	Close()
 }

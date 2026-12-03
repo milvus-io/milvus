@@ -44,7 +44,7 @@ func TestLoadedPartitionScopeAppliesToSnapshotLiveAndHandles(t *testing.T) {
 			require.Equal(t, len(tc.expected) > 0, r.MayHaveVisibleGrowingSegments(v, 0, 0, nil))
 			for _, p := range []int64{10, 20} {
 				msg := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: p, SegmentId: p}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(uint64(p)).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(p))
-				r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
+				require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg}))
 				if !r.partitionLoaded(p) {
 					require.NotContains(t, r.SegmentIDs(), p)
 					hs, err := r.AcquireGrowingSegmentHandles(ctx, v, []int64{p})
@@ -57,7 +57,7 @@ func TestLoadedPartitionScopeAppliesToSnapshotLiveAndHandles(t *testing.T) {
 			}
 			// Existing fixture creates an insert in partition 10. It must not allocate
 			// an implicit growing segment if the resolved scope is empty.
-			r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: newTestAssignedInsertMessage(t, "v1", 99, 30)})
+			require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: newTestAssignedInsertMessage(t, "v1", 99, 30)}))
 			require.Equal(t, r.partitionLoaded(10), r.segments[99] != nil)
 		})
 	}
@@ -70,7 +70,7 @@ func TestLoadedPartitionReceivesSealWithoutPartitionID(t *testing.T) {
 	require.NoError(t, r.Prepare(ctx, walview.VChannelWALView{PartitionIDs: []int64{10}, SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{{SegmentID: 1, PartitionID: 10}}}}))
 	r.segments[1].segment = fakeCSegment{id: 1}
 	version := qviews.DataVersion{StreamingVersion: 10}
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 1, SealedAtDataVersion: version}})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 1, SealedAtDataVersion: version}}))
 	handles, err := r.AcquireGrowingSegmentHandles(ctx, version, nil)
 	require.NoError(t, err)
 	defer func() {

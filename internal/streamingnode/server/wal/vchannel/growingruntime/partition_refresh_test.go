@@ -78,7 +78,7 @@ func TestPreparePartitionsKeepsOrderedWriteSchema(t *testing.T) {
 		insert := message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(&message.InsertMessageHeader{CollectionId: 1, Partitions: []*messagespb.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 1000}}}}).WithBody(&msgpb.InsertRequest{CollectionID: 1, PartitionID: 10, SegmentID: 1000, Version: msgpb.InsertDataVersion_ColumnBased, NumRows: 1, RowIDs: []int64{1}, Timestamps: []uint64{12}, FieldsData: []*schemapb.FieldData{field(100, 1), field(101, 42)}}).MustBuildMutable().WithTimeTick(12).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(12))
 		alter := message.NewAlterCollectionMessageBuilderV2().WithVChannel("v1").WithHeader(&messagespb.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}}).WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: dropped}}).MustBuildMutable().WithTimeTick(13).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(13))
 		for _, msg := range []message.ImmutableMessage{create(1000, 11), insert, alter, create(1001, 14)} {
-			r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
+			require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg}))
 		}
 		require.EqualValues(t, 2, r.WriteSchemaVersion())
 		close(resume)
@@ -144,8 +144,8 @@ func TestPreparePartitionsReplaysSnapshotAndLiveTail(t *testing.T) {
 			msg := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 20, SegmentId: id}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(int64(tick)))
 			return walview.VChannelResourceEvent{Message: msg}
 		}
-		r.ApplyLiveEvent(ctx, create(2, 10))
-		r.ApplyLiveEvent(ctx, create(3, 11))
+		require.NoError(t, r.ApplyLiveEvent(ctx, create(2, 10)))
+		require.NoError(t, r.ApplyLiveEvent(ctx, create(3, 11)))
 		close(continueLoad)
 		require.NoError(t, <-done)
 		require.ElementsMatch(t, []int64{1, 2, 3}, r.SegmentIDs())

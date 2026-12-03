@@ -18,6 +18,6 @@ func TestIDFCatchupCancellationDoesNotPublishGrowingStats(t *testing.T) {
 	message.MustAsImmutableInsertMessageV2(msg).MustBody()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, r.ApplyCatchupEvent(ctx, walview.VChannelResourceEvent{Message: msg}), context.Canceled)
+	require.ErrorIs(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg}), context.Canceled)
 	require.Empty(t, r.growingStore.segments)
 }
