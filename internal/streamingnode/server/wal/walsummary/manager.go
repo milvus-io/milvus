@@ -44,7 +44,7 @@ const DroppedVChannelTimeTick = math.MaxUint64
 // contiguous dense span of the pchannel log kept in two forms:
 //
 //   - in memory: the records of the span not yet sealed into a chunk.
-//     ObserveMessage builds records for committed Inserts and Deletes
+//     ObserveMessage builds records for committed Inserts, Deletes and Updates
 //     immediately and copies them into the pending buffer; the
 //     WAL message itself is never retained.
 //   - in object storage: sealed chunks, an append-only time-ordered log of
@@ -151,9 +151,8 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 
 	idempotency, insert := insertSummaryOf(msg)
 	var entry *streamingpb.TransformLogEntry
-	// Barriers only advance the consumer window; Summary stores Delete payloads,
-	// not payload-free BarrierEntries.
-	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
+	// Persist delete and update payloads. Barriers only advance the consumer window.
+	if messageutil.ClassifyTransformLogMessage(msg).IsMutation() {
 		entry = messageutil.BuildTransformLogEntry(msg, messageutil.TransformEntryOption{})
 	}
 	m.mu.Lock()
@@ -195,8 +194,8 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 }
 
 // stageRecordLocked appends one record to the pending span. Caller
-// holds m.mu. The entry is built here — the message payload is not retained,
-// so it must be copied before the message is released.
+// holds m.mu. ObserveMessage has already copied the entry; the source WAL
+// message is not retained.
 func (m *Manager) stageRecordLocked(
 	msg message.ImmutableMessage,
 	idempotency *streamingpb.VChannelSummaryIdempotencyRecord,
@@ -402,7 +401,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 		for _, record := range staged {
 			if record.entry != nil {
 				cs.Transform = append(cs.Transform, &streamingpb.VChannelSummaryTransformRecord{
-					TimeTick: record.timeTick, Delete: record.entry.GetDelete(),
+					TimeTick: record.timeTick, Delete: record.entry.GetDelete(), Update: record.entry.GetUpdate(),
 				})
 			}
 			if record.insert != nil {

@@ -668,6 +668,12 @@ func (s *SegmentInfo) getDeltaCount() int64 {
 	return s.EnsureStats().GetDeleteNumRows()
 }
 
+// GetL0DeltaCount counts DELETE and UPDATE PK operations in an L0 backlog.
+func (s *SegmentInfo) GetL0DeltaCount() int64 {
+	stats := s.EnsureStats()
+	return stats.GetDeleteNumRows() + stats.GetUpdateNumRows()
+}
+
 // SegmentInfoSelector is the function type to select SegmentInfo from meta
 type SegmentInfoSelector func(*SegmentInfo) bool
 

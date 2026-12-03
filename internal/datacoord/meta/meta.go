@@ -454,8 +454,9 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 	collectionBinlogSize := make(map[UniqueID]int64)
 	partitionBinlogSize := make(map[UniqueID]map[UniqueID]int64)
 	collectionRowsNum := make(map[UniqueID]map[commonpb.SegmentState]int64)
-	// collection id => l0 delta entry count
+	// collection id => L0 DELETE + UPDATE PK operation count for write protection
 	collectionL0RowCounts := make(map[UniqueID]int64)
+	collectionL0DeleteCounts := make(map[UniqueID]int64)
 
 	var total int64
 	storedBinlogSize := make(map[string]map[string]int64) // map[collectionID]map[segment_state]size
@@ -484,10 +485,11 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 
 			coll, ok := m.MetaStore.GetCollection(segment.GetCollectionID())
 			if segment.GetLevel() == datapb.SegmentLevel_L0 {
-				deltas := segment.getDeltaCount()
-				collectionL0RowCounts[segment.GetCollectionID()] += deltas
+				collectionL0RowCounts[segment.GetCollectionID()] += segment.GetL0DeltaCount()
+				deletes := segment.EnsureStats().GetDeleteNumRows()
+				collectionL0DeleteCounts[segment.GetCollectionID()] += deletes
 				if aggregateCollectionMetrics && ok {
-					l0DeleteEntriesByDB[coll.DatabaseName] += deltas
+					l0DeleteEntriesByDB[coll.DatabaseName] += deletes
 					l0DeltalogFilesByDB[coll.DatabaseName] += segment.EnsureStats().GetDeltaBinlogCount()
 				}
 			}
@@ -578,7 +580,7 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 			metrics.DataCoordL0DeltalogFileNum.WithLabelValues(dbName, metrics.AllLabel).Set(float64(fileNum))
 		}
 	} else {
-		for collectionID, entriesNum := range collectionL0RowCounts {
+		for collectionID, entriesNum := range collectionL0DeleteCounts {
 			coll, ok := m.MetaStore.GetCollection(collectionID)
 			if ok {
 				metrics.DataCoordL0DeleteEntriesNum.WithLabelValues(coll.DatabaseName, strconv.FormatInt(collectionID, 10)).Set(float64(entriesNum))
@@ -1168,19 +1170,7 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 	if segment.Stats == nil {
 		segment.Stats = &datapb.Statistics{}
 	}
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			segment.Stats.DeltaBinlogSize += l.GetMemorySize()
-			segment.Stats.DeleteNumRows += l.GetEntriesNum()
-			segment.Stats.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && (segment.Stats.DeltaTimestampFrom == 0 || from < segment.Stats.DeltaTimestampFrom) {
-				segment.Stats.DeltaTimestampFrom = from
-			}
-			if to := l.GetTimestampTo(); to > segment.Stats.DeltaTimestampTo {
-				segment.Stats.DeltaTimestampTo = to
-			}
-		}
-	}
+	storage.AccumulateDeltaStatistics(segment.Stats, deltalogs)
 	modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 		Segment: segment.SegmentInfo,
 		UpdateMask: metastore.BinlogsUpdateMask{

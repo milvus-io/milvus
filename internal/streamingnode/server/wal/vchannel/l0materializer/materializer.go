@@ -17,7 +17,11 @@
 package l0materializer
 
 import (
+	"cmp"
 	"context"
+	"maps"
+	"slices"
+	"sort"
 
 	"google.golang.org/protobuf/proto"
 
@@ -29,11 +33,13 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -50,10 +56,12 @@ type Materializer interface {
 }
 
 type MaterializeRequest struct {
+	// Historical schemas retained for this materialization batch.
+	Schemas        map[uint64]*schemapb.CollectionSchema
 	VChannel       string
 	TargetTimeTick uint64
 	Entries        []*streamingpb.TransformLogEntry
-	// WAL consumers supply each Delete's complete position, used for both
+	// WAL consumers supply each mutation's complete position, used for both
 	// endpoints of an output L0. Summary consumers only supply timestamps.
 	DeletePositions map[uint64]*msgpb.MsgPosition
 	MaxRows         uint64
@@ -95,7 +103,11 @@ func (m *SyncMaterializer) Materialize(ctx context.Context, req MaterializeReque
 	if collectionID <= 0 {
 		return merr.WrapErrServiceInternalMsg("invalid vchannel %q for L0 materialization", req.VChannel)
 	}
-	for _, group := range splitMaterializeGroups(req) {
+	groups, err := splitMaterializeGroups(req, collectionID)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
 		if err := m.materializeGroup(ctx, req, collectionID, group); err != nil {
 			return err
 		}
@@ -122,12 +134,13 @@ func (m *SyncMaterializer) materializeGroup(
 	if pos := req.DeletePositions[group.toTimeTick]; pos != nil {
 		checkpoint = proto.Clone(pos).(*msgpb.MsgPosition)
 	}
-	schema := materializeSchema(group.pkType)
+	schema := materializeSchema(group.delta.Layout.PKType)
+	schema.Properties = req.Schemas[group.fromTimeTick].GetProperties()
 	metaCache := newMaterializeMetaCache(collectionID, vchannel, schema)
 	metaCache.AddSegment(&datapb.SegmentInfo{
 		ID:             segmentID,
 		CollectionID:   collectionID,
-		PartitionID:    group.partitionID,
+		PartitionID:    group.delta.Layout.PartitionID,
 		InsertChannel:  vchannel,
 		StartPosition:  startPosition,
 		State:          commonpb.SegmentState_Growing,
@@ -138,9 +151,8 @@ func (m *SyncMaterializer) materializeGroup(
 	}, metacache.NoneBm25StatsFactory, metacache.SetStartPosRecorded(false))
 
 	pack := (&syncmgr.SyncPack{}).
-		WithDeleteData(storage.NewDeleteData(group.pks, group.timestamps)).
 		WithCollectionID(collectionID).
-		WithPartitionID(group.partitionID).
+		WithPartitionID(group.delta.Layout.PartitionID).
 		WithChannelName(vchannel).
 		WithSegmentID(segmentID).
 		WithStartPosition(startPosition).
@@ -150,6 +162,17 @@ func (m *SyncMaterializer) materializeGroup(
 		WithDataSource(metrics.StreamingDataSourceLabel).
 		WithBatchRows(0).
 		WithFlush()
+	if group.operation == deltacodec.Delete {
+		deletes := &storage.DeleteData{}
+		for _, row := range group.delta.Rows {
+			for _, pk := range storage.ParseIDs2PrimaryKeys(row.PrimaryKeys) {
+				deletes.Append(pk, row.TimeTick)
+			}
+		}
+		pack.WithDeleteData(deletes)
+	} else {
+		pack.WithMutationDelta(&group.delta, group.bytes)
+	}
 
 	task := syncmgr.NewSyncTask().
 		WithAllocator(m.allocator).
@@ -160,13 +183,13 @@ func (m *SyncMaterializer) materializeGroup(
 		WithSyncPack(pack).
 		WithStorageConfig(packed.CreateStorageConfig())
 
-	mlog.Info(ctx, "materialize deletes into l0 segment",
+	mlog.Info(ctx, "materialize mutations into l0 segment",
 		mlog.FieldCollectionID(collectionID),
-		mlog.FieldPartitionID(group.partitionID),
+		mlog.FieldPartitionID(group.delta.Layout.PartitionID),
 		mlog.FieldSegmentID(segmentID),
 		mlog.String("vchannel", vchannel),
 		mlog.Uint64("targetTimeTick", req.TargetTimeTick),
-		mlog.Int64("rows", int64(len(group.pks))),
+		mlog.Uint64("rows", group.logicalRows),
 		mlog.Uint64("bytes", group.bytes),
 	)
 	// Bound coordinator client retries; the WAL task scheduler owns later attempts.
@@ -174,107 +197,13 @@ func (m *SyncMaterializer) materializeGroup(
 }
 
 type materializeGroup struct {
-	partitionID  int64
-	pkType       schemapb.DataType
-	pks          []storage.PrimaryKey
-	timestamps   []uint64
+	operation    deltacodec.Operation
+	delta        storage.MutationDelta
+	fields       map[int64]deltacodec.Field
+	logicalRows  uint64
 	fromTimeTick uint64
 	toTimeTick   uint64
 	bytes        uint64
-}
-
-func splitMaterializeGroups(req MaterializeRequest) []materializeGroup {
-	maxRows := req.MaxRows
-	if maxRows == 0 {
-		maxRows = defaultMaterializeMaxRows
-	}
-	maxBytes := req.MaxBytes
-	if maxBytes == 0 {
-		maxBytes = defaultMaterializeMaxBytes
-	}
-	groups := make([]materializeGroup, 0)
-	currentByPartition := make(map[int64]*materializeGroup)
-	// Reuse this map across TimeTicks. A transaction can have many blocks for
-	// the same partition; account for all of them before choosing an L0.
-	tickSizes := make(map[int64]struct{ rows, bytes uint64 })
-	flushCurrent := func(partitionID int64) {
-		group := currentByPartition[partitionID]
-		if group == nil || len(group.pks) == 0 {
-			return
-		}
-		groups = append(groups, *group)
-		delete(currentByPartition, partitionID)
-	}
-	for begin := 0; begin < len(req.Entries); {
-		timeTick := req.Entries[begin].GetTimeTick()
-		end := begin + 1
-		for end < len(req.Entries) && req.Entries[end].GetTimeTick() == timeTick {
-			end++
-		}
-		clear(tickSizes)
-		for _, entry := range req.Entries[begin:end] {
-			for _, block := range entry.GetDelete().GetBlocks() {
-				rows := uint64(typeutil.GetSizeOfIDs(block.GetPrimaryKeys()))
-				if rows == 0 {
-					continue
-				}
-				size := tickSizes[block.GetPartitionId()]
-				size.rows += rows
-				size.bytes += uint64(proto.Size(block))
-				tickSizes[block.GetPartitionId()] = size
-			}
-		}
-		for _, entry := range req.Entries[begin:end] {
-			for _, block := range entry.GetDelete().GetBlocks() {
-				pks := storage.ParseIDs2PrimaryKeys(block.GetPrimaryKeys())
-				if len(pks) == 0 {
-					continue
-				}
-				partitionID := block.GetPartitionId()
-				group := currentByPartition[partitionID]
-				size := tickSizes[partitionID]
-				startsTimeTick := group == nil || group.toTimeTick != timeTick
-				// Size limits are soft for one (partition, TimeTick). Never
-				// publish only part of a transaction at its commit TimeTick.
-				if group != nil && startsTimeTick &&
-					(group.pkType != pks[0].Type() || exceedsMaterializeLimit(group, size.rows, size.bytes, maxRows, maxBytes)) {
-					flushCurrent(partitionID)
-					group = nil
-				}
-				if group == nil {
-					group = &materializeGroup{
-						partitionID:  partitionID,
-						pkType:       pks[0].Type(),
-						fromTimeTick: timeTick,
-					}
-					currentByPartition[partitionID] = group
-				}
-				if startsTimeTick {
-					group.bytes += size.bytes
-				}
-				group.pks = append(group.pks, pks...)
-				for range pks {
-					group.timestamps = append(group.timestamps, timeTick)
-				}
-				group.toTimeTick = timeTick
-			}
-		}
-		begin = end
-	}
-	for partitionID := range currentByPartition {
-		flushCurrent(partitionID)
-	}
-	return groups
-}
-
-func exceedsMaterializeLimit(group *materializeGroup, rows uint64, bytes uint64, maxRows uint64, maxBytes uint64) bool {
-	if len(group.pks) == 0 {
-		return false
-	}
-	if maxRows > 0 && uint64(len(group.pks))+rows > maxRows {
-		return true
-	}
-	return maxBytes > 0 && group.bytes+bytes > maxBytes
 }
 
 func materializeSchema(pkType schemapb.DataType) *schemapb.CollectionSchema {
@@ -300,4 +229,154 @@ func newMaterializeMetaCache(collectionID int64, vchannel string, schema *schema
 	}, func(_ *datapb.SegmentInfo) pkoracle.PkStat {
 		return pkoracle.NewBloomFilterSet()
 	}, metacache.NoneBm25StatsFactory)
+}
+
+// splitMaterializeGroups validates every mutation before writing any output.
+// Each (scope, operation, TimeTick) stays in one file, even above the soft limits.
+func splitMaterializeGroups(req MaterializeRequest, collectionID int64) ([]materializeGroup, error) {
+	maxRows, maxBytes := req.MaxRows, req.MaxBytes
+	if maxRows == 0 {
+		maxRows = defaultMaterializeMaxRows
+	}
+	if maxBytes == 0 {
+		maxBytes = defaultMaterializeMaxBytes
+	}
+	var groups []materializeGroup
+	type groupKey struct {
+		scope     int64
+		operation deltacodec.Operation
+	}
+	current := map[groupKey]*materializeGroup{}
+	finish := func(key groupKey) {
+		g := current[key]
+		g.delta.Layout.Fields = slices.Collect(maps.Values(g.fields))
+		g.fields = nil
+		sort.Slice(g.delta.Layout.Fields, func(i, j int) bool { return g.delta.Layout.Fields[i].ID < g.delta.Layout.Fields[j].ID })
+		groups = append(groups, *g)
+		delete(current, key)
+	}
+	type tickGroup struct {
+		rows        []deltacodec.Row
+		bytes, keys uint64
+		fields      map[int64]deltacodec.Field
+	}
+	var cachedSchema *schemapb.CollectionSchema
+	var fields map[int64]*schemapb.FieldSchema
+	for begin := 0; begin < len(req.Entries); {
+		tt := req.Entries[begin].GetTimeTick()
+		schema := req.Schemas[tt]
+		var pkType schemapb.DataType
+		if schema != nil {
+			pk, err := typeutil.GetPrimaryFieldSchema(schema)
+			if err != nil {
+				return nil, merr.Wrap(err, "delta PK schema")
+			}
+			pkType = pk.GetDataType()
+		}
+		batches := map[groupKey]*tickGroup{}
+		var ordered []groupKey
+		add := func(scope int64, r deltacodec.Row, bytes int) error {
+			count := messageutil.PrimaryKeyCount(r.PrimaryKeys)
+			if count == 0 && r.Operation == deltacodec.Delete {
+				return nil
+			}
+			rowPKType := schemapb.DataType_Int64
+			if r.PrimaryKeys.GetStrId() != nil {
+				rowPKType = schemapb.DataType_VarChar
+			}
+			// A historical delete may carry only its typed PKs and TimeTick.
+			if pkType == schemapb.DataType_None {
+				pkType = rowPKType
+			}
+			if count == 0 || rowPKType != pkType {
+				return merr.WrapErrDataIntegrityMsg("delta primary keys mismatch schema at %d", tt)
+			}
+			key := groupKey{scope: scope, operation: r.Operation}
+			g := batches[key]
+			if g == nil {
+				g = &tickGroup{fields: map[int64]deltacodec.Field{}}
+				batches[key] = g
+				ordered = append(ordered, key)
+			}
+			for _, a := range r.Assignments {
+				f := fields[a.GetFieldId()]
+				if f == nil {
+					return merr.WrapErrDataIntegrityMsg("missing delta field %d at %d", a.GetFieldId(), tt)
+				}
+				field := deltacodec.Field{ID: f.GetFieldID(), Type: f.GetDataType(), Element: f.GetElementType()}
+				if field.Type == schemapb.DataType_Array {
+					field.ElementNullable = proto.Bool(f.GetElementNullable())
+				}
+				g.fields[field.ID] = field
+			}
+			g.rows = append(g.rows, r)
+			g.bytes += uint64(bytes)
+			g.keys += uint64(count)
+			return nil
+		}
+		for begin < len(req.Entries) && req.Entries[begin].GetTimeTick() == tt {
+			e := req.Entries[begin]
+			begin++
+			for _, d := range e.GetDelete().GetBlocks() {
+				row := deltacodec.Row{TimeTick: tt, Operation: deltacodec.Delete, PrimaryKeys: d.GetPrimaryKeys()}
+				if err := add(d.GetPartitionId(), row, proto.Size(d)); err != nil {
+					return nil, err
+				}
+			}
+			for _, b := range e.GetUpdate().GetBlocks() {
+				u := b.GetUpdate()
+				if schema == nil {
+					return nil, merr.WrapErrDataIntegrityMsg("missing delta schema at %d", tt)
+				}
+				if u == nil || len(u.GetAssignments()) == 0 || b.SchemaVersion == nil || b.GetSchemaVersion() != schema.GetVersion() {
+					return nil, merr.WrapErrDataIntegrityMsg("invalid delta payload or schema version at %d", tt)
+				}
+				// Historical schema snapshots are immutable; DELETE needs no field lookup.
+				if schema != cachedSchema {
+					fields = make(map[int64]*schemapb.FieldSchema, len(schema.GetFields()))
+					for _, f := range schema.GetFields() {
+						fields[f.GetFieldID()] = f
+					}
+					cachedSchema = schema
+				}
+				if err := add(b.GetPartitionId(), deltacodec.Row{TimeTick: tt, Operation: deltacodec.Update, PrimaryKeys: u.GetPrimaryKeys(), Assignments: u.GetAssignments()}, proto.Size(b)); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, key := range ordered {
+			batch := batches[key]
+			g := current[key]
+			if g != nil && (g.delta.Layout.PKType != pkType || g.bytes+batch.bytes > maxBytes || g.logicalRows+batch.keys > maxRows) {
+				finish(key)
+				g = nil
+			}
+			if g == nil {
+				layout := deltacodec.Layout{CollectionID: collectionID, VChannel: req.VChannel, PartitionID: key.scope, PKType: pkType}
+				if err := layout.ValidateIdentity(); err != nil {
+					return nil, err
+				}
+				g = &materializeGroup{operation: key.operation, fromTimeTick: tt, delta: storage.MutationDelta{Layout: layout}, fields: batch.fields}
+				current[key] = g
+			}
+			g.toTimeTick = tt
+			g.logicalRows += batch.keys
+			g.bytes += batch.bytes
+			g.delta.Rows = append(g.delta.Rows, batch.rows...)
+			for id, f := range batch.fields {
+				if _, exists := g.fields[id]; !exists {
+					g.fields[id] = f
+				}
+			}
+		}
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(current), func(a, b groupKey) int {
+		if order := cmp.Compare(a.scope, b.scope); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.operation, b.operation)
+	}) {
+		finish(key)
+	}
+	return groups, nil
 }

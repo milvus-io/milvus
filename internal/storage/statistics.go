@@ -64,6 +64,7 @@ type StatisticsCollector struct {
 	deltaBinlogSize    int64
 	deltaBinlogCount   int64
 	deleteNumRows      int64
+	updateNumRows      int64
 	deltaTimestampFrom uint64
 	deltaTimestampTo   uint64
 	timestampFrom      uint64
@@ -108,6 +109,7 @@ func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *S
 	c.deltaBinlogSize = stats.GetDeltaBinlogSize()
 	c.deltaBinlogCount = stats.GetDeltaBinlogCount()
 	c.deleteNumRows = stats.GetDeleteNumRows()
+	c.updateNumRows = stats.GetUpdateNumRows()
 	c.deltaTimestampFrom = stats.GetDeltaTimestampFrom()
 	c.deltaTimestampTo = stats.GetDeltaTimestampTo()
 	c.timestampFrom = stats.GetTimestampFrom()
@@ -301,7 +303,8 @@ func (c *StatisticsCollector) DigestWithFieldSizes(
 		for _, l := range delta.GetBinlogs() {
 			c.deltaBinlogSize += l.GetMemorySize()
 			c.deltaBinlogCount++
-			c.deleteNumRows += l.GetEntriesNum()
+			c.deleteNumRows += DeleteKeyCount(l)
+			c.updateNumRows += l.GetUpdateKeys()
 			if f := l.GetTimestampFrom(); f > 0 && (c.deltaTimestampFrom == 0 || f < c.deltaTimestampFrom) {
 				c.deltaTimestampFrom = f
 			}
@@ -410,6 +413,7 @@ func (c *StatisticsCollector) Publish() *datapb.Statistics {
 		DeltaBinlogSize:    c.deltaBinlogSize,
 		DeltaBinlogCount:   c.deltaBinlogCount,
 		DeleteNumRows:      c.deleteNumRows,
+		UpdateNumRows:      c.updateNumRows,
 		DeltaTimestampFrom: c.deltaTimestampFrom,
 		DeltaTimestampTo:   c.deltaTimestampTo,
 		TimestampFrom:      c.timestampFrom,
@@ -585,25 +589,7 @@ func BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs []*datap
 			s.StatsBinlogSize += l.GetMemorySize()
 		}
 	}
-	var deltaFrom uint64 = math.MaxUint64
-	var deltaTo uint64
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			s.DeltaBinlogSize += l.GetMemorySize()
-			s.DeleteNumRows += l.GetEntriesNum()
-			s.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && from < deltaFrom {
-				deltaFrom = from
-			}
-			if to := l.GetTimestampTo(); to > deltaTo {
-				deltaTo = to
-			}
-		}
-	}
-	if deltaFrom != math.MaxUint64 {
-		s.DeltaTimestampFrom = deltaFrom
-	}
-	s.DeltaTimestampTo = deltaTo
+	AccumulateDeltaStatistics(s, deltalogs)
 	if len(binlogs) > 0 {
 		s.LoadResource = BuildLoadResourceStatistics(binlogs)
 	}
@@ -772,4 +758,29 @@ func buildValidElementCounts(binlogs []*datapb.FieldBinlog) map[int64]int64 {
 		return nil
 	}
 	return counts
+}
+
+// DeleteKeyCount returns the logical delete count for legacy and typed delta files.
+func DeleteKeyCount(binlog *datapb.Binlog) int64 {
+	if binlog.GetUpdateKeys() > 0 {
+		return 0
+	}
+	return binlog.GetEntriesNum()
+}
+
+// AccumulateDeltaStatistics adds physical file size/count and logical DELETE/UPDATE counts
+// for the supplied deltalogs, preserving previously observed timestamp bounds.
+func AccumulateDeltaStatistics(s *datapb.Statistics, deltalogs []*datapb.FieldBinlog) {
+	for _, fb := range deltalogs {
+		for _, file := range fb.GetBinlogs() {
+			s.DeltaBinlogSize += file.GetMemorySize()
+			s.DeleteNumRows += DeleteKeyCount(file)
+			s.UpdateNumRows += file.GetUpdateKeys()
+			s.DeltaBinlogCount++
+			if ts := file.GetTimestampFrom(); ts > 0 && (s.DeltaTimestampFrom == 0 || ts < s.DeltaTimestampFrom) {
+				s.DeltaTimestampFrom = ts
+			}
+			s.DeltaTimestampTo = max(s.DeltaTimestampTo, file.GetTimestampTo())
+		}
+	}
 }

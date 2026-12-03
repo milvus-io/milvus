@@ -612,13 +612,14 @@ message TransformDeleteEntry {
     repeated TransformDeleteBlock blocks = 1;
 }
 
-// TransformLogEntry is the durable recovery unit written from WAL Deletes.
+// TransformLogEntry is the durable recovery unit for committed WAL mutations.
 // It is kept as the record payload of VChannelSummaryTransformRecord.
 message TransformLogEntry {
     uint64 time_tick = 1;
 
     oneof entry {
         TransformDeleteEntry delete = 2;
+        TransformUpdateEntry update = 3;
     }
 }
 
@@ -639,7 +640,7 @@ message PChannelSummaryManifest {
     repeated PChannelSummaryChunkIndexEntry chunks = 1;
     // Coverage survives retention of every chunk; it is not an object reference.
     SummaryCoverage coverage = 2;
-    // Readers before this boundary explicitly fast-forward past retired Deletes.
+    // Readers before this boundary explicitly fast-forward past retired mutations.
     map<string, uint64> transform_fast_forward_time_tick = 3;
 }
 
@@ -700,7 +701,7 @@ message VChannelSummaryChunkIndex {
     VChannelSummaryTransformIndex transform = 6;
 }
 
-// One section's actual Delete range and total logical entry bytes.
+// One section's actual mutation range and total logical entry bytes.
 // Counts and offsets are in ref; no per-entry statistics are persisted.
 message VChannelSummaryTransformIndex {
     VChannelSummarySectionRef ref = 1;
@@ -717,17 +718,18 @@ message VChannelSummarySectionRef {
 }
 
 // VChannelSummaryTransformSection records the transform consumer's view of the
-// WAL: ordered delete entries, one per Delete or committed Txn containing
-// Delete, addressed by source WAL timetick.
+// WAL: ordered DELETE or UPDATE entries, one per message or committed Txn
+// containing either operation, addressed by the effective WAL TimeTick.
 message VChannelSummaryTransformSection {
     repeated VChannelSummaryTransformRecord records = 1;
 }
 
-// VChannelSummaryTransformRecord is one ordered delete entry of the transform
+// VChannelSummaryTransformRecord is one ordered delete or update entry of the transform
 // section.
 message VChannelSummaryTransformRecord {
     uint64 time_tick = 1;
     TransformDeleteEntry delete = 2;
+    TransformUpdateEntry update = 3;
 }
 
 // VChannelSummaryIdempotencySection is the idempotency overlay: which client key
@@ -861,7 +863,7 @@ message VChannelMeta {
     VChannelState state = 2; // vchannel state.
     CollectionInfoOfVChannel collection_info = 3; // if the channel is belong to a collection, the collection info will be setup.
     uint64 checkpoint_time_tick = 4; // The timetick of checkpoint, the meta already see the message at this timetick.
-    uint64 transform_materialized_time_tick = 5; // The L0 materialization frontier of the transform consumer. Delete entries through this timetick have been emitted as L0 output.
+    uint64 transform_materialized_time_tick = 5; // The L0 materialization frontier of the transform consumer. DELETE/UPDATE entries through this timetick have been emitted as L0 output.
     // Oldest DataVersion reconstructible after segment recovery metadata cleanup.
     view.DataVersion segment_data_version_summary = 6;
     // Immutable per-VChannel collection creation TimeTick.
@@ -1293,4 +1295,14 @@ message HighlightRowResult {
 }
 message HighlightResult {
     repeated HighlightRowResult results = 1;
+}
+
+message TransformUpdateBlock {
+    int64 partition_id = 1;
+    optional int32 schema_version = 2;
+    messages.UpdateMessageBody update = 3;
+}
+
+message TransformUpdateEntry {
+    repeated TransformUpdateBlock blocks = 1;
 }

@@ -1277,27 +1277,27 @@ func (q *QuotaCenter) getGrowingSegmentsSizeFactor() map[int64]float64 {
 	return collectionFactor
 }
 
-// getL0SegmentsSizeFactor checks wether any collection
+// getL0SegmentsSizeFactor limits writes based on pending L0 PK operations.
 func (q *QuotaCenter) getL0SegmentsSizeFactor() map[int64]float64 {
 	if !Params.QuotaConfig.L0SegmentRowCountProtectionEnabled.GetAsBool() {
 		return nil
 	}
 
-	L0DeleteCountLowWaterLevel := Params.QuotaConfig.L0SegmentRowCountLowWaterLevel.GetAsInt64()
-	L0DeleteCountHighWaterLevel := Params.QuotaConfig.L0SegmentRowCountHighWaterLevel.GetAsInt64()
+	low := Params.QuotaConfig.L0SegmentRowCountLowWaterLevel.GetAsInt64()
+	high := Params.QuotaConfig.L0SegmentRowCountHighWaterLevel.GetAsInt64()
 
 	collectionFactor := make(map[int64]float64)
-	for collectionID, l0DeleteCount := range q.dataCoordMetrics.CollectionL0RowCount {
-		if l0DeleteCount < L0DeleteCountLowWaterLevel {
+	for collectionID, l0Count := range q.dataCoordMetrics.CollectionL0RowCount {
+		if l0Count < low {
 			continue
 		}
-		factor := float64(L0DeleteCountHighWaterLevel-l0DeleteCount) / float64(L0DeleteCountHighWaterLevel-L0DeleteCountLowWaterLevel)
+		factor := float64(high-l0Count) / float64(high-low)
 		collectionFactor[collectionID] = factor
-		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: DataCoord L0 segments deleted entries number exceeds watermark, limit writing rate",
-			mlog.Int64("collection", collectionID),
-			mlog.Int64("L0 delete count", l0DeleteCount),
-			mlog.Int64("lowWatermark", L0DeleteCountLowWaterLevel),
-			mlog.Int64("highWatermark", L0DeleteCountHighWaterLevel),
+		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: DataCoord L0 mutation count exceeds watermark, limit writing rate",
+			mlog.FieldCollectionID(collectionID),
+			mlog.Int64("L0 mutation count", l0Count),
+			mlog.Int64("lowWatermark", low),
+			mlog.Int64("highWatermark", high),
 			mlog.Float64("factor", factor))
 	}
 	return collectionFactor
