@@ -335,7 +335,10 @@ Cache rules:
   the cached version is older, it discards that entry and reloads the pointer
   and body under the vchannel lock. A failed refresh leaves the cache empty
   for retry. This prevents compaction from planning indefinitely on an old
-  cache after GC reports another coordinator's newer commit.
+  cache after GC reports another coordinator's newer commit. `Current` uses
+  `TryLock` and reports `ErrUnavailable` on contention, letting the serial
+  inspector continue with other vchannels. The inspector supplies a bounded
+  lookup context for pointer and body reads.
 - The manager does not cache the pchannel meta. Each flush reads it, because
   the condition of the write needs its current bytes. A flush occurs once for
   each vchannel handover, so the read is rare.

@@ -369,9 +369,12 @@ func (m *Manager) SetObserver(o Observer) { m.observer = o }
 // observedVersion newer than the cached version forces a reload: otherwise
 // GC can keep reporting a new version while compaction plans on an old one
 // forever, with no write to invalidate it. Zero allows any cached version.
+// A busy vchannel returns ErrUnavailable so the serial inspector can move on.
 func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) (*pkindexpb.Manifest, error) {
 	key := PointerKey(t.CollectionID, t.VChannel)
-	m.locks.Lock(key)
+	if !m.locks.TryLock(key) {
+		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
+	}
 	defer m.locks.Unlock(key)
 	m.mu.Lock()
 	if cur := m.manifests[key]; cur != nil && cur.pb.GetVersion() < observedVersion {

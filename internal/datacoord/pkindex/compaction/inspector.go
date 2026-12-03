@@ -32,8 +32,9 @@ import (
 )
 
 const (
-	inspectInterval = 10 * time.Second
-	failureCooldown = 600 * time.Second
+	inspectInterval       = 10 * time.Second
+	failureCooldown       = 600 * time.Second
+	manifestLookupTimeout = 10 * time.Second
 )
 
 // Inspector plans compactions. It keeps a summary of every manifest it was
@@ -43,15 +44,16 @@ const (
 // and the source of the in-flight outputs of the GC. It re-reads the
 // configuration on every inspection.
 type Inspector struct {
-	ctx        context.Context
-	taskCtx    context.Context // the parent context: tasks outlive Close
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	loadConfig func() Config
-	alloc      IDAllocator
-	committer  Committer
-	sched      task.GlobalScheduler
-	now        func() time.Time
+	ctx           context.Context
+	taskCtx       context.Context // the parent context: tasks outlive Close
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	loadConfig    func() Config
+	alloc         IDAllocator
+	committer     Committer
+	sched         task.GlobalScheduler
+	now           func() time.Time
+	lookupTimeout time.Duration
 
 	mu        sync.Mutex
 	summaries map[manifest.Target]*summary
@@ -65,10 +67,11 @@ func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, commi
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
 		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched, now: time.Now,
-		summaries: map[manifest.Target]*summary{},
-		dirty:     map[manifest.Target]struct{}{},
-		cooldown:  map[manifest.Target]time.Time{},
-		table:     newTaskTable(),
+		lookupTimeout: manifestLookupTimeout,
+		summaries:     map[manifest.Target]*summary{},
+		dirty:         map[manifest.Target]struct{}{},
+		cooldown:      map[manifest.Target]time.Time{},
+		table:         newTaskTable(),
 	}
 }
 
@@ -206,7 +209,10 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 		seen = s.version
 	}
 	i.mu.Unlock()
-	m, err := i.committer.Current(i.ctx, target, seen)
+	// One stalled object-store read must not stop planning other vchannels.
+	ctx, cancel := context.WithTimeout(i.ctx, i.lookupTimeout)
+	m, err := i.committer.Current(ctx, target, seen)
+	cancel()
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot read the manifest", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 		i.mu.Lock()

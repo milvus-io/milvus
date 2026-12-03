@@ -192,8 +192,8 @@ manifest through the `manifest.Observer` interface from two sources:
 - The manifest manager calls `ManifestChanged` after each commit.
 - The GC calls `ManifestChanged` with each current manifest that a round
   reads. The GC does not report a vchannel whose layout check fails.
-- With an invalid GC configuration, DataCoord disables the GC. The inspector
-  then learns only from commits.
+- With `dataCoord.enableGarbageCollection=false` or an invalid GC configuration,
+  DataCoord disables the GC. The inspector then learns only from commits.
 
 The inspector keeps the highest version per vchannel and marks the vchannel
 as changed. Every 10 seconds (`inspectInterval`), it does these steps:
@@ -210,7 +210,12 @@ To launch a task, the inspector reads the full manifest with
 manifest is older, the manager reloads the pointer and body under its existing
 vchannel lock. This lets a GC notification advance planning even when another
 coordinator committed the newer version and no further flush occurs. A read
-error starts the failure cooldown. When `Current` returns no manifest, the
+error starts the failure cooldown. Each lookup has a 10-second deadline.
+`Current` returns a retriable error immediately if another operation holds the
+vchannel lock, so that candidate cannot block all planning behind its lock
+wait. Remote reads use the lookup context; a failed candidate keeps its dirty
+mark and enters the existing cooldown while inspection moves on. When
+`Current` returns no manifest, the
 inspector forgets the vchannel. Otherwise
 the inspector plans on this manifest and allocates two IDs: the task ID and
 the run ID. When `AllocN` fails, the vchannel keeps its mark, and the next
@@ -411,6 +416,21 @@ message CompactionResult {
 
 ### Executor rules
 
+- **Lazy storage initialization.** The executor starts even when the configured
+  address is empty: the storage factory resolves provider defaults or an Azure
+  connection string when the first task needs storage. Invalid configuration
+  is reported through the existing initialization error path. One shared
+  initialization attempt has a one-minute budget. Expiry cancels its context;
+  after the constructor returns, waiters receive a retriable error and the
+  next task can create a fresh attempt. A successful constructor stops the
+  timer and keeps its context alive until node shutdown, because credential
+  providers can retain it for token refresh. Canceling an individual waiter
+  does not cancel shared initialization.
+- **Merge failure.** A merge or output-finalization failure cancels the uploader
+  before waiting for it to exit. The uploader skips queued tables after
+  cancellation. The task preserves the original error and its retry category;
+  the task context itself is not canceled to stop the uploader. Objects already
+  uploaded remain orphans for GC.
 - **Disk admission.** After removing the previous attempt of the same task ID,
   `Create` atomically checks capacity and reserves `2 × inputBytes`. The first
   reservation starts a pool with the current free disk minus one `diskMargin`.
@@ -580,7 +600,12 @@ A failed task never deletes its outputs. The GC is the only delete path.
   remain correct, but the new read/space-amplification target is not enforced.
 - **Inspector seed at start.** The inspector starts empty. It learns of a
   vchannel from the next commit or the next GC round. The first GC round
-  starts after `dataCoord.pkindex.gc.interval` (1 hour by default).
+  starts after `dataCoord.pkindex.gc.interval` (1 hour by default). If GC is
+  disabled, no round will seed quiet vchannels after a restart; only a new
+  manifest commit discovers each such vchannel again. This is an accepted
+  operating limit when disabling GC. It does not affect query correctness,
+  but compaction targets for those vchannels are not enforced. There is no
+  independent startup scan.
 - **Collection cleanup.** Nothing on this branch deletes a manifest pointer.
   A dropped collection keeps its manifest, and the inspector keeps planning
   for it. The cleanup of the primary key index after a collection drop is

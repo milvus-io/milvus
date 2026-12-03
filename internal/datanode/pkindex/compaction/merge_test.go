@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	cerrors "github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -211,9 +210,13 @@ type fakeStore struct {
 	uploaded []string
 	failKey  string
 	block    chan struct{} // when set, UploadFile waits on it
+	entered  chan struct{}
 }
 
 func (s *fakeStore) UploadFile(_ context.Context, key, _ string) error {
+	if s.entered != nil {
+		s.entered <- struct{}{}
+	}
 	if s.block != nil {
 		<-s.block
 	}
@@ -270,15 +273,16 @@ func TestUploaderEnqueueAfterFinishAndOnCancel(t *testing.T) {
 
 	// the store blocks: one table is in upload, one fills the queue, the next waits
 	ctx, cancel := context.WithCancel(context.Background())
-	store := &fakeStore{block: make(chan struct{})}
+	store := &fakeStore{block: make(chan struct{}), entered: make(chan struct{}, 1)}
 	u = startUploader(ctx, store, "base", dir)
 	touchTable(t, dir, 1)
 	touchTable(t, dir, 2)
 	require.NoError(t, u.enqueue(sst.Info{ID: 1}))
-	require.Eventually(t, func() bool { return len(u.ch) == 0 }, 5*time.Second, time.Millisecond)
+	<-store.entered
 	require.NoError(t, u.enqueue(sst.Info{ID: 2}))
 	cancel()
 	require.ErrorIs(t, u.enqueue(sst.Info{ID: 3}), context.Canceled)
 	close(store.block)
-	require.NoError(t, u.finish())
+	require.ErrorIs(t, u.finish(), context.Canceled)
+	require.Len(t, store.uploaded, 1, "do not start the queued upload after cancellation")
 }

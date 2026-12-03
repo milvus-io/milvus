@@ -19,6 +19,7 @@ package datanode
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
@@ -37,15 +38,19 @@ import (
 // lazyStore shares one initialization attempt across tasks. Each task can
 // cancel its wait independently; the client uses the node lifetime because
 // credential providers may retain the constructor context. Failed attempts
-// are not cached, so a later task can try initialization again.
+// are not cached, so a later task can try initialization again. Only the
+// initialization is timed; a successful client's context lives until close.
 type lazyStore struct {
 	newChunkManager func(ctx context.Context) (storage.ChunkManager, error)
+	initTimeout     time.Duration // zero uses storeInitializationTimeout
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mu              sync.Mutex
 	store           *objstore.Store
 	initializing    *storeInitialization
 }
+
+const storeInitializationTimeout = time.Minute
 
 type storeInitialization struct {
 	done  chan struct{}
@@ -80,7 +85,26 @@ func (s *lazyStore) get(ctx context.Context) (*objstore.Store, error) {
 }
 
 func (s *lazyStore) initialize(attempt *storeInitialization) {
-	cm, err := s.newChunkManager(s.ctx)
+	ctx, cancel := context.WithCancelCause(s.ctx)
+	timeout := s.initTimeout
+	if timeout == 0 {
+		timeout = storeInitializationTimeout
+	}
+	// A fixed context deadline would later break credential providers that
+	// retain the constructor context. Stop the timer on success instead.
+	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
+	cm, err := s.newChunkManager(ctx)
+	if !timer.Stop() {
+		// The callback may have started without executing cancel yet. Do not
+		// cache a client whose context is about to expire in that race.
+		cancel(context.DeadlineExceeded)
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	if err != nil {
+		cancel(err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -119,16 +143,10 @@ func (s *lazyStore) DownloadFile(ctx context.Context, key, path string) error {
 	return store.DownloadFile(ctx, key, path)
 }
 
-// initPKIndexCompaction builds the primary key index compaction executor. When
-// the storage is not local and has no address, it leaves the executor nil: the
-// task RPCs then answer not-ready. Otherwise it returns the error of the local
-// directory. The chunk manager is created on the first task, not here.
+// initPKIndexCompaction builds the primary key index compaction executor.
+// The first task creates the chunk manager, whose factory resolves provider
+// defaults and connection strings; an empty address alone is not invalid.
 func (node *DataNode) initPKIndexCompaction() error {
-	storageConfig := compaction.CreateStorageConfig()
-	if storageConfig.GetStorageType() != "local" && storageConfig.GetAddress() == "" {
-		mlog.Info(node.ctx, "No storage address configured, primary key index compaction is disabled")
-		return nil
-	}
 	storeCtx, cancel := context.WithCancel(node.ctx)
 	store := &lazyStore{
 		ctx: storeCtx, cancel: cancel,

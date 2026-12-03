@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 )
@@ -248,6 +250,98 @@ func TestInspectorRefreshesManagerBehindObservedManifest(t *testing.T) {
 	require.NotNil(t, planned, "a retained dirty mark alone does not make progress")
 	require.Equal(t, newer.GetVersion(), planned.baseVersion)
 	require.Len(t, planned.inputs, 4)
+}
+
+type stalledManifestStore struct {
+	*manifest.FakeObjectStore
+	stallRead    bool
+	writeEntered chan struct{}
+}
+
+func (s *stalledManifestStore) Read(ctx context.Context, key string) ([]byte, error) {
+	if s.stallRead && strings.Contains(key, "/p_1v0/") {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.FakeObjectStore.Read(ctx, key)
+}
+
+func (s *stalledManifestStore) Write(ctx context.Context, key string, body []byte) error {
+	if s.writeEntered != nil && strings.Contains(key, "/p_1v0/") {
+		close(s.writeEntered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.FakeObjectStore.Write(ctx, key, body)
+}
+
+func TestInspectorContinuesPastStalledManifest(t *testing.T) {
+	for _, mode := range []string{"body read", "lock held by flush"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			meta := manifest.NewFakeMetaStore()
+			meta.AssignPChannel("p", 1)
+			store := &stalledManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
+			mgr := manifest.New(meta, store, "files")
+			var manifests []*pkindexpb.Manifest
+			for n, channel := range []string{"p_1v0", "p_2v0"} {
+				id := int64(n * 4)
+				m, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+					CollectionId: 1, Vchannel: channel, PchannelTerm: 1, CheckpointTimeTick: 1,
+					AddSsts: []*pkindexpb.SSTRef{ref(id+4, 0, 1), ref(id+3, 0, 1), ref(id+2, 0, 1), ref(id+1, 0, 1)},
+				})
+				require.NoError(t, err)
+				manifests = append(manifests, m)
+			}
+			if mode == "body read" {
+				store.stallRead = true
+				mgr = manifest.New(meta, store, "files") // cold cache
+			} else {
+				store.writeEntered = make(chan struct{})
+				flushDone := make(chan struct{})
+				go func() {
+					defer close(flushDone)
+					_, _ = mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+						CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+						AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 1)},
+					})
+				}()
+				defer func() { cancel(); <-flushDone }()
+				<-store.writeEntered
+			}
+			sched := task.NewMockGlobalScheduler(t)
+			cfg := testConfig()
+			insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
+			insp.lookupTimeout = 30 * time.Millisecond
+			now := time.Now()
+			insp.observe(manifests[0], now)
+			insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
+			var queued *Task
+			sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { queued = tk.(*Task) }).Once()
+			done := make(chan struct{})
+			go func() { insp.inspect(now); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				cancel()
+				<-done
+				t.Fatal("one manifest stalled planning for the other channel")
+			}
+			require.NotNil(t, queued)
+			require.Equal(t, "p_2v0", queued.target.VChannel)
+			target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+			require.Contains(t, insp.dirty, target)
+			require.Equal(t, now.Add(failureCooldown), insp.cooldown[target])
+			if mode == "body read" {
+				readCtx, stop := context.WithCancel(ctx)
+				stop()
+				_, err := mgr.Current(readCtx, target, 1)
+				require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
 }
 
 func TestInspectorLaunchFailures(t *testing.T) {

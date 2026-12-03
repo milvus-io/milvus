@@ -165,6 +165,49 @@ func TestTaskStopsDownloadingAfterCancellation(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(tk.dir, "in"))
 }
 
+type stalledUploadStore struct {
+	dirStore
+	uploads atomic.Int64
+}
+
+func (s *stalledUploadStore) UploadFile(ctx context.Context, _, _ string) error {
+	s.uploads.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestExecutorMergeFailureCancelsUploadsAndPreservesCause(t *testing.T) {
+	store := &stalledUploadStore{dirStore: dirStore{root: t.TempDir()}}
+	in := uploadInput(t, store.dirStore, "b", 1, "a", "value", "b", "value", "c", "value")
+	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), Parallelism: 1, TerminalTaskTTL: time.Hour}, store)
+	require.NoError(t, err)
+	defer e.Close()
+	// Two output IDs for three distinct keys, with one entry per output:
+	// merge fails after handing tables to the asynchronous uploader.
+	require.NoError(t, e.Create(context.Background(), &pkindexpb.CompactionRequest{
+		TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in},
+		OutputIdBegin: 100, OutputIdEnd: 102, TargetFileSize: 1,
+	}, taskcommon.Resource{}))
+	require.Eventually(t, func() bool {
+		state, _, _, _ := e.Query(1)
+		return state == taskcommon.Failed
+	}, time.Second, time.Millisecond, "merge failure must not wait for the transfer deadline")
+	_, _, result, _ := e.Query(1)
+	require.False(t, result.GetRetriable(), "uploader cancellation must not relabel the merge failure")
+	e.mu.Lock()
+	tk := e.tasks[1]
+	e.mu.Unlock()
+	<-tk.done
+	_, _, cause := tk.getState()
+	require.True(t, errors.Is(cause, errOutputIDsExhausted))
+	require.NoError(t, e.ctx.Err())
+	require.LessOrEqual(t, store.uploads.Load(), int64(1), "skip the queued table after cancellation")
+	require.Empty(t, e.sem)
+	require.NoDirExists(t, filepath.Join(tk.dir, "in"))
+	e.Drop(1)
+	require.Zero(t, e.diskReserved)
+}
+
 func TestExecutorScratchRootPreservesImportStaging(t *testing.T) {
 	paramtable.Init()
 	p := paramtable.Get()

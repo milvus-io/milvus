@@ -18,8 +18,12 @@ package datanode
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,19 +181,35 @@ func TestPKIndexCompactionCorruptPayload(t *testing.T) {
 	assert.ErrorIs(t, merr.Error(status), merr.ErrServiceInternal)
 }
 
-func TestPKIndexCompactionDisabledWithoutStorageAddress(t *testing.T) {
+func TestPKIndexCompactionEmptyAddressDefersToStorageFactory(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	pt.Save(pt.CommonCfg.StorageType.Key, "minio")
-	pt.Save(pt.MinioCfg.Address.Key, "")
-	defer pt.Reset(pt.CommonCfg.StorageType.Key)
-	defer pt.Reset(pt.MinioCfg.Address.Key)
-
-	node := NewDataNode(context.Background())
-	defer node.cancel()
-	require.NoError(t, node.initPKIndexCompaction())
-	assert.Nil(t, node.pkindexCompaction)
-	assert.Equal(t, int64(0), node.pkindexCompactionSlots())
+	for _, provider := range []string{"gcp", "gcpnative", "azure", "aws"} {
+		t.Run(provider, func(t *testing.T) {
+			for key, value := range map[string]string{
+				pt.CommonCfg.StorageType.Key:  "remote",
+				pt.MinioCfg.Address.Key:       "",
+				pt.MinioCfg.CloudProvider.Key: provider,
+			} {
+				old := pt.GetWithDefault(key, "")
+				require.NoError(t, pt.Save(key, value))
+				t.Cleanup(func() { require.NoError(t, pt.Save(key, old)) })
+			}
+			factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) {
+				return nil, errors.New("storage factory reached")
+			}}
+			node := newLazyStoreNode(t, factory)
+			require.Zero(t, factory.calls, "endpoint resolution belongs to lazy initialization")
+			require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
+			require.Eventually(t, func() bool {
+				state, _, _, _ := pkindexQuery(t, node, 1)
+				return state == taskcommon.Failed
+			}, 5*time.Second, time.Millisecond)
+			_, reason, result, _ := pkindexQuery(t, node, 1)
+			require.Contains(t, reason, "storage factory reached")
+			require.True(t, result.GetRetriable())
+		})
+	}
 }
 
 func TestPKIndexCompactionNotInitialized(t *testing.T) {
@@ -412,6 +432,105 @@ func TestLazyStoreWaitersCancelIndependently(t *testing.T) {
 	cached, err := s.get(context.Background())
 	require.NoError(t, err)
 	require.NotNil(t, cached)
+}
+
+func TestLazyStoreInitializationTimeoutAndRecovery(t *testing.T) {
+	var stall atomic.Bool
+	stall.Store(true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stall.Load() {
+			once.Do(func() { close(entered) })
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	defer close(release)
+	// Test-only credentials: exercise the real Azure constructor's bucket
+	// check, including its retry loop, without accessing a cloud account.
+	t.Setenv("AZURE_STORAGE_CONNECTION_STRING", "DefaultEndpointsProtocol=http;AccountName=test;AccountKey=dGVzdA==;BlobEndpoint="+server.URL+";")
+	ctx, cancel := context.WithCancel(context.Background())
+	var clientCtx context.Context
+	calls := 0
+	s := &lazyStore{
+		ctx: ctx, cancel: cancel, initTimeout: 100 * time.Millisecond,
+		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
+			calls++
+			clientCtx = ctx
+			return storage.NewRemoteChunkManager(ctx, &objectstorage.Config{
+				CloudProvider: objectstorage.CloudProviderAzure, BucketName: "bucket",
+			})
+		},
+	}
+	defer s.close()
+	result := make(chan error, 1)
+	go func() { _, err := s.get(context.Background()); result <- err }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		cancel()
+		<-result
+		t.Fatal("initialization did not reach the bucket check")
+	}
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	case <-time.After(time.Second):
+		cancel()
+		<-result
+		t.Fatal("stalled initialization did not time out")
+	}
+	require.Equal(t, 1, calls)
+	require.ErrorIs(t, context.Cause(clientCtx), context.DeadlineExceeded)
+	stall.Store(false)
+	store, err := s.get(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, store)
+	require.Equal(t, 2, calls, "a later task must start a fresh initialization attempt")
+	// Credential providers can retain this context. It must remain usable
+	// beyond the initialization budget and be canceled on node shutdown.
+	select {
+	case <-clientCtx.Done():
+		t.Fatal("successful client's context expired after initialization")
+	case <-time.After(2 * s.initTimeout):
+	}
+	cached, err := s.get(context.Background())
+	require.NoError(t, err)
+	require.Same(t, store, cached)
+	require.Equal(t, 2, calls)
+	s.close()
+	require.ErrorIs(t, clientCtx.Err(), context.Canceled)
+}
+
+func TestLazyStoreRejectsClientReturnedAfterInitializationTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	calls := 0
+	s := &lazyStore{
+		ctx: ctx, cancel: cancel, initTimeout: 20 * time.Millisecond,
+		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
+			calls++
+			if calls == 1 {
+				<-ctx.Done()
+			}
+			return cm, nil // a constructor may finish concurrently with cancellation
+		},
+	}
+	defer s.close()
+	store, err := s.get(context.Background())
+	require.Nil(t, store)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	store, err = s.get(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, store)
+	require.Equal(t, 2, calls)
 }
 
 func TestPKIndexCompactionPermanentStoreError(t *testing.T) {

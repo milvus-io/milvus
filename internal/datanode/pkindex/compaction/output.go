@@ -141,6 +141,12 @@ func startUploader(ctx context.Context, store Store, basePath, dir string) *uplo
 			if u.failure() != nil {
 				continue
 			}
+			if err := ctx.Err(); err != nil {
+				u.mu.Lock()
+				u.err = err
+				u.mu.Unlock()
+				continue
+			}
 			path := filepath.Join(dir, sst.FileName(info.ID))
 			if err := store.UploadFile(ctx, pkindex.SSTKey(basePath, int64(info.ID)), path); err != nil {
 				u.mu.Lock()
