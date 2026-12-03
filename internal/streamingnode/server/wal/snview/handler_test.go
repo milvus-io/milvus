@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -410,7 +411,13 @@ func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
 				meta := buildHandlerTestMeta(version)
 				meta.Vchannel = fmt.Sprintf("p0_%dv0", meta.CollectionId)
 				meta.State = state
-				view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				var nodes []*viewpb.QueryViewOfQueryNode
+				if state == viewpb.QueryViewState_QueryViewStateUp {
+					nodes = []*viewpb.QueryViewOfQueryNode{{NodeId: version}}
+					meta.SchemaVersion = int32(version)
+					meta.LoadInfoVersion = uint64(version)
+				}
+				view := qviews.NewFullQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{}, nodes)
 				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
 				return view.QueryViewKey()
 			}
@@ -430,11 +437,56 @@ func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
 			_, err = cat.ClaimRecoveryWriter(ctx, "p0", 2)
 			require.NoError(t, err)
 
-			push(2, state)
+			v2 := push(2, state)
 			push(2, state)
 			require.Equal(t, before, reports.count(), "a re-push must not acknowledge a fenced write")
 			require.Zero(t, mgr.releasedCount(), "a fenced delete must not release resources")
 
+			shard := serving.ShardID
+			expected := v2
+			if state == viewpb.QueryViewState_QueryViewStateUp {
+				expected = serving // Only v1 made it to the catalog.
+				_, err := h.AcquireUpView(ctx, shard, v2.QueryViewVersion)
+				require.Error(t, err)
+			}
+
+			watch := h.replicas.Watch()
+			defer watch.Close()
+			watch.Subscribe(shard.VChannel)
+			replicas := watch.Pop().GetReplicas()
+			require.Len(t, replicas, 1)
+			require.Equal(t, expected.QueryViewVersion, qviews.FromProtoQueryViewVersion(replicas[0].GetMaxUpViewVersion()))
+
+			latest, err := h.AcquireLatestUpView(ctx, shard)
+			require.NoError(t, err)
+			require.Equal(t, expected.QueryViewVersion, latest.Version)
+			latest.Release()
+			schema := int32(expected.QueryViewVersion.QueryVersion)
+			matching, err := h.AcquireUpViewAtSchema(ctx, shard, schema)
+			require.NoError(t, err)
+			require.Equal(t, expected.QueryViewVersion, matching.Version)
+			matching.Release()
+			exact, err := h.AcquireUpView(ctx, shard, expected.QueryViewVersion)
+			require.NoError(t, err)
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, exact.Meta.GetState())
+			require.True(t, proto.Equal(exact.Meta, exact.View.GetMeta()))
+			require.EqualValues(t, schema, exact.Meta.GetLoadInfoVersion())
+			require.Len(t, exact.View.GetQueryNode(), 1)
+			require.Equal(t, expected.QueryViewVersion.QueryVersion, exact.View.GetQueryNode()[0].GetNodeId())
+			exact.Release()
+
+			if state == viewpb.QueryViewState_QueryViewStateDown {
+				// Coord can strengthen an earlier Down after its catalog delete was fenced.
+				meta := buildHandlerTestMeta(2)
+				meta.Vchannel, meta.State = shard.VChannel, state
+				meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+				view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
+				_, err = h.AcquireUpView(ctx, shard, v2.QueryViewVersion)
+				require.Error(t, err)
+				require.Equal(t, serving.QueryViewVersion, qviews.FromProtoQueryViewVersion(watch.Pop().GetReplicas()[0].GetMaxUpViewVersion()))
+				require.Equal(t, before, reports.count())
+			}
 			lease, err := h.AcquireUpView(ctx, serving.ShardID, serving.QueryViewVersion)
 			require.NoError(t, err)
 			lease.Release()

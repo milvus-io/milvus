@@ -165,7 +165,10 @@ a catalog handle scoped to the PChannel writer term. The catalog retries
 transient write failures under the WAL lifecycle context. The state machine
 keeps the write pending until it succeeds. If the writer is fenced, repeated
 Coord pushes still encounter that fence before reporting the transition or
-releasing its resources. Already-serving views keep their normal query leases.
+releasing its resources. Query leases and replica discovery use the same
+published Up snapshot, including its schema and topology. A fenced transition
+leaves that snapshot in place. An explicit lease preemption still withdraws
+admission immediately, and WAL shutdown stops new acquisitions.
 
 **Full-view persistence invariant**: The SN-persisted Up view is the complete
 `QueryViewOfShard` pushed by Coord, not just `QueryViewOfStreamingNode`. The
