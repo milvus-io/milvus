@@ -407,3 +407,92 @@ func TestAllRowsPreservesNullableValidityError(t *testing.T) {
 		require.ErrorContains(t, err, "nullable vector validity count differs from logical rows")
 	}
 }
+
+func TestAsInsertRowsReaderReusesSpecializedMessage(t *testing.T) {
+	upsertRaw, schema := testUpsertRows(t, true)
+	upsertBody := message.MustAsImmutableUpsertMessageV2(upsertRaw).MustBody()
+	upsertHeader := message.MustAsImmutableUpsertMessageV2(upsertRaw).Header()
+
+	insertV2Raw := message.NewInsertMessageBuilderV2().
+		WithVChannel("p_1v0").
+		WithHeader(&message.InsertMessageHeaderV2{
+			CollectionId:  upsertHeader.GetCollectionId(),
+			Partitions:    upsertHeader.GetPartitions(),
+			SchemaVersion: upsertHeader.SchemaVersion,
+		}).
+		WithBody(&message.InsertMessageBody{Rows: upsertBody.GetRows()}).
+		MustBuildMutable().WithTimeTick(42).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(43))
+
+	insertV1Raw := message.NewInsertMessageBuilderV1().
+		WithVChannel("p_1v0").
+		WithHeader(&message.InsertMessageHeader{
+			CollectionId: upsertHeader.GetCollectionId(),
+			Partitions: []*message.PartitionSegmentAssignment{
+				{PartitionId: 10, Rows: 2, SegmentAssignment: &message.SegmentAssignment{SegmentId: 100}},
+			},
+		}).
+		WithBody(&msgpb.InsertRequest{
+			CollectionID: upsertHeader.GetCollectionId(),
+			NumRows:      2,
+			RowIDs:       []int64{1, 2},
+			Timestamps:   []uint64{42, 42},
+			Version:      msgpb.InsertDataVersion_ColumnBased,
+		}).
+		MustBuildMutable().WithTimeTick(42).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(44))
+
+	cases := []struct {
+		name      string
+		raw       message.ImmutableMessage
+		checkType func(*testing.T, message.ImmutableMessage)
+		selection []int64
+	}{
+		{
+			name: "insert_v1",
+			raw:  insertV1Raw,
+			checkType: func(t *testing.T, msg message.ImmutableMessage) {
+				_, ok := msg.(message.ImmutableInsertMessageV1)
+				require.True(t, ok)
+			},
+			selection: nil,
+		},
+		{
+			name: "insert_v2",
+			raw:  insertV2Raw,
+			checkType: func(t *testing.T, msg message.ImmutableMessage) {
+				_, ok := msg.(message.ImmutableInsertMessageV2)
+				require.True(t, ok)
+			},
+			selection: []int64{0, 2},
+		},
+		{
+			name: "upsert_v2",
+			raw:  upsertRaw,
+			checkType: func(t *testing.T, msg message.ImmutableMessage) {
+				_, ok := msg.(message.ImmutableUpsertMessageV2)
+				require.True(t, ok)
+			},
+			selection: []int64{0, 2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, partitions, ok := AsInsertRowsReader(tc.raw)
+			require.True(t, ok)
+			require.NotEmpty(t, partitions)
+
+			impl, ok := reader.(*insertRowsReader)
+			require.True(t, ok)
+			tc.checkType(t, impl.msg)
+
+			// Corrupt the raw header property after specialization: ReadRows must
+			// reuse the cached specialized message without decoding _h again.
+			impl.msg.Properties().ToRawMap()["_h"] = "corrupted-header"
+			for range 2 {
+				req, err := reader.ReadRows(t.Context(), schema, tc.selection)
+				require.NoError(t, err)
+				require.EqualValues(t, 2, req.GetNumRows())
+			}
+		})
+	}
+}

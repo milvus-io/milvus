@@ -166,11 +166,14 @@ func AsInsertRowsReader(msg message.ImmutableMessage) (InsertRowsReader, []*mess
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
 		if msg.Version() == message.VersionV2 {
-			return &insertRowsReader{msg: msg}, message.MustAsImmutableInsertMessageV2(msg).Header().GetPartitions(), true
+			typed := message.MustAsImmutableInsertMessageV2(msg)
+			return &insertRowsReader{msg: typed}, typed.Header().GetPartitions(), true
 		}
-		return &insertRowsReader{msg: msg}, message.MustAsImmutableInsertMessageV1(msg).Header().GetPartitions(), true
+		typed := message.MustAsImmutableInsertMessageV1(msg)
+		return &insertRowsReader{msg: typed}, typed.Header().GetPartitions(), true
 	case message.MessageTypeUpsert:
-		return &insertRowsReader{msg: msg}, message.MustAsImmutableUpsertMessageV2(msg).Header().GetPartitions(), true
+		typed := message.MustAsImmutableUpsertMessageV2(msg)
+		return &insertRowsReader{msg: typed}, typed.Header().GetPartitions(), true
 	}
 	return nil, nil, false
 }
