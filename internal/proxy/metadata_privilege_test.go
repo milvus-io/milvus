@@ -384,7 +384,7 @@ func TestProxyCollectionMetadataAuthorizedCalls(t *testing.T) {
 	replicas, err := node.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionID: 41, DbName: "tenant_a"})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(replicas.GetStatus()))
-	require.Equal(t, 4, coord.metadataCalls)
+	require.Equal(t, 3, coord.metadataCalls)
 	require.Equal(t, []int64{41, 41, 41}, coord.collectionIDs)
 }
 

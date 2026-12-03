@@ -1282,10 +1282,12 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 	}
 
 	ret := make([]UniqueID, 0, len(segmentIDs))
+	infos := make([]*datapb.SegmentInfo, 0, len(segmentIDs))
 	for _, id := range segmentIDs {
 		seg := s.meta.GetHealthySegment(ctx, id)
 		if seg != nil && statesDict[seg.GetState()] {
 			ret = append(ret, id)
+			infos = append(infos, seg.SegmentInfo)
 		}
 	}
 
@@ -1300,10 +1302,12 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 		)
 		for _, seg := range droppedSegments {
 			ret = append(ret, seg.GetID())
+			infos = append(infos, seg.SegmentInfo)
 		}
 	}
 
 	resp.Segments = ret
+	resp.Infos = infos
 	return resp, nil
 }
 
