@@ -31,7 +31,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -209,42 +208,4 @@ func calculateImportV3Slots(workingSet, memoryPerSlot int64) int64 {
 		return 1
 	}
 	return max((workingSet+memoryPerSlot-1)/memoryPerSlot, 1)
-}
-
-// calculateReshardTaskSlot converts the shared reshard memory model
-// (importutilv2/reshardmem -- the single source of truth also used by the
-// DataNode runtime) into slots. The charge covers the GC-scaled resident set
-// including the structural overhead of shredded fragments (nFields is the
-// temporary schema's field count, the same schema the DataNode accounts
-// with), the prepare pipeline and one sort copy. The DataNode's per-bucket
-// tail cap bounds the resident accounting at min(buckets, cap) x F, and its
-// dynamic free-memory checkpoint spills below that ceiling whenever the real
-// process memory is tighter than the per-task budgets assumed.
-func calculateReshardTaskSlot(mem reshardmem.Model, memoryPerSlot, buckets, bucketCap, nFields int64) int64 {
-	return calculateImportV3Slots(mem.WorkingSet(buckets, bucketCap, nFields), memoryPerSlot)
-}
-
-// calculateImportTaskV3Slot charges the ImportTaskV3 (final merge) working set in
-// the node's own slot unit: the model's ImportWorkingSet -- one fragment reader
-// per merge input (2*ReadBuffer each, the buffer DataNode hands the reader via
-// storage.WithBufferSize), the merge's own output batch and final transform
-// (3*ReadBuffer, MergeExecutor.BatchSize == ImportBaseBufferSize), the segment
-// writer's buffer (writerBuffer, WriterSpec.V2.BufferSize) and the per-TEXT-column
-// LOB writer buffers (textWriterBuffer), all scaled by the same expansion factor
-// the reshard charge uses -- divided by the memory one node slot represents.
-//
-// The per-reader term is deliberately an over-estimate. The reader is handed
-// readBuffer, but its real footprint is bounded by milvus-storage's own
-// decode/batch caps (the api record batch reader prefetches decoded chunks up to
-// reader.record_batch_max_size, default 32 MiB), and the sum keeps growing with
-// fan-in even though a merge can never hold more input than the segment it is
-// building. Over-estimating keeps admission on the safe side, and measurements
-// show the wall-clock difference is small, so this is left as-is for now.
-//
-// TODO: cap the reader term by the segment target (getExpectedSegmentSize, which
-// Import V3 can use directly because it never handles L0) so a high fan-in stops
-// charging more than one segment's worth of readers; re-measure and only then
-// decide whether to keep this conservative over-estimate.
-func calculateImportTaskV3Slot(mem reshardmem.Model, memoryPerSlot, writerBuffer, textWriterBuffer int64, fanIn int) int64 {
-	return calculateImportV3Slots(mem.ImportWorkingSet(writerBuffer, textWriterBuffer, fanIn), memoryPerSlot)
 }

@@ -25,6 +25,7 @@
 #include "common/Types.h"
 #include "common/OpContext.h"
 #include "common/ValidityView.h"
+#include "knowhere/dataset.h"
 #include "knowhere/sparse_utils.h"
 
 namespace milvus::index {
@@ -84,11 +85,12 @@ struct VectorBuildInput {
     std::optional<std::span<const size_t>> embedding_offsets;
     std::span<const VectorScalarFieldGroups> scalar_fields;
     milvus::OpContext* op_context{nullptr};
+    mutable knowhere::DataSet::TensorPtr owned_tensor{};
 };
 
 // Input for a disk vector builder. T tags the physical vector type. The raw
 // file contains its header and, when raw_file_complete is true, its payload.
-// Otherwise tensor supplies the payload; file-only engines materialize it on demand.
+// Otherwise dataset supplies the payload; file-only engines materialize it on demand.
 // The caller keeps the local generation alive and does not modify it throughout
 // Build.
 // Neither the builder nor its returned Artifact may retain these input paths or
@@ -107,7 +109,7 @@ struct PreparedVectorBuildFiles {
     milvus::OpContext* op_context{nullptr};
     // A resident tensor replaces only the raw-file payload. Sidecar files and
     // the raw header keep the same row, dimension and optional-field contract.
-    const void* tensor{nullptr};
+    knowhere::DataSetPtr dataset;
     bool raw_file_complete{true};
 };
 

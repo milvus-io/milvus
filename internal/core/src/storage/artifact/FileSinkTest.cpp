@@ -441,20 +441,22 @@ TEST(RemoteOutputStreamTest, RetriesUnacceptedSlicesWithoutCopying) {
         RemoteOutputStream output(underlying);
         EXPECT_EQ(output.Write(buffer), buffer->size());
         EXPECT_EQ(output.Tell(), buffer->size());
-        int64_t offset = 0;
-        std::string bytes;
-        for (const auto& slice : underlying->buffers) {
-            EXPECT_EQ(slice->data(), buffer->data() + offset);
-            offset += slice->size();
-            bytes += slice->ToString();
-        }
-        EXPECT_EQ(bytes, buffer->ToString());
-        EXPECT_GT(underlying->flush_count, 0);
         EXPECT_EQ(output.Write(arrow::Buffer::FromString("tail")), 4);
         EXPECT_EQ(output.Tell(), buffer->size() + 4);
         EXPECT_EQ(output.Write(arrow::Buffer::FromString("")), 0);
         output.Close();
     }
+    int64_t offset = 0;
+    std::string bytes;
+    for (const auto& slice : underlying->buffers) {
+        if (offset < buffer->size()) {
+            EXPECT_EQ(slice->data(), buffer->data() + offset);
+        }
+        offset += slice->size();
+        bytes += slice->ToString();
+    }
+    EXPECT_EQ(bytes, buffer->ToString() + "tail");
+    EXPECT_GT(underlying->flush_count, 0);
     EXPECT_EQ(underlying->close_count, 1);
     EXPECT_EQ(underlying->abort_count, 0);
 }
@@ -465,7 +467,8 @@ TEST(RemoteOutputStreamTest, CapacityRetryPreservesFlushFailure) {
     try {
         RemoteOutputStream output(underlying);
         output.Write(arrow::Buffer::FromString("payload"));
-        FAIL() << "Flush must fail";
+        output.Close();
+        FAIL() << "Close must surface the flush failure";
     } catch (const SegcoreError& e) {
         EXPECT_NE(std::string(e.what()).find("flush failed"),
                   std::string::npos);
@@ -487,7 +490,7 @@ TEST(RemoteOutputStreamTest, DoesNotReplayPartiallyAcceptedWrite) {
     EXPECT_EQ(underlying->abort_count, 1);
 }
 
-TEST(V1ArtifactIOTest, RetainsRawBufferUntilUpload) {
+TEST(V1ArtifactIOTest, SubmitsRawBufferAndPublishesOnFinish) {
     auto remote_root = LocalDirectory::CreateOwned(
         std::filesystem::temp_directory_path().string(),
         "milvus-filesink-stream-test-XXXXXX",
@@ -508,11 +511,6 @@ TEST(V1ArtifactIOTest, RetainsRawBufferUntilUpload) {
     auto buffer = arrow::Buffer::FromString("payload");
     std::weak_ptr<arrow::Buffer> retained = buffer;
     sink.WriteRawEntry("payload", std::move(buffer));
-    EXPECT_FALSE(retained.expired());
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(remote_root->Path())) {
-        EXPECT_FALSE(entry.is_regular_file());
-    }
     const auto stats = sink.Finish();
     EXPECT_TRUE(retained.expired());
     ASSERT_EQ(stats.Files().size(), 1);

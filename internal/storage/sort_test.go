@@ -1119,3 +1119,109 @@ func TestSortTimingsSplitsFetchFromFilter(t *testing.T) {
 	assert.LessOrEqual(t, timings.FetchCost, timings.ReadCost,
 		"fetch cost is part of read cost, never more")
 }
+
+func TestImportMergeFromSeparateFragments(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+	}}
+	a := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 3}}, map[FieldID][]string{102: {"aa", "ccc"}})
+	b := mergeSortTestRec(t, map[FieldID][]int64{101: {2, 4}}, map[FieldID][]string{102: {"", "d"}})
+	defer a.Release()
+	defer b.Release()
+	var values []string
+	var keys []int64
+	w := &MockRecordWriter{writefn: func(r Record) error {
+		keys = append(keys, r.Column(101).(*array.Int64).Int64Values()...)
+		for i := 0; i < r.Len(); i++ {
+			values = append(values, r.Column(102).(*array.String).Value(i))
+		}
+		return nil
+	}}
+	rows, err := MergeSort(1<<20, schema, []RecordReader{
+		NewSimpleRecordsReader([]Record{a}),
+		NewSimpleRecordsReader([]Record{b}),
+	}, w, nil, []int64{101})
+	require.NoError(t, err)
+	require.EqualValues(t, 4, rows)
+	require.Equal(t, []int64{1, 2, 3, 4}, keys)
+	require.Equal(t, []string{"aa", "", "ccc", "d"}, values)
+}
+
+func TestSortColumns_TextStringAndEmptyChunks(t *testing.T) {
+	mem := memory.NewGoAllocator()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "txt", DataType: schemapb.DataType_Text, Nullable: true},
+		{FieldID: 103, Name: "str", DataType: schemapb.DataType_VarChar, Nullable: true},
+	}}
+
+	// Batch 0: 0-row chunk with nil offsets on variable-width columns.
+	emptyPk := array.NewInt64Builder(mem)
+	emptyTxt := array.NewStringBuilder(mem)
+	emptyStr := array.NewStringBuilder(mem)
+	rec0 := NewSimpleArrowRecord(array.NewRecord(
+		arrow.NewSchema([]arrow.Field{
+			{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "txt", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "str", Type: arrow.BinaryTypes.String, Nullable: true},
+		}, nil),
+		[]arrow.Array{emptyPk.NewArray(), emptyTxt.NewArray(), emptyStr.NewArray()}, 0,
+	), map[FieldID]int{101: 0, 102: 1, 103: 2})
+	emptyPk.Release()
+	emptyTxt.Release()
+	emptyStr.Release()
+
+	// Batch 1: DataType_Text decoded as arrow.STRING plus nulls.
+	pkB := array.NewInt64Builder(mem)
+	txtB := array.NewStringBuilder(mem)
+	strB := array.NewStringBuilder(mem)
+	pkB.AppendValues([]int64{30, 10, 20}, nil)
+	txtB.Append("thirty")
+	txtB.AppendNull()
+	txtB.Append("twenty")
+	strB.Append("c")
+	strB.Append("a")
+	strB.AppendNull()
+	rec1 := NewSimpleArrowRecord(array.NewRecord(
+		arrow.NewSchema([]arrow.Field{
+			{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "txt", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "str", Type: arrow.BinaryTypes.String, Nullable: true},
+		}, nil),
+		[]arrow.Array{pkB.NewArray(), txtB.NewArray(), strB.NewArray()}, 3,
+	), map[FieldID]int{101: 0, 102: 1, 103: 2})
+	pkB.Release()
+	txtB.Release()
+	strB.Release()
+
+	var gotPK []int64
+	var gotTxt []string
+	var gotStr []string
+	rw := &MockRecordWriter{writefn: func(r Record) error {
+		gotPK = append(gotPK, r.Column(101).(*array.Int64).Int64Values()...)
+		tCol := r.Column(102).(*array.String)
+		sCol := r.Column(103).(*array.String)
+		for i := 0; i < r.Len(); i++ {
+			if tCol.IsNull(i) {
+				gotTxt = append(gotTxt, "<NULL>")
+			} else {
+				gotTxt = append(gotTxt, tCol.Value(i))
+			}
+			if sCol.IsNull(i) {
+				gotStr = append(gotStr, "<NULL>")
+			} else {
+				gotStr = append(gotStr, sCol.Value(i))
+			}
+		}
+		return nil
+	}}
+
+	n, _, err := Sort(1<<20, schema, []RecordReader{NewSimpleRecordsReader([]Record{rec0, rec1})}, rw,
+		func(r Record, ri, i int) bool { return true }, []int64{101})
+	require.NoError(t, err)
+	require.EqualValues(t, 3, n)
+	require.Equal(t, []int64{10, 20, 30}, gotPK)
+	require.Equal(t, []string{"<NULL>", "twenty", "thirty"}, gotTxt)
+	require.Equal(t, []string{"a", "<NULL>", "c"}, gotStr)
+}

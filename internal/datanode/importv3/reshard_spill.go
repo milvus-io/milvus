@@ -42,8 +42,9 @@ const ipcEOSBytes = 8
 // fragment's decoded logical size (GetMemorySize), the metric that drives
 // record coalescing and travels inside the returned SpillRange.
 type SpillBatch struct {
-	Data  *storage.InsertData
-	Bytes int64
+	Record arrow.Record
+	Data   *storage.InsertData
+	Bytes  int64
 }
 
 // SpillRange locates one spilled bucket tail: a run of record-batch messages
@@ -255,6 +256,11 @@ func (m *SpillManager) Append(bucket int64, batches []SpillBatch) (SpillRange, e
 	}
 	var rows, logical int64
 	for _, batch := range batches {
+		if batch.Record != nil {
+			rows += batch.Record.NumRows()
+			logical += batch.Bytes
+			continue
+		}
 		if batch.Data == nil || batch.Data.GetRowNum() == 0 {
 			continue
 		}
@@ -278,6 +284,17 @@ func (m *SpillManager) Append(bucket int64, batches []SpillBatch) (SpillRange, e
 		return nil
 	}
 	for _, batch := range batches {
+		if batch.Record != nil {
+			if pending > 0 {
+				if err := writeRecord(); err != nil {
+					return SpillRange{}, err
+				}
+			}
+			if err := s.iw.Write(batch.Record); err != nil {
+				return SpillRange{}, spillIOError(err, "write reshard Arrow spill")
+			}
+			continue
+		}
 		if batch.Data == nil || batch.Data.GetRowNum() == 0 {
 			continue
 		}

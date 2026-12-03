@@ -408,6 +408,14 @@ func (pw *PackedBinlogRecordWriter) Close() error {
 	return nil
 }
 
+// Abort discards the underlying writer without finalizing binlogs or stats.
+func (pw *PackedBinlogRecordWriter) Abort() {
+	if pw.writer != nil {
+		_ = pw.writer.Close()
+		pw.writer = nil
+	}
+}
+
 func newPackedBinlogRecordWriter(collectionID, partitionID, segmentID UniqueID, schema *schemapb.CollectionSchema,
 	blobsWriter ChunkedBlobsWriter, allocator allocator.Interface, maxRowNum int64, bufferSize, multiPartUploadSize int64, columnGroups []storagecommon.ColumnGroup,
 	storageConfig *indexpb.StorageConfig,
@@ -514,6 +522,13 @@ func (pw *PackedManifestRecordWriter) Write(r Record) error {
 	}
 	pw.writtenUncompressed = pw.writer.GetWrittenUncompressed()
 	return nil
+}
+
+// Abort discards the open writer without committing a manifest.
+func (pw *PackedManifestRecordWriter) Abort() {
+	if pw.writer != nil {
+		pw.writer.Abort()
+	}
 }
 
 func (pw *PackedManifestRecordWriter) initWriters(r Record) error {
@@ -839,6 +854,13 @@ func (pw *PackedTextManifestRecordWriter) Close() error {
 	}
 	pw.manifest = newManifest
 	return nil
+}
+
+// Abort aborts the underlying V3 writer without committing a manifest.
+func (pw *PackedTextManifestRecordWriter) Abort() {
+	if pw.writer != nil {
+		pw.writer.Abort()
+	}
 }
 
 // NewPackedTextManifestRecordWriter creates a new BinlogRecordWriter for TEXT column compaction.

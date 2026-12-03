@@ -111,33 +111,29 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 	if err != nil {
 		return nil, err
 	}
-	retryableReader := common.NewRetryableReader(ctx, path, cmReader)
-
-	allFields := typeutil.GetAllFieldSchemas(schema)
-	// Each ColumnReader consumes ReaderProperties.BufferSize memory independently.
-	// Therefore, the bufferSize should be divided by the number of columns
-	// to ensure total memory usage stays within the intended limit.
-	columnReaderBufferSize := TotalReadBufferSize / int64(len(allFields))
+	retryableReader := newRoundRangeReaderAt(ctx, cm, path, common.NewRetryableReader(ctx, path, cmReader), int64(bufferSize))
 
 	r, err := file.NewParquetReader(retryableReader, file.WithReadProps(&parquet.ReaderProperties{
-		BufferSize:            columnReaderBufferSize,
-		BufferedStreamEnabled: true,
+		BufferedStreamEnabled: false,
 	}))
 	if err != nil {
 		retryableReader.Close()
 		return nil, common.WrapDecodeErr(err, "new parquet reader failed")
 	}
+	retryableReader.setParquetReader(r)
 	mlog.Info(ctx, "parquet file info", mlog.Int("row group num", r.NumRowGroups()),
 		mlog.Int64("num rows", r.NumRows()))
 
 	sizePerRecord, err := typeutil.EstimateMaxSizePerRecord(schema)
 	if err != nil {
 		r.Close()
+		retryableReader.Close()
 		return nil, err
 	}
 	count, err := common.EstimateReadCountPerBatch(bufferSize, schema)
 	if err != nil {
 		r.Close()
+		retryableReader.Close()
 		return nil, err
 	}
 

@@ -111,28 +111,29 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 }
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return reshardSlot(job, getImportV3Config())
-	}
-	return 1
+	return reshardSlot(reshardSourceBytes(t.importMeta, t.task.Load()), getImportV3Config())
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices a reshard run on the same reshardmem working set the
-// slot charge is derived from (reshardWorkingSet), so the two never disagree.
-// A job that is gone is priced at the floor so the task can be retired; an
-// invalid fragment-size config is a transient answer, recomputed next round.
 func (t *reshardTask) GetTaskResource() taskcommon.Resource {
-	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
-	if job == nil {
+	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job == nil {
 		return taskresource.Default()
 	}
-	workingSet, err := reshardWorkingSet(job, getImportV3Config())
-	if err != nil {
-		return taskresource.Default()
+	return taskresource.ImportV3(reshardSourceBytes(t.importMeta, t.task.Load()), 0)
+}
+
+func reshardSourceBytes(importMeta ImportMeta, p *datapb.ReshardTask) int64 {
+	if importMeta == nil || p == nil {
+		return 0
 	}
-	return taskresource.ImportV3(workingSet)
+	preImportTasks := importMeta.GetTaskByJob(context.TODO(), p.GetJobId(), WithType(PreImportTaskV3Type))
+	sizesByFile := preImportV3PackingSizes(preImportTasks)
+	var total int64
+	for _, fileID := range p.GetFileIds() {
+		total += sizesByFile[fileID]
+	}
+	return total
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -215,7 +216,7 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 	}
 	req := &datapb.ReshardTaskRequest{
 		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(job, cfg), StorageConfig: meta.CreateStorageConfig(),
+		Slot: reshardSlot(reshardSourceBytes(t.importMeta, p), cfg), StorageConfig: meta.CreateStorageConfig(),
 		Plan: plan,
 	}
 	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {

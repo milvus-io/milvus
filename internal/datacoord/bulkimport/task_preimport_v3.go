@@ -131,8 +131,15 @@ func (p *preImportV3Task) GetTaskSlot() int64 {
 // own file count, without resolving the files. A CSV reader checks its buffer
 // every few rows and can overshoot it; that is not modeled.
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	return taskresource.PreImport(int64(len(p.GetV3FileStats())) * base)
+	var inputBytes int64
+	for _, stat := range p.GetV3FileStats() {
+		if size := stat.GetTotalMemorySize(); size > 0 {
+			inputBytes += size
+		} else if size := stat.GetFileSize(); size > 0 {
+			inputBytes += size
+		}
+	}
+	return taskresource.PreImport(taskresource.BoundedSegmentMemory(inputBytes, 0))
 }
 
 func (p *preImportV3Task) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {

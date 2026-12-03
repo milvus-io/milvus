@@ -28,6 +28,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -42,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -115,6 +117,9 @@ type reshardPlanExecutor struct {
 	// goroutine and read by the summary once every stage is joined.
 	stageTimings reshardStageTimings
 	fragmentSeq  int64
+	bucketMu     sync.Mutex
+	routeWorkers int
+	routePool    *importv2.HashWorkers
 	metrics      *Metrics
 	progress     *ReshardProgress
 }
@@ -166,13 +171,17 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	defer span.End()
 	r.ctx = ctx
 	runStart := time.Now()
+	r.routeWorkers = max(1, hardware.GetCPUNum())
+	r.routePool = importv2.NewHashWorkers(r.routeWorkers)
+	defer r.routePool.Close()
+
 	spillMgr, err := NewSpillManager(r.write.spillRoot, r.write.fragmentSchema, r.write.spillStreams)
 	if err != nil {
 		return err
 	}
 	r.spillMgr = spillMgr
 	defer func() { _ = r.spillMgr.Close() }()
-	r.writer = newFragmentWriter(ctx, &r.write, r.spillMgr, r.memory.model.Flushes())
+	r.writer = newFragmentWriter(ctx, &r.write, r.spillMgr)
 	// Registered after the spillManager.Close defer, so the run cancels, joins
 	// every write, and only then closes the spill manager (which removes its
 	// directory).
@@ -184,30 +193,19 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	}
 	r.source.cm = sourceCM
 	source := newReshardSourceStream(r.ctx, &r.source, r.plan.GetFiles(), r.writer, &r.stageTimings)
-	// Registered last, so a stopped run tears the source down before the writes
-	// it may have starved and before the spill manager its ranges live in.
-	defer source.close()
-
-	for {
-		batch, file, ok, err := source.next()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
+	defer r.buckets.releaseRecords()
+	err = source.consume(func(batch *storage.InsertData, file *internalpb.ImportFile, window bool) error {
 		routeStart := time.Now()
-		err = r.route(batch)
+		err := r.routeSource(batch, window)
 		r.counters.routeCost += time.Since(routeStart)
 		if err != nil {
 			return err
 		}
-		// The batch is hashed into buckets now; count its rows as imported for
-		// this source file before the spill triggers run.
 		r.progress.AddHashed(file.GetId(), int64(batch.GetRowNum()))
-		if err := r.spillByMemory(); err != nil {
-			return err
-		}
+		return r.spillByMemory()
+	})
+	if err != nil {
+		return err
 	}
 	r.counters.readWait = source.readWait
 	if err := r.cutAll(); err != nil {
@@ -236,78 +234,113 @@ func (r *reshardPlanExecutor) resident() int64 {
 // route hashes one prepared batch into buckets and applies the per-destination
 // cut and the run's whole-task spill ceiling.
 func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
-	hashed, err := importv2.HashDataBySchema(r.write.fragmentSchema, r.plan.GetVchannels(), r.plan.GetPartitionIds(), batch)
-	if err != nil {
-		return err
+	return r.routeSource(batch, false)
+}
+
+func (r *reshardPlanExecutor) routeSource(batch *storage.InsertData, window bool) error {
+	pool := r.routePool
+	if pool == nil {
+		pool = importv2.NewHashWorkers(1)
+		defer pool.Close()
 	}
-	for vchannelOrdinal := range hashed {
-		for partitionOrdinal, bucketData := range hashed[vchannelOrdinal] {
-			if bucketData.GetRowNum() == 0 {
-				continue
-			}
-			key := bucketKey{vchannelOrdinal: vchannelOrdinal, partitionOrdinal: partitionOrdinal}
-			// Measure the routed chunk once; the piece carries both sizes to
-			// resident accounting and the sort-input split so the O(rows)
-			// string/JSON walk is not repeated per batch.
-			logical := int64(bucketData.GetMemorySize())
-			mem := logical + r.fragment.overhead
-			if inputs := r.buckets.add(key, bucketData, mem, logical); len(inputs) > 0 {
-				if err := r.dispatch(vchannelOrdinal, partitionOrdinal, inputs); err != nil {
-					return err
-				}
-			}
-			r.counters.peakResident = max(r.counters.peakResident, r.resident())
-			// Whole-task bucket-resident ceiling: on overflow spill the largest
-			// buckets back under the budget. Only the bytes still held by the
-			// buckets count here -- a detached fragment write's input is bounded
-			// by the writer's concurrency the model already charges and is
-			// released by the write, so charging it would spill live bucket tails
-			// to reclaim memory the write path never held.
-			if err := r.spill(); err != nil {
+	return importv2.RouteHashRows(r.write.fragmentSchema, r.plan.GetVchannels(), r.plan.GetPartitionIds(), batch, pool, func(channel, partition int, indices []int) error {
+		limit := max(int64(1), min(r.fragment.target, r.fragment.sortInput))
+		fields := make([]storage.FieldData, 0, len(batch.Data))
+		for _, f := range batch.Data {
+			fields = append(fields, f)
+		}
+		for len(indices) > 0 {
+			if err := r.ctx.Err(); err != nil {
 				return err
 			}
+			n := len(indices)
+			if window {
+				n = fragmentRows(fields, indices, limit)
+			}
+			data, err := storage.NewInsertDataBuilder(r.write.fragmentSchema).WithCapacity(n).WithFunctionOutputFields().Build()
+			if err != nil {
+				return err
+			}
+			if err := data.CopyFrom(batch, indices[:n]); err != nil {
+				return err
+			}
+			if err := r.appendBucketPiece(bucketKey{channel, partition}, data, window && n < len(indices)); err != nil {
+				return err
+			}
+			indices = indices[n:]
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// dispatch submits a cut's fragment inputs to the detached writer in order,
-// assigning sequence numbers as it goes and accumulating the time the routing
-// side blocked for a free write slot.
-func (r *reshardPlanExecutor) dispatch(vchannelOrdinal, partitionOrdinal int, inputs []fragmentInput) error {
+// fragmentRows counts a source-order prefix fitting the decoded output target.
+func fragmentRows(fields []storage.FieldData, indices []int, limit int64) int {
+	var total int64
+	for i, row := range indices {
+		for _, field := range fields {
+			total += int64(field.GetRowSize(row))
+		}
+		if i > 0 && total > limit {
+			return i
+		}
+	}
+	return len(indices)
+}
+
+// Each bucket has one producer. Serialize the shared spill accounting and manifest sequence.
+func (r *reshardPlanExecutor) appendBucketPiece(key bucketKey, data *storage.InsertData, full bool) error {
+	logical := int64(data.GetMemorySize())
+	return r.appendPiece(key, piece{mem: data, rows: int64(data.GetRowNum()), logical: logical, accounted: logical + r.fragment.overhead}, full)
+}
+
+func (r *reshardPlanExecutor) appendPiece(key bucketKey, p piece, full bool) error {
+	r.bucketMu.Lock()
+	inputs := r.buckets.addPiece(key, p)
+	if full {
+		inputs = append(inputs, r.buckets.cut(r.buckets.buckets[key])...)
+	}
+	seq := r.reserveFragments(inputs)
+	r.counters.peakResident = max(r.counters.peakResident, r.resident())
+	err := r.spill()
+	r.bucketMu.Unlock()
+	return r.dispatch(key, inputs, seq, err)
+}
+
+// Called under the bucket lock or by cutAll after the routing workers join.
+func (r *reshardPlanExecutor) reserveFragments(inputs []fragmentInput) int64 {
+	first := r.fragmentSeq
+	r.fragmentSeq += int64(len(inputs))
 	for _, input := range inputs {
-		if err := r.ctx.Err(); err != nil {
-			return err
-		}
-		blocked, err := r.writer.dispatch(vchannelOrdinal, partitionOrdinal, input, r.fragmentSeq)
-		r.counters.flushBlock += blocked
-		if err != nil {
-			return err
-		}
-		r.fragmentSeq++
+		r.writer.inflight.Add(input.accounted)
 	}
-	return nil
+	return first
 }
 
-// cutAll cuts every non-empty bucket in bucket order and submits each cut to the
-// writer, the same tail the serial pipeline produced.
-func (r *reshardPlanExecutor) cutAll() error {
-	for _, keyed := range r.buckets.cutAll() {
-		if err := r.ctx.Err(); err != nil {
-			return err
-		}
-		if err := r.dispatch(keyed.key.vchannelOrdinal, keyed.key.partitionOrdinal, keyed.inputs); err != nil {
-			return err
+func (r *reshardPlanExecutor) dispatch(key bucketKey, inputs []fragmentInput, first int64, err error) error {
+	for i, input := range inputs {
+		if err == nil {
+			err = r.writer.dispatch(key.vchannelOrdinal, key.partitionOrdinal, input, first+int64(i))
+		} else {
+			input.releaseRecords()
+			r.spillMgr.Release(input.ranges())
+			r.writer.inflight.Add(-input.accounted)
 		}
 	}
-	return nil
+	return err
+}
+
+func (r *reshardPlanExecutor) cutAll() error {
+	var err error
+	for _, keyed := range r.buckets.cutAll() {
+		seq := r.reserveFragments(keyed.inputs)
+		err = r.dispatch(keyed.key, keyed.inputs, seq, err)
+	}
+	return err
 }
 
 // spill converges the bucket-resident set back under the task's whole resident
 // budget by spilling the largest buckets, one at a time. It bounds only the bytes
-// the buckets hold: a detached fragment write's input is bounded by the writer's
-// concurrency and released by the write, so it is not part of the ceiling and
-// needs no spill.
+// the buckets hold: a detached fragment is owned by its writer until the write completes.
 func (r *reshardPlanExecutor) spill() error {
 	if r.buckets.memBytes() <= r.memory.residentBudget {
 		return nil

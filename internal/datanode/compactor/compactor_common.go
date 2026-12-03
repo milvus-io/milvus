@@ -48,11 +48,68 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const compactionBatchSize = 100
+
+func fieldBinlogsMemoryBytes(fieldBinlogs []*datapb.FieldBinlog) int64 {
+	var total int64
+	for _, fieldBinlog := range fieldBinlogs {
+		for _, binlog := range fieldBinlog.GetBinlogs() {
+			total += binlog.GetMemorySize()
+		}
+	}
+	return total
+}
+
+// compactionTargetSegmentSize returns the plan's target output segment size in
+// bytes, falling back to DataCoord.SegmentMaxSize when the plan omits it.
+func compactionTargetSegmentSize(plan *datapb.CompactionPlan) int64 {
+	if size := plan.GetMaxSize(); size > 0 {
+		return size
+	}
+	return paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() << 20
+}
+
+// compactionReadBasis returns t = min(inputSize, outputSegmentSize) for the
+// task memory model (total task budget = 2 * t, per-round read = t / ReadBatchCount).
+// When input size is unknown, it falls back to outputSegmentSize.
+func compactionReadBasis(plan *datapb.CompactionPlan, segs ...*datapb.CompactionSegmentBinlogs) int64 {
+	targetSize := compactionTargetSegmentSize(plan)
+	var totalBinlogBytes int64
+	for _, seg := range segs {
+		if seg != nil {
+			totalBinlogBytes += fieldBinlogsMemoryBytes(seg.GetFieldBinlogs())
+		}
+	}
+	if totalBinlogBytes > 0 {
+		return min(totalBinlogBytes, targetSize)
+	}
+	if plan != nil && plan.GetTotalRows() > 0 && plan.GetSchema() != nil {
+		if rowSize, err := typeutil.EstimateSizePerRecord(plan.GetSchema()); err == nil && rowSize > 0 {
+			return min(plan.GetTotalRows()*int64(rowSize), targetSize)
+		}
+	}
+	return targetSize
+}
+
+// compactionReaderBufferSize divides the read basis t (not 2*t) across read
+// rounds (factor, default ReadBatchCount=4) and concurrent readers, clamped to
+// [floorBytes, maxBytes].
+func compactionReaderBufferSize(basisBytes, factor, numReaders, floorBytes, maxBytes int64) int64 {
+	if basisBytes <= 0 {
+		return int64(packed.DefaultReadBufferSize)
+	}
+	perReader := basisBytes / (max(int64(1), factor) * max(int64(1), numReaders))
+	budget := max(floorBytes, perReader)
+	if maxBytes > 0 {
+		budget = min(budget, max(int64(4<<20), maxBytes))
+	}
+	return budget
+}
 
 func createTextIndex(ctx context.Context,
 	cm storage.ChunkManager,

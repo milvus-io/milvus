@@ -128,23 +128,14 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 		FlushConcurrency: paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.GetAsInt64(),
 		ExpansionFactor:  paramtable.Get().DataCoordCfg.ReshardMemoryExpansionFactor.GetAsFloat(),
 	}
-	// The task's bucket-resident ceiling: the same total the shared model charges
-	// DataCoord (min(buckets, bucketCap) x fragmentTarget), applied to the bytes
-	// still held by the buckets. One extra bucket per overflow is spilled (the
-	// largest first) instead of forcing every bucket under an equal per-bucket
-	// share, so a skewed partition hash spends the spill budget on the hot
-	// buckets and keeps cold buckets resident instead of spilling them regardless
-	// of the free budget. Detached fragment writes are bounded by the flush pool
-	// concurrency and released by the writes, so they are outside this ceiling and
-	// never trigger a spill.
+	// The worker spills buffered bucket data above this ceiling, capped to half
+	// the task's scheduled memory budget so detached flushes and Go headroom fit.
 	bucketCap := paramtable.Get().DataCoordCfg.ReshardResidentBucketCap.GetAsInt64()
 	residentBudget := min(bucketCount, bucketCap) * fragmentTarget
-	// Every routed fragment carries structural live-heap overhead on top of its
-	// decoded bytes (FieldData wrappers, map entries, slice capacity and
-	// allocator rounding -- see reshardmem.FragmentFieldOverhead). Accounting
-	// only GetMemorySize systematically undercharges the real resident set, worst
-	// when a high bucket count shreds every source batch into tiny fragments; the
-	// same term is charged by DataCoord's WorkingSet.
+	if memoryBudget > 0 {
+		residentBudget = min(residentBudget, max(int64(1), memoryBudget/2))
+	}
+	// Account for per-field bookkeeping in addition to the buffered payload.
 	nFields := int64(len(typeutil.GetAllFieldSchemas(fragmentSchema)))
 	fragmentOverhead := reshardmem.FragmentOverhead(nFields)
 	return &reshardPolicy{

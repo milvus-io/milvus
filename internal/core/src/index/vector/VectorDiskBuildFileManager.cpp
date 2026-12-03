@@ -480,9 +480,13 @@ VectorDiskBuildFileManager::SetFileLoader(
 bool
 VectorDiskBuildFileManager::LoadFile(const std::string& filename) {
     try {
-        std::lock_guard lock(mutex_);
-        if (file_loader_) {
-            file_loader_(filename);
+        std::function<void(const std::string&)> loader;
+        {
+            std::lock_guard lock(mutex_);
+            loader = file_loader_;
+        }
+        if (loader) {
+            loader(filename);
         }
         std::error_code error;
         const bool exists = std::filesystem::is_regular_file(filename, error);

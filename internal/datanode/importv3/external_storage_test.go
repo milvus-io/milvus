@@ -130,23 +130,25 @@ func TestExternalStoragePreImportAndReshard(t *testing.T) {
 			require.Same(t, cm, task.(*preImportTask).cm)
 
 			var gotPKs []int64
-			writerMock := mockey.Mock(writeFragment).To(
-				func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
+			writerMock := mockey.Mock(prepareFragment).To(
+				func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (finishFragment, error) {
 					assert.True(t, proto.Equal(before, spec.req.GetStorageConfig()))
 					for _, p := range input.pieces {
 						gotPKs = append(gotPKs, p.mem.Data[100].(*storage.Int64FieldData).Data...)
 					}
-					return &fragmentOutcome{
-						descriptor: &importv3pb.FragmentDescriptor{
-							VchannelIndex: int32(vchannelOrdinal),
-							PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
-							Seq:           seq,
-							Path:          "frag-0.parquet",
-							Rows:          input.rows,
-							LogicalBytes:  input.logicalBytes,
-						},
-						timings:             &storage.SortTimings{},
-						writtenUncompressed: uint64(input.logicalBytes),
+					return func() (*fragmentOutcome, error) {
+						return &fragmentOutcome{
+							descriptor: &importv3pb.FragmentDescriptor{
+								VchannelIndex: int32(vchannelOrdinal),
+								PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
+								Seq:           seq,
+								Path:          "frag-0.parquet",
+								Rows:          input.rows,
+								LogicalBytes:  input.logicalBytes,
+							},
+							timings:             &storage.SortTimings{},
+							writtenUncompressed: uint64(input.logicalBytes),
+						}, nil
 					}, nil
 				}).Build()
 			defer writerMock.UnPatch()
@@ -289,22 +291,24 @@ func TestExternalStorageWorkerSharesClientAcrossFiles(t *testing.T) {
 
 	clientBuilds.Store(0)
 	var gotPKs []int64
-	writerMock := mockey.Mock(writeFragment).To(
-		func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
+	writerMock := mockey.Mock(prepareFragment).To(
+		func(spec *writeSpec, _ *SpillManager, vchannelOrdinal, partitionOrdinal int, input fragmentInput, seq int64) (finishFragment, error) {
 			for _, p := range input.pieces {
 				gotPKs = append(gotPKs, p.mem.Data[100].(*storage.Int64FieldData).Data...)
 			}
-			return &fragmentOutcome{
-				descriptor: &importv3pb.FragmentDescriptor{
-					VchannelIndex: int32(vchannelOrdinal),
-					PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
-					Seq:           seq,
-					Path:          "frag-0.parquet",
-					Rows:          input.rows,
-					LogicalBytes:  input.logicalBytes,
-				},
-				timings:             &storage.SortTimings{},
-				writtenUncompressed: uint64(input.logicalBytes),
+			return func() (*fragmentOutcome, error) {
+				return &fragmentOutcome{
+					descriptor: &importv3pb.FragmentDescriptor{
+						VchannelIndex: int32(vchannelOrdinal),
+						PartitionId:   spec.plan.GetPartitionIds()[partitionOrdinal],
+						Seq:           seq,
+						Path:          "frag-0.parquet",
+						Rows:          input.rows,
+						LogicalBytes:  input.logicalBytes,
+					},
+					timings:             &storage.SortTimings{},
+					writtenUncompressed: uint64(input.logicalBytes),
+				}, nil
 			}, nil
 		}).Build()
 	t.Cleanup(func() { writerMock.UnPatch() })

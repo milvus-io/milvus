@@ -86,12 +86,11 @@ func (t *BumpSchemaVersionTask) GetTaskProto() *datapb.CompactionTask {
 // compaction writer, so it is priced like a mix compaction of that segment.
 func (t *BumpSchemaVersionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
-		// The bump rewrites its one segment with that segment's delete map.
-		inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.meta, t.GetTaskProto())
+		inputSize, ok := compactionInputSize(t.meta, t.GetTaskProto())
 		if !ok {
 			return taskresource.Default(), false
 		}
-		return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+		return taskresource.MixCompaction(inputSize, t.GetTaskProto().GetMaxSize()), true
 	})
 }
 

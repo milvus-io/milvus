@@ -112,7 +112,7 @@ func TestTaskResource_StatsUnknownText(t *testing.T) {
 			st := newStatsTask(&indexpb.StatsTask{
 				CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_TextIndexJob,
 			}, 1, mt, nil, nil, nil, nil)
-			assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: tc.wantMemory}, st.GetTaskResource())
+			assert.Equal(t, taskcommon.Resource{CPU: taskresource.StatsCPU(), Memory: tc.wantMemory}, st.GetTaskResource())
 		})
 	}
 }

@@ -52,7 +52,7 @@ func TestReshardExecutorResidentIncludesInflightWrites(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = spill.Close() })
 	ex.spillMgr = spill
-	ex.writer = newFragmentWriter(ex.ctx, &ex.write, spill, 1)
+	ex.writer = newFragmentWriter(ex.ctx, &ex.write, spill)
 	t.Cleanup(ex.writer.close)
 	ex.buckets = newBucketTable(&ex.fragment, int64(len(plan.GetPartitionIds())))
 
@@ -61,11 +61,13 @@ func TestReshardExecutorResidentIncludesInflightWrites(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseFn)
-	writeMock := mockey.Mock(writeFragment).To(
-		func(_ *writeSpec, _ *SpillManager, _, _ int, _ fragmentInput, seq int64) (*fragmentOutcome, error) {
+	writeMock := mockey.Mock(prepareFragment).To(
+		func(_ *writeSpec, _ *SpillManager, _, _ int, _ fragmentInput, seq int64) (finishFragment, error) {
 			close(entered)
 			<-release
-			return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}, timings: &storage.SortTimings{}}, nil
+			return func() (*fragmentOutcome, error) {
+				return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}, timings: &storage.SortTimings{}}, nil
+			}, nil
 		}).Build()
 	defer writeMock.UnPatch()
 
@@ -80,7 +82,8 @@ func TestReshardExecutorResidentIncludesInflightWrites(t *testing.T) {
 	// Second batch crosses the target: the first fragment is cut and handed to
 	// the (blocked) writer, so its bytes are now in flight while the second
 	// batch stays resident.
-	require.NoError(t, ex.route(fix.batch(3, 4)))
+	routed := make(chan error, 1)
+	go func() { routed <- ex.route(fix.batch(3, 4)) }()
 	<-entered
 	require.Positive(t, ex.writer.inflightBytes(), "the cut fragment must be in flight")
 	require.Positive(t, ex.buckets.memBytes(), "the second batch stays resident")
@@ -89,6 +92,7 @@ func TestReshardExecutorResidentIncludesInflightWrites(t *testing.T) {
 		"route records the live set, including the in-flight write, as the peak")
 
 	releaseFn()
+	require.NoError(t, <-routed)
 	require.NoError(t, ex.writer.wait())
 	require.Zero(t, ex.writer.inflightBytes(), "a completed write releases its accounted bytes")
 }

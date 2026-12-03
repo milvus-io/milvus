@@ -174,7 +174,8 @@ func (t *Task) GetTaskResource() taskcommon.Resource {
 	if rowBytes, deleteBytes, ok := snapshotImportBufferBytes(t, job, perFile); ok {
 		return taskresource.Import(rowBytes, deleteBytes)
 	}
-	return taskresource.Import(taskresource.ImportBufferedBytes(t.GetFileStats(), perFile), 0)
+	basis := taskresource.BoundedSegmentBasis(taskresource.ImportFileStatsBytes(t.GetFileStats()), 0)
+	return taskresource.Import(basis, 0)
 }
 
 // NodeMemoryShare implements task.NodeMemoryBounded. Every reader of a

@@ -306,17 +306,27 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		return nil, err
 	}
 	sortReadConcurrency := paramtable.Get().DataNodeCfg.SortReadConcurrency.GetAsInt()
+	sortReadBufferSize := paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize()
 	parallelRead := storage.ParallelChunkRead{
 		Concurrency: sortReadConcurrency,
-		BufferSize:  paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize(),
+		BufferSize:  sortReadBufferSize,
 	}
 	logIfParallelReadIgnored(ctx, log, t.segmentID, t.segmentStorageVersion, t.manifest, sortReadConcurrency,
 		paramtable.Get().DataNodeCfg.SortReadConcurrency.IsSetByUser())
+	readBasis := compactionReadBasis(t.plan, t.plan.GetSegmentBinlogs()[0])
+	readBufferSize := compactionReaderBufferSize(
+		readBasis,
+		paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64(),
+		1,
+		int64(packed.DefaultReadBufferSize),
+		sortReadBufferSize,
+	)
 	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, t.plan.GetSegmentBinlogs()[0], t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithVersion(t.segmentStorageVersion),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		storage.WithCollectionID(t.collectionID),
+		storage.WithBufferSize(readBufferSize),
 		// The sort below keeps every decoded input record until it has written
 		// its output, so decoding chunks ahead of it adds nothing to the peak;
 		// readers that stream their input must not do this. What reading ahead

@@ -241,18 +241,19 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	})
 
 	// Write collected deletes for each segment
-	results := make([]*datapb.CompactionSegment, 0, len(segmentData))
+	var commits storage.OutputCommits[*datapb.CompactionSegment]
+	defer commits.Wait()
 	for segmentID, deletes := range segmentData {
 		if len(deletes.pks) == 0 {
 			continue
 		}
 
-		result, err := func() (*datapb.CompactionSegment, error) {
+		err := func() error {
 			segment := allSeg[segmentID]
 			logID, err := t.allocator.AllocOne()
 			if err != nil {
 				mlog.Warn(context.TODO(), "L0 compaction allocate log ID fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
+				return err
 			}
 
 			// Use V2 storage for segments with manifest, V1 otherwise
@@ -264,7 +265,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 				basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifest())
 				if err != nil {
 					mlog.Warn(context.TODO(), "L0 compaction failed to parse manifest path", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-					return nil, err
+					return err
 				}
 				path = metautil.BuildDeltaLogPathV3(basePath, logID)
 			} else {
@@ -281,86 +282,100 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 			)
 			if err != nil {
 				mlog.Warn(context.TODO(), "L0 compaction create deltalog writer fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
+				return err
 			}
 
 			// Create Arrow record from collected deletes
 			record, tsFrom, tsTo, err := storage.BuildDeleteRecord(deletes.pks, deletes.tss)
 			if err != nil {
 				mlog.Warn(context.TODO(), "L0 compaction build delete record fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
+				return err
 			}
 			defer record.Release()
 
 			// Write the entire record at once
 			if err := writer.Write(record); err != nil {
 				mlog.Warn(context.TODO(), "L0 compaction write record fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
+				return err
 			}
 
-			if err := writer.Close(); err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction close writer fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
+			rows := int64(len(deletes.pks))
+			finish := func() (*datapb.CompactionSegment, error) {
+				if err := writer.Close(); err != nil {
+					mlog.Warn(context.TODO(), "L0 compaction close writer fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
+					return nil, err
+				}
 
-			mlog.Info(context.TODO(), "L0 compaction write record success", mlog.String("path", path), mlog.Int64("entries", int64(len(deletes.pks))))
+				mlog.Info(context.TODO(), "L0 compaction write record success", mlog.String("path", path), mlog.Int64("entries", rows))
 
-			// Check if this is a manifest segment
-			if segment.GetManifest() != "" {
-				deltalogs := []*datapb.FieldBinlog{{
-					Binlogs: []*datapb.Binlog{{
-						LogID:         logID,
-						LogPath:       path,
-						EntriesNum:    int64(len(deletes.pks)),
-						MemorySize:    int64(writer.GetWrittenUncompressed()),
-						TimestampFrom: tsFrom,
-						TimestampTo:   tsTo,
-					}},
-				}}
+				// Check if this is a manifest segment
+				if segment.GetManifest() != "" {
+					deltalogs := []*datapb.FieldBinlog{{
+						Binlogs: []*datapb.Binlog{{
+							LogID:         logID,
+							LogPath:       path,
+							EntriesNum:    rows,
+							MemorySize:    int64(writer.GetWrittenUncompressed()),
+							TimestampFrom: tsFrom,
+							TimestampTo:   tsTo,
+						}},
+					}}
+					return &datapb.CompactionSegment{
+						SegmentID: segmentID,
+						Channel:   t.plan.GetChannel(),
+						NumOfRows: rows,
+						// Delta summary for compaction trigger decisions and datacoord manifest commit.
+						Deltalogs: deltalogs,
+						// L0 output: only delta side has data; no stats blobs
+						// are written so statsBlobSize is 0. Insert aggregates
+						// are zero by construction since insertLogs is nil.
+						Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
+					}, nil
+				}
+				// V1: Return deltalog in FieldBinlog format
+				deltalogs := []*datapb.FieldBinlog{
+					{
+						Binlogs: []*datapb.Binlog{
+							{
+								LogPath:       path,
+								LogID:         logID,
+								LogSize:       int64(writer.GetWrittenUncompressed()),
+								MemorySize:    int64(writer.GetWrittenUncompressed()),
+								EntriesNum:    rows,
+								TimestampFrom: tsFrom,
+								TimestampTo:   tsTo,
+							},
+						},
+					},
+				}
 				return &datapb.CompactionSegment{
 					SegmentID: segmentID,
 					Channel:   t.plan.GetChannel(),
-					NumOfRows: int64(len(deletes.pks)),
-					// Delta summary for compaction trigger decisions and datacoord manifest commit.
 					Deltalogs: deltalogs,
+					NumOfRows: rows,
 					// L0 output: only delta side has data; no stats blobs
 					// are written so statsBlobSize is 0. Insert aggregates
 					// are zero by construction since insertLogs is nil.
 					Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
 				}, nil
 			}
-			// V1: Return deltalog in FieldBinlog format
-			deltalogs := []*datapb.FieldBinlog{
-				{
-					Binlogs: []*datapb.Binlog{
-						{
-							LogPath:       path,
-							LogID:         logID,
-							LogSize:       int64(writer.GetWrittenUncompressed()),
-							MemorySize:    int64(writer.GetWrittenUncompressed()),
-							EntriesNum:    int64(len(deletes.pks)),
-							TimestampFrom: tsFrom,
-							TimestampTo:   tsTo,
-						},
-					},
-				},
+			if segment.GetManifest() == "" {
+				result, err := finish()
+				if err != nil {
+					return err
+				}
+				commits.Seal(func() (*datapb.CompactionSegment, error) { return result, nil })
+			} else {
+				commits.Seal(finish)
 			}
-			return &datapb.CompactionSegment{
-				SegmentID: segmentID,
-				Channel:   t.plan.GetChannel(),
-				Deltalogs: deltalogs,
-				NumOfRows: int64(len(deletes.pks)),
-				// L0 output: only delta side has data; no stats blobs.
-				Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
-			}, nil
+			return nil
 		}()
 		if err != nil {
 			return nil, err
 		}
-		results = append(results, result)
 	}
 
-	return results, nil
+	return commits.Wait()
 }
 
 type BatchApplyRet = struct {

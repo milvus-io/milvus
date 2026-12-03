@@ -25,12 +25,16 @@
 #include <utility>
 
 #include "clustering/KmeansClustering.h"
-#include "clustering/file_utils.h"
+#include "storage/Util.h"
+#include "storage/loon_ffi/property_singleton.h"
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "fmt/core.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
+#include "folly/futures/Future.h"
+#include "storage/ThreadPools.h"
 #include "glog/logging.h"
 #include "knowhere/cluster/cluster.h"
 #include "knowhere/cluster/cluster_factory.h"
@@ -45,7 +49,8 @@
 namespace milvus::clustering {
 
 KmeansClustering::KmeansClustering(
-    const storage::FileManagerContext& file_manager_context) {
+    const storage::FileManagerContext& file_manager_context)
+    : file_manager_context_(file_manager_context) {
     file_manager_ =
         std::make_unique<storage::MemFileManagerImpl>(file_manager_context);
     AssertInfo(file_manager_ != nullptr, "create file manager failed!");
@@ -104,8 +109,12 @@ KmeansClustering::FetchDataFiles(uint8_t* buf,
         auto field_datas = file_manager_->CacheRawDataToMemory(config);
         fetched_file_size +=
             CopyFieldDatasToBuf(buf, expected_train_size, field_datas, offset);
+        if (offset >= expected_train_size) {
+            break;
+        }
     }
-    if (!(fetched_file_size == expected_remote_file_size)) {
+    if (offset < expected_train_size &&
+        !(fetched_file_size == expected_remote_file_size)) {
         ThrowInfo(ErrorCode::FileReadFailed,
                   "file size inconsistent, expected: {}, actual: {}",
                   expected_remote_file_size,
@@ -113,90 +122,110 @@ KmeansClustering::FetchDataFiles(uint8_t* buf,
     }
 }
 
-template <typename T>
-void
-KmeansClustering::FetchSegmentViaManifest(
-    uint8_t* buf,
-    const int64_t expected_train_size,
-    const int64_t expected_remote_file_size,
-    const std::string& manifest_path,
-    const Config& base_config,
-    int64_t& offset) {
-    // base_config already carries STORAGE_VERSION/DATA_TYPE/ELEMENT_TYPE/DIM
-    // (built once in Run, mirroring index_c.cpp get_config). Only the manifest
-    // varies per segment.
-    Config config = base_config;
-    config[SEGMENT_MANIFEST_KEY] = manifest_path;
-    auto field_datas = file_manager_->CacheRawDataToMemory(config);
-    int64_t fetched =
-        CopyFieldDatasToBuf(buf, expected_train_size, field_datas, offset);
-    if (!(fetched == expected_remote_file_size)) {
-        ThrowInfo(ErrorCode::FileReadFailed,
-                  "file size inconsistent, expected: {}, actual: {}",
-                  expected_remote_file_size,
-                  fetched);
-    }
-}
-
-template <typename T>
-void
-KmeansClustering::SampleTrainData(
+KmeansClustering::SampleRanges
+KmeansClustering::PlanTrainingSamples(
     const std::vector<int64_t>& segment_ids,
-    const std::map<int64_t, std::vector<std::string>>& segment_file_paths,
-    const std::map<int64_t, int64_t>& segment_num_rows,
-    const std::map<int64_t, std::string>& manifest_paths,
-    const Config& base_config,
-    const int64_t expected_train_size,
-    const int64_t dim,
-    const bool random_sample,
-    uint8_t* buf) {
-    int64_t offset = 0;
-
-    // One segment-level sampling loop covers both cases:
-    //   random_sample == false -> read every segment fully, in declaration
-    //     order, so the training id-mapping maps back to segments in order
-    //     (Run sets trained_segments_num = all; no re-read in the assign stage).
-    //   random_sample == true  -> shuffle segments and read whole segments
-    //     until the train-size budget is hit (the last one is truncated). The
-    //     training id-mapping is discarded (trained_segments_num = 0) and
-    //     StreamingAssignandUpload re-reads every segment to assign.
-    // Per segment, a V3 segment (non-empty manifest) is read via
-    // FetchSegmentViaManifest, a V1 segment via FetchDataFiles. `expected` is
-    // min(full_segment, remaining_budget) so the size assert inside those
-    // readers holds for BOTH a whole read and a truncated last read, and still
-    // fires on an empty/short read (fetched = 0 != expected).
-    std::vector<int64_t> order(segment_ids.begin(), segment_ids.end());
+    const std::map<int64_t, int64_t>& num_rows,
+    int64_t train_rows,
+    bool random_sample) {
+    auto order = segment_ids;
     if (random_sample) {
         std::mt19937 rng(static_cast<unsigned int>(std::time(nullptr)));
         std::shuffle(order.begin(), order.end(), rng);
     }
-
-    for (auto cur_segment_id : order) {
-        if (offset >= expected_train_size) {
+    SampleRanges samples;
+    int64_t offset = 0;
+    for (const auto segment_id : order) {
+        const auto rows =
+            std::min(num_rows.at(segment_id), train_rows - offset);
+        if (rows > 0) {
+            samples.emplace(segment_id, SampleRange{rows, offset});
+            offset += rows;
+        }
+        if (offset == train_rows) {
             break;
         }
-        int64_t full = segment_num_rows.at(cur_segment_id) * dim * sizeof(T);
-        int64_t expected = std::min(full, expected_train_size - offset);
+    }
+    return samples;
+}
 
-        auto mit = manifest_paths.find(cur_segment_id);
+template <typename T>
+void
+KmeansClustering::ReadTrainingSamples(
+    const SampleRanges& samples,
+    const std::map<int64_t, std::vector<std::string>>& insert_files,
+    const std::map<int64_t, int64_t>& num_rows,
+    const std::map<int64_t, std::string>& manifest_paths,
+    const Config& config,
+    int64_t dim,
+    uint8_t* destination) {
+    const int64_t row_bytes = dim * sizeof(T);
+    std::vector<SampleRanges::const_iterator> order;
+    for (auto it = samples.begin(); it != samples.end(); ++it) {
+        order.push_back(it);
+    }
+    std::sort(order.begin(), order.end(), [](auto a, auto b) {
+        return a->second.offset < b->second.offset;
+    });
+    int64_t training_rows = 0;
+    for (const auto it : order) {
+        training_rows += it->second.rows;
+    }
+    constexpr int64_t kReadRounds = 4;
+    const int64_t read_buffer_bytes = std::max<int64_t>(
+        4LL << 20,
+        std::min<int64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                          (training_rows * row_bytes) / kReadRounds));
+    for (const auto it : order) {
+        const auto& [segment_id, sample] = *it;
+        const auto mit = manifest_paths.find(segment_id);
         if (mit != manifest_paths.end() && !mit->second.empty()) {
-            FetchSegmentViaManifest<T>(buf,
-                                       expected_train_size,
-                                       expected,
-                                       mit->second,
-                                       base_config,
-                                       offset);
+            const auto data_type = static_cast<DataType>(
+                file_manager_context_.fieldDataMeta.field_schema.data_type());
+            const auto element_type = static_cast<DataType>(
+                file_manager_context_.fieldDataMeta.field_schema
+                    .element_type());
+            int64_t copied = 0;
+            const int64_t expected = sample.rows * row_bytes;
+            uint8_t* target = destination + sample.offset * row_bytes;
+            storage::IterateFieldDataFromManifest(
+                mit->second,
+                file_manager_context_.loon_ffi_properties,
+                file_manager_context_.fieldDataMeta,
+                data_type,
+                dim,
+                element_type,
+                std::nullopt,
+                [&](FieldDataPtr field) {
+                    const int64_t size = std::min(
+                        expected - copied, static_cast<int64_t>(field->Size()));
+                    if (size > 0) {
+                        milvus::fastmem::FastMemcpy(
+                            target + copied, field->Data(), size);
+                        copied += size;
+                    }
+                    field.reset();
+                },
+                read_buffer_bytes,
+                static_cast<size_t>(sample.rows),
+                0);
+            AssertInfo(copied == expected,
+                       "Analyze vector sample size mismatch: expected {}, "
+                       "actual {}",
+                       expected,
+                       copied);
             continue;
         }
-        std::vector<std::string> files = segment_file_paths.at(cur_segment_id);
-        std::sort(files.begin(),
-                  files.end(),
-                  [](const std::string& a, const std::string& b) {
-                      return std::stol(a.substr(a.find_last_of("/") + 1)) <
-                             std::stol(b.substr(b.find_last_of("/") + 1));
-                  });
-        FetchDataFiles<T>(
-            buf, expected_train_size, expected, files, dim, offset);
+        auto files = insert_files.at(segment_id);
+        storage::SortBinlogPaths(files);
+        int64_t dest_offset = sample.offset * row_bytes;
+        const int64_t expected_bytes = sample.rows * row_bytes;
+        FetchDataFiles<T>(destination,
+                          dest_offset + expected_bytes,
+                          expected_bytes,
+                          files,
+                          dim,
+                          dest_offset);
     }
 }
 
@@ -296,113 +325,185 @@ KmeansClustering::StreamingAssignandUpload(
     knowhere::Cluster<knowhere::ClusterNode>& cluster_node,
     const milvus::proto::clustering::AnalyzeInfo& config,
     const milvus::proto::clustering::ClusteringCentroidsStats& centroid_stats,
-    const std::vector<
-        milvus::proto::clustering::ClusteringCentroidIdMappingStats>&
-        id_mapping_stats,
     const std::vector<int64_t>& segment_ids,
     const std::map<int64_t, std::vector<std::string>>& insert_files,
     const std::map<int64_t, int64_t>& num_rows,
     const std::map<int64_t, std::string>& manifest_paths,
     const Config& base_config,
     const int64_t dim,
-    const int64_t trained_segments_num,
-    const int64_t num_clusters) {
-    auto byte_size = centroid_stats.ByteSizeLong();
-    std::unique_ptr<uint8_t[]> data = std::make_unique<uint8_t[]>(byte_size);
-    centroid_stats.SerializeToArray(data.get(), byte_size);
-    std::unordered_map<std::string, int64_t> remote_paths_to_size;
-    LOG_INFO(msg_header_ + "start upload cluster centroids file");
-    auto centroid_remote_path =
-        GetRemoteCentroidsObjectPrefix() + "/" + std::string(CENTROIDS_NAME);
-    AddClusteringResultFiles(file_manager_->GetChunkManager().get(),
-                             data.get(),
-                             byte_size,
-                             centroid_remote_path,
-                             remote_paths_to_size);
-    cluster_result_.centroid_path = std::move(centroid_remote_path);
-    cluster_result_.centroid_file_size =
-        remote_paths_to_size.at(cluster_result_.centroid_path);
-    remote_paths_to_size.clear();
-    LOG_INFO(msg_header_ + "upload cluster centroids file done");
-
-    LOG_INFO(msg_header_ + "start upload cluster id mapping file");
-    std::vector<int64_t> num_vectors_each_centroid(num_clusters, 0);
-
-    auto serializeIdMappingAndUpload = [&](const int64_t segment_id,
-                                           const milvus::proto::clustering::
-                                               ClusteringCentroidIdMappingStats&
-                                                   id_mapping_pb) {
-        auto byte_size = id_mapping_pb.ByteSizeLong();
-        std::unique_ptr<uint8_t[]> data =
-            std::make_unique<uint8_t[]>(byte_size);
-        id_mapping_pb.SerializeToArray(data.get(), byte_size);
-        AddClusteringResultFiles(
-            file_manager_->GetChunkManager().get(),
-            data.get(),
-            byte_size,
-            GetRemoteCentroidIdMappingObjectPrefix(segment_id) + "/" +
-                std::string(OFFSET_MAPPING_NAME),
-            remote_paths_to_size);
-        LOG_INFO(
-            msg_header_ +
-                "upload segment {} cluster id mapping file with size {} B done",
-            segment_id,
-            byte_size);
+    const int64_t num_clusters,
+    const SampleRanges& samples,
+    const uint32_t* sample_mapping) {
+    std::vector<folly::SemiFuture<folly::Unit>> upload_futures;
+    auto drain_uploads = folly::makeGuard([&] {
+        for (auto& fut : upload_futures) {
+            if (fut.valid()) {
+                std::move(fut).wait();
+            }
+        }
+    });
+    auto& upload_pool =
+        milvus::ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto submitResult = [&](const std::string& path, const auto& message) {
+        std::string encoded;
+        AssertInfo(message.SerializeToString(&encoded),
+                   "Cannot serialize clustering result {}",
+                   path);
+        const int64_t size = static_cast<int64_t>(encoded.size());
+        upload_futures.push_back(folly::via(
+            &upload_pool,
+            [manager = file_manager_->GetChunkManager(),
+             path,
+             data = std::move(encoded)]() mutable {
+                manager->Write(
+                    path,
+                    reinterpret_cast<uint8_t*>(data.data()),
+                    data.size());
+            }));
+        return size;
     };
 
-    for (size_t i = 0; i < segment_ids.size(); i++) {
-        int64_t segment_id = segment_ids[i];
-        // id mapping has been computed, just upload to remote
-        if (i < trained_segments_num) {
-            serializeIdMappingAndUpload(segment_id, id_mapping_stats[i]);
-            for (int64_t j = 0; j < num_clusters; ++j) {
-                num_vectors_each_centroid[j] +=
-                    id_mapping_stats[i].num_in_centroid(j);
-            }
-        } else {  // streaming download raw data, assign id mapping, then upload
-            int64_t num_row = num_rows.at(segment_id);
-            std::unique_ptr<T[]> buf = std::make_unique<T[]>(num_row * dim);
-            int64_t offset = 0;
-            int64_t expected = num_row * dim * sizeof(T);
-            auto mit = manifest_paths.find(segment_id);
-            if (mit != manifest_paths.end() && !mit->second.empty()) {
-                FetchSegmentViaManifest<T>(
-                    reinterpret_cast<uint8_t*>(buf.get()),
-                    INT64_MAX,
-                    expected,
-                    mit->second,
-                    base_config,
-                    offset);
-            } else {
-                FetchDataFiles<T>(reinterpret_cast<uint8_t*>(buf.get()),
-                                  INT64_MAX,
-                                  expected,
-                                  insert_files.at(segment_id),
-                                  dim,
-                                  offset);
-            }
-            auto dataset = GenDataset(num_row, dim, buf.release());
-            dataset->SetIsOwner(true);
-            auto res = cluster_node.Assign(*dataset);
-            if (!res.has_value()) {
-                ThrowInfo(KnowhereStatusToErrorCode(res.error()),
-                          fmt::format("failed to kmeans assign: {}: {}",
-                                      KnowhereStatusString(res.error()),
-                                      res.what()));
-            }
-            res.value()->SetIsOwner(true);
-            auto id_mapping =
-                reinterpret_cast<const uint32_t*>(res.value()->GetTensor());
+    auto centroid_path =
+        GetRemoteCentroidsObjectPrefix() + "/" + std::string(CENTROIDS_NAME);
+    const auto centroid_bytes = submitResult(centroid_path, centroid_stats);
+    std::unordered_map<std::string, int64_t> remote_paths_to_size;
+    std::vector<int64_t> num_vectors_each_centroid(num_clusters, 0);
+    auto publish = [&](int64_t segment_id, const auto& mapping) {
+        for (int64_t j = 0; j < num_clusters; ++j) {
+            num_vectors_each_centroid[j] += mapping.num_in_centroid(j);
+        }
+        auto path = GetRemoteCentroidIdMappingObjectPrefix(segment_id) + "/" +
+                    std::string(OFFSET_MAPPING_NAME);
+        remote_paths_to_size[path] = submitResult(path, mapping);
+    };
 
-            auto id_mapping_pb = CentroidIdMappingToPB(
-                id_mapping, {segment_id}, 1, num_rows, num_clusters)[0];
-            for (int64_t j = 0; j < num_clusters; ++j) {
-                num_vectors_each_centroid[j] +=
-                    id_mapping_pb.num_in_centroid(j);
+    auto assign = [&](const T* vectors, int64_t rows, uint32_t* mapping) {
+        auto dataset = GenDataset(rows, dim, vectors);
+        dataset->SetIsOwner(false);
+        auto result = cluster_node.Assign(*dataset);
+        if (!result.has_value()) {
+            ThrowInfo(KnowhereStatusToErrorCode(result.error()),
+                      fmt::format("failed to kmeans assign: {}: {}",
+                                  KnowhereStatusString(result.error()),
+                                  result.what()));
+        }
+        result.value()->SetIsOwner(true);
+        const auto* ids =
+            static_cast<const uint32_t*>(result.value()->GetTensor());
+        std::copy_n(ids, rows, mapping);
+    };
+
+    const int64_t assign_buffer_bytes = std::max<int64_t>(
+        4LL << 20, DEFAULT_FIELD_MAX_MEMORY_LIMIT / 4);
+    const int64_t row_bytes = dim * sizeof(T);
+    for (const auto segment_id : segment_ids) {
+        const auto rows = num_rows.at(segment_id);
+        std::vector<uint32_t> mapping(rows);
+        int64_t prefix_rows = 0;
+        if (sample_mapping != nullptr) {
+            if (const auto it = samples.find(segment_id); it != samples.end()) {
+                prefix_rows = it->second.rows;
+                std::copy_n(sample_mapping + it->second.offset,
+                            prefix_rows,
+                            mapping.data());
             }
-            serializeIdMappingAndUpload(segment_id, id_mapping_pb);
+        }
+        if (const auto remaining = rows - prefix_rows; remaining > 0) {
+            const auto mit = manifest_paths.find(segment_id);
+            if (mit != manifest_paths.end() && !mit->second.empty()) {
+                const auto data_type = static_cast<DataType>(
+                    file_manager_context_.fieldDataMeta.field_schema
+                        .data_type());
+                const auto element_type = static_cast<DataType>(
+                    file_manager_context_.fieldDataMeta.field_schema
+                        .element_type());
+                int64_t offset = prefix_rows;
+                int64_t assigned_rows = 0;
+                storage::IterateFieldDataFromManifest(
+                    mit->second,
+                    file_manager_context_.loon_ffi_properties,
+                    file_manager_context_.fieldDataMeta,
+                    data_type,
+                    dim,
+                    element_type,
+                    std::nullopt,
+                    [&](FieldDataPtr field) {
+                        const int64_t count = std::min(
+                            remaining - assigned_rows,
+                            static_cast<int64_t>(field->Size() / row_bytes));
+                        if (count > 0) {
+                            assign(reinterpret_cast<const T*>(field->Data()),
+                                   count,
+                                   mapping.data() + offset);
+                            offset += count;
+                            assigned_rows += count;
+                        }
+                        field.reset();
+                    },
+                    assign_buffer_bytes,
+                    static_cast<size_t>(remaining),
+                    static_cast<size_t>(prefix_rows));
+                AssertInfo(assigned_rows == remaining,
+                           "Analyze assign vector count mismatch: "
+                           "expected {}, actual {}",
+                           remaining,
+                           assigned_rows);
+            } else {
+                auto files = insert_files.at(segment_id);
+                storage::SortBinlogPaths(files);
+                const auto batch_files = std::max<size_t>(
+                    1, size_t(assign_buffer_bytes / FILE_SLICE_SIZE));
+                int64_t skip_rows = prefix_rows;
+                int64_t assigned_rows = 0;
+                int64_t offset = prefix_rows;
+                for (size_t i = 0; i < files.size(); i += batch_files) {
+                    const size_t end =
+                        std::min(files.size(), i + batch_files);
+                    Config file_config;
+                    file_config[INSERT_FILES_KEY] = std::vector<std::string>(
+                        files.begin() + i, files.begin() + end);
+                    auto field_datas =
+                        file_manager_->CacheRawDataToMemory(file_config);
+                    for (auto& data : field_datas) {
+                        const int64_t total =
+                            static_cast<int64_t>(data->Size() / row_bytes);
+                        if (skip_rows >= total) {
+                            skip_rows -= total;
+                            data.reset();
+                            continue;
+                        }
+                        const int64_t count = total - skip_rows;
+                        const auto* ptr =
+                            reinterpret_cast<const T*>(data->Data()) +
+                            skip_rows * dim;
+                        skip_rows = 0;
+                        assign(ptr, count, mapping.data() + offset);
+                        offset += count;
+                        assigned_rows += count;
+                        data.reset();
+                    }
+                }
+                AssertInfo(assigned_rows == remaining,
+                           "Analyze assign V1 vector count mismatch: "
+                           "expected {}, actual {}",
+                           remaining,
+                           assigned_rows);
+            }
+        }
+
+        auto mapping_stats = CentroidIdMappingToPB(
+            mapping.data(), {segment_id}, 1, num_rows, num_clusters);
+        publish(segment_id, mapping_stats.front());
+    }
+    auto upload_results = folly::collectAll(std::move(upload_futures)).get();
+    drain_uploads.dismiss();
+    for (const auto& res : upload_results) {
+        if (res.hasException()) {
+            res.exception().throw_exception();
         }
     }
+    cluster_result_.centroid_path = std::move(centroid_path);
+    cluster_result_.centroid_file_size = centroid_bytes;
     if (IsDataSkew<T>(config, dim, num_vectors_each_centroid)) {
         LOG_INFO(msg_header_ + "data skew! skip clustering");
         // skip clustering, nothing takes affect
@@ -429,10 +530,9 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
         config.manifest_paths().begin(), config.manifest_paths().end());
 
     // Prepared once, mirroring indexbuilder's get_config(). SEGMENT_MANIFEST_KEY
-    // is stamped per segment by FetchSegmentViaManifest, because analyze is
-    // multi-segment while an index build job covers a single segment.
-    // element_type is DataType::NONE for FloatVector; the manifest reader only
-    // consults it for array/vector-array types, so NONE is correct here.
+    // is stamped per manifest segment when reading ranges. element_type is
+    // DataType::NONE for FloatVector; the manifest reader only consults it for
+    // array/vector-array types, so NONE is correct here.
     Config base_config;
     base_config[STORAGE_VERSION_KEY] = int64_t(STORAGE_V3);
     base_config[DATA_TYPE_KEY] =
@@ -479,8 +579,6 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
                    "segment id {} has neither insert files nor manifest",
                    segment_id);
     }
-    size_t trained_segments_num = 0;
-
     size_t data_size = data_num * dim * sizeof(T);
     size_t train_num = train_size / sizeof(T) / dim;
     bool random_sample = true;
@@ -489,7 +587,6 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
         train_num = data_num;
         random_sample =
             false;  // all data are used for training, no need to random sampling
-        trained_segments_num = segment_ids.size();
     }
     if (train_num < num_clusters) {
         LOG_WARN(msg_header_ +
@@ -510,19 +607,19 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
              train_size_final / 1024.0 / 1024.0 / 1024.0,
              data_size / 1024.0 / 1024.0 / 1024.0);
     auto buf = std::make_unique<uint8_t[]>(train_size_final);
-    SampleTrainData<T>(segment_ids,
-                       insert_files,
-                       num_rows,
-                       manifest_paths,
-                       base_config,
-                       train_size_final,
-                       dim,
-                       random_sample,
-                       buf.get());
+    auto samples =
+        PlanTrainingSamples(segment_ids, num_rows, train_num, random_sample);
+    ReadTrainingSamples<T>(samples,
+                           insert_files,
+                           num_rows,
+                           manifest_paths,
+                           base_config,
+                           dim,
+                           buf.get());
     rc.RecordSection("sample done");
 
-    auto dataset = GenDataset(train_num, dim, buf.release());
-    dataset->SetIsOwner(true);
+    auto dataset = GenDataset(train_num, dim, buf.get());
+    dataset->SetIsOwner(false);
 
     LOG_INFO(msg_header_ + "train data num: {}, dim: {}, num_clusters: {}",
              train_num,
@@ -541,7 +638,8 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     }
     res.value()->SetIsOwner(true);
     rc.RecordSection("clustering train done");
-    dataset.reset();  // release train data
+    dataset.reset();
+    buf.reset();
 
     auto centroid_id_mapping =
         reinterpret_cast<const uint32_t*>(res.value()->GetTensor());
@@ -559,44 +657,47 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
         reinterpret_cast<const T*>(centroids_res.value()->GetTensor());
 
     auto centroid_stats = CentroidsToPB<T>(centroids, num_clusters, dim);
-    auto id_mapping_stats = CentroidIdMappingToPB(centroid_id_mapping,
-                                                  segment_ids,
-                                                  trained_segments_num,
-                                                  num_rows,
-                                                  num_clusters);
     // upload
     StreamingAssignandUpload<T>(cluster_node,
                                 config,
                                 centroid_stats,
-                                id_mapping_stats,
                                 segment_ids,
                                 insert_files,
                                 num_rows,
                                 manifest_paths,
                                 base_config,
                                 dim,
-                                trained_segments_num,
-                                num_clusters);
+                                num_clusters,
+                                samples,
+                                centroid_id_mapping);
     rc.RecordSection("clustering result upload done");
     rc.ElapseFromBegin("clustering done");
 }
+
+template void
+KmeansClustering::ReadTrainingSamples<float>(
+    const SampleRanges& samples,
+    const std::map<int64_t, std::vector<std::string>>& insert_files,
+    const std::map<int64_t, int64_t>& num_rows,
+    const std::map<int64_t, std::string>& manifest_paths,
+    const Config& config,
+    int64_t dim,
+    uint8_t* destination);
 
 template void
 KmeansClustering::StreamingAssignandUpload<float>(
     knowhere::Cluster<knowhere::ClusterNode>& cluster_node,
     const milvus::proto::clustering::AnalyzeInfo& config,
     const milvus::proto::clustering::ClusteringCentroidsStats& centroid_stats,
-    const std::vector<
-        milvus::proto::clustering::ClusteringCentroidIdMappingStats>&
-        id_mapping_stats,
     const std::vector<int64_t>& segment_ids,
     const std::map<int64_t, std::vector<std::string>>& insert_files,
     const std::map<int64_t, int64_t>& num_rows,
     const std::map<int64_t, std::string>& manifest_paths,
     const Config& base_config,
     const int64_t dim,
-    const int64_t trained_segments_num,
-    const int64_t num_clusters);
+    const int64_t num_clusters,
+    const SampleRanges& samples,
+    const uint32_t* sample_mapping);
 
 template void
 KmeansClustering::FetchDataFiles<float>(uint8_t* buf,
@@ -605,27 +706,6 @@ KmeansClustering::FetchDataFiles<float>(uint8_t* buf,
                                         const std::vector<std::string>& files,
                                         const int64_t dim,
                                         int64_t& offset);
-
-template void
-KmeansClustering::FetchSegmentViaManifest<float>(
-    uint8_t* buf,
-    const int64_t expected_train_size,
-    const int64_t expected_remote_file_size,
-    const std::string& manifest_path,
-    const Config& base_config,
-    int64_t& offset);
-
-template void
-KmeansClustering::SampleTrainData<float>(
-    const std::vector<int64_t>& segment_ids,
-    const std::map<int64_t, std::vector<std::string>>& segment_file_paths,
-    const std::map<int64_t, int64_t>& segment_num_rows,
-    const std::map<int64_t, std::string>& manifest_paths,
-    const Config& base_config,
-    const int64_t expected_train_size,
-    const int64_t dim,
-    const bool random_sample,
-    uint8_t* buf);
 
 template void
 KmeansClustering::Run<float>(

@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMultiSegmentWriterSuite(t *testing.T) {
@@ -474,8 +475,9 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 	)
 	s.Require().NoError(err)
 
-	// Track segments as they are created
-	initialSegments := len(writer.GetCompactionSegments())
+	// Track segment ID changes as rotation triggers
+	var firstSegmentID typeutil.UniqueID
+	rotated := false
 
 	// Write data until we trigger rotation
 	for i := 0; i < 1000; i++ {
@@ -483,15 +485,16 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 		err := writer.WriteValue(value)
 		s.NoError(err)
 
-		// Check if rotation happened
-		if len(writer.GetCompactionSegments()) > initialSegments {
-			// First rotation detected
+		if firstSegmentID == 0 {
+			firstSegmentID = writer.currentSegmentID
+		} else if writer.currentSegmentID != firstSegmentID {
+			rotated = true
 			break
 		}
 	}
 
-	// Verify at least one segment was created during rotation
-	s.Greater(len(writer.GetCompactionSegments()), initialSegments)
+	// Verify rotation switched to a new segment
+	s.True(rotated)
 
 	// Continue writing to trigger more rotations
 	for i := 500; i < 1000; i++ {
@@ -595,6 +598,9 @@ func (s *MultiSegmentWriterSuite) TestLogIDExhaustionDuringRotationReturnsError(
 	var err error
 	s.NotPanics(func() {
 		err = writer.rotateWriterOrGrowCurrent()
+		if err == nil {
+			err = writer.Close()
+		}
 	})
 	s.True(allocator.IsIDExhausted(err))
 	s.Nil(writer.writer)
