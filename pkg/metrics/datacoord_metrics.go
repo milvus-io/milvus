@@ -425,6 +425,23 @@ var (
 			Help:      "number of tasks in global scheduler",
 		}, []string{TaskTypeLabel, TaskStateLabel})
 
+	DataCoordSnapshotCount = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_count",
+			Help:      "number of snapshots visible to ListSnapshots",
+		}, []string{collectionIDLabelName})
+
+	DataCoordSnapshotCreateDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_create_duration_seconds",
+			Help:      "duration of DataCoord CreateSnapshot requests for valid collections, in seconds",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 22),
+		}, []string{collectionIDLabelName, statusLabelName})
+
 	// DataCoordSnapshotActivePins records the number of active (un-expired) pins
 	// held on source snapshots — primarily by restore jobs. Lets operators see
 	// which snapshots are currently protected from drop, flag drift vs. active
@@ -499,6 +516,8 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(IndexStatsTaskNum)
 	registry.MustRegister(TaskVersion)
 	registry.MustRegister(TaskNumInGlobalScheduler)
+	registry.MustRegister(DataCoordSnapshotCount)
+	registry.MustRegister(DataCoordSnapshotCreateDuration)
 	registry.MustRegister(DataCoordSnapshotActivePins)
 	registry.MustRegister(DataCoordSnapshotExportActiveJobs)
 	registry.MustRegister(DataCoordSnapshotExportTerminalJobs)
@@ -529,6 +548,9 @@ func CleanupDataCoordWithCollectionID(collectionID int64) {
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 	DataCoordL0DeleteEntriesNum.DeletePartialMatch(prometheus.Labels{
+		collectionIDLabelName: fmt.Sprint(collectionID),
+	})
+	DataCoordSnapshotCreateDuration.DeletePartialMatch(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 }

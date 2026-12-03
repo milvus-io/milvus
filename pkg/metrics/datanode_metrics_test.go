@@ -19,6 +19,7 @@ package metrics
 import (
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -36,14 +37,14 @@ func TestDataNodeCompactionStageLatency(t *testing.T) {
 
 func TestCleanupDataNodeCompactionMetrics(t *testing.T) {
 	// Set up metrics for node 1
-	DataNodeCompactionLatency.WithLabelValues("1", "SortCompaction").Observe(100)
-	DataNodeCompactionLatencyInQueue.WithLabelValues("1").Observe(50)
+	DataNodeCompactionLatency.WithLabelValues("1", "SortCompaction", SuccessLabel).Observe(100)
+	DataNodeCompactionLatencyInQueue.WithLabelValues("1", "SortCompaction", "started").Observe(50)
 	DataNodeCompactionStageLatency.WithLabelValues("1", "SortCompaction", "init_writer").Observe(10)
 	DataNodeCompactionStageLatency.WithLabelValues("1", "SortCompaction", "flush").Observe(20)
 
 	// Set up metrics for node 2 (should not be cleaned up)
-	DataNodeCompactionLatency.WithLabelValues("2", "SortCompaction").Observe(200)
-	DataNodeCompactionLatencyInQueue.WithLabelValues("2").Observe(100)
+	DataNodeCompactionLatency.WithLabelValues("2", "SortCompaction", SuccessLabel).Observe(200)
+	DataNodeCompactionLatencyInQueue.WithLabelValues("2", "SortCompaction", "started").Observe(100)
 	DataNodeCompactionStageLatency.WithLabelValues("2", "SortCompaction", "init_writer").Observe(30)
 
 	// Cleanup metrics for node 1 - should not panic
@@ -60,4 +61,23 @@ func TestCleanupDataNodeCompactionMetrics(t *testing.T) {
 	DataNodeCompactionLatency.Reset()
 	DataNodeCompactionLatencyInQueue.Reset()
 	DataNodeCompactionStageLatency.Reset()
+}
+
+func TestCleanupDataNodeWriteMetrics(t *testing.T) {
+	DataNodeWriteDataCount.Reset()
+	t.Cleanup(DataNodeWriteDataCount.Reset)
+	for _, source := range []string{StreamingDataSourceLabel, CompactionDataSourceLabel} {
+		for _, kind := range []string{InsertLabel, DeleteLabel} {
+			DataNodeWriteDataCount.WithLabelValues("1", source, kind, "10").Add(3)
+		}
+	}
+	otherNode := DataNodeWriteDataCount.WithLabelValues("2", StreamingDataSourceLabel, InsertLabel, "10")
+	otherCollection := DataNodeWriteDataCount.WithLabelValues("1", StreamingDataSourceLabel, InsertLabel, "11")
+	otherNode.Add(4)
+	otherCollection.Add(5)
+	CleanupDataNodeWriteMetrics(1, 10)
+	CleanupDataNodeWriteMetrics(1, 10)
+	assert.Equal(t, 2, testutil.CollectAndCount(DataNodeWriteDataCount))
+	assert.Equal(t, 4.0, testutil.ToFloat64(otherNode))
+	assert.Equal(t, 5.0, testutil.ToFloat64(otherCollection))
 }

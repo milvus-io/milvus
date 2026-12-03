@@ -41,7 +41,6 @@
 #include "index/IndexInfo.h"
 #include "index/InvertedIndexTantivy.h"
 #include "index/TextMatchIndex.h"
-#include "index/JsonFlatIndex.h"
 #include "index/JsonHybridScalarIndex.h"
 #include "index/JsonScalarIndexWrapper.h"
 #include "index/FMIndex.h"
@@ -72,6 +71,16 @@
 namespace milvus::index {
 
 namespace {
+
+void
+RejectJsonDocumentIndex(DataType field_type,
+                        const std::map<std::string, std::string>& params) {
+    const auto cast = params.find(JSON_CAST_TYPE);
+    if (field_type == DataType::JSON && cast != params.end() &&
+        cast->second == "JSON") {
+        ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
+    }
+}
 
 uint64_t
 ScalarIndexStreamMemoryOverhead(
@@ -468,7 +477,8 @@ IndexFactory::IndexLoadResource(
     const std::map<std::string, std::string>& index_params,
     bool mmap_enable,
     int64_t num_rows,
-    int64_t dim) {
+    int64_t dim,
+    std::optional<bool> encrypted) {
     if (milvus::IsVectorDataType(field_type)) {
         return VecIndexLoadResource(field_type,
                                     element_type,
@@ -484,7 +494,8 @@ IndexFactory::IndexLoadResource(
                                        index_size_in_bytes,
                                        index_params,
                                        mmap_enable,
-                                       num_rows);
+                                       num_rows,
+                                       encrypted);
     }
 }
 
@@ -749,14 +760,16 @@ IndexFactory::ScalarIndexLoadResource(
     uint64_t index_size_in_bytes,
     const std::map<std::string, std::string>& index_params,
     bool mmap_enable,
-    int64_t num_rows) {
+    int64_t num_rows,
+    std::optional<bool> encrypted) {
     return ScalarIndexLoadResourceImpl(field_type,
                                        index_version,
                                        index_size_in_bytes,
                                        index_params,
                                        mmap_enable,
                                        num_rows,
-                                       std::nullopt);
+                                       std::nullopt,
+                                       encrypted);
 }
 
 LoadResourceRequest
@@ -767,7 +780,9 @@ IndexFactory::ScalarIndexLoadResourceImpl(
     const std::map<std::string, std::string>& index_params,
     bool mmap_enable,
     int64_t num_rows,
-    const std::optional<storage::EntryStreamLoadInfo>& stream_load_info) {
+    const std::optional<storage::EntryStreamLoadInfo>& stream_load_info,
+    std::optional<bool> encrypted) {
+    RejectJsonDocumentIndex(field_type, index_params);
     auto config = milvus::index::ParseConfigFromIndexParams(index_params);
 
     auto index_type_it = index_params.find("index_type");
@@ -780,13 +795,15 @@ IndexFactory::ScalarIndexLoadResourceImpl(
             config, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     // File-aware callers use the persisted __edek__ marker. Keep plugin state
-    // only as a compatibility fallback for callers without file context.
+    // only as a compatibility fallback when persisted encryption is unknown.
     auto encrypted_stream =
         scalar_version >= 3 &&
         (stream_load_info.has_value()
              ? stream_load_info->encrypted
-             : milvus::storage::PluginLoader::GetInstance().getCipherPlugin() !=
-                   nullptr);
+             : (encrypted.has_value()
+                    ? *encrypted
+                    : milvus::storage::PluginLoader::GetInstance()
+                              .getCipherPlugin() != nullptr));
     auto file_stream = index_type != milvus::index::BITMAP_INDEX_TYPE &&
                        index_type != milvus::index::HYBRID_INDEX_TYPE;
     auto stream_memory_overhead =
@@ -955,6 +972,7 @@ IndexFactory::ScalarIndexLoadResource(
     const storage::FileManagerContext& file_manager_context,
     std::optional<storage::EntryStreamLoadInfo>* stream_load_info,
     bool* use_shared_memory_overhead_group) {
+    RejectJsonDocumentIndex(field_type, index_params);
     auto index_type_it = index_params.find("index_type");
     AssertInfo(index_type_it != index_params.end(), "index type is empty");
     std::optional<storage::EntryStreamLoadInfo> inspected_stream_load_info;
@@ -1168,6 +1186,10 @@ IndexFactory::CreateJsonIndex(
     const auto& nested_path = create_index_info.json_path;
     const auto& json_cast_function = create_index_info.json_cast_function;
 
+    if (cast_dtype.data_type() == JsonCastType::DataType::JSON) {
+        ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
+    }
+
     // Sort index
     if (index_type == ASCENDING_SORT) {
         switch (cast_dtype.element_type()) {
@@ -1246,11 +1268,6 @@ IndexFactory::CreateJsonIndex(
                                    InvertedIndexTantivy<std::string>>(
                 create_index_info, file_manager_context, tantivy_ver);
         }
-        case JsonCastType::DataType::JSON:
-            return std::make_unique<JsonFlatIndex>(
-                file_manager_context,
-                nested_path,
-                create_index_info.tantivy_index_version);
         default:
             ThrowInfo(DataTypeInvalid, "Invalid data type:{}", cast_dtype);
     }

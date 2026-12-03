@@ -2685,6 +2685,10 @@ func GetVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldS
 	return ret
 }
 
+func HasVectorField(schema *schemapb.CollectionSchema) bool {
+	return len(GetVectorFieldSchemas(schema)) > 0
+}
+
 func GetDenseVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSchema {
 	ret := make([]*schemapb.FieldSchema, 0)
 	for _, fieldSchema := range schema.GetFields() {

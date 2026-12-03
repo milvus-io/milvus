@@ -466,8 +466,8 @@ func validateElementNullable(field *schemapb.FieldSchema, inStruct bool) error {
 	if field.GetDataType() != schemapb.DataType_Array && field.GetDataType() != schemapb.DataType_ArrayOfVector {
 		return merr.WrapErrParameterInvalidMsg("element_nullable is only valid for Array and ArrayOfVector fields, field name = %s", field.GetName())
 	}
-	if !inStruct {
-		return merr.WrapErrParameterInvalidMsg("element_nullable is only supported for Array and ArrayOfVector sub-fields of a struct array field, field name = %s", field.GetName())
+	if !inStruct && field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		return merr.WrapErrParameterInvalidMsg("ArrayOfVector is only supported in a struct array field, field name = %s", field.GetName())
 	}
 	return nil
 }
@@ -899,7 +899,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 	for _, field := range schema.Fields {
 		shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 		if err != nil {
-			return err
+			return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 		}
 		// shoud load field, skip other check
 		if shouldLoad {
@@ -926,7 +926,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		for _, field := range structArrayField.Fields {
 			shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 			if err != nil {
-				return err
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 			}
 			if shouldLoad {
 				if typeutil.IsVectorType(field.ElementType) {
@@ -937,7 +937,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		}
 	}
 
-	if vectorCnt == 0 {
+	if vectorCnt == 0 && typeutil.HasVectorField(schema) {
 		return merr.WrapErrParameterInvalidMsg("cannot config all vector field(s) skip loading")
 	}
 

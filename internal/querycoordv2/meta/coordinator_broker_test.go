@@ -339,6 +339,15 @@ func (s *CoordinatorBrokerDataCoordSuite) TestListIndexes() {
 		s.ElementsMatch(indexIDs, lo.Map(infos, func(info *indexpb.IndexInfo, _ int) int64 { return info.GetIndexID() }))
 	})
 
+	s.Run("definition_version", func() {
+		s.mixcoord.EXPECT().ListIndexes(mock.Anything, &indexpb.ListIndexesRequest{CollectionID: collectionID, WithDefinitionVersion: true}).
+			Return(&indexpb.ListIndexesResponse{Status: merr.Success(), DefinitionVersion: 42}, nil).Once()
+		infos, version, err := s.broker.ListIndexesWithVersion(ctx, collectionID)
+		s.NoError(err)
+		s.Empty(infos)
+		s.EqualValues(42, version)
+	})
+
 	s.Run("datacoord_return_error", func() {
 		s.mixcoord.EXPECT().ListIndexes(mock.Anything, mock.Anything).
 			Return(nil, errors.New("mocked")).Once()

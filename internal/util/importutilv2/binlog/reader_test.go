@@ -445,7 +445,7 @@ func TestSnapshotBitmapPreparationFailures(t *testing.T) {
 			defer open.UnPatch()
 			load := mockey.Mock(loadSnapshotL0Deletes).To(func(ctx context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema,
 				_ *indexpb.StorageConfig, _ *internalpb.SnapshotImportL0Source, _, _ uint64, _ int64,
-				consume func(map[any]uint64) error, _ func(string) error,
+				consume func(map[any]uint64) error, _ func(string) error, _ ...storage.RwOption,
 			) (*DeleteMerger, error) {
 				if mode == "shared" {
 					return nil, merr.ErrIoKeyNotFound
@@ -1453,7 +1453,7 @@ func (suite *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.Data
 	cm, originalInsertData := suite.createMockChunk(schema, insertBinlogs, true)
 	cm.EXPECT().Size(mock.Anything, mock.Anything).Return(128, nil)
 
-	reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.NoError(err)
 	insertData, err := reader.Read()
 	suite.NoError(err)
@@ -1665,18 +1665,18 @@ func (suite *ReaderSuite) TestVerify() {
 
 	checkFunc := func() {
 		cm, _ := suite.createMockChunk(schema, insertBinlogs, false)
-		reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+		reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 		suite.Error(err)
 		suite.Nil(reader)
 	}
 
 	// no insert binlogs to import
-	reader, err := NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err := NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.Error(err)
 	suite.Nil(reader)
 
 	// too many input paths
-	reader, err = NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix, "dummy"}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err = NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix, "dummy"}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.Error(err)
 	suite.Nil(reader)
 
@@ -1829,7 +1829,7 @@ func (suite *ReaderSuite) TestZeroDeltaRead() {
 
 	checkFunc := func(targetSchema *schemapb.CollectionSchema, expectReadBinlogs map[int64][]string) {
 		cm := mockChunkFunc(sourceSchema, expectReadBinlogs)
-		reader, err := NewReader(context.Background(), cm, targetSchema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+		reader, err := NewReader(context.Background(), cm, targetSchema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 		suite.NoError(err)
 		suite.NotNil(reader)
 
@@ -1940,6 +1940,41 @@ func TestSelectImportFields_BackupCompatibility(t *testing.T) {
 				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b"},
 			}}}
 		}, want: []int64{0, 1, 100, 101, 201, 202}},
+		// A sub-field added after the segment was written is element-nullable
+		// and has no binlog; the struct is still read and the reader fills it.
+		{name: "added_sub_field_missing", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"},
+				{FieldID: 202, Name: "b", DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+				{FieldID: 203, Name: "c", DataType: schemapb.DataType_Array, ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		{name: "added_sub_field_missing_nullable_struct", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		// The stored column of a dropped sub-field is not in the target schema.
+		{name: "dropped_sub_field_ignored", present: []int64{100, 101, 201, 299}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		{name: "required_sub_field_missing_beside_added", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true}, {FieldID: 203, Name: "c"},
+			}}}
+		}, errText: "no binlog for struct field:c"},
+		{name: "nullable_struct_all_element_nullable_absent", present: []int64{100, 101}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a", ElementNullable: true}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101}},
+		{name: "non_nullable_struct_absent", present: []int64{100, 101}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a", ElementNullable: true}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, errText: "no binlog for struct field:a"},
 		{name: "partial_struct_rejected", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
 			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
 				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b"},
@@ -2147,7 +2182,7 @@ func TestStorageV3Reader_DeserializeFailureClosesReader(t *testing.T) {
 	defer owner.Close()
 	target := typeutil.Clone(source)
 	typeutil.GetField(target, 101).DataType = schemapb.DataType_Int64
-	r := newReader(context.Background(), nil, target, nil, storage.StorageV3, 1024, "")
+	r := newReader(context.Background(), nil, target, nil, storage.StorageV3, 1024)
 	r.dr = storage.NewDeserializeReader(owner, func(record storage.Record, values []*storage.Value) error {
 		return storage.ValueDeserializerWithSchema(record, values, target, true)
 	})
@@ -2297,8 +2332,6 @@ func TestStorageV3Reader_CMEKWithoutTextUsesPackedReaderContext(t *testing.T) {
 	// source/target key lookup belongs to a per-segment reader anymore.
 	parsePatch := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(0), merr.ErrServiceInternal).Build()
 	defer parsePatch.UnPatch()
-	contextPatch := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(nil, merr.ErrServiceInternal).Build()
-	defer contextPatch.UnPatch()
 	encryptionPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
 	defer encryptionPatch.UnPatch()
 	fieldIDsPatch := mockey.Mock(packed.GetManifestFieldIDs).
@@ -2364,7 +2397,6 @@ func TestStorageV3Reader_CMEKWithoutTextUsesPackedReaderContext(t *testing.T) {
 		})
 	}
 	require.Zero(t, parsePatch.Times())
-	require.Zero(t, contextPatch.Times())
 }
 
 func TestStorageV3Reader_CMEKWithTextIsUnsupported(t *testing.T) {
@@ -2805,7 +2837,7 @@ func TestStorageV3Reader_ReadFailurePaths(t *testing.T) {
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			}}
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV3, 1, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV3, 1)
 			r.snapshotSource = &internalpb.SnapshotImportSource{Version: 1, SourceCommitTimestamp: 200}
 			owner := &timestampValueReader{}
 			r.dr = owner
@@ -2893,7 +2925,7 @@ func TestStorageV3Reader_DeleteFilterRequiresPrimaryKey(t *testing.T) {
 func TestBinlogReader_InitDependencyErrors(t *testing.T) {
 	paramtable.Init()
 	type chunkManager struct{ storage.ChunkManager }
-	for _, name := range []string{"list_insert", "ez_id", "plugin_context", "open_reader", "walk_delta", "read_delta", "delete_filter", "no_delta"} {
+	for _, name := range []string{"list_insert", "open_reader", "walk_delta", "read_delta", "delete_filter", "no_delta"} {
 		t.Run(name, func(t *testing.T) {
 			cause := errors.New("injected dependency failure")
 			r := &reader{
@@ -2911,20 +2943,6 @@ func TestBinlogReader_InitDependencyErrors(t *testing.T) {
 			listPatch := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {"row_id"}, 1: {"timestamp"}, 100: {"pk"}}, listErr).Build()
 			defer listPatch.UnPatch()
 
-			if name == "ez_id" || name == "plugin_context" || name == "no_delta" {
-				r.importEz = "source-key"
-				var ezErr, pluginErr error
-				if name == "ez_id" {
-					ezErr = cause
-				}
-				if name == "plugin_context" {
-					pluginErr = cause
-				}
-				ezPatch := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(10), ezErr).Build()
-				defer ezPatch.UnPatch()
-				pluginPatch := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(&indexcgopb.StoragePluginContext{}, pluginErr).Build()
-				defer pluginPatch.UnPatch()
-			}
 			if name == "open_reader" {
 				openPatch := mockey.Mock(storage.NewBinlogRecordReader).Return(nil, cause).Build()
 				defer openPatch.UnPatch()
@@ -3192,7 +3210,7 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			segment := valid()
 			budget := int64(1 << 20)
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024)
 			switch mode {
 			case "empty":
 				segment.Binlogs = nil
@@ -3239,7 +3257,7 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 			}
 		})
 	}
-	r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024, "")
+	r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024)
 	input, err := r.prepareStorageV2Snapshot(valid(), 1<<20)
 	require.NoError(t, err)
 	_, err = r.prepareStorageV2Snapshot(valid(), input.bytes)
@@ -3448,7 +3466,7 @@ func TestSnapshotV2ReaderFailureBoundaries(t *testing.T) {
 					&schemapb.FieldSchema{FieldID: 102, Name: "default", DataType: schemapb.DataType_Int64, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 42}}},
 					&schemapb.FieldSchema{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true})
 				before := proto.Clone(schema)
-				r := newReader(context.Background(), nil, schema, cfg, storage.StorageV2, 1024, "")
+				r := newReader(context.Background(), nil, schema, cfg, storage.StorageV2, 1024)
 				input, err := r.prepareStorageV2Snapshot(segment, budget)
 				require.NoError(t, err)
 				require.Len(t, input.schema.Fields, 3)
@@ -3567,7 +3585,7 @@ func TestBinlogReaderReadFilterResults(t *testing.T) {
 			defer owner.Close()
 			// A small buffer exercises repeated Read calls, including filtered
 			// prefixes/tails. Do not prescribe batch sizes or empty batches.
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV1, 1, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV1, 1)
 			r.dr = storage.NewDeserializeReader(owner, func(rec storage.Record, dst []*storage.Value) error {
 				return storage.ValueDeserializerWithSchema(rec, dst, schema, true)
 			})
