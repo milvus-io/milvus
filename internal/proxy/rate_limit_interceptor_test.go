@@ -512,7 +512,46 @@ func TestGetRequestInfo_ImportQuota(t *testing.T) {
 	}
 }
 
+func TestRateLimitInterceptor_UpdateQuota(t *testing.T) {
+	gate := &Params.ProxyCfg.PKUpdateEnabled
+	previous := gate.SwapTempValue("true")
+	defer gate.SwapTempValue(previous)
+
+	ctx := t.Context()
+	cache := NewMockCache(t)
+	cache.EXPECT().GetDatabaseInfo(ctx, "db").Return(&databaseInfo{DBID: 1}, nil)
+	cache.EXPECT().GetCollectionID(ctx, "db", "users").Return(int64(2), nil)
+	cache.EXPECT().GetPartitionInfo(ctx, "db", "users", "p1").Return(&partitionInfo{PartitionID: 3}, nil)
+
+	for _, tc := range []struct {
+		partition string
+		want      []int64
+	}{
+		{"", []int64{}},
+		{"p1", []int64{3}},
+	} {
+		req := &milvuspb.UpdateRequest{DbName: "db", CollectionName: "users", PartitionName: tc.partition}
+		dbID, scope, rt, tokens, err := GetRequestInfo(ctx, cache, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, dbID)
+		require.Equal(t, map[int64][]int64{2: tc.want}, scope)
+		require.Equal(t, internalpb.RateType_DMLInsert, rt)
+		require.Equal(t, proto.Size(req), tokens)
+
+		interceptor := RateLimitInterceptorWithMetaCache(func() Cache { return cache }, &limiterMock{limit: true, rate: 1})
+		resp, err := interceptor(ctx, req, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+			t.Fatal("rate-limited Update reached the handler")
+			return nil, nil
+		})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.(*milvuspb.MutationResult).GetStatus()), merr.ErrServiceRateLimit)
+	}
+}
+
 func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
+	gate := &Params.ProxyCfg.PKUpdateEnabled
+	previous := gate.SwapTempValue("false")
+	defer gate.SwapTempValue(previous)
 	quotaConfig := &Params.QuotaConfig.QuotaAndLimitsEnabled
 	originalValue := quotaConfig.GetValue()
 	require.NoError(t, Params.Save(quotaConfig.Key, "true"))
@@ -538,6 +577,8 @@ func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 		name    string
 		request proto.Message
 	}{
+		{"disabled update", &milvuspb.UpdateRequest{DbName: "db1", CollectionName: "source"}},
+		{"disabled partition update", &milvuspb.UpdateRequest{DbName: "db1", CollectionName: "source", PartitionName: "p1"}},
 		{"create", &milvuspb.CreateSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"drop", &milvuspb.DropSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"pin", &milvuspb.PinSnapshotDataRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
