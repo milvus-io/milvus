@@ -33,9 +33,6 @@ CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
 void
-SegcoreSetStorageV3Enabled(const bool);
-
-void
 SegcoreSetEnableGeometryCache(const bool);
 
 void

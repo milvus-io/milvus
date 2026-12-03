@@ -48,7 +48,6 @@ class ScopedSegcoreConfigRestore {
               config.get_enable_interim_segment_index()),
           interim_index_target_version_(
               config.get_interim_index_target_version()),
-          storage_v3_enabled_(config.get_storage_v3_enabled()),
           sub_dim_(config.get_sub_dim()),
           refine_ratio_(config.get_refine_ratio()),
           dense_vector_interim_index_type_(
@@ -70,7 +69,6 @@ class ScopedSegcoreConfigRestore {
         config_.set_interim_index_target_version(interim_index_target_version_);
         config_.set_sparse_interim_index_algos(sparse_ip_index_algo_,
                                                sparse_bm25_index_algo_);
-        config_.set_storage_v3_enabled(storage_v3_enabled_);
         config_.set_sub_dim(sub_dim_);
         config_.set_refine_ratio(refine_ratio_);
         config_.set_dense_vector_intermin_index_type(
@@ -92,7 +90,6 @@ class ScopedSegcoreConfigRestore {
     int64_t nprobe_;
     bool enable_interim_segment_index_;
     int32_t interim_index_target_version_;
-    bool storage_v3_enabled_;
     int64_t sub_dim_;
     float refine_ratio_;
     std::string dense_vector_interim_index_type_;

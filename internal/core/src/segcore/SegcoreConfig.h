@@ -89,16 +89,6 @@ class SegcoreConfig {
     }
 
     void
-    set_storage_v3_enabled(bool storage_v3_enabled) {
-        this->storage_v3_enabled_ = storage_v3_enabled;
-    }
-
-    bool
-    get_storage_v3_enabled() const {
-        return storage_v3_enabled_;
-    }
-
-    void
     set_sub_dim(int64_t sub_dim) {
         sub_dim_ = sub_dim;
     }
@@ -327,7 +317,6 @@ class SegcoreConfig {
             knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
             knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
     };
-    inline static bool storage_v3_enabled_ = false;
     inline static const std::unordered_set<std::string>
         valid_sparse_index_algos_ = {"TAAT_NAIVE",
                                      "DAAT_WAND",

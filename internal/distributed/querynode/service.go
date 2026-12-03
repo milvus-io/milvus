@@ -143,7 +143,7 @@ func (s *Server) init() error {
 	}
 	s.serverID.Store(s.querynode.GetNodeID())
 
-	// QueryView metadata loading still needs MixCoord independently of growing flush.
+	// Initialize MixCoord for QueryView metadata loading.
 	s.initMixCoord()
 
 	return nil

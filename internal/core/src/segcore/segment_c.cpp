@@ -272,17 +272,6 @@ ParseReopenSchema(const void* schema_blob,
     return schema;
 }
 
-milvus::SchemaPtr
-ParseFlushSchema(const void* schema_blob, const int64_t schema_length) {
-    AssertInfo(schema_blob != nullptr, "flush schema is null");
-    AssertInfo(schema_length > 0, "flush schema length must be positive");
-
-    milvus::proto::schema::CollectionSchema collection_schema;
-    auto suc = collection_schema.ParseFromArray(schema_blob, schema_length);
-    AssertInfo(suc, "parse flush schema proto failed");
-    return milvus::Schema::ParseFrom(collection_schema);
-}
-
 CFuture*
 AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
                                        CSegmentInterface c_segment,

@@ -216,16 +216,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return std::atomic_load_explicit(&schema_, std::memory_order_acquire);
     }
 
-    FieldId
-    get_primary_key_field_id() const {
-        return primary_key_field_id_;
-    }
-
-    DataType
-    get_primary_key_data_type() const {
-        return primary_key_data_type_;
-    }
-
     // count of chunk that has raw data
     int64_t
     num_chunk_data(FieldId field_id, OpContext* = nullptr) const final {
@@ -418,12 +408,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
                                ->Register()),
           segcore_config_(segcore_config),
           schema_(std::move(schema)),
-          primary_key_field_id_(schema_->get_primary_field_id().value_or(
-              FieldId(INVALID_FIELD_ID))),
-          primary_key_data_type_(
-              primary_key_field_id_.get() == INVALID_FIELD_ID
-                  ? DataType::NONE
-                  : schema_->operator[](primary_key_field_id_).get_data_type()),
           index_meta_(indexMeta),
           insert_record_(
               *schema_, segcore_config.get_chunk_rows(), mmap_descriptor_),
@@ -658,17 +642,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     /**
-     * @brief Check if a TEXT field has spillover enabled
-     */
-    bool
-    HasTextLobSpillover(FieldId field_id) const {
-        std::shared_lock lock(text_lob_mutex_);
-        return text_lob_spillovers_.find(field_id) !=
-               text_lob_spillovers_.end();
-    }
-
-    /**
-     * @brief Get TextLobSpillover for a TEXT field (for query/flush paths)
+     * @brief Get TextLobSpillover for a TEXT field
      * @return Pointer to TextLobSpillover, or nullptr if not found
      */
     TextLobSpillover*
@@ -953,8 +927,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
     storage::MmapChunkDescriptorPtr mmap_descriptor_ = nullptr;
     SegcoreConfig segcore_config_;
     SchemaPtr schema_;
-    FieldId primary_key_field_id_{INVALID_FIELD_ID};
-    DataType primary_key_data_type_{DataType::NONE};
     IndexMetaPtr index_meta_;
 
     // inserted fields data and row_ids, timestamps
