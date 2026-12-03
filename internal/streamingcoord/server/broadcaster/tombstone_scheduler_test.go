@@ -48,7 +48,9 @@ func setupTombstoneGC(t *testing.T) (metastore.StreamingCoordCataLog, metastore.
 
 func saveGCCheckpoint(t *testing.T, catalog metastore.StreamingNodeCataLog, channel string, tick uint64, term int64) {
 	t.Helper()
-	require.NoError(t, catalog.SaveRecoverySnapshot(t.Context(), channel, &metastore.WALRecoverySnapshot{
+	writer, err := catalog.ClaimRecoveryWriter(t.Context(), channel, term)
+	require.NoError(t, err)
+	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), channel, &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: tick, Term: term},
 	}))
 }
