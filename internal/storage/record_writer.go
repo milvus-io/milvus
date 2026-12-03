@@ -667,6 +667,19 @@ func (pw *packedTextBatchWriter) Close() (packed.WriterOutput, error) {
 	return out, nil
 }
 
+// Abort releases the underlying FFI writer without producing column groups for
+// CommitManifestUpdates.
+func (pw *packedTextBatchWriter) Abort() {
+	if pw.writer == nil {
+		return
+	}
+	if out, err := pw.writer.Close(); err == nil && out != nil {
+		out.Destroy()
+	}
+	pw.writer = nil
+	pw.fieldLogicalSizes = nil
+}
+
 // NewPackedTextBatchWriter creates a new writer that uses FFISegmentWriter with TEXT column support.
 // this writer is used during compaction when TEXT columns need REWRITE_ALL strategy.
 // textColumnConfigs: TEXT column configurations for REWRITE_ALL fields (nil if no TEXT fields need rewriting)

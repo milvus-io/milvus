@@ -27,8 +27,9 @@ const ImportFragmentFormatParquet = "parquet"
 // DataNode validates the wire FragmentRef and then passes only the fields the
 // packed reader needs.
 type ImportFragmentReaderSpec struct {
-	Path string
-	Rows int64
+	Path         string
+	Rows         int64
+	LogicalBytes int64
 }
 
 // importFragmentRecordReader adds the Import contract that the packed FFI
@@ -99,6 +100,15 @@ func NewInsertDataRecordReader(data *InsertData, schema *schemapb.CollectionSche
 	if data.GetRowNum() == 0 {
 		return &IterativeRecordReader{iterate: func() (RecordReader, error) { return nil, io.EOF }}, nil
 	}
+	rec, err := NewInsertDataRecord(data, schema)
+	if err != nil {
+		return nil, err
+	}
+	return &singleRecordReader{record: rec}, nil
+}
+
+// NewInsertDataRecord encodes the supplied column buffers into one caller-owned Arrow record.
+func NewInsertDataRecord(data *InsertData, schema *schemapb.CollectionSchema) (Record, error) {
 	arrowSchema, err := ConvertToArrowSchema(schema, false)
 	if err != nil {
 		return nil, err
@@ -113,7 +123,7 @@ func NewInsertDataRecordReader(data *InsertData, schema *schemapb.CollectionSche
 	for i, field := range typeutil.GetAllFieldSchemas(schema) {
 		field2Col[field.GetFieldID()] = i
 	}
-	return &singleRecordReader{record: NewSimpleArrowRecord(record, field2Col)}, nil
+	return NewSimpleArrowRecord(record, field2Col), nil
 }
 
 type singleRecordReader struct {
@@ -134,6 +144,45 @@ func (r *singleRecordReader) Close() error {
 		r.record.Release()
 		r.record = nil
 	}
+	return nil
+}
+
+type simpleRecordsReader struct {
+	records []Record
+	pos     int
+}
+
+// NewSimpleRecordsReader yields records sequentially until EOF, releasing each
+// previously yielded record on the next Next() call (matching RecordReader's
+// invalidation contract) and any remaining records on Close().
+func NewSimpleRecordsReader(records []Record) RecordReader {
+	return &simpleRecordsReader{records: append([]Record(nil), records...)}
+}
+
+func (r *simpleRecordsReader) releaseAt(idx int) {
+	if idx >= 0 && idx < len(r.records) && r.records[idx] != nil {
+		r.records[idx].Release()
+		r.records[idx] = nil
+	}
+}
+
+func (r *simpleRecordsReader) Next() (Record, error) {
+	if r.pos > 0 {
+		r.releaseAt(r.pos - 1)
+	}
+	if r.pos >= len(r.records) {
+		return nil, io.EOF
+	}
+	rec := r.records[r.pos]
+	r.pos++
+	return rec, nil
+}
+
+func (r *simpleRecordsReader) Close() error {
+	for i := max(0, r.pos-1); i < len(r.records); i++ {
+		r.releaseAt(i)
+	}
+	r.records = nil
 	return nil
 }
 
@@ -653,7 +702,7 @@ func (mr *ManifestReader) init() error {
 		mr.reader = reader
 		return nil
 	}
-	reader, err := packed.NewFFIPackedReader(mr.manifest, mr.arrowSchema, mr.neededColumns,
+	reader, err := packed.NewFFIPackedReaderWithExtfs(mr.manifest, mr.arrowSchema, mr.neededColumns,
 		mr.bufferSize,
 		mr.storageConfig,
 		mr.storagePluginContext,

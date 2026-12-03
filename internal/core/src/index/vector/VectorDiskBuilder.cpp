@@ -469,9 +469,13 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                 input_paths.push_back(*input.scalar_info_path);
             }
             file_manager_->SetInputFiles(std::move(input_paths));
-            auto dataset = input.tensor ? knowhere::GenDataSet(
-                                              raw.rows, raw.dim, input.tensor)
-                                        : knowhere::DataSetPtr{};
+            auto dataset = input.dataset;
+            if (dataset) {
+                AssertInfo(dataset->GetRows() == raw.rows &&
+                               dataset->GetDim() == raw.dim &&
+                               dataset->GetTensor() != nullptr,
+                           "resident tensor disagrees with raw header");
+            }
             if (validity.present) {
                 // Pass the original row/list validity to Knowhere, which builds
                 // its own ID mapping. Keep any resident vector tensor.
@@ -483,28 +487,34 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                     validity.total_count));
             }
             if constexpr (!std::is_same_v<T, sparse_u32_f32>) {
-                if (input.tensor && !input.raw_file_complete) {
+                if (dataset && !input.raw_file_complete) {
                     // File-only engines request the payload through LoadFile.
                     // Tensor consumers leave the prepared header untouched.
                     file_manager_->SetFileLoader(
                         [path = input.raw_path,
-                         data = input.tensor,
+                         weak_dataset =
+                             std::weak_ptr<knowhere::DataSet>(dataset),
                          size = raw.rows *
                                 vector_bytes_per_element(
                                     PhysicalVectorDataType<T>(), raw.dim)](
                             const std::string& filename) mutable {
-                            if (filename != path || data == nullptr) {
+                            if (filename != path || size == 0) {
                                 return;
                             }
+                            auto live = weak_dataset.lock();
+                            const auto* data =
+                                live ? live->GetTensor() : nullptr;
+                            AssertInfo(data != nullptr,
+                                       "raw file requested after tensor transfer");
                             storage::WriteRawData(path, data, size);
-                            data = nullptr;
+                            size = 0;
                         });
                 }
             }
             auto input_guard = folly::makeGuard(
                 [manager = file_manager_] { manager->SetFileLoader({}); });
             const auto status = engine_->native_index.Build(
-                dataset, config, true, {}, input.op_context);
+                std::move(dataset), config, true, {}, input.op_context);
             file_manager_->RethrowFirstFailure();
             if (status != knowhere::Status::success) {
                 ThrowInfo(KnowhereBuildStatusToErrorCode(status),

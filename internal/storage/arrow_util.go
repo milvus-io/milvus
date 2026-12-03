@@ -423,7 +423,8 @@ type RecordBuilder struct {
 	defaults    []appendValueDefault
 	allocator   *recordBuilderAllocator
 	// Append reuses this slice and clears its borrowed columns before returning.
-	columns []arrow.Array
+	columns      []arrow.Array
+	binaryValues [][]byte
 
 	nRows int
 	size  uint64
@@ -486,6 +487,26 @@ func (b *RecordBuilder) Append(rec Record, start, end int) error {
 	return b.appendColumns(b.columns, start, end)
 }
 
+func (b *RecordBuilder) syncTextBuilder(i int, col arrow.Array) (array.Builder, bool) {
+	builder := b.builders[i]
+	f := b.fields[i]
+	if f.GetDataType() == schemapb.DataType_Text &&
+		(col.DataType().ID() == arrow.STRING || col.DataType().ID() == arrow.BINARY) &&
+		col.DataType().ID() != builder.Type().ID() {
+		if builder.NullN() == builder.Len() {
+			nulls := builder.Len()
+			builder.Release()
+			builder = array.NewBuilder(b.allocator, col.DataType())
+			builder.AppendNulls(nulls)
+			b.builders[i] = builder
+			b.arrowFields[i].Type = col.DataType()
+			return builder, false
+		}
+		return builder, true
+	}
+	return builder, false
+}
+
 // appendColumns appends rows from source columns already resolved in builder
 // field order. MergeSort keeps these columns with each reader's current record
 // so the per-row output loop does not repeat Record.Column lookups.
@@ -494,28 +515,15 @@ func (b *RecordBuilder) appendColumns(columns []arrow.Array, start, end int) err
 		return err
 	}
 	for offset := start; offset < end; offset++ {
-		for i, builder := range b.builders {
+		for i := range b.builders {
 			f := b.fields[i]
 			col := columns[i]
 			// TEXT may be decoded UTF8 or a binary LOB reference. Preserve the
 			// reader's representation instead of treating decoded text as a ref.
-			// Reader/writer schemas must agree on one non-null representation
-			// per TEXT field throughout a compaction task. Only nulls may cross
-			// representations; appendValueAt rejects a non-null mismatch.
-			if f.GetDataType() == schemapb.DataType_Text &&
-				(col.DataType().ID() == arrow.STRING || col.DataType().ID() == arrow.BINARY) &&
-				col.DataType().ID() != builder.Type().ID() {
-				if builder.NullN() == builder.Len() {
-					// Missing TEXT fields may use a different null representation.
-					nulls := builder.Len()
-					builder.Release()
-					builder = array.NewBuilder(b.allocator, col.DataType())
-					builder.AppendNulls(nulls)
-					b.builders[i] = builder
-				} else if col.IsNull(offset) {
-					builder.AppendNull()
-					continue
-				}
+			builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
+			if mismatchNonEmpty && col.IsNull(offset) {
+				builder.AppendNull()
+				continue
 			}
 			size, err := appendValueAt(builder, col, offset, f, b.defaults[i])
 			if err != nil {
@@ -525,6 +533,120 @@ func (b *RecordBuilder) appendColumns(columns []arrow.Array, start, end int) err
 		}
 	}
 	b.nRows += (end - start)
+	return nil
+}
+
+func appendSelectedPrimitive[T any, B interface {
+	Reserve(int)
+	UnsafeAppend(T)
+}, S interface {
+	Value(int) T
+}](dst B, src S, rows []int, elemBytes uint64) uint64 {
+	dst.Reserve(len(rows))
+	for _, row := range rows {
+		dst.UnsafeAppend(src.Value(row))
+	}
+	return uint64(len(rows)) * elemBytes
+}
+
+// AppendSelected appends selected rows in column order. The caller provides
+// valid source row positions and a common physical representation for TEXT.
+func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
+	if err := b.prepareAppendDefaults(); err != nil {
+		return err
+	}
+	for i, field := range b.fields {
+		col, ok := TryRecordColumn(rec, field.GetFieldID())
+		if !ok {
+			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+		}
+		builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
+		if col.NullN() == 0 && arrow.TypeEqual(col.DataType(), builder.Type()) {
+			switch dst := builder.(type) {
+			case *array.Int8Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Int8), rows, 1)
+				continue
+			case *array.Int16Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Int16), rows, 2)
+				continue
+			case *array.Int32Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Int32), rows, 4)
+				continue
+			case *array.Int64Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Int64), rows, 8)
+				continue
+			case *array.Uint8Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Uint8), rows, 1)
+				continue
+			case *array.Uint16Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Uint16), rows, 2)
+				continue
+			case *array.Uint32Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Uint32), rows, 4)
+				continue
+			case *array.Uint64Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Uint64), rows, 8)
+				continue
+			case *array.Float32Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Float32), rows, 4)
+				continue
+			case *array.Float64Builder:
+				b.size += appendSelectedPrimitive(dst, col.(*array.Float64), rows, 8)
+				continue
+			case *array.StringBuilder:
+				src := col.(*array.String)
+				totalBytes := 0
+				for _, row := range rows {
+					totalBytes += len(src.Value(row))
+				}
+				dst.Reserve(len(rows))
+				dst.ReserveData(totalBytes)
+				for _, row := range rows {
+					dst.Append(src.Value(row))
+				}
+				b.size += uint64(totalBytes)
+				continue
+			case *array.BinaryBuilder:
+				src := col.(*array.Binary)
+				totalBytes := 0
+				for _, row := range rows {
+					totalBytes += len(src.Value(row))
+				}
+				dst.Reserve(len(rows))
+				dst.ReserveData(totalBytes)
+				for _, row := range rows {
+					dst.Append(src.Value(row))
+				}
+				b.size += uint64(totalBytes)
+				continue
+			case *array.FixedSizeBinaryBuilder:
+				src := col.(*array.FixedSizeBinary)
+				if cap(b.binaryValues) < len(rows) {
+					b.binaryValues = make([][]byte, len(rows))
+				}
+				values := b.binaryValues[:len(rows)]
+				for j, row := range rows {
+					values[j] = src.Value(row)
+				}
+				dst.AppendValues(values, nil)
+				clear(values)
+				b.size += uint64(len(rows)) * uint64(src.DataType().(*arrow.FixedSizeBinaryType).ByteWidth)
+				continue
+			}
+		}
+		for _, row := range rows {
+			if mismatchNonEmpty && col.IsNull(row) {
+				builder.AppendNull()
+				continue
+			}
+			size, err := appendValueAt(builder, col, row, field, b.defaults[i])
+			if err != nil {
+				return merr.Wrapf(err, "failed to append value for field %s at row %d", field.GetName(), row)
+			}
+			b.size += size
+		}
+	}
+	b.nRows += len(rows)
 	return nil
 }
 

@@ -21,18 +21,6 @@ package packed
 #include "storage/loon_ffi/ffi_reader_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
-
-CStatus NewPackedFFIReaderWithColumnGroups(
-    const LoonColumnGroups* column_groups,
-    struct ArrowSchema* schema,
-    char** needed_columns,
-    int64_t needed_columns_size,
-    CFFIPackedReader* c_loon_reader,
-    CStorageConfig c_storage_config,
-    CPluginContext* c_plugin_context,
-    int64_t collection_id,
-    const char* external_source,
-    const char* external_spec);
 */
 import "C"
 
@@ -103,6 +91,7 @@ func NewFFIPackedReaderWithExtfs(
 			collectionID C.int64_t,
 			cExternalSource *C.char,
 			cExternalSpec *C.char,
+			cBufferSize C.int64_t,
 		) C.CStatus {
 			return C.NewPackedFFIReaderWithManifest(
 				cLoonManifest,
@@ -115,6 +104,7 @@ func NewFFIPackedReaderWithExtfs(
 				collectionID,
 				cExternalSource,
 				cExternalSpec,
+				cBufferSize,
 			)
 		})
 }
@@ -154,6 +144,7 @@ func NewFFIPackedReaderWithFragments(
 			collectionID C.int64_t,
 			cExternalSource *C.char,
 			cExternalSpec *C.char,
+			cBufferSize C.int64_t,
 		) C.CStatus {
 			return C.NewPackedFFIReaderWithColumnGroups(
 				cColumnGroups,
@@ -166,6 +157,7 @@ func NewFFIPackedReaderWithFragments(
 				collectionID,
 				cExternalSource,
 				cExternalSpec,
+				cBufferSize,
 			)
 		})
 }
@@ -180,6 +172,7 @@ type ffiReaderOpenFunc func(
 	collectionID C.int64_t,
 	cExternalSource *C.char,
 	cExternalSpec *C.char,
+	cBufferSize C.int64_t,
 ) C.CStatus
 
 func openFFIPackedReader(
@@ -226,6 +219,7 @@ func openFFIPackedReader(
 		C.int64_t(extfs.CollectionID),
 		cExternalSource,
 		cExternalSpec,
+		C.int64_t(bufferSize),
 	)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
@@ -403,15 +397,14 @@ func (r *FFIPackedReader) ReadNext() (rec arrow.Record, err error) {
 
 // Close closes the FFI reader
 func (r *FFIPackedReader) Close() error {
+	if r.recordReader != nil {
+		if rr, ok := r.recordReader.(interface{ Release() }); ok {
+			rr.Release()
+		}
+		r.recordReader = nil
+	}
 	if r.cPackedReader == nil {
 		return nil
-	}
-
-	// no need to manual release current batch
-	// stream reader handles it
-
-	if r.recordReader != nil {
-		r.recordReader = nil
 	}
 
 	status := C.CloseFFIReader(r.cPackedReader)

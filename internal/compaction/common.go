@@ -172,18 +172,49 @@ func ComposeDeleteDataFromSegments(
 	segments []*datapb.CompactionSegmentBinlogs,
 	option ...storage.RwOption,
 ) (*storage.DeleteData, error) {
+	var files []*datapb.Binlog
+	var legacySegments []*datapb.CompactionSegmentBinlogs
+	for _, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if segment.GetManifest() == "" {
+			legacySegments = append(legacySegments, segment)
+			continue
+		}
+		fields, err := packed.GetDeltaLogsFromManifestWithExtfs(segment.GetManifest(), storage.GetStorageConfig(option...), packed.ExternalSpecContext{})
+		if err != nil {
+			return nil, err
+		}
+		for _, field := range fields {
+			for _, file := range field.GetBinlogs() {
+				if file.GetEntriesNum() > 0 {
+					files = append(files, file)
+				}
+			}
+		}
+	}
 	var allPks []storage.PrimaryKey
 	var allTss []typeutil.Timestamp
-
-	for _, segment := range segments {
-		pks, tss, err := readFromSegment(ctx, pkType, segment, option...)
+	if len(files) > 0 {
+		reader, err := storage.NewDeltalogReaderFromBinlogs(ctx, pkType, files, append(option, storage.WithVersion(storage.StorageV3))...)
+		if err != nil {
+			return nil, err
+		}
+		allPks, allTss, err = readFromReader(reader, pkType)
+		reader.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, segment := range legacySegments {
+		pks, tss, err := readDeltalogsV1(ctx, pkType, segment.GetDeltalogs(), option...)
 		if err != nil {
 			return nil, err
 		}
 		allPks = append(allPks, pks...)
 		allTss = append(allTss, tss...)
 	}
-
 	return storage.NewDeleteData(allPks, allTss), nil
 }
 

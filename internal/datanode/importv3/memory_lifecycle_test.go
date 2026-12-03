@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -61,13 +60,13 @@ func TestPreImportFailureReportsWithoutWaitingForSiblingReader(t *testing.T) {
 func TestMemoryAdmissionFragmentCleanupDrainsAfterFutureError(t *testing.T) {
 	gate, release := memoryGate(t)
 	started := make(chan struct{})
-	writer := &fragmentWriter{
-		cancel: func() {}, pool: conc.NewPool[any](1),
-		futures: []*conc.Future[any]{
-			conc.Go(func() (any, error) { return nil, merr.ErrIoTooManyRequests }),
-			conc.Go(func() (any, error) { close(started); <-gate; return nil, nil }),
-		},
-	}
+	writer := &fragmentWriter{cancel: func() {}}
+	writer.commits.Seal(func() (*fragmentOutcome, error) { return nil, merr.ErrIoTooManyRequests })
+	writer.commits.Seal(func() (*fragmentOutcome, error) {
+		close(started)
+		<-gate
+		return nil, nil
+	})
 	finished := make(chan struct{})
 	go func() { writer.close(); close(finished) }()
 	<-started

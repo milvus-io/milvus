@@ -39,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -132,47 +131,10 @@ func TestImportCheckerV3TimeoutRespectsCommitBroadcastMarker(t *testing.T) {
 func TestCalculateImportV3TaskSlots(t *testing.T) {
 	const mib = int64(1024 * 1024)
 
-	// The model charges the whole per-task footprint scaled by the expansion
-	// factor: fixed IO (the real parquet read stream 64MiB plus one packed
-	// writer buffer 32MiB per detached write) + 6R pipeline (96MiB) + resident
-	// buckets + detached fragment inputs + their structural overhead + one sort
-	// copy per detached write. With R=16MiB, F=128MiB, N=2, an explicit 1.2
-	// factor and a 15-field schema the single-bucket footprint is ~864MiB and
-	// the charge is ceil(1.2*864/160)=7. The explicit factor keeps these
-	// numbers independent of the configured default; the formula is what this
-	// test pins.
-	mem := reshardmem.Model{ReadBuffer: 16 * mib, FragmentTarget: 128 * mib, FlushConcurrency: 2, ExpansionFactor: 1.2}
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 1, 16, 15))
-	// A 340 MiB per-slot limit fits the ~1037 MiB working set in four slots.
-	require.Equal(t, int64(4), calculateReshardTaskSlot(mem, 340*mib, 1, 16, 15))
-	// Full in-flight coverage: each bucket up to the cap adds one scaled
-	// fragmentTarget, so the DataNode's resident ceiling covers every bucket
-	// (ceil(1498/160)=10 and ceil(3347.8/160)=21 slots).
-	require.Equal(t, int64(10), calculateReshardTaskSlot(mem, 160*mib, 4, 16, 15))
-	require.Equal(t, int64(21), calculateReshardTaskSlot(mem, 160*mib, 16, 16, 15))
-	// Beyond the cap the resident demand flattens (the excess in-flight data
-	// spills), but the structural term keeps growing with the bucket count:
-	// 128 buckets charge 22 slots, while 2048 buckets shred the live set enough
-	// to charge 27.
-	require.Equal(t, int64(22), calculateReshardTaskSlot(mem, 160*mib, 128, 16, 15))
-	require.Equal(t, int64(27), calculateReshardTaskSlot(mem, 160*mib, 2048, 16, 15))
-	// Degenerate inputs clamp to the single-bucket base estimate.
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 8, 0, 15))
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 0, 16, 15))
-	// What the detached concurrency costs a scheduler: one write instead of two
-	// drops one writer buffer, one in-flight fragment input and one sort copy,
-	// so the same shapes charge ceil(691.2/160)=5 and ceil(3002.2/160)=19.
-	serial := reshardmem.Model{ReadBuffer: 16 * mib, FragmentTarget: 128 * mib, FlushConcurrency: 1, ExpansionFactor: 1.2}
-	require.Equal(t, int64(5), calculateReshardTaskSlot(serial, 160*mib, 1, 16, 15))
-	require.Equal(t, int64(19), calculateReshardTaskSlot(serial, 160*mib, 16, 16, 15))
-	// The import (final merge) charge uses the same model and expansion factor:
-	// fanIn 16 readers at 2R each plus the 3R merge and the 32 MiB writer
-	// buffer is 1.2 * 592 MiB, which charges ceil(710.4/160) = 5 slots.
-	require.Equal(t, int64(5), calculateImportTaskV3Slot(mem, 160*mib, 32*mib, 0, 16))
-	// TEXT columns stage their LOB writer buffers beside the converted batch.
-	// 8 columns x the 16 MiB flush threshold raise the footprint to 1.2 * 720
-	// MiB, which charges ceil(864/160) = 6 slots.
-	require.Equal(t, int64(6), calculateImportTaskV3Slot(mem, 160*mib, 32*mib, 128*mib, 16))
+	cfg := getImportV3Config()
+	fragments := []*importv3pb.FragmentRef{{Rows: 20, LogicalBytes: 60 * mib}, {Rows: 11, LogicalBytes: 40 * mib}}
+	require.Equal(t, int64(1), importSlot(fragments, cfg))
+	require.Equal(t, int64(1), reshardSlot(100*mib, cfg))
 	require.Equal(t, int64(1), calculateImportV3Slots(1, 160*mib))
 	require.Equal(t, int64(2), calculateImportV3Slots(160*mib+1, 160*mib))
 	// The slot helper must not divide by zero when the configured per-slot
@@ -226,7 +188,7 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 		newImportV3JobContext(checker, job),
 		&importv3pb.WriterSpec{StorageVersion: 1},
 		10, 100,
-		importTaskV3Spec{channel: "v0", partitionID: 4, fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1}}, rows: 5},
+		importTaskV3Spec{channel: "v0", partitionID: 4, fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1, LogicalBytes: 1024}}, rows: 5},
 	)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
@@ -236,7 +198,7 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 	require.Equal(t, int64(4), p.GetPartitionId())
 	require.Len(t, p.GetFragments(), 1)
 	require.Equal(t, "f0", p.GetFragments()[0].GetPath())
-	require.Equal(t, int64(1), importSlot(len(p.GetFragments()), getImportV3Config(), job.GetSchema()))
+	require.Equal(t, int64(1), importSlot(p.GetFragments(), getImportV3Config()))
 	// Planning creates no segment record.
 	require.Nil(t, mt.GetSegment(ctx, 100))
 }
@@ -290,14 +252,7 @@ func TestCreateReshardTasksKeepsExistingAndAddsMissingSources(t *testing.T) {
 		}).Times(2)
 	importMeta.EXPECT().AddTask(mock.Anything, mock.Anything).Run(func(_ context.Context, added ImportTask) {
 		p := added.(*reshardTask).task.Load()
-		// One bucket, one temp-schema field and the default two detached
-		// writes: the whole per-task footprint (fixed IO 128 + pipeline 96 +
-		// resident 128 + in-flight 256 + sort 256 MiB, structural negligible)
-		// is expanded by the default 1.5 factor to ~1296MiB, which needs 3
-		// slots at the 512MiB node slot unit (8GiB / workerSlotUnit 16 /
-		// buildParallel 1). The slot is no longer persisted; it is derived at
-		// dispatch.
-		require.Equal(t, int64(3), reshardSlot(job, getImportV3Config()))
+		require.Equal(t, int64(1), reshardSlot(4096, getImportV3Config()))
 		require.Equal(t, []int64{2}, p.GetFileIds())
 	}).Return(nil).Once()
 	importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything).Return(nil).Once()
@@ -543,6 +498,7 @@ func TestBuildImportV3SegmentPlansPacksDefaultFragmentTarget(t *testing.T) {
 	plans = buildImportV3SegmentPlans(oversized, []string{"v0"}, 1024*mib)
 	require.Len(t, plans, 2)
 	require.Equal(t, "big", plans[0].fragments[0].GetPath())
+	require.Equal(t, int64(2*1024*mib), plans[0].fragments[0].GetLogicalBytes())
 	require.Equal(t, "small", plans[1].fragments[0].GetPath())
 }
 

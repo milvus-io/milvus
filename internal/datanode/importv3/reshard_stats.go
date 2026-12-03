@@ -30,20 +30,8 @@ type reshardRunCounters struct {
 	sortReadCost  time.Duration
 	sortCost      time.Duration
 	sortWriteCost time.Duration
-	// readWait is the time the routing side blocked waiting for the next
-	// prepared source batch (read + normalize + function execution); flushBlock is
-	// the time the routing side spent waiting for a free write slot: zero means
-	// every write hid behind reading and hashing, anything above zero means the
-	// run is write-bound and dataCoord.import.reshardFlushConcurrency is the
-	// limiter. (The summed wall time of the detached writes themselves is owned
-	// by the writer, not by these counters.)
-	readWait   time.Duration
-	flushBlock time.Duration
-	// routeCost is the time the routing side spent hashing a batch into buckets
-	// and applying the flush/spill triggers; runWall is the whole run's wall time,
-	// the denominator for the phase breakdown. readWait + routeCost + flushBlock
-	// make up the routing side; the prepare stage's split
-	// (read/normalize/functions/send) is in stageTimings.
+	// readWait and routeCost measure source waits and routing including cut/spill.
+	readWait     time.Duration
 	routeCost    time.Duration
 	runWall      time.Duration
 	peakResident int64
@@ -76,7 +64,6 @@ func (r *reshardPlanExecutor) observeRunMetrics() {
 		SpillBytes:   r.counters.spillBytes,
 		ReadWait:     r.counters.readWait,
 		RouteCost:    r.counters.routeCost,
-		FlushBlock:   r.counters.flushBlock,
 		FlushWall:    r.writer.flushWallDuration(),
 
 		PrepareRead:      time.Duration(r.stageTimings.read.Load()),
@@ -101,7 +88,6 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("fragmentTarget", r.fragment.target),
 		mlog.Int64("effectiveFragmentInput", r.fragment.sortInput),
 		mlog.Int64("residentBudget", r.memory.residentBudget),
-		mlog.Int64("flushConcurrency", r.memory.model.Flushes()),
 		mlog.Int("buckets", r.buckets.len()),
 		mlog.Int("sources", len(r.plan.GetFiles())),
 		mlog.Int("fragments", r.counters.fragments),
@@ -115,12 +101,10 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("peakResidentBytes", r.counters.peakResident),
 		mlog.Duration("runWall", r.counters.runWall),
 		// Routing side: readWait is time starved by the prepare stage, routeCost
-		// is hashing + flush/spill triggers, flushBlock is waiting for a write
-		// slot.
+		// covers hashing and flush/spill triggers.
 		mlog.Duration("readWait", r.counters.readWait),
 		mlog.Duration("routeCost", r.counters.routeCost),
 		mlog.Duration("flushWall", r.writer.flushWallDuration()),
-		mlog.Duration("flushBlock", r.counters.flushBlock),
 		// Prepare stage split: stageRead is the source reader (IO + decode),
 		// stageNormalize and stageFunctions are the prepare steps, stageSend is
 		// the stage blocked handing off to the routing side.

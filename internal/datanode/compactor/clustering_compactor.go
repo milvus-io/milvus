@@ -22,6 +22,7 @@ import (
 	sio "io"
 	"math"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -125,8 +127,19 @@ type ClusterBuffer struct {
 // WriteRecord copies a row into the bucket's batch, independently of the input
 // Record's lifetime. The writer receives Records sized by bytes, not input rows.
 func (b *ClusterBuffer) WriteRecord(r storage.Record, row int) error {
+	return b.WriteSelected(r, []int{row})
+}
+
+// WriteSelected copies the selected rows from r into the bucket's batch.
+func (b *ClusterBuffer) WriteSelected(r storage.Record, rows []int) error {
 	b.lock.Lock()
 	defer b.lock.Unlock()
+	return b.appendRows(func(builder *storage.RecordBuilder) error {
+		return builder.AppendSelected(r, rows)
+	})
+}
+
+func (b *ClusterBuffer) appendRows(appendRows func(*storage.RecordBuilder) error) error {
 	if b.appendErr != nil {
 		return b.appendErr
 	}
@@ -140,7 +153,7 @@ func (b *ClusterBuffer) WriteRecord(r storage.Record, row int) error {
 			b.builder = storage.NewRecordBuilder(b.writer.schema)
 		}
 	}
-	if err := b.builder.Append(r, row, row+1); err != nil {
+	if err := appendRows(b.builder); err != nil {
 		// Append can leave columns at different lengths. Poison this bucket
 		// before another mapping worker can acquire it, and discard the batch.
 		b.appendErr = err
@@ -154,8 +167,8 @@ func (b *ClusterBuffer) WriteRecord(r storage.Record, row int) error {
 	return nil
 }
 
-// writeRecord requires b.lock. Submitting a Record may transfer its buffers to
-// the writer; it does not imply that the underlying writer released memory.
+// writeRecord runs under b.lock on the shared path or on the buffer's owner.
+// Submitted records remain charged while the writer retains them.
 func (b *ClusterBuffer) writeRecord() error {
 	if b.appendErr != nil {
 		return b.appendErr
@@ -165,7 +178,8 @@ func (b *ClusterBuffer) writeRecord() error {
 	}
 	record := b.builder.Build()
 	defer record.Release()
-	if err := b.writer.Write(record); err != nil {
+	err := b.writer.Write(record)
+	if err != nil {
 		// Another mapping worker may reach this bucket before cancellation.
 		// Keep the first write failure and reject every later row.
 		b.appendErr = err
@@ -193,7 +207,12 @@ func (b *ClusterBuffer) Close() error {
 	}
 	defer func() { b.closed = true }()
 	err := b.writeRecord()
-	closeErr := b.writer.Close()
+	var closeErr error
+	if err != nil {
+		closeErr = b.writer.Abort()
+	} else {
+		closeErr = b.writer.Close()
+	}
 	// Keep the write/append failure as the primary cause while retaining any
 	// close failure. Closing must release the writer even after a failed flush.
 	return merr.Combine(closeErr, err)
@@ -505,7 +524,10 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 		t.clusterBuffers = append(t.clusterBuffers, buffer)
 	}
 	t.offsetToBufferFunc = func(offset int64, idMapping []uint32) *ClusterBuffer {
-		centroidGroupOffset := groupIndex[int(idMapping[offset])]
+		centroidGroupOffset, ok := groupIndex[int(idMapping[offset])]
+		if !ok {
+			return nil
+		}
 		return t.clusterBuffers[centroidGroupOffset]
 	}
 	return nil
@@ -553,38 +575,8 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 ) ([]*datapb.CompactionSegment, *storage.PartitionStatsSnapshot, error) {
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("mapping-%d", t.GetPlanID()))
 	defer span.End()
-	inputSegments := t.plan.GetSegmentBinlogs()
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	mapStart := time.Now()
-	futures := make([]*conc.Future[any], 0, len(inputSegments))
-	for _, segment := range inputSegments {
-		future := t.mappingPool.Submit(func() (any, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			err := t.mappingSegment(ctx, segment)
-			if err != nil {
-				cancel(err)
-			}
-			return struct{}{}, err
-		})
-		futures = append(futures, future)
-	}
-	// Join every worker before Compact's deferred cleanup releases shared buffers.
-	if err := conc.BlockOnAll(futures...); err != nil {
-		// A sibling may return context.Canceled before the failed future is
-		// visited. Preserve the failure that triggered cancellation. If several
-		// workers fail independently, the first cancellation cause wins.
-		if cause := context.Cause(ctx); cause != nil {
-			return nil, nil, cause
-		}
-		return nil, nil, err
-	}
-
-	// force flush all buffers
-	err := t.flushAll()
-	if err != nil {
+	if err := t.mapBySegment(ctx); err != nil {
 		return nil, nil, err
 	}
 
@@ -610,11 +602,43 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 	mlog.Info(context.TODO(), "mapping end",
 		mlog.Int64("collectionID", t.GetCollection()),
 		mlog.Int64("partitionID", t.partitionID),
-		mlog.Int("segmentFrom", len(inputSegments)),
+		mlog.Int("segmentFrom", len(t.plan.GetSegmentBinlogs())),
 		mlog.Int("segmentTo", len(resultSegments)),
 		mlog.Duration("elapse", time.Since(mapStart)))
 
 	return resultSegments, resultPartitionStats, nil
+}
+
+func (t *clusteringCompactionTask) mapBySegment(ctx context.Context) error {
+	inputSegments := t.plan.GetSegmentBinlogs()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	futures := make([]*conc.Future[any], 0, len(inputSegments))
+	for _, segment := range inputSegments {
+		future := t.mappingPool.Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			err := t.mappingSegment(ctx, segment)
+			if err != nil {
+				cancel(err)
+			}
+			return struct{}{}, err
+		})
+		futures = append(futures, future)
+	}
+	// Join every worker before Compact's deferred cleanup releases shared buffers.
+	if err := conc.BlockOnAll(futures...); err != nil {
+		// A sibling may return context.Canceled before the failed future is
+		// visited. Preserve the failure that triggered cancellation. If several
+		// workers fail independently, the first cancellation cause wins.
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return err
+	}
+
+	return t.flushAll()
 }
 
 func (t *clusteringCompactionTask) getBufferTotalUsedMemorySize() int64 {
@@ -659,31 +683,10 @@ func (t *clusteringCompactionTask) mappingSegment(
 		}
 	}
 
-	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
+	rr, err := t.openClusteringSegment(ctx, segment)
 	if err != nil {
 		return err
 	}
-	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, segment, t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
-		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
-			return t.binlogIO.Download(ctx, paths)
-		}),
-		storage.WithCollectionID(t.GetCollection()),
-		storage.WithVersion(segment.StorageVersion),
-		storage.WithBufferSize(t.bufferSize),
-		storage.WithStorageConfig(t.compactionParams.StorageConfig),
-	)
-	if err != nil {
-		mlog.Warn(context.TODO(), "new binlog record reader wrong", mlog.Err(err))
-		return err
-	}
-	materializer, err := NewRecordMaterializer(t.plan.Schema, t.plan.Schema.GetFunctions(), existingFields)
-	if err != nil {
-		rr.Close()
-		mlog.Warn(ctx, "new record materializer wrong", mlog.Err(err))
-		return err
-	}
-	rr = newMaterializedRecordReader(rr, materializer)
-	rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
 	defer rr.Close()
 
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
@@ -725,6 +728,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 		if !t.isVectorClusteringKey {
 			clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
 		}
+		rowsByBuffer := make(map[*ClusterBuffer][]int, len(t.clusterBuffers))
 		for row := 0; row < r.Len(); row++ {
 			select {
 			case <-done:
@@ -760,21 +764,54 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 				clusterBuffer = t.keyToBufferFunc(key)
 			}
-			if err := clusterBuffer.WriteRecord(r, row); err != nil {
-				return err
+			if clusterBuffer == nil {
+				return merr.WrapErrDataIntegrityMsg("invalid clustering centroid at source offset %d", offset)
 			}
+			rowsByBuffer[clusterBuffer] = append(rowsByBuffer[clusterBuffer], row)
 			t.writtenRowNum.Inc()
 			remained++
-
-			if (remained+1)%100 == 0 {
-				currentBufferTotalMemorySize := t.getBufferTotalUsedMemorySize()
-				if currentBufferTotalMemorySize > t.getMemoryBufferHighWatermark() {
-					// reach flushBinlog trigger threshold
-					mlog.Debug(context.TODO(), "largest buffer need to flush",
-						mlog.Int64("currentBufferTotalMemorySize", currentBufferTotalMemorySize))
-					if err := t.flushLargestBuffers(ctx); err != nil {
+		}
+		if len(rowsByBuffer) == 1 && (t.plan.GetMaxSize() <= 0 || t.plan.GetMaxSize() > t.bufferSize) {
+			for buffer, rows := range rowsByBuffer {
+				if err := buffer.WriteSelected(r, rows); err != nil {
+					return err
+				}
+			}
+		} else if len(rowsByBuffer) > 1 && (t.plan.GetMaxSize() <= 0 || t.plan.GetMaxSize() > t.bufferSize) {
+			g, _ := errgroup.WithContext(ctx)
+			g.SetLimit(runtime.GOMAXPROCS(0))
+			for buffer, rows := range rowsByBuffer {
+				buffer, rows := buffer, rows
+				g.Go(func() error {
+					return buffer.WriteSelected(r, rows)
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return err
+			}
+		} else if t.plan.GetMaxSize() > 0 && t.plan.GetMaxSize() <= t.bufferSize {
+			processed := 0
+			for buffer, rows := range rowsByBuffer {
+				for _, row := range rows {
+					if err := buffer.WriteRecord(r, row); err != nil {
 						return err
 					}
+					processed++
+					if processed%100 == 0 && t.getBufferTotalUsedMemorySize() > t.getMemoryBufferHighWatermark() {
+						if err := t.flushLargestBuffers(ctx); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if len(rowsByBuffer) > 0 {
+			currentBufferTotalMemorySize := t.getBufferTotalUsedMemorySize()
+			if currentBufferTotalMemorySize > t.getMemoryBufferHighWatermark() {
+				mlog.Debug(context.TODO(), "largest buffer need to flush",
+					mlog.Int64("currentBufferTotalMemorySize", currentBufferTotalMemorySize))
+				if err := t.flushLargestBuffers(ctx); err != nil {
+					return err
 				}
 			}
 		}
@@ -794,6 +831,35 @@ func (t *clusteringCompactionTask) mappingSegment(
 	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(entityFilter.GetDeltalogDeleteCount()))
 	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(missing))
 	return nil
+}
+
+func (t *clusteringCompactionTask) openClusteringSegment(ctx context.Context, segment *datapb.CompactionSegmentBinlogs) (storage.RecordReader, error) {
+	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
+	if err != nil {
+		return nil, err
+	}
+	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, segment, t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
+		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
+			return t.binlogIO.Download(ctx, paths)
+		}),
+		storage.WithCollectionID(t.GetCollection()),
+		storage.WithVersion(segment.StorageVersion),
+		storage.WithBufferSize(t.bufferSize),
+		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+	)
+	if err != nil {
+		mlog.Warn(context.TODO(), "new binlog record reader wrong", mlog.Err(err))
+		return nil, err
+	}
+	materializer, err := NewRecordMaterializer(t.plan.Schema, t.plan.Schema.GetFunctions(), existingFields)
+	if err != nil {
+		rr.Close()
+		mlog.Warn(ctx, "new record materializer wrong", mlog.Err(err))
+		return nil, err
+	}
+	rr = newMaterializedRecordReader(rr, materializer)
+	rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
+	return rr, nil
 }
 
 // clusteringScalarValue reads only the routing/filter columns. Keep null and
@@ -834,9 +900,15 @@ func (t *clusteringCompactionTask) getWorkerPoolSize() int {
 	return int(math.Max(float64(paramtable.Get().DataNodeCfg.ClusteringCompactionWorkerPoolSize.GetAsInt()), 1.0))
 }
 
-// getMemoryLimit returns the maximum memory that a clustering compaction task is allowed to use
+// getMemoryLimit returns the maximum memory that a clustering compaction task is
+// allowed to buffer, bounded by 2 * outputSegmentSize when provided in the plan
+// (floored at expectedBinlogSize so synthetic small MaxSize tests do not zero out buffer counts).
 func (t *clusteringCompactionTask) getMemoryLimit() int64 {
-	return int64(float64(hardware.GetMemoryCount()) * paramtable.Get().DataNodeCfg.ClusteringCompactionMemoryBufferRatio.GetAsFloat())
+	limit := int64(float64(hardware.GetMemoryCount()) * paramtable.Get().DataNodeCfg.ClusteringCompactionMemoryBufferRatio.GetAsFloat())
+	if maxSize := t.plan.GetMaxSize(); maxSize > 0 {
+		return min(limit, max(expectedBinlogSize, 2*maxSize))
+	}
+	return limit
 }
 
 func (t *clusteringCompactionTask) getMemoryBufferLowWatermark() int64 {
@@ -866,7 +938,7 @@ func (t *clusteringCompactionTask) flushLargestBuffers(ctx context.Context) erro
 	})
 	mlog.Info(context.TODO(), "start flushLargestBuffers", mlog.Ints("bufferIDs", bufferIDs), mlog.Int64("currentMemorySize", currentMemorySize))
 
-	futures := make([]*conc.Future[any], 0)
+	buffers := make([]*ClusterBuffer, 0)
 	for _, bufferId := range bufferIDs {
 		buffer := t.clusterBuffers[bufferId]
 		size := buffer.GetBufferSize()
@@ -877,19 +949,19 @@ func (t *clusteringCompactionTask) flushLargestBuffers(ctx context.Context) erro
 			mlog.Int("bufferID", bufferId),
 			mlog.Uint64("WrittenUncompressed", size))
 
-		future := t.flushPool.Submit(func() (any, error) {
-			err := buffer.FlushChunk()
-			if err != nil {
-				return nil, err
-			}
-			return struct{}{}, nil
-		})
-		futures = append(futures, future)
+		buffers = append(buffers, buffer)
 
 		if currentMemorySize <= t.getMemoryBufferLowWatermark() {
 			mlog.Info(context.TODO(), "reach memory low water mark", mlog.Int64("memoryBufferSize", t.getBufferTotalUsedMemorySize()))
 			break
 		}
+	}
+	futures := make([]*conc.Future[any], 0, len(buffers))
+	for _, buffer := range buffers {
+		buffer := buffer
+		futures = append(futures, t.flushPool.Submit(func() (any, error) {
+			return struct{}{}, buffer.FlushChunk()
+		}))
 	}
 	if err := conc.BlockOnAll(futures...); err != nil {
 		return err
@@ -946,7 +1018,11 @@ func (t *clusteringCompactionTask) cleanUp(ctx context.Context) {
 		buffer.releaseBuilder()
 		// Mapping has joined all workers. Discard pending rows on failure and
 		// close any writer that flushAll did not reach.
-		err := buffer.writer.Close()
+		var err error
+		if !buffer.closed {
+			err = buffer.writer.Abort()
+			buffer.closed = true
+		}
 		buffer.lock.Unlock()
 		if err != nil {
 			mlog.RatedWarn(ctx, 1.0, "failed to close clustering compaction writer during cleanup", mlog.Int("bufferID", buffer.id), mlog.Err(err))
@@ -1159,6 +1235,9 @@ func (t *clusteringCompactionTask) newBucketWriter(ctx context.Context) (*MultiS
 func (t *clusteringCompactionTask) switchPolicyForScalarPlan(totalRows int64, keys []interface{}, dict map[interface{}]int64) [][]interface{} {
 	bufferNumBySegmentMaxRows := totalRows / t.plan.MaxSegmentRows
 	bufferNumByMemory := t.memoryLimit / expectedBinlogSize
+	if bufferNumByMemory <= 0 {
+		bufferNumByMemory = 1
+	}
 	mlog.Info(context.TODO(), "switchPolicyForScalarPlan", mlog.Int64("totalRows", totalRows),
 		mlog.Int64("bufferNumBySegmentMaxRows", bufferNumBySegmentMaxRows),
 		mlog.Int64("bufferNumByMemory", bufferNumByMemory))

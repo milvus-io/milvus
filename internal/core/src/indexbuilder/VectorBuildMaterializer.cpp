@@ -570,7 +570,7 @@ VectorBuildMaterializer::AllocateInput() {
         row_bytes > 0 && rows <= std::numeric_limits<size_t>::max() / row_bytes,
         "vector input size overflows size_t");
     if (!input_) {
-        input_ = std::make_unique_for_overwrite<uint8_t[]>(rows * row_bytes);
+        input_ = knowhere::DataSet::AllocateTensor(rows * row_bytes);
     }
     return input_.get();
 }
@@ -632,6 +632,7 @@ VectorBuildMaterializer::BuildTyped(
         .embedding_offsets = offsets,
         .scalar_fields = field_views,
         .op_context = op_context_,
+        .owned_tensor = std::move(input_),
     };
     auto builder = std::move(state.builder);
     try {

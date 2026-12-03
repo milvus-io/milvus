@@ -372,7 +372,10 @@ BuildDisk(const std::string& raw_path,
         .embedding_offsets_path = build.offsets_path.empty()
                                       ? std::nullopt
                                       : std::make_optional(build.offsets_path),
-        .tensor = build.tensor,
+        .dataset = build.tensor
+                       ? knowhere::GenDataSet(
+                             build.logical_rows, build.dim, build.tensor)
+                       : nullptr,
         .raw_file_complete = build.tensor == nullptr,
     };
     auto artifact = std::move(*builder).Build(input);
@@ -1140,12 +1143,13 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
         kDim,
         params,
         files->Path());
-    auto artifact =
-        std::move(builder).Build({.raw_path = raw_path,
-                                  .validity_path = validity_path,
-                                  .embedding_offsets_path = offsets_path,
-                                  .tensor = resident ? values.data() : nullptr,
-                                  .raw_file_complete = !resident});
+    auto artifact = std::move(builder).Build(
+        {.raw_path = raw_path,
+         .validity_path = validity_path,
+         .embedding_offsets_path = offsets_path,
+         .dataset = resident ? knowhere::GenDataSet(kRows, kDim, values.data())
+                             : nullptr,
+         .raw_file_complete = !resident});
     ASSERT_NE(artifact, nullptr);
     ASSERT_NE(native_index->Node(), nullptr);
     const auto& id_map = native_index->Node()->GetIdMap();

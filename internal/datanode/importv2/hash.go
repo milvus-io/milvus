@@ -17,6 +17,8 @@
 package importv2
 
 import (
+	"sync"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -70,6 +72,13 @@ func buildRowSelections(pkColumn, partColumn storage.FieldData,
 	hashPK, hashPartition func(any) int64,
 	rowNum, channelNum, partitionNum, rowsHint int,
 ) [][][]int {
+	return buildRowSelectionsInRange(pkColumn, partColumn, hashPK, hashPartition, 0, rowNum, channelNum, partitionNum, rowsHint)
+}
+
+func buildRowSelectionsInRange(pkColumn, partColumn storage.FieldData,
+	hashPK, hashPartition func(any) int64,
+	begin, end, channelNum, partitionNum, rowsHint int,
+) [][][]int {
 	// make space for selections
 	selections := make([][][]int, channelNum)
 	for c := range selections {
@@ -79,7 +88,7 @@ func buildRowSelections(pkColumn, partColumn storage.FieldData,
 		}
 	}
 	// hash data and record line number
-	for i := 0; i < rowNum; i++ {
+	for i := begin; i < end; i++ {
 		var pk, partKey any
 		if pkColumn != nil {
 			pk = pkColumn.GetRow(i)
@@ -110,6 +119,114 @@ func gatherHashRows(schema *schemapb.CollectionSchema, src *storage.InsertData, 
 		}
 	}
 	return res, nil
+}
+
+// HashWorkers assigns each bucket to one worker for the life of a Reshard task.
+type HashWorkers struct {
+	jobs []chan func()
+	done sync.WaitGroup
+}
+
+func NewHashWorkers(count int) *HashWorkers {
+	if count <= 0 {
+		count = 1
+	}
+	workers := &HashWorkers{jobs: make([]chan func(), count)}
+	for i := range workers.jobs {
+		jobs := make(chan func(), 1)
+		workers.jobs[i] = jobs
+		workers.done.Add(1)
+		go func() {
+			defer workers.done.Done()
+			for job := range jobs {
+				job()
+			}
+		}()
+	}
+	return workers
+}
+
+func (w *HashWorkers) Close() {
+	for _, jobs := range w.jobs {
+		close(jobs)
+	}
+	w.done.Wait()
+}
+
+func (w *HashWorkers) run(count int, work func(int) error) error {
+	var pending sync.WaitGroup
+	pending.Add(count)
+	errors := make([]error, count)
+	for worker := range count {
+		w.jobs[worker] <- func() {
+			defer pending.Done()
+			errors[worker] = work(worker)
+		}
+	}
+	pending.Wait()
+	for _, err := range errors {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RouteHashRows groups source rows, then visits each bucket on its owning worker.
+func RouteHashRows(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64,
+	rows *storage.InsertData, pool *HashWorkers, visit func(channel, partition int, rows []int) error,
+) error {
+	channelNum, partitionNum := len(vchannels), len(partitionIDs)
+	if schema == nil || rows == nil || channelNum == 0 || partitionNum == 0 {
+		return merr.WrapErrServiceInternalMsg("invalid hash input")
+	}
+	if pool == nil || len(pool.jobs) == 0 {
+		return merr.WrapErrServiceInternalMsg("invalid hash worker pool")
+	}
+	workers := len(pool.jobs)
+	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil {
+		return err
+	}
+	partitionKey, _ := typeutil.GetPartitionKeyFieldSchema(schema)
+	pkColumn, partColumn := rows.Data[pk.GetFieldID()], rows.Data[partitionKey.GetFieldID()]
+	hashPK := hashByVChannel(int64(channelNum), pk)
+	hashPartition := hashByPartition(int64(partitionNum), partitionKey)
+	rowNum := rows.GetRowNum()
+	activeWorkers := min(workers, rowNum)
+	if activeWorkers == 0 {
+		return nil
+	}
+
+	parts := make([][][][]int, activeWorkers)
+	if err := pool.run(activeWorkers, func(worker int) error {
+		begin, end := rowNum*worker/activeWorkers, rowNum*(worker+1)/activeWorkers
+		parts[worker] = buildRowSelectionsInRange(pkColumn, partColumn, hashPK, hashPartition,
+			begin, end, channelNum, partitionNum, (end-begin)/(channelNum*partitionNum))
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return pool.run(min(workers, channelNum*partitionNum), func(worker int) error {
+		for bin := worker; bin < channelNum*partitionNum; bin += workers {
+			channel, partition := bin/partitionNum, bin%partitionNum
+			total := 0
+			for _, part := range parts {
+				total += len(part[channel][partition])
+			}
+			indices := make([]int, 0, total)
+			for _, part := range parts {
+				indices = append(indices, part[channel][partition]...)
+			}
+			if len(indices) > 0 {
+				if err := visit(channel, partition, indices); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteData, error) {

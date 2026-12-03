@@ -49,12 +49,6 @@ type sourceStream struct {
 	// batch (read + normalize + function execution). Routing-side single
 	// goroutine, folded into the run counters when the stream drains.
 	readWait time.Duration
-
-	index        int
-	file         *internalpb.ImportFile
-	reader       importutilv2.Reader
-	stage        *reshardPrepareStage
-	cancelSource context.CancelFunc
 }
 
 func newReshardSourceStream(
@@ -73,59 +67,45 @@ func newReshardSourceStream(
 	}
 }
 
-// next returns the next prepared batch and the source file it belongs to.
-// ok=false means every source is drained. The two read-side stop checks (run ctx
-// cancellation and a detached write's first error) live here, and the current
-// file is torn down before the next one opens.
-func (s *sourceStream) next() (*storage.InsertData, *internalpb.ImportFile, bool, error) {
+func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.ImportFile, bool) error) error {
+	for _, file := range s.files {
+		if err := s.consumeFile(file, visit); err != nil {
+			return err
+		}
+		debug.FreeOSMemory()
+	}
+	return s.runCtx.Err()
+}
+
+func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile, bool) error) error {
+	if file == nil {
+		return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
+	}
+	ctx, cancel := context.WithCancel(s.writer.ctx)
+	defer cancel()
+	reader, err := s.newReader(ctx, file)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	stage := newReshardPrepareStage(ctx, cancel, s.runCtx, reader, file, s.spec.backup, s.spec.collectionSchema, s.spec.runFunctions, s.timings)
+	defer stage.close()
 	for {
-		if s.stage == nil {
-			if s.index >= len(s.files) {
-				return nil, nil, false, nil
-			}
-			if err := s.runCtx.Err(); err != nil {
-				return nil, nil, false, err
-			}
-			// A detached write that failed has already canceled the write ctx;
-			// stop instead of reading the next source for nothing.
-			if err := s.writer.Err(); err != nil {
-				return nil, nil, false, err
-			}
-			if err := s.open(s.files[s.index]); err != nil {
-				return nil, nil, false, err
-			}
-			s.index++
-		}
-		if err := s.runCtx.Err(); err != nil {
-			return nil, nil, false, err
-		}
-		if err := s.writer.Err(); err != nil {
-			return nil, nil, false, err
-		}
-		receiveStart := time.Now()
-		batch, ok, err := s.stage.next()
-		s.readWait += time.Since(receiveStart)
-		// A failed write cancels the write ctx, and that cancel is what unblocked
-		// this receive: report the write's error rather than the source-side
-		// cancel it caused. The error is stored before the cancel, so once the
-		// cancel is observable the write error is too.
-		if err := s.writer.Err(); err != nil {
-			return nil, nil, false, err
-		}
-		if !ok {
-			// Clean EOF: the prepare stage closes the channel after io.EOF. Tear
-			// the file down before the next one opens, then let memory settle the
-			// same way the source boundary always did. A canceled run can land
-			// here too, but the ctx checks before the next source and before each
-			// final cut catch it long before anything is published.
-			s.close()
-			debug.FreeOSMemory()
-			continue
+		start := time.Now()
+		batch, ok, err := stage.next()
+		s.readWait += time.Since(start)
+		if writeErr := s.writer.Err(); writeErr != nil {
+			return writeErr
 		}
 		if err != nil {
-			return nil, nil, false, sourceReadErr(s.file.GetId(), err)
+			return sourceReadErr(file.GetId(), err)
 		}
-		return batch, s.file, true, nil
+		if !ok {
+			return ctx.Err()
+		}
+		if err := visit(batch, file, false); err != nil {
+			return err
+		}
 	}
 }
 
@@ -148,62 +128,10 @@ func sourceReadErr(fileID int64, err error) error {
 	return merr.Wrapf(err, "prepare import source %d", fileID)
 }
 
-// open starts the next source's reader and prepare stage.
-func (s *sourceStream) open(file *internalpb.ImportFile) error {
-	if file == nil {
-		return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
-	}
-	// The source context bounds this reader's lifetime: canceling it interrupts
-	// an in-flight Read (the reader's IO is bound to its construction ctx), so
-	// any failure return stops the prepare stage without waiting out a slow or
-	// hung read. It derives from the write ctx, not the run ctx, so a failed
-	// fragment write also cuts the read side short instead of letting it read
-	// the rest of the source for a run that is already failed.
-	sourceCtx, cancelSource := context.WithCancel(s.writer.ctx)
-	s.cancelSource = cancelSource
-	reader, err := newReshardSourceReader(
-		sourceCtx,
-		s.spec.cm,
-		s.spec.collectionSchema,
-		file,
-		s.spec.options,
-		s.spec.bufferSize,
-		s.spec.storageConfig,
-		s.spec.pluginContext,
-	)
-	if err != nil {
-		cancelSource()
-		return err
-	}
-	s.file = file
-	s.reader = reader
-	s.stage = newReshardPrepareStage(
-		sourceCtx,
-		cancelSource,
-		s.runCtx,
-		reader,
-		file,
-		s.spec.backup,
-		s.spec.collectionSchema,
-		s.spec.runFunctions,
-		s.timings,
-	)
-	return nil
-}
-
-// close tears the current file's stage and reader down in the same order
-// the per-source defers used to: the stage cancels and joins first, so the
-// goroutine never observes a closed reader.
-func (s *sourceStream) close() {
-	if s.stage == nil {
-		return
-	}
-	s.stage.close()
-	s.reader.Close()
-	s.cancelSource()
-	s.file = nil
-	s.reader = nil
-	s.stage = nil
+func (s *sourceStream) newReader(ctx context.Context, file *internalpb.ImportFile) (importutilv2.Reader, error) {
+	spec := s.spec
+	return newReshardSourceReader(ctx, spec.cm, spec.collectionSchema, file, spec.options,
+		spec.bufferSize, spec.storageConfig, spec.pluginContext)
 }
 
 // reshardStageTimings breaks the prepare stage's per-batch work into the phases
@@ -212,7 +140,7 @@ func (s *sourceStream) close() {
 // and stageFunctions are the two prepare steps, and stageSend is the time the
 // stage blocked handing a batch to the routing side (downstream backpressure).
 // The routing side separately records readWait (starved by this stage),
-// routeCost and flushBlock. The stage is the limiter when readWait > 0 with
+// and routeCost. The stage is the limiter when readWait > 0 with
 // stageSend ~= 0; it is reader-bound when stageRead dominates that stage cycle.
 type reshardStageTimings struct {
 	read      atomic.Int64
