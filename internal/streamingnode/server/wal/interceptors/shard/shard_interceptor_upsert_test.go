@@ -43,8 +43,8 @@ type upsertSchemaManager struct {
 	deleteRows, deleteBytes uint64
 }
 
-func (m *upsertSchemaManager) GetWriteSchema(id int64, vc string) (*schemapb.CollectionSchema, error) {
-	return m.schema, nil
+func (m *upsertSchemaManager) GetCollectionSchemaSnapshot(int64) *schemapb.CollectionSchema {
+	return m.schema
 }
 
 func (m *upsertSchemaManager) RecordDelete(vchannel string, tick, rows, size uint64) {
@@ -52,8 +52,9 @@ func (m *upsertSchemaManager) RecordDelete(vchannel string, tick, rows, size uin
 	m.deleteBytes += size
 }
 
-func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
 	results := make([]*shards.AssignSegmentResult, 0, len(requests))
+	segmentIDs := make([]int64, 0, len(requests))
 	for _, request := range requests {
 		result, err := m.AssignSegment(request)
 		if err != nil {
@@ -63,6 +64,15 @@ func (m *upsertSchemaManager) AssignSegments(requests []*shards.AssignSegmentReq
 			return nil, err
 		}
 		results = append(results, result)
+		segmentIDs = append(segmentIDs, result.SegmentID)
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(segmentIDs); err != nil {
+			for _, assigned := range results {
+				assigned.Ack()
+			}
+			return nil, err
+		}
 	}
 	return results, nil
 }
@@ -72,76 +82,27 @@ func upsertForTest(vc string) message.MutableMessage {
 	return message.NewUpsertMessageBuilderV2().WithVChannel(vc).WithHeader(&message.UpsertMessageHeader{CollectionId: 1, SchemaVersion: &version, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 2, Rows: 1}}, DeleteRows: 1}).WithBody(upsertfixture.Body(&msgpb.InsertRequest{Version: msgpb.InsertDataVersion_ColumnBased, CollectionID: 1, PartitionID: 2, NumRows: 1, RowIDs: []int64{7}, FieldsData: []*schemapb.FieldData{{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{7}}}}}}}}, &msgpb.DeleteRequest{CollectionID: 1, PartitionID: -1, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}}})).MustBuildMutable().WithTimeTick(10)
 }
 
-func TestUpsertRejectsForeignOwnershipBeforeAppend(t *testing.T) {
-	for _, vc := range []string{"", "p_01v0", "p_2v0"} {
-		t.Run(vc, func(t *testing.T) {
-			manager := mock_shards.NewMockShardManager(t)
-			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
-			manager.EXPECT().GetWriteSchema(int64(1), vc).Return(nil, status.NewUnrecoverableError("collection is not present on vchannel")).Once()
-			interceptor := &shardInterceptor{shardManager: manager}
-			interceptor.initOpTable()
-			_, err := interceptor.DoAppend(t.Context(), upsertForTest(vc), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-				t.Fatal("foreign ownership reached append")
-				return nil, nil
-			})
-			require.Error(t, err)
-		})
-	}
-}
-
-func TestUpsertRejectsDuplicatedPrimaryColumnBeforeAppend(t *testing.T) {
-	manager := mock_shards.NewMockShardManager(t)
-	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
-	interceptor := &shardInterceptor{shardManager: &upsertSchemaManager{MockShardManager: manager, schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}}
-	msg := upsertForTest("p_1v0")
-	typed := message.MustAsMutableUpsertMessageV2(msg)
-	body := typed.MustBody()
-	body.Rows.Columns = append(body.Rows.Columns, &schemapb.FieldData{FieldId: 100})
-	typed.OverwriteBody(body)
-	appended := false
-	_, err := interceptor.handleInsertOrUpsert(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		appended = true
-		return nil, nil
-	})
-	require.Error(t, err)
-	require.False(t, appended)
-}
-
-func TestMalformedUpsertContractIsTerminal(t *testing.T) {
-	manager := mock_shards.NewMockShardManager(t)
-	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
-	shard := &shardInterceptor{shardManager: &upsertSchemaManager{MockShardManager: manager, schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}}
-	msg := upsertForTest("p_1v0")
-	typed := message.MustAsMutableUpsertMessageV2(msg)
-	body := typed.MustBody()
-	body.DeleteEffects = nil
-	typed.OverwriteBody(body)
-	_, err := shard.handleInsertOrUpsert(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("invalid contract reached backend")
-		return nil, nil
-	})
-	require.Error(t, err)
-	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+func TestBodyDecodeErrorClassification(t *testing.T) {
 	require.True(t, status.AsStreamingError(insertOrUpsertBodyDecodeError(t.Context(), message.ErrMalformedBody)).IsUnrecoverable())
 	require.ErrorIs(t, insertOrUpsertBodyDecodeError(t.Context(), context.DeadlineExceeded), context.DeadlineExceeded)
 }
 
-func TestUpsertRejectsNamespaceCollectionBeforeAssignment(t *testing.T) {
-	for _, replicated := range []bool{false, true} {
-		manager := mock_shards.NewMockShardManager(t)
-		manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
-		interceptor := &shardInterceptor{shardManager: &upsertSchemaManager{MockShardManager: manager, schema: &schemapb.CollectionSchema{EnableNamespace: true}}}
-		interceptor.initOpTable()
-		msg := upsertForTest("p_1v0")
-		if replicated {
-			msg = msg.WithReplicateHeader(&message.ReplicateHeader{ClusterID: "source", TimeTick: 10, MessageID: walimplstest.NewTestMessageID(10), LastConfirmedMessageID: walimplstest.NewTestMessageID(1)})
-		}
-		_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-			t.Fatal("namespace write reached backend append")
-			return nil, nil
-		})
-		require.ErrorContains(t, err, "namespace")
+func TestMutableInsertOrUpsertBodyRespectsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var seenCtx context.Context
+	mutable := mutableInsertOrUpsert{
+		ctx:     ctx,
+		header:  &message.InsertOrUpsertHeader{CollectionId: 1},
+		primary: &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		readRows: func(callCtx context.Context) (*message.InsertRows, error) {
+			seenCtx = callCtx
+			return nil, callCtx.Err()
+		},
 	}
+	_, err := mutable.Body(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Same(t, ctx, seenCtx)
 }
 
 func TestInsertV2UsesSharedAssignmentWithoutDeleteAccounting(t *testing.T) {

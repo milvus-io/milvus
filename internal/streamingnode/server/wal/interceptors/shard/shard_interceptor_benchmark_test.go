@@ -96,18 +96,27 @@ type admissionBenchmarkManager struct {
 	schema *schemapb.CollectionSchema
 }
 
-func (m *admissionBenchmarkManager) GetWriteSchema(int64, string) (*schemapb.CollectionSchema, error) {
-	return m.schema, nil
+func (m *admissionBenchmarkManager) GetCollectionSchemaSnapshot(int64) *schemapb.CollectionSchema {
+	return m.schema
 }
 
 func (m *admissionBenchmarkManager) CheckIfCollectionSchemaVersionMatch(*message.InsertMessageHeader) (int32, error) {
 	return 1, nil
 }
 
-func (m *admissionBenchmarkManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+func (m *admissionBenchmarkManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
+	segmentIDs := make([]int64, len(requests))
+	for i := range segmentIDs {
+		segmentIDs[i] = int64(i + 1)
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(segmentIDs); err != nil {
+			return nil, err
+		}
+	}
 	results := make([]*shards.AssignSegmentResult, len(requests))
 	for i := range results {
-		results[i] = &shards.AssignSegmentResult{SegmentID: int64(i + 1), Acknowledge: atomic.NewInt32(1)}
+		results[i] = &shards.AssignSegmentResult{SegmentID: segmentIDs[i], Acknowledge: atomic.NewInt32(1)}
 	}
 	return results, nil
 }

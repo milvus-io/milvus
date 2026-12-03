@@ -94,12 +94,12 @@ func TestPersistedBarrierPropertyBudgetInvariant(t *testing.T) {
 				})
 				require.False(t, persisted)
 			} else {
-				// Control messages no longer need the DML assignment/headroom reserve.
+				// Control messages with bounded padding still fit under MinWALRecordBudget.
 				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 1500)
 				remaining, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
 				require.NoError(t, err)
 				require.Positive(t, remaining)
-				require.LessOrEqual(t, remaining, paramtable.WALRecordPropertyGrowthReserve)
+				require.Less(t, remaining, paramtable.MinWALRecordBudget)
 				_, err = w.Append(t.Context(), msg)
 				require.NoError(t, err)
 				require.True(t, persisted)

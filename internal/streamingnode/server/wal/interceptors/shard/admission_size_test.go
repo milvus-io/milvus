@@ -41,9 +41,9 @@ type sizeAdmissionManager struct {
 	size uint64
 }
 
-func (m *sizeAdmissionManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+func (m *sizeAdmissionManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
 	m.size = requests[0].ModifiedMetrics.BinarySize
-	return m.admissionBenchmarkManager.AssignSegments(requests)
+	return m.admissionBenchmarkManager.AssignSegments(requests, beforeCommit)
 }
 
 func TestSinglePartitionAdmissionDoesNotDecodeColumnsOrTrustHeaderSize(t *testing.T) {
@@ -87,9 +87,9 @@ type partitionSizeAdmissionManager struct {
 	requests []*shards.AssignSegmentRequest
 }
 
-func (m *partitionSizeAdmissionManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+func (m *partitionSizeAdmissionManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
 	m.requests = requests
-	return m.admissionBenchmarkManager.AssignSegments(requests)
+	return m.admissionBenchmarkManager.AssignSegments(requests, beforeCommit)
 }
 
 func TestReceiverAccountingWithoutProducerSizes(t *testing.T) {
@@ -236,7 +236,7 @@ func (m *errorAdmissionManager) CheckIfCollectionSchemaVersionMatch(*message.Ins
 	return 1, m.checkErr
 }
 
-func (m *errorAdmissionManager) AssignSegments([]*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+func (m *errorAdmissionManager) AssignSegments([]*shards.AssignSegmentRequest, func([]int64) error) ([]*shards.AssignSegmentResult, error) {
 	return nil, m.assignErr
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -67,7 +68,7 @@ func TestAssignmentSharedTimeTickOrder(t *testing.T) {
 			req.TimeTick = 100
 			var err error
 			if batch {
-				_, err = manager.AssignSegments([]*AssignSegmentRequest{req})
+				_, err = manager.AssignSegments([]*AssignSegmentRequest{req}, nil)
 			} else {
 				_, err = manager.AssignSegment(req)
 			}
@@ -91,7 +92,7 @@ func TestAssignmentAccountingFailureReleasesDistinctAcks(t *testing.T) {
 	}).Build()
 	first, second := assignmentRequest(2), assignmentRequest(3)
 	first.TxnSession, second.TxnSession = &mockedSession{}, &mockedSession{}
-	_, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
+	_, err := manager.AssignSegments([]*AssignSegmentRequest{first, second}, nil)
 	patch.UnPatch()
 	require.ErrorIs(t, err, ErrWaitForNewSegment)
 	require.Equal(t, 1, calls)
@@ -126,7 +127,7 @@ func TestAssignmentCapacitySealingWaitsForAllAcks(t *testing.T) {
 	defer patch.UnPatch()
 	first, second := assignmentRequest(2), assignmentRequest(3)
 	first.ModifiedMetrics.Rows, second.ModifiedMetrics.Rows = 101, 101
-	results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
+	results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second}, nil)
 	require.NoError(t, err)
 	for index, result := range results {
 		result.Ack()
@@ -170,7 +171,7 @@ func TestAssignmentTransactionReferencesFollowSessionLifecycle(t *testing.T) {
 				require.NoError(t, session.AddNewMessage(t.Context(), 200))
 				first, second := assignmentRequest(2), assignmentRequest(3)
 				first.TxnSession, second.TxnSession = session, session
-				results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
+				results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second}, nil)
 				require.NoError(t, err)
 				for index, result := range results {
 					require.EqualValues(t, 1, segments[index].AckSem())
@@ -241,7 +242,7 @@ func TestAssignmentLaterPartitionFailuresCanRetryWithoutDoubleCharge(t *testing.
 				second.TimeTick = 100
 				want = ErrTimeTickTooOld
 			}
-			_, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
+			_, err := manager.AssignSegments([]*AssignSegmentRequest{first, second}, nil)
 			require.ErrorIs(t, err, want)
 			for _, segment := range segments {
 				require.Zero(t, segment.AckSem())
@@ -255,7 +256,7 @@ func TestAssignmentLaterPartitionFailuresCanRetryWithoutDoubleCharge(t *testing.
 			manager.partitionManagers[key] = pm
 			pm.segments = map[int64]*segmentAllocManager{3: segments[1]}
 			second.TimeTick = 201
-			results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
+			results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second}, nil)
 			require.NoError(t, err)
 			for index, result := range results {
 				result.Ack()
@@ -286,7 +287,7 @@ func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
 		return nil
 	}).Build()
 	defer accounting.UnPatch()
-	_, err := manager.AssignSegments(requests)
+	_, err := manager.AssignSegments(requests, nil)
 	require.ErrorIs(t, err, ErrWaitForNewSegment)
 	allocated := make(map[int64]bool)
 	for range 2 {
@@ -308,7 +309,7 @@ func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
 		pm.onAllocating = nil
 		pm.segments = map[int64]*segmentAllocManager{segment.GetSegmentID(): segment}
 	}
-	results, err := manager.AssignSegments(requests)
+	results, err := manager.AssignSegments(requests, nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 	for _, result := range results {
@@ -320,6 +321,25 @@ func TestAssignmentWaitDoesNotHideLaterFence(t *testing.T) {
 	manager, _ := newAssignmentTestManager(t)
 	manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: 2}].segments = nil
 	manager.partitionManagers[PartitionUniqueKey{CollectionID: 1, PartitionID: 3}].fencedAssignTimeTick = 200
-	_, err := manager.AssignSegments([]*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)})
+	_, err := manager.AssignSegments([]*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)}, nil)
 	require.ErrorIs(t, err, ErrFencedAssign)
+}
+
+func TestAssignmentBeforeCommitRejectionLeavesAccountingUnchanged(t *testing.T) {
+	manager, segments := newAssignmentTestManager(t)
+	rejectErr := errors.New("properties exceed record budget")
+	var gotIDs []int64
+	_, err := manager.AssignSegments([]*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)}, func(segmentIDs []int64) error {
+		gotIDs = append([]int64(nil), segmentIDs...)
+		return rejectErr
+	})
+	require.ErrorIs(t, err, rejectErr)
+	require.Equal(t, []int64{segments[0].GetSegmentID(), segments[1].GetSegmentID()}, gotIDs)
+	for _, segment := range segments {
+		require.Zero(t, segment.AckSem())
+		require.Zero(t, segment.TxnSem())
+		state := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segment.GetSegmentID())
+		require.Zero(t, state.Modified.Rows)
+		require.Zero(t, state.Modified.BinarySize)
+	}
 }

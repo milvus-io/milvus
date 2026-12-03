@@ -250,7 +250,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			return nil, status.NewUnrecoverableError("failed to materialize function fields before WAL append: %s", err.Error())
 		}
 	}
-	if err := checkDMLRecordBudget(ctx, msg, header.GetPartitions()); err != nil {
+	if _, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx)); err != nil {
 		return nil, err
 	}
 	for _, partition := range header.GetPartitions() {
@@ -314,7 +314,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if err := checkDMLRecordBudget(ctx, msg, nil); err != nil {
+	if _, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx)); err != nil {
 		return nil, err
 	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
@@ -488,6 +488,7 @@ func (impl *shardInterceptor) Close() {
 
 // mutableInsertOrUpsert exposes the shared row content to the function manager.
 type mutableInsertOrUpsert struct {
+	ctx              context.Context
 	header           *message.InsertOrUpsertHeader
 	primary          *schemapb.FieldSchema
 	readRows         func(context.Context) (*message.InsertRows, error)
@@ -495,14 +496,22 @@ type mutableInsertOrUpsert struct {
 	overwriteHeader  func()
 }
 
-func (u mutableInsertOrUpsert) MustBody() *msgpb.InsertRequest {
-	rows, err := u.readRows(context.Background())
+func (u mutableInsertOrUpsert) Body(ctx context.Context) (*msgpb.InsertRequest, error) {
+	rows, err := u.readRows(ctx)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	fields := append([]*schemapb.FieldData(nil), rows.GetColumns()...)
 	fields = append(fields, message.UpsertPrimaryKeyColumn(u.primary, rows.GetPrimaryKeys()))
-	return &msgpb.InsertRequest{CollectionID: u.header.GetCollectionId(), NumRows: uint64(len(rows.GetRowIds().GetData())), RowIDs: rows.GetRowIds().GetData(), FieldsData: fields, Version: msgpb.InsertDataVersion_ColumnBased}
+	return &msgpb.InsertRequest{CollectionID: u.header.GetCollectionId(), NumRows: uint64(len(rows.GetRowIds().GetData())), RowIDs: rows.GetRowIds().GetData(), FieldsData: fields, Version: msgpb.InsertDataVersion_ColumnBased}, nil
+}
+
+func (u mutableInsertOrUpsert) MustBody() *msgpb.InsertRequest {
+	body, err := u.Body(u.ctx)
+	if err != nil {
+		panic(err)
+	}
+	return body
 }
 
 func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
@@ -517,7 +526,7 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 
 func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	// Hold one specialized wrapper through validation, materialization and assignment.
-	var mutable mutableInsertOrUpsert
+	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
 		typed, err := message.AsMutableInsertMessageV2(msg)
@@ -590,28 +599,13 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	schema, err := impl.shardManager.GetWriteSchema(collectionID, msg.VChannel())
-	if err != nil {
-		return nil, err
-	}
-
-	if err := message.ValidateUpsertSchema(schema); err != nil {
-		return nil, status.NewInvalidArgument("%v", err)
+	schema := impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
+	if schema == nil {
+		return nil, status.NewUnrecoverableError("collection %d schema not found", collectionID)
 	}
 	primary, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, errors.Join(status.NewUnrecoverableError("row-write schema has no primary key"), err)
-	}
-	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
-	if err != nil {
-		return nil, insertOrUpsertBodyDecodeError(ctx, err)
-	}
-	err = message.ValidateInsertOrUpsert(header, body, primary)
-	if err != nil {
-		return nil, status.NewUnrecoverableError("invalid row-write body: %v", err)
-	}
-	if (body.GetPartialUpdateCas() != nil) != message.HasPartialUpdateCAS(msg) {
-		return nil, status.NewUnrecoverableError("row-write CAS marker and proof differ")
 	}
 	mutable.primary = primary
 	materialized := false
@@ -632,11 +626,26 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// One partition selects every row: projection already knows canonical column
-	// framing, so validate producer accounting without decoding ordinary values.
-	// Multiple partitions still use exact selected-row sizing.
+	// Read the projection lazily only for single-partition logical sizing or
+	// delete-effect byte accounting. Multi-partition writes compute sizes from
+	// decoded rows directly.
+	var projection *message.InsertOrUpsertProjection
+	readProjection := func() (*message.InsertOrUpsertProjection, error) {
+		if projection == nil {
+			var err error
+			projection, err = message.ReadInsertOrUpsertProjection(ctx, msg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return projection, nil
+	}
 	sizes := []uint64(nil)
 	if len(header.GetPartitions()) == 1 && !materialized {
+		body, err := readProjection()
+		if err != nil {
+			return nil, insertOrUpsertBodyDecodeError(ctx, err)
+		}
 		size, exact, err := body.SinglePartitionBinarySize(primary)
 		if err != nil {
 			return nil, insertOrUpsertBodyDecodeError(ctx, err)
@@ -676,10 +685,15 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, insertOrUpsertSizingError(err)
 		}
 	}
-	session := txn.GetTxnSessionFromContext(ctx)
-	if err := checkDMLRecordBudget(ctx, msg, header.GetPartitions()); err != nil {
-		return nil, err
+	var deleteBytes uint64
+	if header.GetDeleteRows() > 0 {
+		body, err := readProjection()
+		if err != nil {
+			return nil, insertOrUpsertBodyDecodeError(ctx, err)
+		}
+		deleteBytes = uint64(proto.Size(&message.UpsertMessageBody{DeleteEffects: body.GetDeleteEffects()}))
 	}
+	session := txn.GetTxnSessionFromContext(ctx)
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
 	for index, partition := range header.GetPartitions() {
 		partition.BinarySize = sizes[index]
@@ -688,20 +702,27 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			requests[index].TxnSession = session
 		}
 	}
-	assignments, err := impl.shardManager.AssignSegments(requests)
+	// Check the final encoded properties once all segment IDs are chosen,
+	// before AssignSegments charges segment accounting or RecordDelete runs.
+	assignments, err := impl.shardManager.AssignSegments(requests, func(segmentIDs []int64) error {
+		for index, segmentID := range segmentIDs {
+			header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: segmentID}
+		}
+		mutable.overwriteHeader()
+		_, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx))
+		return err
+	})
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	for index, assignment := range assignments {
+	for _, assignment := range assignments {
 		defer assignment.Ack()
-		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
-	mutable.overwriteHeader()
 	if header.GetDeleteRows() > 0 {
-		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), uint64(proto.Size(&message.UpsertMessageBody{DeleteEffects: body.GetDeleteEffects()})))
+		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}
 
 	return appendOp(ctx, msg)

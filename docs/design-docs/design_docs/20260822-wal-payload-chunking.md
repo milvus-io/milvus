@@ -25,11 +25,13 @@ The payload budget subtracts the encoded message properties as well as `pulsar.m
 The lock interceptor captures the active backend/config budget under the WAL lock,
 after any backend switch; it does not perform generic message admission. Shard DML
 checks and final chunking use the same budget for that attempt. Redo captures a
-fresh value. Before segment assignment or delete accounting, the shard handler
-rejects properties that leave insufficient space. It reserves at most 64 encoded
-bytes per partition for binary-size and segment-ID growth, plus 1 KiB for bounded
-metadata and enclosing encoding lengths. This calculation reuses the decoded
-partition count and property lengths without cloning or marshaling headers.
+fresh value. For Insert V2/Upsert, `AssignSegments` chooses the receiving-cluster
+segment IDs, overwrites the header with the final binary sizes and segment IDs,
+and validates the final encoded properties with `RecordPayloadBudget` in its
+`beforeCommit` callback before charging segment or delete accounting. Delete and
+legacy Insert validate `RecordPayloadBudget` before recording deletes or
+assigning segments. No property-growth estimator or separate replication reserve
+is needed.
 
 AlterCollection, SchemaChange, ManualFlush and TruncateCollection fill the local
 segment list without pre-mutation size callbacks. Replicated messages replace
@@ -42,9 +44,8 @@ size errors. Physical chunking still uses actual final properties to size payloa
 
 Each MVCCBarrier contains every pending scope in one message; scopes are never
 split into batches. Volatile confirmations carrying the internal NotPersisted hint
-skip physical budget capture and append. Control messages do not need the DML
-assignment/headroom reserve. None of these checks negotiate external broker limits
-or change the existing live-configuration/retry boundary below.
+skip physical budget capture and append. None of these checks negotiate external
+broker limits or change the existing live-configuration/retry boundary below.
 
 The backend retry loop retains the same TimeTick and chunk bytes until success or writer shutdown/fencing. It does not shrink an already-retrying record after a live configuration change. A misconfigured external cap can therefore still cause retries. No new retry policy is part of chunking.
 

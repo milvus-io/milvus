@@ -52,12 +52,9 @@ const (
 	// 256 KiB.
 	minWALMessageSize = 256 * 1024
 
-	// WALRecordPropertyGrowthReserve leaves fixed metadata/encoding headroom
-	// after shard DML admission (including repeated broker encoding).
-	WALRecordPropertyGrowthReserve = 1024
-	// MinWALRecordBudget leaves space for existing control-message properties,
-	// interceptor growth and a positive payload after the framing reserve.
-	MinWALRecordBudget = 4 * WALRecordPropertyGrowthReserve
+	// MinWALRecordBudget leaves minimum physical record headroom for
+	// properties and chunk payloads after the framing reserve.
+	MinWALRecordBudget = 4 * 1024
 
 	// defaultPulsarMessageReserveSize is the headroom kept outside the plaintext
 	// message body for the streaming message header, cipher metadata/expansion,

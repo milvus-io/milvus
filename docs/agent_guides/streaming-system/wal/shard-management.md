@@ -37,11 +37,13 @@ See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/
 
 ## Physical record budget
 
-Before segment assignment or delete accounting, the shard handler checks the
-message's properties against the append attempt's budget. Insert V2/Upsert and
-legacy Insert reserve a conservative encoded growth bound for each partition's
-binary size and receiving-cluster segment ID. The check uses the already decoded
-partition count and property lengths; it does not clone or re-encode a header.
+Before charging segment rows/bytes or delete accounting, the shard handler
+checks the message's final encoded properties against the append attempt's
+budget via `RecordPayloadBudget`. For Insert V2/Upsert, `AssignSegments` runs
+this check in its `beforeCommit` callback after choosing segment IDs and
+overwriting the header, before `AllocRowsBatch` or `RecordDelete` mutates
+accounting. Delete and legacy Insert check `RecordPayloadBudget` before
+recording deletes or assigning segments.
 A rejected DML reaches neither accounting nor downstream CAS tracking.
 
 Flush/schema DDL instead fills the complete local segment list normally, without
