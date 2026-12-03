@@ -9,9 +9,11 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <google/protobuf/text_format.h>
 #include <gtest/gtest.h>
 
 #include "knowhere/comp/index_param.h"
+#include "segcore/Collection.h"
 #include "segcore/collection_c.h"
 #include "test_utils/c_api_test_utils.h"
 
@@ -95,10 +97,22 @@ TEST(CApiTest, SetIndexMetaTest) {
     auto collection = NewCollection(get_default_schema_config().c_str());
 
     milvus::proto::segcore::CollectionIndexMeta indexMeta;
-    indexMeta.ParseFromString(get_default_index_meta());
-    char buffer[indexMeta.ByteSizeLong()];
-    indexMeta.SerializeToArray(buffer, indexMeta.ByteSizeLong());
-    SetIndexMeta(collection, buffer, indexMeta.ByteSizeLong());
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+        get_default_index_meta(), &indexMeta));
+    std::string buffer;
+    ASSERT_TRUE(indexMeta.SerializeToString(&buffer));
+    auto status = SetIndexMeta(collection, buffer.data(), buffer.size());
+    ASSERT_EQ(status.error_code, Success);
+    auto* native = static_cast<milvus::segcore::Collection*>(collection);
+    auto previous = native->get_index_meta();
+    const char malformed = static_cast<char>(0xff);
+    status = SetIndexMeta(collection, &malformed, 1);
+    ASSERT_NE(status.error_code, Success);
+    free(const_cast<char*>(status.error_msg));
+    ASSERT_EQ(native->get_index_meta(), previous);
+    status = SetIndexMeta(collection, &malformed, 0);
+    ASSERT_EQ(status.error_code, Success);
+    ASSERT_NE(native->get_index_meta(), previous);
     DeleteCollection(collection);
 }
 

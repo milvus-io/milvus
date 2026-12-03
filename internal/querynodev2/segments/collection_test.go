@@ -17,8 +17,10 @@
 package segments
 
 import (
+	"context"
 	"testing"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -26,8 +28,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/pkg/v2/common"
+	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -352,4 +356,71 @@ func (s *CollectionManagerSuite) TestPutOrRefUpdateIndexMeta() {
 
 func TestCollectionManager(t *testing.T) {
 	suite.Run(t, new(CollectionManagerSuite))
+}
+
+func (s *CollectionManagerSuite) TestIndexMetaIgnoresOlderList() {
+	coll := s.cm.Get(1)
+	oldMeta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	schema := coll.Schema()
+	newVecFieldID := int64(200)
+	newMeta := proto.Clone(oldMeta).(*segcorepb.CollectionIndexMeta)
+	newMeta.IndexMetas = append(newMeta.IndexMetas, &segcorepb.FieldIndexMeta{CollectionID: 1, FieldID: newVecFieldID, IndexName: "new_index"})
+	hasNewField := func() bool {
+		return lo.ContainsBy(coll.GetCCollection().IndexMeta().GetIndexMetas(), func(m *segcorepb.FieldIndexMeta) bool {
+			return m.GetFieldID() == newVecFieldID
+		})
+	}
+
+	s.Require().NoError(s.cm.PutOrRef(1, schema, newMeta, &querypb.LoadMetaInfo{IndexInfoVersion: 20}))
+	defer s.cm.Unref(1, 1)
+	s.True(hasNewField())
+
+	// A load that listed the indexes before the new one was created arrives late.
+	s.Require().NoError(s.cm.PutOrRef(1, schema, oldMeta, &querypb.LoadMetaInfo{IndexInfoVersion: 10}))
+	defer s.cm.Unref(1, 1)
+	s.True(hasNewField())
+
+	oldInfos := lo.Map(oldMeta.GetIndexMetas(), func(m *segcorepb.FieldIndexMeta, _ int) *indexpb.IndexInfo {
+		return &indexpb.IndexInfo{CollectionID: 1, FieldID: m.GetFieldID(), IndexName: m.GetIndexName(), IndexParams: m.GetIndexParams()}
+	})
+	s.NoError(s.cm.UpdateIndexMeta(context.Background(), 1, oldInfos, 15))
+	s.True(hasNewField())
+	s.NoError(s.cm.UpdateIndexMeta(context.Background(), 1, oldInfos, 30))
+	s.False(hasNewField())
+
+	s.ErrorIs(s.cm.UpdateIndexMeta(context.Background(), 404, oldInfos, 40), merr.ErrServiceNotReady)
+
+	// Exercise the native plan that actually observes the pushed definition.
+	// The schema, segments and target stay fixed across both search requests.
+	s.Require().NoError(s.cm.UpdateIndexMeta(context.Background(), 1, nil, 40))
+	_, err := mock_segcore.GenSearchPlanAndRequests(coll.GetCCollection(), nil, mock_segcore.IndexHNSW, 1)
+	s.Require().ErrorContains(err, "is not loaded")
+	s.Require().NoError(s.cm.UpdateIndexMeta(context.Background(), 1, oldInfos, 50))
+	request, err := mock_segcore.GenSearchPlanAndRequests(coll.GetCCollection(), nil, mock_segcore.IndexHNSW, 1)
+	s.Require().NoError(err)
+	request.Delete()
+}
+
+func (s *CollectionManagerSuite) TestPublishedIndexMetaReplacesGPUAndSurvivesStaleLoad() {
+	ctx := context.Background()
+	schema := s.cm.Get(1).Schema()
+	s.Require().NoError(s.cm.PutOrRef(2, schema, &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{IndexInfoVersion: 20}))
+	defer s.cm.Unref(2, 1)
+	coll := s.cm.Get(2)
+	gpu := []*indexpb.IndexInfo{{
+		CollectionID: 2, FieldID: 200, IndexID: 300,
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_IVF_FLAT"}},
+	}}
+	s.Require().NoError(s.cm.UpdateIndexMeta(ctx, 2, gpu, 10))
+	s.Empty(coll.GetCCollection().IndexMeta().GetIndexMetas())
+	s.False(coll.IsGpuIndex())
+
+	s.Require().NoError(s.cm.UpdateIndexMeta(ctx, 2, gpu, 30))
+	s.Require().True(coll.IsGpuIndex())
+	s.Equal(int64(200), coll.GetCCollection().IndexMeta().GetIndexMetas()[0].GetFieldID())
+	s.Require().NoError(s.cm.PutOrRef(2, schema, &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{IndexInfoVersion: 40}))
+	defer s.cm.Unref(2, 1)
+	s.False(coll.IsGpuIndex())
+	s.Require().NoError(s.cm.UpdateIndexMeta(ctx, 2, gpu, 35))
+	s.Empty(coll.GetCCollection().IndexMeta().GetIndexMetas())
 }

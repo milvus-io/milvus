@@ -18,6 +18,7 @@
 package datacoord
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -66,7 +67,9 @@ type indexMeta struct {
 	// collectionIndexes records which indexes are on the collection
 	// collID -> indexID -> index
 	fieldIndexLock sync.RWMutex
-	indexes        map[UniqueID]map[UniqueID]*model.Index
+	// Each cell identifies a committed definition snapshot, including an empty list.
+	definitionVersions map[int64]*uint64
+	indexes            map[UniqueID]map[UniqueID]*model.Index
 
 	// buildID2Meta records building index meta information of the segment
 	segmentBuildInfo *segmentBuildInfo
@@ -254,6 +257,10 @@ func (m *indexMeta) reloadFromKV(collectionIDs []int64) error {
 func (m *indexMeta) updateCollectionIndex(index *model.Index) {
 	if _, ok := m.indexes[index.CollectionID]; !ok {
 		m.indexes[index.CollectionID] = make(map[UniqueID]*model.Index)
+	}
+	previous := m.indexes[index.CollectionID][index.IndexID]
+	if m.definitionVersions[index.CollectionID] != nil && !proto.Equal(model.MarshalIndexModel(previous), model.MarshalIndexModel(index)) {
+		delete(m.definitionVersions, index.CollectionID)
 	}
 	m.indexes[index.CollectionID][index.IndexID] = index
 }
@@ -872,6 +879,54 @@ func (m *indexMeta) GetIndexesForCollection(collID UniqueID, indexName string) [
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 
+	return m.getIndexesForCollectionLocked(collID, indexName)
+}
+
+// GetIndexSnapshot binds a TSO to a committed definition list. Allocating it
+// outside fieldIndexLock keeps unrelated collections and DDL moving. A DDL
+// that replaced the list while allocation was in flight invalidates the cell.
+func (m *indexMeta) GetIndexSnapshot(ctx context.Context, collID int64, allocate func(context.Context) (uint64, error)) ([]*model.Index, int64, error) {
+	for {
+		m.fieldIndexLock.RLock()
+		cell := m.definitionVersions[collID]
+		if cell != nil && *cell != 0 {
+			indexes, version := m.getIndexesForCollectionLocked(collID, ""), *cell
+			m.fieldIndexLock.RUnlock()
+			slices.SortFunc(indexes, func(a, b *model.Index) int { return cmp.Compare(a.IndexID, b.IndexID) })
+			return indexes, int64(version), nil
+		}
+		m.fieldIndexLock.RUnlock()
+
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions == nil {
+			m.definitionVersions = make(map[int64]*uint64)
+		}
+		cell = m.definitionVersions[collID]
+		if cell == nil {
+			cell = new(uint64)
+			m.definitionVersions[collID] = cell
+		}
+		m.fieldIndexLock.Unlock()
+
+		ts, err := allocate(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ts == 0 {
+			return nil, 0, merr.WrapErrServiceInternal("TSO returned zero for index definition version")
+		}
+		m.fieldIndexLock.Lock()
+		if m.definitionVersions[collID] == cell && *cell == 0 {
+			*cell = ts
+		}
+		m.fieldIndexLock.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func (m *indexMeta) getIndexesForCollectionLocked(collID UniqueID, indexName string) []*model.Index {
 	indexInfos := make([]*model.Index, 0)
 	for _, index := range m.indexes[collID] {
 		if index.IsDeleted {
@@ -944,7 +999,7 @@ func (m *indexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 
 	deletedSet := make(map[UniqueID]struct{}, len(indexes))
 	for _, index := range indexes {
-		m.indexes[index.CollectionID][index.IndexID] = index
+		m.updateCollectionIndex(index)
 		deletedSet[index.IndexID] = struct{}{}
 	}
 
@@ -1361,6 +1416,9 @@ func (m *indexMeta) RemoveIndex(ctx context.Context, collID, indexID UniqueID) e
 		return err
 	}
 
+	if idx := m.indexes[collID][indexID]; idx != nil && !idx.IsDeleted {
+		delete(m.definitionVersions, collID)
+	}
 	delete(m.indexes[collID], indexID)
 	if len(m.indexes[collID]) == 0 {
 		delete(m.indexes, collID)

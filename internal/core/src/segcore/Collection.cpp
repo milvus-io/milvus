@@ -55,10 +55,7 @@ Collection::parseIndexMeta(const void* index_proto, const int64_t length) {
     milvus::proto::segcore::CollectionIndexMeta indexMeta;
     auto suc = indexMeta.ParseFromArray(index_proto, length);
 
-    if (!suc) {
-        LOG_ERROR("unmarshal index meta string failed");
-        return;
-    }
+    AssertInfo(suc, "failed to parse collection index metadata");
 
     auto new_index_meta = std::make_shared<CollectionIndexMeta>(indexMeta);
     LOG_INFO("index meta info: {}", new_index_meta->ToString());

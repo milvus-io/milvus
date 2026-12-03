@@ -39,6 +39,12 @@ type DDLCallbacks struct {
 	*Server
 }
 
+func (c *DDLCallbacks) notifyIndexDefinitionsChanged(collectionID int64) {
+	if c.indexDefinitionsChanged != nil {
+		c.indexDefinitionsChanged(collectionID)
+	}
+}
+
 func (c *DDLCallbacks) registerIndexCallbacks() {
 	registry.RegisterCreateIndexV2AckCallback(c.createIndexV2AckCallback)
 	registry.RegisterAlterIndexV2AckCallback(c.alterIndexV2AckCallback)

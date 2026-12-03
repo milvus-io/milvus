@@ -51,6 +51,7 @@ type Broker interface {
 	GetRecoveryInfoV2(ctx context.Context, collectionID UniqueID, partitionIDs ...UniqueID) ([]*datapb.VchannelInfo, []*datapb.SegmentInfo, error)
 	DescribeDatabase(ctx context.Context, dbName string) (*rootcoordpb.DescribeDatabaseResponse, error)
 	GetCollectionLoadInfo(ctx context.Context, collectionID UniqueID) ([]string, int64, error)
+	ListIndexesWithVersion(ctx context.Context, collectionID int64) ([]*indexpb.IndexInfo, int64, error)
 }
 
 type CoordinatorBroker struct {
@@ -392,23 +393,31 @@ func (broker *CoordinatorBroker) describeIndex(ctx context.Context, collectionID
 }
 
 func (broker *CoordinatorBroker) ListIndexes(ctx context.Context, collectionID UniqueID) ([]*indexpb.IndexInfo, error) {
+	infos, _, err := broker.listIndexes(ctx, collectionID, false)
+	return infos, err
+}
+
+func (broker *CoordinatorBroker) ListIndexesWithVersion(ctx context.Context, collectionID int64) ([]*indexpb.IndexInfo, int64, error) {
+	return broker.listIndexes(ctx, collectionID, true)
+}
+
+func (broker *CoordinatorBroker) listIndexes(ctx context.Context, collectionID int64, withVersion bool) ([]*indexpb.IndexInfo, int64, error) {
 	log := log.Ctx(ctx).With(zap.Int64("collectionID", collectionID))
 	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
 	defer cancel()
 
 	resp, err := broker.mixCoord.ListIndexes(ctx, &indexpb.ListIndexesRequest{
-		CollectionID: collectionID,
+		CollectionID:          collectionID,
+		WithDefinitionVersion: withVersion,
 	})
-
-	err = merr.CheckRPCCall(resp, err)
-	if err != nil {
+	if err := merr.CheckRPCCall(resp, err); err != nil {
 		if errors.Is(err, merr.ErrServiceUnimplemented) {
 			log.Warn("datacoord does not implement ListIndex API fallback to DescribeIndex")
-			return broker.describeIndex(ctx, collectionID)
+			infos, err := broker.describeIndex(ctx, collectionID)
+			return infos, 0, err
 		}
 		log.Warn("failed to fetch index meta", zap.Error(err))
-		return nil, err
+		return nil, 0, err
 	}
-
-	return resp.GetIndexInfos(), nil
+	return resp.GetIndexInfos(), resp.GetDefinitionVersion(), nil
 }

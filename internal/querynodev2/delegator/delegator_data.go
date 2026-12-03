@@ -506,6 +506,19 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		return err
 	}
 
+	// Reuse the forwarded load to bring a joining worker up to the shard's
+	// desired version, including loads that were scheduled before the DDL.
+	sd.indexMetaMu.Lock()
+	version, infos := sd.indexMeta.version, sd.indexMeta.infos
+	sd.indexMetaMu.Unlock()
+	if req.GetLoadMeta().GetIndexInfoVersion() < version {
+		req = typeutil.Clone(req)
+		if req.LoadMeta == nil {
+			req.LoadMeta = &querypb.LoadMetaInfo{}
+		}
+		req.LoadMeta.IndexInfoVersion = version
+		req.IndexInfoList = infos
+	}
 	req.Base.TargetID = targetNodeID
 	log.Debug("worker loads segments...")
 
@@ -515,9 +528,12 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		// Join any identical in-flight load, but stop waiting when this
 		// caller's ctx ends; the shared load keeps running for its initiator.
 		select {
-		case res := <-sd.sf.DoChan(fmt.Sprintf("%d-%d", nodeID, segmentID), func() (struct{}, error) {
-			return struct{}{}, worker.LoadSegments(ctx, req)
+		case res := <-sd.sf.DoChan(fmt.Sprintf("%d-%d", nodeID, segmentID), func() (int64, error) {
+			return req.GetLoadMeta().GetIndexInfoVersion(), worker.LoadSegments(ctx, req)
 		}):
+			if res.Err == nil && res.Val < req.GetLoadMeta().GetIndexInfoVersion() {
+				return merr.WrapErrServiceNotReadyMsg("shared load installed index version %d, need %d", res.Val, req.GetLoadMeta().GetIndexInfoVersion())
+			}
 			return res.Err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -550,6 +566,9 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 		return err
 	}
 	log.Debug("work loads segments done")
+	// The load may have created the collection on the node with an older index
+	// list. Invalidate any cached acknowledgement for that worker.
+	sd.forgetIndexMetaWorker(targetNodeID, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion())
 
 	if req.GetLoadScope() == querypb.LoadScope_Index || req.GetLoadScope() == querypb.LoadScope_Reopen {
 		return nil
@@ -627,14 +646,21 @@ func (sd *shardDelegator) withPostLoadLimit(ctx context.Context, fn func() error
 	return fn()
 }
 
-func (sd *shardDelegator) addDistributionIfVersionOK(version uint64, entries ...SegmentEntry) error {
+func (sd *shardDelegator) addDistributionIfVersionOK(version uint64, indexVersion int64, entries ...SegmentEntry) error {
 	sd.schemaChangeMutex.Lock()
 	defer sd.schemaChangeMutex.Unlock()
 	if version < sd.schemaVersion {
 		return merr.WrapErrServiceInternal("schema version changed")
 	}
 
-	// alter distribution
+	// Order membership publication with the snapshot used for index fan-out.
+	// A later DDL will see this worker. If a DDL raced this load, QueryCoord
+	// retries the load with the newer definitions before the segment is visible.
+	sd.indexMetaMu.Lock()
+	defer sd.indexMetaMu.Unlock()
+	if len(entries) > 0 && indexVersion < sd.indexMeta.version {
+		return merr.WrapErrServiceNotReadyMsg("load index version %d is behind shard version %d", indexVersion, sd.indexMeta.version)
+	}
 	sd.distribution.AddDistributions(entries...)
 	return nil
 }
@@ -952,7 +978,7 @@ func (sd *shardDelegator) loadStreamDelete(ctx context.Context,
 			// Atomically add to distribution while still holding RLock, so no
 			// ProcessDelete can run between "deletes applied" and "segment
 			// visible".
-			if err := sd.addDistributionIfVersionOK(schemaVersion, entries...); err != nil {
+			if err := sd.addDistributionIfVersionOK(schemaVersion, req.GetLoadMeta().GetIndexInfoVersion(), entries...); err != nil {
 				sd.deleteMut.RUnlock()
 				return err
 			}
@@ -988,7 +1014,7 @@ func (sd *shardDelegator) loadStreamDelete(ctx context.Context,
 					zap.Int64("bfCost", time.Since(start).Milliseconds()),
 				)
 			}
-			if err := sd.addDistributionIfVersionOK(schemaVersion, entries...); err != nil {
+			if err := sd.addDistributionIfVersionOK(schemaVersion, req.GetLoadMeta().GetIndexInfoVersion(), entries...); err != nil {
 				sd.deleteMut.RUnlock()
 				return err
 			}
