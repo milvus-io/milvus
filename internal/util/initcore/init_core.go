@@ -879,9 +879,11 @@ func SetupCoreConfigChangelCallback() {
 			if err != nil {
 				return err
 			}
-			UpdateExprResCacheEnable(enable)
 			if enable {
+				// Applying the configuration enables the cache only on success.
 				UpdateExprResCacheConfig()
+			} else {
+				UpdateExprResCacheEnable(false)
 			}
 			return nil
 		})
@@ -898,7 +900,6 @@ func SetupCoreConfigChangelCallback() {
 		paramtable.Get().QueryNodeCfg.ExprResCacheMaterializationMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemCompressionEnabled.RegisterCallback(updateExprResCacheConfigCallback)
-		paramtable.Get().QueryNodeCfg.ExprResCacheMemEnableGrowing.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheDiskMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheDiskMaxFileSizeBytes.RegisterCallback(updateExprResCacheConfigCallback)
 
@@ -984,12 +985,6 @@ func InitGeometryCache(params *paramtable.ComponentParam) error {
 func InitGISSplitFusion(params *paramtable.ComponentParam) error {
 	enableGISSplitFusion := C.bool(params.QueryNodeCfg.EnableGISSplitFusion.GetAsBool())
 	C.SegcoreSetEnableGISSplitFusion(enableGISSplitFusion)
-	return nil
-}
-
-func InitScanPinPolicy(params *paramtable.ComponentParam) error {
-	cursorOwnsPin := C.bool(params.QueryNodeCfg.ScanCursorOwnsPin.GetAsBool())
-	C.SegcoreSetScanCursorOwnsPin(cursorOwnsPin)
 	return nil
 }
 

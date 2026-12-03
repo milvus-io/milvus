@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -63,6 +64,7 @@ func NewSyncTask(ctx context.Context,
 	storageVersion int64,
 	useLoonFFI bool,
 	storageConfig *indexpb.StorageConfig,
+	importTarget *indexcgopb.StoragePluginContext,
 ) (syncmgr.Task, error) {
 	metaCache := metaCaches[vchannel]
 	if _, ok := metaCache.GetSegmentByID(segmentID); !ok {
@@ -92,7 +94,7 @@ func NewSyncTask(ctx context.Context,
 	}
 
 	syncPack := &syncmgr.SyncPack{}
-	syncPack.WithInsertData([]*storage.InsertData{insertData}).
+	syncPack.WithPluginContext(importTarget).WithInsertData([]*storage.InsertData{insertData}).
 		WithDeleteData(deleteData).
 		WithCollectionID(collectionID).
 		WithPartitionID(partitionID).
@@ -750,7 +752,8 @@ func GetInsertDataRowCount(data *storage.InsertData, schema *schemapb.Collection
 			continue
 		}
 
-		// each collection must contains at least one vector field, there must be one field that row number is not 0
+		// any field that carries rows decides the row count; readers reject a
+		// file that provides no field of the collection, so at least one does
 		if fd.RowNum() != 0 {
 			return fd.RowNum(), fieldID
 		}

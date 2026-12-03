@@ -15,6 +15,7 @@
 package packed
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // compoundStatsLogIdx is the log index that identifies compound stats format.
@@ -51,6 +53,7 @@ type StatsResolver struct {
 	manifestStats  map[string]ManifestStat
 	manifestLoaded bool
 	manifestErr    error
+	manifestOrigin ManifestReadOrigin
 }
 
 // NewStatsResolver creates a StatsResolver. Pass a non-empty manifestPath
@@ -77,6 +80,21 @@ func NewStatsResolverFromLoadInfo(loadInfo *querypb.SegmentLoadInfo) *StatsResol
 	}
 }
 
+// WithLoadManifest reuses the stats decoded for this load operation.
+func (r *StatsResolver) WithLoadManifest(ctx context.Context) *StatsResolver {
+	return r.WithManifest(LoadManifestFromContext(ctx, r.manifestPath))
+}
+
+// WithManifest uses the provided revision if it matches the load info.
+func (r *StatsResolver) WithManifest(manifest *LoadManifest) *StatsResolver {
+	if manifest.Matches(r.manifestPath) {
+		r.manifestStats = manifest.stats
+		r.manifestErr = nil
+		r.manifestLoaded = true
+	}
+	return r
+}
+
 // NewStatsResolverFromSegmentInfo creates a fully-populated StatsResolver from a
 // datapb.SegmentInfo. This is the preferred constructor for DataNode call sites.
 func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
@@ -92,6 +110,11 @@ func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
 
 func (r *StatsResolver) WithStatslogs(s []*datapb.FieldBinlog) *StatsResolver {
 	r.statslogs = s
+	return r
+}
+
+func (r *StatsResolver) WithManifestReadOrigin(origin ManifestReadOrigin) *StatsResolver {
+	r.manifestOrigin = origin
 	return r
 }
 
@@ -115,38 +138,46 @@ func (r *StatsResolver) isManifest() bool {
 	return r.manifestPath != ""
 }
 
+// BloomFilterMetadata returns the PK stats paths and estimated memory size.
+// The paths remain valid after Close.
+func (m *LoadManifest) BloomFilterMetadata(pkFieldID int64) ([]string, int64) {
+	stat := m.stats[fmt.Sprintf("bloom_filter.%d", pkFieldID)]
+	return stat.bloomFilterPaths(), stat.bloomFilterMemorySize()
+}
+
 // BloomFilterPaths returns bloom filter file paths for a segment.
 // Compound stats format is handled transparently — if a compound stats file
 // is found, only that single path is returned.
-func (r *StatsResolver) BloomFilterPaths(pkFieldID int64) ([]string, error) {
+func (r *StatsResolver) BloomFilterPaths(ctx context.Context, pkFieldID int64) ([]string, error) {
 	if !r.isManifest() {
 		return filterPKStatsBinlogs(r.statslogs, pkFieldID), nil
 	}
 
-	if err := r.loadManifest(); err != nil {
+	if err := r.loadManifest(ctx); err != nil {
 		return nil, err
 	}
 
 	key := fmt.Sprintf("bloom_filter.%d", pkFieldID)
-	stat, ok := r.manifestStats[key]
-	if !ok || len(stat.Paths) == 0 {
-		return nil, nil
-	}
+	return r.manifestStats[key].bloomFilterPaths(), nil
+}
 
-	resolved := r.resolveStatPaths(stat.Paths)
-	for i, p := range stat.Paths {
+func (stat ManifestStat) bloomFilterPaths() []string {
+	if len(stat.Paths) == 0 {
+		return nil
+	}
+	for _, p := range stat.Paths {
 		_, logidx := path.Split(p)
 		if logidx == compoundStatsLogIdx {
-			return []string{resolved[i]}, nil
+			return []string{p}
 		}
 	}
-	return resolved, nil
+	return stat.Paths
 }
 
 // BloomFilterMemorySize returns the estimated memory size for bloom filters.
 // For manifest: reads memory_size metadata. For legacy: sums MemorySize from
 // the FieldBinlog matching pkFieldID. Returns 0 if unavailable.
-func (r *StatsResolver) BloomFilterMemorySize(pkFieldID int64) (int64, error) {
+func (r *StatsResolver) BloomFilterMemorySize(ctx context.Context, pkFieldID int64) (int64, error) {
 	if !r.isManifest() {
 		var total int64
 		for _, fb := range r.statslogs {
@@ -159,26 +190,24 @@ func (r *StatsResolver) BloomFilterMemorySize(pkFieldID int64) (int64, error) {
 		return total, nil
 	}
 
-	if err := r.loadManifest(); err != nil {
+	if err := r.loadManifest(ctx); err != nil {
 		return 0, err
 	}
 
 	key := fmt.Sprintf("bloom_filter.%d", pkFieldID)
-	stat, ok := r.manifestStats[key]
-	if !ok {
-		return 0, nil
-	}
+	return r.manifestStats[key].bloomFilterMemorySize(), nil
+}
 
-	memStr, ok := stat.Metadata["memory_size"]
-	if !ok || memStr == "" {
-		return 0, nil
+func (stat ManifestStat) bloomFilterMemorySize() int64 {
+	memStr := stat.Metadata["memory_size"]
+	if memStr == "" {
+		return 0
 	}
-
 	memSize, err := strconv.ParseInt(memStr, 10, 64)
 	if err != nil {
-		return 0, nil
+		return 0
 	}
-	return memSize, nil
+	return memSize
 }
 
 // BM25StatsPaths returns BM25 stat file paths grouped by field ID.
@@ -187,7 +216,7 @@ func (r *StatsResolver) BM25StatsPaths() (map[int64][]string, error) {
 		return filterBM25Stats(r.bm25Logs), nil
 	}
 
-	if err := r.loadManifest(); err != nil {
+	if err := r.loadManifest(context.Background()); err != nil {
 		return nil, err
 	}
 
@@ -251,7 +280,7 @@ func (r *StatsResolver) textAndJSONIndexStatsWithBasePaths(includeAllJSON bool) 
 		}
 	}
 
-	if err := r.loadManifest(); err != nil {
+	if err := r.loadManifest(context.Background()); err != nil {
 		return &StatsResultWithErr{err: err}
 	}
 
@@ -392,13 +421,15 @@ func stripBasePathPrefix(paths []string, basePath string) []string {
 }
 
 // loadManifest lazily loads and caches the manifest stats via FFI.
-func (r *StatsResolver) loadManifest() error {
+func (r *StatsResolver) loadManifest(ctx context.Context) error {
 	if r.manifestLoaded {
 		return r.manifestErr
 	}
 	r.manifestLoaded = true
 
-	stats, err := GetManifestStats(r.manifestPath, r.storageConfig, r.talonStage)
+	statsTimer := manifestStats.Begin()
+	stats, err := getManifestStats(ctx, r.manifestPath, r.storageConfig, r.manifestOrigin, r.talonStage)
+	statsTimer.End(err)
 	if err != nil {
 		r.manifestErr = merr.Wrap(err, "failed to get manifest stats")
 		return r.manifestErr
@@ -463,3 +494,5 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 	}
 	return result
 }
+
+var manifestStats = stage.New("storage", "manifest", "extract_stats_total")

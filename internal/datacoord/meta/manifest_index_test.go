@@ -28,7 +28,7 @@ import (
 )
 
 func TestManifestIndexFileKeysRejectPathTraversal(t *testing.T) {
-	_, ok := manifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
+	_, ok := packed.ManifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
 		IndexName:             "index",
 		IndexType:             "HNSW",
 		Path:                  "index_v1/1/2/3/102/4",
@@ -61,7 +61,7 @@ func TestValidateManifestIndexPublishable(t *testing.T) {
 }
 
 func TestManifestIndexFilePathInfoIgnoresLegacyProperties(t *testing.T) {
-	info, ok := manifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
+	info, ok := packed.ManifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
 		IndexName: "index", IndexType: "FLAT",
 		Path:                  "files/insert_log/1/2/3/_index/102/4",
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
@@ -73,7 +73,7 @@ func TestManifestIndexFilePathInfoIgnoresLegacyProperties(t *testing.T) {
 }
 
 func TestManifestIndexFilePathInfoPreservesIndexType(t *testing.T) {
-	info, ok := manifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
+	info, ok := packed.ManifestIndexFilePathInfo(3, packed.ManifestIndexInfo{
 		IndexName: "custom_vector", IndexType: "HNSW_SQ",
 		Path: "index_v1/1/2/3/102/4", IndexFileKeys: []string{"index.bin"},
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
@@ -83,4 +83,12 @@ func TestManifestIndexFilePathInfoPreservesIndexType(t *testing.T) {
 	require.Equal(t, "HNSW_SQ", info.GetIndexType())
 	require.Equal(t, "HNSW_SQ", GetIndexType(info.GetIndexParams()))
 	require.Equal(t, "custom_vector", info.GetIndexName())
+}
+
+func TestManifestIndexFilePathInfoPreservesEncryption(t *testing.T) {
+	for _, state := range []indexpb.IndexEncryptionState{indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED} {
+		info, ok := packed.ManifestIndexFilePathInfo(3, packed.ManifestIndexInfo{IndexName: "index", IndexType: "STL_SORT", Path: "files/insert_log/1/2/3/_index/102/4", IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED, IndexFileKeys: []string{"index.bin"}, Properties: packed.IndexEncryptionProperties(state)})
+		require.True(t, ok)
+		require.Equal(t, state, info.GetEncryptionState())
+	}
 }

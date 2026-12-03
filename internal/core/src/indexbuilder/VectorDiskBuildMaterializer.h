@@ -152,7 +152,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     void
     ValidateDense(FieldDataBase& batch, size_t physical_rows) const;
 
-    void
+    int64_t
     ValidateSparse(FieldDataBase& batch, size_t physical_rows) const;
 
     size_t

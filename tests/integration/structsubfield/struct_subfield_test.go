@@ -30,6 +30,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
@@ -198,7 +200,17 @@ func (s *StructSubFieldSuite) TestDropProviderMiddleAndLastGuards() {
 
 	lastVector := collectionName("lastvec")
 	s.create(ctx, baseSchema(lastVector, false, true, vectorSchema("vec", false), scalarSchema("mid", schemapb.DataType_Int64, false)))
+	// With common.enableCollectionWithoutVector off the last vector field is protected.
+	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
+		paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key: "false",
+	})
 	s.Require().ErrorContains(s.alterDrop(ctx, lastVector, "S[vec]"), "last vector field")
+	revertGuard()
+	// With the default (on) the drop leaves a collection without a vector field.
+	s.drop(ctx, lastVector, "S[vec]")
+	schemaAfter := s.describe(ctx, lastVector).GetSchema()
+	s.Require().False(typeutil.HasVectorField(schemaAfter))
+	s.Require().Len(schemaAfter.GetStructArrayFields()[0].GetFields(), 1)
 }
 
 func (s *StructSubFieldSuite) TestDropAndReaddSameNameDifferentType() {
@@ -373,8 +385,8 @@ func (s *StructSubFieldSuite) TestLoadFieldsBeforeAndAfterReload() {
 
 // TestBulkImportAfterAddingSubField imports a JSON file written for the schema
 // before the add: the added element-nullable sub-field reads back as one null
-// per element, and a null struct row stays null. Binlog (backup) imports are
-// still rejected, and so is a NumPy file named after the added sub-field.
+// per element, and a null struct row stays null. A NumPy file named after the
+// added sub-field is rejected.
 func (s *StructSubFieldSuite) TestBulkImportAfterAddingSubField() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -383,16 +395,6 @@ func (s *StructSubFieldSuite) TestBulkImportAfterAddingSubField() {
 	s.add(ctx, name, scalarSchema("c", schemapb.DataType_Int64, true))
 
 	resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
-		CollectionName: name, PartitionName: "_default",
-		Files:   []*internalpb.ImportFile{{Paths: []string{"backup/insert_log/", "backup/delta_log/"}}},
-		Options: []*commonpb.KeyValuePair{param("backup", "true")},
-	})
-	s.Require().NoError(err)
-	err = merr.Error(resp.GetStatus())
-	s.Require().ErrorIs(err, merr.ErrParameterInvalid)
-	s.Require().ErrorContains(err, "binlog import (backup restore) into a collection with element-nullable or nested Array field S.c is not supported")
-
-	resp, err = s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		CollectionName: name, Files: []*internalpb.ImportFile{{Paths: []string{"numpy/pk.npy", "numpy/embedding.npy", "numpy/c.npy"}}},
 	})
 	s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err))

@@ -155,34 +155,9 @@ class Chunk {
                    row_nums_);
 
         const auto validity = Validity(offset);
-        const auto* packed = validity.packed_data();
-        AssertInfo(packed != nullptr, "Packed validity data is missing");
-        const auto read_word = [packed](int64_t bit_offset, int bit_count) {
-            const auto byte_offset = bit_offset >> 3;
-            const auto shift = static_cast<int>(bit_offset & 0x07);
-            const auto bytes = (shift + bit_count + 7) >> 3;
-            uint64_t word = 0;
-            const auto low_bytes = std::min(bytes, 8);
-            for (int i = 0; i < low_bytes; ++i) {
-                word |= uint64_t(packed[byte_offset + i]) << (i * 8);
-            }
-            word >>= shift;
-            if (bytes > 8) {
-                word |= uint64_t(packed[byte_offset + 8]) << (64 - shift);
-            }
-            if (bit_count < 64) {
-                word &= (uint64_t{1} << bit_count) - 1;
-            }
-            return word;
-        };
-
-        for (int64_t i = 0; i < count; i += 64) {
-            const auto bit_count =
-                static_cast<int>(std::min<int64_t>(count - i, 64));
-            auto word = read_word(validity.bit_offset() + i, bit_count);
-            TargetBitmapView validity_word(&word, bit_count);
-            target.view(i).inplace_and(validity_word, bit_count);
-        }
+        AssertInfo(validity.packed_data() != nullptr,
+                   "Packed validity data is missing");
+        validity.ApplyMask(target, count);
     }
 
     // Map a logical row offset to its compact physical row slot. This does

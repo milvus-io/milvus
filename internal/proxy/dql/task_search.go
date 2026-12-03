@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -343,6 +344,9 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	}
 	t.schema = collectionInfo.Schema
 	t.SchemaVersion = t.schema.GetVersion()
+	if !typeutil.HasVectorField(t.schema.CollectionSchema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", collectionName)
+	}
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
@@ -829,7 +833,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			Offset:             offset,
 			MetricType:         queryInfo.GetMetricType(),
 			GroupByFieldId:     t.rankParams.GetGroupByFieldId(),
-			GroupSize:          t.rankParams.GetGroupSize(),
+			GroupSize:          max(queryInfo.GetGroupSize(), queryInfo.GetMaxGroupSize()),
 			IgnoreGrowing:      ignoreGrowing,
 			SearchType:         searchType,
 		}
@@ -2237,11 +2241,23 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
+			bound := getLastBound(t.result, iterInfo.LastBound, metricType)
+			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
-				LastBound: getLastBound(t.result, iterInfo.LastBound, metricType),
+				LastBound: bound,
+				Cursor: encodeSearchIterCursor(
+					bound,
+					primaryFieldSchema.GetDataType(),
+					hasPK,
+					pkBytes,
+					elemIdx,
+				),
 			}
 		}
+	}
+	if t.isIterator && !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+		roundSearchScores(t.result.GetResults(), t.queryInfos[0].GetRoundDecimal())
 	}
 
 	fieldsData := t.result.GetResults().GetFieldsData()
@@ -2310,7 +2326,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 }
 
 func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	ctx = grpcclient.WithFailFastOnOverload(retry.WithMaxAttemptsContext(ctx, 1))
 	searchReq := shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID)
 	req := &querypb.SearchRequest{
 		Req:             searchReq,

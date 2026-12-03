@@ -83,7 +83,7 @@
 
 using namespace milvus::index;
 using namespace milvus;
-using namespace milvus::index;
+using milvus::cachinglayer::PinWrapper;
 
 class BuildKeyStatsAccessor {
  public:
