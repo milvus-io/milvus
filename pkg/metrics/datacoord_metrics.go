@@ -88,6 +88,17 @@ var (
 			collectionIDLabelName,
 		}, collectionGaugeAggregateSum)
 
+	DataCoordL0UpdateEntriesNum = newCollectionGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "l0_update_entries_num",
+			Help:      "Number of UPDATE primary key operations in Level zero segments",
+		}, []string{
+			databaseLabelName,
+			collectionIDLabelName,
+		}, collectionGaugeAggregateSum)
+
 	DataCoordL0DeltalogFileNum = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -641,6 +652,7 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(ImportTaskLatency)
 	registry.MustRegister(DataCoordSizeStoredL0Segment)
 	registry.MustRegister(DataCoordL0DeleteEntriesNum)
+	registry.MustRegister(DataCoordL0UpdateEntriesNum)
 	registry.MustRegister(DataCoordL0DeltalogFileNum)
 	registry.MustRegister(DataCoordSegmentDeltalogFileCount)
 	registry.MustRegister(DataCoordSegmentDeltalogSize)
@@ -696,6 +708,9 @@ func CleanupDataCoordWithCollectionID(collectionID int64) {
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 	DataCoordL0DeleteEntriesNum.DeletePartialMatch(prometheus.Labels{
+		collectionIDLabelName: fmt.Sprint(collectionID),
+	})
+	DataCoordL0UpdateEntriesNum.DeletePartialMatch(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 	DataCoordSnapshotCreateDuration.DeletePartialMatch(prometheus.Labels{

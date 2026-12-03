@@ -39,6 +39,7 @@ func resetQuotaDisplayMetrics() {
 	metrics.DataCoordSegmentBinLogFileCount.Reset()
 	metrics.DataCoordNumStoredRows.Reset()
 	metrics.DataCoordL0DeleteEntriesNum.Reset()
+	metrics.DataCoordL0UpdateEntriesNum.Reset()
 	metrics.DataCoordL0DeltalogFileNum.Reset()
 	metrics.DataCoordSegmentDeltalogFileCount.Reset()
 	metrics.DataCoordSegmentDeltalogSize.Reset()
@@ -268,7 +269,7 @@ func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
 				m.MetaStore.PutCollection(&CollectionInfo{ID: id, DatabaseName: "old", Schema: &schemapb.CollectionSchema{Name: strconv.FormatInt(id, 10)}})
 				segment := BuildSegment(id, id, id, "channel")
 				segment.Level = datapb.SegmentLevel_L0
-				segment.Stats = &datapb.Statistics{InsertBinlogSize: 100, InsertBinlogCount: 1, DeleteNumRows: 2, DeltaBinlogCount: 1}
+				segment.Stats = &datapb.Statistics{InsertBinlogSize: 100, InsertBinlogCount: 1, DeleteNumRows: 2, UpdateNumRows: 3, DeltaBinlogCount: 2}
 				m.Segments.SetSegment(id, segment)
 				flushed := BuildSegment(id, id, id+10, "channel")
 				flushed.Level = datapb.SegmentLevel_L1
@@ -287,15 +288,17 @@ func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
 			require.EqualValues(t, 108, initial.Bytes)
 			require.Equal(t, map[int64]int64{1: 108}, initial.PartitionBytes)
 			require.EqualValues(t, 10, initial.Rows)
-			require.EqualValues(t, 2, initial.L0Rows)
-			require.EqualValues(t, 1, initial.L0DeltalogFiles)
+			require.EqualValues(t, 5, initial.L0Rows)
+			require.EqualValues(t, 2, initial.L0DeltalogFiles)
 			if mode == metrics.CollectionLevelMetricsModeFull {
+				require.EqualValues(t, 3, testutil.ToFloat64(metrics.DataCoordL0UpdateEntriesNum.WithLabelValues("old", "1")))
 				require.EqualValues(t, 2, testutil.ToFloat64(metrics.DataCoordSegmentDeltalogFileCount.WithLabelValues("old", "1", "L1", "1.0")))
 				require.EqualValues(t, 8, testutil.ToFloat64(metrics.DataCoordSegmentDeltalogSize.WithLabelValues("old", "1", "L1", "1.0")))
 				require.InDelta(t, 0.3, testutil.ToFloat64(metrics.DataCoordSegmentDeletedRowsRatio.WithLabelValues("old", "1", "L1", "1.0")), 1e-9)
 			} else {
 				require.Empty(t, initial.DeltalogQuantiles)
-				require.EqualValues(t, 2, testutil.ToFloat64(metrics.DataCoordL0DeltalogFileNum.WithLabelValues("old", metrics.AllLabel)))
+				require.EqualValues(t, 6, testutil.ToFloat64(metrics.DataCoordL0UpdateEntriesNum.WithLabelValues("old", metrics.AllLabel)))
+				require.EqualValues(t, 4, testutil.ToFloat64(metrics.DataCoordL0DeltalogFileNum.WithLabelValues("old", metrics.AllLabel)))
 				require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentDeltalogFileCount))
 			}
 			m.Segments.DropSegment(11)
@@ -311,6 +314,7 @@ func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
 			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordStoredBinlogSize))
 			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordNumStoredRows))
 			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordL0DeleteEntriesNum))
+			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordL0UpdateEntriesNum))
 			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordL0DeltalogFileNum))
 			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentDeltalogFileCount))
 			m.MetaStore.RemoveCollection(1)
@@ -318,6 +322,7 @@ func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
 			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordStoredBinlogSize))
 			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordNumStoredRows))
 			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordL0DeleteEntriesNum))
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordL0UpdateEntriesNum))
 			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordL0DeltalogFileNum))
 			if mode == metrics.CollectionLevelMetricsModeAggregate {
 				require.EqualValues(t, 0, testutil.ToFloat64(metrics.DataCoordSegmentBinLogFileCount.WithLabelValues(metrics.AllLabel)))

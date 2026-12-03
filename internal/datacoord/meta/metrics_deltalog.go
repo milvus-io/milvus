@@ -66,9 +66,11 @@ type levelDist struct {
 // counted separately over all healthy L0 segments, matching
 // l0_delete_entries_num.
 type deltalogAggregate struct {
-	dbName      string
-	byLevel     map[datapb.SegmentLevel]*levelDist
-	l0FileCount int64
+	dbName       string
+	byLevel      map[datapb.SegmentLevel]*levelDist
+	l0FileCount  int64
+	l0DeleteRows int64
+	l0UpdateRows int64
 }
 
 func (a *deltalogAggregate) observe(segment *SegmentInfo) {
@@ -80,9 +82,10 @@ func (a *deltalogAggregate) observe(segment *SegmentInfo) {
 	// restart the array is empty while the cumulative values live in Stats.
 	stats := segment.EnsureStats()
 	if segment.GetLevel() == datapb.SegmentLevel_L0 {
-		// L0 contributes only its deltalog file count (l0_delete_entries_num
-		// companion).
+		// Keep the two gauges independent even if their combined quota saturates.
 		a.l0FileCount += stats.GetDeltaBinlogCount()
+		a.l0DeleteRows = SaturatingAdd(a.l0DeleteRows, stats.GetDeleteNumRows())
+		a.l0UpdateRows = SaturatingAdd(a.l0UpdateRows, stats.GetUpdateNumRows())
 		return
 	}
 	if !IsFlushed(segment) {

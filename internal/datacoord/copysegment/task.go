@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/url"
 	"path"
 	"slices"
@@ -1553,6 +1554,7 @@ func sanitizeWorkerV3Stats(raw *datapb.Statistics, numOfRows int64) *datapb.Stat
 	if stats.DeleteNumRows < 0 {
 		stats.DeleteNumRows = 0
 	}
+	stats.UpdateNumRows = min(max(0, stats.UpdateNumRows), math.MaxInt64-stats.DeleteNumRows)
 	if stats.InsertBinlogCount < 0 {
 		stats.InsertBinlogCount = 0
 	}
@@ -1609,6 +1611,7 @@ func reconcileDeltaStats(dst, a, b *datapb.Statistics) {
 	if maxDeletes := max(a.GetDeleteNumRows(), b.GetDeleteNumRows()); maxDeletes > dst.GetDeleteNumRows() {
 		dst.DeleteNumRows = maxDeletes
 	}
+	dst.UpdateNumRows = min(max(dst.GetUpdateNumRows(), a.GetUpdateNumRows(), b.GetUpdateNumRows()), math.MaxInt64-dst.DeleteNumRows)
 	if maxCount := max(a.GetDeltaBinlogCount(), b.GetDeltaBinlogCount()); maxCount > dst.GetDeltaBinlogCount() {
 		dst.DeltaBinlogCount = maxCount
 	}

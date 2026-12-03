@@ -244,6 +244,20 @@ func TestSnapshotRestoreExcludesImplicitPKLookup(t *testing.T) {
 	require.Empty(t, builds)
 }
 
+func TestRewindSnapshotClearsLiveDeltaCounts(t *testing.T) {
+	h, _ := anchorFixture(t)
+	defer mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(nil, nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestColumnGroups).Return(nil, nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestStatsPlaceholders).Return(nil, nil, nil).Build().UnPatch()
+
+	info := &datapb.SegmentInfo{ManifestPath: "latest", Stats: &datapb.Statistics{
+		InsertBinlogCount: 1, DeleteNumRows: 3, UpdateNumRows: 40, DeltaBinlogCount: 2,
+	}}
+	_, err := h.rewindSnapshotBase(t.Context(), info, "older", nil, nil)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(&datapb.Statistics{InsertBinlogCount: 1}, info.GetStats()))
+}
+
 func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	h, c := anchorFixture(t)
 	m := h.s.meta

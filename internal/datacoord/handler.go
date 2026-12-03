@@ -837,7 +837,7 @@ func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.
 		}
 	}
 	stats.DeltaBinlogCount += deltaInc.GetDeltaBinlogCount()
-	stats.DeleteNumRows += deltaInc.GetDeleteNumRows()
+	snapshotstorage.AddDisjointDeltaRows(stats, deltaInc)
 	if tsFrom := deltaInc.GetDeltaTimestampFrom(); tsFrom != 0 && (stats.DeltaTimestampFrom == 0 || tsFrom < stats.DeltaTimestampFrom) {
 		stats.DeltaTimestampFrom = tsFrom
 	}

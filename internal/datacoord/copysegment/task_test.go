@@ -4228,3 +4228,19 @@ func TestAssembleCopySegmentRequest_SummaryInlineV3SkipsManifestIndexFallback(t 
 		})
 	}
 }
+
+func TestCopiedUpdateCounts(t *testing.T) {
+	require.Nil(t, sanitizeWorkerV3Stats(&datapb.Statistics{DeleteNumRows: -1, UpdateNumRows: -1}, 1))
+	stats := sanitizeWorkerV3Stats(&datapb.Statistics{UpdateNumRows: -1, InsertBinlogCount: 1}, 1)
+	require.Zero(t, stats.UpdateNumRows)
+	stats = sanitizeWorkerV3Stats(&datapb.Statistics{DeleteNumRows: 3, UpdateNumRows: math.MaxInt64}, 1)
+	require.EqualValues(t, math.MaxInt64-3, stats.UpdateNumRows)
+
+	dst := &datapb.Statistics{UpdateNumRows: 10}
+	reconcileDeltaStats(dst, &datapb.Statistics{UpdateNumRows: 40}, &datapb.Statistics{UpdateNumRows: 30})
+	require.EqualValues(t, 40, dst.UpdateNumRows)
+	reconcileDeltaStats(dst, nil, &datapb.Statistics{UpdateNumRows: 50})
+	require.EqualValues(t, 50, dst.UpdateNumRows)
+	reconcileDeltaStats(dst, &datapb.Statistics{DeleteNumRows: math.MaxInt64 - 7}, nil)
+	require.EqualValues(t, 7, dst.UpdateNumRows)
+}
