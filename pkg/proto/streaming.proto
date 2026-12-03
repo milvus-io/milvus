@@ -5,6 +5,7 @@ package milvus.proto.streaming;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/streamingpb";
 
 import "data_coord.proto";
+import "internal.proto";
 import "view.proto";
 import "messages.proto";
 import "common.proto";
@@ -1198,10 +1199,14 @@ message StreamingAnalyzerInfo {
     string params = 1;
     string field = 2;
     string name = 3;
+    // Set by RootCoord for an unchanged definition from the stored schema.
+    bool previously_admitted = 4;
 }
 
 message StreamingNodeValidateAnalyzerRequest {
     repeated StreamingAnalyzerInfo analyzer_infos = 1;
+    // Recorded names and IDs available to previously admitted definitions.
+    repeated internal.FileResourceInfo admitted_resources = 2;
 }
 
 message StreamingNodeValidateAnalyzerResponse {
