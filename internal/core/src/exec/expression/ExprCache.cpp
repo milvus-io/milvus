@@ -28,6 +28,7 @@
 #include "cachinglayer/Metrics.h"
 #include "exec/expression/DiskSlotFile.h"
 #include "exec/expression/EntryPool.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "monitor/Monitor.h"
 #include "xxhash.h"
 
@@ -211,9 +212,11 @@ ExprResCacheManager::RetireGeneration(
     if (!generation) {
         return retired;
     }
-    generation->Retire();
-    // Drain puts that passed the token check before retirement. Later puts
-    // still check the token under this lock and cannot recreate the entries.
+    if (!generation->Retire()) {
+        return retired;
+    }
+    // Exclude metadata publication and drain memory puts. Disk I/O already
+    // holding a file owner can finish after detachment without republishing.
     std::unique_lock state_lock(state_mutex_);
     const ExprCacheSegmentKey key{segment_id, generation->id};
     if (entry_pool_) {
@@ -277,8 +280,11 @@ ExprResCacheManager::ExprResCacheManager()
           std::make_shared<ExprCacheDiskBudget>(config_.disk_max_bytes)),
       materialization_budget_(
           std::make_shared<ExprCacheMaterializationBudgetState>(
-              config_.materialization_max_bytes)) {
+              config_.materialization_max_bytes)),
+      flights_(std::make_unique<ExprCacheFlightCoordinator>()) {
 }
+
+ExprResCacheManager::~ExprResCacheManager() = default;
 
 ExprResCacheManager&
 ExprResCacheManager::Instance() {
@@ -684,6 +690,9 @@ ExprResCacheManager::PutInternal(const Key& key,
                                      config_.admission_threshold)) {
             return;
         }
+        if (key.generation && !key.generation->TryUseBackend()) {
+            return;
+        }
         entry_pool_->Put(key.SegmentKey(),
                          key.signature,
                          value.active_count,
@@ -720,6 +729,10 @@ ExprResCacheManager::PutInternal(const Key& key,
             return;
         }
 
+        // Register before creating per-generation backend metadata.
+        if (!key.generation->TryUseBackend()) {
+            return;
+        }
         const auto epoch = config_epoch_.load(std::memory_order_relaxed);
         const auto base_path = config_.disk_base_path;
         const auto max_file_size = config_.disk_max_file_size;

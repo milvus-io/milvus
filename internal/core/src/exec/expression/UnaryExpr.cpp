@@ -2326,6 +2326,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
             IsResultCacheAllowed() && segment_->type() == SegmentType::Sealed
                 ? segment_
                 : nullptr;
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
             snapshot_,
@@ -2370,7 +2372,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
                 return {std::move(res), std::move(valid_res)};
             },
             enable_sub_expr_cache_write_,
-            feature_recorder_);
+            feature_recorder_,
+            &flight_options);
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
     }
