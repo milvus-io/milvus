@@ -1676,7 +1676,7 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
 		log.Warn(ctx, "QueryNode is not shardLeader")
 		t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-		return shardclient.RouteInvalidated(merr.Error(result.GetStatus()))
+		return merr.Error(result.GetStatus())
 	}
 	if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
 		log.Warn(ctx, "QueryNode search result error",
@@ -1684,7 +1684,6 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 		statusErr := merr.Error(result.GetStatus())
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-			statusErr = shardclient.RouteInvalidated(statusErr)
 		}
 		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
 	}

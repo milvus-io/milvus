@@ -136,7 +136,7 @@ type hedgeLookupResult struct {
 // hedge was sent (the request gets one extra attempt at most, see
 // ChannelWorkload.Hedgeable), and the error.
 func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkload, balancer LBBalancer, lw *LatencyWeightedBalancer,
-	primary NodeInfo, primarySelected bool, primaryStart time.Time, delay time.Duration, requestExcludedNodes, excludeNodes *typeutil.UniqueSet, routeChanged *bool,
+	primary NodeInfo, primarySelected bool, primaryStart time.Time, delay time.Duration, requestExcludedNodes, excludeNodes *typeutil.UniqueSet,
 ) (bool, bool, error) {
 	log := mlog.With(mlog.FieldCollectionID(workload.CollectionID), mlog.String("channelName", workload.Channel))
 	key := statsKey(workload)
@@ -153,7 +153,7 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 			client, err := lb.clientMgr.GetClient(attemptCtx, node)
 			getClientErr := err != nil
 			if err == nil {
-				err = lb.invalidateMissingChannel(workload, workload.Exec(attemptCtx, node.NodeID, client, workload.Channel))
+				err = workload.Exec(attemptCtx, node.NodeID, client, workload.Channel)
 			}
 			if getClientErr && attemptCtx.Err() != nil {
 				// Complete accounting without attributing a local expiry to the replica.
@@ -204,8 +204,7 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 				return false, hedgeNode >= 0, inputErr
 			}
 			if lastErr != nil {
-				_, terminal := terminalAttemptError(ctx, lastErr)
-				return false, hedgeNode >= 0, terminal
+				return false, hedgeNode >= 0, lastErr
 			}
 			return false, hedgeNode >= 0, ctx.Err()
 		case <-hedgeTimer:
@@ -274,10 +273,6 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 				continue
 			}
 			log.Warn(ctx, "search/query channel failed", mlog.FieldNodeID(r.node), mlog.Bool("hedge", r.node == hedgeNode), mlog.Err(r.err))
-			var invalidated *routeInvalidatedError
-			if routeChanged != nil && errors.As(r.err, &invalidated) {
-				*routeChanged = true
-			}
 			if merr.GetErrorType(r.err) == merr.InputError {
 				// Stop retrying, but allow an already dispatched sibling to succeed.
 				if inputErr == nil {
@@ -307,8 +302,7 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 				if overloadErr != nil {
 					return true, hedgeNode >= 0, overloadErr
 				}
-				again, terminal := terminalAttemptError(ctx, lastErr)
-				return again, hedgeNode >= 0, terminal
+				return true, hedgeNode >= 0, lastErr
 			}
 		}
 	}

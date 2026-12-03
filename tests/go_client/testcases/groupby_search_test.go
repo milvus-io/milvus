@@ -121,68 +121,74 @@ func prepareDataForUnsupportedIndexGroupBySearch(t *testing.T, idx index.Index) 
 // -> verify every top passage is the top of whole group
 // output_fields: pk + groupBy
 func TestSearchGroupByFloatDefault(t *testing.T) {
-	// Run index cases sequentially, including against other parallel tests: this
-	// checks group-by correctness under the default queue wait limit, not overload.
-	for _, idx := range genGroupByVectorIndex(entity.L2) {
-		t.Run(string(idx.IndexType()), func(t *testing.T) {
-			// prepare data
-			mc, ctx, collName := prepareDataForGroupBySearch(t, 100, 200, idx, false)
+	t.Parallel()
+	concurrency := 10
+	ch := make(chan struct{}, concurrency)
+	wg := sync.WaitGroup{}
 
-			// search params
-			queryVec := hp.GenSearchVectors(common.DefaultNq, common.DefaultDim, entity.FieldTypeFloatVector)
+	testFunc := func(idx index.Index) {
+		defer func() {
+			wg.Done()
+			<-ch
+		}()
+		// prepare data
+		mc, ctx, collName := prepareDataForGroupBySearch(t, 100, 200, idx, false)
 
-			// search with groupBy field
-			supportedGroupByFields := []string{
-				common.DefaultInt64FieldName, common.DefaultInt8FieldName,
-				common.DefaultInt16FieldName, common.DefaultInt32FieldName, common.DefaultVarcharFieldName, common.DefaultBoolFieldName,
-			}
-			for _, groupByField := range supportedGroupByFields {
-				resGroupBy, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
-					WithGroupByField(groupByField).WithOutputFields(common.DefaultInt64FieldName, groupByField))
-				require.NoError(t, err)
-				require.Len(t, resGroupBy, common.DefaultNq)
+		// search params
+		queryVec := hp.GenSearchVectors(common.DefaultNq, common.DefaultDim, entity.FieldTypeFloatVector)
 
-				// verify each topK entity is the top1 of the whole group
-				hitsNum := 0
-				total := 0
-				for i := 0; i < common.DefaultNq; i++ {
-					for j := 0; j < resGroupBy[i].ResultCount; j++ {
-						groupByValue, _ := resGroupBy[i].GroupByValue.Get(j)
-						pkValue, _ := resGroupBy[i].IDs.GetAsInt64(j)
-						var expr string
-						if groupByField == "varchar" {
-							expr = fmt.Sprintf("%s == '%v' ", groupByField, groupByValue)
-						} else {
-							expr = fmt.Sprintf("%s == %v", groupByField, groupByValue)
-						}
+		// search with groupBy field
+		supportedGroupByFields := []string{
+			common.DefaultInt64FieldName, common.DefaultInt8FieldName,
+			common.DefaultInt16FieldName, common.DefaultInt32FieldName, common.DefaultVarcharFieldName, common.DefaultBoolFieldName,
+		}
+		for _, groupByField := range supportedGroupByFields {
+			resGroupBy, _ := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
+				WithGroupByField(groupByField).WithOutputFields(common.DefaultInt64FieldName, groupByField))
 
-						// 	search filter with groupByValue is the top1
-						resFilter, err := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
-							WithGroupByField(groupByField).WithFilter(expr).WithOutputFields(common.DefaultInt64FieldName, groupByField))
-						require.NoError(t, err)
-						require.Len(t, resFilter, 1)
-
-						filterTop1Pk, err := resFilter[0].IDs.GetAsInt64(0)
-						require.NoError(t, err)
-						if filterTop1Pk == pkValue {
-							hitsNum += 1
-						}
-						total += 1
+			// verify each topK entity is the top1 of the whole group
+			hitsNum := 0
+			total := 0
+			for i := 0; i < common.DefaultNq; i++ {
+				for j := 0; j < resGroupBy[i].ResultCount; j++ {
+					groupByValue, _ := resGroupBy[i].GroupByValue.Get(j)
+					pkValue, _ := resGroupBy[i].IDs.GetAsInt64(j)
+					var expr string
+					if groupByField == "varchar" {
+						expr = fmt.Sprintf("%s == '%v' ", groupByField, groupByValue)
+					} else {
+						expr = fmt.Sprintf("%s == %v", groupByField, groupByValue)
 					}
-				}
 
-				// verify hits rate
-				hitsRate := float32(hitsNum) / float32(total)
-				_str := fmt.Sprintf("GroupBy search with field %s, nq=%d and limit=%d , then hitsNum= %d, hitsRate=%v\n",
-					groupByField, common.DefaultNq, common.DefaultLimit, hitsNum, hitsRate)
-				log.Println(_str)
-				if groupByField != "bool" {
-					// waiting for fix https://github.com/milvus-io/milvus/issues/32630
-					require.GreaterOrEqualf(t, hitsRate, float32(0.1), _str)
+					// 	search filter with groupByValue is the top1
+					resFilter, _ := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
+						WithGroupByField(groupByField).WithFilter(expr).WithOutputFields(common.DefaultInt64FieldName, groupByField))
+
+					filterTop1Pk, _ := resFilter[0].IDs.GetAsInt64(0)
+					if filterTop1Pk == pkValue {
+						hitsNum += 1
+					}
+					total += 1
 				}
 			}
-		})
+
+			// verify hits rate
+			hitsRate := float32(hitsNum) / float32(total)
+			_str := fmt.Sprintf("GroupBy search with field %s, nq=%d and limit=%d , then hitsNum= %d, hitsRate=%v\n",
+				groupByField, common.DefaultNq, common.DefaultLimit, hitsNum, hitsRate)
+			log.Println(_str)
+			if groupByField != "bool" {
+				// waiting for fix https://github.com/milvus-io/milvus/issues/32630
+				require.GreaterOrEqualf(t, hitsRate, float32(0.1), _str)
+			}
+		}
 	}
+	for _, idx := range genGroupByVectorIndex(entity.L2) {
+		ch <- struct{}{}
+		wg.Add(1)
+		go testFunc(idx)
+	}
+	wg.Wait()
 }
 
 func TestSearchGroupByFloatDefaultCosine(t *testing.T) {

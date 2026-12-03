@@ -884,7 +884,7 @@ func TestHedgeCancellationPreservesSystemError(t *testing.T) {
 			requestExcluded, excluded := typeutil.NewUniqueSet(), typeutil.NewUniqueSet()
 			_, sent, err := h.policy.executeHedged(context.Background(), workload, h.balancer, h.balancer,
 				NodeInfo{NodeID: 1, Address: "localhost", Serviceable: true}, false, time.Now(), time.Millisecond,
-				&requestExcluded, &excluded, nil)
+				&requestExcluded, &excluded)
 			require.True(t, sent)
 			require.ErrorIs(t, err, systemErr)
 		})

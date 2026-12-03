@@ -405,21 +405,19 @@ version-gate implementation or its session race behavior.
 
 ## Retry and discovery boundaries
 
-A `NotShardLeader` or `CollectionNotLoaded` RPC response invalidates the leader
-cache and carries a local marker into weighted retry. That request receives at
-most one 10 ms refresh opportunity, within its original context and attempt
-budget. Further exhausted routes use normal exponential recovery backoff.
-Heartbeat-unavailable alternatives and ordinary transport failures do not acquire
-this marker. Overload refusals retain their one-extra-attempt budget and never
-refresh the leader cache for that extra attempt. Caller cancellation, including a
-gRPC cancellation result racing `ctx.Done()`, preserves an earlier execution
-failure; concrete InputErrors and successful attempts retain their precedence.
+Weighted retries use a 10 ms pause only when another available untried replica
+is selectable; once all eligible replicas in a round fail or no alternative is
+available, retries fall back to exponential backoff (200 ms to 3 s). Overload
+refusals retain their one-extra-attempt budget and never refresh the leader
+cache for that extra attempt.
 
-A request dispatched with only one eligible replica does not arm a hedge timer
-or subscribe to later replica discovery. A replica that joins while that request
-is pending can be used by subsequent retries or requests, but cannot hedge the
-already-running single-replica attempt. This intentional backport performance
-tradeoff keeps the single-replica path free of hedge timer/state overhead.
+A request dispatched with only one eligible (heartbeat-available) replica does
+not arm a hedge timer or subscribe to later replica discovery. A replica that
+joins or recovers while that request is pending can be used by subsequent
+retries or requests, but cannot hedge the already-running attempt. This
+intentional backport performance tradeoff keeps the single-replica path free of
+hedge timer/state overhead and avoids uncoalesced forced leader refreshes when
+the only alternative is heartbeat-unavailable.
 
 Resource-group filtering limits routing candidates, hedges, and latency samples
 used for hedge thresholds. A request scoped to one replica of a multi-replica

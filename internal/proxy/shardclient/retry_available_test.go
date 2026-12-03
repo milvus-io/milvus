@@ -136,34 +136,67 @@ func TestScopedSingleReplicaRetainsGlobalAccounting(t *testing.T) {
 	require.Positive(t, count, "successful scoped request must train shared latency")
 }
 
-func TestWeightedRetryRefreshesInvalidatedSingleLeader(t *testing.T) {
-	h := newHedgeHarness(t, 1, 2)
-	mgr := NewMockShardClientManager(t)
-	invalidated := false
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(context.Context, bool, string, string, int64, string) ([]NodeInfo, error) {
-		node := int64(1)
-		if invalidated {
-			node = 2
+func TestHedgeSkipsUnavailableAlternative(t *testing.T) {
+	paramtable.Init()
+	for _, policy := range []string{LatencyWeighted, LookAside} {
+		for _, tc := range []struct {
+			name           string
+			nonserviceable bool
+		}{
+			{name: "two_replicas"},
+			{name: "serviceable_pool_unavailable", nonserviceable: true},
+		} {
+			t.Run(policy+"/"+tc.name, func(t *testing.T) {
+				h := newHedgeHarness(t, 1, 2)
+				pt := paramtable.Get()
+				pt.Save(pt.ProxyCfg.ReplicaSelectionPolicy.Key, policy)
+				pt.Save(pt.ProxyCfg.HedgingEnabled.Key, "true")
+				pt.Save(pt.ProxyCfg.HedgingMinDelay.Key, "50ms")
+				t.Cleanup(func() {
+					pt.Reset(pt.ProxyCfg.ReplicaSelectionPolicy.Key)
+					pt.Reset(pt.ProxyCfg.HedgingEnabled.Key)
+					pt.Reset(pt.ProxyCfg.HedgingMinDelay.Key)
+				})
+				infos := []NodeInfo{{NodeID: 1, Serviceable: true}, {NodeID: 2, Serviceable: true}}
+				if tc.nonserviceable {
+					infos = append(infos, NodeInfo{NodeID: 3, Serviceable: false})
+				}
+				mgr := NewMockShardClientManager(t)
+				forcedRefreshes := 0
+				mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, withCache bool, _ string, _ string, _ int64, _ string) ([]NodeInfo, error) {
+					if !withCache {
+						forcedRefreshes++
+					}
+					return infos, nil
+				})
+				mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil)
+				h.policy.clientMgr = mgr
+				if policy == LatencyWeighted {
+					h.balancer.isNodeAvailable(2)
+					health, _ := h.balancer.metricsMap.Get(int64(2))
+					health.unavailable.Store(true)
+				} else {
+					la := h.policy.balancerMap[LookAside].(*LookAsideBalancer)
+					m := &CostMetrics{}
+					m.unavailable.Store(true)
+					la.metricsMap.Insert(int64(2), m)
+					h.policy.getBalancer = func() LBBalancer { return la }
+				}
+				synctest.Test(t, func(t *testing.T) {
+					var calls []int64
+					err := h.policy.ExecuteWithRetry(t.Context(), ChannelWorkload{
+						Channel: hedgeTestChannel, StatsClass: hedgeTestClass, Nq: 1, Hedgeable: true,
+						Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+							calls = append(calls, node)
+							time.Sleep(150 * time.Millisecond)
+							return nil
+						},
+					})
+					require.NoError(t, err)
+					require.Equal(t, []int64{1}, calls)
+					require.Zero(t, forcedRefreshes, "unavailable alternative must not arm a hedge timer or force GetShardLeaders")
+				})
+			})
 		}
-		return []NodeInfo{{NodeID: node, Serviceable: true}}, nil
-	})
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil)
-	h.policy.clientMgr = mgr
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		start := time.Now()
-		var calls []int64
-		err := h.policy.ExecuteWithRetry(ctx, ChannelWorkload{Channel: hedgeTestChannel, StatsClass: hedgeTestClass, Nq: 1, Hedgeable: true, Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
-			calls = append(calls, node)
-			if node == 1 {
-				invalidated = true
-				return RouteInvalidated(merr.ErrCollectionNotLoaded)
-			}
-			return nil
-		}})
-		require.NoError(t, err)
-		require.Equal(t, []int64{1, 2}, calls)
-		require.Equal(t, 10*time.Millisecond, time.Since(start))
-	})
+	}
 }
