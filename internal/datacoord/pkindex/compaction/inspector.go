@@ -44,16 +44,14 @@ const (
 // and the source of the in-flight outputs of the GC. It re-reads the
 // configuration on every inspection.
 type Inspector struct {
-	ctx           context.Context
-	taskCtx       context.Context // the parent context: tasks outlive Close
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	loadConfig    func() Config
-	alloc         IDAllocator
-	committer     Committer
-	sched         task.GlobalScheduler
-	now           func() time.Time
-	lookupTimeout time.Duration
+	ctx        context.Context
+	taskCtx    context.Context // the parent context: tasks outlive Close
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	loadConfig func() Config
+	alloc      IDAllocator
+	committer  Committer
+	sched      task.GlobalScheduler
 
 	mu        sync.Mutex
 	summaries map[manifest.Target]*summary
@@ -66,12 +64,11 @@ type Inspector struct {
 func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
-		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched, now: time.Now,
-		lookupTimeout: manifestLookupTimeout,
-		summaries:     map[manifest.Target]*summary{},
-		dirty:         map[manifest.Target]struct{}{},
-		cooldown:      map[manifest.Target]time.Time{},
-		table:         newTaskTable(),
+		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched,
+		summaries: map[manifest.Target]*summary{},
+		dirty:     map[manifest.Target]struct{}{},
+		cooldown:  map[manifest.Target]time.Time{},
+		table:     newTaskTable(),
 	}
 }
 
@@ -107,7 +104,7 @@ func (i *Inspector) Close() {
 // It keeps the highest version per vchannel and returns at once; it never
 // calls the manager (see manifest.Observer).
 func (i *Inspector) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
-	i.observe(m, i.now())
+	i.observe(m, time.Now())
 }
 
 func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
@@ -210,7 +207,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	}
 	i.mu.Unlock()
 	// One stalled object-store read must not stop planning other vchannels.
-	ctx, cancel := context.WithTimeout(i.ctx, i.lookupTimeout)
+	ctx, cancel := context.WithTimeout(i.ctx, manifestLookupTimeout)
 	m, err := i.committer.Current(ctx, target, seen)
 	cancel()
 	if err != nil {
@@ -272,7 +269,7 @@ func (i *Inspector) onTerminal(t *Task) {
 	i.mu.Lock()
 	i.table.remove(t.taskID)
 	if state == taskcommon.Failed {
-		i.cooldown[t.target] = i.now().Add(failureCooldown)
+		i.cooldown[t.target] = time.Now().Add(failureCooldown)
 	}
 	i.dirty[t.target] = struct{}{}
 	i.mu.Unlock()

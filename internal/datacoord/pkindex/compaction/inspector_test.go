@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -89,26 +90,29 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 }
 
 func TestInspectorCooldownAfterFailure(t *testing.T) {
-	committer := &fakeCommitter{current: fourL0()}
-	sched := task.NewMockGlobalScheduler(t)
-	cfg := testConfig()
-	insp := newTestInspector(t, cfg, committer, sched)
+	synctest.Test(t, func(t *testing.T) {
+		committer := &fakeCommitter{current: fourL0()}
+		sched := task.NewMockGlobalScheduler(t)
+		cfg := testConfig()
+		insp := newTestInspector(t, cfg, committer, sched)
 
-	var tk *Task
-	sched.EXPECT().Enqueue(mock.Anything).Run(func(x task.Task) { tk = x.(*Task) }).Once()
-	now := time.Now()
-	insp.ManifestChanged(context.Background(), fourL0())
-	insp.inspect(now)
-	tk.mu.Lock()
-	tk.state = taskcommon.Failed
-	tk.mu.Unlock()
-	insp.now = func() time.Time { return now }
-	insp.onTerminal(tk)
+		var tk *Task
+		sched.EXPECT().Enqueue(mock.Anything).Run(func(x task.Task) { tk = x.(*Task) }).Once()
+		now := time.Now()
+		insp.ManifestChanged(context.Background(), fourL0())
+		insp.inspect(now)
+		tk.mu.Lock()
+		tk.state = taskcommon.Failed
+		tk.mu.Unlock()
+		insp.onTerminal(tk)
 
-	require.Equal(t, now.Add(600*time.Second), insp.cooldown[tk.target])
-	insp.inspect(now.Add(failureCooldown - time.Nanosecond)) // still cooling down
-	sched.EXPECT().Enqueue(mock.Anything).Once()
-	insp.inspect(now.Add(failureCooldown))
+		require.Equal(t, now.Add(600*time.Second), insp.cooldown[tk.target])
+		time.Sleep(failureCooldown - time.Nanosecond)
+		insp.inspect(time.Now()) // still cooling down
+		time.Sleep(time.Nanosecond)
+		sched.EXPECT().Enqueue(mock.Anything).Once()
+		insp.inspect(time.Now())
+	})
 }
 
 func TestInspectorHonorsMaxConcurrentAndOrdersByScore(t *testing.T) {
@@ -183,20 +187,32 @@ func TestInspectorIgnoresStaleAndForgetsGone(t *testing.T) {
 }
 
 func TestInspectorStartAndClose(t *testing.T) {
-	cfg := testConfig()
-	committer := &fakeCommitter{current: fourL0()}
-	sched := task.NewMockGlobalScheduler(t)
-	insp := newTestInspector(t, cfg, committer, sched)
-	done := make(chan struct{})
-	sched.EXPECT().Enqueue(mock.Anything).Run(func(task.Task) { close(done) }).Once()
-	insp.Start()
-	insp.ManifestChanged(context.Background(), fourL0())
-	select {
-	case <-done:
-	case <-time.After(2 * inspectInterval):
-		t.Fatal("the inspector did not plan")
-	}
-	insp.Close()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig()
+		committer := &fakeCommitter{current: fourL0()}
+		sched := task.NewMockGlobalScheduler(t)
+		insp := newTestInspector(t, cfg, committer, sched)
+		done := make(chan struct{})
+		sched.EXPECT().Enqueue(mock.Anything).Run(func(task.Task) { close(done) }).Once()
+		insp.Start()
+		defer insp.Close()
+		insp.ManifestChanged(context.Background(), fourL0())
+		synctest.Wait() // Ensure Start has installed its ticker.
+		time.Sleep(inspectInterval - time.Nanosecond)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("the inspector planned before its first tick")
+		default:
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("the inspector did not plan")
+		}
+	})
 }
 
 func TestInspectorKeepsDirtyMarkOfNewerSummary(t *testing.T) {
@@ -278,68 +294,74 @@ func (s *stalledManifestStore) Write(ctx context.Context, key string, body []byt
 func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 	for _, mode := range []string{"body read", "lock held by flush"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			meta := manifest.NewFakeMetaStore()
-			meta.AssignPChannel("p", 1)
-			store := &stalledManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
-			mgr := manifest.New(meta, store, "files")
-			var manifests []*pkindexpb.Manifest
-			for n, channel := range []string{"p_1v0", "p_2v0"} {
-				id := int64(n * 4)
-				m, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-					CollectionId: 1, Vchannel: channel, PchannelTerm: 1, CheckpointTimeTick: 1,
-					AddSsts: []*pkindexpb.SSTRef{ref(id+4, 0, 1), ref(id+3, 0, 1), ref(id+2, 0, 1), ref(id+1, 0, 1)},
-				})
-				require.NoError(t, err)
-				manifests = append(manifests, m)
-			}
-			if mode == "body read" {
-				store.stallRead = true
-				mgr = manifest.New(meta, store, "files") // cold cache
-			} else {
-				store.writeEntered = make(chan struct{})
-				flushDone := make(chan struct{})
-				go func() {
-					defer close(flushDone)
-					_, _ = mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-						CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
-						AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 1)},
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				meta := manifest.NewFakeMetaStore()
+				meta.AssignPChannel("p", 1)
+				store := &stalledManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
+				mgr := manifest.New(meta, store, "files")
+				var manifests []*pkindexpb.Manifest
+				for n, channel := range []string{"p_1v0", "p_2v0"} {
+					id := int64(n * 4)
+					m, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+						CollectionId: 1, Vchannel: channel, PchannelTerm: 1, CheckpointTimeTick: 1,
+						AddSsts: []*pkindexpb.SSTRef{ref(id+4, 0, 1), ref(id+3, 0, 1), ref(id+2, 0, 1), ref(id+1, 0, 1)},
 					})
-				}()
-				defer func() { cancel(); <-flushDone }()
-				<-store.writeEntered
-			}
-			sched := task.NewMockGlobalScheduler(t)
-			cfg := testConfig()
-			insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
-			insp.lookupTimeout = 30 * time.Millisecond
-			now := time.Now()
-			insp.observe(manifests[0], now)
-			insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
-			var queued *Task
-			sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { queued = tk.(*Task) }).Once()
-			done := make(chan struct{})
-			go func() { insp.inspect(now); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				cancel()
-				<-done
-				t.Fatal("one manifest stalled planning for the other channel")
-			}
-			require.NotNil(t, queued)
-			require.Equal(t, "p_2v0", queued.target.VChannel)
-			target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
-			require.Contains(t, insp.dirty, target)
-			require.Equal(t, now.Add(failureCooldown), insp.cooldown[target])
-			if mode == "body read" {
-				readCtx, stop := context.WithCancel(ctx)
-				stop()
-				_, err := mgr.Current(readCtx, target, 1)
-				require.True(t, errors.Is(err, pkindex.ErrUnavailable))
-				require.ErrorIs(t, err, context.Canceled)
-			}
+					require.NoError(t, err)
+					manifests = append(manifests, m)
+				}
+				if mode == "body read" {
+					store.stallRead = true
+					mgr = manifest.New(meta, store, "files") // cold cache
+				} else {
+					store.writeEntered = make(chan struct{})
+					flushDone := make(chan struct{})
+					go func() {
+						defer close(flushDone)
+						_, _ = mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+							CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+							AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 1)},
+						})
+					}()
+					defer func() { cancel(); <-flushDone }()
+					<-store.writeEntered
+				}
+				sched := task.NewMockGlobalScheduler(t)
+				cfg := testConfig()
+				insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
+				now := time.Now()
+				insp.observe(manifests[0], now)
+				insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
+				var queued *Task
+				sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { queued = tk.(*Task) }).Once()
+				done := make(chan struct{})
+				go func() { insp.inspect(now); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(2 * manifestLookupTimeout):
+					cancel()
+					<-done
+					t.Fatal("one manifest stalled planning for the other channel")
+				}
+				if mode == "body read" {
+					require.Equal(t, manifestLookupTimeout, time.Since(now))
+				} else {
+					require.Zero(t, time.Since(now), "lock contention must return immediately")
+				}
+				require.NotNil(t, queued)
+				require.Equal(t, "p_2v0", queued.target.VChannel)
+				target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+				require.Contains(t, insp.dirty, target)
+				require.Equal(t, now.Add(failureCooldown), insp.cooldown[target])
+				if mode == "body read" {
+					readCtx, stop := context.WithCancel(ctx)
+					stop()
+					_, err := mgr.Current(readCtx, target, 1)
+					require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
 		})
 	}
 }

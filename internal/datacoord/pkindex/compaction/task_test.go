@@ -19,6 +19,7 @@ package compaction
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -130,35 +131,35 @@ func TestTaskCreateFailureStaysInit(t *testing.T) {
 }
 
 func TestTaskCommitUnavailableBacksOff(t *testing.T) {
-	committer := &fakeCommitter{err: errors.Mark(errors.New("etcd"), pkindex.ErrUnavailable)}
-	task := newTestTask(t, committer, func(*Task) { t.Fatal("must not end") })
-	clock := time.Unix(1000, 0)
-	task.now = func() time.Time { return clock }
-	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
-	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
-		&pkindexpb.CompactionResult{Outputs: []*pkindexpb.SSTRef{ref(1000, 7, 1)}}, taskcommon.Finished, "", nil)
-	task.QueryTaskOnWorker(cluster)
-	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
-	require.Len(t, committer.commits, 1)
-
-	clock = clock.Add(commitBackoffInitial / 2) // inside the backoff
-	task.QueryTaskOnWorker(cluster)
-	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
-	require.Len(t, committer.commits, 1)
-
-	clock = clock.Add(commitBackoffInitial) // past it
-	task.QueryTaskOnWorker(cluster)
-	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
-	require.Len(t, committer.commits, 2)
-	require.Equal(t, 2*commitBackoffInitial, task.commitBackoff) // doubled
-
-	for i := 0; i < 10; i++ {
-		clock = clock.Add(commitBackoffMax)
+	synctest.Test(t, func(t *testing.T) {
+		committer := &fakeCommitter{err: errors.Mark(errors.New("etcd"), pkindex.ErrUnavailable)}
+		task := newTestTask(t, committer, func(*Task) { t.Fatal("must not end") })
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
+		cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
+			&pkindexpb.CompactionResult{Outputs: []*pkindexpb.SSTRef{ref(1000, 7, 1)}}, taskcommon.Finished, "", nil)
 		task.QueryTaskOnWorker(cluster)
-	}
-	require.Equal(t, commitBackoffMax, task.commitBackoff) // capped
+		require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+		require.Len(t, committer.commits, 1)
+
+		time.Sleep(commitBackoffInitial / 2) // inside the backoff
+		task.QueryTaskOnWorker(cluster)
+		require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+		require.Len(t, committer.commits, 1)
+
+		time.Sleep(commitBackoffInitial) // past it
+		task.QueryTaskOnWorker(cluster)
+		require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+		require.Len(t, committer.commits, 2)
+		require.Equal(t, 2*commitBackoffInitial, task.commitBackoff) // doubled
+
+		for i := 0; i < 10; i++ {
+			time.Sleep(commitBackoffMax)
+			task.QueryTaskOnWorker(cluster)
+		}
+		require.Equal(t, commitBackoffMax, task.commitBackoff) // capped
+	})
 }
 
 func TestTaskCommitDeadlineBacksOff(t *testing.T) {
@@ -229,67 +230,67 @@ func (s *blockingManifestStore) Write(ctx context.Context, key string, body []by
 }
 
 func TestTaskBusyManifestBacksOffThenCommits(t *testing.T) {
-	ctx := context.Background()
-	meta := manifest.NewFakeMetaStore()
-	store := &blockingManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
-	mgr := manifest.New(meta, store, "files")
-	meta.AssignPChannel("p", 1)
-	_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
-		AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
-	})
-	require.NoError(t, err)
-	ended := false
-	task := newTestTask(t, mgr, func(*Task) { ended = true })
-	task.target = manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
-	clock := time.Unix(1000, 0)
-	task.now = func() time.Time { return clock }
-	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
-	outputs := []*pkindexpb.SSTRef{ref(1000, 7, 1)}
-	cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
-		&pkindexpb.CompactionResult{Outputs: outputs}, taskcommon.Finished, "", nil).Twice()
-
-	started, release := make(chan struct{}), make(chan struct{})
-	store.beforeWrite = func() { close(started); <-release }
-	flushDone := make(chan error, 1)
-	go func() {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		meta := manifest.NewFakeMetaStore()
+		store := &blockingManifestStore{FakeObjectStore: manifest.NewFakeObjectStore()}
+		mgr := manifest.New(meta, store, "files")
+		meta.AssignPChannel("p", 1)
 		_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-			CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
-			AddSsts: []*pkindexpb.SSTRef{ref(10, 0, 100)},
+			CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+			AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
 		})
-		flushDone <- err
-	}()
-	// Release the blocked flush on every test exit, including an assertion
-	// failure. The channel also synchronizes clearing its hook below.
-	func() {
-		defer func() {
-			close(release)
-			require.NoError(t, <-flushDone)
+		require.NoError(t, err)
+		ended := false
+		task := newTestTask(t, mgr, func(*Task) { ended = true })
+		task.target = manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		outputs := []*pkindexpb.SSTRef{ref(1000, 7, 1)}
+		cluster.EXPECT().QueryPKIndexCompaction(mock.Anything, mock.Anything).Return(
+			&pkindexpb.CompactionResult{Outputs: outputs}, taskcommon.Finished, "", nil).Twice()
+
+		started, release := make(chan struct{}), make(chan struct{})
+		store.beforeWrite = func() { close(started); <-release }
+		flushDone := make(chan error, 1)
+		go func() {
+			_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+				CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+				AddSsts: []*pkindexpb.SSTRef{ref(10, 0, 100)},
+			})
+			flushDone <- err
 		}()
-		<-started
-		queried := make(chan struct{})
-		go func() { task.QueryTaskOnWorker(cluster); close(queried) }()
-		select {
-		case <-queried:
-		case <-time.After(time.Second):
-			t.Fatal("finished worker polling blocked behind the flush")
-		}
-		require.Equal(t, taskcommon.InProgress, task.GetTaskState())
-		require.Equal(t, commitBackoffInitial, task.commitBackoff)
-		require.False(t, ended)
-	}()
-	store.beforeWrite = nil
-	clock = clock.Add(commitBackoffInitial)
-	task.QueryTaskOnWorker(cluster)
-	require.Equal(t, taskcommon.Finished, task.GetTaskState())
-	require.True(t, ended)
-	current, err := mgr.Current(ctx, task.target, 0)
-	require.NoError(t, err)
-	require.Len(t, current.GetSsts(), 2)
-	require.EqualValues(t, 10, current.GetSsts()[0].GetId(), "concurrent flush is preserved")
-	require.True(t, proto.Equal(outputs[0], current.GetSsts()[1]))
+		// Release the blocked flush on every test exit, including an assertion
+		// failure. The channel also synchronizes clearing its hook below.
+		func() {
+			defer func() {
+				close(release)
+				require.NoError(t, <-flushDone)
+			}()
+			<-started
+			queried := make(chan struct{})
+			go func() { task.QueryTaskOnWorker(cluster); close(queried) }()
+			select {
+			case <-queried:
+			case <-time.After(time.Second):
+				t.Fatal("finished worker polling blocked behind the flush")
+			}
+			require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+			require.Equal(t, commitBackoffInitial, task.commitBackoff)
+			require.False(t, ended)
+		}()
+		store.beforeWrite = nil
+		time.Sleep(commitBackoffInitial)
+		task.QueryTaskOnWorker(cluster)
+		require.Equal(t, taskcommon.Finished, task.GetTaskState())
+		require.True(t, ended)
+		current, err := mgr.Current(ctx, task.target, 0)
+		require.NoError(t, err)
+		require.Len(t, current.GetSsts(), 2)
+		require.EqualValues(t, 10, current.GetSsts()[0].GetId(), "concurrent flush is preserved")
+		require.True(t, proto.Equal(outputs[0], current.GetSsts()[1]))
+	})
 }
 
 func finishWith(t *testing.T, task *Task, cluster *session.MockCluster, outputs []*pkindexpb.SSTRef) {

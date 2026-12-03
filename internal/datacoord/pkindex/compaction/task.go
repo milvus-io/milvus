@@ -70,7 +70,6 @@ type Task struct {
 	alloc       IDAllocator
 	committer   Committer
 	onTerminal  func(*Task)
-	now         func() time.Time
 	times       *taskcommon.Times
 
 	mu        sync.Mutex
@@ -93,7 +92,7 @@ type Task struct {
 func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, onTerminal func(*Task)) *Task {
 	return &Task{
 		plan: p, ctx: ctx, taskID: taskID, sortedRunID: sortedRunID, cfg: cfg, alloc: alloc, committer: committer,
-		onTerminal: onTerminal, now: time.Now, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
+		onTerminal: onTerminal, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
 	}
 }
 
@@ -207,7 +206,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	case taskcommon.Finished:
 		t.mu.Lock()
 		t.processed = result.GetEntriesProcessed()
-		wait := t.now().Before(t.nextCommitAt)
+		wait := time.Now().Before(t.nextCommitAt)
 		t.mu.Unlock()
 		if wait {
 			return
@@ -303,7 +302,7 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 		} else {
 			t.commitBackoff = min(t.commitBackoff*2, commitBackoffMax)
 		}
-		t.nextCommitAt = t.now().Add(t.commitBackoff)
+		t.nextCommitAt = time.Now().Add(t.commitBackoff)
 		wait := t.commitBackoff
 		t.mu.Unlock()
 		mlog.Warn(t.ctx, "pkindex compaction commit is unavailable, will commit again", t.logFields(mlog.Duration("backoff", wait), mlog.Err(err))...)
