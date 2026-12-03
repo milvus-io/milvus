@@ -16,6 +16,7 @@
 #include <arrow/util/thread_pool.h>
 #include <boost/filesystem/path.hpp>
 #include <gtest/gtest.h>
+#include <parquet/arrow/reader.h>
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -47,7 +48,7 @@
 #include "storage/Util.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
-#include "test_utils/StorageV3TestWriter.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "segcore/packed_writer_c.h"
 #include "storage/ChunkManager.h"
 #include "storage/FileManager.h"
@@ -186,11 +187,94 @@ TEST_F(StorageTest, ReadMediumTypeRejectsForeignMagicNumber) {
         make_reader(milvus::storage::MAGIC_NUM)));
 }
 
-TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
-#ifndef BUILD_VORTEX_BRIDGE
-    GTEST_SKIP() << "Vortex support is not enabled";
-#endif
+// Inspect the persisted schema as well as decoded values: self-consistent
+// test batches must not hide a layout that differs from the Loon schema.
+TEST_F(StorageTest, StorageV3WriterPreservesNullableVectorAndTextLayout) {
+    const auto test_dir =
+        "/tmp/storage_v3_schema_" +
+        std::to_string(
+            std::chrono::system_clock::now().time_since_epoch().count());
+    auto cleanup =
+        folly::makeGuard([&]() { std::filesystem::remove_all(test_dir); });
+    auto schema = std::make_shared<Schema>();
+    auto pk_id = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_id);
+    auto vector_id = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2, true);
+    auto text_id = schema->AddDebugField("text", DataType::TEXT, true);
+    auto loon_schema = schema->ConvertToLoonArrowSchema();
+    const std::vector<float> vector = {1.0f, 2.0f};
+    arrow::Int64Builder pk_builder;
+    arrow::BinaryBuilder vector_builder;
+    arrow::StringBuilder text_builder;
+    ASSERT_TRUE(pk_builder.AppendValues({10, 11}).ok());
+    ASSERT_TRUE(vector_builder
+                    .Append(reinterpret_cast<const uint8_t*>(vector.data()),
+                            vector.size() * sizeof(float))
+                    .ok());
+    ASSERT_TRUE(vector_builder.AppendNull().ok());
+    ASSERT_TRUE(text_builder.Append("inline text").ok());
+    ASSERT_TRUE(text_builder.AppendNull().ok());
+    auto batch = arrow::RecordBatch::Make(loon_schema,
+                                          2,
+                                          {pk_builder.Finish().ValueOrDie(),
+                                           vector_builder.Finish().ValueOrDie(),
+                                           text_builder.Finish().ValueOrDie()});
+    // A manually assembled schema can have the right binary type while
+    // losing the nullable vector's dimension metadata. Reject that input.
+    auto incomplete_fields = loon_schema->fields();
+    auto vector_index =
+        loon_schema->GetFieldIndex(std::to_string(vector_id.get()));
+    incomplete_fields[vector_index] =
+        incomplete_fields[vector_index]->WithMetadata(nullptr);
+    auto incomplete_batch = arrow::RecordBatch::Make(
+        arrow::schema(incomplete_fields), batch->num_rows(), batch->columns());
+    EXPECT_THROW(milvus::test::WriteRecordBatchesToV3(
+                     schema, test_dir + "/incomplete", {incomplete_batch}),
+                 milvus::SegcoreError);
+    const auto segment_path = test_dir + "/partition/segment";
+    const auto version = milvus::test::WriteRecordBatchesToV3(
+        schema, segment_path, {batch->Slice(0, 1), batch->Slice(1, 1)});
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
+    auto properties = LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    auto manifest = GetLoonManifest(manifest_json, properties);
+    ASSERT_EQ(manifest->columnGroups().size(), 1);
+    const auto& files = manifest->columnGroups().front()->files;
+    ASSERT_EQ(files.size(), 1);
+    auto file = GetDefaultArrowFileSystem()->OpenInputFile(files.front().path);
+    ASSERT_TRUE(file.ok()) << file.status().ToString();
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    auto status = parquet::arrow::OpenFile(
+        file.ValueOrDie(), arrow::default_memory_pool(), &reader);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    std::shared_ptr<arrow::Table> table;
+    ASSERT_TRUE(reader->ReadTable(&table).ok());
+    const auto vector_name = std::to_string(vector_id.get());
+    auto vector_field = table->schema()->GetFieldByName(vector_name);
+    ASSERT_NE(vector_field, nullptr);
+    EXPECT_EQ(vector_field->type()->id(), arrow::Type::BINARY);
+    EXPECT_TRUE(
+        table->GetColumnByName(vector_name)
+            ->Equals(arrow::ChunkedArray(batch->GetColumnByName(vector_name))));
+    EXPECT_EQ(table->schema()
+                  ->GetFieldByName(std::to_string(text_id.get()))
+                  ->type()
+                  ->id(),
+              arrow::Type::BINARY);
+    auto text_meta = gen_field_meta(
+        1, 2, 3, text_id.get(), DataType::TEXT, DataType::NONE, true);
+    auto texts =
+        GetTextFieldDatasFromManifest(manifest_json, properties, text_meta);
+    ASSERT_EQ(texts.size(), 1);
+    ASSERT_EQ(texts.front()->get_num_rows(), 2);
+    ASSERT_TRUE(texts.front()->is_valid(0));
+    EXPECT_FALSE(texts.front()->is_valid(1));
+    EXPECT_EQ(*static_cast<const std::string*>(texts.front()->RawValue(0)),
+              "inline text");
+}
 
+TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
     std::string test_dir =
         "/tmp/text_manifest_reader_" +
         std::to_string(
@@ -208,8 +292,6 @@ TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
     schema->set_primary_field_id(pk_fid);
 
     constexpr int N = 3;
-    std::vector<int64_t> row_ids = {0, 1, 2};
-    std::vector<Timestamp> timestamps = {10, 11, 12};
     std::vector<int64_t> pks = {100, 101, 102};
     std::vector<std::string> texts = {
         "inline text for text match",
@@ -217,24 +299,31 @@ TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
         std::string(70 * 1024, 'x') + " searchable-tail-token"};
     bool text_valid[N] = {true, false, true};
 
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(pks.data(), nullptr, N, (*schema)[pk_fid])
-            .release());
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(texts.data(), text_valid, N, (*schema)[text_fid])
-            .release());
-
+    arrow::Int64Builder pk_builder;
+    arrow::StringBuilder text_builder;
+    ASSERT_TRUE(pk_builder.AppendValues(pks).ok());
+    for (int i = 0; i < N; ++i) {
+        ASSERT_TRUE((text_valid[i] ? text_builder.Append(texts[i])
+                                   : text_builder.AppendNull())
+                        .ok());
+    }
+    auto batch = arrow::RecordBatch::Make(
+        schema->ConvertToLoonArrowSchema(),
+        N,
+        {pk_builder.Finish().ValueOrDie(), text_builder.Finish().ValueOrDie()});
     const std::string segment_path =
         test_dir + "/collection/partition/segment_text_lob";
-    auto written_manifest = milvus::test::WriteStorageV3TestRecord(
-        schema, *insert_data, row_ids, timestamps, segment_path);
-    ASSERT_TRUE(written_manifest.ok()) << written_manifest.status().ToString();
-    const auto manifest_json = written_manifest.ValueOrDie();
+    auto version =
+        milvus::test::WriteRecordBatchesToV3(schema, segment_path, {batch});
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
 
     auto properties = LoonFFIPropertiesSingleton::GetInstance().GetProperties();
     ASSERT_NE(properties, nullptr);
+    auto manifest = GetLoonManifest(manifest_json, properties);
+    const auto lob_files = manifest->getLobFilesForField(text_fid.get());
+    ASSERT_EQ(lob_files.size(), 1);
+    EXPECT_EQ(lob_files.front().valid_rows, 1);
     auto field_meta = gen_field_meta(
         1, 2, 3, text_fid.get(), DataType::TEXT, DataType::NONE, true);
     auto raw_datas = GetFieldDatasFromManifest(manifest_json,
@@ -433,29 +522,28 @@ TEST_F(StorageTest, LoadGrowingSegmentSkipsDroppedFieldColumnGroup) {
     std::vector<int64_t> pks = {100, 101, 102};
     std::vector<int64_t> extras = {200, 201, 202};
 
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            pks.data(), nullptr, N, (*full_schema)[FieldId(100)])
-            .release());
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            extras.data(), nullptr, N, (*full_schema)[FieldId(101)])
-            .release());
-
+    arrow::Int64Builder row_builder, timestamp_builder, pk_builder,
+        extra_builder;
+    ASSERT_TRUE(row_builder.AppendValues(row_ids).ok());
+    for (auto timestamp : timestamps) {
+        ASSERT_TRUE(timestamp_builder.Append(timestamp).ok());
+    }
+    ASSERT_TRUE(pk_builder.AppendValues(pks).ok());
+    ASSERT_TRUE(extra_builder.AppendValues(extras).ok());
+    auto batch =
+        arrow::RecordBatch::Make(full_schema->ConvertToLoonArrowSchema(),
+                                 N,
+                                 {row_builder.Finish().ValueOrDie(),
+                                  timestamp_builder.Finish().ValueOrDie(),
+                                  pk_builder.Finish().ValueOrDie(),
+                                  extra_builder.Finish().ValueOrDie()});
     const std::string segment_path =
         test_dir + "/collection/partition/segment_lg";
     // Keep the dropped field in its own column group to exercise load skipping.
-    auto written_manifest =
-        milvus::test::WriteStorageV3TestRecord(full_schema,
-                                               *insert_data,
-                                               row_ids,
-                                               timestamps,
-                                               segment_path,
-                                               "0|1|100,101");
-    ASSERT_TRUE(written_manifest.ok()) << written_manifest.status().ToString();
-    const auto manifest_json = written_manifest.ValueOrDie();
+    auto version = milvus::test::WriteRecordBatchesToV3(
+        full_schema, segment_path, {batch}, "0|1|100,101");
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
 
     // Guard against a vacuous pass: the split pattern must have produced a
     // column group holding field 101 exclusively, or the load below would
