@@ -1361,7 +1361,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         )[0][0]
         assert {hit["id"] for hit in hits} == {row["id"] for row in new_rows if row["added_vector"] is not None}
 
-    @pytest.mark.tags("import_v3")
+    @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("with_valid_group", [False, True], ids=["misnamed_group", "mixed_groups"])
     def test_import_numpy_rejects_group_without_matching_fields(self, with_valid_group, upload_import_file, tmp_path):
         """
@@ -1415,7 +1415,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing + expected)
 
-    @pytest.mark.tags("import_v3")
+    @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize(
         "invalid_input, expected_reason",
         [
