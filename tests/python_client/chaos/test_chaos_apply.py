@@ -152,11 +152,7 @@ class TestChaosApply:
         log.info("*********************Chaos Test Start**********************")
         if wait_signal:
             log.info("need wait signal to start chaos")
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos()
         log.info(connections.get_connection_addr("default"))
         release_name = self.release_name
         chaos_config = gen_experiment_config(

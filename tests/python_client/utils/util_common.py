@@ -2,7 +2,6 @@ import glob
 import json
 import time
 
-import pandas as pd
 from utils.util_log import test_log as log
 from yaml import full_load
 
@@ -91,39 +90,29 @@ def get_chaos_test_collections():
 
 
 def wait_signal_to_apply_chaos():
-    all_db_file = glob.glob("/tmp/ci_logs/event_records*.jsonl")
-    log.info(f"all files {all_db_file}")
-    ready_apply_chaos = True
-    timeout = 15 * 60
-    t0 = time.time()
-    for f in all_db_file:
-        while True and (time.time() - t0 < timeout):
-            try:
-                records = []
-                with open(f) as file:
-                    for line in file:
-                        line = line.strip()
-                        if line:
-                            records.append(json.loads(line))
-                df = (
-                    pd.DataFrame(records)
-                    if records
-                    else pd.DataFrame(columns=["event_name", "event_status", "event_ts"])
-                )
-                log.debug(f"read {f}:result\n {df}")
-                result = df[(df["event_name"] == "init_chaos") & (df["event_status"] == "ready")]
-                if len(result) > 0:
-                    log.info(f"{f}: {result}")
-                    ready_apply_chaos = True
-                    break
-                else:
-                    ready_apply_chaos = False
-            except Exception as e:
-                log.error(f"read jsonl error: {e}")
-                ready_apply_chaos = False
-            time.sleep(10)
+    # The single-request workload initializes its checkers serially, then warms up
+    # for 40% of its duration before publishing readiness.
+    deadline = time.monotonic() + 30 * 60
+    while time.monotonic() < deadline:
+        files = glob.glob("/tmp/ci_logs/event_records*.jsonl")
+        if files and all(_has_chaos_ready_signal(path) for path in files):
+            log.info(f"Received chaos readiness from {files}")
+            return
+        time.sleep(10)
+    raise TimeoutError("Timed out waiting for workload readiness before chaos injection")
 
-    return ready_apply_chaos
+
+def _has_chaos_ready_signal(path):
+    try:
+        with open(path) as file:
+            for line in file:
+                if line.strip():
+                    event = json.loads(line)
+                    if event.get("event_name") == "init_chaos" and event.get("event_status") == "ready":
+                        return True
+    except (OSError, json.JSONDecodeError) as error:
+        log.debug(f"Readiness file {path} is not readable yet: {error}")
+    return False
 
 
 if __name__ == "__main__":

@@ -451,11 +451,7 @@ class TestChaosApplyMultiReplicas:
         """One-shot chaos injection to specific RGs (for quick testing)."""
         log.info("*********************Multi-Replica Chaos Test Start**********************")
         if wait_signal:
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos()
 
         log.info(connections.get_connection_addr("default"))
         rg_list = [rg.strip() for rg in target_rgs.split(",") if rg.strip()]
@@ -512,11 +508,7 @@ class TestChaosApplyMultiReplicas:
         """
         log.info("*********************Periodic Chaos Test Start**********************")
         if wait_signal:
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos()
 
         log.info(connections.get_connection_addr("default"))
 
