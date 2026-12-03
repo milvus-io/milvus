@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -336,6 +337,39 @@ func newStoppingSession(ctx context.Context, kv clientv3.KV) (*Session, *clientv
 	cli.KV = kv
 	leaseID := clientv3.LeaseID(7)
 	return &Session{ctx: ctx, etcdCli: cli, SessionRaw: SessionRaw{ServerName: typeutil.QueryNodeRole, LeaseID: &leaseID}}, cli
+}
+
+func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {
+	paramtable.Init()
+	timeout := &paramtable.Get().EtcdCfg.RequestTimeout
+	old := timeout.SwapTempValue("100")
+	defer timeout.SwapTempValue(old)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s, cli := newStoppingSession(ctx, nil)
+	defer cli.Close()
+	s.WAL = &WALRoutes{}
+	s.registered.Store(true)
+	publishing := make(chan struct{})
+	var publishDeadline, stopDeadline time.Time
+	defer mockey.Mock((*Session).putWALSession).To(func(_ *Session, request context.Context, record SessionRaw) error {
+		if record.Stopping {
+			stopDeadline, _ = request.Deadline()
+			return request.Err()
+		}
+		publishDeadline, _ = request.Deadline()
+		close(publishing)
+		<-request.Done()
+		return request.Err()
+	}).Build().UnPatch()
+
+	published := make(chan error, 1)
+	go func() { published <- s.PublishWALRoutes(ctx, map[string]int64{"p": 1}) }()
+	<-publishing
+	require.NoError(t, s.GoingStop())
+	require.ErrorIs(t, <-published, context.DeadlineExceeded)
+	require.True(t, stopDeadline.Sub(publishDeadline) >= 100*time.Millisecond)
+	require.NoError(t, ctx.Err())
 }
 
 func TestSessionGoingStop_RetryTransientWrite(t *testing.T) {

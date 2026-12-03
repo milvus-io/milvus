@@ -203,8 +203,7 @@ type sessionWriter struct {
 	fenced  chan struct{}
 }
 
-func (w *sessionWriter) Channel() types.PChannelInfo  { return w.channel }
-func (w *sessionWriter) Unavailable() <-chan struct{} { return w.fenced }
+func (w *sessionWriter) Channel() types.PChannelInfo { return w.channel }
 func (w *sessionWriter) IsAvailable() bool {
 	select {
 	case <-w.fenced:
@@ -217,16 +216,25 @@ func (w *sessionWriter) Close() {}
 
 type sessionOpener struct {
 	wal.Opener
-	writer *sessionWriter
+	writers map[types.PChannelInfo]*sessionWriter
 }
 
-func (o *sessionOpener) Open(context.Context, *wal.OpenOption) (wal.WAL, error) { return o.writer, nil }
-func (o *sessionOpener) Close()                                                 {}
+func (o *sessionOpener) Open(_ context.Context, opt *wal.OpenOption) (wal.WAL, error) {
+	if w := o.writers[opt.Channel]; w != nil {
+		return w, nil
+	}
+	return nil, context.DeadlineExceeded
+}
+func (o *sessionOpener) Close() {}
 
-func TestPublishFencedWriter(t *testing.T) {
+func TestPublishWriterUntilRemove(t *testing.T) {
 	resource.InitForTest(t)
-	writer := &sessionWriter{channel: types.PChannelInfo{Name: "p", Term: 1}, fenced: make(chan struct{})}
-	m := newManager(&sessionOpener{writer: writer})
+	writer := &sessionWriter{channel: types.PChannelInfo{Name: "p", Term: 7}, fenced: make(chan struct{})}
+	other := &sessionWriter{channel: types.PChannelInfo{Name: "q", Term: 1}}
+	next := &sessionWriter{channel: types.PChannelInfo{Name: "p", Term: 8}}
+	m := newManager(&sessionOpener{writers: map[types.PChannelInfo]*sessionWriter{
+		writer.channel: writer, other.channel: other, next.channel: next,
+	}})
 	defer m.Close()
 	published := make(chan map[string]int64, 8)
 	failed := false
@@ -248,7 +256,21 @@ func TestPublishFencedWriter(t *testing.T) {
 			t.Fatal("missing WAL announcement")
 		}
 	}
-	expect(map[string]int64{"p": 1})
+	expect(map[string]int64{"p": 7})
 	close(writer.fenced)
-	expect(map[string]int64{})
+	_, err := m.GetAvailableWAL(writer.channel)
+	require.Error(t, err)
+	require.True(t, status.AsStreamingError(err).IsWrongStreamingNode())
+
+	// Force a new full snapshot while p is unavailable and an unrelated open has failed.
+	require.Error(t, m.Open(t.Context(), types.PChannelInfo{Name: "failed", Term: 1}))
+	require.NoError(t, m.Open(t.Context(), other.channel))
+	expect(map[string]int64{"p": 7, "q": 1})
+	require.NoError(t, m.Remove(t.Context(), writer.channel))
+	expect(map[string]int64{"q": 1})
+	require.NoError(t, m.Open(t.Context(), next.channel))
+	expect(map[string]int64{"p": 8, "q": 1})
+	require.Error(t, m.Remove(t.Context(), writer.channel))
+	_, err = m.GetAvailableWAL(next.channel)
+	require.NoError(t, err)
 }

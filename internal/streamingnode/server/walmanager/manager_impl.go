@@ -69,7 +69,7 @@ func newManager(opener wal.Opener) *managerImpl {
 // All management operation for a wal will be serialized with order of term.
 type managerImpl struct {
 	publisher    sync.WaitGroup
-	routeChanged routeChanges
+	routeChanged chan struct{}
 	lifetime     *typeutil.GenericLifetime[managerState]
 
 	wltMap        *typeutil.ConcurrentMap[string, *walLifetime]
@@ -80,7 +80,7 @@ type managerImpl struct {
 }
 
 func (m *managerImpl) startPublishing(publish func(context.Context, map[string]int64) error) {
-	m.routeChanged = make(routeChanges, 1)
+	m.routeChanged = make(chan struct{}, 1)
 	m.publisher.Go(func() { m.publishRoutes(publish) })
 }
 
@@ -96,7 +96,8 @@ func (m *managerImpl) publishRoutes(publish func(context.Context, map[string]int
 		for {
 			terms := make(map[string]int64)
 			m.wltMap.Range(func(name string, lifetime *walLifetime) bool {
-				if w := lifetime.GetWAL(); w != nil && w.IsAvailable() && w.Channel().AccessMode == types.AccessModeRW {
+				// Ownership lasts until removal, even if the writer starts rejecting requests.
+				if w := lifetime.GetWAL(); w != nil && w.Channel().AccessMode == types.AccessModeRW {
 					terms[name] = w.Channel().Term
 				}
 				return true

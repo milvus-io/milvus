@@ -840,6 +840,8 @@ func (s *Session) PublishWALRoutes(ctx context.Context, terms map[string]int64) 
 	}
 	record := s.SessionRaw
 	record.WAL = &WALRoutes{WriterTerms: terms}
+	ctx, cancel := sessionRequestContext(ctx)
+	defer cancel()
 	return s.putWALSession(ctx, record)
 }
 
@@ -868,12 +870,11 @@ func (s *Session) GoingStop() error {
 		return merr.WrapErrServiceUnavailable("this session has disconnected")
 	}
 
-	completeKey := s.getCompleteKey()
-	ctx, cancel := sessionRequestContext(s.ctx)
-	defer cancel()
 	if s.WAL != nil {
 		s.walSessionMu.Lock()
 		defer s.walSessionMu.Unlock()
+		ctx, cancel := sessionRequestContext(s.ctx)
+		defer cancel()
 		s.Stopping = true
 		return retry.Do(ctx, func() error { return s.putWALSession(ctx, s.SessionRaw) },
 			retry.AttemptAlways(), retry.RetryErr(etcd.IsRetriableEtcdErr))
@@ -882,6 +883,9 @@ func (s *Session) GoingStop() error {
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot
 	// wait indefinitely for etcd to recover.
+	completeKey := s.getCompleteKey()
+	ctx, cancel := sessionRequestContext(s.ctx)
+	defer cancel()
 	err := retry.Do(ctx, func() error {
 		resp, err := s.etcdCli.Get(ctx, completeKey, clientv3.WithCountOnly())
 		if err != nil {
