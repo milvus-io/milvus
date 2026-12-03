@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	_ "github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -169,6 +170,9 @@ func (s *Server) init() error {
 	// initialize MixCoord client asynchronously and set BinlogSaver on QueryNode
 	s.initMixCoord()
 	if qnImpl, ok := s.querynode.(*qn.QueryNode); ok {
+		qnImpl.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+			return idalloc.AllocateFreshTimestamp(ctx, s.mixCoord)
+		})
 		qnImpl.SetBinlogSaver(&lazyBinlogSaver{mixCoordFuture: s.mixCoord})
 	}
 
