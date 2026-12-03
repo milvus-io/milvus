@@ -2226,7 +2226,6 @@ func TestRestoreSnapshot_StartBroadcasterFailureUnpinsAndRollsBack(t *testing.T)
 }
 
 func TestFinishRestoreSnapshot_BroadcastFailureRollbackBoundary(t *testing.T) {
-
 	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
 	defer mockRestoreCollection.UnPatch()
 	mockRestoreIndexes := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
