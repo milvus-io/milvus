@@ -154,7 +154,7 @@ func (suite *IndexBuildTaskSuite) TestPreExecuteFiltersRuntimeOnlyIndexParams() 
 			DataType: schemapb.DataType_FloatVector,
 		},
 	}
-	task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil)
+	task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
 
 	suite.NoError(task.PreExecute(ctx))
 	suite.Equal("FLAT", task.newIndexParams[common.IndexTypeKey])
