@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/materialize"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -191,6 +192,18 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 	if t.materialize {
 		opts = append(opts, segments.WithArrowTransport())
 	}
+	var readUsage *internalpb.QueryReadUsage
+	if selected != nil && t.req.GetReq().GetCollectQueryReadUsage() {
+		fields := append(querymeter.QueryFieldIDs(t.plan), t.req.GetReq().GetQueryReadFieldIds()...)
+		if t.queryChain != nil {
+			// QueryScan's Grep reads its source independently of the predicate.
+			fields = append(fields, t.queryChain.InputPlan.Inputs[0].SourceFieldID)
+		}
+		readUsage, err = segments.CollectPlannedReadUsage(t.ctx, selected, fields)
+		if err != nil {
+			return err
+		}
+	}
 	if selected != nil {
 		results, err = segments.RetrieveSelectedSegments(t.ctx, retrievePlan, t.req, selected, opts...)
 	} else {
@@ -253,7 +266,7 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 	relatedDataSize := lo.Reduce(querySegments, func(acc int64, seg segments.Segment, _ int) int64 {
 		return acc + segments.GetSegmentRelatedDataSize(seg)
 	}, 0)
-	cost := &internalpb.CostAggregation{TotalRelatedDataSize: relatedDataSize}
+	cost := &internalpb.CostAggregation{TotalRelatedDataSize: relatedDataSize, QueryReadUsage: readUsage}
 
 	if t.materialize {
 		// ServiceTime covers building the batch, mirroring the Query path

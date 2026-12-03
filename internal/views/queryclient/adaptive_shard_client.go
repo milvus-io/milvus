@@ -45,7 +45,7 @@ func (s *shardViewQueryClient) replicaSelectionConfig() ReplicaSelectionConfig {
 // Only the winning attempt's commit can reach the request reducer.
 type adaptiveShardAttempt struct {
 	params *shardExecParams
-	commit func(*ShardPlan) error
+	commit func(qviews.ShardID) error
 }
 
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
@@ -86,6 +86,11 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
+					if req.Req.GetCollectSearchReadUsage() {
+						if err := stage.mergeReadUsage(node, response.GetLegacyResults()); err != nil {
+							return err
+						}
+					}
 					stage.mergeFeatures(node, response)
 					mu.Lock()
 					responses = append(responses, response)
@@ -93,14 +98,13 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					return nil
 				},
 			},
-			commit: func(plan *ShardPlan) error {
+			commit: func(shard qviews.ShardID) error {
 				for _, response := range responses {
-					if err := req.Reducer.Add(plan.ShardID, response); err != nil {
-						req.Reducer.ResetShard(plan.ShardID)
+					if err := req.Reducer.Add(shard, response); err != nil {
+						req.Reducer.ResetShard(shard)
 						return err
 					}
 				}
-				plan.FilterOnlyRan = len(stage.filters) != 0
 				return nil
 			},
 		}
@@ -139,7 +143,7 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
-					if !isEmptySuccessfulQueryResponse(response) {
+					if req.Req.GetCollectQueryReadUsage() || !isEmptySuccessfulQueryResponse(response) {
 						mu.Lock()
 						responses = append(responses, response)
 						mu.Unlock()
@@ -147,10 +151,10 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 					return nil
 				},
 			},
-			commit: func(plan *ShardPlan) error {
+			commit: func(shard qviews.ShardID) error {
 				for _, response := range responses {
-					if err := req.Reducer.Add(plan.ShardID, response); err != nil {
-						req.Reducer.ResetShard(plan.ShardID)
+					if err := req.Reducer.Add(shard, response); err != nil {
+						req.Reducer.ResetShard(shard)
 						return err
 					}
 				}
@@ -313,7 +317,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				}
 				if result.err == nil {
 					stopTimer()
-					if err := result.attempt.commit(result.plan); err != nil {
+					if err := result.attempt.commit(result.plan.ShardID); err != nil {
 						s.selection.completed(key, time.Since(started), false, hedgeSent, false)
 						return nil, err
 					}

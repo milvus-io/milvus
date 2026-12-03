@@ -12,15 +12,15 @@ AgentBase uses a distribution-installed reporter to record one `bytes` value at 
 
 Filtering, MVCC and the number of groups do not reduce the planned column sizes.
 
-AgentBase read metering applies to QueryView. DataView publishes verified sealed column statistics with its segment and manifest revision. The StreamingNode uses the chosen QueryView, partitions, and segment selections to return totals for the requested columns in `GetQueryPlan`. Growing and sealed columns both report logical payload bytes and validity bits. A NULL contributes no value bytes. Recovery reuses both persisted counters when the accounting version, manifest revision, and row count match, then adds subsequent WAL inserts using the same measurement rules. Missing statistics for a planned column fail the request. A known zero remains valid.
+AgentBase read metering applies to QueryView. Query and Search workers count column references on the segment handles acquired for the request before evaluating predicates. Sealed statistics come from the manifest and row count bound to the loaded read state. Growing and sealed columns both report logical payload bytes and validity bits. A NULL contributes no value bytes. Growing recovery reuses both persisted counters when the accounting version, manifest revision, and row count match, then adds subsequent WAL inserts using the same measurement rules. Missing statistics for a planned column fail the request. A known zero remains valid.
 
-Proxy uses the plan for each successful shard to count column references and adds the returned values. It reports once after the request succeeds. A failed or canceled request emits no usage. Empty results retain their planned usage. Each successful QueryIterator page is measured independently. Metered requests use the unary QueryView client path.
+Workers return their usage in the Query or Search response. Proxy combines completed worker contributions and the returned values, then reports once after the outer request succeeds. A failed or canceled request emits no usage. Empty results retain their planned usage. Each successful QueryIterator page is measured independently. Metered requests use the unary QueryView client path.
 
 ## Search
 
-Search counts the original vector column and all planned predicate, grouping, aggregation, and sort columns in each selected segment. For each ANN or filter-only stage, Proxy multiplies the planned column sizes by that stage's effective NQ. Filter-only stages include their predicates. Index sizes and hit counts do not enter the calculation.
+Search counts the original vector column and all planned predicate, grouping, aggregation, and sort columns in each selected segment. For each ANN or filter-only stage, the worker multiplies the planned column sizes by that stage's effective NQ. Filter-only stages include their predicates. Index sizes and hit counts do not enter the calculation.
 
-Proxy adds successful read stages, including internal primary-key lookups and requery, to the same Search usage. A requery counts its own planned columns once per execution. Proxy adds the logical values in the final client response once and reports a single `bytes` value for the successful request. Retained requery uses the primary-key column sizes for the original view and worker selections, scoped to the requery partitions.
+Proxy adds successful read stages, including internal primary-key lookups and requery, to the same Search usage. A requery counts its own planned columns once per execution. Proxy adds the logical values in the final client response once and reports a single `bytes` value for the successful request. Retained requery obtains its own usage from workers using the original view and segment selections, scoped to the requery partitions.
 
 ## HybridSearch
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -23,6 +24,15 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 	results := make([]*internalpb.RetrieveResults, 0, len(plans))
 	for _, plan := range plans {
 		inputs := c.results[plan.ShardID.String()]
+		var readUsage *internalpb.QueryReadUsage
+		if req.Req.GetCollectQueryReadUsage() {
+			readUsage = &internalpb.QueryReadUsage{}
+			for _, input := range inputs {
+				if err := querymeter.AddReadUsage(readUsage, input.GetCostAggregation().GetQueryReadUsage()); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if len(inputs) == 0 {
 			empty := &internalpb.RetrieveResults{Status: merr.Success()}
 			inputs = []*internalpb.RetrieveResults{empty}
@@ -43,15 +53,11 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 			}
 			result.CostAggregation = mergeLegacyCosts(costs)
 		}
-		if req.Req.GetCollectQueryReadUsage() {
-			usage, err := queryPlanReadUsage(plan, req.Req.GetPartitionIDs(), req.Plans != nil)
-			if err != nil {
-				return nil, err
-			}
+		if readUsage != nil {
 			if result.CostAggregation == nil {
 				result.CostAggregation = &internalpb.CostAggregation{}
 			}
-			result.CostAggregation.QueryReadUsage = usage
+			result.CostAggregation.QueryReadUsage = readUsage
 		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.MvccTimestamp = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
@@ -76,7 +82,7 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 			return nil, err
 		}
 		if req.GetCollectSearchReadUsage() {
-			result.SearchReadUsage, err = searchPlanReadUsage(plan)
+			result.SearchReadUsage, err = querymeter.CollectSearchUsage(inputs)
 			if err != nil {
 				return nil, err
 			}

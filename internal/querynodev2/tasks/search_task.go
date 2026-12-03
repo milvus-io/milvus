@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -233,6 +234,27 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 			return err
 		}
 	}
+	var readUsage *internalpb.QueryReadUsage
+	if selected != nil && req.GetReq().GetCollectSearchReadUsage() {
+		plan, err := extractPlanWithScorers(req.GetReq().GetSerializedExprPlan())
+		if err != nil {
+			return merr.Wrap(err, "parse search plan for read metering")
+		}
+		fields := querymeter.SearchFieldIDs(plan, searchReq.FilterOnly())
+		if !searchReq.FilterOnly() {
+			fields = append(fields, req.GetReq().GetSearchReadFieldIds()...)
+			if preparedChains.l0 != nil {
+				fields = append(fields, preparedChains.l0.inputPlan.PhysicalFieldIDs()...)
+			}
+			if preparedChains.l1 != nil {
+				fields = append(fields, preparedChains.l1.inputPlan.PhysicalFieldIDs()...)
+			}
+		}
+		readUsage, err = segments.CollectPlannedReadUsage(t.ctx, selected, fields)
+		if err != nil {
+			return err
+		}
+	}
 	prepareTimer.End(nil)
 	covered += time.Since(prepareStart)
 	prepareFinished = true
@@ -312,7 +334,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 			}
 		}
 		mlog.Debug(t.ctx, "filter-only search completed", mlog.Int("segments", len(segmentIDs)))
-		return nil
+		return t.attachReadUsage(readUsage)
 	}
 
 	// plan.MetricType is accurate, though req.MetricType may be empty
@@ -342,7 +364,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 			}
 			task.result = searchResults
 		}
-		return nil
+		return t.attachReadUsage(readUsage)
 	}
 
 	relatedDataSize := lo.Reduce(searchedSegments, func(acc int64, seg segments.Segment, _ int) int64 {
@@ -490,6 +512,20 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		metrics.ReduceSegments,
 		metrics.BatchReduce).
 		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
+	return t.attachReadUsage(readUsage)
+}
+
+func (t *SearchTask) attachReadUsage(usage *internalpb.QueryReadUsage) error {
+	if usage == nil {
+		return nil
+	}
+	for i, nq := range t.originNqs {
+		part, err := querymeter.ScaleSearchUsage(usage, nq)
+		if err != nil {
+			return err
+		}
+		t.subTaskAt(i).result.SearchReadUsage = part
+	}
 	return nil
 }
 
