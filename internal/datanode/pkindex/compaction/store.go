@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 // Bound each SST transfer, not the entire merge or time spent waiting for a
@@ -38,6 +39,10 @@ type Store interface {
 	// DownloadFile writes the object at key to the local file at path.
 	DownloadFile(ctx context.Context, key, path string) error
 }
+
+// StoreFactory creates storage for one execution using the submitting cluster's config.
+// ctx lives until that execution finishes or is canceled.
+type StoreFactory func(ctx context.Context, config *indexpb.StorageConfig) (Store, error)
 
 type timedStore struct {
 	Store
@@ -62,8 +67,8 @@ func transferError(ctx context.Context, err error) error {
 		err = ctx.Err()
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		// lazy store initialization can return the context error directly,
-		// before objstore has a chance to mark it as a retriable failure.
+		// A Store can return context errors directly, without objstore's
+		// retriable marker. Preserve timeout/cancellation classification.
 		return pkindex.MarkRemote(err, "SST transfer interrupted")
 	}
 	return err

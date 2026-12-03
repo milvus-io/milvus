@@ -102,8 +102,10 @@ across restarts. These files are not manifests or DataCoord GC objects.
 ## Primary key compaction scratch
 
 DataNode compaction scratch files live under
-`<localStorage.path>/pk_index/_compaction/<taskID>-<outputIdBegin>/`.
-The executor clears only `pk_index/_compaction` before its first task and
+`<localStorage.path>/pk_index/_compaction/<hex(clusterID)>-<taskID>-<outputIdBegin>/`.
+The cluster ID is hex-encoded to keep tenant identities distinct without path
+separators. Each task uses the submitting cluster's storage configuration for
+remote inputs and outputs. The executor clears only `pk_index/_compaction` before its first task and
 removes individual task directories on Drop/reaping. Ordinary local import
 sources cannot use the reserved `pk_index` namespace. `_compaction` is outside
 the numeric collection directories scanned by PK-index GC and outside the

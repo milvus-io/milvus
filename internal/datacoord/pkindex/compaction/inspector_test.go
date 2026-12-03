@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -29,10 +30,12 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func fourL0() *pkindexpb.Manifest {
@@ -44,7 +47,7 @@ func fourL0() *pkindexpb.Manifest {
 
 func newTestInspector(t *testing.T, cfg Config, committer *fakeCommitter, sched *task.MockGlobalScheduler) *Inspector {
 	t.Helper()
-	return New(context.Background(), func() Config { return cfg }, &fakeAlloc{next: 100}, committer, sched)
+	return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched)
 }
 
 func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
@@ -258,7 +261,7 @@ func TestInspectorRefreshesManagerBehindObservedManifest(t *testing.T) {
 	require.NoError(t, err)
 	sched := task.NewMockGlobalScheduler(t)
 	cfg := testConfig()
-	insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
+	insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
 	var planned *Task
 	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
 	insp.ManifestChanged(ctx, newer)
@@ -329,7 +332,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 				}
 				sched := task.NewMockGlobalScheduler(t)
 				cfg := testConfig()
-				insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
+				insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
 				now := time.Now()
 				insp.observe(manifests[0], now)
 				insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
@@ -393,11 +396,97 @@ func TestInspectorLaunchFailures(t *testing.T) {
 	})
 	t.Run("alloc fails", func(t *testing.T) {
 		committer := &fakeCommitter{current: fourL0()}
-		insp := New(context.Background(), func() Config { return cfg }, &fakeAlloc{err: errors.New("alloc")}, committer, task.NewMockGlobalScheduler(t))
+		insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{err: errors.New("alloc")}).AllocN, committer, task.NewMockGlobalScheduler(t))
 		insp.ManifestChanged(context.Background(), fourL0())
 		insp.inspect(time.Now())
 		_, dirty := insp.dirty[target]
 		require.True(t, dirty)
 		require.Zero(t, insp.table.len())
+	})
+}
+
+func TestInspectorCloseCancelsIDAllocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig()
+		sched := task.NewMockGlobalScheduler(t)
+		first, second := fourL0(), fourL0()
+		second.Vchannel = "other"
+		committer := &fakeCommitter{byTarget: map[manifest.Target]*pkindexpb.Manifest{
+			{CollectionID: 1, VChannel: "v"}:     first,
+			{CollectionID: 1, VChannel: "other"}: second,
+		}}
+		entered := make(chan struct{})
+		calls := 0
+		insp := New(context.Background(), func() Config { return cfg }, func(ctx context.Context, _ int64) (int64, int64, error) {
+			calls++
+			close(entered)
+			<-ctx.Done()
+			return 0, 0, ctx.Err()
+		}, committer, sched)
+		insp.ManifestChanged(context.Background(), first)
+		insp.ManifestChanged(context.Background(), second)
+		insp.Start()
+		<-entered // Advances virtual time to the first inspection.
+		start := time.Now()
+		insp.Close()
+		require.Zero(t, time.Since(start), "shutdown must cancel allocation without another timeout")
+		require.Equal(t, 1, calls, "do not allocate for the remaining candidates after cancellation")
+		require.Zero(t, insp.table.len())
+	})
+}
+
+func TestInspectorDoesNotEnqueueAfterAllocationCancellation(t *testing.T) {
+	sched := task.NewMockGlobalScheduler(t)
+	cfg := testConfig()
+	var insp *Inspector
+	insp = New(context.Background(), func() Config { return cfg }, func(context.Context, int64) (int64, int64, error) {
+		insp.cancel() // Allocation may succeed concurrently with Close.
+		return 100, 102, nil
+	}, &fakeCommitter{current: fourL0()}, sched)
+	insp.ManifestChanged(context.Background(), fourL0())
+	insp.inspect(time.Now())
+	require.Zero(t, insp.table.len())
+}
+
+func TestOversizedReservationReleasesCapacityAndReplans(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		paramtable.Init()
+		cfg := testConfig()
+		cfg.TargetFileSize = 1 // Normalized to the hardcoded minimum.
+		cfg.MaxInputBytes = math.MaxInt64
+		cfg.MaxConcurrent = 1
+		m := fourL0()
+		for _, s := range m.Ssts {
+			s.Size = (1 << 29) * minTargetFileSize
+		}
+		sched := task.NewMockGlobalScheduler(t)
+		var queued []*Task
+		sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { queued = append(queued, tk.(*Task)) }).Twice()
+		allocCalls := 0
+		alloc := &fakeAlloc{next: 100}
+		insp := New(context.Background(), func() Config { return cfg }, func(ctx context.Context, n int64) (int64, int64, error) {
+			allocCalls++
+			require.LessOrEqual(t, n, int64(math.MaxUint32), "oversized reservation must fail before allocation")
+			return alloc.AllocN(ctx, n)
+		}, &fakeCommitter{current: m}, sched)
+		insp.ManifestChanged(context.Background(), m)
+		insp.inspect(time.Now())
+		require.Len(t, queued, 1)
+		require.Equal(t, minTargetFileSize, queued[0].cfg.TargetFileSize)
+		cluster := session.NewMockCluster(t)
+		queued[0].CreateTaskOnWorker(1, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.Failed, queued[0].GetTaskState())
+		require.Contains(t, queued[0].reason, "output ID reservation exceeds")
+		require.Equal(t, 1, allocCalls)
+		require.Zero(t, insp.table.len())
+		require.Contains(t, insp.dirty, queued[0].target)
+		cfg.TargetFileSize = 128 << 20
+		time.Sleep(failureCooldown)
+		insp.inspect(time.Now())
+		require.Len(t, queued, 2)
+		cluster.EXPECT().CreatePKIndexCompaction(int64(1), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		queued[1].CreateTaskOnWorker(1, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.InProgress, queued[1].GetTaskState())
+		require.Equal(t, int64(128<<20), queued[1].cfg.TargetFileSize)
 	})
 }

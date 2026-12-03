@@ -215,3 +215,12 @@ func TestMakePlanTakesTheHighestScore(t *testing.T) {
 	_, ok = makePlan(&pkindexpb.Manifest{Ssts: []*pkindexpb.SSTRef{ref(1, 0, 1)}}, testConfig())
 	require.False(t, ok)
 }
+
+func TestOutputIDCountBounds(t *testing.T) {
+	require.EqualValues(t, math.MaxUint32+1, outputIDCount(math.MaxInt64, 1))
+	require.EqualValues(t, math.MaxUint32+1, outputIDCount(math.MaxInt64, minTargetFileSize))
+	require.EqualValues(t, 6, outputIDCount(math.MaxInt64, math.MaxInt64))
+	largestTables := int64((math.MaxUint32 - 4) / 2)
+	require.LessOrEqual(t, outputIDCount(largestTables*minTargetFileSize, minTargetFileSize), int64(math.MaxUint32))
+	require.EqualValues(t, math.MaxUint32+1, outputIDCount((largestTables+1)*minTargetFileSize, minTargetFileSize))
+}

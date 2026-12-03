@@ -17,6 +17,8 @@
 package compaction
 
 import (
+	"math"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
@@ -65,5 +67,14 @@ func makePlan(m *pkindexpb.Manifest, cfg Config) (plan, bool) {
 // the expected number of output tables plus four, so that uneven splits never
 // run out.
 func outputIDCount(inputBytes, targetFileSize int64) int64 {
-	return (inputBytes+targetFileSize-1)/targetFileSize*2 + 4
+	tables := inputBytes / targetFileSize
+	if inputBytes%targetFileSize != 0 {
+		tables++
+	}
+	// Saturate above the allocator limit so oversized plans fail before
+	// dispatch, without overflowing the size or count arithmetic.
+	if tables > (math.MaxUint32-4)/2 {
+		return math.MaxUint32 + 1
+	}
+	return tables*2 + 4
 }

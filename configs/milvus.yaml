@@ -1073,7 +1073,7 @@ dataCoord:
       maxInputBytes: 8589934592 # Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.
       maxInputTables: 64 # Maximum number of flushed tables in one compaction.
       maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
-      targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte.
+      targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
   snapshot:
     pendingTimeout: 60 # Timeout in minutes for pending snapshots before GC cleanup
     maxCompactionProtectionSeconds: 604800 # Maximum allowed compaction protection duration in seconds (default 604800 = 7 days)

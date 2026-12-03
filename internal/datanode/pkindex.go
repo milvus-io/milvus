@@ -18,16 +18,15 @@ package datanode
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/compaction"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -35,68 +34,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// lazyStore shares one initialization attempt across tasks. Each task can
-// cancel its wait independently; the client uses the node lifetime because
-// credential providers may retain the constructor context. Failed attempts
-// are not cached, so a later task can try initialization again. Only the
-// initialization is timed; a successful client's context lives until close.
-type lazyStore struct {
-	newChunkManager func(ctx context.Context) (storage.ChunkManager, error)
-	initTimeout     time.Duration // zero uses storeInitializationTimeout
-	ctx             context.Context
-	cancel          context.CancelFunc
-	mu              sync.Mutex
-	store           *objstore.Store
-	initializing    *storeInitialization
-}
-
 const storeInitializationTimeout = time.Minute
 
-type storeInitialization struct {
-	done  chan struct{}
-	store *objstore.Store
-	err   error
-}
-
-func (s *lazyStore) get(ctx context.Context) (*objstore.Store, error) {
-	s.mu.Lock()
-	if err := s.ctx.Err(); err != nil {
-		s.mu.Unlock()
-		return nil, err
-	}
-	if s.store != nil {
-		store := s.store
-		s.mu.Unlock()
-		return store, nil
-	}
-	attempt := s.initializing
-	if attempt == nil {
-		attempt = &storeInitialization{done: make(chan struct{})}
-		s.initializing = attempt
-		go s.initialize(attempt)
-	}
-	s.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-attempt.done:
-		return attempt.store, attempt.err
-	}
-}
-
-func (s *lazyStore) initialize(attempt *storeInitialization) {
-	ctx, cancel := context.WithCancelCause(s.ctx)
-	timeout := s.initTimeout
-	if timeout == 0 {
-		timeout = storeInitializationTimeout
-	}
-	// A fixed context deadline would later break credential providers that
-	// retain the constructor context. Stop the timer on success instead.
+// initializePKIndexStore bounds construction without expiring the context of a
+// successful client: credential providers may retain it for later token refresh.
+// The caller owns the task context and cancels it when execution ends.
+func initializePKIndexStore(ctx context.Context, timeout time.Duration, create func(context.Context) (storage.ChunkManager, error)) (pkcompaction.Store, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
-	cm, err := s.newChunkManager(ctx)
+	cm, err := create(ctx)
 	if !timer.Stop() {
-		// The callback may have started without executing cancel yet. Do not
-		// cache a client whose context is about to expire in that race.
+		// The callback may have started without calling cancel yet.
 		cancel(context.DeadlineExceeded)
 	}
 	if cause := context.Cause(ctx); cause != nil {
@@ -104,73 +52,31 @@ func (s *lazyStore) initialize(attempt *storeInitialization) {
 	}
 	if err != nil {
 		cancel(err)
+		return nil, pkindex.MarkRemote(storage.MapObjectStorageError("pkindex storage", err), "create pkindex chunk manager")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		attempt.err = pkindex.MarkRemote(storage.MapObjectStorageError("pkindex storage", err), "create pkindex chunk manager")
-	} else {
-		attempt.store = objstore.New(cm)
-		s.store = attempt.store
-	}
-	s.initializing = nil
-	close(attempt.done)
+	return objstore.New(cm), nil
 }
 
-func (s *lazyStore) close() {
-	s.cancel()
-	s.mu.Lock()
-	attempt := s.initializing
-	s.mu.Unlock()
-	if attempt != nil {
-		<-attempt.done
-	}
-}
-
-func (s *lazyStore) UploadFile(ctx context.Context, key, path string) error {
-	store, err := s.get(ctx)
-	if err != nil {
-		return err
-	}
-	return store.UploadFile(ctx, key, path)
-}
-
-func (s *lazyStore) DownloadFile(ctx context.Context, key, path string) error {
-	store, err := s.get(ctx)
-	if err != nil {
-		return err
-	}
-	return store.DownloadFile(ctx, key, path)
-}
-
-// initPKIndexCompaction builds the primary key index compaction executor.
-// The first task creates the chunk manager, whose factory resolves provider
-// defaults and connection strings; an empty address alone is not invalid.
+// Each task creates its own store from the submitting cluster's configuration.
+// An empty address is resolved by the provider factory, not by this worker.
 func (node *DataNode) initPKIndexCompaction() error {
-	storeCtx, cancel := context.WithCancel(node.ctx)
-	store := &lazyStore{
-		ctx: storeCtx, cancel: cancel,
-		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
-			return node.storageFactory.NewChunkManager(ctx, compaction.CreateStorageConfig())
-		},
-	}
-	cfg := pkcompaction.ConfigFromParams()
-	exec, err := pkcompaction.New(storeCtx, cfg, store)
+	exec, err := pkcompaction.New(node.ctx, pkcompaction.ConfigFromParams(), func(ctx context.Context, config *indexpb.StorageConfig) (pkcompaction.Store, error) {
+		if config == nil {
+			return nil, merr.WrapErrServiceInternalMsg("pkindex compaction request has no storage config")
+		}
+		return initializePKIndexStore(ctx, storeInitializationTimeout, func(ctx context.Context) (storage.ChunkManager, error) {
+			return node.storageFactory.NewChunkManager(ctx, config)
+		})
+	})
 	if err != nil {
-		cancel()
 		return err
 	}
 	exec.SetNodeID(node.GetNodeID())
 	node.pkindexCompaction = exec
-	node.pkindexCompactionStore = store
 	return nil
 }
 
-// Cancel shared initialization before waiting for executor tasks to exit.
 func (node *DataNode) closePKIndexCompaction() {
-	if node.pkindexCompactionStore != nil {
-		node.pkindexCompactionStore.close()
-	}
 	if node.pkindexCompaction != nil {
 		node.pkindexCompaction.Close()
 	}
@@ -200,11 +106,11 @@ func (node *DataNode) pkindexCompactionNotReady() error {
 	return nil
 }
 
-func (node *DataNode) createPKIndexCompaction(ctx context.Context, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+func (node *DataNode) createPKIndexCompaction(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
 	if err := node.pkindexCompactionNotReady(); err != nil {
 		return merr.Status(err), nil
 	}
-	if err := node.pkindexCompaction.Create(ctx, req, resource); err != nil {
+	if err := node.pkindexCompaction.Create(ctx, clusterID, req, resource); err != nil {
 		mlog.Warn(ctx, "pkindex compaction task rejected", mlog.FieldTaskID(req.GetTaskId()), mlog.Err(err))
 		return merr.Status(pkindex.ToMerr(err)), nil
 	}
@@ -213,11 +119,11 @@ func (node *DataNode) createPKIndexCompaction(ctx context.Context, req *pkindexp
 
 // queryPKIndexCompaction answers a QueryTask. A task this node does not know
 // is reported as None: the coordinator dispatches it again.
-func (node *DataNode) queryPKIndexCompaction(_ context.Context, taskID int64) (*workerpb.QueryTaskResponse, error) {
+func (node *DataNode) queryPKIndexCompaction(_ context.Context, clusterID string, taskID int64) (*workerpb.QueryTaskResponse, error) {
 	if err := node.pkindexCompactionNotReady(); err != nil {
 		return &workerpb.QueryTaskResponse{Status: merr.Status(err)}, nil
 	}
-	state, reason, result, ok := node.pkindexCompaction.Query(taskID)
+	state, reason, result, ok := node.pkindexCompaction.Query(clusterID, taskID)
 	if !ok || result == nil {
 		result = &pkindexpb.CompactionResult{}
 	}
@@ -231,10 +137,10 @@ func (node *DataNode) queryPKIndexCompaction(_ context.Context, taskID int64) (*
 	return wrapQueryTaskResult(result, properties)
 }
 
-func (node *DataNode) dropPKIndexCompaction(_ context.Context, taskID int64) (*commonpb.Status, error) {
+func (node *DataNode) dropPKIndexCompaction(_ context.Context, clusterID string, taskID int64) (*commonpb.Status, error) {
 	if err := node.pkindexCompactionNotReady(); err != nil {
 		return merr.Status(err), nil
 	}
-	node.pkindexCompaction.Drop(taskID)
+	node.pkindexCompaction.Drop(clusterID, taskID)
 	return merr.Success(), nil
 }

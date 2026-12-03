@@ -8161,7 +8161,7 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 		Key:          "dataCoord.pkindex.compaction.targetFileSize",
 		Version:      "3.1.0-beta",
 		DefaultValue: "134217728",
-		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte.",
+		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
 		Export:       true,
 	}
 	p.PKIndexCompactionTargetFileSize.Init(base.mgr)

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type fakeAlloc struct {
@@ -41,7 +43,7 @@ type fakeAlloc struct {
 	err  error
 }
 
-func (a *fakeAlloc) AllocN(n int64) (int64, int64, error) {
+func (a *fakeAlloc) AllocN(_ context.Context, n int64) (int64, int64, error) {
 	if a.err != nil {
 		return 0, 0, a.err
 	}
@@ -76,11 +78,12 @@ func (c *fakeCommitter) CommitCompaction(_ context.Context, _ int64, _ string, c
 
 func newTestTask(t *testing.T, committer Committer, onTerminal func(*Task)) *Task {
 	t.Helper()
+	paramtable.Init()
 	p := plan{
 		target: manifest.Target{CollectionID: 1, VChannel: "v"}, sstBasePath: "base", rule: ruleL0,
 		inputs: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)}, inputBytes: 200,
 	}
-	return newTask(context.Background(), p, 100, 7, testConfig(), &fakeAlloc{next: 1000}, committer, onTerminal)
+	return newTask(context.Background(), p, 100, 7, testConfig(), (&fakeAlloc{next: 1000}).AllocN, committer, onTerminal)
 }
 
 func TestTaskDispatchAndFinish(t *testing.T) {
@@ -105,6 +108,7 @@ func TestTaskDispatchAndFinish(t *testing.T) {
 	require.EqualValues(t, 1000, sent.GetOutputIdBegin())
 	require.EqualValues(t, 1000+outputIDCount(200, 128<<20), sent.GetOutputIdEnd())
 	require.EqualValues(t, 128<<20, sent.GetTargetFileSize())
+	require.True(t, proto.Equal(compaction.CreateStorageConfig(), sent.GetStorageConfig()))
 	begin, end := task.outputRange()
 	require.Equal(t, []int64{1000, sent.GetOutputIdEnd()}, []int64{begin, end})
 
@@ -356,12 +360,14 @@ func TestTaskEmptyResult(t *testing.T) {
 
 type failingAlloc struct{}
 
-func (failingAlloc) AllocN(int64) (int64, int64, error) { return 0, 0, errors.New("alloc") }
+func (failingAlloc) AllocN(context.Context, int64) (int64, int64, error) {
+	return 0, 0, errors.New("alloc")
+}
 
 func TestTaskAllocFailureKeepsRange(t *testing.T) {
 	task := newTestTask(t, &fakeCommitter{}, nil)
 	task.setOutputRange(1000, 1002)
-	task.alloc = failingAlloc{}
+	task.alloc = failingAlloc{}.AllocN
 	cluster := session.NewMockCluster(t) // no cluster call expected
 	task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
 	require.Equal(t, taskcommon.Init, task.GetTaskState())
@@ -517,4 +523,28 @@ func TestTaskReclaimedOutputsGetNewIDs(t *testing.T) {
 	require.GreaterOrEqual(t, task.idBegin, oldEnd)
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
 	require.Len(t, committer.commits, 1)
+}
+
+func TestTaskOutputAllocationHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk := newTestTask(t, &fakeCommitter{}, nil)
+	tk.ctx = ctx
+	entered := make(chan struct{})
+	tk.alloc = func(ctx context.Context, _ int64) (int64, int64, error) {
+		close(entered)
+		<-ctx.Done()
+		return 0, 0, ctx.Err()
+	}
+	cluster := session.NewMockCluster(t)
+	done := make(chan struct{})
+	go func() { tk.CreateTaskOnWorker(1, cluster, taskcommon.Resource{}); close(done) }()
+	<-entered
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("output allocation ignored task cancellation")
+	}
+	require.Equal(t, taskcommon.Init, tk.GetTaskState())
 }

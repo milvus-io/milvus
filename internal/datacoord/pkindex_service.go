@@ -25,6 +25,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	pkcompaction "github.com/milvus-io/milvus/internal/datacoord/pkindex/compaction"
 	pkindexgc "github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
@@ -139,7 +140,9 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 	rootPath := cm.RootPath()
 	mgr := manifest.New(meta, store, rootPath)
 	inspector := pkcompaction.New(s.ctx, func() pkcompaction.Config { return pkcompaction.ConfigFromParams(s.ctx) },
-		s.allocator, mgr, s.globalScheduler)
+		func(ctx context.Context, n int64) (int64, int64, error) {
+			return allocator.AllocNWithContext(ctx, s.allocator, n)
+		}, mgr, s.globalScheduler)
 	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
 		Interval:       Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),

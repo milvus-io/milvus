@@ -73,7 +73,7 @@ Rules of the model:
 - **Flushed-table prefix.** The flushed tables are always a prefix of the
   newest-first list. A flush adds tables only at the front. A compaction
   never puts a flushed table behind a run.
-- **Run id source.** DataCoord takes the run id from the global ID allocator
+- **Run id source.** DataCoord takes the run id from its cluster's ID allocator
   when it plans the task. The allocator also gives the SST IDs, so a run id is
   unique.
 
@@ -218,8 +218,11 @@ mark and enters the existing cooldown while inspection moves on. When
 `Current` returns no manifest, the
 inspector forgets the vchannel. Otherwise
 the inspector plans on this manifest and allocates two IDs: the task ID and
-the run ID. When `AllocN` fails, the vchannel keeps its mark, and the next
-inspection tries again. A vchannel has at most one task at a time.
+the run ID. When allocation fails, the vchannel keeps its mark, and the next
+inspection tries again. ID allocation uses the Inspector context, so Close
+cancels an outstanding allocation. The candidate loop stops on cancellation
+and checks it again after allocation before registering a task. Task output
+ID allocation similarly uses the task context. A vchannel has at most one task at a time.
 
 ### Task
 
@@ -296,7 +299,13 @@ The cost is the work of the tasks that were in flight, at most
 
 Each dispatch reserves a fresh output ID range of
 `ceil(inputBytes / targetFileSize) × 2 + 4` IDs (`outputIDCount` in
-`plan.go`). The task ID and the run ID stay the same across dispatches. A
+`plan.go`). Positive targets below 1 MiB are raised to 1 MiB with a correction
+log; non-positive targets retain the 128 MiB default. If the reservation still
+exceeds the allocator's `MaxUint32` batch limit, the task fails before allocation.
+Its Inspector slot is released through the normal terminal callback, and after
+the cooldown a new plan reads the current configuration. Transient allocation
+failures remain retryable. The count calculation saturates above the limit
+without overflowing. The task ID and the run ID stay the same across dispatches. A
 retry never reuses an ID range, because the node of an earlier attempt can
 still write objects under the old IDs.
 
@@ -377,6 +386,7 @@ message CompactionRequest {
   int64 output_id_end = 8;
   int64 target_file_size = 9;
   bool drop_tombstones = 10;
+  index.StorageConfig storage_config = 11; // owning cluster storage
 }
 
 message CompactionResult {
@@ -416,16 +426,17 @@ message CompactionResult {
 
 ### Executor rules
 
-- **Lazy storage initialization.** The executor starts even when the configured
-  address is empty: the storage factory resolves provider defaults or an Azure
-  connection string when the first task needs storage. Invalid configuration
-  is reported through the existing initialization error path. One shared
-  initialization attempt has a one-minute budget. Expiry cancels its context;
-  after the constructor returns, waiters receive a retriable error and the
-  next task can create a fresh attempt. A successful constructor stops the
-  timer and keeps its context alive until node shutdown, because credential
-  providers can retain it for token refresh. Canceling an individual waiter
-  does not cancel shared initialization.
+- **Task storage initialization.** Every request carries its owning cluster's
+  `StorageConfig`. After acquiring an execution slot, the worker creates one
+  Store for that task, used by both downloads and uploads. It does not fall
+  back to node-local storage configuration or cache clients across tasks.
+  A missing config fails the task. Empty addresses are resolved by the provider
+  factory, including provider defaults and Azure connection strings.
+  Initialization has a one-minute cancellation timer. On success the timer is
+  stopped, and the client context remains alive until task execution ends,
+  because credential providers can retain it for token refresh. Drop and node
+  shutdown cancel initialization as well as transfers. A failed task's next
+  attempt creates a fresh client.
 - **Merge failure.** A merge or output-finalization failure cancels the uploader
   before waiting for it to exit. The uploader skips queued tables after
   cancellation. The task preserves the original error and its retry category;
@@ -452,10 +463,13 @@ message CompactionResult {
   `dataCoord.slot.pkindexCompactionUsage`. A finished or failed task holds no
   slot. `QuerySlot` subtracts this from the free slots of the node. The data
   node and DataCoord both raise a slot value below 1 to 1.
-- **Repeated task ID.** A request whose task ID is already on the node
-  replaces the earlier attempt. A per-task lock serializes Create and Drop
+- **Task identity.** Create, Query, Drop, reaping and shutdown use the pair
+  `(clusterID, taskID)` from the worker protocol properties. Two clusters may
+  use identical task and SST IDs without sharing task state or scratch files.
+  A request for an existing pair replaces its earlier attempt. The lock for
+  that pair serializes Create and Drop
   through cancellation, waiting for execution to exit, directory cleanup and
-  replacement registration. Different task IDs proceed independently. The
+  replacement registration. Different cluster/task pairs proceed independently. The
   task-map lock is never held while waiting for execution. Cleanup failure
   keeps the old task and its disk reservation tracked for retry and prevents
   replacement, including retries using the same output ID range.
@@ -469,7 +483,7 @@ message CompactionResult {
   whole merge or counting time waiting for a worker. Expiry is reported as a
   retriable failure, releasing the execution slot; Drop or terminal reaping
   removes the directory and releases its disk reservation. Store initialization
-  waiting under that transfer context follows the same error classification.
+  uses its separate one-minute budget and the same error classification.
   Local file-system calls already in progress still have to return before the
   deadline can be observed.
 - **Unknown task.** The node reports `taskcommon.None` for a task that it does
@@ -488,12 +502,13 @@ message CompactionResult {
 
 ```
 <localStorage.path>/pk_index/_compaction/
-  <taskID>-<outputIdBegin>/
+  <hex(clusterID)>-<taskID>-<outputIdBegin>/
     in/    inputs, deleted when the run ends
     out/   outputs, each deleted after its upload
 ```
 
-- The output ID begin in the name keeps two attempts of one task apart.
+- The hex-encoded cluster ID separates tenants without introducing path
+  separators; the output ID begin separates attempts of the same task.
 - The executor clears this scratch root before its first task. The coordinator dispatches
   the lost tasks again.
 - The root is inside the reserved `pk_index` namespace, which ordinary local
@@ -624,7 +639,7 @@ A failed task never deletes its outputs. The GC is the only delete path.
 | `dataCoord.pkindex.compaction.maxInputBytes` | 8 GiB | Input cap of the flushed-table and merge rules |
 | `dataCoord.pkindex.compaction.maxInputTables` | 64 | Flushed tables in one compaction, at most |
 | `dataCoord.pkindex.compaction.maxConcurrent` | 16 | Tasks in flight across all vchannels |
-| `dataCoord.pkindex.compaction.targetFileSize` | 128 MiB | Size at which an output table closes |
+| `dataCoord.pkindex.compaction.targetFileSize` | 128 MiB | Size at which an output table closes; positive values below 1 MiB are clamped to 1 MiB |
 | `dataCoord.slot.pkindexCompactionUsage` | 4 | Slots of one task |
 | `dataNode.pkindex.compaction.terminalTaskTTL` | 600 s | Time a finished or failed task waits for a query before the node deletes it. A value of 0 or below gives 1 minute |
 | `dataNode.pkindex.compaction.parallelism` | 4 | Tasks that run at once on one node |

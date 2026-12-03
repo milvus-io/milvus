@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,4 +34,15 @@ func TestLogCorrectionsOncePerSet(t *testing.T) {
 	require.True(t, logCorrections(ctx, []correction{{field: "L0Trigger", from: "0", to: "2"}}))
 	require.False(t, logCorrections(ctx, nil))
 	require.Equal(t, "", lastCorrections)
+}
+
+func TestTargetFileSizeMinimum(t *testing.T) {
+	for _, size := range []int64{1, minTargetFileSize - 1} {
+		cfg, fixes := (Config{TargetFileSize: size}).normalize()
+		require.Equal(t, minTargetFileSize, cfg.TargetFileSize)
+		require.Contains(t, fixes, correction{field: "TargetFileSize", from: fmt.Sprint(size), to: fmt.Sprint(minTargetFileSize)})
+	}
+	for _, size := range []int64{minTargetFileSize, 128 << 20} {
+		require.Equal(t, size, (Config{TargetFileSize: size}).normalized().TargetFileSize)
+	}
 }

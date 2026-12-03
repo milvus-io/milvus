@@ -1050,7 +1050,11 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex compaction request")), nil
 		}
-		return node.createPKIndexCompaction(ctx, req, resource)
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		return node.createPKIndexCompaction(ctx, clusterID, req, resource)
 
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
@@ -1230,7 +1234,7 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		resProperties.AppendReason(resp.GetReason())
 		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.PKIndexCompaction:
-		return node.queryPKIndexCompaction(ctx, taskID)
+		return node.queryPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1310,7 +1314,11 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			mlog.String("clusterID", clusterID))
 		return merr.Success(), nil
 	case taskcommon.PKIndexCompaction:
-		return node.dropPKIndexCompaction(ctx, taskID)
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		return node.dropPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())

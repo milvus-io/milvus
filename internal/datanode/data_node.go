@@ -93,9 +93,8 @@ type DataNode struct {
 
 	externalCollectionManager *external.ExternalCollectionManager
 
-	compactionExecutor     compactor.Executor
-	pkindexCompaction      *pkcompaction.Executor
-	pkindexCompactionStore *lazyStore
+	compactionExecutor compactor.Executor
+	pkindexCompaction  *pkcompaction.Executor
 
 	etcdCli *clientv3.Client
 	address string

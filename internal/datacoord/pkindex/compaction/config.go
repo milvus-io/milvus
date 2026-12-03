@@ -27,6 +27,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// minTargetFileSize prevents pathological output counts from tiny targets.
+const minTargetFileSize int64 = 1 << 20
+
 // Config holds the trigger thresholds and the scheduling limits.
 type Config struct {
 	// L0Trigger is the number of flushed tables that triggers their merge.
@@ -95,6 +98,9 @@ func (c Config) normalize() (Config, []correction) {
 	if n.TargetFileSize <= 0 {
 		fix("TargetFileSize", true, c.TargetFileSize, 128<<20)
 		n.TargetFileSize = 128 << 20
+	} else if n.TargetFileSize < minTargetFileSize {
+		fix("TargetFileSize", true, c.TargetFileSize, minTargetFileSize)
+		n.TargetFileSize = minTargetFileSize
 	}
 	if n.MaxConcurrent < 1 {
 		fix("MaxConcurrent", true, c.MaxConcurrent, 1)

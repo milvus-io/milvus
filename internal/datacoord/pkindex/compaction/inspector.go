@@ -183,7 +183,7 @@ func (i *Inspector) inspect(now time.Time) {
 		return cands[a].dirtyAt.Before(cands[b].dirtyAt)
 	})
 	for _, c := range cands {
-		if free <= 0 {
+		if free <= 0 || i.ctx.Err() != nil {
 			break
 		}
 		if i.launch(c.target, cfg, now) {
@@ -239,9 +239,12 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	// Allocate the task ID and sorted run ID together. Both survive retries
 	// and redispatch; only the output SST ID range changes on each dispatch.
 	// stale checks the sorted run ID and that range to reject old attempts.
-	begin, _, err := i.alloc.AllocN(2)
+	begin, _, err := i.alloc(i.ctx, 2)
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot allocate ids", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
+		return false
+	}
+	if i.ctx.Err() != nil {
 		return false
 	}
 	t := newTask(i.taskCtx, p, begin, begin+1, cfg, i.alloc, i.committer, i.onTerminal)

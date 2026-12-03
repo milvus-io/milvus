@@ -5,6 +5,7 @@ package milvus.proto.pkindex;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb";
 
 import "common.proto";
+import "index_coord.proto";
 
 // Manifest is the durable state of the primary key index of one vchannel.
 // The body is stored in object storage. etcd stores only a ManifestPointer.
@@ -126,6 +127,8 @@ message CompactionRequest {
   int64 target_file_size = 9;
   // Drop a key whose newest value is a tombstone.
   bool drop_tombstones = 10;
+  // Storage owned by the submitting cluster, not the pooled worker.
+  index.StorageConfig storage_config = 11;
 }
 
 // CompactionResult is the payload of a QueryTask of type PKIndexCompaction.

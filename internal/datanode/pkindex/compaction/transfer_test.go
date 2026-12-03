@@ -96,12 +96,12 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 			client, err := service.NewClientWithNoCredential(server.URL, nil)
 			require.NoError(t, err)
 			store := objstore.New(azureTransferChunkManager{client: &storage.AzureObjectStorage{Client: client}})
-			e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), Parallelism: 1, TaskSlot: 4, TerminalTaskTTL: time.Hour}, store)
+			e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), Parallelism: 1, TaskSlot: 4, TerminalTaskTTL: time.Hour}, fixedStore(store))
 			require.NoError(t, err)
 			defer e.Close()
-			e.store.(*timedStore).timeout = 250 * time.Millisecond
+			shortenTransferTimeout(e, 250*time.Millisecond)
 			req := &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-			require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{CPU: 1, Memory: 1024}))
+			require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 1024}))
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
@@ -110,10 +110,10 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 			result := waitState(t, e, 1, taskcommon.Failed)
 			require.True(t, result.GetRetriable())
 			require.Empty(t, result.GetOutputs())
-			_, reason, _, _ := e.Query(1)
+			_, reason, _, _ := e.Query("test", 1)
 			require.Contains(t, reason, context.DeadlineExceeded.Error())
 			e.mu.Lock()
-			tk := e.tasks[1]
+			tk := e.tasks[taskKey{"test", 1}]
 			e.mu.Unlock()
 			<-tk.done
 			_, _, cause := tk.getState()
@@ -124,13 +124,13 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 			require.Equal(t, taskcommon.Resource{}, e.Resource())
 			require.NoDirExists(t, filepath.Join(tk.dir, "in"))
 			// The coordinator drops a retriable attempt before redispatching.
-			e.Drop(1)
+			e.Drop("test", 1)
 			require.Zero(t, e.diskReserved)
 			require.NoDirExists(t, tk.dir)
 			stall.Store(false)
 			req = proto.Clone(req).(*pkindexpb.CompactionRequest)
 			req.OutputIdBegin, req.OutputIdEnd = 200, 210
-			require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+			require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
 			result = waitState(t, e, 1, taskcommon.Finished)
 			require.Len(t, result.GetOutputs(), 1)
 			require.EqualValues(t, 200, result.GetOutputs()[0].GetId())
@@ -138,14 +138,14 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 	}
 }
 
-func TestExecutorTransferTimeoutDuringStoreInitialization(t *testing.T) {
-	// Like lazyStore.get, this store returns a raw context error before an
-	// object-store operation has started. It must still be retriable.
-	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), Parallelism: 1}, blockingStore{release: make(chan struct{})})
+func TestExecutorTransferTimeoutClassifiesContextError(t *testing.T) {
+	// A store can return a raw context error before object-store IO starts.
+	// The transfer wrapper must still classify it as retriable.
+	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), Parallelism: 1}, fixedStore(blockingStore{release: make(chan struct{})}))
 	require.NoError(t, err)
 	defer e.Close()
-	e.store.(*timedStore).timeout = 20 * time.Millisecond
-	require.NoError(t, e.Create(context.Background(), &pkindexpb.CompactionRequest{
+	shortenTransferTimeout(e, 20*time.Millisecond)
+	require.NoError(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{
 		TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
 	}, taskcommon.Resource{}))
 	require.True(t, waitState(t, e, 1, taskcommon.Failed).GetRetriable())

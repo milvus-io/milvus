@@ -79,7 +79,7 @@ func newPKIndexTestNode(t *testing.T, store pkcompaction.Store) *DataNode {
 		TerminalTaskTTL: time.Hour,
 		TaskSlot:        4,
 		Parallelism:     1,
-	}, store)
+	}, func(context.Context, *indexpb.StorageConfig) (pkcompaction.Store, error) { return store, nil })
 	require.NoError(t, err)
 	exec.Start()
 	node.pkindexCompaction = exec
@@ -102,6 +102,9 @@ func pkindexProps(taskID int64) map[string]string {
 }
 
 func pkindexCreate(t *testing.T, node *DataNode, req *pkindexpb.CompactionRequest) *commonpb.Status {
+	if req.StorageConfig == nil {
+		req.StorageConfig = &indexpb.StorageConfig{StorageType: "local"}
+	}
 	payload, err := proto.Marshal(req)
 	require.NoError(t, err)
 	status, err := node.CreateTask(context.Background(), &workerpb.CreateTaskRequest{
@@ -182,25 +185,20 @@ func TestPKIndexCompactionCorruptPayload(t *testing.T) {
 }
 
 func TestPKIndexCompactionEmptyAddressDefersToStorageFactory(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
 	for _, provider := range []string{"gcp", "gcpnative", "azure", "aws"} {
 		t.Run(provider, func(t *testing.T) {
-			for key, value := range map[string]string{
-				pt.CommonCfg.StorageType.Key:  "remote",
-				pt.MinioCfg.Address.Key:       "",
-				pt.MinioCfg.CloudProvider.Key: provider,
-			} {
-				old := pt.GetWithDefault(key, "")
-				require.NoError(t, pt.Save(key, value))
-				t.Cleanup(func() { require.NoError(t, pt.Save(key, old)) })
-			}
-			factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) {
+			calls := 0
+			cfg := &indexpb.StorageConfig{StorageType: "remote", CloudProvider: provider}
+			factory := pkindexStorageFactoryFunc(func(_ context.Context, config *indexpb.StorageConfig) (storage.ChunkManager, error) {
+				calls++
+				require.True(t, proto.Equal(cfg, config))
 				return nil, errors.New("storage factory reached")
-			}}
-			node := newLazyStoreNode(t, factory)
-			require.Zero(t, factory.calls, "endpoint resolution belongs to lazy initialization")
-			require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
+			})
+			node := newPKIndexFactoryNode(t, factory)
+			require.Zero(t, calls, "initialization belongs to task execution")
+			req := validPKIndexRequest(1)
+			req.StorageConfig = cfg
+			require.True(t, merr.Ok(pkindexCreate(t, node, req)))
 			require.Eventually(t, func() bool {
 				state, _, _, _ := pkindexQuery(t, node, 1)
 				return state == taskcommon.Failed
@@ -208,6 +206,7 @@ func TestPKIndexCompactionEmptyAddressDefersToStorageFactory(t *testing.T) {
 			_, reason, result, _ := pkindexQuery(t, node, 1)
 			require.Contains(t, reason, "storage factory reached")
 			require.True(t, result.GetRetriable())
+			require.Equal(t, 1, calls)
 		})
 	}
 }
@@ -277,11 +276,11 @@ func (f *cancelStorageFactory) NewChunkManager(ctx context.Context, _ *indexpb.S
 
 func TestPKIndexCompactionDropDuringStoreInitialization(t *testing.T) {
 	factory := &cancelStorageFactory{make(chan struct{}), make(chan struct{})}
-	node := newLazyStoreNode(t, factory)
+	node := newPKIndexFactoryNode(t, factory)
 	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
 	<-factory.entered
 	dropped := make(chan struct{})
-	go func() { node.pkindexCompaction.Drop(1); close(dropped) }()
+	go func() { node.pkindexCompaction.Drop("by-dev", 1); close(dropped) }()
 	var blocked bool
 	select {
 	case <-dropped:
@@ -292,7 +291,7 @@ func TestPKIndexCompactionDropDuringStoreInitialization(t *testing.T) {
 	node.cancel()
 	<-factory.exited
 	<-dropped
-	require.False(t, blocked, "task cancellation must interrupt waiting for shared initialization")
+	require.False(t, blocked, "task cancellation must interrupt waiting for task initialization")
 }
 
 func (f *fakeStorageFactory) NewChunkManager(context.Context, *indexpb.StorageConfig) (storage.ChunkManager, error) {
@@ -300,7 +299,7 @@ func (f *fakeStorageFactory) NewChunkManager(context.Context, *indexpb.StorageCo
 	return f.fn()
 }
 
-func newLazyStoreNode(t *testing.T, factory StorageFactory) *DataNode {
+func newPKIndexFactoryNode(t *testing.T, factory StorageFactory) *DataNode {
 	paramtable.Init()
 	pt := paramtable.Get()
 	pt.Save(pt.LocalStorageCfg.Path.Key, t.TempDir())
@@ -323,7 +322,7 @@ func TestPKIndexCompactionLazyStoreCreationFails(t *testing.T) {
 	factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) {
 		return nil, errors.New("storage unreachable")
 	}}
-	node := newLazyStoreNode(t, factory)
+	node := newPKIndexFactoryNode(t, factory)
 	require.Zero(t, factory.calls, "Init must not create the chunk manager")
 
 	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
@@ -341,7 +340,7 @@ func TestPKIndexCompactionLazyStoreCompacts(t *testing.T) {
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) { return cm, nil }}
-	node := newLazyStoreNode(t, factory)
+	node := newPKIndexFactoryNode(t, factory)
 	require.Zero(t, factory.calls)
 
 	ctx := context.Background()
@@ -383,7 +382,7 @@ func TestPKIndexCompactionLazyStoreCompacts(t *testing.T) {
 
 func TestPKIndexCompactionCloseDuringStoreInitialization(t *testing.T) {
 	factory := &cancelStorageFactory{make(chan struct{}), make(chan struct{})}
-	node := newLazyStoreNode(t, factory)
+	node := newPKIndexFactoryNode(t, factory)
 	require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(1))))
 	<-factory.entered
 	closed := make(chan struct{})
@@ -398,43 +397,7 @@ func TestPKIndexCompactionCloseDuringStoreInitialization(t *testing.T) {
 	<-factory.exited
 }
 
-func TestLazyStoreWaitersCancelIndependently(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	entered, release := make(chan struct{}), make(chan struct{})
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	s := &lazyStore{ctx: ctx, cancel: cancel, newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
-		close(entered) // A second initialization would panic.
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-release:
-			return cm, nil
-		}
-	}}
-	defer s.close()
-	firstCtx, firstCancel := context.WithCancel(context.Background())
-	defer firstCancel()
-	first := make(chan error, 1)
-	go func() { _, err := s.get(firstCtx); first <- err }()
-	<-entered
-	second := make(chan error, 1)
-	go func() { _, err := s.get(context.Background()); second <- err }()
-	firstCancel()
-	select {
-	case err := <-first:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("canceled waiter did not exit")
-	}
-	require.NoError(t, s.ctx.Err(), "canceling a task must not cancel the shared client's context")
-	close(release)
-	require.NoError(t, <-second)
-	cached, err := s.get(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, cached)
-}
-
-func TestLazyStoreInitializationTimeoutAndRecovery(t *testing.T) {
+func TestPKIndexStoreInitializationTimeoutAndRecovery(t *testing.T) {
 	var stall atomic.Bool
 	stall.Store(true)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -458,19 +421,17 @@ func TestLazyStoreInitializationTimeoutAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var clientCtx context.Context
 	calls := 0
-	s := &lazyStore{
-		ctx: ctx, cancel: cancel, initTimeout: 100 * time.Millisecond,
-		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
-			calls++
-			clientCtx = ctx
-			return storage.NewRemoteChunkManager(ctx, &objectstorage.Config{
-				CloudProvider: objectstorage.CloudProviderAzure, BucketName: "bucket",
-			})
-		},
+	defer cancel()
+	timeout := 100 * time.Millisecond
+	create := func(ctx context.Context) (storage.ChunkManager, error) {
+		calls++
+		clientCtx = ctx
+		return storage.NewRemoteChunkManager(ctx, &objectstorage.Config{
+			CloudProvider: objectstorage.CloudProviderAzure, BucketName: "bucket",
+		})
 	}
-	defer s.close()
 	result := make(chan error, 1)
-	go func() { _, err := s.get(context.Background()); result <- err }()
+	go func() { _, err := initializePKIndexStore(ctx, timeout, create); result <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -490,44 +451,38 @@ func TestLazyStoreInitializationTimeoutAndRecovery(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.ErrorIs(t, context.Cause(clientCtx), context.DeadlineExceeded)
 	stall.Store(false)
-	store, err := s.get(context.Background())
+	store, err := initializePKIndexStore(ctx, timeout, create)
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	require.Equal(t, 2, calls, "a later task must start a fresh initialization attempt")
 	// Credential providers can retain this context. It must remain usable
-	// beyond the initialization budget and be canceled on node shutdown.
+	// beyond the initialization budget and be canceled when the task ends.
 	select {
 	case <-clientCtx.Done():
 		t.Fatal("successful client's context expired after initialization")
-	case <-time.After(2 * s.initTimeout):
+	case <-time.After(2 * timeout):
 	}
-	cached, err := s.get(context.Background())
-	require.NoError(t, err)
-	require.Same(t, store, cached)
-	require.Equal(t, 2, calls)
-	s.close()
+	cancel()
 	require.ErrorIs(t, clientCtx.Err(), context.Canceled)
 }
 
-func TestLazyStoreRejectsClientReturnedAfterInitializationTimeout(t *testing.T) {
+func TestPKIndexStoreRejectsClientReturnedAfterInitializationTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	calls := 0
-	s := &lazyStore{
-		ctx: ctx, cancel: cancel, initTimeout: 20 * time.Millisecond,
-		newChunkManager: func(ctx context.Context) (storage.ChunkManager, error) {
-			calls++
-			if calls == 1 {
-				<-ctx.Done()
-			}
-			return cm, nil // a constructor may finish concurrently with cancellation
-		},
+	defer cancel()
+	timeout := 20 * time.Millisecond
+	create := func(ctx context.Context) (storage.ChunkManager, error) {
+		calls++
+		if calls == 1 {
+			<-ctx.Done()
+		}
+		return cm, nil // a constructor may finish concurrently with cancellation
 	}
-	defer s.close()
-	store, err := s.get(context.Background())
+	store, err := initializePKIndexStore(ctx, timeout, create)
 	require.Nil(t, store)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	store, err = s.get(context.Background())
+	store, err = initializePKIndexStore(ctx, timeout, create)
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	require.Equal(t, 2, calls)
@@ -537,7 +492,7 @@ func TestPKIndexCompactionPermanentStoreError(t *testing.T) {
 	factory := &fakeStorageFactory{fn: func() (storage.ChunkManager, error) {
 		return nil, minio.ErrorResponse{Code: "AccessDenied", Message: "denied"}
 	}}
-	node := newLazyStoreNode(t, factory)
+	node := newPKIndexFactoryNode(t, factory)
 	for _, id := range []int64{1, 2} {
 		require.True(t, merr.Ok(pkindexCreate(t, node, validPKIndexRequest(id))))
 		require.Eventually(t, func() bool {

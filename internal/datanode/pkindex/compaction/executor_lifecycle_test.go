@@ -43,7 +43,7 @@ func TestExecutorSerializesSameTaskCreation(t *testing.T) {
 	for _, sameRange := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new attempt", true: "same RPC"}[sameRange], func(t *testing.T) {
 			e, _ := testExecutor(t, time.Hour)
-			e.store = blockingStore{release: make(chan struct{})}
+			e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 			entered, release := make(chan struct{}), make(chan struct{})
 			var calls atomic.Int32
 			// Pause the first Create after it has dropped the old attempt but
@@ -57,13 +57,13 @@ func TestExecutorSerializesSameTaskCreation(t *testing.T) {
 			}
 			first, second := make(chan error, 1), make(chan error, 1)
 			price := taskcommon.Resource{CPU: 1, Memory: 64 << 20}
-			go func() { first <- e.Create(context.Background(), lifecycleRequest(7, 100, 1), price) }()
+			go func() { first <- e.Create(context.Background(), "test", lifecycleRequest(7, 100, 1), price) }()
 			<-entered
 			begin := int64(200)
 			if sameRange {
 				begin = 100
 			}
-			go func() { second <- e.Create(context.Background(), lifecycleRequest(7, begin, 1), price) }()
+			go func() { second <- e.Create(context.Background(), "test", lifecycleRequest(7, begin, 1), price) }()
 			var early bool
 			select {
 			case err := <-second:
@@ -77,9 +77,9 @@ func TestExecutorSerializesSameTaskCreation(t *testing.T) {
 				require.NoError(t, <-second)
 			}
 			e.mu.Lock()
-			current := e.tasks[7]
+			current := e.tasks[taskKey{"test", 7}]
 			e.mu.Unlock()
-			e.Drop(7)
+			e.Drop("test", 7)
 			// Also stop an untracked execution when running this test against
 			// the buggy implementation, before TempDir cleanup.
 			e.cancel()
@@ -97,25 +97,25 @@ func TestExecutorSerializesSameTaskCreation(t *testing.T) {
 func TestExecutorReservesDiskForQueuedTasks(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.sem = make(chan struct{}, 1)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
 	// Each task reserves 400 bytes. The second is queued, but its future
 	// writes must still prevent admission of a third task.
 	for _, id := range []int64{1, 2} {
-		require.NoError(t, e.Create(context.Background(), lifecycleRequest(id, id*100, 200), taskcommon.Resource{}))
+		require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(id, id*100, 200), taskcommon.Resource{}))
 	}
-	err := e.Create(context.Background(), lifecycleRequest(3, 300, 200), taskcommon.Resource{})
+	err := e.Create(context.Background(), "test", lifecycleRequest(3, 300, 200), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable), "expected reservation rejection, got %v", err)
-	e.Drop(2)
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(3, 300, 200), taskcommon.Resource{}))
+	e.Drop("test", 2)
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(3, 300, 200), taskcommon.Resource{}))
 }
 
 func TestExecutorDropsOldDirectoryBeforeDiskAdmission(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	var free atomic.Uint64
 	free.Store(1000)
-	dir := filepath.Join(e.cfg.LocalRoot, "7-100")
+	dir := filepath.Join(e.cfg.LocalRoot, "74657374-7-100")
 	e.freeDisk = func(string) (uint64, error) {
 		if free.Load() == 0 {
 			if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -125,21 +125,21 @@ func TestExecutorDropsOldDirectoryBeforeDiskAdmission(t *testing.T) {
 		return free.Load(), nil
 	}
 	req := lifecycleRequest(7, 100, 300)
-	require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
 	require.Eventually(t, func() bool { _, err := os.Stat(dir); return err == nil }, time.Second, time.Millisecond)
 	free.Store(0)
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(7, 200, 300), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(7, 200, 300), taskcommon.Resource{}))
 }
 
 func TestExecutorConcurrentDiskReservations(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
 	start, results := make(chan struct{}), make(chan error, 16)
 	for id := int64(1); id <= 16; id++ {
 		go func() {
 			<-start
-			results <- e.Create(context.Background(), lifecycleRequest(id, id*100, 100), taskcommon.Resource{})
+			results <- e.Create(context.Background(), "test", lifecycleRequest(id, id*100, 100), taskcommon.Resource{})
 		}()
 	}
 	close(start)
@@ -157,13 +157,15 @@ func TestExecutorConcurrentDiskReservations(t *testing.T) {
 
 func TestExecutorDropWaitsForTaskCreation(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	entered, release := make(chan struct{}), make(chan struct{})
 	e.now = func() time.Time { close(entered); <-release; return time.Now() }
 	created, dropped := make(chan error, 1), make(chan struct{})
-	go func() { created <- e.Create(context.Background(), lifecycleRequest(7, 100, 1), taskcommon.Resource{}) }()
+	go func() {
+		created <- e.Create(context.Background(), "test", lifecycleRequest(7, 100, 1), taskcommon.Resource{})
+	}()
 	<-entered
-	go func() { e.Drop(7); close(dropped) }()
+	go func() { e.Drop("test", 7); close(dropped) }()
 	var early bool
 	select {
 	case <-dropped:
@@ -174,75 +176,75 @@ func TestExecutorDropWaitsForTaskCreation(t *testing.T) {
 	require.NoError(t, <-created)
 	<-dropped
 	require.False(t, early, "Drop must observe the in-progress Create")
-	_, _, _, ok := e.Query(7)
+	_, _, _, ok := e.Query("test", 7)
 	require.False(t, ok)
 }
 
 func TestExecutorDiskBudgetDoesNotDoubleCountWrittenFiles(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	e.cfg.DiskMargin = 100
 	var free atomic.Uint64
 	free.Store(1100)
 	e.freeDisk = func(string) (uint64, error) { return free.Load(), nil }
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
 	// The first task has materialized 300 of its 600 reserved bytes. The
 	// second fits the remaining 400-byte budget; charging all 600 against
 	// current free disk would reject it incorrectly.
 	free.Store(800)
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(2, 200, 200), taskcommon.Resource{}))
-	e.Drop(1)
-	e.Drop(2)
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(2, 200, 200), taskcommon.Resource{}))
+	e.Drop("test", 1)
+	e.Drop("test", 2)
 	// An empty pool samples disk again rather than reusing its old budget.
 	free.Store(500)
-	err := e.Create(context.Background(), lifecycleRequest(3, 300, 300), taskcommon.Resource{})
+	err := e.Create(context.Background(), "test", lifecycleRequest(3, 300, 300), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(3, 300, 200), taskcommon.Resource{}))
-	err = e.Create(context.Background(), lifecycleRequest(4, 400, 1), taskcommon.Resource{})
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(3, 300, 200), taskcommon.Resource{}))
+	err = e.Create(context.Background(), "test", lifecycleRequest(4, 400, 1), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
 }
 
 func TestExecutorDiskAdmissionChecksCurrentFreeSpace(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	e.store = blockingStore{release: make(chan struct{})}
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	var free atomic.Uint64
 	free.Store(1000)
 	e.freeDisk = func(string) (uint64, error) { return free.Load(), nil }
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 100), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 100, 100), taskcommon.Resource{}))
 	free.Store(50) // another disk user consumed space after the pool started
-	err := e.Create(context.Background(), lifecycleRequest(2, 200, 100), taskcommon.Resource{})
+	err := e.Create(context.Background(), "test", lifecycleRequest(2, 200, 100), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
 	free.Store(1000)
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(2, 200, 400), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(2, 200, 400), taskcommon.Resource{}))
 }
 
 func TestExecutorRetainsDiskUntilCanceledExecutionExits(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	store := delayedCancelStore{make(chan struct{}), make(chan struct{}), make(chan struct{})}
-	e.store = store
+	e.newStore = fixedStore(store)
 	t.Cleanup(func() { close(store.release) })
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
 	<-store.entered
 	dropped := make(chan struct{})
-	go func() { e.Drop(1); close(dropped) }()
+	go func() { e.Drop("test", 1); close(dropped) }()
 	<-store.canceled
-	err := e.Create(context.Background(), lifecycleRequest(2, 200, 300), taskcommon.Resource{})
+	err := e.Create(context.Background(), "test", lifecycleRequest(2, 200, 300), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
 	store.release <- struct{}{}
 	<-dropped
-	e.store = blockingStore{release: make(chan struct{})}
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(2, 200, 300), taskcommon.Resource{}))
+	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(2, 200, 300), taskcommon.Resource{}))
 }
 
 func TestExecutorRetainsDiskAfterCleanupFailure(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
 	req := lifecycleRequest(1, 100, 300)
-	require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
 	waitState(t, e, 1, taskcommon.Failed) // missing input
 	e.mu.Lock()
-	task := e.tasks[1]
+	task := e.tasks[taskKey{"test", 1}]
 	e.mu.Unlock()
 	<-task.done
 	dir := task.dir
@@ -250,16 +252,16 @@ func TestExecutorRetainsDiskAfterCleanupFailure(t *testing.T) {
 	// process-wide os functions. Execution has exited before changing dir.
 	task.dir = dir + "\x00"
 	t.Cleanup(func() { task.dir = dir })
-	e.Drop(1)
-	_, _, _, ok := e.Query(1)
+	e.Drop("test", 1)
+	_, _, _, ok := e.Query("test", 1)
 	require.True(t, ok, "failed cleanup must remain tracked for retry")
-	err := e.Create(context.Background(), req, taskcommon.Resource{})
+	err := e.Create(context.Background(), "test", req, taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrIO), "replacement must not proceed after failed cleanup")
-	err = e.Create(context.Background(), lifecycleRequest(2, 200, 300), taskcommon.Resource{})
+	err = e.Create(context.Background(), "test", lifecycleRequest(2, 200, 300), taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable), "failed cleanup must retain its reservation")
 	task.dir = dir
-	e.Drop(1)
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(2, 200, 300), taskcommon.Resource{}))
+	e.Drop("test", 1)
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(2, 200, 300), taskcommon.Resource{}))
 }
 
 func TestExecutorRetainsDiskUntilTerminalTaskCleanup(t *testing.T) {
@@ -273,21 +275,21 @@ func TestExecutorRetainsDiskUntilTerminalTaskCleanup(t *testing.T) {
 				want = taskcommon.Finished
 			}
 			e.freeDisk = func(string) (uint64, error) { return uint64(req.GetInputs()[0].GetSize()) * 2, nil }
-			require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+			require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
 			waitState(t, e, 1, want)
 			next := lifecycleRequest(2, 200, req.GetInputs()[0].GetSize())
 			next.Inputs = req.Inputs
-			err := e.Create(context.Background(), next, taskcommon.Resource{})
+			err := e.Create(context.Background(), "test", next, taskcommon.Resource{})
 			require.True(t, errors.Is(err, pkindex.ErrUnavailable), "terminal directory still owns its reservation")
 			if success {
-				e.Drop(1)
+				e.Drop("test", 1)
 			} else {
 				e.mu.Lock()
-				e.tasks[1].lastQueried.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+				e.tasks[taskKey{"test", 1}].lastQueried.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 				e.mu.Unlock()
 				e.reap()
 			}
-			require.NoError(t, e.Create(context.Background(), next, taskcommon.Resource{}))
+			require.NoError(t, e.Create(context.Background(), "test", next, taskcommon.Resource{}))
 		})
 	}
 }
@@ -296,30 +298,30 @@ func TestExecutorReaperRechecksCandidate(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		t.Run(map[bool]string{false: "query refresh", true: "replacement"}[replace], func(t *testing.T) {
 			e, _ := testExecutor(t, time.Hour)
-			require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 1), taskcommon.Resource{}))
+			require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 100, 1), taskcommon.Resource{}))
 			waitState(t, e, 1, taskcommon.Failed)
 			e.mu.Lock()
-			candidate := e.tasks[1]
+			candidate := e.tasks[taskKey{"test", 1}]
 			e.mu.Unlock()
 			candidate.lastQueried.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 			cutoff := time.Now().Add(-time.Hour).UnixNano()
 			if replace {
-				e.store = blockingStore{release: make(chan struct{})}
-				require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 200, 1), taskcommon.Resource{}))
+				e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
+				require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 200, 1), taskcommon.Resource{}))
 			} else {
-				e.Query(1)
+				e.Query("test", 1)
 			}
 			e.reapTask(candidate, cutoff)
-			_, _, _, ok := e.Query(1)
+			_, _, _, ok := e.Query("test", 1)
 			require.True(t, ok)
 		})
 	}
 }
 
 func TestExecutorNegativeDiskMargin(t *testing.T) {
-	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), DiskMargin: -1}, blockingStore{release: make(chan struct{})})
+	e, err := New(context.Background(), Config{LocalRoot: t.TempDir(), DiskMargin: -1}, fixedStore(blockingStore{release: make(chan struct{})}))
 	require.NoError(t, err)
 	defer e.Close()
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
-	require.NoError(t, e.Create(context.Background(), lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", lifecycleRequest(1, 100, 300), taskcommon.Resource{}))
 }

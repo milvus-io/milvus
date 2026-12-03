@@ -18,11 +18,14 @@ package compaction
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/pkindex"
@@ -44,10 +47,8 @@ const (
 	commitBackoffMax = 60 * time.Second
 )
 
-// IDAllocator hands out global IDs.
-type IDAllocator interface {
-	AllocN(n int64) (begin int64, end int64, err error)
-}
+// IDAllocator allocates IDs within one cluster and honors ctx cancellation.
+type IDAllocator func(ctx context.Context, n int64) (begin int64, end int64, err error)
 
 // Committer is the manifest manager as the compaction uses it.
 type Committer interface {
@@ -150,7 +151,11 @@ func (t *Task) logFields(fields ...mlog.Field) []mlog.Field {
 // write objects under the old IDs.
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	n := outputIDCount(t.inputBytes, t.cfg.TargetFileSize)
-	begin, end, err := t.alloc.AllocN(n)
+	if n > math.MaxUint32 {
+		t.fail(fmt.Sprintf("output ID reservation exceeds %d: input bytes %d, target file size %d", uint64(math.MaxUint32), t.inputBytes, t.cfg.TargetFileSize))
+		return
+	}
+	begin, end, err := t.alloc(t.ctx, n)
 	if err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot allocate output ids", t.logFields(mlog.Err(err))...)
 		return
@@ -159,6 +164,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		TaskId: t.taskID, CollectionId: t.target.CollectionID, Vchannel: t.target.VChannel, SstBasePath: t.sstBasePath,
 		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
+		StorageConfig: compaction.CreateStorageConfig(),
 	}
 	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot, resource); err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot be created on the node", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
