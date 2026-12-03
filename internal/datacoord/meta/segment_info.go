@@ -152,18 +152,20 @@ func NewSegmentInfo(info *datapb.SegmentInfo) *SegmentInfo {
 // provided MetaStore as the primary proto storage. DC-only fields are kept
 // in a local dcState map. Writers of a segment must hold its writer lock.
 func NewSegmentsInfo(store metacache.MetaStore) *SegmentsInfo {
-	s := &SegmentsInfo{
+	return &SegmentsInfo{
 		store:        store,
 		dcState:      typeutil.NewConcurrentMap[UniqueID, *dcSegmentState](),
 		compactionTo: typeutil.NewConcurrentMap[UniqueID, []UniqueID](),
 	}
-	store.OnCollectionAdded(s.invalidateQuotaCollection)
-	store.OnCollectionRemoved(s.invalidateQuotaCollection)
-	store.OnCollectionDropping(s.invalidateQuotaCollection)
-	store.OnCollectionAltered(func(old, current *metacache.CollectionInfo) {
+}
+
+func (s *SegmentsInfo) watchCollectionQuotaChanges() {
+	s.store.OnCollectionAdded(s.invalidateQuotaCollection)
+	s.store.OnCollectionRemoved(s.invalidateQuotaCollection)
+	s.store.OnCollectionDropping(s.invalidateQuotaCollection)
+	s.store.OnCollectionAltered(func(old, current *metacache.CollectionInfo) {
 		s.invalidateQuotaCollection(current.ID)
 	})
-	return s
 }
 
 // RebuildFromStore initializes the DataCoord-side state for every segment

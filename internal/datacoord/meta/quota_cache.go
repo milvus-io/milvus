@@ -37,6 +37,7 @@ import (
 // Multi-segment mutations are installed with PublishSegments; the pointer copy
 // uses MetaStore.GetSegments, so it never observes half of one.
 type collectionQuotaCache struct {
+	watchCollections sync.Once
 	// tracking skips invalidation bookkeeping while no reader uses the cache.
 	// It changes only under dirtyMu.
 	tracking atomic.Bool
@@ -224,6 +225,7 @@ func (s *SegmentsInfo) refreshQuota() int {
 // ReadQuotaSnapshot is for the single in-process QuotaCenter consumer. A
 // separate diagnostic reader requests full=true and never acknowledges changes.
 func (s *SegmentsInfo) ReadQuotaSnapshot(full bool) *metricsinfo.QuotaSnapshot {
+	s.quota.watchCollections.Do(s.watchCollectionQuotaChanges)
 	s.quota.mu.Lock()
 	defer s.quota.mu.Unlock()
 	scanned := s.refreshQuota()
