@@ -345,8 +345,8 @@ TEST_P(RetrieveOutputFieldsPKTest, FullSearchPropagatesTieLookupStorageCost) {
         }
     };
 
-    auto result = search_segment.Search(
-        search_plan.get(), ph_group.get(), MAX_TIMESTAMP);
+    auto result =
+        search_segment.Search(search_plan.get(), ph_group.get(), MAX_TIMESTAMP);
     ASSERT_NE(result, nullptr);
     ASSERT_GT(tie_reads.load(), 0);
     EXPECT_EQ(result->search_storage_cost_.scanned_remote_bytes,
