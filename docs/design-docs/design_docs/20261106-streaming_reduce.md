@@ -13,7 +13,7 @@ Batch fan-in retains complete child results before reduction. Replace that
 collection step with request-scoped `ReduceStream` composition to reduce retained
 input and avoid receiving unused result tails. Reuse the QueryView execution
 introduced by [PR #52977](https://github.com/milvus-io/milvus/pull/52977).
-Keep Batch reduction as the disabled/unsupported fallback, as well as when `proxy.replicaSelectionPolicy` is `latency_weighted` or `proxy.hedging.enabled` is `true` (the defaults). Adaptive Query honors `proxy.queryView.enableReduceStream` for chunked worker transport, buffering all chunks privately until an attempt wins; adaptive Search remains unary. This does not bound complete attempt memory. Streaming segment execution and
+Keep Batch reduction as the disabled/unsupported fallback, as well as for Search when `proxy.replicaSelectionPolicy` is `latency_weighted` or `proxy.hedging.enabled` is `true` (the defaults). Supported Query requests stay on native Streaming Reduce (`QueryOnViewStream`) without hedging; QueryStream latency-weighted selection and Search streaming support are separate follow-ups. Streaming segment execution and
 cross-request iterator sessions are outside this change.
 
 ### Data Flow
@@ -98,7 +98,7 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 | Server YAML key | Default | Notes |
 | --- | --- | --- |
-| `proxy.queryView.enableReduceStream` | `true` | With adaptive replica selection (the default), enables chunked worker transport for Query with batch reduction; Search remains unary. |
+| `proxy.queryView.enableReduceStream` | `true` | Streaming Query stays on native `QueryOnViewStream` without hedging; with adaptive replica selection or hedging enabled (the defaults), Search uses unary adaptive execution. |
 | `proxy.queryView.reduceStreamChunkBytes` | `262144` | |
 
 Both [settings](../../../configs/milvus.yaml#L528) are refreshable: Proxy captures

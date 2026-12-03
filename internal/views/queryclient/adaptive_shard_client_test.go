@@ -1094,14 +1094,25 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 	}
 }
 
-// The default streaming setting must not silently bypass adaptive routing.
+// Verify how AllowStreaming interacts with adaptive routing defaults:
+// Search uses unary adaptive execution, streaming Query stays on QueryOnViewStream
+// without hedging, and batch Query (AllowStreaming=false) uses adaptive execution.
 func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
-	for _, operation := range []string{"search", "query"} {
+	for _, tc := range []struct {
+		name           string
+		operation      string
+		allowStreaming bool
+		expectAdaptive bool
+	}{
+		{name: "search/streaming", operation: "search", allowStreaming: true, expectAdaptive: true},
+		{name: "query/streaming", operation: "query", allowStreaming: true, expectAdaptive: false},
+		{name: "query/batch", operation: "query", allowStreaming: false, expectAdaptive: true},
+	} {
 		for _, weighted := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/weighted=%v", operation, weighted), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/weighted=%v", tc.name, weighted), func(t *testing.T) {
 				planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					response := adaptiveTestPlan(shard)
-					if operation == "query" {
+					if tc.operation == "query" {
 						response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 					}
 					return response, nil
@@ -1109,6 +1120,9 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 				service := &legacyServiceClient{
 					searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
+					},
+					queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+						return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 					},
 					queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 						return &fakeQueryStream{}, nil
@@ -1120,26 +1134,35 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 					return cfg
 				}}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
 				client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
-				if operation == "search" {
-					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: true, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
+				if tc.operation == "search" {
+					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: tc.allowStreaming, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
 					require.NoError(t, err)
 					require.Nil(t, result.Stream)
 					require.Len(t, result.Results, 1)
 				} else {
-					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
+					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
 					require.NoError(t, err)
-					require.NotNil(t, result.Stream)
-					require.Empty(t, result.Results)
-					require.NoError(t, result.Stream.Close())
+					if tc.allowStreaming {
+						require.NotNil(t, result.Stream)
+						require.Empty(t, result.Results)
+						require.NoError(t, result.Stream.Close())
+					} else {
+						require.Nil(t, result.Stream)
+						require.Len(t, result.Results, 1)
+					}
 				}
 				class := "search/Strong"
-				if operation == "query" {
+				if tc.operation == "query" {
 					class = "query/Strong"
 				}
 				shard := client.shardClient.selection.shardFor(replicaPolicyKey{channel: "channel", class: class})
 				shard.mu.Lock()
 				defer shard.mu.Unlock()
-				require.NotEmpty(t, shard.keys, "adaptive feedback must be recorded")
+				if tc.expectAdaptive {
+					require.NotEmpty(t, shard.keys, "adaptive feedback must be recorded")
+				} else {
+					require.Empty(t, shard.keys, "streaming Query stays on QueryOnViewStream without adaptive hedging")
+				}
 			})
 		}
 	}

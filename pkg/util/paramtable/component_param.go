@@ -3771,7 +3771,7 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. With latency_weighted selection or hedging enabled, Query uses chunked worker transport with batch reduction and complete attempt buffering; Search remains unary.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Query stays on QueryOnViewStream without hedging; with latency_weighted selection or hedging enabled, Search uses unary adaptive execution.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)

@@ -346,21 +346,14 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	if req.Plans != nil {
 		return c.queryRetainedPlans(ctx, req)
 	}
-	cfg := c.shardClient.replicaSelectionConfig()
 	if req.AllowStreaming {
-		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
-			return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
-		}
+		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
 	if err != nil {
 		return nil, err
 	}
 
-	streamChunkBytes := 0
-	if req.AllowStreaming {
-		streamChunkBytes = req.ReduceStreamChunkBytes
-	}
 	collector := newLegacyQueryCollector()
 	shardPlans := make([]ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
@@ -368,14 +361,12 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		i := i
 		g.Go(func() error {
 			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:         vchannels[i],
-				Req:              req.Req,
-				Schema:           req.Schema,
-				MVCC:             req.MVCC,
-				BarrierMVCC:      req.BarrierMVCC,
-				Reducer:          collector,
-				StreamChunkBytes: streamChunkBytes,
-				selectionConfig:  &cfg,
+				VChannel:    vchannels[i],
+				Req:         req.Req,
+				Schema:      req.Schema,
+				MVCC:        req.MVCC,
+				BarrierMVCC: req.BarrierMVCC,
+				Reducer:     collector,
 			})
 			if err != nil {
 				return err
@@ -390,22 +381,6 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	results, err := collector.Reduce(ctx, req, shardPlans)
 	if err != nil {
 		return nil, err
-	}
-	if req.AllowStreaming {
-		// Each child is one completed vchannel winner, preserving its drain
-		// boundary. Reuse the ordinary cross-vchannel reducer and Proxy quota.
-		children := make([]queryreducestream.ReduceStream, 0, len(results))
-		for _, result := range results {
-			children = append(children, newCompletedQueryStream(result))
-		}
-		stream, err := queryreducestream.NewReduceStream(req.Req, req.Schema, children, streamChunkBytes)
-		if err != nil {
-			for _, child := range children {
-				_ = child.Close()
-			}
-			return nil, err
-		}
-		return &LegacyQueryResult{Stream: stream, Plans: shardPlans}, nil
 	}
 	return &LegacyQueryResult{
 		Results: results,
