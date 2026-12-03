@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"go.uber.org/multierr"
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
@@ -1843,10 +1844,8 @@ func (q *QuotaCenter) toRatesRequestForProxyCount(proxyNum int) *proxypb.SetRate
 // sendRatesToProxy notifies Proxies to set rates for different rate types.
 func (q *QuotaCenter) sendRatesToProxy() error {
 	if q.versionedRates {
-		if err := q.publishQuotaRules(); err != nil {
-			return err
-		}
-		return q.reconcilePublishedRates()
+		publishErr := q.publishQuotaRules()
+		return multierr.Append(publishErr, q.reconcilePublishedRates())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), SetRatesTimeout)
 	defer cancel()

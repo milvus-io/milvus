@@ -178,6 +178,9 @@ func publishCollectionDeltalogMetrics(dbName, collectionID string, l0FileCount i
 }
 
 func removeCollectionDeltalogMetrics(collectionID string) {
+	if _, published := publishedDeltalogLevels[collectionID]; !published {
+		return
+	}
 	metrics.CleanupDataCoordDeltalogMetrics(collectionID)
 	delete(publishedDeltalogLevels, collectionID)
 }

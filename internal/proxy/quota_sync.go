@@ -226,7 +226,7 @@ func (m *SimpleLimiter) ApplyQuotaRequest(req *proxypb.SetRatesRequest) *commonp
 	// All recoverable validation is complete. Reuse live buckets and install
 	// effective values directly, rather than reset-to-default then overwrite.
 	if full {
-		state.defaults.Store(&defaults)
+		m.rateLimiter.UpdateNodeDefaults(func() { state.defaults.Store(&defaults) })
 		previousControlled := state.controlled
 		state.controlled = make(map[quotasync.Key]struct{}, len(policies))
 		var replace func(quotasync.Key, *rlinternal.RateLimiterNode) bool

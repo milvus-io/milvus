@@ -18,6 +18,7 @@ package proxyutil
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -99,6 +100,9 @@ func (p *ProxyClientManager) syncOneQuota(ctx context.Context, client types.Prox
 		session = reported
 		p.quotaSessions.Store(client, session)
 	} else if session == "" {
+		if err == nil && errors.Is(merr.Error(response.GetStatus()), merr.ErrMetricNotFound) {
+			return sendLegacyQuota(ctx, client, legacy())
+		}
 		// Explicit capability discovery; an RPC error is not evidence of legacy support.
 		request, requestErr := metricsinfo.ConstructRequestByMetricType(metricsinfo.SystemInfoMetrics)
 		if requestErr != nil {
@@ -116,15 +120,7 @@ func (p *ProxyClientManager) syncOneQuota(ctx context.Context, client types.Prox
 		}
 		_, session, version, supported = quotasync.ParseStatus(normal.GetStatus())
 		if !supported {
-			status, sendErr := client.SetRates(ctx, legacy())
-			if sendErr == nil {
-				if status == nil {
-					sendErr = merr.WrapErrServiceInternalMsg("legacy quota response is empty")
-				} else {
-					sendErr = merr.Error(status)
-				}
-			}
-			return QuotaSyncResult{Mode: "legacy", Result: "full", Err: sendErr}
+			return sendLegacyQuota(ctx, client, legacy())
 		}
 		p.quotaSessions.Store(client, session)
 	} else {
@@ -183,4 +179,12 @@ func (p *ProxyClientManager) syncOneQuota(ctx context.Context, client types.Prox
 		sendErr = merr.WrapErrServiceNotReadyMsg("quota synchronization did not install target version: %s", result)
 	}
 	return QuotaSyncResult{Mode: mode, Result: result, Err: sendErr}
+}
+
+func sendLegacyQuota(ctx context.Context, client types.ProxyClient, request *proxypb.SetRatesRequest) QuotaSyncResult {
+	status, err := client.SetRates(ctx, request)
+	if status == nil && err == nil {
+		err = merr.WrapErrServiceInternalMsg("legacy quota response is empty")
+	}
+	return QuotaSyncResult{Mode: "legacy", Result: "full", Err: merr.CheckRPCCall(status, err)}
 }

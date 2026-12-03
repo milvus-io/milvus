@@ -160,11 +160,11 @@ func (q *QuotaCenter) updateQuotaDB(db, bytes int64, sign int) {
 func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeutil.Set[int64], numEntitiesTotalByDB map[string]int64, aggregate bool) error {
 	source := q.mixCoord.(localQuotaSource)
 	local := q.localQuota
-	nodes, err := getConnectedDataNodeMetrics(ctx, q.mixCoord)
+	snapshot, err := source.ReadQuotaSnapshot(ctx, !local.initialized)
 	if err != nil {
 		return err
 	}
-	snapshot, err := source.ReadQuotaSnapshot(ctx, !local.initialized)
+	nodes, err := getConnectedDataNodeMetrics(ctx, q.mixCoord)
 	if err != nil {
 		return err
 	}
