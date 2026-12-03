@@ -1849,7 +1849,9 @@ type endOperator struct {
 
 func newEndOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	roundDecimal := int64(-1)
-	if !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+	// Iterator tasks defer score rounding until PostExecute builds SearchIteratorV2Results
+	// from the unrounded boundary score so Cursor / LastBound match Knowhere distances.
+	if !t.GetIsAdvanced() && !t.isIterator && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
 		roundDecimal = t.queryInfos[0].GetRoundDecimal()
 	}
 	return &endOperator{

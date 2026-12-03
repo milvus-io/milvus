@@ -31,6 +31,7 @@
 #include "common/Common.h"
 #include "common/Tracer.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "segcore/memory_planner.h"
@@ -141,13 +142,35 @@ SetExprResCacheEnable(bool val) {
     milvus::exec::ExprResCacheManager::SetEnabled(val);
 }
 
+bool
+SetExprResCacheSingleFlightConfig(bool enabled,
+                                  int64_t max_wait_ms,
+                                  int64_t max_flights,
+                                  int64_t max_waiters,
+                                  int64_t max_waiters_per_key) {
+    try {
+        milvus::exec::ExprCacheFlightConfig config;
+        config.enabled = enabled;
+        config.max_wait_ms = max_wait_ms;
+        config.max_flights = max_flights > 0 ? max_flights : 0;
+        config.max_waiters = max_waiters > 0 ? max_waiters : 0;
+        config.max_waiters_per_key =
+            max_waiters_per_key > 0 ? max_waiters_per_key : 0;
+        return milvus::exec::ExprResCacheManager::Instance()
+            .Flights()
+            .Configure(config);
+    } catch (...) {
+        // Never unwind across C; the caller reports a failed configuration.
+        return false;
+    }
+}
+
 void
 SetExprResCacheConfig(const char* mode,
                       const char* disk_base_path,
                       int64_t materialization_max_bytes,
                       int64_t mem_max_bytes,
                       bool compression_enabled,
-                      bool mem_enable_growing,
                       int32_t admission_threshold,
                       int64_t mem_min_eval_duration_us,
                       int64_t disk_max_bytes,
@@ -182,7 +205,6 @@ SetExprResCacheConfig(const char* mode,
         static_cast<size_t>(materialization_max_bytes);
     config.mem_max_bytes = static_cast<size_t>(mem_max_bytes);
     config.compression_enabled = compression_enabled;
-    config.mem_enable_growing = mem_enable_growing;
     if (admission_threshold < 1) {
         admission_threshold = 1;
     } else if (admission_threshold > 255) {

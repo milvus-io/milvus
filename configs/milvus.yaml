@@ -735,7 +735,6 @@ queryNode:
     multipleChunkedEnable: true # Deprecated. Enable multiple chunked search
     enableGeometryCache: false # Enable geometry cache for geometry data
     enableGISSplitFusion: true # Enable GIS filter coarse/refine split + same-column fusion optimization
-    scanCursorOwnsPin: false # Use cursor-owned rather than result-owned Cell pins for scalar Scan
     tieredStorage:
       warmup:
         # options: sync, async, disable.
@@ -779,6 +778,7 @@ queryNode:
       storageUsageTrackingEnabled: false # Enable storage usage tracking for Tiered Storage. Defaults to false.
       lazyIndexSlotEnabled: false # When enabled, sealed scalar, vector, and text index translators and cache slots with warmup=disable are created on first access instead of segment load.
       lazyColumnGroupEnabled: false # When enabled, Storage V3 manifest fields with warmup=disable and no load-time side effects defer projected ChunkReader, translator, and cache creation until first access.
+      lazyBloomFilterEnabled: false # Defer ordinary sealed segment Bloom filter loading in QueryView until the first primary-key check.
     knowhereScoreConsistency: false # Enable knowhere strong consistency score computation logic
     chainPoolSizeFactor: 1 # size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1
     mutatePoolSizeFactor: 2 # size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes
@@ -847,7 +847,7 @@ queryNode:
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   exprCache:
     enabled: false # enable expression result cache
-    mode: disk # cache mode: 'disk' (sealed only) or 'memory' (sealed and optionally growing)
+    mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)
     admissionThreshold: 2 # per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)
     materialization:
@@ -855,10 +855,15 @@ queryNode:
     memory:
       maxBytes: 268435456 # max memory for expression cache in memory mode (default 256MB)
       compressionEnabled: true # enable Roaring/Raw adaptive compression in memory mode
-      enableGrowing: false # cache growing-segment snapshots in expression cache memory mode
     disk:
       maxBytes: 10737418240 # max total disk usage for expression cache in disk mode (default 10GB)
       maxFileSizeBytes: 268435456 # max file size per sealed segment in disk mode (default 256MB)
+    singleFlight:
+      enabled: false # Coalesce concurrent sealed full-row expression cache misses; requires exprCache.enabled
+      maxWaitMs: 1000 # Maximum synchronous single-flight wait in milliseconds (1-60000); timeout falls back to computation
+      maxFlights: 1024 # Maximum live single-flight records, including detached records held by readers
+      maxWaiters: 64 # Maximum concurrent single-flight followers per process; tune below the available query worker capacity
+      maxWaitersPerKey: 8 # Maximum concurrent single-flight followers per expression snapshot
   dataSync:
     flowGraph:
       maxQueueLength: 16 # The maximum size of task queue cache in flow graph in query node.
@@ -1719,6 +1724,11 @@ quotaAndLimits:
       dataNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in DataNodes
       queryNodeMemoryLowWaterLevel: 0.85 # (0, 1], memoryLowWaterLevel in QueryNodes
       queryNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in QueryNodes
+      # (0, 1], low water level of the average memory usage over the QueryNodes
+      # that serve a collection, weighted by node memory.
+      # queryNodeMemoryLowWaterLevel/HighWaterLevel still apply to each QueryNode.
+      queryNodeMemoryAvgLowWaterLevel: 0.85
+      queryNodeMemoryAvgHighWaterLevel: 0.95 # (0, 1], high water level of the average memory usage over the QueryNodes that serve a collection
     growingSegmentsSizeProtection:
       # No action will be taken if the growing segments size is less than the low watermark.
       # When the growing segments size exceeds the low watermark, the dml rate will be reduced,

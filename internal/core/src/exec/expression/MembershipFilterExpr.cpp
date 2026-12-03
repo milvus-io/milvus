@@ -59,14 +59,7 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::Eval(EvalCtx& context,
         }
         case DataType::VARCHAR: {
             if constexpr (ProbePolicy::kSupportsVarChar) {
-                if (segment_->type() == SegmentType::Growing &&
-                    !storage::MmapManager::GetInstance()
-                         .GetMmapConfig()
-                         .growing_enable_mmap) {
-                    result = ExecVisitorImpl<std::string>(context);
-                } else {
-                    result = ExecVisitorImpl<std::string_view>(context);
-                }
+                result = ExecVisitorImpl<std::string_view>(context);
             } else {
                 ThrowInfo(ExprInvalid,
                           "{} does not support field data type: {}",
@@ -198,7 +191,7 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
                                                          valid_res,
                                                          bitmap_input);
     } else {
-        processed_size = ProcessDataChunks<T>(
+        processed_size = ProcessDataByScan<T>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -422,7 +415,7 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplJson(
                                                        bitmap_input,
                                                        pointer);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer);
     }
     AssertInfo(processed_size == real_batch_size,

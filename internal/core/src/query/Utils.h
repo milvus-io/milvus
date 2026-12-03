@@ -291,9 +291,7 @@ Match<std::string_view>(const std::string_view& str,
     }
 }
 
-// Overloads for string_view combinations used when CompareExpr operands
-// hold string_view in the data_access_type variant (chunk access), or a
-// mix of string (index access) and string_view (chunk access).
+// Compare accepts both borrowed column strings and owned index strings.
 inline bool
 Match(const std::string_view& str, const std::string_view& val, OpType op) {
     switch (op) {

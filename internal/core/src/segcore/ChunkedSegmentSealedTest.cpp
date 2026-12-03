@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <fmt/core.h>
+#include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
 #include <stdlib.h>
@@ -200,7 +201,7 @@ struct OffsetsPreparationProbe {
     enum class Failure { None, Read, Cancel, Allocation };
     Failure failure = Failure::None;
     int calls = 0;
-    int bulk_is_valid_calls = 0;
+    int validity_read_calls = 0;
 };
 
 class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
@@ -233,16 +234,28 @@ class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
                 std::function<void(bool, size_t)> fn,
                 const int64_t* offsets = nullptr,
                 int64_t count = 0) const override {
-        ++probe_->bulk_is_valid_calls;
+        ++probe_->validity_read_calls;
         ChunkedVectorArrayColumn::BulkIsValid(
             op_ctx, std::move(fn), offsets, count);
+    }
+
+    ScanResult
+    Scan(OpContext* op_ctx, const ScanOptions& options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Scan(op_ctx, options);
+    }
+
+    TakeResultPtr
+    Take(OpContext* op_ctx, TakeOptions options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Take(op_ctx, std::move(options));
     }
 
  private:
     std::shared_ptr<OffsetsPreparationProbe> probe_;
 };
 
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 BuildNullableVectorArrayColumn(
     const FieldMeta& field_meta,
     int64_t dim,
@@ -1375,7 +1388,7 @@ TEST(test_chunk_segment,
                    true);
     segment->Reopen(next);
 
-    EXPECT_EQ(probe->bulk_is_valid_calls, 0);
+    EXPECT_EQ(probe->validity_read_calls, 0);
     const int64_t row_ids[] = {0, 1, 2};
     milvus::OpContext op_ctx;
     auto result = segment->bulk_subscript(&op_ctx, added, row_ids, rows);
@@ -3268,8 +3281,7 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                                  std::to_string(field.get()),
                                                  properties,
                                                  column_group);
-    ASSERT_EQ(column->GetLocalFormat(),
-              ChunkedColumnInterface::LocalFormat::Vortex);
+    ASSERT_EQ(column->GetLocalFormat(), ColumnInterface::LocalFormat::Vortex);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -3332,12 +3344,11 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
 }
 
 // A nested Array<Array<Int64>> struct sub-field with validity at every level,
-// loaded as Vortex. Row-nullable Vortex output goes through the owned Take with
-// ArrayValueView; the result must equal what BulkArrayValueAt returns for the
-// same rows.
+// loaded as Vortex. Output through Take<ArrayValueView> preserves every level
+// of validity as well as unordered and repeated offsets.
 //   0 [[1, NULL], NULL, []]   1 NULL row   2 []
 //   3 [[NULL], [4, 5]]        4 [[6]]
-TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
+TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
     proto::schema::FieldSchema field_schema;
     field_schema.set_name("s[nested]");
     field_schema.set_fieldid(101);
@@ -3447,22 +3458,34 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
     const auto& array_data = result->scalars().array_data();
     ASSERT_EQ(array_data.data_size(), offsets.size());
 
-    std::vector<ScalarFieldProto> expected(offsets.size());
-    column->BulkArrayValueAt(
-        nullptr,
-        [&](ScalarFieldProto&& value, size_t i) {
-            expected.at(i) = std::move(value);
-        },
-        offsets.data(),
-        offsets.size());
+    const std::vector<std::optional<Row>> source_rows{
+        Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}},
+        std::nullopt,
+        Row{},
+        Row{Leaf{std::nullopt}, Leaf{4, 5}},
+        Row{Leaf{6}}};
     for (size_t i = 0; i < offsets.size(); ++i) {
         SCOPED_TRACE(offsets[i]);
-        EXPECT_EQ(row_valid[i], offsets[i] != 1);
-        if (offsets[i] == 1) {
-            continue;
+        const auto& source = source_rows[offsets[i]];
+        EXPECT_EQ(row_valid[i], source.has_value());
+        ScalarFieldProto expected;
+        if (source) {
+            auto* arrays = expected.mutable_array_data();
+            arrays->set_element_type(proto::schema::DataType::Int64);
+            for (const auto& inner : *source) {
+                expected.add_valid_data(inner.has_value());
+                auto* inner_output = arrays->add_data();
+                auto* values = inner_output->mutable_long_data();
+                if (inner) {
+                    for (const auto& value : *inner) {
+                        values->add_data(value.value_or(0));
+                        inner_output->add_valid_data(value.has_value());
+                    }
+                }
+            }
         }
         EXPECT_EQ(array_data.data(i).SerializeAsString(),
-                  expected[i].SerializeAsString());
+                  expected.SerializeAsString());
     }
 
     // Row 3: [[NULL], [4, 5]]
@@ -3487,4 +3510,92 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
     EXPECT_EQ(view0.array_at(0).get_data_unchecked<int64_t>(0), 1);
     EXPECT_FALSE(view0.array_at(0).is_valid(1));
     EXPECT_TRUE(view0.array_at(2).empty());
+}
+
+TEST(test_chunk_segment, SearchIteratorV2TiePkOpContextPropagation) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto data = segcore::DataGen(schema, 5);
+    const std::array<int64_t, 5> pks = {40, 10, 30, 20, 99};
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() == pk.get()) {
+            auto* longs = fd.mutable_scalars()->mutable_long_data();
+            longs->Clear();
+            longs->mutable_data()->Add(pks.begin(), pks.end());
+        } else if (fd.field_id() == vec.get()) {
+            auto* floats = fd.mutable_vectors()->mutable_float_vector();
+            floats->clear_data();
+            for (int i = 0; i < 4; ++i) {
+                floats->add_data(1.0f);
+                floats->add_data(0.0f);
+            }
+            floats->add_data(2.0f);
+            floats->add_data(0.0f);
+        }
+    }
+
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    ASSERT_NE(segment, nullptr);
+
+    auto encode_i64_pk = [](int64_t v) {
+        std::string s(8, '\0');
+        uint64_t u = static_cast<uint64_t>(v);
+        for (int i = 7; i >= 0; --i) {
+            s[i] = static_cast<char>(u & 0xff);
+            u >>= 8;
+        }
+        return s;
+    };
+
+    const std::array<float, 2> query_vec = {1.0f, 0.0f};
+    folly::CancellationSource cancel_source;
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    auto run_page = [&](int64_t batch_size,
+                        std::optional<float> last_bound,
+                        std::optional<int64_t> last_pk) {
+        SearchInfo search_info;
+        search_info.field_id_ = vec;
+        search_info.metric_type_ = knowhere::metric::L2;
+        search_info.topk_ = batch_size;
+        search_info.round_decimal_ = -1;
+        search_info.search_params_ =
+            knowhere::Json{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2}};
+        SearchIteratorV2Info v2{"", static_cast<uint32_t>(batch_size)};
+        v2.last_bound = last_bound;
+        if (last_pk.has_value()) {
+            v2.last_primary_key = encode_i64_pk(*last_pk);
+            v2.primary_key_type = DataType::INT64;
+        }
+        search_info.iterator_v2_info_ = v2;
+        SearchResult result;
+        segment->vector_search(search_info,
+                               query_vec.data(),
+                               nullptr,
+                               1,
+                               MAX_TIMESTAMP,
+                               BitsetView{},
+                               &op_ctx,
+                               result);
+        return result;
+    };
+
+    EXPECT_EQ(run_page(2, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(run_page(2, 0.0f, 20).seg_offsets_, (std::vector<int64_t>{2, 0}));
+    EXPECT_EQ(run_page(2, 0.0f, 40).seg_offsets_,
+              (std::vector<int64_t>{4, INVALID_SEG_OFFSET}));
+    EXPECT_EQ(run_page(6, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3, 2, 0, 4, INVALID_SEG_OFFSET}));
+
+    cancel_source.requestCancellation();
+    try {
+        run_page(2, std::nullopt, std::nullopt);
+        FAIL() << "Expected SegcoreError when OpContext is cancelled";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
 }
