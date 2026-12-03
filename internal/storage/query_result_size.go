@@ -26,17 +26,23 @@ import (
 // LogicalQueryResultBytes counts the values present in the final result.
 // It uses the logical scalar widths, including for packed protobuf integers.
 func LogicalQueryResultBytes(fields []*schemapb.FieldData, schema *schemapb.CollectionSchema) (uint64, error) {
-	fieldSchemas := make(map[int64]*schemapb.FieldSchema)
-	if schema != nil {
-		for _, field := range typeutil.GetAllFieldSchemas(schema) {
-			fieldSchemas[field.GetFieldID()] = field
-		}
-	}
 	var total uint64
-	if err := addResultFields(&total, fields, fieldSchemas); err != nil {
+	if err := addResultFields(&total, fields, resultFieldSchemas(schema)); err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+func resultFieldSchemas(schema *schemapb.CollectionSchema) map[int64]*schemapb.FieldSchema {
+	if schema == nil {
+		return nil
+	}
+	fields := typeutil.GetAllFieldSchemas(schema)
+	schemas := make(map[int64]*schemapb.FieldSchema, len(fields))
+	for _, field := range fields {
+		schemas[field.GetFieldID()] = field
+	}
+	return schemas
 }
 
 // LogicalWriteFieldBytes counts only the values supplied for a write field.

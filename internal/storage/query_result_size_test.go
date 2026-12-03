@@ -143,6 +143,10 @@ func TestLogicalSearchResultBytesAggregationIntegerWidths(t *testing.T) {
 
 			field.Value = &schemapb.AggHitField_IntVal{IntVal: 7}
 			assert.Equal(t, tc.width, measure(result)-withKey, "top_hits field")
+
+			untyped, err := LogicalSearchResultBytes(result, nil)
+			require.NoError(t, err)
+			assert.Equal(t, withoutValues+8+8, untyped, "integer key and hit field without a schema")
 		})
 	}
 }

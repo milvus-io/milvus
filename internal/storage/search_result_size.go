@@ -22,6 +22,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // LogicalSearchResultBytes measures returned values. Search control metadata,
@@ -32,8 +33,9 @@ func LogicalSearchResultBytes(result *schemapb.SearchResultData, schema *schemap
 	if group := result.GetGroupByFieldValue(); group != nil {
 		fields = append(fields, group)
 	}
-	bytes, err := LogicalQueryResultBytes(fields, schema)
-	if err != nil {
+	schemas := resultFieldSchemas(schema)
+	var bytes uint64
+	if err := addResultFields(&bytes, fields, schemas); err != nil {
 		return 0, err
 	}
 	ids := result.GetIds()
@@ -53,13 +55,13 @@ func LogicalSearchResultBytes(result *schemapb.SearchResultData, schema *schemap
 			}
 		}
 	}
-	if !addSearchBuckets(&bytes, result.GetAggBuckets()) {
+	if !addSearchBuckets(&bytes, result.GetAggBuckets(), schemas) {
 		return 0, merr.WrapErrServiceInternalMsg("search aggregation response exceeds the byte counter")
 	}
 	return bytes, nil
 }
 
-func addSearchBuckets(bytes *uint64, buckets []*schemapb.AggBucket) bool {
+func addSearchBuckets(bytes *uint64, buckets []*schemapb.AggBucket, schemas map[int64]*schemapb.FieldSchema) bool {
 	for _, bucket := range buckets {
 		if bucket == nil {
 			continue
@@ -68,12 +70,12 @@ func addSearchBuckets(bytes *uint64, buckets []*schemapb.AggBucket) bool {
 			return false
 		}
 		for _, key := range bucket.GetKey() {
-			if !addLogicalCount(bytes, searchScalarBytes(key)) {
+			if !addLogicalCount(bytes, searchScalarBytes(key, schemas[key.GetFieldId()])) {
 				return false
 			}
 		}
 		for _, value := range bucket.GetMetrics() {
-			if !addLogicalCount(bytes, searchScalarBytes(value)) {
+			if !addLogicalCount(bytes, searchScalarBytes(value, nil)) {
 				return false
 			}
 		}
@@ -81,16 +83,16 @@ func addSearchBuckets(bytes *uint64, buckets []*schemapb.AggBucket) bool {
 			if hit == nil {
 				continue
 			}
-			if !addLogicalCount(bytes, searchScalarBytes(hit)+4) { // PK and score.
+			if !addLogicalCount(bytes, searchScalarBytes(hit, nil)+4) { // PK and score.
 				return false
 			}
 			for _, field := range hit.GetFields() {
-				if !addLogicalCount(bytes, searchScalarBytes(field)) {
+				if !addLogicalCount(bytes, searchScalarBytes(field, schemas[field.GetFieldId()])) {
 					return false
 				}
 			}
 		}
-		if !addSearchBuckets(bytes, bucket.GetSubGroups()) {
+		if !addSearchBuckets(bytes, bucket.GetSubGroups(), schemas) {
 			return false
 		}
 	}
@@ -98,7 +100,7 @@ func addSearchBuckets(bytes *uint64, buckets []*schemapb.AggBucket) bool {
 }
 
 // A bucket key, metric, hit ID or hit field stores its value in a scalar oneof.
-func searchScalarBytes(value proto.Message) uint64 {
+func searchScalarBytes(value proto.Message, schema *schemapb.FieldSchema) uint64 {
 	message := value.ProtoReflect()
 	field := message.WhichOneof(message.Descriptor().Oneofs().Get(0))
 	if field == nil {
@@ -109,7 +111,12 @@ func searchScalarBytes(value proto.Message) uint64 {
 		return 1
 	case protoreflect.Int32Kind, protoreflect.FloatKind:
 		return 4
-	case protoreflect.Int64Kind, protoreflect.DoubleKind:
+	case protoreflect.Int64Kind:
+		if kind := schema.GetDataType(); typeutil.IsIntegerType(kind) {
+			return logicalScalarType(kind, false, schema).width
+		}
+		return 8
+	case protoreflect.DoubleKind:
 		return 8
 	case protoreflect.StringKind:
 		return uint64(len(message.Get(field).String()))
