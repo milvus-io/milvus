@@ -146,7 +146,7 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 		require.True(t, ok)
 		assert.True(t, proto.Equal(&indexpb.AnalyzeTask{TaskID: 55}, task), "%v", task)
 		assert.Equal(t, metastore.ActionUpdate, gotActions[1].Type)
-		assert.Equal(t, metastore.PartitionStatsVersionEntry{
+		assert.Equal(t, &metastore.PartitionStatsVersion{
 			CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 90,
 		}, gotActions[1].Entry)
 		assert.Equal(t, metastore.ActionDelete, gotActions[2].Type)

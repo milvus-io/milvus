@@ -19,7 +19,6 @@ package metastore
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // ActionType classifies the intent of an UpdateAction.
@@ -84,26 +83,18 @@ type SegmentEntry struct {
 	AlterEncoding bool
 }
 
+// SegmentBinlogsEntry writes the binlog KVs of binlog increments, and removes
+// their dropped binlog fields, without the segment records; only
+// ActionUpdate is wired. A publication writes the binlogs of the segments
+// it publishes before a final UpdateAtomic that holds their records
+// and the DataView, so that final Update stays small.
+type SegmentBinlogsEntry struct {
+	Binlogs []BinlogsIncrement
+}
+
 // CollectionEntry targets a collection and its children.
 type CollectionEntry struct {
 	Collection *model.Collection
-}
-
-// PartitionStatsVersionEntry targets a channel-partition's current
-// partition-stats version pointer.
-type PartitionStatsVersionEntry struct {
-	CollectionID int64
-	PartitionID  int64
-	VChannel     string
-	Version      int64
-}
-
-// DataViewEntry targets a persisted DataView snapshot. An ActionAdd writes the
-// snapshot under its immutable version key; the entry is composed into a
-// catalog.Update together with the SegmentMeta actions of the same mutation so
-// both catalogs commit atomically (flush). Only ActionAdd is wired.
-type DataViewEntry struct {
-	DataView *viewpb.DataViewOfCollection
 }
 
 // UpdateAction is a single composable write against a metastore catalog,
@@ -119,10 +110,9 @@ type DataViewEntry struct {
 // record); ActionDelete removes that one record. An ActionDelete of a
 // Subtree removes every record under a prefix. An Update that fits the
 // backend's txn limit is one atomic txn. Over the limit it is split into
-// chunks in the order given, except that the commit-marked ops of the typed
-// entries not migrated yet land in one final txn (see kv/txn.Commit); a
-// value of a model type is never a commit marker, so a write that must land
-// last goes in a later Update.
+// chunks in the order given; UpdateAtomic fails instead. A write that must
+// become visible together with others, after them, goes in a later
+// UpdateAtomic.
 //
 // Cond guards the action's own record (see Condition); the zero value is
 // unconditional.
@@ -221,13 +211,6 @@ func AlterSegment(seg *datapb.SegmentInfo) UpdateAction {
 	return UpdateAction{Type: ActionUpdate, Entry: SegmentEntry{Segment: seg, AlterEncoding: true}}
 }
 
-// SaveDataView returns an UpdateAction that persists a DataView snapshot under
-// its immutable version key, composable into the same catalog.Update as the
-// SegmentMeta actions of a mutation so both catalogs commit atomically.
-func SaveDataView(dataView *viewpb.DataViewOfCollection) UpdateAction {
-	return UpdateAction{Type: ActionAdd, Entry: DataViewEntry{DataView: dataView}}
-}
-
 // CreateCollection returns an UpdateAction that creates coll.
 func CreateCollection(coll *model.Collection) UpdateAction {
 	return UpdateAction{Type: ActionAdd, Entry: CollectionEntry{Collection: coll}}
@@ -236,15 +219,4 @@ func CreateCollection(coll *model.Collection) UpdateAction {
 // DropCollection returns an UpdateAction that drops coll.
 func DropCollection(coll *model.Collection) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: CollectionEntry{Collection: coll}}
-}
-
-// SavePartitionStatsVersion returns an UpdateAction that repoints a
-// channel-partition's current partition-stats version.
-func SavePartitionStatsVersion(collectionID, partitionID int64, vchannel string, version int64) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: PartitionStatsVersionEntry{
-		CollectionID: collectionID,
-		PartitionID:  partitionID,
-		VChannel:     vchannel,
-		Version:      version,
-	}}
 }

@@ -532,7 +532,7 @@ func TestSegmentChangeClusteringPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, infos, 1)
 	require.Equal(t, []int64{1001}, infos[0].GetSegmentIDs())
-	version, err := m.Catalog.GetCurrentPartitionStatsVersion(t.Context(), 10, 100, "ch-1")
+	version, err := metastore.GetCurrentPartitionStatsVersion(t.Context(), m.Catalog, 10, 100, "ch-1")
 	require.NoError(t, err)
 	require.Equal(t, int64(5000), version)
 	require.NoError(t, ct.CompleteTaskForTest())

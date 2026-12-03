@@ -119,7 +119,7 @@ func (c *partitionStatsCleaner) CleanPartitionStatsInfo(ctx context.Context, inf
 	}
 	actions = append(actions, metastore.DropPartitionStats(info))
 
-	if err := c.catalog.Update(ctx, actions...); err != nil {
+	if err := c.catalog.UpdateAtomic(ctx, actions...); err != nil {
 		mlog.Warn(ctx, "clean partition stats info failed",
 			mlog.Int64("collectionID", info.GetCollectionID()),
 			mlog.Int64("partitionID", info.GetPartitionID()),

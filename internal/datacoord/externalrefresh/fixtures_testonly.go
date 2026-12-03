@@ -80,6 +80,11 @@ func (s *StubCatalog) Update(ctx context.Context, actions ...metastore.UpdateAct
 	return nil
 }
 
+// UpdateAtomic routes through Update; the stub has no txn limit.
+func (s *StubCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return s.Update(ctx, actions...)
+}
+
 // List lists refresh jobs and tasks through ListExternalCollectionRefreshJobs/
 // Tasks, which tests patch; other types are empty.
 func (s *StubCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {

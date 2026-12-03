@@ -874,12 +874,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if s.meta != nil {
 		return nil
 	}
-	// DataView persistence lives on the concrete KV catalog, not on the
-	// DataCoordCatalog interface.
-	catalog, ok := s.catalog.(dataview.Catalog)
-	if !ok {
-		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
-	}
 	// List the persisted DataViews while the phases below recover SegmentMeta
 	// and Collections. No DataView key can change before RecoverManager: every
 	// writer goes through the DataViewManager it builds, the DDL callbacks that
@@ -894,7 +888,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	)
 	go func() {
 		defer close(listed)
-		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
 	}()
 	defer func() {
 		cancelList()
@@ -982,7 +976,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}()
 		manager, err = dataview.RecoverManager(
 			recoveryCtx,
-			catalog,
+			s.catalog,
 			s.dataViewCollectionRecoveryValidator,
 			recoveredMeta.LoadableProjection,
 			collectionIDs,

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -51,7 +52,7 @@ func TestCatalog_Update_Atomic(t *testing.T) {
 		metastore.AddSegment(seg),
 		metastore.DropChannelFlag("ch-1"))
 	assert.NoError(t, err)
-	assert.Contains(t, removals, buildChannelRemovePath("ch-1"))
+	assert.Contains(t, removals, "datacoord-meta/channel-removal/ch-1")
 }
 
 func TestCatalog_Update_Empty(t *testing.T) {
@@ -344,11 +345,11 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 		assert.NoError(t, err)
 
 		assert.Equal(t, map[string]string{
-			buildCurrentPartitionStatsVersionPath(1, 2, "ch-1"): "90",
+			"datacoord-meta/current-partition-stats-version/1/2/ch-1": "90",
 		}, saves)
 		assert.Equal(t, []string{
 			"datacoord-meta/analyze-task/55",
-			buildPartitionStatsInfoPath(info),
+			"datacoord-meta/partition-stats/1/2/ch-1/100",
 		}, removals)
 	})
 
@@ -373,7 +374,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 		assert.Empty(t, saves)
 		assert.Equal(t, []string{
 			"datacoord-meta/analyze-task/55",
-			buildPartitionStatsInfoPath(info),
+			"datacoord-meta/partition-stats/1/2/ch-1/100",
 		}, removals)
 	})
 }
@@ -408,14 +409,13 @@ func TestCatalog_Update_AddPartitionStats_RejectsNilInfo(t *testing.T) {
 func TestCatalog_Update_AddPartitionStatsAndVersionEncodingMatchesLegacy(t *testing.T) {
 	info := &datapb.PartitionStatsInfo{CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 100, SegmentIDs: []int64{5, 6}}
 
-	// Legacy encoding: the partition-stats info kv (buildPartitionStatsInfoKv,
-	// on a clone) plus the current-version pointer (formatted int at
-	// buildCurrentPartitionStatsVersionPath).
+	// Legacy encoding: the marshaled info at its key, and the current version
+	// as a decimal string.
 	legacySaves := make(map[string]string)
-	k, v, err := buildPartitionStatsInfoKv(proto.Clone(info).(*datapb.PartitionStatsInfo))
+	v, err := proto.Marshal(info)
 	assert.NoError(t, err)
-	legacySaves[k] = v
-	legacySaves[buildCurrentPartitionStatsVersionPath(1, 2, "ch-1")] = "100"
+	legacySaves["datacoord-meta/partition-stats/1/2/ch-1/100"] = string(v)
+	legacySaves["datacoord-meta/current-partition-stats-version/1/2/ch-1"] = "100"
 
 	// Composite: one MultiSave.
 	var compositeSaves map[string]string
@@ -433,7 +433,7 @@ func TestCatalog_Update_AddPartitionStatsAndVersionEncodingMatchesLegacy(t *test
 		metastore.SavePartitionStatsVersion(1, 2, "ch-1", 100)))
 
 	assert.Equal(t, legacySaves, compositeSaves)
-	assert.Equal(t, "100", compositeSaves[buildCurrentPartitionStatsVersionPath(1, 2, "ch-1")])
+	assert.Equal(t, "100", compositeSaves["datacoord-meta/current-partition-stats-version/1/2/ch-1"])
 }
 
 // A bundle carrying a segment index must never take the chunked fallback:
@@ -455,6 +455,38 @@ func TestCatalog_Update_IndexAndManifestRejectNonAtomicFallback(t *testing.T) {
 		}))
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+// TestCatalog_UpdateAtomic checks that actions over the txn limit take the
+// ordered chunked fallback in Update and, in UpdateAtomic, fail without
+// writing.
+func TestCatalog_UpdateAtomic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		atomic bool
+	}{
+		{name: "Update falls back to chunks"},
+		{name: "UpdateAtomic fails without writing", atomic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metakv := mocks.NewMetaKv(t)
+			metakv.EXPECT().MaxTxnOps().Return(1).Maybe()
+			if !tc.atomic {
+				metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Times(2)
+			}
+			c := NewCatalog(metakv, "", "")
+			update := c.Update
+			if tc.atomic {
+				update = c.UpdateAtomic
+			}
+			err := update(context.TODO(), metastore.MarkChannelAdded("ch-1"), metastore.MarkChannelAdded("ch-2"))
+			if tc.atomic {
+				assert.ErrorIs(t, err, merr.ErrServiceInternal)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestCatalog_Update_SegmentIndexRejectsNilAndUnsupportedType(t *testing.T) {
@@ -487,7 +519,7 @@ func TestCatalog_Update_IndexRollbackEncodingAndAtomicity(t *testing.T) {
 					assert.Len(t, values, 2)
 					assert.Empty(t, removals)
 					assert.Equal(t, legacy[BuildSegmentIndexKey(2, 3, 1, 11)], values[BuildSegmentIndexKey(2, 3, 1, 11)])
-					assert.Contains(t, values, buildSegmentPath(2, 3, 1))
+					assert.Contains(t, values, "datacoord-meta/s/2/3/1")
 					return nil
 				}).Once()
 		}
@@ -530,7 +562,7 @@ func TestCatalog_Update_IndexRemovalAndManifestAreOneWrite(t *testing.T) {
 	assert.NoError(t, err)
 
 	indexKey := BuildSegmentIndexKey(2, 3, 1, 11)
-	assert.Contains(t, saved, buildSegmentPath(2, 3, 1))
+	assert.Contains(t, saved, "datacoord-meta/s/2/3/1")
 	assert.NotContains(t, saved, indexKey)
 	assert.Contains(t, removed, indexKey)
 }
@@ -587,7 +619,7 @@ func TestCatalog_Update_DataViewEntryEncoding(t *testing.T) {
 
 	assert.Empty(t, removals)
 	assert.Len(t, saves, 1)
-	key := buildDataViewVersionKey(100, 2, 1)
+	key := "coord/dv/100/versions/2/1"
 	value, ok := saves[key]
 	assert.True(t, ok, "expected DataView key %q in saves", key)
 	decoded := &viewpb.DataViewOfCollection{}
@@ -595,12 +627,11 @@ func TestCatalog_Update_DataViewEntryEncoding(t *testing.T) {
 	assert.True(t, proto.Equal(dv, decoded))
 }
 
-// TestCatalog_Update_ClusteringPublicationFallbackMarkers pins the markers
-// of a clustering publication over the txn limit: the partition stats
-// version pointer and the DataView land in the final txn; the stats info
-// and the group, a migrated type without markers, are flushed before it.
-// Meta publication writes a terminal group in a later Update of its own.
-func TestCatalog_Update_ClusteringPublicationFallbackMarkers(t *testing.T) {
+// TestCatalog_Update_FallbackKeepsCallerOrder pins that no op is held back
+// for a final txn: over the txn limit, the partition stats version pointer
+// and the DataView land in the caller's order like any other op. Meta
+// publication writes them in an UpdateAtomic of their own.
+func TestCatalog_Update_FallbackKeepsCallerOrder(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(3).Maybe()
 	stats := &datapb.PartitionStatsInfo{CollectionID: 10, PartitionID: 100, VChannel: "ch-1", Version: 5000, SegmentIDs: []int64{1001}}
@@ -612,25 +643,47 @@ func TestCatalog_Update_ClusteringPublicationFallbackMarkers(t *testing.T) {
 	group.State = model.SegmentChangeStateCommitted
 	group.PartitionStats = stats
 	view := &viewpb.DataViewOfCollection{CollectionId: 10, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1}}
-	statsKey, _, err := buildPartitionStatsInfoKv(stats)
-	assert.NoError(t, err)
+	statsKey := "datacoord-meta/partition-stats/10/100/ch-1/5000"
+	var chunks []map[string]string
 	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, saves map[string]string) error {
-		assert.Contains(t, saves, statsKey)
-		assert.Contains(t, saves, recordKeyOf(t, metastore.SegmentGroupType, []string{"10", "5000"}))
-		assert.NotContains(t, saves, buildCurrentPartitionStatsVersionPath(10, 100, "ch-1"))
+		chunks = append(chunks, saves)
 		return nil
-	}).Once()
-	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, _ []string, _ ...predicates.Predicate) error {
-			assert.Len(t, saves, 2)
-			assert.Contains(t, saves, buildCurrentPartitionStatsVersionPath(10, 100, "ch-1"))
-			assert.Contains(t, saves, buildDataViewVersionKey(10, 1, 1))
-			return nil
-		}).Once()
+	}).Times(2)
 	c := NewCatalog(metakv, "", "")
 	assert.NoError(t, c.Update(context.TODO(), metastore.AddPartitionStats(stats),
 		metastore.SavePartitionStatsVersion(10, 100, "ch-1", 5000),
 		metastore.SaveSegmentChangeGroup(group), metastore.SaveDataView(view)))
+	require.Len(t, chunks, 2)
+	assert.Len(t, chunks[0], 3)
+	assert.Contains(t, chunks[0], statsKey)
+	assert.Contains(t, chunks[0], "datacoord-meta/current-partition-stats-version/10/100/ch-1")
+	assert.Contains(t, chunks[0], recordKeyOf(t, metastore.SegmentGroupType, []string{"10", "5000"}))
+	assert.Equal(t, []string{"coord/dv/10/versions/1/1"}, lo.Keys(chunks[1]))
+}
+
+// TestCatalog_Update_SegmentBinlogsEntry checks that a binlogs entry writes
+// the binlog KVs of its increments and removes their dropped fields, but no
+// segment record; a V3 segment writes none.
+func TestCatalog_Update_SegmentBinlogsEntry(t *testing.T) {
+	binlog := &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 7, EntriesNum: 10}}}
+	v2 := &datapb.SegmentInfo{ID: 1, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{binlog}}
+	v3 := &datapb.SegmentInfo{ID: 4, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{binlog}, ManifestPath: "manifest"}
+	metakv := mocks.NewMetaKv(t)
+	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
+			assert.Equal(t, []string{buildFieldBinlogPath(2, 3, 1, 100)}, lo.Keys(saves))
+			assert.Equal(t, []string{buildFieldBinlogPath(2, 3, 1, 101)}, removals)
+			return nil
+		}).Once()
+	c := NewCatalog(metakv, "", "")
+	assert.NoError(t, c.Update(context.TODO(), metastore.UpdateAction{
+		Type: metastore.ActionUpdate,
+		Entry: metastore.SegmentBinlogsEntry{Binlogs: []metastore.BinlogsIncrement{
+			{Segment: v2, DroppedBinlogFieldIDs: []int64{101}},
+			{Segment: v3},
+		}},
+	}))
 }
 
 // recordKeyOf is the key of the record of t at coord.

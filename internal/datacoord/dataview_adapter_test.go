@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -99,7 +100,7 @@ func dataViewCreationResult(version int32) message.BroadcastResultCreateCollecti
 	}
 }
 
-func recoverCreationTestDataViews(t *testing.T, catalog dataview.Catalog) dataview.Manager {
+func recoverCreationTestDataViews(t *testing.T, catalog metastore.GenericCatalog) dataview.Manager {
 	t.Helper()
 	manager, err := dataview.RecoverManager(t.Context(), catalog, func(context.Context, int64) (bool, error) {
 		return true, nil
