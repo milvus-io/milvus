@@ -1930,6 +1930,16 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  // Durable materialization boundary captured before selecting L0 inputs.
+  uint64 l0_materialized_time_tick = 32;
+  repeated int64 l0_target_segments = 33;
+  // An empty captured target set is different from one not yet selected.
+  bool l0_targets_frozen = 34;
+  // Persist before publishing targets; recovery reuses these exact file references.
+  CompactionPlanResult l0_result = 35;
+  // Catalog-owned chunk references for large saved L0 results.
+  int32 l0_result_chunk_count = 36;
+  bytes l0_result_checksum = 37;
 }
 
 message PartitionStatsInfo {

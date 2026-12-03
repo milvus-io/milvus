@@ -36,6 +36,17 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	if err != nil {
 		return nil, err
 	}
+	if ctask.IsL0Compaction(t.GetType()) && t.GetL0Result() != nil {
+		// Output publication may already have retired some inputs. The saved
+		// result, rather than a new worker plan, owns the remaining publication.
+		restored := proto.Clone(t).(*datapb.CompactionTask)
+		if restored.GetState() == datapb.CompactionTaskState_executing {
+			restored.State = datapb.CompactionTaskState_pipelining
+		}
+		task.SetTask(restored)
+		c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
+		return task, nil
+	}
 	group, err := c.meta.GetCompactionChangeGroup(t)
 	if err != nil {
 		return nil, err
@@ -102,7 +113,7 @@ func (c *Inspector) LoadMeta() error {
 				failedTasks = append(failedTasks, task)
 				continue
 			}
-			if t.NeedReAssignNodeID() {
+			if t.NeedReAssignNodeID() && !task.GetL0TargetsFrozen() {
 				if err = c.submitTask(t); err != nil {
 					mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, defer cleanup",
 						mlog.Int64("planID", task.GetPlanID()),

@@ -55,7 +55,8 @@ NewPackedReaderWithProperties(char** paths,
  * @brief Open a packed reader to read needed columns in the specified path.
  *
  * @param path The root path of the packed files to read.
- * @param schema The original schema of data.
+ * @param schema Input schema, or a zero-initialized output for single-file
+ *        schema discovery (all constructors). The caller releases the output.
  * @param buffer_size The max buffer size of the packed reader.
  * @param eager_prebuffer When true, all byte ranges of a read are fetched
  *        concurrently instead of one at a time. How far adjacent ranges are
