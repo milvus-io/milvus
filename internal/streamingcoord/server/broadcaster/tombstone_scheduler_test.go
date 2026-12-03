@@ -18,6 +18,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -51,7 +53,7 @@ func saveGCCheckpoint(t *testing.T, catalog metastore.StreamingNodeCataLog, chan
 	writer, err := catalog.ClaimRecoveryWriter(t.Context(), channel, term)
 	require.NoError(t, err)
 	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), channel, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: tick, Term: term},
+		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: tick, Term: term, RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2},
 	}))
 }
 
@@ -370,10 +372,28 @@ func TestTombstoneGCReplayAndRecovery(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(1), callbacks.Load())
 	s := gcTestScheduler(bm, 10)
-	// Consumption completed, but checkpoint publication is still behind.
-	for _, channel := range []string{"p0", "p1"} {
-		saveGCCheckpoint(t, node, channel, 50, 1)
+	// Both published ticks pass the ACKs, but migration will replay p0 from tick 50.
+	saveGCCheckpoint(t, node, "p1", 1000, 1)
+	writer, err := node.ClaimRecoveryWriter(t.Context(), "p0", 1)
+	require.NoError(t, err)
+	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), "p0", &metastore.WALRecoverySnapshot{
+		ConsumeCheckpoint: &streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicStreamingInitialized, TimeTick: 900, Term: 1},
+	}))
+	migration := &metastore.WALRecoverySnapshot{
+		LegacyReplayAnchor: &streamingpb.WALCheckpoint{TimeTick: 50},
+		ConsumeCheckpoint:  &streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, Term: 1},
 	}
+	// The anchor write lands first. Interrupt the final checkpoint + anchor deletion.
+	failCommit := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).
+		When(func(_ context.Context, _ map[string]string, removes []string, _ ...predicates.Predicate) bool {
+			return len(removes) > 0
+		}).Return(context.DeadlineExceeded).Build()
+	err = writer.SaveRecoverySnapshot(t.Context(), "p0", migration)
+	failCommit.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	anchor, err := node.GetLegacyReplayAnchor(t.Context(), "p0")
+	require.NoError(t, err)
+	require.EqualValues(t, 50, anchor.GetTimeTick())
 	s.triggerGCTombstone()
 	require.Len(t, s.tombstones, 1)
 	original, _ := bm.getBroadcastTaskByID(10)
@@ -390,10 +410,11 @@ func TestTombstoneGCReplayAndRecovery(t *testing.T) {
 	bc, err = RecoverBroadcaster(t.Context())
 	require.NoError(t, err)
 	bm = bc.(*broadcastTaskManager)
-	// Handoff claims a new term at the unchanged published logical position.
-	for _, channel := range []string{"p0", "p1"} {
-		saveGCCheckpoint(t, node, channel, 50, 2)
-	}
+	// The successor completes migration before replaying from the inclusive anchor.
+	writer, err = node.ClaimRecoveryWriter(t.Context(), "p0", 2)
+	require.NoError(t, err)
+	migration.ConsumeCheckpoint.Term = 2
+	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), "p0", migration))
 	for _, ack := range acks {
 		require.NoError(t, bm.Ack(t.Context(), ack))
 	}
@@ -453,7 +474,7 @@ func TestTombstoneGCCollectsCheckpointsBeforeDeletion(t *testing.T) {
 		if failLastRead && len(reads) == 3 {
 			return nil, context.DeadlineExceeded
 		}
-		return &streamingpb.WALCheckpoint{TimeTick: 1000}, nil
+		return &streamingpb.WALCheckpoint{TimeTick: 1000, RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2}, nil
 	}).Build()
 	defer patch.UnPatch()
 	s.triggerGCTombstone()
