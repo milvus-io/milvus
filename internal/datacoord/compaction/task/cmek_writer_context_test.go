@@ -58,7 +58,7 @@ func TestCompactionRejectsUnavailableWriterContext(t *testing.T) {
 		t.Run(kind.String(), func(t *testing.T) {
 			cipher.key = nil
 			mt := NewDefaultMockCompactionMeta(t)
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			compactionTaskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 			mt.EXPECT().GetHealthySegment(mock.Anything, int64(31)).Return(&meta.SegmentInfo{
 				SegmentInfo: &datapb.SegmentInfo{ID: 31, CollectionID: 23, Level: datapb.SegmentLevel_L0},

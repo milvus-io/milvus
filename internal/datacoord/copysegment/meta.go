@@ -264,13 +264,13 @@ func (t *copySegmentTasks) getByCollectionID(collectionID int64) []CopySegmentTa
 type Meta struct {
 	mu           lock.RWMutex // Protects jobs and tasks maps
 	ctx          context.Context
-	Jobs         map[int64]CopySegmentJob   // Job ID -> Job mapping (in-memory cache)
-	Tasks        *copySegmentTasks          // Task collection (in-memory cache)
-	Catalog      metastore.DataCoordCatalog // Persistent storage backend (etcd)
-	meta         *meta.Meta                 // Segment metadata for task execution
-	indexMeta    *index.IndexMeta           // Index metadata for task execution
-	SnapshotMeta SnapshotSource             // Snapshot metadata for reading source data
-	alloc        allocator.Allocator        // For allocating new build IDs in copy segment tasks
+	Jobs         map[int64]CopySegmentJob // Job ID -> Job mapping (in-memory cache)
+	Tasks        *copySegmentTasks        // Task collection (in-memory cache)
+	Catalog      metastore.GenericCatalog // Persistent storage backend (etcd)
+	meta         *meta.Meta               // Segment metadata for task execution
+	indexMeta    *index.IndexMeta         // Index metadata for task execution
+	SnapshotMeta SnapshotSource           // Snapshot metadata for reading source data
+	alloc        allocator.Allocator      // For allocating new build IDs in copy segment tasks
 }
 
 // ===========================================================================================
@@ -301,7 +301,7 @@ type Meta struct {
 // - Restoring state on startup enables crash recovery
 // - In-memory cache provides fast lookups without etcd round trips
 // - Metadata references enable tasks to access segment/snapshot data
-func NewCopySegmentMeta(ctx context.Context, catalog metastore.DataCoordCatalog, mt *meta.Meta, indexMeta *index.IndexMeta, snapshotMeta SnapshotSource, alloc allocator.Allocator) (CopySegmentMeta, error) {
+func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, mt *meta.Meta, indexMeta *index.IndexMeta, snapshotMeta SnapshotSource, alloc allocator.Allocator) (CopySegmentMeta, error) {
 	// Load jobs and tasks from persistent storage
 	restoredJobs, err := metastore.ListValues[*datapb.CopySegmentJob](ctx, catalog, metastore.CopySegmentJobType, nil)
 	if err != nil {

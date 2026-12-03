@@ -51,7 +51,7 @@ func TestInitMetaRecoversIndexInventoryWithoutManifestReads(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, mode != "writes-off")
 			kv := tikv.NewTiKV(globalTestTikv, "manifest-index-restart-"+uuid.NewString())
 			t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
-			catalog := datacoord.NewCatalog(kv, "", "")
+			catalog := datacoord.NewCatalog(kv, "")
 			m, _ := index.BootMetaForRestart(t, catalog, 100)
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))
 			for _, id := range []int64{5001, 5002} {
@@ -78,7 +78,7 @@ func TestInitMetaRecoversIndexInventoryWithoutManifestReads(t *testing.T) {
 			}).Build()
 			defer listViews.UnPatch()
 			// The catalog initMeta would build, with collection 100 in the view.
-			svrCatalog := datacoord.NewCatalog(kv, cm.RootPath(), "")
+			svrCatalog := datacoord.NewCatalog(kv, "")
 			server := &Server{
 				ctx: ctx, kv: kv, broker: b, catalog: svrCatalog,
 				metaStore: meta.NewMetaStoreWithCollections(svrCatalog, 100),

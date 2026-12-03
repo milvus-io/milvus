@@ -86,7 +86,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			cli := storage.NewLocalChunkManager(objectstorage.RootPath(objectRoot))
 			rootPatch := mockey.Mock(binlog.GetRootPath).Return(objectRoot).Build()
 			defer rootPatch.UnPatch()
-			catalog := kvdatacoord.NewCatalog(kv, objectRoot, root)
+			catalog := kvdatacoord.NewCatalog(kv, root)
 			store := metacache.NewMetaStore(catalog)
 			m := &meta.Meta{Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store), MetaStore: store, ChannelSync: meta.NewChannelSync()}
 			gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: cli, StreamingNodeCatalog: kvstreamingnode.NewCataLog(kv)})
@@ -121,7 +121,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 				if tc.removed {
 					marker = metastore.ChannelFlagRemoved
 				}
-				require.NoError(t, kv.Save(ctx, path.Join(kvdatacoord.ChannelRemovePrefix, channel), marker))
+				require.NoError(t, kv.Save(ctx, path.Join(metastore.ChannelFlagType.Root, channel), marker))
 				// A stale or even dropped historical checkpoint must have no influence.
 				store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channel: {Timestamp: ^uint64(0)}})
 				id := int64(i + 1)

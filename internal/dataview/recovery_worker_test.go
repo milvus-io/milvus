@@ -34,7 +34,7 @@ func TestRecoveryStartsWorkerOnlyAfterSuccess(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			catalog := datacoord.NewCatalog(nil, "", "")
+			catalog := datacoord.NewCatalog(nil, "")
 			list := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{
 				{CollectionId: 1, DataVersion: version(1, 0)},
 			}, nil).Build()

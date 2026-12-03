@@ -61,7 +61,7 @@ type statsInspectorSuite struct {
 	mt        *meta.Meta
 	stm       *StatsTaskMeta
 	alloc     *allocator.MockAllocator
-	catalog   *mocks.DataCoordCatalog
+	catalog   *mocks.GenericCatalog
 	cluster   session.Cluster
 	scheduler task.GlobalScheduler
 	inspector *Inspector
@@ -88,7 +88,7 @@ func (s *statsInspectorSuite) SetupTest() {
 		return idCounter, nil
 	}).Maybe()
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
+	s.catalog = mocks.NewGenericCatalog(s.T())
 	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Maybe()
 	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(nil).Maybe()
 	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*indexpb.StatsTask{}), nil).Maybe()

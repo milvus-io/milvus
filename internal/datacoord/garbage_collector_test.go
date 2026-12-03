@@ -131,7 +131,7 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T)
 
 	dropSegmentCalled := false
 	var droppedSegment *datapb.SegmentInfo
-	mock8 := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mock8 := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		dropSegmentCalled = true
 		droppedSegment = segment
 		return nil
@@ -499,7 +499,7 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
 	defer mockListIndexes.UnPatch()
 
 	dropSegmentCalled := false
-	mockDropSegment := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mockDropSegment := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		dropSegmentCalled = true
 		return nil
 	}).Build()
@@ -1454,7 +1454,7 @@ func TestGarbageCollector_recycleDroppedSegments_V3(t *testing.T) {
 	defer mockIsSegBlocked.UnPatch()
 	mockListLoaded := mockey.Mock((*ServerHandler).ListLoadedSegments).Return([]int64{}, nil).Build()
 	defer mockListLoaded.UnPatch()
-	mockDropSegment := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mockDropSegment := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		droppedSegmentIDs = append(droppedSegmentIDs, segment.ID)
 		return nil
 	}).Build()

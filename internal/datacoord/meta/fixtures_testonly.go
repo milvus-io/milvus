@@ -375,7 +375,7 @@ func NoDomainMetas(context.Context, []int64) (SegmentIndexCatalog, CompactionPro
 }
 
 // newMetaWithLoader builds a meta over catalog and cm and loads the domain metas with the loader that newLoader returns for them.
-func newMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, cm storage.ChunkManager, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
+func newMetaWithLoader(t *testing.T, catalog metastore.GenericCatalog, cm storage.ChunkManager, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
 	m, err := NewMeta(context.TODO(), catalog, cm, metacache.NewMetaStore(catalog), broker.NewMockBroker(t), newLoader(catalog, cm))
 	if m != nil {
 		t.Cleanup(m.CloseManifestCommitExecutor)
@@ -384,12 +384,12 @@ func newMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, cm stor
 }
 
 // newMemoryMetaWithLoader builds a meta over an in-memory catalog and loads the domain metas with the loader that newLoader returns for that catalog.
-func NewMemoryMetaWithLoader(t *testing.T, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
-	return newMetaWithLoader(t, datacoord.NewCatalog(NewMetaMemoryKV(), "", ""), nil, newLoader)
+func NewMemoryMetaWithLoader(t *testing.T, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
+	return newMetaWithLoader(t, datacoord.NewCatalog(NewMetaMemoryKV(), ""), nil, newLoader)
 }
 
 // withoutDomainMetas returns noDomainMetas for any catalog and chunk manager.
-func withoutDomainMetas(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader {
+func withoutDomainMetas(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader {
 	return NoDomainMetas
 }
 
@@ -400,7 +400,7 @@ func NewMemoryMeta(t *testing.T) (*Meta, error) {
 
 // bootMetaWithLoader runs the real newMeta against a caller-owned catalog that holds collectionID,
 // so two calls with the same catalog model a DataCoord restart. newLoader returns the loader of the domain metas.
-func BootMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) *Meta {
+func BootMetaWithLoader(t *testing.T, catalog metastore.GenericCatalog, collectionID int64, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) *Meta {
 	t.Helper()
 	cm := MetadataOnlyCopyManager{storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))}
 	m, err := NewMeta(context.TODO(), catalog, cm, NewMetaStoreWithCollections(catalog, collectionID), broker.NewMockBroker(t), newLoader(catalog, cm))
@@ -657,7 +657,7 @@ func setLocalManifestLegacyPrefix(t *testing.T, prefix string) {
 	t.Cleanup(func() { require.NoError(t, params.Save(key, original)) })
 }
 
-func NewLocalManifestTestMeta(t *testing.T, catalog *catalogmocks.DataCoordCatalog, cm storage.ChunkManager) *Meta {
+func NewLocalManifestTestMeta(t *testing.T, catalog *catalogmocks.GenericCatalog, cm storage.ChunkManager) *Meta {
 	t.Helper()
 	executor := NewManifestCommitExecutor(1)
 	t.Cleanup(executor.Close)
@@ -677,11 +677,10 @@ func LoadAndNormalize(ctx context.Context, mt *Meta, collectionIDs []int64) erro
 	return mt.MetaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
 }
 
-func AssertLocalManifestCatalogReadOnly(t *testing.T, catalog *catalogmocks.DataCoordCatalog) {
+func AssertLocalManifestCatalogReadOnly(t *testing.T, catalog *catalogmocks.GenericCatalog) {
 	t.Helper()
-	catalog.AssertNotCalled(t, "AlterSegments", mock.Anything, mock.Anything)
 	for _, call := range catalog.Calls {
-		assert.Contains(t, []string{"ListSegments", "List", "Get"}, call.Method,
+		assert.Contains(t, []string{"List", "Get"}, call.Method,
 			"loading local manifests must not call a catalog mutation")
 	}
 }
@@ -1750,12 +1749,12 @@ func (*MockMixCoord) GetQueryViewSegmentLoadInfo(ctx context.Context, req *query
 }
 
 type BlockingManifestCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	Entered chan<- struct{}
 	Release <-chan struct{}
 }
 
-func (c *BlockingManifestCatalog) Update(context.Context, ...metastore.UpdateAction) error {
+func (c *BlockingManifestCatalog) UpdateAtomic(context.Context, ...metastore.UpdateAction) error {
 	c.Entered <- struct{}{}
 	<-c.Release
 	return nil
@@ -1910,7 +1909,7 @@ func NewMetaWithCollections(colls ...*CollectionInfo) *Meta {
 
 // NewMetaStoreWithCollections returns a MetaStore over catalog whose
 // collection view holds ids, as NewMeta would find it after RootCoord loads.
-func NewMetaStoreWithCollections(catalog metastore.DataCoordCatalog, ids ...int64) metacache.MetaStore {
+func NewMetaStoreWithCollections(catalog metastore.GenericCatalog, ids ...int64) metacache.MetaStore {
 	store := metacache.NewMetaStore(catalog)
 	for _, id := range ids {
 		store.PutCollection(&CollectionInfo{ID: id})

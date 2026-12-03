@@ -46,7 +46,7 @@ const (
 // newTaskMeta is a compaction task meta whose catalog accepts every save, for
 // tests that drive CreateTaskOnWorker.
 func newTaskMeta(t *testing.T) *CompactionTaskMeta {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	return NewCompactionTaskMetaOverCatalog(catalog)
 }

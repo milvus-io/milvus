@@ -42,8 +42,8 @@ type compactionTargetCatalogUpdate struct {
 func NewCompactionTargetTestCatalog(
 	t *testing.T,
 	records ...*datapb.CompactionTarget,
-) (*metastoremocks.DataCoordCatalog, map[int64]*datapb.CompactionTarget, *[]compactionTargetCatalogUpdate, *[]int64) {
-	catalog := metastoremocks.NewDataCoordCatalog(t)
+) (*metastoremocks.GenericCatalog, map[int64]*datapb.CompactionTarget, *[]compactionTargetCatalogUpdate, *[]int64) {
+	catalog := metastoremocks.NewGenericCatalog(t)
 	stored := make(map[int64]*datapb.CompactionTarget)
 	for _, record := range records {
 		stored[record.GetTargetID()] = proto.Clone(record).(*datapb.CompactionTarget)

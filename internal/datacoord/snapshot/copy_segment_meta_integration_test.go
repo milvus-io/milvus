@@ -42,7 +42,7 @@ import (
 // TestUpdateJobStateAndReleaseRef_UnpinsOnTerminal verifies that transitioning a
 // job to Completed with PinId>0 unpins the source snapshot exactly once.
 func TestUpdateJobStateAndReleaseRef_UnpinsOnTerminal(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Maybe()
 
@@ -94,7 +94,7 @@ func TestUpdateJobStateAndReleaseRef_UnpinsOnTerminal(t *testing.T) {
 // TestUpdateJobStateAndReleaseRef_SkipsUnpinForLegacyJob verifies jobs persisted
 // before the pin refactor (PinId=0) skip Unpin and do not panic on nil snapshotMeta.
 func TestUpdateJobStateAndReleaseRef_SkipsUnpinForLegacyJob(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Maybe()
 
@@ -137,7 +137,7 @@ func TestUpdateJobStateAndReleaseRef_SkipsUnpinForLegacyJob(t *testing.T) {
 // returns an error the state transition is still persisted, and the caller receives nil.
 // The checker retries the unpin. If catalog writes keep failing, the pin TTL bounds its lifetime.
 func TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Maybe()
 
@@ -185,7 +185,7 @@ func savesSnapshot(_ context.Context, actions ...metastore.UpdateAction) bool {
 }
 
 type snapshotPinTestCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 }
 
 // TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin verifies that if
@@ -233,12 +233,12 @@ func TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin(t *testing.T) {
 
 func newRestoreTestCatalog(t *testing.T, snap *datapb.SnapshotInfo) *kvdatacoord.Catalog {
 	t.Helper()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	require.NoError(t, catalog.Update(context.Background(), metastore.SaveSnapshot(snap)))
 	return catalog
 }
 
-func reloadRestoreTestMetas(t *testing.T, catalog metastore.DataCoordCatalog) (*SnapshotMeta, copysegment.CopySegmentMeta) {
+func reloadRestoreTestMetas(t *testing.T, catalog metastore.GenericCatalog) (*SnapshotMeta, copysegment.CopySegmentMeta) {
 	t.Helper()
 	ctx := context.Background()
 	snapshots, err := NewSnapshotMeta(ctx, catalog, nil)
@@ -301,7 +301,7 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 				Name:         "snap_barrier",
 				State:        datapb.SnapshotState_SnapshotStateCommitted,
 			}
-			catalog := &snapshotPinTestCatalog{DataCoordCatalog: newRestoreTestCatalog(t, snap)}
+			catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, snap)}
 			snapMeta, copyMeta := reloadRestoreTestMetas(t, catalog)
 			var otherPinID int64
 			if tc.otherPin {
@@ -353,7 +353,7 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 							close(unpinStarted)
 							<-release
 						}
-						return c.DataCoordCatalog.Update(ctx, actions...)
+						return c.GenericCatalog.Update(ctx, actions...)
 					}).Build()
 				defer blockUnpin.UnPatch()
 

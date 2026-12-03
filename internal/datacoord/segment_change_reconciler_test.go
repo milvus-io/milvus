@@ -203,7 +203,7 @@ func TestSegmentChangeRecovery_PublishIgnoresStartupSnapshotBlock(t *testing.T) 
 	member.IsInvisible = false
 	parent := m.GetSegment(ctx, 2001).Clone()
 	parent.State = commonpb.SegmentState_Dropped
-	require.NoError(t, m.Catalog.Update(ctx, metastore.AlterSegment(member.SegmentInfo), metastore.AlterSegment(parent.SegmentInfo)))
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(member.SegmentInfo), metastore.UpdateSegment(parent.SegmentInfo)))
 	recovered := reloadSegmentChangeMeta(t, m)
 	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
 	protection.SetSnapshotPending(10)
@@ -267,11 +267,11 @@ func TestSegmentChangeRecovery_ChunkedPublish(t *testing.T) {
 				seg := m.GetSegment(ctx, id).Clone()
 				seg.IsInvisible = false
 				seg.CommitTimestamp = 500
-				actions = append(actions, metastore.AlterSegment(seg.SegmentInfo))
+				actions = append(actions, metastore.UpdateSegment(seg.SegmentInfo))
 			}
 			parent := m.GetSegment(ctx, 2001).Clone()
 			parent.State = commonpb.SegmentState_Dropped
-			actions = append(actions, metastore.AlterSegment(parent.SegmentInfo))
+			actions = append(actions, metastore.UpdateSegment(parent.SegmentInfo))
 			dataView := metastore.SaveDataView(&viewpb.DataViewOfCollection{
 				CollectionId: 10, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1},
 				Shards: []*viewpb.DataViewOfShard{{Vchannel: "ch-1", Partitions: []*viewpb.DataViewOfPartition{{
@@ -401,7 +401,7 @@ func TestSegmentChangeVisibilityAndCompactionOwnership(t *testing.T) {
 }
 
 type segmentChangeReclaimCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	cancel context.CancelFunc
 	writes int
 }
@@ -412,7 +412,7 @@ func (c *segmentChangeReclaimCatalog) Update(ctx context.Context, actions ...met
 		c.cancel()
 		return ctx.Err()
 	}
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func TestSegmentChangeReclamation_RetryAndParentSafety(t *testing.T) {
@@ -430,7 +430,7 @@ func TestSegmentChangeReclamation_RetryAndParentSafety(t *testing.T) {
 	require.ErrorIs(t, m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.DeleteSegmentChangeGroup(10, 1)}), merr.ErrDataIntegrity)
 
 	failedCtx, cancel := context.WithCancel(ctx)
-	catalog := &segmentChangeReclaimCatalog{DataCoordCatalog: m.Catalog, cancel: cancel}
+	catalog := &segmentChangeReclaimCatalog{GenericCatalog: m.Catalog, cancel: cancel}
 	m.Catalog = catalog
 	require.ErrorIs(t, m.ReclaimSegmentChangeGroup(failedCtx, g), context.Canceled)
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1001).GetState())
@@ -476,7 +476,7 @@ func TestSegmentChangeRecovery_RejectsUnsafePartialPublish(t *testing.T) {
 				g.Source = model.SegmentChangeSourceMixCompaction
 				partial.CommitTimestamp = 0
 			}
-			require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{partial.SegmentInfo}))
+			require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{partial.SegmentInfo}))
 			require.NoError(t, m.Catalog.Update(ctx, metastore.SaveSegmentChangeGroup(g)))
 			recovered := reloadSegmentChangeMeta(t, m)
 			var alloc allocator.Allocator
@@ -499,7 +499,7 @@ func TestSegmentChangeRecovery_VisibleMemberNeverReclaimed(t *testing.T) {
 	g := seedPublishMeta(t, m, model.SegmentChangeSourceMixCompaction)
 	partial := m.GetSegment(ctx, 1001).Clone()
 	partial.IsInvisible = false
-	require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{partial.SegmentInfo}))
+	require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{partial.SegmentInfo}))
 	m.Segments.SetSegment(1001, partial)
 	g.State = model.SegmentChangeStateAborted
 	require.ErrorIs(t, m.UpdateSegmentChangeGroup(ctx, g), merr.ErrDataIntegrity)

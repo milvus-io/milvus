@@ -58,7 +58,7 @@ func TestPreImportTask_TaskTime(t *testing.T) {
 
 func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 	t.Run("CreatePreImportTask rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -100,7 +100,7 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("UpdateTask failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -138,7 +138,7 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().CreatePreImport(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-		catalog = mocks.NewDataCoordCatalog(t)
+		catalog = mocks.NewGenericCatalog(t)
 		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(errors.New("mock err"))
 		task.ImportMeta.(*Meta).Catalog = catalog
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
@@ -146,7 +146,7 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -198,7 +198,7 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 
 func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 	t.Run("QueryPreImport rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -232,7 +232,7 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("preimport failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -279,7 +279,7 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -317,7 +317,7 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 
 func TestPreImportTask_DropTaskOnWorker(t *testing.T) {
 	t.Run("DropImport rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -352,7 +352,7 @@ func TestPreImportTask_DropTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
+		catalog := mocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)

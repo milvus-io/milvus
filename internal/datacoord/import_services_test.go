@@ -724,7 +724,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 	paramtable.Init()
 	type ackAllocator struct{ allocator.Allocator }
 	type ackHandler struct{ meta.Handler }
-	type ackCatalog struct{ metastore.DataCoordCatalog }
+	type ackCatalog struct{ metastore.GenericCatalog }
 
 	for _, tc := range []struct {
 		name    string

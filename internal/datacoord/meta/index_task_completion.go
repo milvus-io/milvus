@@ -123,7 +123,8 @@ func (m *Meta) publishIndexWithoutArtifact(ctx context.Context, record *model.Se
 		}
 		updated := segment.Clone()
 		ApplyIndexSummary(updated.SegmentInfo, staged.Summary, fieldID, true)
-		if err := m.Catalog.Update(ctx, metastore.UpdateSegment(updated.SegmentInfo), *staged.Action); err != nil {
+		// The summary and the index record land in one txn.
+		if err := m.Catalog.UpdateAtomic(ctx, metastore.UpdateSegment(updated.SegmentInfo), *staged.Action); err != nil {
 			return merr.Wrap(err, "publish empty index completion")
 		}
 		m.Segments.SetSegment(segmentID, updated)

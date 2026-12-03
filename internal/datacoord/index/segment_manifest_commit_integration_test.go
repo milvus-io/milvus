@@ -159,7 +159,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 			}},
 		},
 	}
-	failCatalog := mockey.Mock((*datacoord.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failCatalog := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer failCatalog.UnPatch()
 	require.ErrorIs(t, mt.CommitSegmentManifest(ctx, request), merr.ErrServiceUnavailable)
 	require.Equal(t, oldManifest, mt.GetSegment(ctx, segmentID).GetManifestPath())
@@ -171,7 +171,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 	require.NoError(t, err)
 	require.Len(t, pendingRows, 1)
 	require.Equal(t, commonpb.IndexState_InProgress, pendingRows[0].IndexState)
-	failedSegments, err := mt.Catalog.ListSegments(ctx, collectionID)
+	failedSegments, err := metastore.ListSegments(ctx, mt.Catalog, collectionID, "")
 	require.NoError(t, err)
 	require.Len(t, failedSegments, 1)
 	require.Equal(t, oldManifest, failedSegments[0].GetManifestPath())
@@ -181,7 +181,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 
 	require.Equal(t, newManifest, mt.GetSegment(context.Background(), segmentID).GetManifestPath())
 	require.True(t, mt.GetSegment(context.Background(), segmentID).GetManifestHasIndex())
-	persistedSegments, err := mt.Catalog.ListSegments(context.Background(), collectionID)
+	persistedSegments, err := metastore.ListSegments(context.Background(), mt.Catalog, collectionID, "")
 	require.NoError(t, err)
 	require.Len(t, persistedSegments, 1)
 	require.True(t, persistedSegments[0].GetManifestHasIndex())
@@ -552,7 +552,7 @@ func TestCommitSegmentManifestRetiresIndexEtcdRowWhenGated(t *testing.T) {
 
 	var actionCount int
 	var indexDeletes int
-	update := mockey.Mock((*datacoord.Catalog).Update).To(
+	update := mockey.Mock((*datacoord.Catalog).UpdateAtomic).To(
 		func(_ *datacoord.Catalog, _ context.Context, actions ...metastore.UpdateAction) error {
 			actionCount = len(actions)
 			for _, action := range actions {
@@ -621,7 +621,7 @@ func TestCommitSegmentManifestDoesNotWaitForIndexDDL(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 
@@ -689,7 +689,7 @@ func TestCommitSegmentManifestPublishesIndexSizeOutsideSegmentLock(t *testing.T)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 	baseManifest := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -956,9 +956,9 @@ func TestCommitSegmentManifestReplaceBlocksIndexCreationUntilPublished(t *testin
 	enteredCatalog := make(chan struct{})
 	releaseCatalog := make(chan struct{})
 	mt.Catalog = &meta.BlockingManifestCatalog{
-		DataCoordCatalog: mt.Catalog,
-		Entered:          enteredCatalog,
-		Release:          releaseCatalog,
+		GenericCatalog: mt.Catalog,
+		Entered:        enteredCatalog,
+		Release:        releaseCatalog,
 	}
 
 	result := make(chan error, 1)

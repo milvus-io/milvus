@@ -89,7 +89,7 @@ func validateIndexStorePathVersionForFinish(buildID int64, requested, actual ind
 type IndexMeta struct {
 	summarySource metacache.MetaView
 	ctx           context.Context
-	Catalog       metastore.DataCoordCatalog
+	Catalog       metastore.GenericCatalog
 
 	// fieldIndexLock protects collection index definitions and serializes the
 	// resident publication of segment index records observed together by
@@ -194,7 +194,7 @@ func (m *segmentBuildInfo) GetTaskStats() []*metricsinfo.IndexTaskStats {
 }
 
 // NewMeta creates meta from provided `kv.TxnKV`
-func NewIndexMeta(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) (*IndexMeta, error) {
+func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
 	mt := &IndexMeta{
 		ctx:                         ctx,
 		Catalog:                     catalog,

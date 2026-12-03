@@ -52,7 +52,7 @@ func NewDefaultMockCompactionMeta(t *testing.T) *MockCompactionMeta {
 const Int64Field = "int64Field"
 
 // newCompactionTaskMetaOverCatalog returns an empty compactionTaskMeta over catalog without reloading from it.
-func NewCompactionTaskMetaOverCatalog(catalog metastore.DataCoordCatalog) *CompactionTaskMeta {
+func NewCompactionTaskMetaOverCatalog(catalog metastore.GenericCatalog) *CompactionTaskMeta {
 	return &CompactionTaskMeta{
 		ctx:             context.Background(),
 		catalog:         catalog,
@@ -62,7 +62,7 @@ func NewCompactionTaskMetaOverCatalog(catalog metastore.DataCoordCatalog) *Compa
 }
 
 func NewTestCompactionTaskMeta(t *testing.T) *CompactionTaskMeta {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	meta, _ := NewCompactionTaskMeta(context.TODO(), catalog)

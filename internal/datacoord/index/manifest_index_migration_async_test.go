@@ -40,7 +40,7 @@ func TestManifestIndexMigrationAsyncProgress(t *testing.T) {
 		meta.WithSegmentIndexManifestWrites(t, false)
 
 		meta.NewFakeManifestStore(t)
-		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 		m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 		backfill := NewMigrationBackfillInspector(ctx, m)
 		for offset := int64(0); offset < 3; offset++ {
@@ -110,7 +110,7 @@ func TestManifestIndexMigrationPreservesCommitOutcome(t *testing.T) {
 		t.Run(map[packed.ManifestCommitOutcome]string{packed.ManifestNotCommitted: "not committed", packed.ManifestCommitUnknown: "unknown"}[outcome], func(t *testing.T) {
 			ctx := context.Background()
 			store := meta.NewFakeManifestStore(t)
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			before := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()

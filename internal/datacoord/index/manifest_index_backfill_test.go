@@ -45,7 +45,7 @@ func TestManifestIndexBackfillPersistsSummariesAcrossRestart(t *testing.T) {
 	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	store := meta.NewFakeManifestStore(t)
 	kv := &FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
-	catalog := metastorekv.NewCatalog(kv, "", "")
+	catalog := metastorekv.NewCatalog(kv, "")
 	mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	im := mt.IndexCatalog.(*IndexMeta)
 	SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)
@@ -129,7 +129,7 @@ func TestManifestIndexBackfillBatchesWholeSegment(t *testing.T) {
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.Background()
 			kv := &FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
-			catalog := metastorekv.NewCatalog(kv, "", "")
+			catalog := metastorekv.NewCatalog(kv, "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			records := SeedLegacyBackfillIndexes(t, m, 5)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID+1, meta.RestartBuildID-1)
@@ -181,7 +181,7 @@ func TestManifestIndexBackfillMovesCatalogRowAtomically(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 
@@ -266,7 +266,7 @@ func TestManifestIndexBackfillRequiresBothSwitches(t *testing.T) {
 			SetMigrationTestParam(t, &Params.CommonCfg.UseLoonFFI, tc.loonFFI)
 			store := meta.NewFakeManifestStore(t)
 			ctx := t.Context()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -296,7 +296,7 @@ func TestManifestIndexBackfillRequiresBothSwitches(t *testing.T) {
 func TestManifestIndexBackfillBatchRotatesPastFailures(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	ctx := context.TODO()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	for offset := int64(0); offset < 3; offset++ {
 		SeedLegacyBackfillRecord(t, m, meta.RestartSegID+offset, meta.RestartBuildID+offset)
 	}
@@ -339,7 +339,7 @@ func TestManifestIndexBackfillScansOnlyHealthyNonL0StorageV3(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.TODO()
-			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			segment := m.GetSegment(ctx, meta.RestartSegID).Clone()
 			test.mutate(segment)
@@ -379,7 +379,7 @@ func TestManifestIndexBackfillSkipsTaskOnlyAndManifestOnlyRecords(t *testing.T) 
 
 func TestManifestIndexBackfillRetainsLegacyRowDomainRecord(t *testing.T) {
 	ctx := t.Context()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	record, ok := m.IndexCatalog.(*IndexMeta).GetIndexJob(meta.RestartBuildID)
@@ -410,7 +410,7 @@ func TestManifestIndexBackfillRetainsLegacyRowDomainRecord(t *testing.T) {
 func TestManifestIndexBackfillIgnoresCopiedManifestRecord(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedBackfillIndexDefinition(t, m)
 	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -440,7 +440,7 @@ func TestManifestIndexBackfillCatalogFailureKeepsRowAndPointer(t *testing.T) {
 	ctx := context.TODO()
 
 	kv := &FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
-	catalog := metastorekv.NewCatalog(kv, "", "")
+	catalog := metastorekv.NewCatalog(kv, "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	records := SeedLegacyBackfillIndexes(t, m, 3)
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -477,7 +477,7 @@ func TestBackfillMutationRequiresMatchingManifestEntry(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -504,7 +504,7 @@ func TestBackfillMutationRejectsMismatchedSegmentIdentity(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -530,7 +530,7 @@ func TestBackfillMutationRejectsUnsupportedShapes(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, false)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			segment := m.GetSegment(ctx, meta.RestartSegID)
@@ -574,7 +574,7 @@ func TestManifestIndexBackfillScanDoesNotDuplicateArtifactMetadata(t *testing.T)
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillBatchSize, "1")
 	keys := make([]string, 65536)
 	for idx := range keys {
@@ -607,7 +607,7 @@ func TestBulkImportCommitWakesIdleManifestIndexBackfill(t *testing.T) {
 			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillInterval, "1")
 			meta.NewFakeManifestStore(t)
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			im := mt.IndexCatalog.(*IndexMeta)
 			SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)

@@ -64,8 +64,8 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 		require.Equal(t, original, contents, name)
 	}
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{f.Segment}, nil).Twice()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{f.Segment}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 	mt := meta.NewLocalManifestTestMeta(t, catalog, f.Cm)
 	for range 2 {

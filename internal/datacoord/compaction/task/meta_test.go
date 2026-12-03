@@ -37,12 +37,12 @@ func TestCompactionTaskMetaSuite(t *testing.T) {
 
 type CompactionTaskMetaSuite struct {
 	suite.Suite
-	catalog *mocks.DataCoordCatalog
+	catalog *mocks.GenericCatalog
 	meta    *CompactionTaskMeta
 }
 
 func (suite *CompactionTaskMetaSuite) SetupTest() {
-	catalog := mocks.NewDataCoordCatalog(suite.T())
+	catalog := mocks.NewGenericCatalog(suite.T())
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	suite.catalog = catalog
@@ -166,7 +166,7 @@ func (suite *CompactionTaskMetaSuite) TestReloadFromKV_PreAllocatedSegmentIDsCom
 		State:     datapb.CompactionTaskState_executing,
 	}
 
-	catalog := mocks.NewDataCoordCatalog(suite.T())
+	catalog := mocks.NewGenericCatalog(suite.T())
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*datapb.CompactionTask{l0Task, clusteringTask}), nil).Once()
 
 	meta, err := NewCompactionTaskMeta(context.TODO(), catalog)
@@ -191,7 +191,7 @@ func (suite *CompactionTaskMetaSuite) TestReloadFromKV_BumpSchemaVersionTaskSurv
 		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 100, End: 101},
 	}
 
-	catalog := mocks.NewDataCoordCatalog(suite.T())
+	catalog := mocks.NewGenericCatalog(suite.T())
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*datapb.CompactionTask{bumpSchemaVersionTask}), nil).Once()
 
 	meta, err := NewCompactionTaskMeta(context.TODO(), catalog)

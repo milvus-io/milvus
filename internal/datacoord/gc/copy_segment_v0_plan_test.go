@@ -299,7 +299,7 @@ func (f *v0CopyPlanFixture) assertRejected(task *copysegment.Task, reason string
 	rows, err := metastore.ListSegmentIndexes(f.ctx, f.mt.Catalog, 100)
 	require.NoError(f.t, err)
 	require.Empty(f.t, rows)
-	segments, err := f.mt.Catalog.ListSegments(f.ctx, 100)
+	segments, err := metastore.ListSegments(f.ctx, f.mt.Catalog, 100, "")
 	require.NoError(f.t, err)
 	require.Len(f.t, segments, 2)
 	for _, segment := range segments {

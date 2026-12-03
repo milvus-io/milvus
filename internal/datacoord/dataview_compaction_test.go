@@ -43,7 +43,7 @@ func compactionAdmissionMeta(t *testing.T) *meta.Meta {
 	old := p.DataCoordCfg.EnableSortCompaction.GetValue()
 	require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, "true"))
 	t.Cleanup(func() { require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, old)) })
-	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := meta.NewEmptyTestMeta()
 	m.Catalog = catalog
 	m.Ctx = t.Context()

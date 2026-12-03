@@ -16,20 +16,12 @@
 
 package datacoord
 
+// The key prefixes that the index metadata mode check reads outside the
+// generic catalog.
 const (
-	MetaPrefix                         = "datacoord-meta"
-	SegmentPrefix                      = MetaPrefix + "/s"
-	SegmentBinlogPathPrefix            = MetaPrefix + "/binlog"
-	SegmentDeltalogPathPrefix          = MetaPrefix + "/deltalog"
-	SegmentStatslogPathPrefix          = MetaPrefix + "/statslog"
-	SegmentBM25logPathPrefix           = MetaPrefix + "/bm25log"
-	ChannelRemovePrefix                = MetaPrefix + "/channel-removal"
-	ChannelCheckpointPrefix            = MetaPrefix + "/channel-cp"
-	ImportJobPrefix                    = MetaPrefix + "/import-job"
-	CopySegmentJobPrefix               = MetaPrefix + "/copy-segment-job"
-	PartitionStatsInfoPrefix           = MetaPrefix + "/partition-stats"
-	PartitionStatsCurrentVersionPrefix = MetaPrefix + "/current-partition-stats-version"
-	StatsTaskPrefix                    = MetaPrefix + "/stats-task"
-	SnapshotPrefix                     = MetaPrefix + "/snapshot"
-	DataViewPrefix                     = "coord/dv"
+	MetaPrefix           = "datacoord-meta"
+	SegmentPrefix        = MetaPrefix + "/s"
+	ImportJobPrefix      = MetaPrefix + "/import-job"
+	CopySegmentJobPrefix = MetaPrefix + "/copy-segment-job"
+	SnapshotPrefix       = MetaPrefix + "/snapshot"
 )

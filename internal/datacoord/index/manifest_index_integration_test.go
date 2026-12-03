@@ -176,7 +176,7 @@ func TestSegmentIndexPersistedToEtcdWhenManifestWritesOff(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, m, mDomains.IndexMeta)
 	assert.Empty(t, store.Revisions, "the index task must not publish a manifest revision while the switch is off")
@@ -211,7 +211,7 @@ func TestCommitSegmentManifestTakesKeyLockBeforeSegmentLock(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 
@@ -360,7 +360,7 @@ func TestPublishIndexToManifestDeclinesDroppedIndexDefinition(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -402,7 +402,7 @@ func TestPublishIndexToManifestRejectsUnusableEntry(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	store := meta.NewFakeManifestStore(t)
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	// A definition with an empty name: IsIndexExist passes, but the entry
 	// built from it is one every manifest reader rejects.
@@ -432,7 +432,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -504,7 +504,7 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 				meta.WithSegmentIndexManifestWrites(t, manifestMode)
 				store := meta.NewFakeManifestStore(t)
 				ctx := context.TODO()
-				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 				SeedRestartTask(t, m, mDomains.IndexMeta)
 				segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -565,7 +565,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, manifestMode)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 			SeedRestartTask(t, m, mDomains.IndexMeta)
 			segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)

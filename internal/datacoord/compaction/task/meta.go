@@ -59,13 +59,13 @@ func newCompactionTaskStats(task *datapb.CompactionTask) *metricsinfo.Compaction
 type CompactionTaskMeta struct {
 	sync.RWMutex
 	ctx     context.Context
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 	// currently only clustering compaction task is stored in persist meta
 	CompactionTasks map[int64]map[int64]*datapb.CompactionTask // triggerID -> planID
 	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
 }
 
-func NewCompactionTaskMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*CompactionTaskMeta, error) {
+func NewCompactionTaskMeta(ctx context.Context, catalog metastore.GenericCatalog) (*CompactionTaskMeta, error) {
 	csm := &CompactionTaskMeta{
 		RWMutex:         sync.RWMutex{},
 		ctx:             ctx,

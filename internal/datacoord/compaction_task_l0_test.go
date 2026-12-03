@@ -52,13 +52,13 @@ type L0CompactionTaskSuite struct {
 
 	mockAlloc          *allocator.MockAllocator
 	mockMeta           *ctask.MockCompactionMeta
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *ctask.CompactionTaskMeta
 }
 
 func (s *L0CompactionTaskSuite) SetupTest() {
 	s.mockMeta = ctask.NewDefaultMockCompactionMeta(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
 	// s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)

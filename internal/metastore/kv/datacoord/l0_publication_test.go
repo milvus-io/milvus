@@ -37,11 +37,14 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 		t.Run(string(rune('0'+failureAt)), func(t *testing.T) {
 			ctx := t.Context()
 			kv := newCatalogCompactionTargetMemoryKV()
-			catalog := NewCatalog(kv, "", "")
+			catalog := NewCatalog(kv, "")
 			target := &datapb.SegmentInfo{ID: 20, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, TransformStartAfterTimetick: 50}
 			input := &datapb.SegmentInfo{ID: 10, CollectionID: 100, PartitionID: 1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed}
-			require.NoError(t, catalog.AddSegment(ctx, target))
-			require.NoError(t, catalog.AddSegment(ctx, input))
+			require.NoError(t, catalog.Update(ctx, metastore.AddSegment(target)...))
+			require.NoError(t, catalog.Update(ctx, metastore.AddSegment(input)...))
+			alter := func() error {
+				return metastore.AlterSegments(ctx, catalog, []*datapb.SegmentInfo{input, target}, metastore.BinlogsIncrement{Segment: target})
+			}
 			target.TransformStartAfterTimetick = 200
 			target.Deltalogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 9001, EntriesNum: 1}}}}
 			input.State = commonpb.SegmentState_Dropped
@@ -61,7 +64,7 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 				return nil
 			}).Build()
 			defer write.UnPatch()
-			err := catalog.AlterSegments(ctx, []*datapb.SegmentInfo{input, target}, metastore.BinlogsIncrement{Segment: target})
+			err := alter()
 			if failureAt == 0 {
 				require.NoError(t, err)
 			} else {
@@ -86,7 +89,7 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 				require.EqualValues(t, 200, published.GetTransformStartAfterTimetick(), "input retirement must follow every target")
 			}
 			write.UnPatch()
-			require.NoError(t, catalog.AlterSegments(ctx, []*datapb.SegmentInfo{input, target}, metastore.BinlogsIncrement{Segment: target}))
+			require.NoError(t, alter())
 			require.EqualValues(t, 200, read(target).GetTransformStartAfterTimetick())
 			require.Equal(t, commonpb.SegmentState_Dropped, read(input).GetState())
 		})

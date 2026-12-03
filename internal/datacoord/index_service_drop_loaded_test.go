@@ -50,7 +50,7 @@ func newLoadedVectorIndexServer(t *testing.T) (*Server, *indexpb.DropIndexReques
 		indexID   = UniqueID(100)
 		indexName = "vector_idx"
 	)
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	b := broker.NewMockBroker(t)
 	im := &index.IndexMeta{

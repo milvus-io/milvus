@@ -40,7 +40,7 @@ func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	observed := m.GetSegment(ctx, meta.RestartSegID)
@@ -89,7 +89,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 				Params.Save(item.Key, value)
 				t.Cleanup(func() { Params.Save(item.Key, previous) })
 			}
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			boot := func() *meta.Meta {
 				b := broker.NewMockBroker(t)
 				m, err := meta.NewMeta(ctx, catalog, index.MigrationServerCopyFixture(t, root), meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID), b, index.LoadIndexTestMetas(catalog, &index.IndexTestMetas{}))

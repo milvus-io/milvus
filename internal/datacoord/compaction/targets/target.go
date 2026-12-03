@@ -41,11 +41,11 @@ var errUnsupportedCompactionTarget = errors.New("unsupported compaction target")
 type CompactionTargetMeta struct {
 	sync.RWMutex
 	ctx     context.Context
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 	targets map[int64]compactionTarget
 }
 
-func NewCompactionTargetMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*CompactionTargetMeta, error) {
+func NewCompactionTargetMeta(ctx context.Context, catalog metastore.GenericCatalog) (*CompactionTargetMeta, error) {
 	mt := &CompactionTargetMeta{
 		ctx:     ctx,
 		catalog: catalog,

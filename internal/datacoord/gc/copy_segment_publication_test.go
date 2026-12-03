@@ -44,7 +44,7 @@ import (
 )
 
 type copyCompletionFailCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	failCompletion bool
 }
 
@@ -56,7 +56,7 @@ func (c *copyCompletionFailCatalog) Update(ctx context.Context, actions ...metas
 			return errors.New("injected task completion persistence failure")
 		}
 	}
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalog, copysegment.CopySegmentMeta, copysegment.CopySegmentTask, *datapb.QueryCopySegmentResponse, *meta.FakeManifestStore) {
@@ -65,7 +65,7 @@ func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalo
 
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	catalog := &copyCompletionFailCatalog{DataCoordCatalog: metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")}
+	catalog := &copyCompletionFailCatalog{GenericCatalog: metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")}
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	index.SeedBackfillIndexDefinition(t, m)
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{

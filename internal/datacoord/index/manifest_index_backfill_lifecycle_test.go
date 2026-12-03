@@ -69,7 +69,7 @@ func TestManifestIndexBackfillRevalidatesSelectedRecord(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, false)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -106,7 +106,7 @@ func TestManifestIndexBackfillBatchRevalidatesEveryRecord(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	records := SeedLegacyBackfillIndexes(t, m, 2)
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -144,7 +144,7 @@ func TestManifestIndexBackfillPublicationPreservesReplacement(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	old, ok := m.IndexCatalog.(*IndexMeta).SegmentBuildInfo.Get(meta.RestartBuildID)
@@ -183,7 +183,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -247,7 +247,7 @@ func TestManifestIndexBackfillConcurrencyAndShutdown(t *testing.T) {
 
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	for offset := int64(0); offset < 4; offset++ {
 		SeedLegacyBackfillRecord(t, m, meta.RestartSegID+offset, meta.RestartBuildID+offset)
@@ -316,7 +316,7 @@ func TestManifestIndexBackfillIdleAndWake(t *testing.T) {
 
 			meta.NewFakeManifestStore(t)
 			ctx := context.Background()
-			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			original, ok := m.IndexCatalog.GetIndexJob(meta.RestartBuildID)
 			require.True(t, ok)
@@ -379,7 +379,7 @@ func TestManifestIndexBackfillDoesNotLoseWakeAtIdleBoundary(t *testing.T) {
 
 	meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	meta.WithSegmentIndexManifestWrites(t, true)
 	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
@@ -432,7 +432,7 @@ func TestManifestIndexBackfillScansRecordsBeforeSegments(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID+1, meta.RestartBuildID+1)
 	// Retain the old catalog row for GC but replace its current slot with a

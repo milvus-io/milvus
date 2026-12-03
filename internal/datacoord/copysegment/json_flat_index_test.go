@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -125,7 +126,7 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 			}
 			s.EqualValues(300, byBuild[9001].GetIndexId())
 			s.EqualValues(301, byBuild[9002].GetIndexId())
-			persisted, err := m.Catalog.ListSegments(ctx, 100)
+			persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 			s.Require().NoError(err)
 			s.Require().Len(persisted, 1)
 			s.Require().Len(persisted[0].GetIndexSummaries(), len(summaries))

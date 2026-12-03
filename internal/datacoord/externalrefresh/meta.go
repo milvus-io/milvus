@@ -52,7 +52,7 @@ var errExternalRefreshTaskPlanNotPublishable = errors.New("external refresh task
 // - jobTasks: jobID -> {taskID -> Task} (for job-task association)
 type ExternalCollectionRefreshMeta struct {
 	ctx         context.Context
-	catalog     metastore.DataCoordCatalog
+	catalog     metastore.GenericCatalog
 	resultStore *externalCollectionRefreshResultStore
 
 	// Job lock (by collectionID)
@@ -85,7 +85,7 @@ func WithExternalCollectionRefreshResultStore(
 
 func NewExternalCollectionRefreshMeta(
 	ctx context.Context,
-	catalog metastore.DataCoordCatalog,
+	catalog metastore.GenericCatalog,
 	options ...externalCollectionRefreshMetaOption,
 ) (*ExternalCollectionRefreshMeta, error) {
 	m := &ExternalCollectionRefreshMeta{

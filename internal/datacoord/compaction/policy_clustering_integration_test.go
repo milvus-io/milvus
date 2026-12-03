@@ -52,7 +52,7 @@ type ClusteringCompactionPolicySuite struct {
 	mockTriggerManager *MockTriggerManager
 	handler            *meta.NMockHandler
 	inspector          *MockCompactionInspector
-	catalog            *mocks.DataCoordCatalog
+	catalog            *mocks.GenericCatalog
 	meta               *meta.Meta
 	compactionTaskMeta *ctask.CompactionTaskMeta
 	partitionStatsMeta *partitionstats.PartitionStatsMeta
@@ -62,7 +62,7 @@ type ClusteringCompactionPolicySuite struct {
 }
 
 func (s *ClusteringCompactionPolicySuite) SetupTest() {
-	catalog := mocks.NewDataCoordCatalog(s.T())
+	catalog := mocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()

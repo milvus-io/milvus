@@ -62,7 +62,7 @@ func TestCoordinatorComponentsSixQNAndTwoSN(t *testing.T) {
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}
-	refs, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, "", ""), func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	refs, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, ""), func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.Dependencies(t))
 	require.NoError(t, err)

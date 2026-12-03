@@ -46,9 +46,9 @@ func drainBuildIndexCh() []int64 {
 	}
 }
 
-// stubCatalog is a simple stub implementation of DataCoordCatalog for testing
+// stubCatalog is a simple stub implementation of GenericCatalog for testing
 type StubCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	jobs            []*datapb.ExternalCollectionRefreshJob
 	tasks           []*datapb.ExternalCollectionRefreshTask
 	alterSegmentErr error
@@ -58,8 +58,9 @@ type StubCatalog struct {
 	updateActions [][]metastore.UpdateAction
 }
 
-// Update fails every write with updateErr when it is set. Otherwise it
-// sends a single refresh job or task save to
+// Update fails every write with updateErr when it is set. A write of
+// segment records records them in alteredSegments and fails with
+// alterSegmentErr. Otherwise it sends a single refresh job or task save to
 // SaveExternalCollectionRefreshJob/Task, which tests patch, as the typed
 // catalog methods were called, and records any other write (so tests can
 // assert on the composite write a caller issued).
@@ -67,6 +68,15 @@ func (s *StubCatalog) Update(ctx context.Context, actions ...metastore.UpdateAct
 	if s.updateErr != nil {
 		s.updateActions = append(s.updateActions, actions)
 		return s.updateErr
+	}
+	if metastore.Writes(actions, metastore.SegmentType) {
+		s.alteredSegments = nil
+		for _, action := range actions {
+			if segment, ok := action.Entry.(*datapb.SegmentInfo); ok {
+				s.alteredSegments = append(s.alteredSegments, segment)
+			}
+		}
+		return s.alterSegmentErr
 	}
 	if len(actions) == 1 && actions[0].Type != metastore.ActionDelete {
 		switch v := actions[0].Entry.(type) {
@@ -130,11 +140,6 @@ func (s *StubCatalog) SaveExternalCollectionRefreshTask(ctx context.Context, tas
 	// `return nil` compiles to a single ret and cannot be patched).
 	s.tasks = append(s.tasks, task)
 	return nil
-}
-
-func (s *StubCatalog) AlterSegments(ctx context.Context, newSegments []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
-	s.alteredSegments = append([]*datapb.SegmentInfo(nil), newSegments...)
-	return s.alterSegmentErr
 }
 
 func ExternalRefreshIndexSchema(source, spec string) *schemapb.CollectionSchema {

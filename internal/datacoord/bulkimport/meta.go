@@ -132,7 +132,7 @@ type Meta struct {
 	Mu      lock.RWMutex // guards jobs and tasks
 	Jobs    map[int64]ImportJob
 	tasks   *importTasks
-	Catalog metastore.DataCoordCatalog
+	Catalog metastore.GenericCatalog
 }
 
 func normalizeImportVersion(jobVersion internalpb.ImportVersion) (internalpb.ImportVersion, error) {
@@ -171,7 +171,7 @@ func normalizeImportJobAutoCommit(ctx context.Context, job *datapb.ImportJob) {
 		mlog.FieldJobID(job.GetJobID()), mlog.String("state", job.GetState().String()))
 }
 
-func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, alloc allocator.Allocator, mt *meta.Meta) (ImportMeta, error) {
+func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc allocator.Allocator, mt *meta.Meta) (ImportMeta, error) {
 	tasks := newImportTasks()
 
 	importMeta := &Meta{}

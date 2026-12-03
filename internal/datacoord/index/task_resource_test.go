@@ -48,7 +48,7 @@ import (
 
 // fixtureIndexMeta adds an HNSW index on the fixture's vector field to mt.
 func fixtureIndexMeta(t *testing.T, mt *meta.Meta) (*meta.Meta, *IndexMeta) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 	im := createIndexMetaWithSegment(catalog, taskresource.FixtureCollectionID, taskresource.FixturePartitionID,
 		taskresource.FixtureSegmentID, 4, 101, 5)
@@ -479,7 +479,7 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 	it := NewIndexBuildTask(job, 1, mt, im, nil, nil, nil)
 	mt.Segments.DropSegment(it.SegmentID)
 	require.True(t, it.CanCompleteOnCoordinator())
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	im.Catalog = catalog
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).RunAndReturn(
 		func(ctx context.Context, _ ...metastore.UpdateAction) error {

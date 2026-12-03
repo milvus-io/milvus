@@ -19,7 +19,7 @@ func newPublicationTestManager(t *testing.T) *dataViewManager {
 	t.Helper()
 	patch := mockey.Mock((*datacatalog.Catalog).Update).Return(nil).Build()
 	t.Cleanup(func() { patch.UnPatch() })
-	return newManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), nil)
+	return newManager(t.Context(), datacatalog.NewCatalog(nil, ""), nil)
 }
 
 func TestDataViewPublicationReplayCommitAndDrop(t *testing.T) {
@@ -65,7 +65,7 @@ func TestDataViewPublicationReplayCommitAndDrop(t *testing.T) {
 func TestDataViewFailedCommitDoesNotPublish(t *testing.T) {
 	patch := mockey.Mock((*datacatalog.Catalog).Update).Return(merr.WrapErrServiceUnavailableMsg("catalog unavailable")).Build()
 	defer patch.UnPatch()
-	m := newManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), nil)
+	m := newManager(t.Context(), datacatalog.NewCatalog(nil, ""), nil)
 	calls := 0
 	unsubscribe := m.RegisterDataViewListener(func(int64, *api.CollectionDataView) { calls++ })
 	defer unsubscribe()
@@ -130,7 +130,7 @@ func TestRecoveryFootprintFillReplacesPublishedObjects(t *testing.T) {
 	view := &viewpb.DataViewOfCollection{CollectionId: 1, DataVersion: version(2, 0), Shards: []*viewpb.DataViewOfShard{{Vchannel: "v0", Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}, SegmentManifestVersions: []int64{0}}}}}}
 	patch := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
 	defer patch.UnPatch()
-	m, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), recoverAllCollections, nil, nil, nil)
+	m, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""), recoverAllCollections, nil, nil, nil)
 	require.NoError(t, err)
 	var published []*api.CollectionDataView
 	stop := m.RegisterDataViewListener(func(_ int64, view *api.CollectionDataView) { published = append(published, view) })
@@ -311,7 +311,7 @@ func TestLogicalSizeFromBytesRecoveryAndZero(t *testing.T) {
 	defer patch.UnPatch()
 	segments := []LoadableSegment{segmentWithRows(10, "v0", 100, 100), segmentWithRows(20, "v0", 100, 0), segmentWithRows(30, "v0", 100, 5)}
 	segments[0].Size = 4096
-	manager, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), recoverAllCollections, projectSegments(segments...), []int64{1}, map[int64][]string{1: {"v0"}})
+	manager, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""), recoverAllCollections, projectSegments(segments...), []int64{1}, map[int64][]string{1: {"v0"}})
 	require.NoError(t, err)
 	ref, err := manager.Latest(t.Context(), 1)
 	require.NoError(t, err)

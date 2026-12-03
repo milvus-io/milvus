@@ -29,7 +29,7 @@ func newInterfaceDataViews(t *testing.T) dataview.Manager {
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}
-	m, err := dataview.RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""),
+	m, err := dataview.RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""),
 		func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	_, err = m.OnBootstrapCollection(t.Context(), dataview.BootstrapCollectionDataViewEvent{

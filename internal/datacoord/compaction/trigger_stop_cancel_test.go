@@ -111,8 +111,8 @@ func buildTestMetaWithCandidateGroups(t *testing.T, groupCount int, level datapb
 	t.Helper()
 	paramtable.Init()
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSegmentWrites(catalog, nil)
 	metaStore := metacache.NewMetaStore(catalog)
 
 	schema := &schemapb.CollectionSchema{
@@ -610,8 +610,8 @@ func TestCompactionTriggerManagerStopCancelsPolicySweepAndManualTrigger(t *testi
 func TestCompactionTriggerManagerStopDuringInFlightManualTriggerAfterViewGeneration(t *testing.T) {
 	paramtable.Init()
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSegmentWrites(catalog, nil)
 	metaStore := metacache.NewMetaStore(catalog)
 
 	const collID = int64(2001)
@@ -728,8 +728,8 @@ func TestManualTriggerReturnsTriggerIDWhenEnqueuedBeforeStop(t *testing.T) {
 	const collID = int64(2002)
 	const channel = "by-dev-rootcoord-dml_1_2002v0"
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSegmentWrites(catalog, nil)
 	metaStore := metacache.NewMetaStore(catalog)
 
 	collInfo := &meta.CollectionInfo{
@@ -1075,7 +1075,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 
 	t.Run("cancels_AllocTimestamp_and_releases_segments", func(t *testing.T) {
 		m, _, _ := buildTestMetaWithCandidateGroups(t, 1, datapb.SegmentLevel_L1)
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 
 		enteredAllocTS := make(chan struct{})
@@ -1131,7 +1131,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 		persisted := make(map[int64]*datapb.CompactionTask)
 		var persistedMu sync.Mutex
 
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(saveCtx context.Context, task *datapb.CompactionTask) error {
 			close(enteredSave)
 			<-saveCtx.Done()
@@ -1201,7 +1201,7 @@ func TestInspectorEnqueueCompactionWithContextAndRollback(t *testing.T) {
 	t.Run("drops_persisted_task_meta_when_queue_is_full", func(t *testing.T) {
 		m, _, _ := buildTestMetaWithCandidateGroups(t, 2, datapb.SegmentLevel_L1)
 		var droppedPlanIDs []int64
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(_ context.Context, task *datapb.CompactionTask) error {
 			droppedPlanIDs = append(droppedPlanIDs, task.GetPlanID())

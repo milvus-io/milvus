@@ -116,8 +116,9 @@ watches.
    a wildcard.
 3. Each type declares its layout and codec in one registration, checked at
    init; the catalog holds no per-type code.
-4. `DataCoordCatalog` embeds `GenericCatalog`: Update, Get, List, Watch.
-   There is no raw-bytes primitive and no per-type method.
+4. DataCoord holds a `GenericCatalog`: Update, UpdateAtomic, Get, List,
+   Watch. There is no raw-bytes primitive and no per-type method; the
+   `DataCoordCatalog` interface goes once its last typed method does.
 5. A condition belongs to the action it guards and names only that
    action's record; there is no condition on a whole `Update`. A subtree
    delete exists for cascading cleanup and takes no condition.
@@ -156,8 +157,7 @@ watches.
                       *ModelType and its action constructors
    generic_catalog.go GenericCatalog (Update, Get, List, Watch),
                       ListOptions, ListResult, WatchOptions, EventBatch
-   update_action.go   UpdateAction; typed entries not migrated yet
-   datacoord_catalog.go  DataCoordCatalog = GenericCatalog + not-yet-migrated methods
+   update_action.go   UpdateAction; typed entries of other catalogs
         │
         ▼
  internal/metastore/kv/datacoord   (catalog: generic)
@@ -422,11 +422,12 @@ type GenericCatalog interface {
     Watch(ctx context.Context, t *ModelType, coordinate []string, opts WatchOptions, fn func(EventBatch) error) error
 }
 
-type DataCoordCatalog interface {
-    GenericCatalog
-    // ... typed methods, migrated type by type
-}
 ```
+
+`DataCoordCatalog` embedded `GenericCatalog` and kept the typed methods
+while the types migrated; with the last one gone it is removed, and
+DataCoord code and tests hold a `GenericCatalog` (mock:
+`catalogmocks.GenericCatalog`).
 
 Go interface methods cannot have type parameters, so reads return `any`
 values of the type's `GoType`, which callers assert. A generic
@@ -589,11 +590,13 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      and the job delete, stay one `Update` each, with the job last. The job
      was the commit marker; with one marked op at the end, the chunked
      fallback in the caller's order lands it last as before.
-   - Segment index: an `Update` that holds a segment index value never
-     takes the chunked fallback, as `SegmentIndexEntry` did: a segment index
-     change and the segment manifest pointer that publishes it land
-     together, or fail together. A batch save of segment indexes was one
-     `MultiSave` that failed over the limit; it fails the same way.
+   - Segment index: a segment index change and the segment manifest
+     pointer that publishes or retracts it land together, or fail
+     together: those writes are an `UpdateAtomic`, as `SegmentIndexEntry`
+     never took the chunked fallback. The catalog does not infer this from
+     the entry types. A batch save of segment indexes, one `MultiSave`
+     that failed over the limit, is atomic when it fits and takes the
+     chunked fallback over the limit.
    - `UpdateCompactionTargetState` still reads the record in the catalog
      (`GetCompactionTarget`), sets its state and saves it, so a target
      missing from the catalog fails as before.
@@ -618,17 +621,45 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      (analyze task, version rollback, info) and always fits one txn; only
      under a txn limit below three would the info removal now land before
      the version rollback.
-3. Types that stay on their typed methods for now:
-   - Segments and their binlogs, and the DataView. They no longer carry
-     commit markers ([Commit markers](#commit-markers)); they move
-     together in a later change. `GcConfirm` checks segment keys and stays
-     with them.
-   - The current partition-stats version (`{coll}/{part}/{vchannel}`, a
-     decimal string). In a clustering publication it is a commit op in the
-     final txn with the group and the DataView; as an unmarked op it could
-     land before them on the chunked fallback.
-   - The index metadata mode, a single key with no coordinate, written once
-     at startup after checks that read segment keys.
+3. Segments, the DataView and the current partition-stats version (done).
+   With them `DataCoordCatalog` is `GenericCatalog` alone, and is removed.
+
+   | Type | Root | Coordinate |
+   |---|---|---|
+   | segment | `datacoord-meta/s` | `{coll}/{part}/{seg}` (`*datapb.SegmentInfo` without binlogs) |
+   | insert, delta, stats, BM25 binlog | `datacoord-meta/{binlog,deltalog,statslog,bm25log}` | `{coll}/{part}/{seg}/{fieldID}` (`*metastore.InsertBinlog`, ..., the `FieldBinlog`, ids from the key) |
+   | DataView | `coord/dv` | `{coll}/versions/{streaming}/{compact}` |
+   | current partition-stats version | `datacoord-meta/current-partition-stats-version` | `{coll}/{part}/{vchannel}` (`*metastore.PartitionStatsVersion`, the bare decimal, ids from the key) |
+
+   - A segment is a record and, for a V2 segment, one record per field and
+     binlog kind; a V3 segment keeps its binlogs in its manifest and
+     stores the record alone. Helpers compose them: `AddSegment` (binlogs,
+     then the record), `UpdateSegment` (the record alone),
+     `AlterSegmentActions`/`AlterSegments` (the typed `AlterSegments`:
+     binlogs, records with the retiring segments, those dropped by
+     compaction, last, then removals; a dropped V2
+     segment whose binlogs are not stored gets them written for GC, which
+     reads the catalog first), `DropSegment` and `ListSegments`. The
+     typed `GcConfirm` goes: GC confirmation reads the MetaStore's
+     segments, not the catalog. DataCoord is their only writer and drops
+     a segment from the catalog before the store, which holds every
+     segment of a collection RootCoord has not removed.
+   - The record's `Marshal` drops the binlogs and, for V2, corrects the
+     row count from the insert binlogs, as every typed write did.
+     `ListSegments` rebuilds text index log paths under the chunk manager
+     root, which the MetaStore now holds
+     (`metacache.WithChunkManagerRootPath`); `NewCatalog` no longer takes
+     it.
+   - `DropSegment` removes the binlogs, then the record, in two `Update`s:
+     an atomic txn cannot mix exact and prefix deletes on TiKV. The typed
+     method removed the record key as a prefix, which also removed a
+     segment whose ID it prefixes; it now removes the record alone.
+   - The DataView manager takes the `GenericCatalog` and writes through
+     `SaveDataView`, `DropDataView` and `DropDataViews` actions;
+     `ListDataViews` skips a DataView that does not decode (it loads as
+     nil), as the typed list did.
+   - The index metadata mode, a single key with no coordinate written once
+     at startup, stays outside the generic catalog.
 
 ### Behaviour changes to decide per type
 
@@ -664,9 +695,9 @@ its two `Update`s itself:
 - Flush (`UpdateSegmentsInfoAndDataView`): the segment binlogs and the
   other segment records first; then, in an `UpdateAtomic`, the records of the
   segments the DataView publishes first (`SealedAtDataVersion` is its
-  version) and the DataView. `SegmentBinlogsEntry` writes the binlogs of
-  a published segment without its record, so the final `Update` stays as
-  small as the marked set was.
+  version) and the DataView. The binlogs of a published segment, and the
+  removal of its dropped binlog fields, stay in the first `Update`, so the
+  final one stays as small as the marked set was.
 - Segment change publication (`applySegmentChangesLocked`): alive groups,
   member and superseded segments and partition stats infos first; then,
   in an `UpdateAtomic`, the DataView, the current partition stats versions,
@@ -755,9 +786,9 @@ and the pk-index manifest pointer). A predicate target carries its condition
 (`PredTargetKeyNotExist`, `PredTargetUnchangedSince`, ...); there is no
 separate predicate type.
 
-- `AlterSegmentIndexes` (one `MultiSave`) stays one txn that fails over
-  the limit, by the segment index rule. `SaveCopySegmentTasksBatch` had no
-  caller and is removed.
+- `AlterSegmentIndexes` (one `MultiSave`) is atomic when it fits and
+  takes the chunked fallback over the limit. `SaveCopySegmentTasksBatch`
+  had no caller and is removed.
 - `AlterIndexes` (non-atomic chunks of 64 today) becomes atomic when it fits.
 - Prefix drops (`RemoveWithPrefix`, `MultiSaveAndRemoveWithPrefix`) become
   subtree deletes, one op each, in the same txn as the record writes.
@@ -768,7 +799,7 @@ separate predicate type.
   unaffected.
 - No new metadata and no WAL change, so CDC replication is unaffected. The
   catalog stays local to each cluster.
-- The `DataCoordCatalog` mock is regenerated whenever the interface changes.
+- The `GenericCatalog` mock is regenerated whenever the interface changes.
   In the POC its `Get`, `List` and `Watch` were edited by hand in mockery's
   layout: the checked-in `bin/mockery` (v2.53.3) fails to load packages with
   the current Go toolchain.
@@ -855,13 +886,7 @@ In the POC (type-checked, not yet run):
 
 Hard cases that keep their typed paths for now:
 
-- Segments: one record split over a segment key and per-field binlog keys,
-  with `AlterEncoding` compatibility writes and the `publishesSegmentVersion`
-  commit-marker rule. Needs types spanning several roots.
-- Segment-index `Update` transitions, which must not take the chunked
-  fallback (`CommitWithoutFallback`).
 - `UpdateCompactionTargetState`: read-modify-write inside the catalog.
-- `GcConfirm`: an existence check on segment key prefixes.
 - Leader fencing: a condition on the leader's term key that guards a whole
   `Update`, so a former DataCoord leader cannot write after a failover.
   This is the one condition that belongs to the write rather than to an

@@ -62,7 +62,7 @@ func TestCopiedJSONFlatOwnershipSurvivesGCAndManifestReload(t *testing.T) {
 			defer meta.DrainBuildIndexChForTest()
 			meta.DrainStatsBuildChForTest()
 			defer meta.DrainStatsBuildChForTest()
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},

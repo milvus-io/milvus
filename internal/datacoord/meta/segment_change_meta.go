@@ -18,7 +18,6 @@ package meta
 
 import (
 	"context"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -30,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -974,6 +972,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			mlog.Info(ctx, "meta update: ignored stale segment meta operation, dropping it and persisting the rest",
 				mlog.Err(err))
 			delete(updatePack.Segments, updatePack.fromSaveBinlogPathSegmentID)
+			delete(updatePack.Increments, updatePack.fromSaveBinlogPathSegmentID)
 			updatePack.fromSaveBinlogPathSegmentID = 0
 			if len(updatePack.Segments) == 0 && len(groupActions) == 0 && dataView == nil {
 				return nil
@@ -1130,16 +1129,17 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		}
 		actions = append(actions, action)
 	}
-	for _, segment := range orderedSegments {
-		var binlogs []metastore.BinlogsIncrement
-		if inc, ok := updatePack.Increments[segment.GetID()]; ok {
-			binlogs = []metastore.BinlogsIncrement{inc}
-		}
-		actions = append(actions, metastore.UpdateAction{
-			Type:  metastore.ActionUpdate,
-			Entry: metastore.SegmentEntry{Segment: segment.SegmentInfo, Binlogs: binlogs, AlterEncoding: true},
-		})
+	// The stored-binlog lookups of AlterSegmentActions retry like the writes.
+	var segmentActions []metastore.UpdateAction
+	if err := retryUntilDone(ctx, func() (err error) {
+		segmentActions, err = metastore.AlterSegmentActions(ctx, m.Catalog,
+			lo.Map(orderedSegments, func(segment *SegmentInfo, _ int) *datapb.SegmentInfo { return segment.SegmentInfo }),
+			lo.Values(updatePack.Increments)...)
+		return err
+	}); err != nil {
+		return err
 	}
+	actions = append(actions, segmentActions...)
 	var publishedStats []*datapb.PartitionStatsInfo
 	for _, action := range groupActions {
 		entry, ok := action.Entry.(*model.SegmentChangeGroup)
@@ -1192,20 +1192,10 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	}
 	visible = append(visible, final...)
 
-	// The composite write must keep retrying: catalog.Update is an idempotent
-	// overwrite of the same actions, so an in-function retry converges to a
-	// durable COMMITTED group + visible members without replaying caller-side
-	// effects — same as the flush semantics (UpdateSegmentsInfoAndDataView).
-	// retry.Do short-circuits InputError-typed errors unless an explicit
-	// RetryErr predicate is supplied, so AttemptAlways alone is not enough.
+	// The composite write keeps retrying until it lands a durable COMMITTED
+	// group and visible members (writeUntilDone), as flush does.
 	update := func(write func(context.Context, ...metastore.UpdateAction) error, batch []metastore.UpdateAction) error {
-		if len(batch) == 0 {
-			return nil
-		}
-		err := retry.Do(ctx, func() error {
-			return write(ctx, batch...)
-		}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
-			retry.RetryErr(func(error) bool { return true }))
+		err := writeUntilDone(ctx, write, batch)
 		if err != nil {
 			mlog.Error(ctx, "meta update: update segments info and segment change groups failed",
 				mlog.Int("segments", len(updatePack.Segments)),
@@ -1214,22 +1204,22 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		}
 		return err
 	}
-	// Memory follows each publication as it lands, so a failure of a later
-	// Update leaves memory where the catalog is: an interrupted publish, as
+	// Memory follows each Update as it lands, so a failure of a later one
+	// leaves memory where the catalog is: an interrupted publish, as
 	// recovery would load it. The MetaStore emits segment metrics as segments
 	// are installed.
 	if err := update(m.Catalog.Update, actions); err != nil {
 		return err
 	}
+	m.publishUpdatedSegments(lo.Values(updatePack.Segments))
+	for _, action := range actions {
+		m.applySegmentChangeGroupActionMemoryLocked(action)
+	}
 	if err := update(m.Catalog.UpdateAtomic, visible); err != nil {
 		return err
 	}
-	m.publishUpdatedSegments(lo.Values(updatePack.Segments))
 	for _, info := range publishedStats {
 		m.PartitionStats.ApplySavedPartitionStatsLocked(info, info.GetVersion())
-	}
-	for _, action := range actions {
-		m.applySegmentChangeGroupActionMemoryLocked(action)
 	}
 	for _, action := range final {
 		m.applySegmentChangeGroupActionMemoryLocked(action)
