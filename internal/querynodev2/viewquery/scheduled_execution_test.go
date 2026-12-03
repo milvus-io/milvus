@@ -258,6 +258,54 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.Equal(t, []int64{1, 2}, result.GetSealedSegmentIDsSearched())
 		require.Len(t, result.GetFilterValidCounts(), 2)
 		require.Empty(t, result.SlicedBlob)
+
+		// The wide RPC shares segment 1 with the narrow one and scans segment 2 alone.
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		started := make(chan int, 1)
+		block := blockQuery(t, started, release)
+		receive(t, started)
+		hist := metrics.QueryNodeSQScheduler.SearchGroupSize.WithLabelValues("705").(prometheus.Histogram)
+		var before, after dto.Metric
+		require.NoError(t, hist.Write(&before))
+		type reply struct {
+			r   *internalpb.SearchResults
+			err error
+		}
+		var replies []chan reply
+		for _, width := range []int{2, 1} {
+			req := schedulertest.FloatANN(t, 1)
+			// No TTL field is configured, so these different clocks can share the scan.
+			req.EntityTtlPhysicalTime = uint64(width) * 1000
+			// The provider already supplied each request's pinned segments.
+			if width == 1 {
+				req.PartitionIDs = []int64{handles[0].PartitionID()}
+			}
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+			plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{{Name: "unused_in_filter_only"}}
+			req.SerializedExprPlan, err = proto.Marshal(&plan)
+			require.NoError(t, err)
+			var tasks []qnview.QNSearchSegmentTask
+			for _, h := range handles[:width] {
+				tasks = append(tasks, qnview.QNSearchSegmentTask{Handle: h, Request: req, MVCC: mvcc, Options: options})
+			}
+			done := make(chan reply, 1)
+			replies = append(replies, done)
+			go func() { r, err := s.Search(t.Context(), tasks); done <- reply{r, err} }()
+			awaitDepth(t, 1+len(replies))
+		}
+		unblock()
+		require.NoError(t, receive(t, block))
+		for i, ch := range replies {
+			got := receive(t, ch)
+			require.NoError(t, got.err)
+			require.Equal(t, result.SealedSegmentIDsSearched[:2-i], got.r.SealedSegmentIDsSearched)
+			require.Equal(t, result.FilterValidCounts[:2-i], got.r.FilterValidCounts)
+		}
+		require.NoError(t, hist.Write(&after))
+		require.Equal(t, uint64(2), after.GetHistogram().GetSampleCount()-before.GetHistogram().GetSampleCount())
 	})
 	t.Run("L1 fetches winning offsets from both segments", func(t *testing.T) {
 		req := schedulertest.FloatANN(t, 1)

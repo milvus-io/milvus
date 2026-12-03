@@ -131,13 +131,17 @@ PrepareSearchResultsPhase(CTraceContext c_trace,
                           void* cancellation_source,
                           CSearchPreparePhase phase);
 
-// Split a raw ordinary ANN result before any member performs reduction or
+// Split a raw segment search result before any member performs reduction or
 // refinement. On success the caller owns every output and still owns the input.
 CStatus
 SplitSearchResultByNQ(CSearchResult input,
                       const int64_t* nqs,
                       int64_t count,
                       CSearchResult* outputs);
+
+// Execution features recorded during this physical scan.
+uint64_t
+GetSearchResultFeatureBits(CSearchResult result);
 
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:

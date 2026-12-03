@@ -146,7 +146,7 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			reads.Release()
 			return nil, err
 		}
-		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, MVCC: req.Mvcc, Prepared: prepared})
+		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
 	}
 	var scans []*sq.Future[sq.SearchCandidates]

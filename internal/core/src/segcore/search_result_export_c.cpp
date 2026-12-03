@@ -1545,18 +1545,32 @@ SplitSearchResultByNQ(CSearchResult input,
     SCOPE_CGO_CALL_METRIC();
     try {
         const auto& src = *static_cast<const milvus::SearchResult*>(input);
-        AssertInfo(!src.HasGroupBy() && !src.element_level_ &&
-                       src.primary_keys_.empty() &&
-                       src.output_fields_data_.empty(),
-                   "NQ split requires an unprepared ordinary ANN result");
-        AssertInfo(src.unity_topK_ >= 0 && src.total_nq_ > 0 &&
-                       src.seg_offsets_.size() == src.distances_.size() &&
-                       (src.unity_topK_ == 0
-                            ? src.seg_offsets_.empty()
-                            : (src.seg_offsets_.size() / src.unity_topK_ ==
-                                   src.total_nq_ &&
-                               src.seg_offsets_.size() % src.unity_topK_ == 0)),
-                   "unexpected ANN result shape");
+        const auto& prefix = src.topk_per_nq_prefix_sum_;
+        const auto size = src.seg_offsets_.size();
+        AssertInfo(src.primary_keys_.empty() &&
+                       src.output_fields_data_.empty() && src.total_nq_ > 0 &&
+                       src.unity_topK_ >= 0 && src.distances_.size() == size,
+                   "invalid raw search result");
+        if (prefix.empty()) {
+            AssertInfo(src.unity_topK_ == 0
+                           ? size == 0
+                           : size / src.unity_topK_ == src.total_nq_ &&
+                                 size % src.unity_topK_ == 0,
+                       "invalid fixed-width NQ result");
+        } else {
+            AssertInfo(prefix.size() == src.total_nq_ + 1 &&
+                           prefix.front() == 0 && prefix.back() == size &&
+                           std::is_sorted(prefix.begin(), prefix.end()),
+                       "invalid variable-width NQ result");
+        }
+        AssertInfo(
+            (!src.composite_group_by_values_ ||
+             src.composite_group_by_values_->size() == size) &&
+                (!src.element_level_ || src.element_indices_.size() == size),
+            "invalid group or element columns");
+        auto row = [&](int64_t nq) -> size_t {
+            return prefix.empty() ? nq * src.unity_topK_ : prefix[nq];
+        };
         std::vector<std::unique_ptr<milvus::SearchResult>> parts;
         parts.reserve(count);
         int64_t offset = 0;
@@ -1565,6 +1579,7 @@ SplitSearchResultByNQ(CSearchResult input,
                        "invalid NQ slice");
             auto part = std::make_unique<milvus::SearchResult>();
             part->total_nq_ = nqs[i];
+            part->scan_feature_bits_ = src.scan_feature_bits_;
             part->unity_topK_ = src.unity_topK_;
             part->total_data_cnt_ = src.total_data_cnt_;
             part->segment_ = src.segment_;
@@ -1572,9 +1587,27 @@ SplitSearchResultByNQ(CSearchResult input,
             part->read_snapshot_ = src.read_snapshot_;
             part->resource_pins_ = src.resource_pins_;
             part->growing_index_pin_ = src.growing_index_pin_;
-            auto begin = offset * src.unity_topK_;
+            part->valid_count_ = src.valid_count_;
+            part->element_level_ = src.element_level_;
+            part->group_size_ = src.group_size_;
+            auto begin = row(offset);
+            if (!prefix.empty()) {
+                for (int64_t q = offset; q <= offset + nqs[i]; ++q) {
+                    part->topk_per_nq_prefix_sum_.push_back(prefix[q] - begin);
+                }
+            }
             offset += nqs[i];
-            auto end = offset * src.unity_topK_;
+            auto end = row(offset);
+            if (src.composite_group_by_values_) {
+                const auto& keys = *src.composite_group_by_values_;
+                part->composite_group_by_values_.emplace(keys.begin() + begin,
+                                                         keys.begin() + end);
+            }
+            if (src.element_level_) {
+                part->element_indices_.assign(
+                    src.element_indices_.begin() + begin,
+                    src.element_indices_.begin() + end);
+            }
             part->seg_offsets_.assign(src.seg_offsets_.begin() + begin,
                                       src.seg_offsets_.begin() + end);
             part->distances_.assign(src.distances_.begin() + begin,
@@ -1599,6 +1632,11 @@ SplitSearchResultByNQ(CSearchResult input,
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+uint64_t
+GetSearchResultFeatureBits(CSearchResult result) {
+    return static_cast<const milvus::SearchResult*>(result)->scan_feature_bits_;
 }
 
 void

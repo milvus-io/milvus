@@ -31,24 +31,26 @@ func (s indexedSegment) ID() int64 { return s.id }
 
 func indexedSearch(t *testing.T, ids ...int64) *stageRequest {
 	plan := &querypb.SearchRequest{Req: schedulertest.FloatANN(t, 1), SegmentIDs: ids, DmlChannels: []string{"v1"}}
-	reads := &PinnedSegments{}
+	reads := &PinnedSegments{Collection: &segments.Collection{}}
 	for _, id := range ids {
 		reads.Segments = append(reads.Segments, PinnedSegment{Segment: indexedSegment{id: id}, ReadIdentity: id})
 	}
 	r := newStageRequest(t.Context(), "search", len(ids))
 	r.search = &scheduledSearch{req: plan, reads: reads}
-	r.search.prepare(schedulertest.VectorSchema())
-	r.search.pendingReads = len(ids)
+	r.search.prepare()
 	return r
 }
 
 func TestSQMergeIndex(t *testing.T) {
 	q := newHandlePendingQueue()
 	a, b, c, d := indexedSearch(t, 1, 2), indexedSearch(t, 2, 3), indexedSearch(t, 1), indexedSearch(t, 1, 2)
+	// Segment 2 is in partition 22 and is visible in both request scopes.
+	b.search.req.Req.PartitionIDs = []int64{22, 33}
+	b.search.compat = makeNQSignature(b.search.req, nil)
 	d.search.reads.Segments[1].ReadIdentity = int64(42)
 	// Force different exact descriptors under one fingerprint.
-	c.search.req.Req.EntityTtlPhysicalTime++
-	c.search.prepare(schedulertest.VectorSchema())
+	c.search.req.Req.MvccTimestamp++
+	c.search.compat = makeNQSignature(c.search.req, nil)
 	c.search.compat.hash = a.search.compat.hash
 	for _, r := range []*stageRequest{a, b, c, d} {
 		q.push(r)
@@ -81,8 +83,8 @@ func TestSQMergeIndexPinnedReadsAndMVCC(t *testing.T) {
 	require.Equal(t, 2, findSegment(reads, 2, 5))
 
 	b := indexedSearch(t, 1)
-	b.search.mvcc = &viewpb.QueryPlanMVCC{GrowingTimetick: 2}
-	b.search.prepare(schedulertest.VectorSchema())
+	b.search.req.Req.MvccTimestamp++
+	b.search.compat = makeNQSignature(b.search.req, nil)
 	b.search.compat.hash = a.search.compat.hash
 	q := newHandlePendingQueue()
 	q.push(a)
@@ -102,7 +104,7 @@ func TestSQDispatchChangingSegmentMembers(t *testing.T) {
 	// different read and the second member's ordinal can differ.
 	groups := []*stageRequest{indexedSearch(t, 1, 2), indexedSearch(t, 1, 3), indexedSearch(t, 2, 3)}
 	got := make(chan []*stageTask, 3)
-	mock := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) error { got <- members; return nil }).Build()
+	mock := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) { got <- members; return nil, nil }).Build()
 	defer mock.UnPatch()
 	stages, err := scheduler.submitBatch(h.Payload, groups)
 	require.NoError(t, err)
@@ -113,6 +115,38 @@ func TestSQDispatchChangingSegmentMembers(t *testing.T) {
 	for _, want := range [][]*stageTask{{groups[0].entries[0], groups[1].entries[0]}, {groups[0].entries[1], groups[2].entries[0]}, {groups[1].entries[1], groups[2].entries[1]}} {
 		require.Equal(t, want, receive(t, got))
 	}
+}
+
+func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(720, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	blocked, gate := make(chan int, 1), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(gate) })
+	defer resume()
+	block := launchRead(s, blockingRead(t.Context(), "query", 1, blocked, gate))
+	receive(t, blocked)
+	failure := viewerror.NewViewInvalidated("member export failed")
+	patch := mockey.Mock(scanMergedSegment).Return([]error{failure, nil}, nil).Build()
+	defer patch.UnPatch()
+	var results []*stageRequest
+	for range 2 {
+		h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+		require.NoError(t, err)
+		defer h.Payload.Close()
+		r := indexedSearch(t, 1)
+		r.ctx = h.Payload.ctx
+		stages, err := s.submitBatch(h.Payload, []*stageRequest{r})
+		require.NoError(t, err)
+		results = append(results, stages[0])
+	}
+	resume()
+	require.NoError(t, receive(t, block))
+	for _, r := range results {
+		receive(t, r.done)
+	}
+	require.Same(t, failure, results[0].err)
+	require.NoError(t, results[1].err)
 }
 
 func TestSQMergeIndexSteadyStateAllocs(t *testing.T) {
@@ -147,13 +181,13 @@ func TestSQMergedScanCancellation(t *testing.T) {
 			release := sync.OnceFunc(func() { close(gate2) })
 			defer release()
 			failure := viewerror.NewViewInvalidated("pinned segment was replaced")
-			patch := mockey.Mock(scanMergedSegment).To(func(ctx context.Context, _ []*stageTask) error {
+			patch := mockey.Mock(scanMergedSegment).To(func(ctx context.Context, _ []*stageTask) ([]error, error) {
 				running <- ctx
 				select {
 				case <-gate2:
-					return failure
+					return nil, failure
 				case <-ctx.Done():
-					return context.Cause(ctx)
+					return nil, context.Cause(ctx)
 				}
 			}).Build()
 			defer patch.UnPatch()
@@ -197,7 +231,7 @@ func TestSQMergedScanCancellation(t *testing.T) {
 	}
 }
 
-// Compare indexing an already normalized descriptor. Both methods start with
+// Compare indexing a small request. Both methods start with
 // borrowed plan bytes; the string key includes a length-framed MVCC suffix.
 func BenchmarkNQSignature(b *testing.B) {
 	for _, size := range []int{128, 65536} {
@@ -209,7 +243,7 @@ func BenchmarkNQSignature(b *testing.B) {
 			index := make(map[uint64]*nqSignature)
 			for i := 0; i < b.N; i++ {
 				q.Req.SerializedExprPlan = plan
-				sig := makeNQSignature(q, mvcc)
+				sig := makeNQSignature(q, nil)
 				if prev := index[sig.hash]; prev == nil {
 					index[sig.hash] = sig
 				} else if !sig.equal(prev) {

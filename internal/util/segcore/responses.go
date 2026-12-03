@@ -25,7 +25,7 @@ func (r *SearchResult) Release() {
 	r.cSearchResult = nil
 }
 
-// SplitByNQ returns independently owned ordinary ANN results for nonempty
+// SplitByNQ returns independently owned segment results for nonempty
 // member slices, before candidate selection, PK fill or Arrow export.
 func (r *SearchResult) SplitByNQ(nqs []int64) ([]*SearchResult, error) {
 	if len(nqs) == 0 {
@@ -41,6 +41,11 @@ func (r *SearchResult) SplitByNQ(nqs []int64) ([]*SearchResult, error) {
 		results[i] = &SearchResult{cSearchResult: ptr}
 	}
 	return results, nil
+}
+
+// ScanFeatureBits returns the features of this segment scan.
+func (r *SearchResult) ScanFeatureBits() uint64 {
+	return uint64(C.GetSearchResultFeatureBits(r.cSearchResult))
 }
 
 // SearchResultMetadata is the post-search information attached to a

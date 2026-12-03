@@ -1,64 +1,6 @@
 package sqscheduler
 
-import (
-	"bytes"
-	"encoding/binary"
-	"hash/maphash"
-	"sort"
-
-	"google.golang.org/protobuf/proto"
-
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-)
-
-// The fingerprint only selects a collision chain. Equal normalized descriptors
-// must hash alike; Add compares the complete descriptors before linking groups.
-var signatureSeed = maphash.MakeSeed()
-
-// Keep the large read-only plan and DSL in place. Encode the remaining
-// normalized protobuf fields once, before admission, including unknown fields.
-type nqSignature struct {
-	plan          []byte
-	dsl           string
-	options, mvcc []byte
-	hasMVCC       bool
-	hash          uint64
-}
-
-func makeNQSignature(normalized *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC) *nqSignature {
-	if normalized == nil {
-		return nil
-	}
-	q := normalized.Req
-	s := &nqSignature{plan: q.SerializedExprPlan, dsl: q.Dsl, hasMVCC: mvcc != nil}
-	q.SerializedExprPlan, q.Dsl = nil, "" // private headers from batchSignature
-	enc := proto.MarshalOptions{Deterministic: true}
-	var err error
-	if s.options, err = enc.Marshal(normalized); err != nil {
-		return nil
-	}
-	if s.mvcc, err = enc.Marshal(mvcc); err != nil {
-		return nil
-	}
-	var h maphash.Hash
-	h.SetSeed(signatureSeed)
-	var length [8]byte
-	frame := func(n int) { binary.LittleEndian.PutUint64(length[:], uint64(n)); h.Write(length[:]) }
-	frame(len(s.plan))
-	h.Write(s.plan)
-	frame(len(s.dsl))
-	h.WriteString(s.dsl)
-	frame(len(s.options))
-	h.Write(s.options)
-	h.Write(s.mvcc)
-	s.hash = h.Sum64()
-	return s
-}
-
-func (s *nqSignature) equal(other *nqSignature) bool {
-	return s.hasMVCC == other.hasMVCC && s.dsl == other.dsl && bytes.Equal(s.options, other.options) && bytes.Equal(s.mvcc, other.mvcc) && bytes.Equal(s.plan, other.plan)
-}
+import "sort"
 
 type signatureBucket struct {
 	first, last *stageRequest

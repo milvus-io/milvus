@@ -64,7 +64,7 @@ func newSQSchedulerMetrics(role string) *SQSchedulerMetrics {
 				Namespace: milvusNamespace,
 				Subsystem: role,
 				Name:      "search_group_nq",
-				Help:      "the number of queries of each grouped search task",
+				Help:      "Number of query vectors per search group. Legacy QueryNode samples once per request group; QueryView samples once per physical segment scan.",
 				Buckets:   buckets,
 			}, []string{
 				nodeIDLabelName,
@@ -80,7 +80,7 @@ func newSQSchedulerMetrics(role string) *SQSchedulerMetrics {
 				Namespace: milvusNamespace,
 				Subsystem: role,
 				Name:      "search_group_size",
-				Help:      "the number of tasks of each grouped search task",
+				Help:      "Number of member searches per group. Legacy QueryNode samples once per request group; QueryView samples once per physical segment scan.",
 				Buckets:   buckets,
 			}, []string{
 				nodeIDLabelName,

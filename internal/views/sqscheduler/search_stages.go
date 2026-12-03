@@ -9,7 +9,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 type SearchSegmentsInput struct {
@@ -17,7 +16,6 @@ type SearchSegmentsInput struct {
 	Prepared *execution.PreparedViewSearch
 	Reads    *PinnedSegments
 	Plan     *querypb.SearchRequest
-	MVCC     *viewpb.QueryPlanMVCC
 }
 
 type SearchCandidates struct {
@@ -42,6 +40,7 @@ type (
 
 		localRefine  bool
 		filterResult *internalpb.SearchResults
+		filterScans  atomic.Int64
 		hits         *execution.ViewSearchHits
 	}
 )
@@ -103,15 +102,8 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	reads, req := in.Reads, in.Plan
 	r := newStageRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = reads.Collection.IsGpuIndex()
-	r.search = &scheduledSearch{reads: reads, req: req, mvcc: in.MVCC}
-	r.search.prepare(reads.Collection.Schema())
-	if r.search.compat != nil {
-		for _, seg := range reads.Segments {
-			if seg.ReadIdentity != nil {
-				r.search.pendingReads++
-			}
-		}
-	}
+	r.search = &scheduledSearch{reads: reads, req: req}
+	r.search.prepare()
 	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), localRefine: r.search.localRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
 	b.refs.Store(2) // scan stage and handle
 	for i := range b.parts {
@@ -119,28 +111,42 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	}
 	r.search.candidate = SearchCandidates{state: b}
 	r.release = b.drop
-	r.visit = func(ctx context.Context, i int) error {
-		return b.parts[i].Scan(ctx, b.prepared, []segments.Segment{reads.Segments[i].Segment}, b.localRefine)
-	}
 	if req.GetFilterOnly() {
-		r.visit = finishAfterVisits(len(b.parts), r.visit, func(context.Context) error {
-			b.filterResult = execution.ViewFilterResult(b.parts)
-			return nil
-		})
+		b.filterScans.Store(int64(len(b.parts)))
+	}
+	r.visit = func(ctx context.Context, i int) error {
+		err := b.parts[i].Scan(ctx, b.prepared, []segments.Segment{reads.Segments[i].Segment}, b.localRefine)
+		if err == nil && req.GetFilterOnly() {
+			b.finishFilterScan()
+		}
+		return err
 	}
 	return r
 }
 
+// The last physical worker assembles this logical request's segment counts.
+func (b *searchState) finishFilterScan() {
+	if b.filterScans.Add(-1) == 0 {
+		b.filterResult = execution.ViewFilterResult(b.parts)
+	}
+}
+
 // The membership and local ordinal of a physical scan may differ for every segment.
-func scanMergedSegment(ctx context.Context, members []*stageTask) error {
+func scanMergedSegment(ctx context.Context, members []*stageTask) ([]error, error) {
 	inputs := make([]execution.SegmentSearchMember, len(members))
 	for i, entry := range members {
 		b := entry.request.search.candidate.state
-		inputs[i] = execution.SegmentSearchMember{Input: b.prepared, Part: b.parts[entry.index]}
+		inputs[i] = execution.SegmentSearchMember{Context: entry.request.ctx, Input: b.prepared, Part: b.parts[entry.index]}
 	}
 	head := members[0]
 	b := head.request.search.candidate.state
-	return execution.ScanMergedViewSegment(ctx, b.reads.Segments[head.index].Segment, inputs, b.localRefine)
+	memberErrors, err := execution.ScanMergedViewSegment(ctx, b.reads.Segments[head.index].Segment, inputs, b.localRefine)
+	if err == nil && head.request.search.req.GetFilterOnly() {
+		for _, entry := range members {
+			entry.request.search.candidate.state.finishFilterScan()
+		}
+	}
+	return memberErrors, err
 }
 
 func searchPhase[T any](h *SQHandle, b *searchState, name string, count int, visit func(context.Context, int) error, result func() T) (*Future[T], error) {
