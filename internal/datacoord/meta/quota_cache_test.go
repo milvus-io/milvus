@@ -19,18 +19,23 @@ package meta
 import (
 	"context"
 	"math/rand"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	metamocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -134,6 +139,44 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 	require.Contains(t, snapshot.Collections, int64(1))
 	require.False(t, snapshot.Collections[1].Present)
 	require.Zero(t, snapshot.TotalBytes)
+}
+
+func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
+	setQuotaTestParam(t, &Params.DataCoordCfg.SegmentIndexSummariesEnabled, "false")
+	catalog := metamocks.NewDataCoordCatalog(t)
+	segment := BuildSegment(1, 1, 1, "channel")
+	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).
+		Return([]*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
+		Return(metastore.ListResult{}, merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
+		Return(metastore.ListResult{}, nil).Once()
+	store := NewMetaStoreWithCollections(catalog, 1)
+
+	var discarded weak.Pointer[SegmentsInfo]
+	func() {
+		var rebuild func(*SegmentsInfo)
+		observe := mockey.Mock((*SegmentsInfo).RebuildFromStore).Origin(&rebuild).To(func(s *SegmentsInfo) {
+			rebuild(s)
+			discarded = weak.Make(s)
+		}).Build()
+		defer observe.UnPatch()
+		_, err := NewMeta(t.Context(), catalog, nil, store, nil, NoDomainMetas)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}()
+	require.NotEqual(t, weak.Pointer[SegmentsInfo]{}, discarded)
+
+	live, err := NewMeta(t.Context(), catalog, nil, store, nil, NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(live.CloseManifestCommitExecutor)
+	live.Segments.AcknowledgeQuotaSnapshot(live.Segments.ReadQuotaSnapshot(true))
+	store.PutCollection(&CollectionInfo{ID: 42})
+	require.Contains(t, live.Segments.ReadQuotaSnapshot(false).Collections, int64(42))
+
+	runtime.GC()
+	require.Nil(t, discarded.Value(), "the shared store retained the failed recovery")
+	runtime.KeepAlive(store)
 }
 
 func TestQuotaCacheCollectionSourceSwitch(t *testing.T) {
