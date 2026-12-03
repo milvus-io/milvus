@@ -61,7 +61,7 @@
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/SkipIndex.h"
 #include "segcore/indexing/FieldIndexCapability.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 #include "pb/plan.pb.h"
 #include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
@@ -108,38 +108,19 @@ class SegmentReadSnapshot {
         return nullptr;
     }
 
-    // Layout lookups can open lazy column-group metadata. Query callers must
-    // supply their context even when no raw data is being pinned yet.
-    virtual int64_t
-    chunk_size(FieldId f, int64_t c, OpContext* op_ctx = nullptr) const = 0;
-
-    virtual int64_t
-    num_rows_until_chunk(FieldId f,
-                         int64_t c,
-                         OpContext* op_ctx = nullptr) const = 0;
-
-    virtual std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId f,
-                        int64_t off,
-                        OpContext* op_ctx = nullptr) const = 0;
-
-    virtual int64_t
-    num_chunk_data(FieldId f, OpContext* op_ctx = nullptr) const = 0;
-
     virtual int64_t
     get_row_count() const = 0;
 
-    virtual std::pair<std::shared_ptr<ChunkedColumnInterface>,
-                      FieldSkipMetricsView>
+    virtual std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const = 0;
 
-    // Column-only accessor for the per-chunk hot loop. Returns a borrowed
+    // Column-only accessor for a logical read. Returns a borrowed
     // column pointer owned by the published state; callers must not retain it
     // past the request. Default implementation routes through
     // GetDataScanResources so test snapshots that only override the pair
     // accessor keep working; sealed snapshots override this with a zero
     // ref-count lookup.
-    virtual const ChunkedColumnInterface*
+    virtual const ColumnInterface*
     GetColumn(FieldId field_id) const {
         return GetDataScanResources(field_id).first.get();
     }
@@ -447,16 +428,7 @@ class SegmentInternalInterface : public SegmentInterface {
     GetGeometryCache(FieldId field_id) const;
 
     virtual void
-    prefetch_chunks(milvus::OpContext* op_ctx,
-                    FieldId field_id,
-                    const std::vector<int64_t>& chunk_ids) const {
-        // do nothing
-    }
-
-    // Convenience: prefetch all chunks of a field. Default impl enumerates
-    // [0, num_chunk(field_id)) and forwards to the typed overload.
-    virtual void
-    prefetch_chunks(milvus::OpContext* op_ctx, FieldId field_id) const {
+    PrefetchTimestamps(milvus::OpContext* op_ctx) const {
     }
 
     // Query scheduling hint. Implementations must not initialize lazy resources.
@@ -499,16 +471,16 @@ class SegmentInternalInterface : public SegmentInterface {
                                  int64_t count,
                                  TargetBitmapView valid_result) const = 0;
 
-    virtual std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field_id) const {
+    virtual std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const {
         return nullptr;
     }
 
-    virtual std::pair<std::shared_ptr<ChunkedColumnInterface>,
-                      FieldSkipMetricsView>
+    virtual std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const {
-        auto column = GetChunkedColumn(field_id);
-        auto view = FieldSkipMetricsView::FromProvider(column);
+        auto column = GetColumn(field_id);
+        auto view = FieldSkipMetricsView::FromProvider(
+            std::dynamic_pointer_cast<FieldChunkMetricsProvider>(column));
         return {std::move(column), std::move(view)};
     }
 

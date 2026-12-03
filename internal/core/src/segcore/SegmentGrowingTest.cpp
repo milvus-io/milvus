@@ -111,6 +111,105 @@ ManifestHasField(const milvus::test::V3SegmentTestData& test_data,
 
 }  // namespace
 
+TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
+    auto schema = std::make_shared<Schema>();
+    auto field = schema->AddDebugField("value", DataType::INT64, true);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    InsertRecordGrowing record(*schema, 2);
+    auto column = record.get_column(field);
+    ASSERT_NE(column, nullptr);
+    const std::array<int64_t, 6> values{10, 11, 12, 13, 14, 15};
+    const std::array<bool, 6> valid{true, false, true, true, false, true};
+    const auto data = CreateDataArrayFrom(
+        values.data(), valid.data(), values.size(), (*schema)[field]);
+    column->WriteRange(0, values.size(), *data);
+    record.ack_responder_->AddSegment(0, 5);
+    auto cursor =
+        column->Scan(nullptr, ScanOptions::ForData(1, TargetType::Int64));
+    ASSERT_TRUE(cursor);
+    record.ack_responder_->AddSegment(5, 6);
+    ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_EQ(batch.row_id_start, 1);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_FALSE(batch.validity[0]);
+    cursor->Seek(3);
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_EQ(batch.row_id_start, 3);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_EQ(batch.values.data_as<int64_t>()[0], 13);
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::ValidityOnly, &batch));
+    EXPECT_EQ(batch.row_id_start, 4);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_TRUE(batch.values.empty());
+    EXPECT_FALSE(batch.validity[0]);
+    EXPECT_FALSE(cursor->Next(1, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_THROW(cursor->Seek(6), SegcoreError);
+
+    const std::array<int32_t, 5> offsets{5, -77, 0, 1, 5};
+    TargetBitmap candidates(offsets.size(), true);
+    candidates[1] = false;
+    auto mask = candidates.view();
+    auto result =
+        column->Take(nullptr,
+                     {OffsetView::From(offsets.data(), offsets.size()),
+                      TargetType::Int64,
+                      nullptr,
+                      TakePinPolicy::Batch,
+                      &mask});
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->Get<int64_t>(0).value, 15);
+    EXPECT_EQ(result->Get<int64_t>(2).value, 10);
+    EXPECT_FALSE(result->IsValid(3));
+    EXPECT_EQ(result->Get<int64_t>(4).value, 15);
+    auto owned = result->GetOwn();
+    result.reset();
+    EXPECT_EQ(owned.values.data_as<int64_t>()[4], 15);
+    ASSERT_TRUE(owned.data_skipped);
+    EXPECT_TRUE(owned.data_skipped[1]);
+    EXPECT_FALSE(owned.validity[3]);
+
+    auto getter = column->OpenGetter<int64_t>(nullptr);
+    EXPECT_EQ(getter.Get(5), 15);
+    EXPECT_FALSE(getter.Get(1).has_value());
+}
+
+TEST(Growing, TextColumnOnlyExposesValidity) {
+    Schema schema;
+    const auto field = schema.AddDebugField("body", DataType::TEXT, true);
+    schema.set_primary_field_id(schema.AddDebugField("pk", DataType::INT64));
+    InsertRecordGrowing record(schema, 2);
+    const auto column = record.get_column(field);
+    ASSERT_TRUE(column);
+
+    // Validity reads must not dereference TEXT slots: body access belongs to LOB.
+    DataArray data;
+    auto* valid = data.mutable_scalars()->mutable_valid_data();
+    valid->Add(true);
+    valid->Add(false);
+    column->Validity()->set_data_raw(0, 2, &data, schema[field]);
+    record.ack_responder_->AddSegment(0, 2);
+
+    auto cursor =
+        column->Scan(nullptr, ScanOptions::ForData(0, TargetType::None));
+    ASSERT_TRUE(cursor);
+    ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(2, ScanReadMode::ValidityOnly, &batch));
+    EXPECT_TRUE(batch.values.empty());
+    EXPECT_TRUE(batch.validity[0]);
+    EXPECT_FALSE(batch.validity[1]);
+    const std::array<int32_t, 2> offsets{1, 0};
+    const auto rows = OffsetView::From(offsets.data(), offsets.size());
+    auto take = column->Take(nullptr, {rows, TargetType::None});
+    ASSERT_TRUE(take);
+    EXPECT_FALSE(take->IsValid(0));
+    EXPECT_TRUE(take->IsValid(1));
+    EXPECT_FALSE(
+        column->Scan(nullptr, ScanOptions::ForData(0, TargetType::StringView)));
+    EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
+}
+
 TEST(Growing, DeleteCount) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);

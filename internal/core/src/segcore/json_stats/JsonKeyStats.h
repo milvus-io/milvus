@@ -62,10 +62,9 @@
 #include "segcore/json_stats/utils.h"
 #include "log/Log.h"
 #include "mmap/ChunkedColumnFilter.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
-#include "segcore/SegcoreConfig.h"
 #include "storage/ChunkManager.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
@@ -171,18 +170,19 @@ class JsonKeyStats {
         using Value = std::variant<bool, int64_t, std::string>;
 
         std::optional<Value>
-        Get(milvus::OpContext* op_ctx, int64_t row_id);
+        Get(int64_t row_id);
 
      private:
         friend class JsonKeyStats;
-        ShreddingReader(std::shared_ptr<ChunkedColumnInterface> column,
-                        JSONType type)
-            : column_(std::move(column)), type_(type) {
-        }
+        ShreddingReader(std::shared_ptr<ColumnInterface> column,
+                        JSONType type,
+                        milvus::OpContext* ctx);
 
-        std::shared_ptr<ChunkedColumnInterface> column_;
-        JSONType type_;
-        std::unordered_map<int64_t, PinWrapper<Chunk*>> pins_;
+        std::shared_ptr<ColumnInterface> column_;
+        using Readers = std::variant<ColumnInterface::Getter<bool>,
+                                     ColumnInterface::Getter<int64_t>,
+                                     ColumnInterface::Getter<std::string_view>>;
+        Readers reader_;
     };
 
     // Checks path/type eligibility without loading stats. A supported path
@@ -195,22 +195,25 @@ class JsonKeyStats {
     std::unique_ptr<ShreddingReader>
     CreateShreddingReader(const std::string& pointer,
                           JSONType type,
-                          int64_t segment_rows) const;
+                          int64_t segment_rows,
+                          milvus::OpContext* ctx = nullptr) const;
 
-    PinWrapper<BsonInvertedIndex*>
+    cachinglayer::PinWrapper<BsonInvertedIndex*>
     GetBsonIndex(milvus::OpContext* op_ctx) const {
         if (bson_index_cache_slot_ == nullptr) {
-            return PinWrapper<BsonInvertedIndex*>(nullptr);
+            return cachinglayer::PinWrapper<BsonInvertedIndex*>(nullptr);
         }
-        auto ca = SemiInlineGet(bson_index_cache_slot_->PinCells(op_ctx, {0}));
+        auto ca = cachinglayer::SemiInlineGet(
+            bson_index_cache_slot_->PinCells(op_ctx, {0}));
         auto index = ca->get_cell_of(0);
-        return PinWrapper<BsonInvertedIndex*>(std::move(ca), index);
+        return cachinglayer::PinWrapper<BsonInvertedIndex*>(std::move(ca),
+                                                            index);
     }
 
     void
     ExecuteForSharedData(
         milvus::OpContext* op_ctx,
-        PinWrapper<BsonInvertedIndex*>& bson_index_cache,
+        cachinglayer::PinWrapper<BsonInvertedIndex*>& bson_index_cache,
         const std::string& path,
         std::function<void(BsonView bson, uint32_t row_id, uint32_t offset)>
             func) {
@@ -225,8 +228,26 @@ class JsonKeyStats {
             [this, &func, op_ctx](const uint32_t* row_id_array,
                                   const uint32_t* offset_array,
                                   const int64_t array_len) {
-                shared_column_->BulkRawBsonAt(
-                    op_ctx, func, row_id_array, offset_array, array_len);
+                if (array_len == 0) {
+                    return;
+                }
+                TakeOptions options;
+                options.offsets = OffsetView::From(row_id_array, array_len);
+                options.target_type = TargetType::StringView;
+                options.pin_policy = TakePinPolicy::Batch;
+                auto result = shared_column_->Take(op_ctx, options);
+                AssertInfo(result != nullptr,
+                           "BSON shared column does not support string take");
+                const auto values = result->Access<std::string_view>();
+                for (int64_t i = 0; i < array_len; ++i) {
+                    const auto bytes =
+                        values[i].value.value_or(std::string_view{});
+                    func(
+                        BsonView(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                 bytes.size()),
+                        row_id_array[i],
+                        offset_array[i]);
+                }
             });
     }
 
@@ -239,14 +260,31 @@ class JsonKeyStats {
         if (shredding_columns_.find(path) == shredding_columns_.end()) {
             return processed_size;
         }
-        auto column = shredding_columns_[path];
-        auto num_data_chunk = column->num_chunks();
-
-        for (size_t i = 0; i < num_data_chunk; i++) {
-            auto chunk_size = column->chunk_row_nums(i);
-            column->ApplyValidDataInChunk(
-                op_ctx, i, 0, chunk_size, valid_res + processed_size);
-            processed_size += chunk_size;
+        const auto& column = shredding_columns_.at(path);
+        const auto num_rows = column->NumRows();
+        AssertInfo(num_rows == valid_res.size(),
+                   "Column rows {} differ from validity output size {}",
+                   num_rows,
+                   valid_res.size());
+        if (!column->IsNullable() || num_rows == 0) {
+            return num_rows;
+        }
+        auto cursor =
+            column->Scan(op_ctx, ScanOptions::ForData(0, TargetType::None));
+        AssertInfo(cursor != nullptr,
+                   "Shredding column {} does not support validity scan",
+                   path);
+        ScanBatch batch;
+        while (processed_size < num_rows) {
+            const auto remaining = num_rows - processed_size;
+            AssertInfo(
+                cursor->Next(remaining, ScanReadMode::ValidityOnly, &batch) &&
+                    batch.row_id_start == processed_size && batch.size > 0 &&
+                    batch.size <= remaining,
+                "Incomplete shredding validity scan at {}",
+                processed_size);
+            batch.validity.ApplyMask(valid_res + processed_size, batch.size);
+            processed_size += batch.size;
         }
         AssertInfo(processed_size == valid_res.size(),
                    "Processed size {} is not equal to num_rows {}",
@@ -277,7 +315,7 @@ class JsonKeyStats {
                 });
         }
         return ScanShreddingData<T>(
-            op_ctx, path, func, filter, res, valid_res, values...);
+            op_ctx, path, func, filter, nullptr, res, valid_res, values...);
     }
 
     // EXISTS has already resolved the rows set in resolved. Skip their entire
@@ -291,27 +329,8 @@ class JsonKeyStats {
                                        TargetBitmapView res,
                                        TargetBitmapView valid_res,
                                        TargetBitmapView resolved) {
-        const auto it = shredding_columns_.find(path);
-        if (it == shredding_columns_.end()) {
-            return 0;
-        }
-        const auto& column = it->second;
-        column->Prepare(op_ctx);
-        AssertInfo(resolved.size() >= column->NumRows(),
-                   "Resolved bitmap is shorter than shredding column {}",
-                   path);
-        auto filter = std::make_shared<milvus::detail::ColumnFilter>(
-            milvus::detail::ColumnFilter::MetricsSource::PreloadedStatistics,
-            [column, resolved](int64_t cell_id) {
-                const auto start = column->GetNumRowsUntilChunk(cell_id);
-                const auto size = column->chunk_row_nums(cell_id);
-                return resolved.view(start, size).all();
-            },
-            // These rows already have their final result. Their array-column
-            // validity must not trigger a payload pin or clear that result.
-            /*skipped_validity_required=*/false);
         return ScanShreddingData<T>(
-            op_ctx, path, func, filter, res, valid_res, resolved);
+            op_ctx, path, func, nullptr, &resolved, res, valid_res, resolved);
     }
 
  private:
@@ -321,6 +340,7 @@ class JsonKeyStats {
                       const std::string& path,
                       FUNC& func,
                       milvus::detail::ColumnFilterPtr filter,
+                      const TargetBitmapView* resolved,
                       TargetBitmapView res,
                       TargetBitmapView valid_res,
                       ValTypes... values) {
@@ -330,23 +350,25 @@ class JsonKeyStats {
             return processed_size;
         }
         const auto& column = shredding_columns_.at(path);
+        if (resolved) {
+            column->Prepare(op_ctx);
+        }
         const auto num_rows = column->NumRows();
+        AssertInfo(!resolved || resolved->size() >= num_rows,
+                   "Resolved bitmap is shorter than shredding column {}",
+                   path);
         AssertInfo(res.size() >= num_rows && valid_res.size() >= num_rows,
                    "Shredding scan output is shorter than column {} rows {}",
                    path,
                    num_rows);
-        const auto pin_policy =
-            segcore::SegcoreConfig::default_config().get_scan_cursor_owns_pin()
-                ? ChunkedColumnInterface::ScanPinPolicy::CursorOwned
-                : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
-        auto options = ChunkedColumnInterface::ScanOptions::ForData(
-            0, TargetTypeOf<T>(), pin_policy);
+        auto options =
+            ColumnInterface::ScanOptions::ForData(0, TargetTypeOf<T>());
         options.filter = std::move(filter);
         auto cursor = column->Scan(op_ctx, options);
         AssertInfo(cursor != nullptr,
                    "Shredding column {} does not support data scan",
                    path);
-        ChunkedColumnInterface::ScanBatch batch;
+        ColumnInterface::ScanBatch batch;
         // Bound temporary string/BSON view arrays. Fixed-width values borrow
         // the chunk's span without materializing a view array, so let Scan
         // stop at physical chunk boundaries rather than repinning every 8192
@@ -354,10 +376,24 @@ class JsonKeyStats {
         const int64_t max_batch_size = std::is_arithmetic_v<T>
                                            ? num_rows
                                            : DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
-        while (
-            cursor->Next(max_batch_size,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch)) {
+        while (processed_size < num_rows) {
+            if (resolved && (*resolved)[processed_size]) {
+                // EXISTS already knows these rows, including their validity.
+                // Seek before Next so a fully resolved block is never pinned.
+                const auto next =
+                    resolved->view(processed_size, num_rows - processed_size)
+                        .find_first(false);
+                if (!next) {
+                    return num_rows;
+                }
+                processed_size += *next;
+                cursor->Seek(processed_size);
+            }
+            if (!cursor->Next(max_batch_size,
+                              ColumnInterface::ScanReadMode::DataAndValidity,
+                              &batch)) {
+                break;
+            }
             AssertInfo(batch.row_id_start == processed_size && batch.size > 0 &&
                            batch.size <= max_batch_size &&
                            batch.size <= num_rows - processed_size,
@@ -759,12 +795,12 @@ class JsonKeyStats {
     std::vector<std::string> field_names_;
     // field_name -> column
     mutable std::unordered_map<std::string,
-                               std::shared_ptr<milvus::ChunkedColumnInterface>>
+                               std::shared_ptr<milvus::ColumnInterface>>
         shredding_columns_;
     std::string mmap_filepath_;
 
     std::string shared_column_field_name_;
-    std::shared_ptr<milvus::ChunkedColumnInterface> shared_column_;
+    std::shared_ptr<milvus::ColumnInterface> shared_column_;
     // TODO: unify this per-layout chunk-skipping statistic with ordinary column
     // zone maps when typed sub-columns use the shared column interface. Keeping
     // separate copies duplicates the same pruning concept.

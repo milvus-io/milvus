@@ -78,11 +78,9 @@ class ObservedSegment : public ChunkedSegmentSealedImpl {
     }
 
     void
-    prefetch_chunks(OpContext* ctx, FieldId field) const override {
-        if (field == TimestampFieldID) {
-            ++timestamp_warm_reads;
-        }
-        ChunkedSegmentSealedImpl::prefetch_chunks(ctx, field);
+    PrefetchTimestamps(OpContext* ctx) const override {
+        ++timestamp_warm_reads;
+        ChunkedSegmentSealedImpl::PrefetchTimestamps(ctx);
     }
 
     bool
@@ -347,7 +345,7 @@ TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
 
 class BlockingColumn final : public TestMetricsColumn {
  public:
-    BlockingColumn(std::shared_ptr<ChunkedColumnInterface> column,
+    BlockingColumn(std::shared_ptr<ChunkStorage> column,
                    std::shared_future<void> gate)
         : TestMetricsColumn(std::move(column), {}), gate_(std::move(gate)) {
     }
@@ -361,6 +359,13 @@ class BlockingColumn final : public TestMetricsColumn {
             ctx->storage_usage.scanned_cold_bytes.fetch_add(kPrefetchColdBytes);
         }
     }
+    void
+    PrefetchFrom(OpContext* ctx,
+                 int64_t,
+                 const milvus::detail::ColumnFilterPtr&) const override {
+        PrefetchChunks(ctx, {});
+    }
+
     mutable std::promise<void> entered;
     mutable bool saw_cancellation{false};
 
@@ -433,7 +438,8 @@ TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {
                         field, segment_->CaptureReadSnapshot());
                 warm(nullptr);
             } else {
-                segment_->prefetch_chunks(nullptr, field);
+                segment_->GetDataScanResources(field).first->PrefetchFrom(
+                    nullptr, 0, {});
             }
         });
         auto entered = column->entered.get_future().wait_for(5s);

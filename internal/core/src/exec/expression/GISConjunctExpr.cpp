@@ -352,7 +352,7 @@ PhyGISRefineConjunctExpr::PrefetchRawData(OpContext* ctx) {
     }
     // No cache and no index: survivors are bounded only by the scalar mask and
     // may span the whole column, so the base full-column warm-up pays off.
-    SegmentExpr::PrefetchRawData(ctx, field_id_);
+    SegmentExpr::PrefetchRawData(ctx);
 }
 
 void

@@ -57,10 +57,8 @@
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
-#include "mmap/ChunkedColumnInterface.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "query/PlanProto.h"
-#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentGrowingImpl.h"
@@ -73,12 +71,6 @@ template <typename T>
 using index_value_t =
     std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
 
-enum class DataAccessMode {
-    Uninitialized,
-    Chunk,
-    Scan,
-};
-
 // Skip filtering may omit a nullable chunk only when its consumer treats
 // UNKNOWN like FALSE. Otherwise evaluate the data normally (e.g. below NOT).
 inline constexpr bool
@@ -86,11 +78,7 @@ CanUseSkipFilter(bool is_nullable, bool null_rejecting) {
     return !is_nullable || null_rejecting;
 }
 
-// Per-chunk skip verdict for one expression. The view was resolved once for
-// the expression's field (SegmentExpr::skip_view_), so implementations index
-// it by chunk_id and never repeat the field lookups.
-using SkipChunkFn =
-    std::function<bool(const FieldSkipMetricsView&, int64_t chunk_id)>;
+using SkipPredicate = FieldSkipMetricsView::Predicate;
 
 // Logical element count of one ARRAY row, null elements included.
 template <typename ArrayType>
@@ -664,7 +652,6 @@ class SegmentExpr : public Expr {
           consistency_level_(consistency_level),
           is_json_contains_(is_json_contains),
           plan_options_(plan_options) {
-        size_per_chunk_ = segment_->size_per_chunk();
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -694,27 +681,18 @@ class SegmentExpr : public Expr {
         // selected inventory entry only after short-circuit and raw-data
         // fallbacks have been ruled out.
 
-        // Snapshot field-data availability together with num_data_chunk_.
-        // Execution-path selection may happen later, after a concurrent
-        // reopen/load publishes a different segment state; both decisions must
-        // observe the same construction-time view.
+        // Index-only fallbacks must not change if a later load publishes field data.
         has_field_data_at_init_ = segment_->HasFieldData(field_id_);
-        if (has_field_data_at_init_) {
-            if (segment_->is_chunked()) {
-                num_data_chunk_ = NumChunkData(field_id_);
-            } else {
-                num_data_chunk_ = upper_div(active_count_, size_per_chunk_);
-            }
+        auto [column, view] = CaptureDataScanResources();
+        skip_view_ = std::move(view);
+        if (has_field_data_at_init_ && column &&
+            segment_->type() == SegmentType::Sealed) {
+            column->Prepare(op_ctx_);
         }
-
-        // Resolve this field's skip metrics once, from the same
-        // construction-time view as num_data_chunk_ above. Prefetch and every
-        // scan path then index the view by chunk_id; the field lookups are not
-        // repeated per cell, and the view pins the column generation whose
-        // layout num_data_chunk_ describes.
-        skip_view_ = snapshot_
-                         ? snapshot_->GetDataScanResources(field_id_).second
-                         : segment_->GetFieldSkipMetrics(field_id_);
+        has_data_rows_at_init_ = has_field_data_at_init_ &&
+                                 (segment_->type() == SegmentType::Growing
+                                      ? active_count_ > 0
+                                      : !column || column->NumRows() != 0);
     }
 
     // A null-rejecting consumer (top-level filter, or AND/OR above -- see
@@ -769,148 +747,10 @@ class SegmentExpr : public Expr {
                          : segment_->GetFieldSkipMetrics(field_id_);
     }
 
-    // Metadata reads through the pinned snapshot when available, else fall
-    // back to the segment (growing segments / non-pinned paths). The fallback
-    // keeps every call identical to the pre-pin behavior.
-    int64_t
-    ChunkSize(FieldId field_id, int64_t chunk_id) const {
-        return snapshot_ ? snapshot_->chunk_size(field_id, chunk_id, op_ctx_)
-                         : segment_->chunk_size(field_id, chunk_id, op_ctx_);
-    }
-
-    int64_t
-    NumRowsUntilChunk(FieldId field_id, int64_t chunk_id) const {
-        return snapshot_ ? snapshot_->num_rows_until_chunk(
-                               field_id, chunk_id, op_ctx_)
-                         : segment_->num_rows_until_chunk(
-                               field_id, chunk_id, op_ctx_);
-    }
-
-    std::pair<int64_t, int64_t>
-    GetChunkByOffset(FieldId field_id, int64_t offset) const {
-        return snapshot_
-                   ? snapshot_->get_chunk_by_offset(field_id, offset, op_ctx_)
-                   : segment_->get_chunk_by_offset(field_id, offset, op_ctx_);
-    }
-
-    int64_t
-    NumChunkData(FieldId field_id) const {
-        return snapshot_ ? snapshot_->num_chunk_data(field_id, op_ctx_)
-                         : segment_->num_chunk_data(field_id, op_ctx_);
-    }
-
     std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const {
         return snapshot_ ? snapshot_->GetStructElementOffsets(field_id)
                          : segment_->GetStructElementOffsets(field_id);
-    }
-
-    // Pinned sealed chunk data view. When a request-scoped snapshot is bound,
-    // read the column from the frozen published state (same generation as the
-    // chunk boundaries above); otherwise fall back to the segment.
-    template <typename T>
-    PinWrapper<Span<T>>
-    GetChunkData(FieldId field_id, int64_t chunk_id) const {
-        if (snapshot_) {
-            auto* column = snapshot_->GetColumn(field_id);
-            AssertInfo(column != nullptr,
-                       "field {} must exist when getting chunk data",
-                       field_id.get());
-            return column->Span(op_ctx_, chunk_id)
-                .template transform<Span<T>>([](SpanBase&& span_base) {
-                    return static_cast<Span<T>>(span_base);
-                });
-        }
-        return segment_->chunk_data<T>(op_ctx_, field_id, chunk_id);
-    }
-
-    // Pinned sealed chunk view. Dispatches to the concrete column view
-    // (string / array / array-value / vector-array) through the frozen
-    // snapshot column; growing and non-pinned paths fall back to the segment.
-    template <typename ViewType>
-    PinWrapper<std::pair<std::vector<ViewType>, ValidityView>>
-    GetChunkView(FieldId field_id,
-                 int64_t chunk_id,
-                 std::optional<std::pair<int64_t, int64_t>> offset_len =
-                     std::nullopt) const {
-        if (snapshot_) {
-            auto* column = snapshot_->GetColumn(field_id);
-            AssertInfo(column != nullptr,
-                       "field {} must exist when getting chunk view",
-                       field_id.get());
-            if constexpr (std::is_same_v<ViewType, std::string_view>) {
-                return column->StringViews(op_ctx_, chunk_id, offset_len);
-            } else if constexpr (std::is_same_v<ViewType, ArrayView>) {
-                return column->ArrayViews(op_ctx_, chunk_id, offset_len);
-            } else if constexpr (std::is_same_v<ViewType, ArrayValueView>) {
-                return column->ArrayValueViews(op_ctx_, chunk_id, offset_len);
-            } else if constexpr (std::is_same_v<ViewType, VectorArrayView>) {
-                return column->VectorArrayViews(op_ctx_, chunk_id, offset_len);
-            } else if constexpr (std::is_same_v<ViewType, Json>) {
-                auto pw = column->StringViews(op_ctx_, chunk_id, offset_len);
-                auto& [string_views, valid_data] = pw.get();
-                std::vector<ViewType> res;
-                res.reserve(string_views.size());
-                for (const auto& str_view : string_views) {
-                    res.emplace_back(Json(str_view));
-                }
-                std::pair<std::vector<ViewType>, ValidityView> content{
-                    std::move(res), std::move(valid_data)};
-                return PinWrapper<
-                    std::pair<std::vector<ViewType>, ValidityView>>(
-                    std::move(pw), std::move(content));
-            }
-        }
-        return segment_->chunk_view<ViewType>(
-            op_ctx_, field_id, chunk_id, offset_len);
-    }
-
-    // Pinned sealed chunk views by offsets. Dispatches through the frozen
-    // snapshot column; growing and non-pinned paths fall back to the segment.
-    template <typename ViewType>
-    PinWrapper<std::pair<std::vector<ViewType>, FixedVector<bool>>>
-    GetChunkViewsByOffsets(FieldId field_id,
-                           int64_t chunk_id,
-                           const FixedVector<int32_t>& offsets) const {
-        if (snapshot_) {
-            auto* column = snapshot_->GetColumn(field_id);
-            AssertInfo(column != nullptr,
-                       "field {} must exist when getting chunk views by "
-                       "offsets",
-                       field_id.get());
-            if constexpr (std::is_same_v<ViewType, std::string_view>) {
-                return column->StringViewsByOffsets(op_ctx_, chunk_id, offsets);
-            } else if constexpr (std::is_same_v<ViewType, Json>) {
-                auto pw =
-                    column->StringViewsByOffsets(op_ctx_, chunk_id, offsets);
-                auto& [string_views, valid_data] = pw.get();
-                std::vector<ViewType> res;
-                res.reserve(string_views.size());
-                for (const auto& view : string_views) {
-                    res.emplace_back(view);
-                }
-                std::pair<std::vector<ViewType>, FixedVector<bool>> content{
-                    std::move(res), std::move(valid_data)};
-                return PinWrapper<
-                    std::pair<std::vector<ViewType>, FixedVector<bool>>>(
-                    std::move(pw), std::move(content));
-            } else if constexpr (std::is_same_v<ViewType, ArrayView>) {
-                return column->ArrayViewsByOffsets(op_ctx_, chunk_id, offsets);
-            } else if constexpr (std::is_same_v<ViewType, ArrayValueView>) {
-                return column->ArrayValueViewsByOffsets(
-                    op_ctx_, chunk_id, offsets);
-            }
-        }
-        return segment_->chunk_views_by_offsets<ViewType>(
-            op_ctx_, field_id, chunk_id, offsets);
-    }
-
-    // Global row offset of (chunk, chunk_pos) within the segment.
-    int64_t
-    RowOffsetInSegment(size_t chunk, int64_t chunk_pos) const {
-        return segment_->is_chunked()
-                   ? NumRowsUntilChunk(field_id_, chunk) + chunk_pos
-                   : static_cast<int64_t>(chunk) * size_per_chunk_ + chunk_pos;
     }
 
     ExprExecPath
@@ -945,128 +785,14 @@ class SegmentExpr : public Expr {
     }
 
     void
-    AdvanceDataChunkCursor(int64_t rows) {
-        AssertInfo(
-            rows >= 0 && current_data_global_pos_ + rows <= active_count_,
-            "data chunk advance {} from {} exceeds row count {}",
-            rows,
-            current_data_global_pos_,
-            active_count_);
-        int64_t advanced = 0;
-        for (size_t i = current_data_chunk_;
-             i < num_data_chunk_ && advanced < rows;
-             ++i) {
-            const auto data_pos =
-                i == current_data_chunk_ ? current_data_chunk_pos_ : 0;
-            int64_t chunk_rows;
-            if (segment_->is_chunked()) {
-                chunk_rows = ChunkSize(field_id_, i);
-            } else {
-                chunk_rows = i == num_data_chunk_ - 1 &&
-                                     active_count_ % size_per_chunk_ != 0
-                                 ? active_count_ % size_per_chunk_
-                                 : size_per_chunk_;
-            }
-            const auto size = std::min(chunk_rows - data_pos, rows - advanced);
-            if (size <= 0) {
-                continue;
-            }
-            current_data_chunk_ = i;
-            current_data_chunk_pos_ = data_pos + size;
-            advanced += size;
-        }
-        AssertInfo(advanced == rows,
-                   "data chunk cursor advanced {} rows, expected {}",
-                   advanced,
-                   rows);
-    }
-
-    void
     AdvanceDataCursor(int64_t rows) {
-        // The segment offset is the common execution-window position. Before
-        // the access mode is selected, also advance the legacy Chunk cursor so
-        // fallback remains possible. Once Scan is selected its retained cursor
-        // uses only the segment offset; Chunk coordinates are no longer read or
-        // kept synchronized.
-        if (data_access_mode_ != DataAccessMode::Scan && num_data_chunk_ > 0) {
-            AdvanceDataChunkCursor(rows);
-        }
-        current_data_global_pos_ += rows;
-    }
-
-    // Apply field nullability to an already-initialized valid_result bitmap.
-    // Pinned path reads the column from the frozen snapshot so the validity
-    // data comes from the same generation as the chunk boundaries above.
-    void
-    ApplyFieldValidData(milvus::OpContext* op_ctx,
-                        FieldId field_id,
-                        int64_t chunk_id,
-                        int64_t offset,
-                        int64_t size,
-                        TargetBitmapView valid_result) const {
-        if (size == 0) {
-            return;
-        }
-        if (snapshot_) {
-            auto* column = snapshot_->GetColumn(field_id);
-            AssertInfo(column != nullptr,
-                       "field {} column must exist when validity is requested",
-                       field_id.get());
-            column->ApplyValidDataInChunk(
-                op_ctx, chunk_id, offset, size, valid_result);
-        } else {
-            segment_->ApplyFieldValidData(
-                op_ctx, field_id, chunk_id, offset, size, valid_result);
-        }
-    }
-
-    // Apply field nullability for segment-level row offsets. Pinned path reads
-    // the column from the frozen snapshot, same generation as all reads above.
-    void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const {
-        if (count == 0) {
-            return;
-        }
-        if (snapshot_) {
-            auto* column = snapshot_->GetColumn(field_id);
-            AssertInfo(column != nullptr,
-                       "field {} column must exist when validity is requested",
-                       field_id.get());
-            if (!column->IsNullable()) {
-                return;
-            }
-            column->BulkIsValid(
-                op_ctx,
-                [&valid_result](bool is_valid, size_t i) {
-                    if (!is_valid) {
-                        valid_result[i] = false;
-                    }
-                },
-                offsets,
-                count);
-        } else {
-            segment_->ApplyFieldValidDataByOffsets(
-                op_ctx, field_id, offsets, count, valid_result);
-        }
-    }
-
-    // Legacy Chunk readers advance current_data_chunk_ and
-    // current_data_chunk_pos_ while consuming a batch. Keep the canonical
-    // segment offset synchronized without changing that existing read path.
-    void
-    CommitLegacyDataProgress(int64_t processed_rows) {
         AssertInfo(
-            processed_rows >= 0 &&
-                current_data_global_pos_ + processed_rows <= active_count_,
-            "data chunk progress {} from {} exceeds row count {}",
-            processed_rows,
+            rows >= 0 && rows <= active_count_ - current_data_global_pos_,
+            "invalid expression window at {} of {}: {} rows",
             current_data_global_pos_,
-            active_count_);
-        current_data_global_pos_ += processed_rows;
+            active_count_,
+            rows);
+        current_data_global_pos_ += rows;
     }
 
     void
@@ -1127,19 +853,19 @@ class SegmentExpr : public Expr {
     }
 
     template <typename T>
-    static ChunkedColumnInterface::TargetType
+    static ColumnInterface::TargetType
     DataTargetType() {
         return milvus::TargetTypeOf<T>();
     }
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     CaptureDataScanResources() const {
         return snapshot_ ? snapshot_->GetDataScanResources(field_id_)
                          : segment_->GetDataScanResources(field_id_);
     }
 
     void
-    EnsureDataTakeResources(const SkipChunkFn& skip_func) {
+    EnsureDataTakeResources(const SkipPredicate& skip_func) {
         if (data_take_resources_initialized_) {
             return;
         }
@@ -1147,99 +873,83 @@ class SegmentExpr : public Expr {
         auto resources = CaptureDataScanResources();
         data_take_column_ = std::move(resources.first);
         data_take_filter_ =
-            BindColumnFilter(skip_func, std::move(resources.second));
+            BindColumnFilter(skip_func,
+                             std::move(resources.second),
+                             !CanUseSkipFilter(is_nullable_, null_rejecting_));
     }
 
     detail::ColumnFilterPtr
-    BindColumnFilter(const SkipChunkFn& skip_func,
-                     FieldSkipMetricsView view) const {
+    BindColumnFilter(const SkipPredicate& skip_func,
+                     FieldSkipMetricsView view,
+                     bool skipped_validity_required) const {
         if (!skip_func || !view.HasMetrics()) {
             return {};
         }
         return std::make_shared<const detail::ColumnFilter>(
             detail::ColumnFilter::MetricsSource::PreloadedStatistics,
-            [skip_func = skip_func, view = std::move(view)](int64_t cell_id) {
-                return skip_func(view, cell_id);
-            },
-            !CanUseSkipFilter(is_nullable_, null_rejecting_));
+            std::move(view).Bind(skip_func),
+            skipped_validity_required);
     }
 
     template <typename T>
-    ChunkedColumnInterface::ScanCursor*
-    EnsureDataScanCursor(const SkipChunkFn& skip_func) {
+    ColumnInterface::ScanCursor*
+    EnsureDataScanCursor(const SkipPredicate& skip_func) {
         const auto target_type = DataTargetType<T>();
         return EnsureDataScanCursor(target_type, skip_func);
     }
 
-    ChunkedColumnInterface::ScanCursor*
+    ColumnInterface::ScanCursor*
     EnsureValidityScanCursor() {
-        return EnsureDataScanCursor(ChunkedColumnInterface::TargetType::None,
-                                    {});
+        return EnsureDataScanCursor(ColumnInterface::TargetType::None, {});
     }
 
-    ChunkedColumnInterface::ScanCursor*
-    EnsureDataScanCursor(ChunkedColumnInterface::TargetType target_type,
-                         const SkipChunkFn& skip_func) {
-        if (data_access_mode_ == DataAccessMode::Chunk) {
-            return nullptr;
-        }
-        if (data_access_mode_ == DataAccessMode::Scan) {
+    ColumnInterface::ScanCursor*
+    EnsureDataScanCursor(ColumnInterface::TargetType target_type,
+                         const SkipPredicate& skip_func,
+                         bool prefetch = true) {
+        if (data_scan_cursor_) {
             AssertInfo(data_scan_target_type_ == target_type,
                        "data scan contract changed after backend selection");
-            AssertInfo(data_scan_cursor_ != nullptr,
-                       "data scan mode has no cursor for field {}",
-                       field_id_.get());
             return data_scan_cursor_.get();
         } else {
             auto resources = CaptureDataScanResources();
             data_scan_column_ = std::move(resources.first);
             if (data_scan_column_ == nullptr) {
-                data_access_mode_ = DataAccessMode::Chunk;
                 return nullptr;
             }
             data_scan_target_type_ = target_type;
-            data_scan_filter_ =
-                BindColumnFilter(skip_func, std::move(resources.second));
+            data_scan_filter_ = BindColumnFilter(
+                skip_func,
+                std::move(resources.second),
+                !CanUseSkipFilter(is_nullable_, null_rejecting_));
         }
 
         const auto cursor_prefetch =
-            target_type != ChunkedColumnInterface::TargetType::None &&
+            prefetch && target_type != ColumnInterface::TargetType::None &&
             !raw_prefetch_attempted_;
 
-        const auto pin_policy =
-            segcore::SegcoreConfig::default_config().get_scan_cursor_owns_pin()
-                ? ChunkedColumnInterface::ScanPinPolicy::CursorOwned
-                : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
-        auto options = ChunkedColumnInterface::ScanOptions::ForData(
-            current_data_global_pos_, target_type, pin_policy, cursor_prefetch);
+        auto options = ColumnInterface::ScanOptions::ForData(
+            current_data_global_pos_, target_type);
+        options.prefetch = cursor_prefetch;
         options.filter = data_scan_filter_;
         data_scan_cursor_ = data_scan_column_->Scan(op_ctx_, options);
-        if (data_scan_cursor_ == nullptr) {
-            AssertInfo(data_access_mode_ != DataAccessMode::Scan,
-                       "data scan backend stopped supporting field {}",
-                       field_id_.get());
-            data_scan_filter_.reset();
-            data_scan_column_.reset();
-            data_access_mode_ = DataAccessMode::Chunk;
+        if (!data_scan_cursor_)
             return nullptr;
-        }
         if (cursor_prefetch) {
             raw_prefetch_attempted_ = true;
             raw_data_prefetch_deferred_ = false;
         }
-        data_access_mode_ = DataAccessMode::Scan;
         return data_scan_cursor_.get();
     }
 
     static bool
-    UsesLegacyChunkPrefetch(const ChunkedColumnInterface* column) {
+    UsesRawPrefetch(const ColumnInterface* column) {
         return column == nullptr ||
-               column->GetLocalFormat() ==
-                   ChunkedColumnInterface::LocalFormat::Raw;
+               column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
     }
 
     static void
-    ApplyScanValidity(const ChunkedColumnInterface::ScanBatch& batch,
+    ApplyScanValidity(const ColumnInterface::ScanBatch& batch,
                       int64_t batch_pos,
                       TargetBitmapView res,
                       TargetBitmapView valid_res,
@@ -1719,32 +1429,13 @@ class SegmentExpr : public Expr {
         return batch_size;
     }
 
-    // Evaluate scalar candidates selected by offset input. The segment cursor
-    // does not move, but the callback may maintain a batch-local bitmap cursor.
-    template <typename T, typename BatchEvaluator, typename... ValTypes>
-    int64_t
-    ProcessDataByOffsetsByChunkFallback(BatchEvaluator evaluate_batch,
-                                        const SkipChunkFn& skip_func,
-                                        OffsetVector* input,
-                                        TargetBitmapView res,
-                                        TargetBitmapView valid_res,
-                                        const ValTypes&... values) {
-        return ProcessDataByOffsetsImpl<T>(evaluate_batch,
-                                           skip_func,
-                                           input,
-                                           res,
-                                           valid_res,
-                                           nullptr,
-                                           values...);
-    }
-
     // Candidate-mask-aware entry point for expressions whose index-only path
     // must prune before Reverse_Lookup. Raw-data callbacks still own their
     // per-row mask checks.
     template <typename T, typename BatchEvaluator, typename... ValTypes>
     int64_t
     ProcessDataByOffsetsWithMask(BatchEvaluator evaluate_batch,
-                                 const SkipChunkFn& skip_func,
+                                 const SkipPredicate& skip_func,
                                  OffsetVector* input,
                                  TargetBitmapView res,
                                  TargetBitmapView valid_res,
@@ -1752,7 +1443,7 @@ class SegmentExpr : public Expr {
                                  const ValTypes&... values) {
         if constexpr (!std::is_same_v<T, VectorArrayView> &&
                       !std::is_same_v<T, ArrayValueView>) {
-            if (UseIndexCursor() && num_data_chunk_ == 0) {
+            if (UseIndexCursor() && !has_data_rows_at_init_) {
                 return ProcessIndexLookupByOffsetsImpl<T>(evaluate_batch,
                                                           input,
                                                           res,
@@ -1762,343 +1453,28 @@ class SegmentExpr : public Expr {
             }
         }
 
-        const auto processed_size =
-            ProcessDataByOffsetsByTake<T>(evaluate_batch,
-                                          skip_func,
-                                          input,
-                                          res,
-                                          valid_res,
-                                          &candidate_mask,
-                                          values...);
-        if (processed_size >= 0) {
-            return processed_size;
-        }
-        return ProcessDataByOffsetsImpl<T>(evaluate_batch,
-                                           skip_func,
-                                           input,
-                                           res,
-                                           valid_res,
-                                           &candidate_mask,
-                                           values...);
-    }
-
-    template <typename T, typename BatchEvaluator, typename... ValTypes>
-    int64_t
-    ProcessDataByOffsetsImpl(BatchEvaluator evaluate_batch,
-                             const SkipChunkFn& skip_func,
-                             OffsetVector* input,
-                             TargetBitmapView res,
-                             TargetBitmapView valid_res,
-                             const TargetBitmapView* candidate_mask,
-                             const ValTypes&... values) {
-        int64_t processed_size = 0;
-        const bool has_candidate_mask =
-            candidate_mask != nullptr && !candidate_mask->empty();
-        AssertInfo(
-            !has_candidate_mask || candidate_mask->size() == input->size(),
-            "candidate mask size {} does not match offset input {}",
-            candidate_mask == nullptr ? 0 : candidate_mask->size(),
-            input->size());
-        auto apply_skipped_validity = [&](ValidityView validity,
-                                          int64_t logical_pos) {
-            if (!has_candidate_mask || (*candidate_mask)[logical_pos]) {
-                ApplyValidData(
-                    validity, res + logical_pos, valid_res + logical_pos, 1);
-            }
-        };
-
-        // index reverse lookup (only for ScalarIndex path)
-        if constexpr (!std::is_same_v<T, VectorArrayView> &&
-                      !std::is_same_v<T, ArrayValueView>) {
-            if (UseIndexCursor() && num_data_chunk_ == 0) {
-                return ProcessIndexLookupByOffsetsImpl<T>(evaluate_batch,
-                                                          input,
-                                                          res,
-                                                          valid_res,
-                                                          candidate_mask,
-                                                          values...);
-            }
-        }
-
-        // Read arbitrary offsets from non-owning view columns. Input order is
-        // preserved, while adjacent candidates in the same chunk share one
-        // pin and one batch-view construction.
-        auto process_offset_views = [&]<typename ViewType>() -> int64_t {
-            FixedVector<int32_t> batch_offsets;
-            size_t input_pos = 0;
-            int64_t chunk_id = 0;
-            int64_t chunk_offset = 0;
-            if (!input->empty()) {
-                auto resolved = GetChunkByOffset(field_id_, (*input)[0]);
-                chunk_id = resolved.first;
-                chunk_offset = resolved.second;
-            }
-
-            while (input_pos < input->size()) {
-                const auto run_chunk_id = chunk_id;
-                batch_offsets.clear();
-                batch_offsets.push_back(static_cast<int32_t>(chunk_offset));
-                ++input_pos;
-                while (input_pos < input->size()) {
-                    auto resolved =
-                        GetChunkByOffset(field_id_, (*input)[input_pos]);
-                    chunk_id = resolved.first;
-                    chunk_offset = resolved.second;
-                    if (chunk_id != run_chunk_id) {
-                        break;
-                    }
-                    batch_offsets.push_back(static_cast<int32_t>(chunk_offset));
-                    ++input_pos;
-                }
-
-                // Decide before fetching. Offset input is used by the
-                // iterative-filter path, so fetching the run first would
-                // materialize a cell that the skip index already ruled out. A
-                // nullable cell is still fetched when its validity remains
-                // observable, matching the sequential path.
-                const bool skip =
-                    skip_func && skip_func(skip_view_, run_chunk_id);
-                if (skip && CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-                    // Drive the callback once per row so callbacks with a
-                    // batch-local cursor remain aligned.
-                    for (size_t i = 0; i < batch_offsets.size(); ++i) {
-                        evaluate_batch.template operator()<FilterType::random>(
-                            nullptr,
-                            ValidityView{},
-                            nullptr,
-                            1,
-                            res + processed_size,
-                            valid_res + processed_size,
-                            values...);
-                        ++processed_size;
-                    }
-                    continue;
-                }
-
-                auto pw = GetChunkViewsByOffsets<ViewType>(
-                    field_id_, run_chunk_id, batch_offsets);
-                const auto& [data_vec, valid_data] = pw.get();
-                AssertInfo(data_vec.size() == batch_offsets.size(),
-                           "view row count mismatch: {} vs {}",
-                           data_vec.size(),
-                           batch_offsets.size());
-
-                for (size_t i = 0; i < batch_offsets.size(); ++i) {
-                    const auto validity =
-                        valid_data.empty()
-                            ? ValidityView{}
-                            : ValidityView::FromExpanded(valid_data.data() + i);
-                    if (!skip) {
-                        evaluate_batch.template operator()<FilterType::random>(
-                            data_vec.data() + i,
-                            validity,
-                            nullptr,
-                            1,
-                            res + processed_size,
-                            valid_res + processed_size,
-                            values...);
-                    } else {
-                        apply_skipped_validity(validity, processed_size);
-                        // Keep cursor-tracking callbacks aligned when the
-                        // current chunk is pruned by SkipIndex.
-                        evaluate_batch.template operator()<FilterType::random>(
-                            nullptr,
-                            ValidityView{},
-                            nullptr,
-                            1,
-                            res + processed_size,
-                            valid_res + processed_size,
-                            values...);
-                    }
-                    ++processed_size;
-                }
-            }
-            return input->size();
-        };
-
-        if constexpr (std::is_same_v<T, ArrayValueView>) {
-            // Recursive ARRAY exposes arbitrary-offset views in both Growing
-            // and Sealed segments.
-            return process_offset_views.template operator()<T>();
-        } else if constexpr (std::is_same_v<T, VectorArrayView>) {
-            for (size_t i = 0; i < input->size(); ++i) {
-                int64_t offset = (*input)[i];
-                auto [chunk_id, chunk_offset] =
-                    GetChunkByOffset(field_id_, offset);
-                // chunk_data<VectorArrayView> would address physical rows, and
-                // nullable rows may be compacted. Use chunk_view to build
-                // logical VectorArrayView rows.
-                auto pw = GetChunkView<VectorArrayView>(
-                    field_id_,
-                    chunk_id,
-                    std::make_pair(chunk_offset, int64_t{1}));
-                const auto& [data_vec, valid_data] = pw.get();
-                if (!skip_func || !skip_func(skip_view_, chunk_id)) {
-                    evaluate_batch.template operator()<FilterType::random>(
-                        data_vec.data(),
-                        valid_data,
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                } else {
-                    // Chunk skipped by SkipIndex: apply valid mask, then still drive the
-                    // callback on a null batch so cursor-tracking callbacks (which index
-                    // bitmap_input by batch position via their processed_cursor) stay
-                    // aligned — mirrors the sequential data-scan skip branch.
-                    apply_skipped_validity(valid_data, processed_size);
-                    evaluate_batch.template operator()<FilterType::random>(
-                        nullptr,
-                        ValidityView{},
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                }
-                processed_size++;
-            }
-            return input->size();
-        } else if (segment_->type() == SegmentType::Sealed) {
-            if constexpr (std::is_same_v<T, std::string_view> ||
-                          std::is_same_v<T, Json> ||
-                          std::is_same_v<T, ArrayView>) {
-                return process_offset_views.template operator()<T>();
-            }
-            // Consecutive offsets frequently fall in the same chunk; keep the
-            // pinned chunk across iterations and only re-pin/resolve when the
-            // chunk id actually changes, avoiding a per-row GroupChunk pin +
-            // shared_ptr lookup on storage v2.
-            int64_t cached_chunk_id = -1;
-            std::optional<PinWrapper<Span<T>>> pw;
-            const T* chunk_base = nullptr;
-            ValidityView chunk_validity;
-            bool cached_skip = false;
-            for (size_t i = 0; i < input->size(); ++i) {
-                int64_t offset = (*input)[i];
-                auto [chunk_id, chunk_offset] =
-                    GetChunkByOffset(field_id_, offset);
-                if (chunk_id != cached_chunk_id) {
-                    // SkipIndex is keyed by chunk alone; evaluate it once per
-                    // chunk instead of once per row, and before pinning. A
-                    // nullable cell is still fetched when its validity remains
-                    // observable, matching the sequential path.
-                    cached_skip = skip_func && skip_func(skip_view_, chunk_id);
-                    if (!cached_skip ||
-                        !CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-                        pw.emplace(GetChunkData<T>(field_id_, chunk_id));
-                        auto chunk = pw->get();
-                        chunk_base = chunk.data();
-                        chunk_validity = chunk.validity();
-                    } else {
-                        pw.reset();
-                        chunk_base = nullptr;
-                        chunk_validity = ValidityView{};
-                    }
-                    cached_chunk_id = chunk_id;
-                }
-                const T* data =
-                    chunk_base != nullptr ? chunk_base + chunk_offset : nullptr;
-                const auto validity = chunk_validity.Subview(chunk_offset);
-                if (!cached_skip) {
-                    evaluate_batch.template operator()<FilterType::random>(
-                        data,
-                        validity,
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                } else {
-                    // Chunk skipped by SkipIndex: apply valid mask, then still drive the
-                    // callback on a null batch so cursor-tracking callbacks (which index
-                    // bitmap_input by batch position via their processed_cursor) stay
-                    // aligned — mirrors the sequential data-scan skip branch.
-                    apply_skipped_validity(validity, processed_size);
-                    evaluate_batch.template operator()<FilterType::random>(
-                        nullptr,
-                        ValidityView{},
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                }
-                processed_size++;
-            }
-            return input->size();
-        } else {
-            // growing segment. Validity lives in chunked, append-only storage
-            // (ThreadSafeValidData) whose per-chunk buffers never move, so —
-            // like the sealed branch — keep the chunk base across iterations
-            // and re-resolve only when the chunk id changes.
-            int64_t cached_chunk_id = -1;
-            std::optional<PinWrapper<Span<T>>> pw;
-            const T* chunk_base = nullptr;
-            ValidityView chunk_validity;
-            bool cached_skip = false;
-            for (size_t i = 0; i < input->size(); ++i) {
-                int64_t offset = (*input)[i];
-                auto chunk_id = offset / size_per_chunk_;
-                auto chunk_offset = offset % size_per_chunk_;
-                if (chunk_id != cached_chunk_id) {
-                    pw.emplace(GetChunkData<T>(field_id_, chunk_id));
-                    auto chunk = pw->get();
-                    chunk_base = chunk.data();
-                    chunk_validity = chunk.validity();
-                    // SkipIndex is keyed by chunk alone; evaluate it once per
-                    // chunk instead of once per row.
-                    cached_skip = skip_func && skip_func(skip_view_, chunk_id);
-                    cached_chunk_id = chunk_id;
-                }
-                const T* data = chunk_base + chunk_offset;
-                const auto validity = chunk_validity.Subview(chunk_offset);
-                if (!cached_skip) {
-                    evaluate_batch.template operator()<FilterType::random>(
-                        data,
-                        validity,
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                } else {
-                    // Chunk skipped by SkipIndex: apply valid mask, then still drive the
-                    // callback on a null batch so cursor-tracking callbacks (which index
-                    // bitmap_input by batch position via their processed_cursor) stay
-                    // aligned — mirrors the sequential data-scan skip branch.
-                    apply_skipped_validity(validity, processed_size);
-                    evaluate_batch.template operator()<FilterType::random>(
-                        nullptr,
-                        ValidityView{},
-                        nullptr,
-                        1,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                }
-                processed_size++;
-            }
-            return input->size();
-        }
+        return ProcessDataByOffsetsByTake<T>(evaluate_batch,
+                                             skip_func,
+                                             input,
+                                             res,
+                                             valid_res,
+                                             &candidate_mask,
+                                             values...);
     }
 
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
     ProcessDataByOffsetsByTake(FUNC func,
-                               const SkipChunkFn& skip_func,
+                               const SkipPredicate& skip_func,
                                OffsetVector* input,
                                TargetBitmapView res,
                                TargetBitmapView valid_res,
                                const TargetBitmapView* candidate_mask,
                                const ValTypes&... values) {
-        // VECTOR_ARRAY has a target tag for typed access, but neither Raw nor
-        // Vortex implements Take for it. Fall back before building an O(N)
-        // Cell plan that the backend must reject.
-        if constexpr (!milvus::HasTargetType<T> ||
-                      std::is_same_v<T, VectorArrayView>) {
-            return -1;
+        if constexpr (!milvus::HasTargetType<T>) {
+            ThrowInfo(Unsupported,
+                      "field {} does not support the requested Take",
+                      field_id_.get());
         } else {
             return ProcessDataByOffsetsByTakeWithTarget<T>(func,
                                                            skip_func,
@@ -2113,7 +1489,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
     ProcessDataByOffsetsByTakeWithTarget(FUNC func,
-                                         const SkipChunkFn& skip_func,
+                                         const SkipPredicate& skip_func,
                                          OffsetVector* input,
                                          TargetBitmapView res,
                                          TargetBitmapView valid_res,
@@ -2143,22 +1519,25 @@ class SegmentExpr : public Expr {
             return input->size();
         }
         EnsureDataTakeResources(skip_func);
-        if (data_take_column_ == nullptr) {
-            return -1;
-        }
+        AssertInfo(data_take_column_ != nullptr,
+                   "field {} has no data column for Take",
+                   field_id_.get());
         const auto nullable = data_take_column_->IsNullable();
-        const auto input_view = ChunkedColumnInterface::OffsetView::From(
+        const auto input_view = ColumnInterface::OffsetView::From(
             input->data(), static_cast<int64_t>(input->size()));
         auto take = data_take_column_->Take(
             op_ctx_,
-            ChunkedColumnInterface::TakeOptions{
+            ColumnInterface::TakeOptions{
                 input_view,
                 DataTargetType<T>(),
                 data_take_filter_,
                 TakePinPolicy::CurrentCell,
                 has_candidate_mask ? candidate_mask : nullptr});
         if (take == nullptr) {
-            return -1;
+            ThrowInfo(Unsupported,
+                      "field {} does not support Take target {}",
+                      field_id_.get(),
+                      static_cast<int>(DataTargetType<T>()));
         }
         AssertInfo(take->Size() == input_view.size,
                    "take returned {} rows for input {}",
@@ -2381,220 +1760,148 @@ class SegmentExpr : public Expr {
         }
     }
 
-    // Visit selected physical ARRAY rows while keeping their backing storage
-    // pinned, then expose each selected run through the common batch-evaluator
-    // contract.
-    template <typename ElementType,
-              typename BatchEvaluator,
-              typename... ValTypes>
-    size_t
-    VisitArrayRowsForElementLevelByOffsets(
-        int64_t chunk_id,
-        const FixedVector<int32_t>& row_offsets,
-        const FixedVector<int32_t>& first_elem_indices,
-        const FixedVector<int32_t>& run_lengths,
-        BatchEvaluator& evaluate_batch,
-        TargetBitmapView res,
-        TargetBitmapView valid_res,
-        ElementValueBuffer<ElementType>& value_buffer,
-        FixedVector<bool>& valid_buffer,
-        const ValTypes&... values) {
-        size_t batch_pos = 0;
-        auto emit_row = [&](const auto& row, bool row_valid, size_t i) {
-            AssertInfo(row_valid,
-                       "StructElementOffsets references an element in null "
-                       "ARRAY row {}",
-                       row_offsets[i]);
-            VisitArrayElementRun<ElementType>(
-                row,
-                first_elem_indices[i],
-                run_lengths[i],
-                value_buffer,
-                valid_buffer,
-                [&](const ElementType* data,
-                    ValidityView valid_data,
-                    int size) {
-                    evaluate_batch.template operator()<FilterType::random>(
-                        data,
-                        valid_data,
-                        nullptr,
-                        size,
-                        res + batch_pos,
-                        valid_res + batch_pos,
-                        values...);
-                    batch_pos += static_cast<size_t>(size);
-                });
-        };
-        auto emit_rows =
-            [&](const auto* rows, ValidityView valid_data, auto&& index_at) {
-                for (size_t i = 0; i < row_offsets.size(); ++i) {
-                    const auto index = index_at(i);
-                    emit_row(rows[index], !valid_data || valid_data[index], i);
-                }
-            };
-        // Element-nullable and nested ARRAY rows, Growing and Sealed.
-        auto emit_array_value_rows = [&]() {
-            auto pw = GetChunkViewsByOffsets<ArrayValueView>(
-                field_id_, chunk_id, row_offsets);
-            const auto& [rows, valid_data] = pw.get();
-            AssertInfo(rows.size() == row_offsets.size(),
-                       "native list ARRAY row count mismatch: {} vs {}",
-                       rows.size(),
-                       row_offsets.size());
-            emit_rows(rows.data(),
-                      valid_data.empty()
-                          ? ValidityView{}
-                          : ValidityView::FromExpanded(valid_data.data()),
-                      [](size_t i) { return i; });
-        };
-
-        if constexpr (std::is_same_v<ElementType, ArrayValueView>) {
-            emit_array_value_rows();
-        } else if (field_type_ == DataType::VECTOR_ARRAY) {
-            if constexpr (std::is_same_v<ElementType, ElementValidityOnly>) {
-                for (size_t i = 0; i < row_offsets.size(); ++i) {
-                    auto pw = GetChunkView<VectorArrayView>(
-                        field_id_,
-                        chunk_id,
-                        std::make_pair(int64_t{row_offsets[i]}, int64_t{1}));
-                    const auto& [rows, valid_data] = pw.get();
-                    AssertInfo(rows.size() == 1,
-                               "VECTOR_ARRAY row count mismatch: {} vs 1",
-                               rows.size());
-                    emit_row(rows[0], !valid_data || valid_data[0], i);
-                }
-            } else {
-                ThrowInfo(UnexpectedError,
-                          "element values of VECTOR_ARRAY field {} cannot be "
-                          "read as scalars",
-                          field_id_.get());
-            }
-        } else if (is_native_list_array_) {
-            emit_array_value_rows();
-        } else if (segment_->type() == SegmentType::Sealed) {
-            auto pw = GetChunkViewsByOffsets<ArrayView>(
-                field_id_, chunk_id, row_offsets);
-            const auto& [rows, valid_data] = pw.get();
-            AssertInfo(rows.size() == row_offsets.size(),
-                       "ARRAY row count mismatch: {} vs {}",
-                       rows.size(),
-                       row_offsets.size());
-            emit_rows(rows.data(),
-                      valid_data.empty()
-                          ? ValidityView{}
-                          : ValidityView::FromExpanded(valid_data.data()),
-                      [](size_t i) { return i; });
-        } else {
-            auto pw = GetChunkData<ArrayView>(field_id_, chunk_id);
-            auto chunk = pw.get();
-            emit_rows(chunk.data(), chunk.validity(), [&](size_t i) {
-                return static_cast<size_t>(row_offsets[i]);
-            });
-        }
-        return batch_pos;
-    }
-
+    // The input window is in segment rows; the result is in flattened elements.
     template <typename ElementType,
               typename BatchEvaluator,
               typename... ValTypes>
     int64_t
-    VisitArrayRowsForElementLevel(int64_t chunk_id,
-                                  int64_t start_offset,
-                                  int64_t length,
-                                  BatchEvaluator& evaluate_batch,
-                                  TargetBitmapView res,
-                                  TargetBitmapView valid_res,
-                                  ElementValueBuffer<ElementType>& value_buffer,
-                                  FixedVector<bool>& valid_buffer,
-                                  const ValTypes&... values) {
+    ProcessElementLevelByScan(BatchEvaluator evaluate_batch,
+                              const SkipPredicate& skip_func,
+                              TargetBitmapView res,
+                              TargetBitmapView valid_res,
+                              const ValTypes&... values) {
+        static_assert(!std::is_same_v<ElementType, Json>,
+                      "Json element type is not supported for "
+                      "element-level filtering");
+
+        auto struct_element_offsets = GetStructElementOffsets(field_id_);
+        AssertInfo(struct_element_offsets != nullptr,
+                   "StructElementOffsets not found for field {}",
+                   field_id_.get());
+
+        const auto expected_rows = GetNextBatchSize();
         int64_t processed_elems = 0;
+        ElementValueBuffer<ElementType> value_buffer;
+        FixedVector<bool> valid_buffer;
+        const bool use_skip = CanSkipElements(skip_func);
+
+        if (!raw_prefetch_attempted_ &&
+            UsesRawPrefetch(CaptureDataScanResources().first.get())) {
+            EnsureRawDataPrefetched();
+        }
+
         // A null row contributes no elements, matching StructElementOffsets.
-        auto emit_rows = [&](const auto* rows, ValidityView valid_data) {
-            for (int64_t i = 0; i < length; ++i) {
-                if (valid_data && !valid_data[i]) {
-                    continue;
+        auto emit_rows =
+            [&](const auto* rows, ValidityView valid_data, int64_t count) {
+                for (int64_t i = 0; i < count; ++i) {
+                    if (valid_data && !valid_data[i]) {
+                        continue;
+                    }
+                    const auto& row = rows[i];
+                    const auto row_size = GetArrayRowSize(row);
+                    VisitArrayElementRun<ElementType>(
+                        row,
+                        0,
+                        static_cast<int32_t>(row_size),
+                        value_buffer,
+                        valid_buffer,
+                        [&](const ElementType* data,
+                            ValidityView valid_data,
+                            int batch_size) {
+                            evaluate_batch(data,
+                                           valid_data,
+                                           nullptr,
+                                           batch_size,
+                                           res + processed_elems,
+                                           valid_res + processed_elems,
+                                           values...);
+                            processed_elems += batch_size;
+                        });
                 }
-                const auto& row = rows[i];
-                const auto row_size = GetArrayRowSize(row);
-                VisitArrayElementRun<ElementType>(
-                    row,
-                    0,
-                    static_cast<int32_t>(row_size),
-                    value_buffer,
-                    valid_buffer,
-                    [&](const ElementType* data,
-                        ValidityView valid_data,
-                        int batch_size) {
-                        evaluate_batch(data,
-                                       valid_data,
-                                       nullptr,
-                                       batch_size,
-                                       res + processed_elems,
-                                       valid_res + processed_elems,
-                                       values...);
-                        processed_elems += batch_size;
-                    });
+            };
+
+        const auto window_start = current_data_global_pos_;
+        const auto first_element =
+            struct_element_offsets->ElementIDRangeOfRow(window_start).first;
+        const auto elements_until = [&](int64_t row_end) -> int64_t {
+            return struct_element_offsets->ElementIDRangeOfRow(row_end).first -
+                   first_element;
+        };
+        const auto check_progress = [&](int64_t row_end) {
+            const auto expected = elements_until(row_end);
+            AssertInfo(processed_elems == expected,
+                       "ARRAY element count mismatch: {} vs {}",
+                       processed_elems,
+                       expected);
+        };
+        const auto skip_to = [&](int64_t row_end) {
+            // Null ARRAY rows contribute no elements, even if a physical
+            // payload exists. Advance the evaluator in logical element space.
+            const auto count = elements_until(row_end) - processed_elems;
+            if (count > 0) {
+                evaluate_batch(nullptr,
+                               ValidityView{},
+                               nullptr,
+                               count,
+                               res + processed_elems,
+                               valid_res + processed_elems,
+                               values...);
+                processed_elems += count;
             }
         };
 
-        // Element-nullable and nested ARRAY rows, Growing and Sealed.
-        auto emit_array_value_rows = [&]() {
-            auto pw = GetChunkView<ArrayValueView>(
-                field_id_, chunk_id, std::make_pair(start_offset, length));
-            const auto& [rows, valid_data] = pw.get();
-            AssertInfo(rows.size() == static_cast<size_t>(length),
-                       "native list ARRAY row count mismatch: {} vs {}",
-                       rows.size(),
-                       length);
-            emit_rows(rows.data(), valid_data);
+        const auto consume = [&]<typename Row>() {
+            const SkipPredicate no_skip;
+            auto* cursor = EnsureDataScanCursor(
+                DataTargetType<Row>(), use_skip ? skip_func : no_skip, false);
+            AssertInfo(cursor != nullptr, "ARRAY element read requires Scan");
+            auto position = window_start;
+            const auto end = position + expected_rows;
+            if (cursor->Position() != position) {
+                cursor->Seek(position);
+            }
+            ScanBatch batch;
+            while (position < end) {
+                AssertInfo(cursor->Next(end - position,
+                                        ScanReadMode::DataAndValidity,
+                                        &batch) &&
+                               batch.row_id_start == position &&
+                               batch.size > 0 && batch.size <= end - position,
+                           "incomplete ARRAY element Scan at {}",
+                           position);
+                position += batch.size;
+                if (batch.data_skipped) {
+                    skip_to(position);
+                } else {
+                    emit_rows(batch.values.template data_as<Row>(),
+                              batch.validity,
+                              batch.size);
+                    check_progress(position);
+                }
+            }
         };
-
         if constexpr (std::is_same_v<ElementType, ArrayValueView>) {
-            emit_array_value_rows();
+            consume.template operator()<ArrayValueView>();
         } else if (field_type_ == DataType::VECTOR_ARRAY) {
             if constexpr (std::is_same_v<ElementType, ElementValidityOnly>) {
-                auto pw = GetChunkView<VectorArrayView>(
-                    field_id_, chunk_id, std::make_pair(start_offset, length));
-                const auto& [rows, valid_data] = pw.get();
-                AssertInfo(rows.size() == static_cast<size_t>(length),
-                           "VECTOR_ARRAY row count mismatch: {} vs {}",
-                           rows.size(),
-                           length);
-                emit_rows(rows.data(), valid_data);
+                consume.template operator()<VectorArrayView>();
             } else {
                 ThrowInfo(UnexpectedError,
-                          "element values of VECTOR_ARRAY field {} cannot be "
-                          "read as scalars",
-                          field_id_.get());
+                          "VECTOR_ARRAY elements cannot be read as scalars");
             }
         } else if (is_native_list_array_) {
-            emit_array_value_rows();
-        } else if (segment_->type() == SegmentType::Sealed) {
-            // Legacy ARRAY rows from a Sealed segment's chunked storage.
-            auto pw = GetChunkView<ArrayView>(
-                field_id_, chunk_id, std::make_pair(start_offset, length));
-            const auto& [rows, valid_data] = pw.get();
-            AssertInfo(rows.size() == static_cast<size_t>(length),
-                       "ARRAY row count mismatch: {} vs {}",
-                       rows.size(),
-                       length);
-            emit_rows(rows.data(), valid_data);
+            consume.template operator()<ArrayValueView>();
         } else {
-            // Legacy ARRAY rows from a Growing segment, stored as views.
-            auto pw = GetChunkData<ArrayView>(field_id_, chunk_id);
-            auto chunk = pw.get();
-            emit_rows(chunk.data() + start_offset,
-                      chunk.validity().Subview(start_offset));
+            consume.template operator()<ArrayView>();
         }
+        AdvanceDataCursor(expected_rows);
         return processed_elems;
     }
 
-    // Prefer the unified Take API for scalar candidates while retaining the
-    // legacy chunk reader for backends or representations it does not support.
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
     ProcessDataByOffsets(FUNC func,
-                         const SkipChunkFn& skip_func,
+                         const SkipPredicate& skip_func,
                          OffsetVector* input,
                          TargetBitmapView res,
                          TargetBitmapView valid_res,
@@ -2602,19 +1909,14 @@ class SegmentExpr : public Expr {
         // index reverse lookup (only for ScalarIndex path)
         if constexpr (!std::is_same_v<T, VectorArrayView> &&
                       !std::is_same_v<T, ArrayValueView>) {
-            if (UseIndexCursor() && num_data_chunk_ == 0) {
+            if (UseIndexCursor() && !has_data_rows_at_init_) {
                 return ProcessIndexLookupByOffsets<T>(
                     func, input, res, valid_res, values...);
             }
         }
 
-        const auto processed_size = ProcessDataByOffsetsByTake<T>(
+        return ProcessDataByOffsetsByTake<T>(
             func, skip_func, input, res, valid_res, nullptr, values...);
-        if (processed_size >= 0) {
-            return processed_size;
-        }
-        return ProcessDataByOffsetsByChunkFallback<T>(
-            func, skip_func, input, res, valid_res, values...);
     }
 
     // `s[i][tags]` used as an Array: each row of the nested Array field
@@ -2640,7 +1942,7 @@ class SegmentExpr : public Expr {
                 return ProcessDataByOffsets<RowType>(
                     func, nullptr, input, res, valid_res, values...);
             }
-            return ProcessDataChunks<RowType>(
+            return ProcessDataByScan<RowType>(
                 func, nullptr, res, valid_res, values...);
         };
         if (is_native_list_array_) {
@@ -2653,7 +1955,7 @@ class SegmentExpr : public Expr {
     // metrics without reading it. A pruned chunk yields FALSE for all of its
     // elements, which would turn a null element's UNKNOWN into FALSE.
     bool
-    CanSkipElementLevelChunks(const SkipChunkFn& skip_func) const {
+    CanSkipElements(const SkipPredicate& skip_func) const {
         return static_cast<bool>(skip_func) &&
                CanUseSkipFilter(is_element_nullable_, null_rejecting_);
     }
@@ -2695,7 +1997,7 @@ class SegmentExpr : public Expr {
                       input,
                       TargetBitmapView(valid),
                       TargetBitmapView(unused))
-                : ProcessDataChunksForElementLevel<ElementValidityOnly>(
+                : ProcessElementLevelByScan<ElementValidityOnly>(
                       mark_nulls,
                       nullptr,
                       TargetBitmapView(valid),
@@ -2708,14 +2010,13 @@ class SegmentExpr : public Expr {
     }
 
     // Process element-level data by element IDs. Consecutive element IDs from
-    // the same row are grouped into runs, and consecutive runs in the same
-    // chunk share one row fetch.
+    // the same row are grouped into logical runs. The column chooses read batches.
     template <typename ElementType,
               typename BatchEvaluator,
               typename... ValTypes>
     int64_t
     ProcessElementLevelByOffsets(BatchEvaluator evaluate_batch,
-                                 const SkipChunkFn& skip_func,
+                                 const SkipPredicate& skip_func,
                                  OffsetVector* element_ids,
                                  TargetBitmapView res,
                                  TargetBitmapView valid_res,
@@ -2744,14 +2045,14 @@ class SegmentExpr : public Expr {
         size_t i = 0;
 
         // Reuse these buffers to avoid repeated heap allocations. The first
-        // three contain one entry per run: its row offset within the chunk,
-        // first element index within the row, and element count.
+        // three contain one entry per run: its segment row offset, first element index
+        // within the row, and element count.
         FixedVector<int32_t> offsets;
         FixedVector<int32_t> first_elem_indices;
         FixedVector<int32_t> run_lengths;
         ElementValueBuffer<ElementType> value_buffer;
         FixedVector<bool> valid_buffer;
-        const bool use_skip = CanSkipElementLevelChunks(skip_func);
+        const bool use_skip = CanSkipElements(skip_func);
 
         struct RunInfo {
             int32_t row_id;
@@ -2776,314 +2077,106 @@ class SegmentExpr : public Expr {
                 row.row_id, row.element_index, static_cast<int32_t>(run_len)};
         };
 
+        auto emit_row = [&](const auto& row, bool row_valid, size_t i) {
+            AssertInfo(row_valid,
+                       "StructElementOffsets references an element in null "
+                       "ARRAY row {}",
+                       offsets[i]);
+            VisitArrayElementRun<ElementType>(
+                row,
+                first_elem_indices[i],
+                run_lengths[i],
+                value_buffer,
+                valid_buffer,
+                [&](const ElementType* data,
+                    ValidityView valid_data,
+                    int size) {
+                    evaluate_batch.template operator()<FilterType::random>(
+                        data,
+                        valid_data,
+                        nullptr,
+                        size,
+                        res + processed_size,
+                        valid_res + processed_size,
+                        values...);
+                    processed_size += static_cast<size_t>(size);
+                });
+        };
+        // Logical element runs stay in input order. Column owns physical
+        // grouping, so one bounded request can span any number of Cells.
         while (i < element_ids->size()) {
-            // Start of a new chunk batch
-            auto run = resolve_run(i);
-            auto [chunk_id, chunk_offset] =
-                GetChunkByOffset(field_id_, run.row_id);
-
-            // Collect consecutive runs belonging to the same chunk
-            offsets.clear();
-            first_elem_indices.clear();
-            run_lengths.clear();
-            offsets.push_back(chunk_offset);
+            const auto run = resolve_run(i);
+            offsets.push_back(run.row_id);
             first_elem_indices.push_back(run.first_elem_idx);
             run_lengths.push_back(run.length);
-
-            size_t batch_start = i;
             i += run.length;
-
-            while (i < element_ids->size()) {
-                auto next_run = resolve_run(i);
-                auto [next_chunk_id, next_chunk_offset] =
-                    GetChunkByOffset(field_id_, next_run.row_id);
-
-                if (next_chunk_id != chunk_id) {
-                    break;  // Different chunk, process current batch
-                }
-
-                offsets.push_back(next_chunk_offset);
-                first_elem_indices.push_back(next_run.first_elem_idx);
-                run_lengths.push_back(next_run.length);
-                i += next_run.length;
-            }
-
-            const auto batch_size = i - batch_start;
-            const auto eval_size = static_cast<int>(batch_size);
-            const bool chunk_active =
-                !use_skip || !skip_func(skip_view_, chunk_id);
-
-            if (!chunk_active) {
-                // Keep cursor-tracking evaluators aligned with offset input
-                // even though SkipIndex eliminated this entire chunk batch.
-                evaluate_batch.template operator()<FilterType::random>(
-                    nullptr,
-                    ValidityView{},
-                    nullptr,
-                    eval_size,
-                    res + processed_size,
-                    valid_res + processed_size,
-                    values...);
-                processed_size += batch_size;
-                continue;
-            }
-
-            // Fetch one physical ARRAY row per run, then expose each run's
-            // logical elements through the common batch-evaluator contract.
-            const auto batch_pos =
-                VisitArrayRowsForElementLevelByOffsets<ElementType>(
-                    chunk_id,
-                    offsets,
-                    first_elem_indices,
-                    run_lengths,
-                    evaluate_batch,
-                    res + processed_size,
-                    valid_res + processed_size,
-                    value_buffer,
-                    valid_buffer,
-                    values...);
-            AssertInfo(batch_pos == batch_size,
-                       "ARRAY element batch size mismatch: {} vs {}",
-                       batch_pos,
-                       batch_size);
-
-            processed_size += batch_size;
         }
-
-        return processed_size;
-    }
-
-    // Process element-level data without offset input
-    // This is the counterpart of ProcessDataChunks for element-level expressions
-    // Iterates over rows in batch, but returns element-level results
-    // The caller must pre-allocate res/valid_res with elem_count size (from GetNextBatchSizeForElementLevel)
-    template <typename ElementType,
-              typename BatchEvaluator,
-              typename... ValTypes>
-    int64_t
-    ProcessDataChunksForElementLevel(BatchEvaluator evaluate_batch,
-                                     const SkipChunkFn& skip_func,
-                                     TargetBitmapView res,
-                                     TargetBitmapView valid_res,
-                                     const ValTypes&... values) {
-        static_assert(!std::is_same_v<ElementType, Json>,
-                      "Json element type is not supported for "
-                      "element-level filtering");
-
-        auto struct_element_offsets = GetStructElementOffsets(field_id_);
-        AssertInfo(struct_element_offsets != nullptr,
-                   "StructElementOffsets not found for field {}",
-                   field_id_.get());
-
-        const auto expected_rows = GetNextBatchSize();
-        int64_t processed_rows = 0;
-        int64_t processed_elems = 0;
-        ElementValueBuffer<ElementType> value_buffer;
-        FixedVector<bool> valid_buffer;
-        const bool use_skip = CanSkipElementLevelChunks(skip_func);
-
-        auto column = CaptureDataScanResources().first;
-        if (UsesLegacyChunkPrefetch(column.get())) {
-            EnsureRawDataPrefetched();
-        }
-
-        for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
-            auto data_pos =
-                i == current_data_chunk_ ? current_data_chunk_pos_ : 0;
-            const auto row_start = RowOffsetInSegment(i, data_pos);
-            const auto active_remaining = active_count_ - row_start;
-            if (active_remaining <= 0) {
-                break;
-            }
-            auto size = GetDataChunkRemainingRows(i, data_pos);
-            size = std::min(
-                {size, expected_rows - processed_rows, active_remaining});
-            if (size <= 0) {
-                continue;
-            }
-
-            auto get_element_count = [&]() {
-                const auto start_range =
-                    struct_element_offsets->ElementIDRangeOfRow(row_start);
-                const auto end_range =
-                    struct_element_offsets->ElementIDRangeOfRow(row_start +
-                                                                size);
-                return int64_t{end_range.first - start_range.first};
-            };
-
-            const bool chunk_active = !use_skip || !skip_func(skip_view_, i);
-            if (!chunk_active) {
-                // StructElementOffsets defines the logical flattened address space:
-                // null ARRAY rows contribute zero elements even if storage
-                // retains a physical payload. Derive the skipped span without
-                // reading that payload.
-                const auto element_count = get_element_count();
-                if (element_count > 0) {
-                    // Keep cursor-tracking evaluators aligned with the logical
-                    // element span eliminated by SkipIndex.
-                    evaluate_batch(nullptr,
-                                   ValidityView{},
-                                   nullptr,
-                                   element_count,
-                                   res + processed_elems,
-                                   valid_res + processed_elems,
-                                   values...);
-                }
-                processed_elems += element_count;
-            } else {
-                const auto chunk_processed_elems =
-                    VisitArrayRowsForElementLevel<ElementType>(
-                        i,
-                        data_pos,
-                        size,
-                        evaluate_batch,
-                        res + processed_elems,
-                        valid_res + processed_elems,
-                        value_buffer,
-                        valid_buffer,
-                        values...);
-                const auto element_count = get_element_count();
-                AssertInfo(chunk_processed_elems == element_count,
-                           "ARRAY element count mismatch: {} vs {}",
-                           chunk_processed_elems,
-                           element_count);
-                processed_elems += chunk_processed_elems;
-            }
-
-            processed_rows += size;
-            current_data_chunk_ = i;
-            current_data_chunk_pos_ = data_pos + size;
-            if (processed_rows >= expected_rows) {
-                break;
-            }
-        }
-
-        AssertInfo(processed_rows == expected_rows,
-                   "element data processed {} rows, expected {}",
-                   processed_rows,
-                   expected_rows);
-        CommitLegacyDataProgress(processed_rows);
-        return processed_elems;
-    }
-
-    template <typename T,
-              bool NeedSegmentOffsets = false,
-              typename FUNC,
-              typename... ValTypes>
-    int64_t
-    ProcessDataChunksForSingleChunk(FUNC func,
-                                    const SkipChunkFn& skip_func,
-                                    TargetBitmapView res,
-                                    TargetBitmapView valid_res,
-                                    const TargetBitmapView* candidate_mask,
-                                    const ValTypes&... values) {
-        const auto expected_rows = GetNextBatchSize();
-        int64_t processed_size = 0;
-
-        for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
-            auto data_pos =
-                (i == current_data_chunk_) ? current_data_chunk_pos_ : 0;
-            auto size = GetDataChunkRemainingRows(i, data_pos);
-
-            size = std::min(size, expected_rows - processed_size);
-            if (size == 0) {
-                continue;
-            }
-
-            auto process_chunk = [&](const T* data, ValidityView valid_data) {
-                auto skipped = skip_func && skip_func(skip_view_, i);
-                if (!skipped) {
-                    if constexpr (NeedSegmentOffsets) {
-                        // For GIS functions: construct segment offsets array
-                        std::vector<int32_t> segment_offsets_array(size);
-                        for (int64_t j = 0; j < size; ++j) {
-                            segment_offsets_array[j] = static_cast<int32_t>(
-                                size_per_chunk_ * i + data_pos + j);
-                        }
-                        func(data,
-                             valid_data,
-                             nullptr,
-                             segment_offsets_array.data(),
-                             size,
-                             res + processed_size,
-                             valid_res + processed_size,
-                             values...);
+        auto resources = CaptureDataScanResources();
+        const auto& column = resources.first;
+        AssertInfo(column != nullptr, "ARRAY element read requires a column");
+        // Referenced rows have logical elements, so a skipped run needs
+        // no row validity. Nullable elements still gate skip eligibility.
+        auto filter = BindColumnFilter(use_skip ? skip_func : SkipPredicate{},
+                                       std::move(resources.second),
+                                       false);
+        const auto consume = [&]<typename Row>() {
+            auto take =
+                column->Take(op_ctx_,
+                             {OffsetView::From(offsets.data(), offsets.size()),
+                              DataTargetType<Row>(),
+                              std::move(filter)});
+            AssertInfo(take != nullptr && take->Size() == offsets.size(),
+                       "incomplete ARRAY element Take");
+            TakeBatch batch;
+            size_t row_pos = 0;
+            while (take->NextBatch(&batch)) {
+                AssertInfo(
+                    batch.size > 0 && batch.size <= offsets.size() - row_pos,
+                    "invalid ARRAY take batch size {}",
+                    batch.size);
+                const auto* rows = batch.values.template data_as<Row>();
+                for (int64_t j = 0; j < batch.size;) {
+                    if (batch.data_skipped && batch.data_skipped[j]) {
+                        int skipped_elements = 0;
+                        do {
+                            skipped_elements += run_lengths[row_pos + j++];
+                        } while (j < batch.size && batch.data_skipped[j]);
+                        evaluate_batch.template operator()<FilterType::random>(
+                            nullptr,
+                            ValidityView{},
+                            nullptr,
+                            skipped_elements,
+                            res + processed_size,
+                            valid_res + processed_size,
+                            values...);
+                        processed_size += skipped_elements;
                     } else {
-                        func(data,
-                             valid_data,
-                             nullptr,
-                             size,
-                             res + processed_size,
-                             valid_res + processed_size,
-                             values...);
+                        emit_row(rows[j],
+                                 !batch.validity || batch.validity[j],
+                                 row_pos + j);
+                        ++j;
                     }
-                    return;
                 }
-
-                // Chunk is skipped by SkipIndex.
-                // We still need to:
-                // 1. Apply valid_data to handle nullable fields
-                // 2. Call func with nullptr to update internal cursors
-                //    (e.g., processed_cursor for bitmap_input indexing)
-                ApplyValidMaskForCandidates(valid_data,
-                                            res + processed_size,
-                                            valid_res + processed_size,
-                                            size,
-                                            candidate_mask,
-                                            processed_size);
-                if constexpr (NeedSegmentOffsets) {
-                    std::vector<int32_t> segment_offsets_array(size);
-                    for (int64_t j = 0; j < size; ++j) {
-                        segment_offsets_array[j] = static_cast<int32_t>(
-                            size_per_chunk_ * i + data_pos + j);
-                    }
-                    func(nullptr,
-                         ValidityView{},
-                         nullptr,
-                         segment_offsets_array.data(),
-                         size,
-                         res + processed_size,
-                         valid_res + processed_size,
-                         values...);
-                } else {
-                    func(nullptr,
-                         ValidityView{},
-                         nullptr,
-                         size,
-                         res + processed_size,
-                         valid_res + processed_size,
-                         values...);
-                }
-            };
-
-            if constexpr (std::is_same_v<T, VectorArrayView> ||
-                          std::is_same_v<T, ArrayValueView>) {
-                // These non-owning views must be built from their logical
-                // storage layout instead of read through chunk_data<T>.
-                auto pw = GetChunkView<T>(
-                    field_id_, i, std::make_pair(data_pos, size));
-                const auto& [data_vec, valid_data] = pw.get();
-                process_chunk(data_vec.data(), valid_data);
+                row_pos += batch.size;
+            }
+            AssertInfo(row_pos == offsets.size() &&
+                           processed_size == element_ids->size(),
+                       "incomplete ARRAY element batches");
+        };
+        if constexpr (std::is_same_v<ElementType, ArrayValueView>) {
+            consume.template operator()<ArrayValueView>();
+        } else if (field_type_ == DataType::VECTOR_ARRAY) {
+            if constexpr (std::is_same_v<ElementType, ElementValidityOnly>) {
+                consume.template operator()<VectorArrayView>();
             } else {
-                auto pw = GetChunkData<T>(field_id_, i);
-                auto chunk = pw.get();
-                const auto validity = chunk.validity().Subview(data_pos);
-                process_chunk(chunk.data() + data_pos, validity);
+                ThrowInfo(UnexpectedError,
+                          "VECTOR_ARRAY elements cannot be read as scalars");
             }
-
-            processed_size += size;
-            if (processed_size >= expected_rows) {
-                current_data_chunk_ = i;
-                current_data_chunk_pos_ = data_pos + size;
-                break;
-            }
+        } else if (is_native_list_array_) {
+            consume.template operator()<ArrayValueView>();
+        } else {
+            consume.template operator()<ArrayView>();
         }
-
-        AssertInfo(processed_size == expected_rows,
-                   "chunk data processed {} rows, expected {}",
-                   processed_size,
-                   expected_rows);
-        CommitLegacyDataProgress(processed_size);
         return processed_size;
     }
 
@@ -3092,16 +2185,18 @@ class SegmentExpr : public Expr {
               typename FUNC,
               typename... ValTypes>
     int64_t
-    ProcessDataChunksByScan(FUNC func,
-                            const SkipChunkFn& skip_func,
-                            TargetBitmapView res,
-                            TargetBitmapView valid_res,
-                            const TargetBitmapView* candidate_mask,
-                            const ValTypes&... values) {
+    ScanWindow(FUNC func,
+               const SkipPredicate& skip_func,
+               TargetBitmapView res,
+               TargetBitmapView valid_res,
+               const TargetBitmapView* candidate_mask,
+               const ValTypes&... values) {
         if constexpr (!milvus::HasTargetType<T>) {
-            return -1;
+            ThrowInfo(UnexpectedError,
+                      "field {} does not support the requested Scan",
+                      field_id_.get());
         } else {
-            return ProcessDataChunksByScanWithTarget<T, NeedSegmentOffsets>(
+            return ScanTypedWindow<T, NeedSegmentOffsets>(
                 func, skip_func, res, valid_res, candidate_mask, values...);
         }
     }
@@ -3111,12 +2206,12 @@ class SegmentExpr : public Expr {
               typename FUNC,
               typename... ValTypes>
     int64_t
-    ProcessDataChunksByScanWithTarget(FUNC func,
-                                      const SkipChunkFn& skip_func,
-                                      TargetBitmapView res,
-                                      TargetBitmapView valid_res,
-                                      const TargetBitmapView* candidate_mask,
-                                      const ValTypes&... values) {
+    ScanTypedWindow(FUNC func,
+                    const SkipPredicate& skip_func,
+                    TargetBitmapView res,
+                    TargetBitmapView valid_res,
+                    const TargetBitmapView* candidate_mask,
+                    const ValTypes&... values) {
         static_assert(milvus::HasTargetType<T>);
         const auto real_batch_size = GetNextBatchSize();
         const auto window_start = current_data_global_pos_;
@@ -3125,9 +2220,9 @@ class SegmentExpr : public Expr {
             return 0;
         }
         auto* cursor = EnsureDataScanCursor<T>(skip_func);
-        if (cursor == nullptr) {
-            return -1;
-        }
+        AssertInfo(cursor != nullptr,
+                   "field {} does not support the requested Scan",
+                   field_id_.get());
 
         const auto evaluate_batch = [&](const T* data,
                                         ValidityView valid_data,
@@ -3179,11 +2274,11 @@ class SegmentExpr : public Expr {
         }
         while (offset < window_end) {
             const auto requested_size = window_end - offset;
-            ChunkedColumnInterface::ScanBatch batch;
-            const auto returned = cursor->Next(
-                requested_size,
-                ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                &batch);
+            ColumnInterface::ScanBatch batch;
+            const auto returned =
+                cursor->Next(requested_size,
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &batch);
             AssertInfo(returned && batch.row_id_start == offset &&
                            batch.size > 0 && batch.size <= requested_size,
                        "invalid data scan batch [{}, {}) for request [{}, {})",
@@ -3228,12 +2323,12 @@ class SegmentExpr : public Expr {
               typename FUNC,
               typename... ValTypes>
     int64_t
-    ProcessDataChunks(FUNC func,
-                      const SkipChunkFn& skip_func,
+    ProcessDataByScan(FUNC func,
+                      const SkipPredicate& skip_func,
                       TargetBitmapView res,
                       TargetBitmapView valid_res,
                       const ValTypes&... values) {
-        return ProcessDataChunksImpl<T, NeedSegmentOffsets>(
+        return ScanWindow<T, NeedSegmentOffsets>(
             func, skip_func, res, valid_res, nullptr, values...);
     }
 
@@ -3242,8 +2337,8 @@ class SegmentExpr : public Expr {
               typename FUNC,
               typename... ValTypes>
     int64_t
-    ProcessDataChunksWithMask(FUNC func,
-                              const SkipChunkFn& skip_func,
+    ProcessDataByScanWithMask(FUNC func,
+                              const SkipPredicate& skip_func,
                               TargetBitmapView res,
                               TargetBitmapView valid_res,
                               const TargetBitmapView& candidate_mask,
@@ -3254,85 +2349,59 @@ class SegmentExpr : public Expr {
                    "candidate mask size {} does not match scan batch {}",
                    candidate_mask.size(),
                    GetNextBatchSize());
-        return ProcessDataChunksImpl<T, NeedSegmentOffsets>(
+        return ScanWindow<T, NeedSegmentOffsets>(
             func, skip_func, res, valid_res, &candidate_mask, values...);
-    }
-
-    template <typename T,
-              bool NeedSegmentOffsets = false,
-              typename FUNC,
-              typename... ValTypes>
-    int64_t
-    ProcessDataChunksImpl(FUNC func,
-                          const SkipChunkFn& skip_func,
-                          TargetBitmapView res,
-                          TargetBitmapView valid_res,
-                          const TargetBitmapView* candidate_mask,
-                          const ValTypes&... values) {
-        const auto processed_size =
-            ProcessDataChunksByScan<T, NeedSegmentOffsets>(
-                func, skip_func, res, valid_res, candidate_mask, values...);
-        if (processed_size >= 0) {
-            return processed_size;
-        }
-        AssertInfo(!segment_->is_chunked(),
-                   "sealed field {} does not provide a data scan cursor",
-                   field_id_.get());
-        return ProcessDataChunksForSingleChunk<T, NeedSegmentOffsets>(
-            func, skip_func, res, valid_res, candidate_mask, values...);
     }
 
     // Specialized method for ngram post-filter: processes data in a specific range
     // - Starts from segment_offset (global offset across all chunks)
     // - Processes exactly 'size' rows
-    // - Does NOT modify segment state variables (current_data_chunk_, etc.)
+    // - Does not advance the expression's segment offset.
     template <typename T, typename FUNC>
     int64_t
-    ProcessDataChunkForRange(FUNC func,
-                             TargetBitmapView res,
-                             int64_t segment_offset,
-                             int64_t size) {
+    ProcessDataRange(FUNC func,
+                     TargetBitmapView res,
+                     int64_t segment_offset,
+                     int64_t size) {
         static_assert(std::is_same_v<T, std::string_view> ||
                           std::is_same_v<T, Json> ||
                           std::is_same_v<T, ArrayView>,
-                      "ProcessDataChunkForRange only supports string_view, "
+                      "ProcessDataRange only supports string_view, "
                       "Json, and ArrayView types");
 
         AssertInfo(segment_->type() == SegmentType::Sealed,
-                   "ProcessDataChunkForRange requires sealed segment");
-
-        int64_t processed_size = 0;
-        int64_t remaining = size;
-
-        // Find starting chunk and offset
-        auto [start_chunk_id, start_chunk_offset] =
-            GetChunkByOffset(field_id_, segment_offset);
-
-        for (size_t chunk_id = start_chunk_id;
-             chunk_id < num_data_chunk_ && remaining > 0;
-             chunk_id++) {
-            int64_t chunk_size = ChunkSize(field_id_, chunk_id);
-            int64_t chunk_offset =
-                (chunk_id == start_chunk_id) ? start_chunk_offset : 0;
-
-            while (chunk_offset < chunk_size && remaining > 0) {
-                int64_t batch_size = std::min(
-                    {batch_size_, chunk_size - chunk_offset, remaining});
-
-                auto pw =
-                    GetChunkView<T>(field_id_,
-                                    chunk_id,
-                                    std::make_pair(chunk_offset, batch_size));
-                auto data_vec = std::move(pw.get().first);
-
-                func(data_vec.data(), batch_size, res + processed_size);
-
-                chunk_offset += batch_size;
-                processed_size += batch_size;
-                remaining -= batch_size;
-            }
+                   "ProcessDataRange requires sealed segment");
+        if (size == 0) {
+            return 0;
         }
-
+        const auto resources = CaptureDataScanResources();
+        AssertInfo(resources.first != nullptr,
+                   "field {} has no column for range scan",
+                   field_id_.get());
+        // This post-filter has its own bounded cursor; it must not advance
+        // the leaf's main cursor or prefetch data outside the requested range.
+        auto cursor = resources.first->Scan(
+            op_ctx_, ScanOptions::ForData(segment_offset, TargetTypeOf<T>()));
+        AssertInfo(cursor != nullptr,
+                   "field {} does not support range scan",
+                   field_id_.get());
+        int64_t processed_size = 0;
+        ScanBatch batch;
+        while (processed_size < size) {
+            const auto limit = std::min(batch_size_, size - processed_size);
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == segment_offset + processed_size &&
+                    batch.size > 0 && batch.size <= limit &&
+                    !batch.data_skipped,
+                "Incomplete range scan for field {} at offset {}",
+                field_id_.get(),
+                segment_offset + processed_size);
+            func(batch.values.template data_as<T>(),
+                 batch.size,
+                 res + processed_size);
+            processed_size += batch.size;
+        }
         return processed_size;
     }
 
@@ -3372,28 +2441,32 @@ class SegmentExpr : public Expr {
         }
 
         int64_t processed_size = 0;
-        for (int64_t chunk_id = 0;
-             chunk_id < num_data_chunk_ && processed_size < row_count;
-             ++chunk_id) {
-            auto chunk_size = segment_->is_chunked()
-                                  ? ChunkSize(field_id_, chunk_id)
-                                  : size_per_chunk_;
-            auto size = std::min(chunk_size, row_count - processed_size);
-            if (size == 0) {
-                continue;
-            }
-            ApplyFieldValidData(op_ctx_,
-                                field_id_,
-                                chunk_id,
-                                0,
-                                size,
-                                valid_result.view() + processed_size);
-            processed_size += size;
+        const auto resources = CaptureDataScanResources();
+        const auto& column = resources.first;
+        AssertInfo(column != nullptr,
+                   "field {} has no column for row validity",
+                   field_id_.get());
+        if (!column->IsNullable()) {
+            return valid_result;
         }
-        AssertInfo(processed_size == row_count,
-                   "field validity row count mismatch: expected {}, got {}",
-                   row_count,
-                   processed_size);
+        auto cursor =
+            column->Scan(op_ctx_, ScanOptions::ForData(0, TargetType::None));
+        AssertInfo(cursor != nullptr,
+                   "field {} does not support row validity scan",
+                   field_id_.get());
+        ScanBatch batch;
+        while (processed_size < row_count) {
+            const auto remaining = row_count - processed_size;
+            AssertInfo(
+                cursor->Next(remaining, ScanReadMode::ValidityOnly, &batch) &&
+                    batch.row_id_start == processed_size && batch.size > 0 &&
+                    batch.size <= remaining,
+                "Incomplete field row validity scan at {}",
+                processed_size);
+            batch.validity.ApplyMask(valid_result.view(processed_size),
+                                     batch.size);
+            processed_size += batch.size;
+        }
         return valid_result;
     }
 
@@ -3410,6 +2483,14 @@ class SegmentExpr : public Expr {
         // Cache index result (execute only once)
         if (cached_index_chunk_id_ != 0) {
             cached_is_nested_index_ = selected_element_level_result_;
+
+            // Only a complete row-domain result may join a flight. A nested
+            // reader is eligible when func performs the element-to-row fold
+            // itself; equal element and row counts do not establish this.
+            const bool flight_eligible =
+                !cached_is_nested_index_ || func_returns_row_level;
+            const ExprCacheFlightOptions flight_options{
+                op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
 
             auto cached = ExprCacheHelper::GetOrCompute(
                 IsResultCacheAllowed() ? segment_ : nullptr,
@@ -3431,7 +2512,8 @@ class SegmentExpr : public Expr {
                     return {std::move(res), std::move(valid_res)};
                 },
                 /*enable_cache_write=*/true,
-                feature_recorder_);
+                feature_recorder_,
+                flight_eligible ? &flight_options : nullptr);
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -3448,7 +2530,7 @@ class SegmentExpr : public Expr {
     TargetBitmap
     ProcessChunksForValid(bool use_index) {
         if constexpr (std::is_same_v<T, VectorArray>) {
-            return ProcessDataChunksForValid<T>();
+            return ScanValidity();
         } else {
             if (use_index) {
                 // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
@@ -3494,7 +2576,7 @@ class SegmentExpr : public Expr {
                     return ProcessIndexChunksForValid<T>();
                 }
             } else {
-                return ProcessDataChunksForValid<T>();
+                return ScanValidity();
             }
         }
     }
@@ -3507,12 +2589,29 @@ class SegmentExpr : public Expr {
         valid_result.set();
 
         auto apply_field_valid_data = [&]() {
-            std::vector<int64_t> offsets(input.begin(), input.end());
-            ApplyFieldValidDataByOffsets(op_ctx_,
-                                         field_id_,
-                                         offsets.data(),
-                                         batch_size,
-                                         TargetBitmapView(valid_result));
+            if (batch_size == 0) {
+                return;
+            }
+            const auto resources = CaptureDataScanResources();
+            const auto& column = resources.first;
+            AssertInfo(column != nullptr,
+                       "field {} has no column for offset validity",
+                       field_id_.get());
+            if (!column->IsNullable()) {
+                return;
+            }
+            TakeOptions options;
+            options.offsets = OffsetView::From(input.data(), batch_size);
+            options.pin_policy = TakePinPolicy::Batch;
+            auto result = column->Take(op_ctx_, options);
+            AssertInfo(result != nullptr,
+                       "field {} does not support validity take",
+                       field_id_.get());
+            for (int64_t i = 0; i < batch_size; ++i) {
+                if (!result->IsValid(i)) {
+                    valid_result[i] = false;
+                }
+            }
         };
 
         if constexpr (std::is_same_v<T, VectorArray>) {
@@ -3579,57 +2678,15 @@ class SegmentExpr : public Expr {
     }
 
     TargetBitmap
-    ProcessGrowingDataChunksForValid() {
-        const auto expected_rows = GetNextBatchSize();
-        TargetBitmap valid_result(expected_rows);
-        valid_result.set();
-        int64_t processed_size = 0;
-        for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
-            auto data_pos =
-                (i == current_data_chunk_) ? current_data_chunk_pos_ : 0;
-            auto size = GetDataChunkRemainingRows(i, data_pos);
-
-            size = std::min(size, expected_rows - processed_size);
-            if (size == 0) {
-                continue;
-            }
-            ApplyFieldValidData(op_ctx_,
-                                field_id_,
-                                i,
-                                data_pos,
-                                size,
-                                valid_result + processed_size);
-
-            processed_size += size;
-            if (processed_size >= expected_rows) {
-                current_data_chunk_ = i;
-                current_data_chunk_pos_ = data_pos + size;
-                break;
-            }
-        }
-        AssertInfo(processed_size == expected_rows,
-                   "growing validity processed {} rows, expected {}",
-                   processed_size,
-                   expected_rows);
-        CommitLegacyDataProgress(processed_size);
-        return valid_result;
-    }
-
-    template <typename T>
-    TargetBitmap
-    ProcessDataChunksForValid() {
+    ScanValidity() {
         const auto batch_size = GetNextBatchSize();
         TargetBitmap valid_result(batch_size);
         valid_result.set();
         const auto window_start = current_data_global_pos_;
         auto* cursor = EnsureValidityScanCursor();
-        if (cursor == nullptr) {
-            AssertInfo(!segment_->is_chunked(),
-                       "sealed field {} does not provide a validity scan "
-                       "cursor",
-                       field_id_.get());
-            return ProcessGrowingDataChunksForValid();
-        }
+        AssertInfo(cursor != nullptr,
+                   "field {} has no validity Scan",
+                   field_id_.get());
         if (!data_scan_column_->IsNullable()) {
             AdvanceDataCursor(batch_size);
             return valid_result;
@@ -3638,14 +2695,12 @@ class SegmentExpr : public Expr {
         while (processed_size < batch_size) {
             const auto expected_row = window_start + processed_size;
             const auto remaining = batch_size - processed_size;
-            ChunkedColumnInterface::ScanBatch batch;
+            ColumnInterface::ScanBatch batch;
             if (cursor->Position() != expected_row) {
                 cursor->Seek(expected_row);
             }
-            const auto returned =
-                cursor->Next(remaining,
-                             ChunkedColumnInterface::ScanReadMode::ValidityOnly,
-                             &batch);
+            const auto returned = cursor->Next(
+                remaining, ColumnInterface::ScanReadMode::ValidityOnly, &batch);
             AssertInfo(returned && batch.row_id_start == expected_row &&
                            batch.size > 0 && batch.size <= remaining &&
                            batch.values.empty(),
@@ -3689,8 +2744,8 @@ class SegmentExpr : public Expr {
         //
         // The cached bitmap is segment-global (a scalar index always has
         // exactly one chunk), so slice it by the rows visible to this query
-        // (active_count_). Bounding by size_per_chunk_ would be wrong on a
-        // growing segment, where size_per_chunk_ is the raw-data chunk
+        // (active_count_). Bounding by the storage block size would be wrong on a
+        // growing segment, whose block size is the raw-data chunk
         // granularity (segcore.chunkRows) and unrelated to the index bitmap.
         // A growing segment reaches this path through the geometry interim
         // R-Tree index; its bitmap may also run ahead of active_count_ under
@@ -3716,19 +2771,6 @@ class SegmentExpr : public Expr {
     }
 
  protected:
-    int64_t
-    GetDataChunkRemainingRows(size_t chunk_id, int64_t data_pos) const {
-        if (segment_->is_chunked()) {
-            return ChunkSize(field_id_, chunk_id) - data_pos;
-        }
-
-        const auto chunk_start =
-            static_cast<int64_t>(chunk_id) * size_per_chunk_;
-        const auto chunk_rows =
-            std::min(size_per_chunk_, active_count_ - chunk_start);
-        return chunk_rows - data_pos;
-    }
-
     static std::optional<JsonCastType>
     JsonCastForRequirement(const ExprIndexRequirement& req) {
         std::string cast;
@@ -4484,7 +3526,7 @@ class SegmentExpr : public Expr {
         }
         if (exec_path_ == ExprExecPath::RawData) {
             auto column = CaptureDataScanResources().first;
-            if (!UsesLegacyChunkPrefetch(column.get())) {
+            if (!UsesRawPrefetch(column.get())) {
                 // Non-raw formats own their cell selection and pinning.
                 // Legacy chunk prefetch would eagerly load the full column
                 // and defeat their cache policy.
@@ -4536,28 +3578,9 @@ class SegmentExpr : public Expr {
         return false;
     }
 
-    size_t
-    ComputeRawDataPrefetchStartChunk() const {
-        auto first_chunk = current_data_chunk_;
-        if (first_chunk >= num_data_chunk_) {
-            return first_chunk;
-        }
-
-        const auto chunk_rows = GetDataChunkRemainingRows(first_chunk, 0);
-        if (current_data_chunk_pos_ >= chunk_rows) {
-            ++first_chunk;
-        }
-        return first_chunk;
-    }
-
-    size_t
-    RawDataPrefetchStartChunk() const {
-        return raw_data_prefetch_start_chunk_;
-    }
-
     virtual void
     PrefetchRawData(OpContext* ctx) {
-        PrefetchRawData(ctx, field_id_);
+        PrefetchRawData(ctx, SkipPredicate{});
     }
 
     void
@@ -4572,26 +3595,24 @@ class SegmentExpr : public Expr {
         // the expression-specific PrefetchRawData() implementation.
         raw_data_prefetch_deferred_ = false;
         TryPrefetch([&] {
-            raw_data_prefetch_start_chunk_ = ComputeRawDataPrefetchStartChunk();
+            raw_data_prefetch_start_ = current_data_global_pos_;
             PrefetchRawData(op_ctx_);
         });
         raw_prefetch_attempted_ = true;
     }
 
     void
-    PrefetchRawData(OpContext* ctx, FieldId field_id) {
-        const auto first_chunk = RawDataPrefetchStartChunk();
-        if (first_chunk == 0) {
-            segment_->prefetch_chunks(ctx, field_id);
+    PrefetchRawData(OpContext* ctx, const SkipPredicate& skip) {
+        if (raw_data_prefetch_start_ >= active_count_) {
             return;
         }
-
-        std::vector<int64_t> chunk_ids;
-        chunk_ids.reserve(num_data_chunk_ - first_chunk);
-        for (size_t i = first_chunk; i < num_data_chunk_; ++i) {
-            chunk_ids.push_back(i);
+        auto [column, view] = CaptureDataScanResources();
+        if (column) {
+            column->PrefetchFrom(
+                ctx,
+                raw_data_prefetch_start_,
+                BindColumnFilter(skip, std::move(view), false));
         }
-        segment_->prefetch_chunks(ctx, field_id, chunk_ids);
     }
 
     void
@@ -4616,9 +3637,7 @@ class SegmentExpr : public Expr {
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     const FieldId field_id_;
     bool is_pk_field_{false};
-    // Whether the column carries a validity (null) bitmap. When false, a chunk
-    // skipped by SkipIndex needs no per-row validity work, so the multi-chunk
-    // scan can avoid pinning/materializing it (see ProcessDataChunksForMultipleChunk).
+    // A skipped non-nullable row needs neither payload nor validity from storage.
     bool is_nullable_{false};
     // Element-nullable and nested ARRAY rows are readable only as
     // ArrayValueView.
@@ -4663,7 +3682,7 @@ class SegmentExpr : public Expr {
     // for a leading zero-element batch. A by-offset reader may resume this
     // request; iterative readers that never requested prefetch stay lazy.
     bool raw_data_prefetch_deferred_{false};
-    size_t raw_data_prefetch_start_chunk_{0};
+    int64_t raw_data_prefetch_start_{0};
     // Reader and snapshot owners precede the optional JSON view so the view is
     // destroyed first. Every pointer below borrows from selected_reader_ after
     // the exact metadata-selected reader is created and validated.
@@ -4689,33 +3708,26 @@ class SegmentExpr : public Expr {
     bool has_field_data_at_init_{false};
 
     int64_t active_count_{0};
-    int64_t num_data_chunk_{0};
+    bool has_data_rows_at_init_{false};
     int64_t num_index_chunk_{0};
-    // Transitional data position state. Scan and expression windows use the
-    // canonical segment-global offset. Growing and other legacy Chunk readers
-    // additionally maintain a chunk id plus chunk-local offset; a selected
-    // Scan path does not keep those unused coordinates synchronized. Once
-    // external Chunk access is removed, only current_data_global_pos_ remains.
-    int64_t current_data_chunk_{0};
-    int64_t current_data_chunk_pos_{0};
+    // Only logical segment rows are shared across expression windows.
     int64_t current_data_global_pos_{0};
     int64_t current_index_chunk_{0};
     int64_t current_index_chunk_pos_{0};
-    int64_t size_per_chunk_{0};
-    DataAccessMode data_access_mode_{DataAccessMode::Uninitialized};
+
     // Keep the captured column generation and one forward-only cursor for the
     // expression's full lifetime. ScanOptions fixes whether each batch or the
     // cursor owns the physical Cell pin; callers never pin Cells separately.
-    std::shared_ptr<ChunkedColumnInterface> data_scan_column_{nullptr};
-    std::unique_ptr<ChunkedColumnInterface::ScanCursor> data_scan_cursor_;
+    std::shared_ptr<ColumnInterface> data_scan_column_{nullptr};
+    std::unique_ptr<ColumnInterface::ScanCursor> data_scan_cursor_;
     detail::ColumnFilterPtr data_scan_filter_{nullptr};
-    ChunkedColumnInterface::TargetType data_scan_target_type_{
-        ChunkedColumnInterface::TargetType::None};
+    ColumnInterface::TargetType data_scan_target_type_{
+        ColumnInterface::TargetType::None};
     // Offset input is evaluated in multiple batches by the same expression.
     // Capture one immutable Column generation and bind its filter once, just
     // like the persistent sequential Scan cursor does.
     bool data_take_resources_initialized_{false};
-    std::shared_ptr<ChunkedColumnInterface> data_take_column_{nullptr};
+    std::shared_ptr<ColumnInterface> data_take_column_{nullptr};
     detail::ColumnFilterPtr data_take_filter_{nullptr};
 
     // Unified cache for all index paths (ScalarIndex, PkIndex, TextIndex, JsonStats).

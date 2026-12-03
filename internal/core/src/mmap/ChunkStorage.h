@@ -16,11 +16,14 @@
 #pragma once
 
 #include <atomic>
+#include <folly/Function.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <variant>
 #include <vector>
 
 #include "cachinglayer/CacheSlot.h"
@@ -30,7 +33,7 @@
 #include "common/OffsetMapping.h"
 #include "common/SealedOffsetMapping.h"
 #include "common/bson_view.h"
-#include "mmap/ChunkedColumnScanCommon.h"
+#include "mmap/ColumnInterface.h"
 #include "index/FieldChunkMetricsProvider.h"
 namespace milvus {
 
@@ -40,40 +43,16 @@ class FieldChunkMetrics;
 
 using namespace milvus::cachinglayer;
 
-class ChunkedColumnInterface : public FieldChunkMetricsProvider {
+// Physical access retained for the sealed segment compatibility paths and backends.
+class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
  public:
-    enum class LocalFormat {
-        Raw,
-        Vortex,
-    };
+    // Used to account for the loaded sealed representation, not the logical rows.
+    virtual size_t
+    DataByteSize() const = 0;
 
-    using TargetType = milvus::TargetType;
-    using ValueView = milvus::ValueView;
-    using ScanBatch = milvus::ScanBatch;
-    using ScanReadMode = milvus::ScanReadMode;
-    using ScanCursor = milvus::ScanCursor;
-    using ScanPinPolicy = milvus::ScanPinPolicy;
-    using ScanOutput = milvus::ScanOutput;
-    using ScanPredicate = milvus::ScanPredicate;
-    using ScanOptions = milvus::ScanOptions;
-    using ScanResult = milvus::ScanResult;
-    using OffsetView = milvus::OffsetView;
-    using OwnedTakeData = milvus::OwnedTakeData;
-    template <typename T>
-    using TakeItem = milvus::TakeItem<T>;
-    using TakeItemState = milvus::TakeItemState;
-    using TakeOptions = milvus::TakeOptions;
-    using TakePinPolicy = milvus::TakePinPolicy;
-    using TakeResult = milvus::TakeResult;
-    using TakeResultPtr = milvus::TakeResultPtr;
-
-    ~ChunkedColumnInterface() override = default;
-
-    // Materialize a lazy column's chunk directory with the caller's context
-    // before using context-free layout accessors. This does not pin raw data.
-    virtual void
-    Prepare(milvus::OpContext* op_ctx) const {
-    }
+    bool
+    CanSkipAll(OpContext* ctx,
+               const detail::ColumnFilterPtr& filter) const override;
 
     // Optional per-cell skip metrics owned by this column's generation.
     // Storage V2 proxy columns override both accessors; an ordinary V1 column
@@ -92,34 +71,6 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
         return static_cast<const SkipMetricsList*>(nullptr);
     }
 
-    // Check if this column is part of a multi-field column group.
-    // Used to guard DropFieldData from breaking shared storage.
-    virtual bool
-    IsInMultiFieldColumnGroup() const {
-        return false;
-    }
-
-    virtual LocalFormat
-    GetLocalFormat() const {
-        return LocalFormat::Raw;
-    }
-
-    virtual bool
-    SupportsScanPushdown(const ScanOptions&) const {
-        return false;
-    }
-
-    // Default implementation does nothing.
-    virtual void
-    ManualEvictCache() const {
-    }
-
-    // Cancel any pending async warmup for this column's cache slot.
-    // Default implementation does nothing.
-    virtual void
-    CancelWarmup() {
-    }
-
     // Get raw data pointer of a specific chunk
     virtual cachinglayer::PinWrapper<const char*>
     DataOfChunk(milvus::OpContext* op_ctx, int chunk_id) const = 0;
@@ -136,21 +87,20 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
                 const int64_t* offsets,
                 int64_t count) const = 0;
 
-    // Check if the column can contain null values
-    virtual bool
-    IsNullable() const = 0;
-
-    // Get total number of rows in the column
-    virtual size_t
-    NumRows() const = 0;
+    // A partially indexed field can retain only a suffix in raw storage.
+    bool
+    CoversRowPrefix(milvus::OpContext* ctx, size_t rows) const override {
+        if (rows == 0) {
+            return true;
+        }
+        Prepare(ctx);
+        return num_chunks() > 0 && GetNumRowsUntilChunk(0) == 0 &&
+               NumRows() >= rows;
+    }
 
     // Get total number of chunks in the column
     virtual int64_t
     num_chunks() const = 0;
-
-    // Get total byte size of the column data
-    virtual size_t
-    DataByteSize() const = 0;
 
     // Get number of rows in a specific chunk
     virtual int64_t
@@ -162,9 +112,6 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
     virtual void
     PrefetchChunks(milvus::OpContext* op_ctx,
                    const std::vector<int64_t>& chunk_ids) const = 0;
-
-    virtual bool
-    CellsLoaded(const int64_t* offsets, int64_t count) const = 0;
 
     // Non-blocking, zero-IO check for whether every cell of this column is
     // already loaded in local cache. Conservative default returns false.
@@ -254,19 +201,6 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
                    size,
                    chunk->RowNums());
         chunk->ApplyValidityMask(offset, size, valid_result);
-    }
-
-    virtual ScanResult
-    Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const {
-        return nullptr;
-    }
-
-    // Convenience positional access. Backends consume segment offsets without
-    // exposing physical Cell/file locations. Results preserve input order and
-    // duplicates.
-    virtual TakeResultPtr
-    Take(milvus::OpContext* op_ctx, TakeOptions options) const {
-        return nullptr;
     }
 
     // Get number of rows before a specific chunk
@@ -454,28 +388,6 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
                       int64_t count) = 0;
 
     virtual void
-    BulkRawBsonAt(milvus::OpContext* op_ctx,
-                  std::function<void(BsonView, uint32_t, uint32_t)> fn,
-                  const uint32_t* row_offsets,
-                  const uint32_t* value_offsets,
-                  int64_t count) const {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "BulkRawBsonAt only supported for ChunkColumnInterface of "
-                  "Bson type");
-    }
-
-    // TODO: Migrate remaining native-list users to Take.
-    virtual void
-    BulkArrayValueAt(milvus::OpContext* op_ctx,
-                     std::function<void(ScalarFieldProto&&, size_t)> fn,
-                     const int64_t* offsets,
-                     int64_t count) const {
-        ThrowInfo(
-            ErrorCode::Unsupported,
-            "BulkArrayValueAt only supported for recursive ARRAY columns");
-    }
-
-    virtual void
     BulkVectorArrayAt(milvus::OpContext* op_ctx,
                       std::function<void(VectorFieldProto&&, size_t)> fn,
                       const int64_t* offsets,
@@ -509,6 +421,16 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
     }
 
  protected:
+    void
+    InitGetter(OpContext* ctx,
+               GetterPinPolicy policy,
+               AnyGetter getter) const override;
+
+    virtual std::optional<DataType>
+    GetDefaultScanDataType() const {
+        return std::nullopt;
+    }
+
     virtual void
     ValidateArrayViewTarget(TargetType target_type) const {
     }
@@ -586,6 +508,11 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
         }
         return std::make_pair(std::move(cids), std::move(offsets_in_chunk));
     }
+
+ private:
+    template <typename T>
+    Getter<T>
+    MakeGetter(OpContext* ctx, GetterPinPolicy policy) const;
 };
 
 }  // namespace milvus

@@ -136,6 +136,8 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         cached_index_chunk_id_ = 0;
 
         // Use ExprResCache for the full-segment bitset.
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
@@ -151,7 +153,10 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 return {std::move(res), std::move(valid)};
             },
             /*enable_cache_write=*/true,
-            feature_recorder_);
+            feature_recorder_,
+            !expr_->column_.element_level_ && !selected_element_level_result_
+                ? &flight_options
+                : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
     auto res = MoveOrSliceBitmap(
@@ -232,7 +237,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                                                     valid_res,
                                                     pointer);
     } else {
-        processed_size = ProcessDataChunks<Json>(
+        processed_size = ProcessDataByScan<Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -256,6 +261,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
         !TryUseCachedIndexBitmaps(std::move(prefetched_json_stats_cache_))) {
         cached_index_chunk_id_ = 0;
 
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
@@ -343,7 +350,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                 return {std::move(res), std::move(valid)};
             },
             /*enable_cache_write=*/true,
-            feature_recorder_);
+            feature_recorder_,
+            !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
 

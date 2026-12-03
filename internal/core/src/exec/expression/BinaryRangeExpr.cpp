@@ -94,14 +94,7 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
         case DataType::VARCHAR: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecRangeVisitorImpl<std::string>(context);
-            } else {
-                result = ExecRangeVisitorImpl<std::string_view>(context);
-            }
+            result = ExecRangeVisitorImpl<std::string_view>(context);
             break;
         }
         case DataType::JSON: {
@@ -303,7 +296,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
         processed_size = ProcessDataByOffsets<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, input, res, valid_res);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -575,14 +568,10 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
         processed_cursor += size;
     };
 
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
     if (CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        skip_index_func = [val1, val2, lower_inclusive, upper_inclusive](
-                              const FieldSkipMetricsView& view,
-                              int64_t chunk_id) {
-            return view.CanSkipBinaryRange<T>(
-                chunk_id, val1, val2, lower_inclusive, upper_inclusive);
-        };
+        skip_index_func = FieldSkipMetricsView::BinaryRange<T>(
+            val1, val2, lower_inclusive, upper_inclusive);
     }
     int64_t processed_size;
     if (has_offset_input_) {
@@ -608,10 +597,10 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size = ProcessDataChunksForElementLevel<T>(
+            processed_size = ProcessElementLevelByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, val1, val2);
         } else {
-            processed_size = ProcessDataChunks<T>(
+            processed_size = ProcessDataByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, val1, val2);
         }
     }
@@ -755,7 +744,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                                                             val1,
                                                             val2);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, val1, val2);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -1257,17 +1246,10 @@ PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
             PrefetchRawData<double>(ctx);
             break;
         case DataType::VARCHAR:
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                PrefetchRawData<std::string>(ctx);
-            } else {
-                PrefetchRawData<std::string_view>(ctx);
-            }
+            PrefetchRawData<std::string_view>(ctx);
             break;
         default:
-            SegmentExpr::PrefetchRawData(ctx, expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData(ctx);
             break;
     }
 }
@@ -1276,7 +1258,7 @@ template <typename T>
 void
 PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        SegmentExpr::PrefetchRawData(ctx, field_id_);
+        SegmentExpr::PrefetchRawData(ctx);
         return;
     }
     using U =
@@ -1291,16 +1273,10 @@ PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
                         bool lower_inclusive,
                         bool upper_inclusive) {
         using ValueType = std::decay_t<decltype(lower_val)>;
-        std::vector<int64_t> chunks_may_hit;
-        for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
-            auto skip = skip_view_.CanSkipBinaryRange<ValueType>(
-                i, lower_val, upper_val, lower_inclusive, upper_inclusive);
-            if (skip) {
-                continue;
-            }
-            chunks_may_hit.push_back(i);
-        }
-        segment_->prefetch_chunks(ctx, field_id_, chunks_may_hit);
+        SegmentExpr::PrefetchRawData(
+            ctx,
+            FieldSkipMetricsView::BinaryRange<ValueType>(
+                lower_val, upper_val, lower_inclusive, upper_inclusive));
     };
 
     H lower_val = GetValueWithCastNumber<H>(expr_->lower_val_);
@@ -1322,7 +1298,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
             // ApplyFieldValidData skips for a non-nullable field and the
             // element-level branch fills in without any read.
             if (is_nullable_ && !expr_->column_.element_level_) {
-                SegmentExpr::PrefetchRawData(ctx, field_id_);
+                SegmentExpr::PrefetchRawData(ctx);
             }
             return;
         }

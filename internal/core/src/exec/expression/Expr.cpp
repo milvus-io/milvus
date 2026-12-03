@@ -367,7 +367,6 @@ CompileExpression(const expr::TypedExprPtr& expr,
             call,
             "PhyCallExpr",
             op_ctx,
-            context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size());
     } else if (auto casted_expr = std::dynamic_pointer_cast<

@@ -209,7 +209,7 @@ TEST(DeleteMVCC, normal_caller_filters_delete_before_or_at_insert_timestamp) {
     insert_record.timestamps_.set_data_raw(insert_offset, insert_ts.data(), 1);
     auto field_data = insert_record.get_data_base(pk);
     field_data->set_data_raw(insert_offset, pk_data.data(), 1);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + 1);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + 1);
 
     std::vector<PkType> delete_pk = {pk_data[0], pk_data[0]};
     std::vector<Timestamp> delete_ts = {99, 100};
@@ -263,7 +263,7 @@ TEST(DeleteMVCC, delete_exist_duplicate_pks) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // delete pk(2) at ts(5)
     std::vector<Timestamp> delete_ts = {5};
@@ -386,7 +386,7 @@ TEST(DeleteMVCC, snapshot) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     auto DN = 40000;
     std::vector<Timestamp> delete_ts(DN);
@@ -444,7 +444,7 @@ TEST(DeleteMVCC, insert_after_snapshot) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // delete (0, 1), (1, 2) .... (DN, DN + 1)
     auto DN = 10100;
@@ -489,7 +489,7 @@ TEST(DeleteMVCC, insert_after_snapshot) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss_new.data(), AN);
     field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), AN);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + AN);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + AN);
 
     // Query at N + AN + 1 ts
     {
@@ -547,7 +547,7 @@ TEST(DeleteMVCC, perform) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     auto DN = N / 2;
     std::vector<Timestamp> delete_ts(DN);
@@ -621,7 +621,7 @@ TEST(DeleteMVCC, QueryTimestampLowerThanFirstSnapshot) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // delete first DN pks with ts = i+1, ensure snapshots are created
     auto DN = 40000;
@@ -694,8 +694,8 @@ TEST(DeleteMVCC, LatestSnapshotOptimizationBenchmark) {
         insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
         auto field_data = insert_record.get_data_base(i64_fid);
         field_data->set_data_raw(insert_offset, age_data.data(), N);
-        insert_record.ack_responder_.AddSegment(insert_offset,
-                                                insert_offset + N);
+        insert_record.ack_responder_->AddSegment(insert_offset,
+                                                 insert_offset + N);
     };
 
     // Prepare delete data
@@ -863,7 +863,7 @@ TEST(DeleteMVCC, SnapshotDumpProgress) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // 1) Push exactly 10000 deletes -> no snapshot expected (threshold is > 10000)
     const int B = 10000;  // current DUMP_BATCH_SIZE
@@ -1174,7 +1174,7 @@ TEST(DeleteMVCC, DeleteBeforeSnapshotCursorStaysVisible) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // stream delete pk=i at ts=20000+i for rows [0, DN); the first 10000
     // deletes are dumped into a snapshot at ts 29999
