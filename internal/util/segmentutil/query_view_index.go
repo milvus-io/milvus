@@ -52,6 +52,7 @@ func PackQueryViewFieldIndexInfo(definition *indexpb.IndexInfo, artifact *indexp
 		NumRows:                   artifact.GetNumRows(),
 		CurrentIndexVersion:       artifact.GetCurrentIndexVersion(),
 		CurrentScalarIndexVersion: artifact.GetCurrentScalarIndexVersion(),
+		EncryptionState:           artifact.GetEncryptionState(),
 		IndexStorePathVersion:     artifact.GetIndexStorePathVersion(),
 	}
 }

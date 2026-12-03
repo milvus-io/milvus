@@ -83,6 +83,18 @@ traversal and external namespaces are errors.
 Builds retain their creation-time publication mode across switch changes and
 restarts: version 2 finishes in the manifest, while version 0/1 finishes in etcd.
 Readers and cleanup use each artifact's persisted version.
+
+Copy-result admission retains ownership for every verified artifact already
+published in the target manifest, including historical JSON flat builds. Query
+load filtering must not remove those records: orphan GC needs them until the
+artifact is retired, and restart can recover them from the manifest.
+
+Index encryption state describes the completed artifact. Catalog records and
+segment summaries store its tri-state enum; manifest index properties store
+`milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown
+values retain conservative admission estimates. Copy/restore and metadata
+migration preserve this fact without inspecting file contents.
+
 Resolving v2 index files requires the owning segment's manifest base; load and
 snapshot consumers report missing or invalid metadata instead of guessing the
 canonical base. Snapshot generation uses its selected segment metadata.
@@ -91,13 +103,25 @@ See [design and compatibility](../../design-docs/design_docs/20261019-segment-ro
 ## Expression cache files
 
 Sealed expression caches are disposable local files under
-`<localStorage.path>/cache/<nodeID>/expr_cache/seg_<segment_id>_<generation>.cache`.
-The process-local generation belongs to a published sealed snapshot. Retirement
-uses the file object's original path and unlinks after publication/cache locks
-are released; it must never reconstruct a path from only the segment ID.
-Generation-zero backend/legacy entries retain `seg_<segment_id>.cache`.
-The cache manager removes `.cache` files on rebuild and does not restore them
-across restarts. These files are not manifests or DataCoord GC objects.
+`<localStorage.path>/cache/<nodeID>/expr_cache/` with names
+`seg_<segment_id>_<generation>_p<pid>_<process_nonce>_<file_sequence>.cache`.
+The generation belongs to a published sealed snapshot; the process/file suffix
+also distinguishes replacement files after eviction or reconfiguration.
+Retirement and eviction detach shared file owners. The last owner closes and
+attempts to unlink its exact original path outside publication/cache locks, so outstanding
+reads/writes can finish without deleting a newer file. File headers and allocated
+slot reservations remain charged through this last-owner cleanup, including
+retired files held by in-flight reads/writes; detachment does not reclaim disk
+budget. Unlink failures other than an already absent file emit a warning with
+the path and errno. Cleanup is best-effort: destruction still releases the
+reservation, with no retry queue, so leftover files are no longer charged.
+Offset batches retain decoded bitmaps, not file owners.
+Missing generations and
+growing segments are ineligible. Rebuild cleans old-process `.cache` files while
+excluding all files tagged with the current process, including failed-unlink
+leftovers. Reclamation of those leftovers is not guaranteed during that process's
+lifetime. Cache files are never restored across
+restarts and are not manifests or DataCoord GC objects.
 
 ## Segment index summaries
 

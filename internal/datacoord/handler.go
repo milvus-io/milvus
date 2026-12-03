@@ -593,8 +593,11 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 
 	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
 	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
-	indexInfos := lo.FilterMap(indexes, func(idx *model.Index, _ int) (*indexpb.IndexInfo, bool) {
-		return &indexpb.IndexInfo{
+	physical := h.s.indexMeta.PhysicalIndexFilter(collectionID)
+	indexDefinitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
+	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))
+	for _, idx := range indexes {
+		info := &indexpb.IndexInfo{
 			IndexID:         idx.IndexID,
 			CollectionID:    idx.CollectionID,
 			FieldID:         idx.FieldID,
@@ -603,13 +606,17 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			IndexParams:     idx.IndexParams,
 			IsAutoIndex:     idx.IsAutoIndex,
 			UserIndexParams: idx.UserIndexParams,
-		}, true
-	})
+		}
+		indexInfos = append(indexInfos, info)
+		if physical(idx) {
+			indexDefinitions[idx.IndexID] = info
+		}
+	}
 
 	segmentInfos := make([]*datapb.SegmentInfo, 0, len(candidateSegments))
 	tasks := make(map[int64]map[int64]*model.SegmentIndex, len(candidateSegments))
 	for _, candidate := range candidateSegments {
-		info, records := h.captureSnapshotSegment(ctx, collectionID, candidate.GetID())
+		info, records := h.captureSnapshotSegment(ctx, collectionID, candidate.GetID(), physical)
 		if info == nil {
 			return nil, merr.WrapErrServiceNotReadyMsg("snapshot segment %d changed during capture", candidate.GetID())
 		}
@@ -665,9 +672,6 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
 	})
 
-	indexDefinitions := lo.SliceToMap(indexInfos, func(info *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
-		return info.GetIndexID(), info
-	})
 	var rootPath string
 	if h.s.meta.ChunkManager != nil {
 		rootPath = h.s.meta.ChunkManager.RootPath()
@@ -743,7 +747,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}, nil
 }
 
-func (h *ServerHandler) captureSnapshotSegment(ctx context.Context, collectionID, segmentID int64) (*meta.SegmentInfo, map[int64]*model.SegmentIndex) {
+func (h *ServerHandler) captureSnapshotSegment(ctx context.Context, collectionID, segmentID int64, physical func(*model.Index) bool) (*meta.SegmentInfo, map[int64]*model.SegmentIndex) {
 	// Column replacement publishes the manifest and retires index rows under
 	// the writer lock, with the field-index lock acquired first.
 	h.s.indexMeta.RLockFieldIndexes()
@@ -755,7 +759,7 @@ func (h *ServerHandler) captureSnapshotSegment(ctx context.Context, collectionID
 		info.GetState() == commonpb.SegmentState_Importing {
 		return nil, nil
 	}
-	return info.Clone(), h.s.indexMeta.GetSegmentIndexTasksLocked(collectionID, segmentID)
+	return info.Clone(), h.s.indexMeta.GetSegmentIndexTasksLocked(collectionID, segmentID, physical)
 }
 
 func collectSnapshotIndexSummaries(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex, rootPath string) ([]*indexpb.IndexFilePathInfo, []int64, error) {

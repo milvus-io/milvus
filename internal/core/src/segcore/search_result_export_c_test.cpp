@@ -165,7 +165,7 @@ AttachSealedRequestLease(SearchResult& result,
 class BlockingSearchOutputColumn : public milvus::TestMetricsColumn {
  public:
     BlockingSearchOutputColumn(
-        std::shared_ptr<milvus::ChunkedColumnInterface> column,
+        std::shared_ptr<milvus::ChunkStorage> column,
         std::function<void(milvus::OpContext*)> before_read,
         std::function<void(milvus::OpContext*)> after_read = {})
         : TestMetricsColumn(std::move(column), {}),

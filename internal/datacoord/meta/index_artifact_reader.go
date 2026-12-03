@@ -118,7 +118,8 @@ func SegmentIndexFromSummary(segment *datapb.SegmentInfo, summary *datapb.Segmen
 		IndexVersion: summary.GetIndexVersion(), IndexState: commonpb.IndexState_Finished,
 		IndexSerializedSize: summary.GetSerializedSize(), IndexMemSize: summary.GetMemSize(),
 		CurrentIndexVersion: summary.GetVectorEngineVersion(), CurrentScalarIndexVersion: summary.GetScalarEngineVersion(),
-		IndexType: summary.GetIndexType(), ManifestPublished: true, ArtifactPresent: summary.GetHasArtifact(),
+		EncryptionState: summary.GetEncryptionState(),
+		IndexType:       summary.GetIndexType(), ManifestPublished: true, ArtifactPresent: summary.GetHasArtifact(),
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 	}
 }

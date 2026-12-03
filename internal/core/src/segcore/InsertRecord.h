@@ -33,6 +33,7 @@
 #include "mmap/ChunkedColumn.h"
 #include "segcore/AckResponder.h"
 #include "segcore/ConcurrentVector.h"
+#include "segcore/GrowingColumn.h"
 #include <tuple>
 #include <type_traits>
 
@@ -1248,7 +1249,7 @@ class InsertRecordSealed {
     }
 
     void
-    insert_pks(milvus::DataType data_type, ChunkedColumnInterface* data) {
+    insert_pks(milvus::DataType data_type, ChunkStorage* data) {
         std::lock_guard lck(shared_mutex_);
         int64_t offset = 0;
         switch (data_type) {
@@ -1292,7 +1293,7 @@ class InsertRecordSealed {
     // Build only the compressed offset->pk mapping (no pk2offset_ index).
     // Used by sorted segments where pk2offset_ is not needed.
     void
-    build_offset2pk(milvus::DataType data_type, ChunkedColumnInterface* data) {
+    build_offset2pk(milvus::DataType data_type, ChunkStorage* data) {
         if (data_type != DataType::INT64 || !is_int64_pk_) {
             return;
         }
@@ -1596,9 +1597,8 @@ class InsertRecordGrowing {
         {
             std::unique_lock<std::shared_mutex> lck(field_map_mutex_);
             data_.clear();
-            valid_data_.clear();
         }
-        ack_responder_.clear();
+        ack_responder_ = std::make_shared<AckResponder>();
     }
 
     void
@@ -1607,9 +1607,9 @@ class InsertRecordGrowing {
         const FieldMeta& field_meta,
         int64_t size_per_chunk,
         const storage::MmapChunkDescriptorPtr mmap_descriptor = nullptr) {
-        if (field_meta.is_nullable()) {
-            this->append_valid_data(field_id, size_per_chunk);
-        }
+        auto valid = field_meta.is_nullable()
+                         ? std::make_shared<ThreadSafeValidData>(size_per_chunk)
+                         : nullptr;
         const milvus::storage::MmapConfig mmap_config =
             storage::MmapManager::GetInstance().GetMmapConfig();
         // todo: @cqy123456, scalar and vector mmap should be depend on GetScalarFieldEnableMmap()/ GetVectorFieldEnableMmap()
@@ -1637,129 +1637,93 @@ class InsertRecordGrowing {
                     ? mmap_descriptor
                     : nullptr;
         }
-        if (field_meta.is_vector()) {
-            if (field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
-                this->append_data<FloatVector>(field_id,
-                                               field_meta.get_dim(),
-                                               size_per_chunk,
-                                               dense_vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() == DataType::VECTOR_BINARY) {
-                this->append_data<BinaryVector>(field_id,
-                                                field_meta.get_dim(),
-                                                size_per_chunk,
-                                                dense_vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
-                this->append_data<Float16Vector>(field_id,
-                                                 field_meta.get_dim(),
-                                                 size_per_chunk,
-                                                 dense_vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() ==
-                       DataType::VECTOR_BFLOAT16) {
-                this->append_data<BFloat16Vector>(field_id,
-                                                  field_meta.get_dim(),
-                                                  size_per_chunk,
-                                                  dense_vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() ==
-                       DataType::VECTOR_SPARSE_U32_F32) {
-                this->append_data<SparseFloatVector>(
-                    field_id, size_per_chunk, vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() == DataType::VECTOR_INT8) {
-                this->append_data<Int8Vector>(field_id,
-                                              field_meta.get_dim(),
-                                              size_per_chunk,
-                                              dense_vec_mmap_descriptor);
-                return;
-            } else if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
-                this->append_data<VectorArray>(field_id,
-                                               field_meta.get_dim(),
-                                               size_per_chunk,
-                                               dense_vec_mmap_descriptor);
-                return;
+        auto make_storage = [&]<typename T>() -> std::unique_ptr<VectorBase> {
+            if constexpr (IsSparse<T>) {
+                return std::make_unique<ConcurrentVector<T>>(
+                    size_per_chunk,
+                    vec_mmap_descriptor,
+                    valid,
+                    valid != nullptr);
+            } else if constexpr (std::is_base_of_v<VectorTrait, T>) {
+                return std::make_unique<ConcurrentVector<T>>(
+                    field_meta.get_dim(),
+                    size_per_chunk,
+                    dense_vec_mmap_descriptor,
+                    valid,
+                    valid != nullptr);
             } else {
-                ThrowInfo(DataTypeInvalid,
-                          fmt::format("unsupported vector type",
-                                      field_meta.get_data_type()));
+                return std::make_unique<ConcurrentVector<T>>(
+                    size_per_chunk, scalar_mmap_descriptor, valid);
             }
-        }
+        };
+        std::unique_ptr<VectorBase> storage;
         switch (field_meta.get_data_type()) {
-            case DataType::BOOL: {
-                this->append_data<bool>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::INT8: {
-                this->append_data<int8_t>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::INT16: {
-                this->append_data<int16_t>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::INT32: {
-                this->append_data<int32_t>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::INT64: {
-                this->append_data<int64_t>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::FLOAT: {
-                this->append_data<float>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::DOUBLE: {
-                this->append_data<double>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::TIMESTAMPTZ: {
-                this->append_data<int64_t>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
+            case DataType::BOOL:
+                storage = make_storage.template operator()<bool>();
+                break;
+            case DataType::INT8:
+                storage = make_storage.template operator()<int8_t>();
+                break;
+            case DataType::INT16:
+                storage = make_storage.template operator()<int16_t>();
+                break;
+            case DataType::INT32:
+                storage = make_storage.template operator()<int32_t>();
+                break;
+            case DataType::INT64:
+            case DataType::TIMESTAMPTZ:
+                storage = make_storage.template operator()<int64_t>();
+                break;
+            case DataType::FLOAT:
+                storage = make_storage.template operator()<float>();
+                break;
+            case DataType::DOUBLE:
+                storage = make_storage.template operator()<double>();
+                break;
             case DataType::STRING:
             case DataType::VARCHAR:
-            case DataType::TEXT: {
-                this->append_data<std::string>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::JSON: {
-                this->append_data<Json>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            case DataType::ARRAY: {
-                if (field_meta.is_native_list_array()) {
-                    this->append_data<ArrayValue>(
-                        field_id, size_per_chunk, scalar_mmap_descriptor);
-                } else {
-                    this->append_data<Array>(
-                        field_id, size_per_chunk, scalar_mmap_descriptor);
-                }
-                return;
-            }
-            case DataType::GEOMETRY: {
-                this->append_data<std::string>(
-                    field_id, size_per_chunk, scalar_mmap_descriptor);
-                return;
-            }
-            default: {
+            case DataType::TEXT:
+            case DataType::GEOMETRY:
+                storage = make_storage.template operator()<std::string>();
+                break;
+            case DataType::JSON:
+                storage = make_storage.template operator()<Json>();
+                break;
+            case DataType::VECTOR_FLOAT:
+                storage = make_storage.template operator()<FloatVector>();
+                break;
+            case DataType::VECTOR_BINARY:
+                storage = make_storage.template operator()<BinaryVector>();
+                break;
+            case DataType::VECTOR_FLOAT16:
+                storage = make_storage.template operator()<Float16Vector>();
+                break;
+            case DataType::VECTOR_BFLOAT16:
+                storage = make_storage.template operator()<BFloat16Vector>();
+                break;
+            case DataType::VECTOR_SPARSE_U32_F32:
+                storage = make_storage.template operator()<SparseFloatVector>();
+                break;
+            case DataType::VECTOR_INT8:
+                storage = make_storage.template operator()<Int8Vector>();
+                break;
+            case DataType::VECTOR_ARRAY:
+                storage = make_storage.template operator()<VectorArray>();
+                break;
+            case DataType::ARRAY:
+                storage = field_meta.is_native_list_array()
+                              ? make_storage.template operator()<ArrayValue>()
+                              : make_storage.template operator()<Array>();
+                break;
+            default:
                 ThrowInfo(DataTypeInvalid,
-                          fmt::format("unsupported scalar type",
-                                      field_meta.get_data_type()));
-            }
+                          "unsupported growing field type {}",
+                          field_meta.get_data_type());
         }
+        auto column = std::make_shared<GrowingColumn>(
+            field_meta, std::move(storage), std::move(valid), ack_responder_);
+        std::unique_lock lock(field_map_mutex_);
+        data_.emplace(field_id, std::move(column));
     }
 
     void
@@ -1768,13 +1732,20 @@ class InsertRecordGrowing {
         pk2offset_->insert(pk, offset);
     }
 
+    std::shared_ptr<GrowingColumn>
+    get_column(FieldId field_id) const {
+        std::shared_lock lock(field_map_mutex_);
+        const auto it = data_.find(field_id);
+        return it == data_.end() ? nullptr : it->second;
+    }
+
     // get data without knowing the type
     VectorBase*
     get_data_base(FieldId field_id) const {
         // Guard the field map against concurrent structural modification
         // (e.g. append_field_meta during schema evolution rehashing data_).
         std::shared_lock<std::shared_mutex> lck(field_map_mutex_);
-        return get_data_base_unlocked(field_id);
+        return &column_unlocked(field_id).Storage();
     }
 
     // get field data in given type, const version
@@ -1799,10 +1770,11 @@ class InsertRecordGrowing {
 
     ThreadSafeValidDataPtr
     get_valid_data(FieldId field_id) const {
-        // Guard the field map against concurrent structural modification
-        // (e.g. append_field_meta during schema evolution rehashing valid_data_).
         std::shared_lock<std::shared_mutex> lck(field_map_mutex_);
-        return get_valid_data_unlocked(field_id);
+        const auto& valid = column_unlocked(field_id).Validity();
+        AssertInfo(
+            valid != nullptr, "field {} is not nullable", field_id.get());
+        return valid;
     }
 
     bool
@@ -1822,7 +1794,7 @@ class InsertRecordGrowing {
         for (const auto& [field_id, entry] : data_) {
             // An allocated-but-empty column (e.g. a function output the
             // replayed older-era inserts never filled) is not materialized.
-            if (!entry || entry->empty()) {
+            if (entry->Storage().empty()) {
                 continue;
             }
             ids.push_back(field_id.get());
@@ -1833,89 +1805,28 @@ class InsertRecordGrowing {
     bool
     is_valid_data_exist(FieldId field_id) const {
         std::shared_lock<std::shared_mutex> lck(field_map_mutex_);
-        return is_valid_data_exist_unlocked(field_id);
+        const auto it = data_.find(field_id);
+        return it != data_.end() && it->second->IsNullable();
     }
 
     SpanBase
     get_span_base(FieldId field_id, int64_t chunk_id) const {
-        // Take the shared lock once for the whole span resolution instead of
-        // re-locking inside each of get_data_base / is_valid_data_exist /
-        // get_valid_data. This both removes the redundant lock churn on this
-        // hot path and gives a consistent snapshot of the field map across the
-        // three lookups.
-        std::shared_lock<std::shared_mutex> lck(field_map_mutex_);
-        auto data = get_data_base_unlocked(field_id);
-        if (is_valid_data_exist_unlocked(field_id)) {
-            auto size = data->get_chunk_size(chunk_id);
-            auto element_offset = data->get_element_offset(chunk_id);
-            return SpanBase(data->get_chunk_data(chunk_id),
-                            get_valid_data_unlocked(field_id)->get_chunk_data(
-                                element_offset),
-                            size,
-                            data->get_element_size());
+        std::shared_lock lock(field_map_mutex_);
+        const auto& column = column_unlocked(field_id);
+        const auto& data = column.Storage();
+        if (const auto& validity = column.Validity()) {
+            return SpanBase(
+                data.get_chunk_data(chunk_id),
+                validity->get_chunk_data(data.get_element_offset(chunk_id)),
+                data.get_chunk_size(chunk_id),
+                data.get_element_size());
         }
-        return data->get_span_base(chunk_id);
-    }
-
-    // append a column of scalar type
-    void
-    append_valid_data(FieldId field_id, int64_t size_per_chunk) {
-        auto valid_data = std::make_shared<ThreadSafeValidData>(size_per_chunk);
-        std::unique_lock<std::shared_mutex> lck(field_map_mutex_);
-        valid_data_.emplace(field_id, std::move(valid_data));
-    }
-
-    // append a column of vector type
-    template <typename VectorType>
-    void
-    append_data(FieldId field_id,
-                int64_t dim,
-                int64_t size_per_chunk,
-                const storage::MmapChunkDescriptorPtr mmap_descriptor) {
-        static_assert(std::is_base_of_v<VectorTrait, VectorType>);
-        bool use_mapping_storage = is_valid_data_exist(field_id);
-        // Resolve valid_data and build the column before taking the write lock
-        // so the shared-lock readers above are not nested inside the unique lock.
-        auto column = std::make_unique<ConcurrentVector<VectorType>>(
-            dim,
-            size_per_chunk,
-            mmap_descriptor,
-            use_mapping_storage ? get_valid_data(field_id) : nullptr,
-            use_mapping_storage);
-        std::unique_lock<std::shared_mutex> lck(field_map_mutex_);
-        data_.emplace(field_id, std::move(column));
-    }
-
-    // append a column of scalar or sparse float vector type
-    template <typename Type>
-    void
-    append_data(FieldId field_id,
-                int64_t size_per_chunk,
-                const storage::MmapChunkDescriptorPtr mmap_descriptor) {
-        static_assert(IsScalar<Type> || IsSparse<Type>);
-        bool use_mapping_storage = is_valid_data_exist(field_id);
-        // Resolve valid_data and build the column before taking the write lock
-        // so the shared-lock readers above are not nested inside the unique lock.
-        std::unique_ptr<ConcurrentVector<Type>> column;
-        if constexpr (IsSparse<Type>) {
-            column = std::make_unique<ConcurrentVector<Type>>(
-                size_per_chunk,
-                mmap_descriptor,
-                use_mapping_storage ? get_valid_data(field_id) : nullptr,
-                use_mapping_storage);
-        } else {
-            column = std::make_unique<ConcurrentVector<Type>>(
-                size_per_chunk,
-                mmap_descriptor,
-                use_mapping_storage ? get_valid_data(field_id) : nullptr);
-        }
-        std::unique_lock<std::shared_mutex> lck(field_map_mutex_);
-        data_.emplace(field_id, std::move(column));
+        return data.get_span_base(chunk_id);
     }
 
     int64_t
     row_count() const {
-        return ack_responder_.GetAck();
+        return ack_responder_->GetAck();
     }
 
     bool
@@ -1931,41 +1842,21 @@ class InsertRecordGrowing {
     std::unique_ptr<OffsetMap> pk2offset_;
 
     // used for preInsert of growing segment
-    AckResponder ack_responder_;
+    std::shared_ptr<AckResponder> ack_responder_ =
+        std::make_shared<AckResponder>();
 
  private:
-    // Unlocked field-map lookups. Callers MUST already hold field_map_mutex_
-    // (at least shared). These let multi-lookup hot paths such as
-    // get_span_base resolve under a single lock acquisition.
-    VectorBase*
-    get_data_base_unlocked(FieldId field_id) const {
-        AssertInfo(data_.find(field_id) != data_.end(),
-                   "Cannot find field_data with field_id: " +
-                       std::to_string(field_id.get()));
-        AssertInfo(data_.at(field_id) != nullptr,
-                   "data_ at i is null" + std::to_string(field_id.get()));
-        return data_.at(field_id).get();
+    const GrowingColumn&
+    column_unlocked(FieldId field_id) const {
+        const auto it = data_.find(field_id);
+        AssertInfo(
+            it != data_.end(), "missing growing field {}", field_id.get());
+        return *it->second;
     }
 
-    ThreadSafeValidDataPtr
-    get_valid_data_unlocked(FieldId field_id) const {
-        AssertInfo(valid_data_.find(field_id) != valid_data_.end(),
-                   "Cannot find valid_data with field_id: " +
-                       std::to_string(field_id.get()));
-        AssertInfo(valid_data_.at(field_id) != nullptr,
-                   "valid_data_ at i is null" + std::to_string(field_id.get()));
-        return valid_data_.at(field_id);
-    }
-
-    bool
-    is_valid_data_exist_unlocked(FieldId field_id) const {
-        return valid_data_.find(field_id) != valid_data_.end();
-    }
-
-    std::unordered_map<FieldId, std::unique_ptr<VectorBase>> data_{};
-    std::unordered_map<FieldId, ThreadSafeValidDataPtr> valid_data_{};
+    std::unordered_map<FieldId, std::shared_ptr<GrowingColumn>> data_;
     mutable std::shared_mutex shared_mutex_{};
-    // Protects the structure of data_ / valid_data_ against concurrent
+    // Protects the structure of the field map against concurrent
     // rehash: structural writes (append_*/clear during schema evolution)
     // take it unique, lookups (get_data_base/get_valid_data/...) take it shared.
     // Kept separate from shared_mutex_ so frequent reads do not contend with

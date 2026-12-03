@@ -113,8 +113,10 @@ func (m *IndexMeta) segmentIndexSummaries(segmentID int64) map[int64]*model.Segm
 	return summaries
 }
 
-// GetSegmentIndexSummaries returns the current builds for live index definitions.
+// GetSegmentIndexSummaries returns current builds for confirmed physical live
+// definitions. Scheduling and ownership use the unfiltered inventory instead.
 func (m *IndexMeta) GetSegmentIndexSummaries(collectionID, segmentID int64) map[int64]*model.SegmentIndexSummary {
+	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
 	indexes := m.Indexes[collectionID]
@@ -124,7 +126,7 @@ func (m *IndexMeta) GetSegmentIndexSummaries(collectionID, segmentID int64) map[
 	summaries := m.segmentIndexSummaries(segmentID)
 	for id, summary := range summaries {
 		index := indexes[id]
-		if index == nil || index.IsDeleted || summary.IsDeleted {
+		if index == nil || index.IsDeleted || summary.IsDeleted || classify(index) != indexPhysical {
 			delete(summaries, id)
 		}
 	}
