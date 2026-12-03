@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
@@ -418,7 +420,7 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, []*viewpb.QueryViewOfShard{persist})
 	persistTimer.End(persistErr)
 	if err := persistErr; err != nil {
-		if s.ctx.Err() != nil {
+		if s.ctx.Err() != nil || errors.Is(err, metastore.ErrRecoveryWriterFenced) {
 			return false
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))

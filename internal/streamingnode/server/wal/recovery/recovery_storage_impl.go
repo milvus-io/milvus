@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
@@ -53,7 +54,7 @@ func RecoverRecoveryStorage(
 	opts ...RecoveryStorageOption,
 ) (RecoveryStorage, *RecoverySnapshot, error) {
 	if cp == nil {
-		cp = initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage)
+		cp = InitialCheckpointFromBarrier(lastTimeTickMessage)
 	}
 	rs := newRecoveryStorage(recoveryStreamBuilder.Channel(), cp, opts...)
 	if err := rs.recoverRecoveryInfoFromMeta(ctx, recoveryStreamBuilder.Channel()); err != nil {
@@ -96,6 +97,10 @@ func RecoverRecoveryStorage(
 
 type RecoveryStorageOption func(*recoveryStorageImpl)
 
+func WithWriterCatalog(c metastore.StreamingNodeCataLog) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) { r.writerCatalog = c }
+}
+
 // WithRecoveryComplete installs the live WAL only after bounded replay succeeds,
 // before starting persistence, truncation or live consumption.
 func WithRecoveryComplete(complete func(*RecoverySnapshot)) RecoveryStorageOption {
@@ -133,11 +138,11 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
-func initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
+func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
 		MessageID: lastTimeTickMessage.LastConfirmedMessageID(),
 		TimeTick:  lastTimeTickMessage.TimeTick(),
-		Magic:     utility.RecoveryMagicSchemaMetadataAligned,
+		Magic:     utility.RecoveryMagicRecoveryStorageV2,
 	}
 }
 
@@ -188,8 +193,7 @@ type recoveryStorageImpl struct {
 	currentClusterID        string
 	channel                 types.PChannelInfo
 	checkpoint              *WALCheckpoint
-	minimumRecoveryMagic    int64
-	walSwitchReady          chan struct{}
+	writerCatalog           metastore.StreamingNodeCataLog
 	pchannelControl         *streamingpb.PChannelRecoveryControlMeta
 	ackTracker              *messageack.Tracker
 	tailController          *recoveryTailController
@@ -481,7 +485,7 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	frozenCheckpoint := &WALCheckpoint{
 		MessageID: completedPoint.MessageID,
 		TimeTick:  completedPoint.TimeTick,
-		Magic:     max(r.checkpoint.Magic, r.minimumRecoveryMagic),
+		Magic:     r.checkpoint.Magic,
 		Term:      r.channel.Term,
 	}
 	// Freeze the latest control state with its own applied frontier. Its

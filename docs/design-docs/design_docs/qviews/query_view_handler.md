@@ -160,13 +160,10 @@ cancels and joins any outstanding session lookup before tearing down the node.
 
 **Persist-before-report invariant**: Persistence is always executed before report. If SN crashes after reporting but before persisting, Coord would believe the state advanced while SN lost it.
 
-The StreamingNode catalog wraps its metadata KV with
-`ReliableWriteMetaKv`, so transient retry and undetermined-write handling are
-centralized in the metastore layer. The handler passes the WAL lifecycle
-context to catalog writes so shutdown cancels an in-progress reliable write.
-A canceled write does not advance the corresponding report or Release. Other
-write failures are terminal at this layer; the handler does not implement a
-second persistence retry mechanism above `ReliableWriteMetaKv`.
+The handler persists through
+a catalog handle scoped to the PChannel writer term. The catalog retries
+transient write failures under the WAL lifecycle context. A canceled or fenced
+write stops the corresponding report or Release.
 
 **Full-view persistence invariant**: The SN-persisted Up view is the complete
 `QueryViewOfShard` pushed by Coord, not just `QueryViewOfStreamingNode`. The

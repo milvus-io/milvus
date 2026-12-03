@@ -45,7 +45,7 @@ func TestSchemaGCBuildSnapshotWithConcurrentVChannelUpdate(t *testing.T) {
 		snapshot, err := storage.buildRecoverySnapshot(batch)
 		require.NoError(t, err)
 		require.Equal(t, []uint64{10}, snapshot.RemovedVChannelSchemas["v1"])
-		require.Equal(t, checkpoint.Term, snapshot.ConsumeCheckpoint.Term)
+		require.Nil(t, snapshot.ConsumeCheckpoint)
 		batch.ModuleDirtySnaps = append(batch.ModuleDirtySnaps, deletion)
 		_, err = storage.buildRecoverySnapshot(batch)
 		require.ErrorContains(t, err, "duplicate dirty snapshot")
