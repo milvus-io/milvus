@@ -144,7 +144,7 @@ func TestSeparateLoadInfoV2LegacyStatsRoot(t *testing.T) {
 						107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: []string{"meta.json", "shared_key_index/0", "shredding_data/0/0"}},
 					},
 				}
-				_, _, textStats, _, jsonStats, textBases, jsonBases := separateLoadInfoV2(loadInfo, &schemapb.CollectionSchema{})
+				_, _, textStats, _, jsonStats, textBases, jsonBases := separateLoadInfoV2(context.Background(), loadInfo, &schemapb.CollectionSchema{})
 				assert.Equal(t, backend.root+"/text_log/10/1/2/3/4/106", textBases[106])
 				assert.Equal(t, backend.root+"/json_stats/3/11/1/2/3/4/107", jsonBases[107])
 				assert.Equal(t, loadInfo.TextStatsLogs, textStats)
@@ -1121,6 +1121,45 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 	require.True(t, bfs[0].IsResourceCharged())
 	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
 		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLazyBloomFilterUsesPreparedV3Manifest(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	key := fmt.Sprintf("bloom_filter.%d", pkFieldID)
+	statsPath := filepath.Join(dir, "_stats", key, "100")
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{statsPath}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(ctx, pointer, config)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(packed.WithLoadManifest(ctx, manifest), schema,
+		&querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer})
+	manifest.Close()
+	require.NoError(t, err)
+	require.Len(t, bfs, 1)
+	t.Cleanup(bfs[0].Refund)
+
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(ctx, statsPath, writer.GetBuffer()))
+	packed.HoldManifestFFIForTest(t)
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond,
+		"a prepared segment must load its Bloom stats without reopening its manifest")
+	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(42), storage.NewInt64PrimaryKey(43)})))
 }
 
 func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
@@ -3304,7 +3343,7 @@ func TestSeparateLoadInfoV2_ExternalFieldIndexNotSkipped(t *testing.T) {
 		BinlogPaths: []*datapb.FieldBinlog{},
 	}
 
-	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(loadInfo, schema)
+	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(context.Background(), loadInfo, schema)
 
 	// External field indexes should be included (not skipped)
 	assert.Len(t, indexedFieldInfos, 0, "no binlog paths means no indexed field infos via binlog matching")
@@ -3348,7 +3387,7 @@ func TestSeparateLoadInfoV2_MixedExternalAndNormalFields(t *testing.T) {
 		},
 	}
 
-	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(loadInfo, schema)
+	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(context.Background(), loadInfo, schema)
 
 	// Normal field 103 has binlog + index → indexed
 	assert.Len(t, indexedFieldInfos, 1)
@@ -3886,6 +3925,87 @@ func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, 1, freed)
 			}
+		})
+	}
+}
+
+func TestPrepareSegmentLoadInfoExcludesJSONFlat(t *testing.T) {
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}, IndexSize: 1 << 40},
+		{IndexID: 2, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "VARCHAR"}}},
+		{IndexID: 3, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}}},
+		{IndexID: 4, FieldID: 102, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+	}}
+	prepared, err := PrepareSegmentLoadInfo(input, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}, {FieldID: 102, DataType: schemapb.DataType_Int64}}})
+	require.NoError(t, err)
+	require.Len(t, prepared.GetIndexInfos(), 3)
+	assert.EqualValues(t, 2, prepared.GetIndexInfos()[0].GetIndexID())
+	assert.EqualValues(t, 4, prepared.GetIndexInfos()[2].GetIndexID())
+	assert.Len(t, input.GetIndexInfos(), 4)
+}
+
+func TestLoadingResourceJSONFlatReservation(t *testing.T) {
+	for _, gpuLimit := range []bool{false, true} {
+		t.Run(strconv.FormatBool(gpuLimit), func(t *testing.T) {
+			paramtable.Init()
+			params := paramtable.Get()
+			key, previous := params.QueryNodeCfg.TieredEvictionEnabled.Key, params.QueryNodeCfg.TieredEvictionEnabled.GetValue()
+			require.NoError(t, params.Save(key, "true"))
+			t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+			loader := &segmentLoader{
+				duf:                       &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
+				committedResourceNotifier: syncutil.NewVersionedNotifier(),
+			}
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}}
+			input := &querypb.SegmentLoadInfo{SegmentID: 1, IndexInfos: []*querypb.FieldIndexInfo{
+				{IndexID: 10, FieldID: 101, IndexSize: 1 << 40, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+				{IndexID: 11, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "DOUBLE"}}},
+			}}
+			resource := LoadResource{MemorySize: 10, DiskSize: 2}
+			reserved, released := 0, 0
+			for _, patch := range []*mockey.Mocker{
+				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
+				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
+				mockey.Mock((*segmentLoader).estimateSegmentLoadingResourceUsageWithSchema).To(
+					func(_ *segmentLoader, _ context.Context, _ *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (*ResourceUsage, uint64, error) {
+						require.Len(t, infos, 1)
+						require.Len(t, infos[0].GetIndexInfos(), 1)
+						require.EqualValues(t, 11, infos[0].GetIndexInfos()[0].GetIndexID())
+						usage := &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize}
+						if gpuLimit {
+							usage.FieldGpuMemorySize = []uint64{1000}
+						}
+						return usage, usage.MemorySize, nil
+					}).Build(),
+				mockey.Mock(tryReserveLoadingResource).To(func(got LoadResource) bool {
+					reserved++
+					require.Equal(t, resource, got)
+					return true
+				}).Build(),
+				mockey.Mock(releaseLoadingResource).To(func(got LoadResource) {
+					released++
+					require.Equal(t, resource, got)
+					require.True(t, loader.mut.TryLock(), "native release must run outside the accounting lock")
+					loader.mut.Unlock()
+				}).Build(),
+			} {
+				t.Cleanup(func() { patch.UnPatch() })
+			}
+			result, err := loader.requestResourceWithSchema(context.Background(), schema, input)
+			require.Len(t, input.GetIndexInfos(), 2, "shared metadata must retain the historical flat record")
+			require.Equal(t, 1, reserved)
+			if gpuLimit {
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+				require.Zero(t, result.Resource)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, resource, result.Resource)
+				require.Zero(t, released)
+				loader.freeRequestResource(result)
+			}
+			require.Equal(t, 1, released)
+			require.Zero(t, loader.committedResource)
 		})
 	}
 }

@@ -39,6 +39,7 @@ import "C"
 import (
 	"context"
 	"io"
+	"time"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -49,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // ExternalReaderContext carries per-collection context needed by the FFI
@@ -82,7 +84,7 @@ func NewFFIPackedReaderWithExtfs(
 	storagePluginContext *indexcgopb.StoragePluginContext,
 	extfs ExternalSpecContext,
 ) (*FFIPackedReader, error) {
-	cLoonManifest, err := GetManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, extfs)
+	cLoonManifest, err := GetManifestHandleWithExtfs(manifestPath, storageConfig, extfs)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get manifest")
 	}
@@ -429,26 +431,44 @@ func (r *FFIPackedReader) Release() {
 }
 
 func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig, talonStages ...uint32) (loonManifestHandle *C.LoonManifest, err error) {
-	return GetManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
+	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 }
 
 // GetManifestHandleWithExtfs opens a StorageV3 manifest with optional extfs
 // properties so external source manifests can be resolved with their own
 // storage credentials and endpoint aliases.
 func GetManifestHandleWithExtfs(
-	ctx context.Context,
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
 	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
+	return getManifestHandle(context.Background(), manifestPath, storageConfig, extfs, nil, talonStages...)
+}
+
+func getManifestHandle(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	timing *manifestReadTiming,
+	talonStages ...uint32,
+) (loonManifestHandle *C.LoonManifest, err error) {
+	totalTimer := manifestTotal.Begin()
+	defer totalTimer.EndError(&err)
 	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to parse manifest path")
 	}
 	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
 
+	propertiesTimer := manifestProperties.Begin()
+	propertiesStartedAt := time.Now()
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
+	if timing != nil {
+		timing.durations[manifestReadProperties] = time.Since(propertiesStartedAt)
+	}
+	propertiesTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
@@ -456,8 +476,15 @@ func GetManifestHandleWithExtfs(
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 		return nil, merr.Wrap(err, "inject extfs")
 	}
-	return openManifest(ctx, manifest, cProperties)
+	return openManifest(ctx, manifest, cProperties, timing)
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface
 // var _ array.RecordReader = (*FFIPackedReader)(nil)
+
+var (
+	manifestTotal      = stage.New("storage", "manifest", "total")
+	manifestProperties = stage.New("storage", "manifest", "properties")
+	manifestBegin      = stage.New("storage", "manifest", "transaction_begin")
+	manifestGet        = stage.New("storage", "manifest", "get_manifest")
+)

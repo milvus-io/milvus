@@ -14,6 +14,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -60,6 +61,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -719,14 +721,14 @@ func (s *ServerSuite) TestSaveBinlogPath_L0Segment() {
 	seg = s.testServer.meta.GetHealthySegment(context.TODO(), 1)
 	s.NotNil(seg)
 	s.EqualValues(datapb.SegmentLevel_L0, seg.GetLevel())
-	s.Equal(startPosition, seg.GetStartPosition())
+	s.True(proto.Equal(startPosition, seg.GetStartPosition()))
 
 	// Check the catalog too: keeping the boundary only in memory would lose
 	// the L0 delete retention boundary after coordinator recovery.
 	persisted, err := s.testServer.meta.Catalog.ListSegments(ctx, 0)
 	s.Require().NoError(err)
 	s.Require().Len(persisted, 1)
-	s.Equal(startPosition, persisted[0].GetStartPosition())
+	s.True(proto.Equal(startPosition, persisted[0].GetStartPosition()))
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_NormalCase() {
@@ -5397,7 +5399,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The SegmentIndex record is retracted in the same transaction, so the
 		// stale Finished record no longer serves the old artifact and the
 		// inspector will rebuild against the new column data.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 810))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 810))
 		// The manifest dropped the column's index entries and re-registered
 		// the field with the new files.
 		updated := m.GetSegment(ctx, 810)
@@ -5949,7 +5951,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The late Finished record is retracted atomically with the new pointer:
 		// readers never serve an index built from the old column data, and the
 		// inspector rebuilds against the new data.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 812))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 812))
 	})
 
 	// A backfill replace whose field has NO index definition at classification
@@ -6032,7 +6034,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 
 		// The record created against the index definition that appeared during
 		// the window is retracted atomically with the new pointer.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 814))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 814))
 		groups, err := packed.ReadManifestColumnGroups(m.GetSegment(ctx, 814).GetManifestPath(), cfg)
 		require.NoError(t, err)
 		require.Len(t, groups, 1)
@@ -7928,6 +7930,137 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			default:
 				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 			}
+		})
+	}
+}
+
+func TestSnapshotCreateDurationMetrics(t *testing.T) {
+	paramtable.Init()
+	previousMode := metrics.CollectionLevelMetricsMode()
+	t.Cleanup(func() { metrics.SetCollectionLevelMetricsMode(previousMode) })
+	for _, tc := range []struct {
+		name                string
+		mode                string
+		collectionID        int64
+		state               commonpb.StateCode
+		collectionMissing   bool
+		collectionState     etcdpb.CollectionState
+		startBroadcastErr   error
+		duplicateAfterLock  bool
+		broadcastErr        error
+		dropDuringBroadcast bool
+		dropOnClose         bool
+		dropDuringObserve   bool
+		wantSuccess         bool
+		wantCollectionLabel string
+		wantStatus          string
+	}{
+		{name: "success", collectionID: 47097, state: commonpb.StateCode_Healthy, wantSuccess: true, wantCollectionLabel: "47097", wantStatus: metrics.SuccessLabel},
+		{name: "broadcast_failure", collectionID: 47098, state: commonpb.StateCode_Healthy, broadcastErr: merr.ErrServiceNotReady, wantCollectionLabel: "47098", wantStatus: metrics.FailLabel},
+		{name: "lock_start_failure", collectionID: 47105, state: commonpb.StateCode_Healthy, startBroadcastErr: merr.ErrServiceNotReady, wantCollectionLabel: "47105", wantStatus: metrics.FailLabel},
+		{name: "lock_start_failure_dropping_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47110, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping, startBroadcastErr: merr.ErrServiceNotReady},
+		{name: "duplicate_after_lock", collectionID: 47106, state: commonpb.StateCode_Healthy, duplicateAfterLock: true},
+		{name: "unhealthy", collectionID: 47099, state: commonpb.StateCode_Abnormal},
+		{name: "unknown_collection", collectionID: 47100, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "zero_collection", collectionID: 0, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "dropped_before_lock", collectionID: 47101, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping},
+		{name: "dropped_before_lock_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47107, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping},
+		{name: "drop_before_success_returns", collectionID: 47102, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, wantSuccess: true},
+		{name: "drop_before_failure_returns", collectionID: 47103, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, broadcastErr: merr.ErrServiceNotReady},
+		{name: "drop_on_close", collectionID: 47104, state: commonpb.StateCode_Healthy, dropOnClose: true, wantSuccess: true},
+		{name: "drop_during_observe_race", collectionID: 47109, state: commonpb.StateCode_Healthy, dropDuringObserve: true, wantSuccess: true},
+		{name: "drop_before_success_returns_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47108, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, wantSuccess: true, wantCollectionLabel: metrics.AllLabel, wantStatus: metrics.SuccessLabel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			if mode == "" {
+				mode = metrics.CollectionLevelMetricsModeFull
+			}
+			metrics.SetCollectionLevelMetricsMode(mode)
+			metrics.DataCoordSnapshotCreateDuration.Reset()
+			t.Cleanup(metrics.DataCoordSnapshotCreateDuration.Reset)
+			lookupCalls := 0
+			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
+				lookupCalls++
+				if tc.duplicateAfterLock && lookupCalls == 2 {
+					return &datapb.SnapshotInfo{Name: "backup"}, nil
+				}
+				return nil, merr.WrapErrSnapshotNotFound("backup", "not found")
+			}).Build()
+			defer lookup.UnPatch()
+			var coll *meta.CollectionInfo
+			if !tc.collectionMissing {
+				coll = &meta.CollectionInfo{
+					ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"},
+				}
+			}
+			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
+			defer collection.UnPatch()
+			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
+				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState})
+			server.stateCode.Store(tc.state)
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				if tc.startBroadcastErr != nil {
+					return nil, tc.startBroadcastErr
+				}
+				return &embeddedBroadcastAPI{}, nil
+			}).Build()
+			defer start.UnPatch()
+			close := mockey.Mock((*embeddedBroadcastAPI).Close).To(func(_ *embeddedBroadcastAPI) {
+				if tc.dropOnClose {
+					server.meta.DropCollection(tc.collectionID)
+					metrics.CleanupDataCoordWithCollectionID(tc.collectionID)
+				}
+			}).Build()
+			defer close.UnPatch()
+			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, _ message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				// Broadcast transfers the resource locks to its task, which can
+				// release them and allow collection removal before the RPC returns.
+				if tc.dropDuringBroadcast {
+					server.meta.DropCollection(tc.collectionID)
+					metrics.CleanupDataCoordWithCollectionID(tc.collectionID)
+				}
+				return nil, tc.broadcastErr
+			}).Build()
+			defer publish.UnPatch()
+			if tc.dropDuringObserve {
+				// Simulate DropCollection completing after the pre-Observe
+				// IsCreated() check passes but before Observe() returns.
+				metaLookups := 0
+				getColl := mockey.Mock((*meta.Meta).GetCollection).To(func(_ *meta.Meta, id int64) *meta.CollectionInfo {
+					metaLookups++
+					if metaLookups >= 3 {
+						return nil
+					}
+					return &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
+				}).Build()
+				defer getColl.UnPatch()
+			}
+			before := time.Now()
+			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: tc.collectionID})
+			elapsed := time.Since(before).Seconds()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSuccess, merr.Ok(status))
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(metrics.DataCoordSnapshotCreateDuration)
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			if tc.wantStatus == "" {
+				require.Empty(t, families, "invalid, duplicate, or removed collections must not leave metric series")
+				return
+			}
+			require.Len(t, families, 1)
+			require.Len(t, families[0].GetMetric(), 1, "must emit only the actual outcome series without zero-count phantom series")
+			sample := families[0].GetMetric()[0]
+			labels := make(map[string]string)
+			for _, label := range sample.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			require.Equal(t, tc.wantCollectionLabel, labels["collection_id"])
+			require.Equal(t, tc.wantStatus, labels["status"])
+			require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
+			require.Positive(t, sample.GetHistogram().GetSampleSum())
+			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
 		})
 	}
 }

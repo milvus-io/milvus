@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -355,10 +356,10 @@ func NewBloomFilterSet(segmentID int64, partitionID int64, segType commonpb.Segm
 
 // NewLazyBloomFilterSet defers sealed PK stats loading until the first PK check.
 // load publishes complete stats synchronously while its loading reservation is held.
-func NewLazyBloomFilterSet(ctx context.Context, segmentID, partitionID int64, load func(context.Context, func([]*storage.PkStatistics)) error) *BloomFilterSet {
+func NewLazyBloomFilterSet(prepareCtx context.Context, segmentID, partitionID int64, load func(context.Context, func([]*storage.PkStatistics)) error) *BloomFilterSet {
 	bfs := NewBloomFilterSet(segmentID, partitionID, commonpb.SegmentState_Sealed)
-	// Segment preparation can finish before the candidate is first used.
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	workerCtx := mlog.WithFields(context.Background(), mlog.FieldsFromContext(prepareCtx)...)
+	ctx, cancel := context.WithCancel(tracer.Propagate(prepareCtx, workerCtx))
 	bfs.lazy = &lazyBloomFilter{ctx: ctx, cancel: cancel, load: load}
 	return bfs
 }

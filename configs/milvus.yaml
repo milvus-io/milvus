@@ -486,6 +486,13 @@ proxy:
   enableAutoLoad: false # whether to automatically load an unloaded collection before DQL requests and before writes that read existing rows
   ddlConcurrency: 16 # The concurrent execution number of DDL at proxy.
   dclConcurrency: 16 # The concurrent execution number of DCL at proxy.
+  replicaSelectionPolicy: look_aside # Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.
+  latencyWeighted:
+    decay: 10s # Time constant of the exponential decay for replica latency samples and failure penalties.
+    minShare: 0.001 # Minimum selection share of each eligible replica so slow or recovering replicas keep being probed.
+  hedging:
+    enabled: false # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.
+    minDelay: 200ms # Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).
   mustUsePartitionKey: false # switch for whether proxy must use partition key for the collection
   resolveAliasForPrivilege: true # switch for whether proxy shall resolve alias to actual collection name during RBAC privilege checks
   maxArrayCapacity: 4096 # maximum number of elements in an array field for a single row
@@ -495,6 +502,11 @@ proxy:
   # If the number of result entries exceeds this limit, the search will be rejected.
   # Disabled if the value is less or equal to 0.
   maxResultEntries: -1
+  # In a hybrid search with group_by, each sub-search keeps up to group_size * hybridSearchGroupSizeFactor entities per group.
+  # The final result still returns group_size entities per group, and strict_group_size still fills each group to group_size.
+  # Keeping more entities per group lets the reranker see the score of an entity on every route, instead of losing it
+  # because the route kept a different entity of the same group. Values less than 1 are treated as 1.
+  hybridSearchGroupSizeFactor: 3
   # maximum number of SearchAggregation result entries, calculated as Nq * DerivedTopK * DerivedGroupSize.
   # DerivedTopK is the product of all aggregation level sizes. DerivedGroupSize is the max top_hits size across all levels, or 1 when top_hits is absent.
   # If the number of derived result entries exceeds this limit, the search aggregation request will be rejected.
@@ -573,9 +585,8 @@ proxy:
     legacyArrayResponse: false
     enablePprof: true # Whether to enable pprof middleware on the metrics port
     # high-level restful api, reject a search/query request with HTTP 429 while the proxy's DQL task
-    # queue is full, before the request body is decoded. The scheduler rejects such a request with the same
-    # TooManyRequests error anyway, but only after the body has been decoded; admission moves the same verdict before that
-    # cost. Disabling restores the old always-decode behavior.
+    # queue is full, before reading or decompressing the request body. If disabled, the scheduler still checks
+    # the queue when the request is enqueued.
     dqlAdmissionEnabled: true
     readHeaderTimeout: 5s # HTTP server timeout for reading request headers
     readTimeout: 0s # HTTP server timeout for reading the entire request, including the body. 0 disables this timeout
@@ -586,6 +597,16 @@ proxy:
     hstsIncludeSubDomains: false # Include subdomains in Strict-Transport-Security
     enableHSTS: false # Whether to enable setting the Strict-Transport-Security header
     enableWebUI: true # Whether to enable setting the WebUI middleware on the metrics port
+    queryDefaultLimit: -1 # Default limit for REST v2 Query requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
+    searchDefaultLimit: -1 # Default limit for REST v2 Search and HybridSearch requests that omit limit. Use -1 to leave it unset, or set a positive integer such as 100.
+    compression:
+      # Whether the RESTful API can serve gzip and zstd responses. A client that requires compression receives HTTP 406
+      # if no enabled coding is acceptable, or HTTP 503 if every encoder slot is occupied. These responses have no body and
+      # the route is not invoked. With either setting, the RESTful API decodes gzip and zstd requests after authentication and any applicable
+      # DQL admission check. Every RESTful response advertises Accept-Encoding: zstd, gzip. gRPC requests
+      # on a shared port are not affected.
+      enabled: true
+      minResponseSize: 1024 # Responses smaller than this many bytes can be sent uncompressed when the client accepts identity. Up to this many bytes of each response are held in memory until that is known, so keep it small. Unit: byte
   ip:  # TCP/IP address of proxy. If not specified, use the first unicastable address
   port: 19530 # TCP port of proxy
   internalPort: 19529
@@ -638,10 +659,10 @@ queryCoord:
     enabled: false # whether QueryCoord releases collections after the configured time to idle (TTI) or under Worker QN memory pressure; effective only when proxy.enableAutoLoad is true
     ttiSeconds: 3600
     checkIntervalSeconds: 10
-    releaseConcurrency: 16 # maximum concurrent automatic collection releases per scan; runtime updates take effect on the next scan
+    releaseConcurrency: 16 # maximum concurrent automatic collection releases
     lruHighWatermarkPercentage: 85 # Worker QueryNode pool anonymous resident memory percentage that starts collection LRU release; takes effect on the next scan
     lruLowWatermarkPercentage: 80 # Worker QueryNode pool anonymous resident memory percentage that stops selecting collection LRU releases; must be below the high watermark
-    lruMaxEvictionsPerScan: 64 # maximum collection LRU releases selected per scan, independent of releaseConcurrency
+    lruMaxEvictionsPerScan: 64 # maximum queued and running collection LRU releases across scans
   distRequestTimeout: 5000 # the request timeout for querycoord fetching data distribution from querynodes, in milliseconds
   heatbeatWarningLag: 5000 # the lag value for querycoord report warning when last heatbeat is too old, in milliseconds
   enableDataDistributionDelta: true # whether querycoord requests delta data distribution reports from querynodes
@@ -714,7 +735,6 @@ queryNode:
     multipleChunkedEnable: true # Deprecated. Enable multiple chunked search
     enableGeometryCache: false # Enable geometry cache for geometry data
     enableGISSplitFusion: true # Enable GIS filter coarse/refine split + same-column fusion optimization
-    scanCursorOwnsPin: false # Use cursor-owned rather than result-owned Cell pins for scalar Scan
     tieredStorage:
       warmup:
         # options: sync, async, disable.
@@ -787,6 +807,11 @@ queryNode:
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
     unsolvedQueueSize: 1024
+    # The share of the time a read task has left when it is queued that it may wait in the queue.
+    # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+    # 0 disables the limit: a task waits until it is executed or its deadline passes.
+    maxQueueWaitRatio: 0
+    maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
     # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
     # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
     # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.
@@ -822,7 +847,7 @@ queryNode:
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   exprCache:
     enabled: false # enable expression result cache
-    mode: disk # cache mode: 'disk' (sealed only) or 'memory' (sealed and optionally growing)
+    mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)
     admissionThreshold: 2 # per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)
     materialization:
@@ -830,10 +855,15 @@ queryNode:
     memory:
       maxBytes: 268435456 # max memory for expression cache in memory mode (default 256MB)
       compressionEnabled: true # enable Roaring/Raw adaptive compression in memory mode
-      enableGrowing: false # cache growing-segment snapshots in expression cache memory mode
     disk:
       maxBytes: 10737418240 # max total disk usage for expression cache in disk mode (default 10GB)
       maxFileSizeBytes: 268435456 # max file size per sealed segment in disk mode (default 256MB)
+    singleFlight:
+      enabled: false # Coalesce concurrent sealed full-row expression cache misses; requires exprCache.enabled
+      maxWaitMs: 1000 # Maximum synchronous single-flight wait in milliseconds (1-60000); timeout falls back to computation
+      maxFlights: 1024 # Maximum live single-flight records, including detached records held by readers
+      maxWaiters: 64 # Maximum concurrent single-flight followers per process; tune below the available query worker capacity
+      maxWaitersPerKey: 8 # Maximum concurrent single-flight followers per expression snapshot
   dataSync:
     flowGraph:
       maxQueueLength: 16 # The maximum size of task queue cache in flow graph in query node.
@@ -1427,7 +1457,7 @@ common:
     # Large numeric passwords require double quotes to avoid yaml parsing precision issues.
     defaultRootPassword: Milvus
     # Algorithm used to hash newly created or updated passwords: bcrypt or pbkdf2-sha512.
-    # pbkdf2-sha512 is a FIPS-approved key derivation function. On a build with MILVUS_FIPS_ENABLED=ON it runs on BoringCrypto.
+    # pbkdf2-sha512 is a FIPS-approved key derivation function. On a build with MILVUS_FIPS_ENABLED=ON it runs in the FIPS 140-3 Go Cryptographic Module.
     # Existing hashes keep working after a change and are rehashed only when the password is updated, including the root hash created at first startup.
     # Upgrade every node, and every cluster in a CDC topology, before selecting pbkdf2-sha512: older versions cannot verify these hashes, and they stop verifying after a downgrade.
     passwordHashAlgorithm: bcrypt
@@ -1690,6 +1720,11 @@ quotaAndLimits:
       dataNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in DataNodes
       queryNodeMemoryLowWaterLevel: 0.85 # (0, 1], memoryLowWaterLevel in QueryNodes
       queryNodeMemoryHighWaterLevel: 0.95 # (0, 1], memoryHighWaterLevel in QueryNodes
+      # (0, 1], low water level of the average memory usage over the QueryNodes
+      # that serve a collection, weighted by node memory.
+      # queryNodeMemoryLowWaterLevel/HighWaterLevel still apply to each QueryNode.
+      queryNodeMemoryAvgLowWaterLevel: 0.85
+      queryNodeMemoryAvgHighWaterLevel: 0.95 # (0, 1], high water level of the average memory usage over the QueryNodes that serve a collection
     growingSegmentsSizeProtection:
       # No action will be taken if the growing segments size is less than the low watermark.
       # When the growing segments size exceeds the low watermark, the dml rate will be reduced,
@@ -1772,10 +1807,10 @@ queryView:
     segmentBaseCost: 16 # Non-negative fixed cost in logical units added to physical rows or normalized segment bytes when building each new DataView LogicalSize. Changes apply on the next DataView update, never to existing snapshots. Invalid values retain the last valid sampled cost; zero disables the fixed cost.
   balancer:
     reconcileInterval: 1m # Positive duration with a unit between periodic reconciles. Decrease for faster convergence and more coordinator work; increase to reduce scan frequency. Events reconcile independently.
+    shardBatchSize: 100 # Maximum number of queued shards selected for one serial placement and apply pass.
     optimization:
       enabled: true # Enables optional placement optimization. Disable to stop optional movement; mandatory recovery, version updates and releases continue independently of queryCoord.autoBalance.
       minScoreGain: 1 # Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.
-      maxCandidateEvaluationsPerShard: 100000 # Positive maximum optional candidate evaluations per shard pass. Increase to search more candidates at higher CPU cost; decrease to yield earlier and continue on a later reconcile. Mandatory placement is not capped.
     scoring:
       targetLogicalSizePerNode: 100000 # Positive concentration scale in logical size units for preferred shard fanout and the collection concentration floor. Increase to favor fewer participants; decrease to favor spreading. Not a capacity limit.
       resourceGroup:
@@ -1852,6 +1887,8 @@ streaming:
     concurrencyRatio: 4 # The concurrency ratio based on number of CPU for wal broadcaster, 4 by default.
   txn:
     defaultKeepaliveTimeout: 10s # The default keepalive timeout for wal txn, 10s by default
+    tombstoneMaxCount: 1024 # Maximum retained entries per WAL in each of the successful and expired transaction caches; zero disables retention.
+    tombstoneMaxLifetime: 1m # Maximum transaction result retention relative to WAL TimeTick; capacity eviction may shorten this window.
   walWriteAheadBuffer:
     capacity: 64m # WAB cache capacity. Capacity/keepalive eviction only removes records consumed by RecoveryStorage and preserves the durable catchup anchor. Also scales walRateLimit.writeAheadBuffer.slowdownRatio.
     keepalive: 30s # WAB cache TTL. Expired records are evictable only after RecoveryStorage consumes them; the durable catchup anchor is retained.
@@ -1888,6 +1925,10 @@ streaming:
       # If the binary size of l0 segment is greater than this size, it will be flushed.
       maxSize: 32m
   summary:
+    maxRetentionBytes: 4GB # Retained WALSummary object capacity per PChannel. Regular GC runs only above this size and never removes a whole chunk if the remaining size would fall below it. Nonnegative integer with optional binary K/KB, M/MB or G/GB suffix. Zero disables only the capacity floor; invalid values prevent WAL opening. Applied when the WAL opens.
+    maxRetentionDuration: 24h # Minimum age of Summary history for regular GC and of object modification time for orphan GC. DataView and idempotency recovery dependencies remain protected. Applied when the WAL opens.
+    gcIntervalDuration: 10m # Regular WALSummary GC interval. Nonpositive values disable regular GC. Applied when the WAL opens.
+    orphanGCIntervalDuration: 24h # Orphan WALSummary chunk and obsolete manifest GC interval. Nonpositive values disable orphan GC. Applied when the WAL opens.
     cacheBytesPerPChannel: 64MB # Encoded WALSummary chunk cache budget per PChannel. Zero disables residency. Indexes, in-flight reads and decoded delivery batches are accounted separately. Applied when the WAL opens.
   walRecovery:
     # The interval of persist recovery info, 10s by default. 

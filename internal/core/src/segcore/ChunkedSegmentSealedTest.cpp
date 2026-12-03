@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -63,11 +64,13 @@
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
+#include "futures/future_c.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
 #include "mmap/ChunkedColumn.h"
@@ -197,7 +200,7 @@ struct OffsetsPreparationProbe {
     enum class Failure { None, Read, Cancel, Allocation };
     Failure failure = Failure::None;
     int calls = 0;
-    int bulk_is_valid_calls = 0;
+    int validity_read_calls = 0;
 };
 
 class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
@@ -230,16 +233,28 @@ class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
                 std::function<void(bool, size_t)> fn,
                 const int64_t* offsets = nullptr,
                 int64_t count = 0) const override {
-        ++probe_->bulk_is_valid_calls;
+        ++probe_->validity_read_calls;
         ChunkedVectorArrayColumn::BulkIsValid(
             op_ctx, std::move(fn), offsets, count);
+    }
+
+    ScanResult
+    Scan(OpContext* op_ctx, const ScanOptions& options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Scan(op_ctx, options);
+    }
+
+    TakeResultPtr
+    Take(OpContext* op_ctx, TakeOptions options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Take(op_ctx, std::move(options));
     }
 
  private:
     std::shared_ptr<OffsetsPreparationProbe> probe_;
 };
 
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 BuildNullableVectorArrayColumn(
     const FieldMeta& field_meta,
     int64_t dim,
@@ -1372,7 +1387,7 @@ TEST(test_chunk_segment,
                    true);
     segment->Reopen(next);
 
-    EXPECT_EQ(probe->bulk_is_valid_calls, 0);
+    EXPECT_EQ(probe->validity_read_calls, 0);
     const int64_t row_ids[] = {0, 1, 2};
     milvus::OpContext op_ctx;
     auto result = segment->bulk_subscript(&op_ctx, added, row_ids, rows);
@@ -1766,6 +1781,75 @@ TEST(test_chunk_segment, InitialSegmentsHavePrivateLoadScopes) {
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(left));
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(right));
     }
+}
+
+TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto dataset = segcore::DataGen(schema, 5, 42);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* base =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    auto schema_proto = schema->ToProto();
+    segcore::Collection collection(&schema_proto);
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    info.set_manifest_path(R"({"ver":3,"base_path":"segment"})");
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    base->SetLoadInfo(info, groups);
+
+    auto reopen = [&](segcore::ChunkedSegmentSealedImpl& read,
+                      const LoonManifest& manifest) {
+        const auto blob = info.SerializeAsString();
+        const int64_t field = pk.get();
+        auto* future = AsyncReopenSealedSegmentWithManifest(
+            {},
+            &read,
+            &collection,
+            reinterpret_cast<const uint8_t*>(blob.data()),
+            blob.size(),
+            &field,
+            1,
+            &manifest);
+        auto release = folly::makeGuard([&] { future_destroy(future); });
+        std::promise<void> ready;
+        auto done = ready.get_future();
+        future_register_ready_callback(
+            future,
+            [](CLockedGoMutex* state) {
+                reinterpret_cast<std::promise<void>*>(state)->set_value();
+            },
+            reinterpret_cast<CLockedGoMutex*>(&ready));
+        done.wait();
+        void* result = nullptr;
+        return future_leak_and_get(future, &result);
+    };
+
+    LoonManifest unused_manifest{};
+    unused_manifest.column_groups.num_of_column_groups = 1;
+    // Import would fail because the nonzero count has no backing array.
+    info.set_manifest_path(R"({"base_path":"segment","ver":3,"size":8})");
+    auto first = base->PinReadState();
+    auto second = first->PinReadState();
+    for (auto* read : {first.get(), second.get()}) {
+        auto status = reopen(*read, unused_manifest);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        EXPECT_EQ(read->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+                  groups);
+    }
+
+    LoonManifest next_manifest{};
+    info.set_manifest_path(R"({"ver":4,"base_path":"segment"})");
+    auto status = reopen(*second, next_manifest);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto next_groups =
+        second->TestGetLoadInfoSnapshot()->GetCachedColumnGroups();
+    EXPECT_NE(next_groups, nullptr);
+    EXPECT_NE(next_groups, groups);
+    EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+              groups);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {
@@ -3196,8 +3280,7 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                                  std::to_string(field.get()),
                                                  properties,
                                                  column_group);
-    ASSERT_EQ(column->GetLocalFormat(),
-              ChunkedColumnInterface::LocalFormat::Vortex);
+    ASSERT_EQ(column->GetLocalFormat(), ColumnInterface::LocalFormat::Vortex);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -3260,12 +3343,11 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
 }
 
 // A nested Array<Array<Int64>> struct sub-field with validity at every level,
-// loaded as Vortex. Row-nullable Vortex output goes through the owned Take with
-// ArrayValueView; the result must equal what BulkArrayValueAt returns for the
-// same rows.
+// loaded as Vortex. Output through Take<ArrayValueView> preserves every level
+// of validity as well as unordered and repeated offsets.
 //   0 [[1, NULL], NULL, []]   1 NULL row   2 []
 //   3 [[NULL], [4, 5]]        4 [[6]]
-TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
+TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
     proto::schema::FieldSchema field_schema;
     field_schema.set_name("s[nested]");
     field_schema.set_fieldid(101);
@@ -3375,22 +3457,34 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
     const auto& array_data = result->scalars().array_data();
     ASSERT_EQ(array_data.data_size(), offsets.size());
 
-    std::vector<ScalarFieldProto> expected(offsets.size());
-    column->BulkArrayValueAt(
-        nullptr,
-        [&](ScalarFieldProto&& value, size_t i) {
-            expected.at(i) = std::move(value);
-        },
-        offsets.data(),
-        offsets.size());
+    const std::vector<std::optional<Row>> source_rows{
+        Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}},
+        std::nullopt,
+        Row{},
+        Row{Leaf{std::nullopt}, Leaf{4, 5}},
+        Row{Leaf{6}}};
     for (size_t i = 0; i < offsets.size(); ++i) {
         SCOPED_TRACE(offsets[i]);
-        EXPECT_EQ(row_valid[i], offsets[i] != 1);
-        if (offsets[i] == 1) {
-            continue;
+        const auto& source = source_rows[offsets[i]];
+        EXPECT_EQ(row_valid[i], source.has_value());
+        ScalarFieldProto expected;
+        if (source) {
+            auto* arrays = expected.mutable_array_data();
+            arrays->set_element_type(proto::schema::DataType::Int64);
+            for (const auto& inner : *source) {
+                expected.add_valid_data(inner.has_value());
+                auto* inner_output = arrays->add_data();
+                auto* values = inner_output->mutable_long_data();
+                if (inner) {
+                    for (const auto& value : *inner) {
+                        values->add_data(value.value_or(0));
+                        inner_output->add_valid_data(value.has_value());
+                    }
+                }
+            }
         }
         EXPECT_EQ(array_data.data(i).SerializeAsString(),
-                  expected[i].SerializeAsString());
+                  expected.SerializeAsString());
     }
 
     // Row 3: [[NULL], [4, 5]]

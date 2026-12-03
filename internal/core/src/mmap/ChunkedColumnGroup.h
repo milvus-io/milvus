@@ -45,6 +45,7 @@
 #include "common/Span.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ColumnOffsetLookup.h"
+#include "monitor/QueryMetrics.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 
 namespace milvus {
@@ -294,14 +295,23 @@ class ChunkedColumnGroup {
 
         auto& init = *lazy_init_;
         // Serialize construction; waiting for this lock is not cancellable.
-        std::lock_guard<std::mutex> lock(init.mutex);
+        std::unique_lock<std::mutex> lock(init.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            // Another caller is constructing the shared group.
+            milvus::monitor::QueryStageTimer wait_timer(
+                milvus::monitor::QueryStage::ManifestGroupWait);
+            lock.lock();
+        }
         if (auto slot = GetSlotIfReady()) {
             return slot;
         }
 
         auto translator = init.factory(op_ctx);
+        milvus::monitor::QueryStageTimer slot_timer(
+            milvus::monitor::QueryStage::ManifestCacheSlot);
         auto slot = Manager::GetInstance().CreateCacheSlot(
             std::move(translator), op_ctx);
+        slot_timer.End();
         auto meta = static_cast<segcore::storagev2translator::GroupCTMeta*>(
             slot->meta());
         const auto materialized_num_rows =
@@ -450,7 +460,7 @@ class ProxyChunkColumn : public RawColumnBase {
         if (offsets == nullptr) {
             group_->Prepare(op_ctx);
             // Interface contract: null offsets means iterate over ALL rows
-            // (see ChunkedColumnInterface::BulkIsValid). Scan chunk by chunk,
+            // (see ChunkStorage::BulkIsValid). Scan chunk by chunk,
             // pinning each group chunk once.
             int64_t current_offset = 0;
             for (cid_t cid = 0; cid < num_chunks(); ++cid) {
@@ -825,59 +835,6 @@ class ProxyChunkColumn : public RawColumnBase {
                 milvus::fastmem::FastMemcpy(
                     dst_vec + i * element_sizeof, value, element_sizeof);
             });
-    }
-
-    void
-    BulkRawBsonAt(milvus::OpContext* op_ctx,
-                  std::function<void(BsonView, uint32_t, uint32_t)> fn,
-                  const uint32_t* row_offsets,
-                  const uint32_t* value_offsets,
-                  int64_t count) const override {
-        if (data_type_ != DataType::STRING) {
-            ThrowInfo(ErrorCode::Unsupported,
-                      "BulkRawBsonAt only supported for ProxyChunkColumn of "
-                      "Bson type");
-        }
-        if (count == 0) {
-            return;
-        }
-
-        AssertInfo(row_offsets != nullptr, "row_offsets is nullptr");
-        ForEachResolvedRow(
-            op_ctx,
-            row_offsets,
-            count,
-            [&fn, row_offsets, value_offsets](
-                Chunk* chunk, int64_t offset_in_chunk, int64_t i) {
-                auto str_view = static_cast<StringChunk*>(chunk)->operator[](
-                    offset_in_chunk);
-                fn(BsonView(reinterpret_cast<const uint8_t*>(str_view.data()),
-                            str_view.size()),
-                   row_offsets[i],
-                   value_offsets[i]);
-            });
-    }
-
-    void
-    BulkArrayValueAt(milvus::OpContext* op_ctx,
-                     std::function<void(ScalarFieldProto&&, size_t)> fn,
-                     const int64_t* offsets,
-                     int64_t count) const override {
-        if (!IsChunkedArrayColumnDataType(data_type_) ||
-            !field_meta_.is_native_list_array()) {
-            ThrowInfo(ErrorCode::Unsupported,
-                      "[StorageV2] BulkArrayValueAt only supports nested "
-                      "ARRAY columns");
-        }
-        group_->Prepare(op_ctx);
-        auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
-        auto ca = group_->GetGroupChunks(op_ctx, cids);
-        for (int64_t i = 0; i < count; ++i) {
-            auto* group_chunk = ca->get_cell_of(cids[i]);
-            auto chunk = group_chunk->GetChunk(field_id_);
-            auto* array_chunk = static_cast<ColumnarArrayChunk*>(chunk.get());
-            fn(array_chunk->output_data(offsets_in_chunk[i]), i);
-        }
     }
 
     void

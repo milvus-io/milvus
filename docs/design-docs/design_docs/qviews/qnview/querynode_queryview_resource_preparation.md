@@ -275,8 +275,10 @@ deletes and real-PK filtering remain part of preparation when applicable.
 
 With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
 `false`), ordinary sealed segments register a PK candidate during preparation
-and try to load its optional Bloom filter stats on the first PK check. A
-dedicated pool runs up to four loads, with at most one load per candidate and
+and try to load its optional Bloom filter stats on the first PK check.
+For V3, the candidate keeps the file paths and size from the manifest opened
+during preparation. The worker can read the stats after that manifest closes.
+A dedicated pool runs up to four loads, with at most one load per candidate and
 no queued work. During catch-up and live delivery, Delete passes the original
 primary keys and timestamps through until the complete filter is ready.
 The Transform watermark still advances only after Delete application succeeds.
@@ -480,8 +482,11 @@ check so a retry can discover newly available artifacts. Ready bindings do not
 poll. This fallback does not add notifications for physical changes that do not
 create a new View. `GetQueryViewSegmentLoadInfo` is a unary batch request for Segment IDs
 in one Collection. It returns one result per distinct requested ID, including a
-per-Segment status and, on success, a complete current SegmentLoadInfo. Collection
-index definitions are included once for the batch. The response-level status is
+per-Segment status and, on success, the current SegmentLoadInfo. For ordinary
+StorageV3 segments in summary mode, a capable QueryNode can receive summaries
+and retained finished tasks and resolve index files from the same manifest it
+uses for column groups, deltas and stats. Collection index definitions are
+included once for the batch. The response-level status is
 reserved for request-wide failures; a missing Segment or an uncertified replay
 cursor must not discard successful siblings. An empty ID list succeeds with no
 results. It does not promise historical SegmentInfo lookup. Manifest,
@@ -496,8 +501,11 @@ concurrent resource tasks, and the RPC has a timeout. The QN metadata adapter
 coalesces pending requests for the same Collection for up to 1 ms or 128 callers,
 deduplicates Segment IDs, then distributes individual results back to their
 resource owners. Different Collections never share a batch. A failed request retries
-only while a live unmet requirement needs it; physical load retries retain their
-accepted metadata rather than repeatedly calling the coordinator.
+only while a live unmet requirement needs it. A failed ordinary StorageV3
+preparation requires fresh metadata for that binding's retry. A newer committed
+revision can retract artifacts referenced by the failed load. Other bindings
+can still prepare from compatible accepted metadata. External preparation
+retains its exact-revision requirement.
 
 Successful preparation freezes the binding's ReadState. There is no metadata
 polling or same-View index-refresh subscription. Manifest publication requests

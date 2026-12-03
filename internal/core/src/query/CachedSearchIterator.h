@@ -30,7 +30,7 @@
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/dataset.h"
 #include "knowhere/index/index_node.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "query/helper.h"
 #include "segcore/ConcurrentVector.h"
 
@@ -76,7 +76,7 @@ class CachedSearchIterator {
                          bool element_nullable = false);
 
     // For sealed segment with chunked data, BF
-    CachedSearchIterator(ChunkedColumnInterface* column,
+    CachedSearchIterator(ChunkStorage* column,
                          const dataset::SearchDataset& dataset,
                          const SearchInfo& search_info,
                          const std::map<std::string, std::string>& index_info,
