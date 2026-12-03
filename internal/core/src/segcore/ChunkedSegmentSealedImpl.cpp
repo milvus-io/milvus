@@ -806,7 +806,14 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
                                           RuntimeResourceState* runtime,
                                           PublishedSegmentState* staged_state,
                                           StagedStateCommitter* committer) {
-    // NOTE: lock only when data is ready to avoid starvation
+    // This function does not take mutex_. It writes only to target_runtime
+    // (a private clone, or the batch-private runtime of the committer) and to
+    // staged_state. Readers cannot see these objects before publication, and
+    // the callers serialize the writes (reopen_mutex_ or
+    // StagedStateCommitter::Commit). An exclusive lock on mutex_ here would
+    // wait for the readers that hold the shared lock during Search and
+    // Retrieve, and std::shared_mutex does not stop new readers while a
+    // writer waits.
     auto field_id = FieldId(info.field_id);
     auto snapshot = CapturePublishedState();
     auto& field_meta = schema_snapshot->operator[](field_id);
@@ -856,7 +863,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
             info.field_id,
             id_);
         if (is_replace) {
-            std::unique_lock lck(mutex_);
             if (target_runtime == nullptr) {
                 owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
                 target_runtime = owned_runtime.get();
@@ -864,7 +870,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
             cancel_and_erase_scalar_index(target_runtime->scalar_indexings,
                                           field_id);
             target_runtime->ngram_fields.erase(field_id);
-            lck.unlock();
             if (staged_state != nullptr) {
                 DropIndexFromState(*staged_state, field_id);
             } else if (owned_runtime != nullptr) {
@@ -881,7 +886,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
     bool has_index =
         get_bit_if_present(visible_state.index_ready_bitset, field_id);
 
-    std::unique_lock lck(mutex_);
     if (is_replace) {
         if (target_runtime == nullptr) {
             owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
@@ -927,7 +931,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
                     owned_runtime != nullptr
                         ? ToConstRuntimeState(std::move(owned_runtime))
                         : FreezeRuntimeResourceState(*target_runtime);
-                lck.unlock();
                 PublishIndexReadyLocked(field_id, false, published_runtime);
                 cancel_retired_indexings();
             }
@@ -947,7 +950,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
             } else if (owned_runtime != nullptr) {
                 auto published_runtime =
                     ToConstRuntimeState(std::move(owned_runtime));
-                lck.unlock();
                 MutatePublishedStateLocked([&](PublishedSegmentState& state) {
                     state.runtime = published_runtime;
                     SyncJsonNgramIndexState(
@@ -998,7 +1000,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
         info.field_id,
         id_,
         request.has_raw_data);
-    lck.unlock();
     if (staged_state != nullptr) {
         clear_bit_if_present(staged_state->published_binlog_index_ready_bitset,
                              field_id);
