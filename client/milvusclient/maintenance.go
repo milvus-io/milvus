@@ -30,6 +30,7 @@ import (
 
 type LoadTask struct {
 	client         *Client
+	dbName         string
 	collectionName string
 	partitionNames []string
 	interval       time.Duration
@@ -46,6 +47,7 @@ func (t *LoadTask) Await(ctx context.Context) error {
 			refreshed := false
 			err := t.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 				resp, err := milvusService.GetLoadingProgress(ctx, &milvuspb.GetLoadingProgressRequest{
+					DbName:         t.dbName,
 					CollectionName: t.collectionName,
 					PartitionNames: t.partitionNames,
 				})
@@ -77,6 +79,8 @@ func (t *LoadTask) Await(ctx context.Context) error {
 
 func (c *Client) LoadCollection(ctx context.Context, option LoadCollectionOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 
 	var task LoadTask
 
@@ -88,6 +92,7 @@ func (c *Client) LoadCollection(ctx context.Context, option LoadCollectionOption
 
 		task = LoadTask{
 			client:         c,
+			dbName:         db,
 			collectionName: req.GetCollectionName(),
 			interval:       option.CheckInterval(),
 			refresh:        option.IsRefresh(),
@@ -100,6 +105,8 @@ func (c *Client) LoadCollection(ctx context.Context, option LoadCollectionOption
 
 func (c *Client) LoadPartitions(ctx context.Context, option LoadPartitionsOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 
 	var task LoadTask
 
@@ -111,6 +118,7 @@ func (c *Client) LoadPartitions(ctx context.Context, option LoadPartitionsOption
 
 		task = LoadTask{
 			client:         c,
+			dbName:         db,
 			collectionName: req.GetCollectionName(),
 			partitionNames: req.GetPartitionNames(),
 			interval:       option.CheckInterval(),
@@ -124,6 +132,8 @@ func (c *Client) LoadPartitions(ctx context.Context, option LoadPartitionsOption
 
 func (c *Client) GetLoadState(ctx context.Context, option GetLoadStateOption, callOptions ...grpc.CallOption) (entity.LoadState, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 
 	var state entity.LoadState
 	var err error
@@ -138,8 +148,12 @@ func (c *Client) GetLoadState(ctx context.Context, option GetLoadStateOption, ca
 
 	// get progress if state is loading
 	if state.State == entity.LoadStateLoading {
+		progReq := option.ProgressRequest()
+		// Reuse the database snapshotted for GetLoadState so the two RPCs cannot
+		// observe different databases if UseDatabase is called in between.
+		progReq.DbName = db
 		err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
-			resp, err := milvusService.GetLoadingProgress(ctx, option.ProgressRequest(), callOptions...)
+			resp, err := milvusService.GetLoadingProgress(ctx, progReq, callOptions...)
 			if err := merr.CheckRPCCall(resp, err); err != nil {
 				return err
 			}
@@ -153,6 +167,7 @@ func (c *Client) GetLoadState(ctx context.Context, option GetLoadStateOption, ca
 
 func (c *Client) ReleaseCollection(ctx context.Context, option ReleaseCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	req.DbName = c.getCurrentDB()
 
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.ReleaseCollection(ctx, req, callOptions...)
@@ -163,6 +178,7 @@ func (c *Client) ReleaseCollection(ctx context.Context, option ReleaseCollection
 
 func (c *Client) ReleasePartitions(ctx context.Context, option ReleasePartitionsOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	req.DbName = c.getCurrentDB()
 
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.ReleasePartitions(ctx, req, callOptions...)
@@ -172,6 +188,8 @@ func (c *Client) ReleasePartitions(ctx context.Context, option ReleasePartitions
 
 func (c *Client) RefreshLoad(ctx context.Context, option RefreshLoadOption, callOptions ...grpc.CallOption) (LoadTask, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 	var task LoadTask
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -181,6 +199,7 @@ func (c *Client) RefreshLoad(ctx context.Context, option RefreshLoadOption, call
 		}
 		task = LoadTask{
 			client:         c,
+			dbName:         db,
 			collectionName: req.GetCollectionName(),
 			interval:       option.CheckInterval(),
 			refresh:        true,
@@ -192,6 +211,7 @@ func (c *Client) RefreshLoad(ctx context.Context, option RefreshLoadOption, call
 
 type FlushTask struct {
 	client             *Client
+	dbName             string
 	collectionName     string
 	segmentIDs         []int64
 	flusheSegIDs       []int64
@@ -209,6 +229,7 @@ func (t *FlushTask) Await(ctx context.Context) error {
 			flushed := false
 			err := t.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 				resp, err := milvusService.GetFlushState(ctx, &milvuspb.GetFlushStateRequest{
+					DbName:         t.dbName,
 					CollectionName: t.collectionName,
 					SegmentIDs:     t.segmentIDs,
 					FlushTs:        t.flushTs,
@@ -258,6 +279,8 @@ func flushRetryBackoff(attempt uint) time.Duration {
 
 func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...grpc.CallOption) (*FlushTask, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 	collectionName := option.CollectionName()
 	var task *FlushTask
 
@@ -276,6 +299,7 @@ func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...g
 
 		task = &FlushTask{
 			client:             c,
+			dbName:             db,
 			collectionName:     collectionName,
 			segmentIDs:         resp.GetCollSegIDs()[collectionName].GetData(),
 			flusheSegIDs:       resp.GetFlushCollSegIDs()[collectionName].GetData(),
@@ -291,6 +315,7 @@ func (c *Client) Flush(ctx context.Context, option FlushOption, callOptions ...g
 
 func (c *Client) Compact(ctx context.Context, option CompactOption, callOptions ...grpc.CallOption) (int64, error) {
 	req := option.Request()
+	req.DbName = c.getCurrentDB()
 
 	var jobID int64
 

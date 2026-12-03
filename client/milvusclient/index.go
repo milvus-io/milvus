@@ -32,6 +32,7 @@ import (
 
 type CreateIndexTask struct {
 	client         *Client
+	dbName         string
 	collectionName string
 	fieldName      string
 	indexName      string
@@ -47,6 +48,7 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 			finished := false
 			err := t.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 				resp, err := milvusService.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{
+					DbName:         t.dbName,
 					CollectionName: t.collectionName,
 					FieldName:      t.fieldName,
 					IndexName:      t.indexName,
@@ -90,6 +92,8 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 
 func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, callOptions ...grpc.CallOption) (*CreateIndexTask, error) {
 	req := option.Request()
+	db := c.getCurrentDB()
+	req.DbName = db
 	var task *CreateIndexTask
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -100,6 +104,7 @@ func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, call
 
 		task = &CreateIndexTask{
 			client:         c,
+			dbName:         db,
 			collectionName: req.GetCollectionName(),
 			fieldName:      req.GetFieldName(),
 			indexName:      req.GetIndexName(),
@@ -114,6 +119,7 @@ func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, call
 
 func (c *Client) ListIndexes(ctx context.Context, opt ListIndexOption, callOptions ...grpc.CallOption) ([]string, error) {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	var indexes []string
 
@@ -142,6 +148,7 @@ type IndexDescription struct {
 
 func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, callOptions ...grpc.CallOption) (IndexDescription, error) {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 	var idx IndexDescription
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -172,6 +179,7 @@ func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, cal
 
 func (c *Client) DropIndex(ctx context.Context, opt DropIndexOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DropIndex(ctx, req, callOptions...)
@@ -181,6 +189,7 @@ func (c *Client) DropIndex(ctx context.Context, opt DropIndexOption, callOptions
 
 func (c *Client) AlterIndexProperties(ctx context.Context, opt AlterIndexPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterIndex(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
@@ -189,6 +198,7 @@ func (c *Client) AlterIndexProperties(ctx context.Context, opt AlterIndexPropert
 
 func (c *Client) DropIndexProperties(ctx context.Context, opt DropIndexPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterIndex(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
