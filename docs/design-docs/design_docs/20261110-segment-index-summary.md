@@ -105,8 +105,10 @@ snapshot without opening the manifest. QueryNode opens that revision once per
 preparation and uses it for index artifacts, column groups, delta paths and stats.
 The manifest closes when preparation ends. Read states of the same revision
 share the imported column groups. The View's selected index definitions supply
-its load parameters and filter the manifest entries. Finished catalog builds
-have the same precedence as in full metadata. Full QueryView remains
+its load parameters. Eligible index IDs must also appear in the live collection
+definitions returned by the same metadata RPC. An empty live set excludes all
+local index artifacts. Finished catalog builds have the same precedence as in
+full metadata. Full QueryView remains
 available for callers that omit local resolution, external collections and
 StorageV2. Released 3.0 reads catalog-backed artifacts through `GetIndexInfos`.
 Segment diagnostics read the selected segment's summaries and finished tasks
@@ -152,6 +154,16 @@ segment manifest at a time and retracts its matching summary atomically. Dropped
 segments retire completed readiness in one catalog update before removing
 files. Their manifests and task rows supply the retry list. Orphan scans reuse
 one manifest revision at a time and check snapshot protection again at deletion.
+
+QueryView and `GetIndexInfos` resolve artifacts from the physical inventory
+even for Dropped segments. The GC sweep protects retained DataViews, loaded
+segments and snapshots before reclamation. If cleanup fails after removing
+some files, a load request for that Dropped segment can still receive paths to
+removed files. If metadata removal fails after the manifest is deleted, a
+cached revision can still return those paths, while a cold manifest read can
+fail the `GetIndexInfos` batch. A later GC sweep can remove the remaining
+metadata.
+
 A pending snapshot blocks new index deletions in its collection and waits for
 already admitted deletions to finish before selecting revisions. The block lasts
 until publication installs the build pins or snapshot creation fails.
