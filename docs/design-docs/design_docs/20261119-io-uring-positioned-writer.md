@@ -23,15 +23,28 @@ permit suspends the coroutine instead of sleeping a worker thread.
 ## Submission and completion
 
 `AsyncFileIO` performs one write and returns bytes written or negative errno.
-The io_uring instance lazily creates one Folly EventBase completion thread.
-Each backend admits at most 64 requests at a time. The ring has 128 entries,
-with maxSubmit 64 because Folly sizes its submission queue to twice maxSubmit.
-Polling and registered file descriptors are disabled.
+On Linux it directly owns a liburing ring and one submission/completion thread.
+The ring has 128 entries; the shared coroutine semaphore bounds queued,
+submitted and not-yet-resumed requests to 64. A fixed-size queue transfers
+requests to the ring thread. An eventfd wakes it for new work, shutdown, and
+registered CQ completion notifications. The worker batches SQEs and consumes
+CQEs before resuming coroutine frames; it does not wait for a whole batch to
+complete before accepting more work. SQPOLL, IOPOLL and registered files are off.
 
-Folly builds without liburing, or ring initialization reporting NotAvailable,
-use the pool backend. Allocation and other unexpected initialization exceptions
-propagate. An initialized backend never replays failed I/O through the pool.
-The Conan recipe is updated to the liburing 2.15-enabled Folly recipe.
+Each SQE carries BE-class ioprio 2/4/6 for HIGH/MIDDLE/LOW respectively. This is
+a kernel scheduling hint, not a throughput guarantee; buffered writeback does
+not promise per-request priority propagation. Pool executor priority and final
+LOW fdatasync priority remain unchanged.
+
+Linux declares and links liburing 2.15 directly, independently of Folly's
+io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
+EOPNOTSUPP at ring initialization fall back to pool; allocation/resource errors
+propagate instead. After initialization, short submissions and EINTR are handled
+without duplicating accepted SQEs. A submission failure stops the backend,
+drains accepted requests, destroys the ring, and fails unaccepted work. Future
+requests report the terminal error; they are never replayed through pool.
+Individual CQE errors do not poison the ring. Shutdown wakes and joins the
+worker; callers must finish tasks before destroying the backend, writer or data.
 
 The writer obtains a shared write permit, prepares any direct-I/O alignment
 buffer, asynchronously acquires byte allowance, and submits chunks of at most
@@ -47,7 +60,7 @@ non-overlapping ranges are allowed. Finish and destruction must follow all tasks
 Cancellation while waiting for admission or rate tokens can complete immediately.
 Cancellation after submission waits for its completion before releasing the
 buffer or permit. Queued work checks cancellation before issuing a syscall.
-The io_uring completion callback posts a non-cancellable Baton; the pool helper
+The ring worker consumes each CQE before posting a non-cancellable Baton; the pool helper
 likewise drains its worker operation. No kernel cancellation request is needed.
 
 `WriteAtAsync` merges explicit and inherited cancellation and reports FollyCancel.
@@ -68,7 +81,7 @@ both backend choices with buffered/direct tail writes, short writes and EINTR,
 ENOSPC/EBADF/EIO and zero results, pre-submission and in-flight cancellation,
 alignment-buffer and permit lifetime, backend selection, and C configuration
 validation. The real io_uring case skips only when the environment lacks support;
-when Folly's independent availability probe succeeds it requires the actual
+when an independent native ring initialization succeeds it requires the actual
 io_uring backend. Existing admission and FileWriter cases provide regression
 coverage. Go configuration has a focused parameter-table test.
 
@@ -127,3 +140,28 @@ final-sync write admission. The four affected translator production units also
 compiled. The three modified translator test units compiled with their existing
 narrowing warnings downgraded, but those suites were not linked or executed.
 Full Milvus build, translator integration and throughput remain unverified.
+
+
+## Native ring validation (2026-12-03)
+
+The native backend replaces Folly IoUringBackend; Folly still supplies coroutine
+waiting and the pool executor. Focused production-source tests cover actual
+writes beyond the 64-request window, direct and buffered writes, BE 2/4/6 SQEs,
+EINTR and genuinely partial submissions, submission failure without replay,
+partial failure with accepted requests drained, cancellation while submission
+is held, invalid-fd CQEs followed by a successful write, and destruction after
+tasks have completed. Initialization fallback/resource failures and shutdown
+racing live API calls are not fault-injected; callers must drain before destruction.
+
+The final-source standalone production-source executable passed 108 tests in
+five suites. The six native ring cases also passed 100 repetitions (600 test
+executions), with no skips.
+
+The native backend passed a full `make build-cpp` and a final incremental
+build/install against the final source. The earlier `make verifiers` run failed
+at the segcore error-boundary script, and rerunning that script still fails
+because it rejects the existing explicit
+`folly::OperationCancelled` throws in write admission and PositionedFileWriter.
+Those internal exceptions are translated at WriteAtAsync; the static-check
+failure is not a passing verification result. Full QueryNode integration,
+real device priority effects, peak memory and throughput remain unverified.

@@ -37,7 +37,10 @@
 #include "folly/coro/WithCancellation.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/ManualExecutor.h"
-#include "folly/io/async/IoUringBackend.h"
+#ifdef __linux__
+#include <liburing.h>
+#include <linux/ioprio.h>
+#endif
 #include "gtest/gtest.h"
 
 namespace milvus::storage {
@@ -58,6 +61,11 @@ class PositionedFileWriterTestAccessor {
 
 class AsyncFileIOTestAccessor {
  public:
+    static std::unique_ptr<AsyncFileIO>
+    NativeBackend(int (*submit)(io_uring*) = nullptr) {
+        return std::unique_ptr<AsyncFileIO>(new AsyncFileIO(true, submit));
+    }
+
     static std::unique_ptr<AsyncFileIO>
     PWriteBackend() {
         return std::unique_ptr<AsyncFileIO>(new AsyncFileIO(false));
@@ -271,8 +279,10 @@ TEST_F(PositionedFileWriterAsyncTest,
 }
 
 TEST_F(PositionedFileWriterAsyncTest, RealIoUringWritesManyDisjointRanges) {
-#if FOLLY_HAS_LIBURING
-    if (folly::IoUringBackend::isAvailable()) {
+#ifdef __linux__
+    io_uring probe{};
+    if (io_uring_queue_init(128, &probe, 0) == 0) {
+        io_uring_queue_exit(&probe);
         ASSERT_TRUE(AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
                         .UsingIoUring());
     }
@@ -303,6 +313,199 @@ TEST_F(PositionedFileWriterAsyncTest, RealIoUringWritesManyDisjointRanges) {
     EXPECT_EQ(writer.Finish(), data.size());
     EXPECT_EQ(Read(), data);
 }
+
+#ifdef __linux__
+namespace {
+std::atomic<int> native_submit_calls{0};
+std::array<std::atomic<int>, 8> native_priorities{};
+
+int
+InspectNativeSubmit(io_uring* ring) {
+    // Inspect exactly the SQEs the native backend prepared, before publishing.
+    for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
+        const auto& sqe = ring->sq.sqes[i & ring->sq.ring_mask];
+        EXPECT_EQ(sqe.opcode, IORING_OP_WRITE);
+        EXPECT_EQ(IOPRIO_PRIO_CLASS(sqe.ioprio), IOPRIO_CLASS_BE);
+        ++native_priorities[IOPRIO_PRIO_DATA(sqe.ioprio)];
+    }
+    if (native_submit_calls++ == 0) {
+        return -EINTR;
+    }
+    // Exercise partial submissions without falsely reporting kernel acceptance.
+    const auto tail = ring->sq.sqe_tail;
+    ring->sq.sqe_tail = ring->sq.sqe_head + 1;
+    const int result = io_uring_submit(ring);
+    ring->sq.sqe_tail = tail;
+    return result;
+}
+
+int
+RejectNativeSubmit(io_uring*) {
+    ++native_submit_calls;
+    return -EIO;
+}
+
+int
+PartialThenRejectSubmit(io_uring* ring) {
+    if (native_submit_calls++ != 0)
+        return -EIO;
+    const auto tail = ring->sq.sqe_tail;
+    ring->sq.sqe_tail = ring->sq.sqe_head + 1;
+    const int result = io_uring_submit(ring);
+    ring->sq.sqe_tail = tail;
+    return result;
+}
+
+std::promise<void>* native_submitted;
+std::shared_future<void> native_release;
+int
+HoldNativeSubmit(io_uring* ring) {
+    const int result = io_uring_submit(ring);
+    native_submitted->set_value();
+    native_release.wait();
+    return result;
+}
+}  // namespace
+
+TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
+    native_submit_calls = 0;
+    for (auto& count : native_priorities) count = 0;
+    auto backend = AsyncFileIOTestAccessor::NativeBackend(InspectNativeSubmit);
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    std::string bytes(300, 'n');
+    std::vector<folly::coro::Task<int>> writes;
+    writes.reserve(bytes.size());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        writes.push_back(backend->Write(
+            fd, bytes.data() + i, 1, i, static_cast<io::Priority>(i % 3), {}));
+    }
+    const auto results =
+        blockingWait(folly::coro::collectAllRange(std::move(writes)));
+    for (int result : results) EXPECT_EQ(result, 1);
+    EXPECT_GE(native_submit_calls.load(), 301);
+    for (int level : {2, 4, 6}) EXPECT_GT(native_priorities[level].load(), 0);
+    backend.reset();
+    EXPECT_EQ(Read(), bytes);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, NativeSubmissionFailureDoesNotReplay) {
+    native_submit_calls = 0;
+    auto backend = AsyncFileIOTestAccessor::NativeBackend(RejectNativeSubmit);
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    const char byte = 'x';
+    std::vector<folly::coro::Task<int>> writes;
+    for (size_t i = 0; i < 160; ++i) {
+        writes.push_back(
+            backend->Write(fd, &byte, 1, i, io::Priority::LOW, {}));
+    }
+    for (int result :
+         blockingWait(folly::coro::collectAllRange(std::move(writes)))) {
+        EXPECT_EQ(result, -EIO);
+    }
+    EXPECT_EQ(native_submit_calls.load(), 1);
+    EXPECT_TRUE(backend->UsingIoUring());
+    backend.reset();
+    EXPECT_TRUE(Read().empty());
+}
+
+TEST_F(PositionedFileWriterAsyncTest,
+       NativePartialFailureDrainsAcceptedRequests) {
+    native_submit_calls = 0;
+    auto backend =
+        AsyncFileIOTestAccessor::NativeBackend(PartialThenRejectSubmit);
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    const char byte = 'z';
+    std::vector<folly::coro::Task<int>> writes;
+    for (size_t i = 0; i < 160; ++i) {
+        writes.push_back(
+            backend->Write(fd, &byte, 1, i, io::Priority::LOW, {}));
+    }
+    size_t succeeded = 0;
+    for (int result :
+         blockingWait(folly::coro::collectAllRange(std::move(writes)))) {
+        if (result == 1)
+            ++succeeded;
+        else
+            EXPECT_EQ(result, -EIO);
+    }
+    EXPECT_EQ(succeeded, 1);
+    EXPECT_EQ(native_submit_calls.load(), 2);
+    backend.reset();
+    EXPECT_EQ(Read(), "z");
+}
+
+TEST_F(PositionedFileWriterAsyncTest, NativeCancellationDrainsAcceptedWrite) {
+    std::promise<void> submitted;
+    auto arrived = submitted.get_future();
+    std::promise<void> release;
+    native_submitted = &submitted;
+    native_release = release.get_future().share();
+    auto backend = AsyncFileIOTestAccessor::NativeBackend(HoldNativeSubmit);
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    folly::CancellationSource cancellation;
+    const std::string bytes(4096, 'c');
+    auto task = std::async(std::launch::async, [&] {
+        return blockingWait(backend->Write(fd,
+                                           bytes.data(),
+                                           bytes.size(),
+                                           0,
+                                           io::Priority::LOW,
+                                           cancellation.getToken()));
+    });
+    arrived.wait();
+    cancellation.requestCancellation();
+    EXPECT_EQ(task.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(task.get(), bytes.size());
+    backend.reset();
+    EXPECT_EQ(Read(), bytes);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, NativeCqeErrorDoesNotPoisonRing) {
+    auto backend = AsyncFileIOTestAccessor::NativeBackend();
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const char byte = 'a';
+    EXPECT_EQ(
+        blockingWait(backend->Write(-1, &byte, 1, 0, io::Priority::MIDDLE, {})),
+        -EBADF);
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    EXPECT_EQ(
+        blockingWait(backend->Write(fd, &byte, 1, 0, io::Priority::MIDDLE, {})),
+        1);
+    backend.reset();
+    EXPECT_EQ(Read(), "a");
+}
+#endif
 
 TEST_F(PositionedFileWriterAsyncTest, BufferedAndDirectUnalignedTail) {
     for (const auto backend :
@@ -400,13 +603,13 @@ TEST_F(PositionedFileWriterAsyncTest,
     PositionedFileWriterTestAccessor::SetWriteHook(
         writer, [&](int fd, const void* bytes, size_t size, size_t offset) {
             return backend->Write(
-                fd, bytes, size, offset, proto::common::LOW, {});
+                fd, bytes, size, offset, io::Priority::LOW, {});
         });
     blockingWait(writer.WriteAtAsync(0, data.data(), data.size()));
     writer.Finish();
     EXPECT_EQ(Read(), data);
-    EXPECT_EQ(blockingWait(backend->Write(
-                  -1, data.data(), 1, 0, proto::common::LOW, {})),
+    EXPECT_EQ(blockingWait(
+                  backend->Write(-1, data.data(), 1, 0, io::Priority::LOW, {})),
               -EBADF);
 }
 

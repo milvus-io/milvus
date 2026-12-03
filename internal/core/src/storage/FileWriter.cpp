@@ -694,9 +694,6 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
         auto* current = static_cast<const char*>(write.data);
         auto remaining = write.size;
         io::WriteRateLimiter::WaitState wait_state;
-        const auto priority = priority_ == io::Priority::HIGH
-                                  ? proto::common::LoadPriority::HIGH
-                                  : proto::common::LoadPriority::LOW;
         while (remaining != 0) {
             auto allowed = co_await rate_limiter_.AcquireAsync(
                 remaining, wait_state, alignment, priority_, token);
@@ -716,7 +713,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                                      current,
                                      bytes,
                                      file_offset,
-                                     priority,
+                                     priority_,
                                      token);
                 const auto result = co_await folly::coro::co_withCancellation(
                     folly::CancellationToken{}, std::move(operation));
