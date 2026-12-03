@@ -1061,7 +1061,7 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			if !plan.Field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg(fmt.Sprintf("added field must be nullable, please check it, field name = %s", plan.Field.GetName()))
 			}
-			return validateNativeListArrayGrowingSourceFlush(t.oldSchema, plan.Field)
+			return nil
 		}
 	}
 	if plan.HasFunction() {
