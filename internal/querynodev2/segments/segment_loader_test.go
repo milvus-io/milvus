@@ -1162,6 +1162,61 @@ func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
 	}
 }
 
+func TestReleasedV3BloomLoadsFreeWorkersForV2(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+	storageType := &params.CommonCfg.StorageType
+	oldStorageType := storageType.SwapTempValue("local")
+	t.Cleanup(func() { storageType.SwapTempValue(oldStorageType) })
+
+	const workers = 4
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	dir := t.TempDir()
+	var infos []*querypb.SegmentLoadInfo
+	for i := range workers {
+		infos = append(infos, &querypb.SegmentLoadInfo{
+			SegmentID:    int64(i + 1),
+			ManifestPath: packed.MarshalManifestPath(dir, 1),
+		})
+	}
+	statsPath := filepath.Join(dir, "100")
+	infos = append(infos, &querypb.SegmentLoadInfo{
+		SegmentID: workers + 1,
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: pkFieldID,
+			Binlogs: []*datapb.Binlog{{LogPath: statsPath}},
+		}},
+	})
+	cm := storage.NewLocalChunkManager()
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(t.Context(), statsPath, writer.GetBuffer()))
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(t.Context(), schema, infos...)
+	require.NoError(t, err)
+	for _, bf := range bfs {
+		t.Cleanup(bf.Refund)
+	}
+
+	attempts := packed.HoldManifestFFIForTest(t)
+	for _, bf := range bfs[:workers] {
+		require.False(t, bf.PkCandidateExist())
+	}
+	require.Eventually(t, func() bool { return attempts() == workers }, 5*time.Second, time.Millisecond,
+		"all V3 workers must reach manifest admission before release")
+	for _, bf := range bfs[:workers] {
+		bf.Refund()
+	}
+	v2 := bfs[workers]
+	require.Eventually(t, v2.PkCandidateExist, 5*time.Second, time.Millisecond,
+		"V2 Bloom filter should load while manifest slots remain occupied")
+}
+
 func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
 	paramtable.Init()
 	path := filepath.Join(t.TempDir(), "100")
