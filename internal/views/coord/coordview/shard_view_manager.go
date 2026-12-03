@@ -282,6 +282,8 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 
 		version := sm.Version()
 		switch sm.State() {
+		case qviews.QueryViewStateUnrecoverable:
+			stats.HasUnrecoverable = true
 		case qviews.QueryViewStateUp:
 			schema := sm.View().GetMeta().GetSchemaVersion()
 			if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {

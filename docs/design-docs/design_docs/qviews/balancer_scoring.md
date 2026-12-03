@@ -316,7 +316,17 @@ Required sequence:
 3. Accept B and publish B's target contribution synchronously.
 4. On each overlapping node, acquire B's references before releasing A's.
 5. Release resources unique to A through ordinary teardown. Shared resources
-   remain held by B. If no replacement is needed, release A normally.
+   remain held by B. If optional optimization finds no better layout while an
+   Unrecoverable view remains, submit a replacement with the serving layout.
+   This also applies with optimization disabled: skip candidate optimization,
+   but complete the replacement/cleanup handover. The successor preserves the
+   durable QueryVersion boundary instead of deleting the latest failed version
+   in isolation. Failure history alone does not request another replacement.
+
+Required DataVersion, SchemaVersion and LoadInfoVersion updates still take the
+mandatory path before this fallback. An identical assignment does not imply
+that the old Up satisfies a newer version. Existing preparation is allowed to
+finish; repeated reconciles do not stack cleanup replacements.
 
 The resource manager must establish references before Acquire returns, or offer
 an equivalent ordered handover guarantee before old Release can unload them.
@@ -327,6 +337,14 @@ materializations, and resources already being released receive no guaranteed
 reuse credit. Whole-view failure must not poison every successful segment.
 
 ### 5.2 Capacity Failure Feedback
+
+`UnsupportedCapability` shares the same node/materialization failure history and
+replacement flow. It introduces no memory/disk pressure score: a rejected node
+is blocked while the fact applies, regardless of falling watermarks or the
+capacity probe interval. Mandatory placement retains the existing all-blocked
+fallback and preparation backoff when no eligible alternative exists. Loading
+identity changes, successful preparation, and history expiration use the existing
+cleanup rules; no additional normal-path maps or sampling are introduced.
 
 Explicit segment preparation failures restrict new loading candidates on both
 mandatory and optional paths. They never infer another node's or a sibling
