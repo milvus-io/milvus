@@ -18,7 +18,6 @@ package pkindex
 
 import (
 	"context"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -247,78 +246,48 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *index.Index
 	}
 }
 
-// evaluate evaluates the handover triggers at now. It returns the indexes to
-// hand over, the earliest instant at which a dirty Index in backoff may
-// retry (zero when none is), and whether the stall trigger picked.
+// evaluate snapshots the dirty indexes and pchannel state, then delegates
+// trigger selection to pickFlushes.
 //
 // The candidates come from the LastAcked heap, which holds every dirty Index
 // of a node with a Committer: an Index with nothing to publish is never a
 // candidate, and a pending request counts as dirty. So an evaluation costs
-// the number of dirty Indexes. An Index that runs a handover, stopped, is
-// not ready, or is in backoff can not run now.
-//
-// Triggers 2 to 4 hand over the Index with the oldest commit: the one that
-// holds the WAL checkpoint back. When that Index can not run now, nothing
-// runs for them: a younger Index would not move LastAcked. The oldest is
-// found over every dirty Index, also the ones that can not run.
+// the number of dirty Indexes, and an idle pchannel allocates nothing.
 //
 // The observe calls it from its goroutine and the driver step from its own,
 // so it only reads: the dirty set, the stats of the engines, and atomics.
-func (c *PChannelIndexManager) evaluate(now time.Time) (out []*index.Index, next time.Time, stalled bool) {
-	params := c.m.cfg.Params()
+func (c *PChannelIndexManager) evaluate(now time.Time) ([]*index.Index, time.Time, bool) {
+	dirty := c.dirtyIndexes()
+	if len(dirty) == 0 {
+		return nil, time.Time{}, false
+	}
+	return pickFlushes(c.snapshotFlushState(dirty), c.m.cfg.Params(), now)
+}
+
+// snapshotFlushState collects the read-only state evaluated by pickFlushes.
+func (c *PChannelIndexManager) snapshotFlushState(dirty []*index.Index) flushPolicyState {
 	tail := *c.tail.Load()
-	lo := c.lastObserved.Load()
-	var oldest *index.Index
-	oldestRunnable := false
-	for _, idx := range c.dirtyIndexes() {
+	candidates := make([]flushCandidate, len(dirty))
+	for i, idx := range dirty {
 		s := c.scheduleOf(idx)
-		runnable := !s.running.Load() && !s.stopped.Load() && idx.Ready()
-		if at := s.nextAttempt(); runnable && now.Before(at) {
-			if next.IsZero() || at.Before(next) {
-				next = at
-			}
-			runnable = false
-		}
-		dirty := idx.Dirty()
-		if dirty && (oldest == nil || idx.LastCommittedTimeTick() < oldest.LastCommittedTimeTick()) {
-			oldest, oldestRunnable = idx, runnable
-		}
-		if !runnable {
-			continue
-		}
-		// a pending request is retried first, regardless of size or tail
-		if idx.HasPending() {
-			out = append(out, idx)
-			continue
-		}
-		// trigger 5: the observe saw a flush at want, and lastObserved
-		// reached want, so the handover covers it
-		if want := s.flushTT.Load(); dirty && idx.LastCommittedTimeTick() < want && lo >= want {
-			out = append(out, idx)
-			continue
-		}
-		// trigger 1: the active generation is large
-		if dirty && idx.ActiveBytes() >= params.ActiveBytes {
-			out = append(out, idx)
+		candidates[i] = flushCandidate{
+			idx:           idx,
+			runnable:      !s.running.Load() && !s.stopped.Load() && idx.Ready(),
+			retryAt:       s.nextAttempt(),
+			dirty:         idx.Dirty(),
+			hasPending:    idx.HasPending(),
+			lastCommitted: idx.LastCommittedTimeTick(),
+			flushTT:       s.flushTT.Load(),
+			activeBytes:   idx.ActiveBytes(),
 		}
 	}
-	// Triggers 2 to 4 need the index to hold the WAL checkpoint back. Else
-	// another component holds the tail, and a handover only makes a small
-	// table.
-	if oldest == nil || !oldestRunnable || slices.Contains(out, oldest) || !c.holdsCheckpointBack(tail) {
-		return out, next, false
+	return flushPolicyState{
+		lastObserved:        c.lastObserved.Load(),
+		tail:                tail,
+		holdsCheckpointBack: c.holdsCheckpointBack(tail),
+		stalledFor:          c.stalledFor(),
+		candidates:          candidates,
 	}
-	// trigger 2: the WAL tail reaches the early threshold of the index
-	// trigger 3: the WAL is under soft pressure, a fallback for trigger 2
-	if tail.Bytes >= params.TailBytes || tail.Bytes >= params.SoftWatermark {
-		return append(out, oldest), next, false
-	}
-	// trigger 4: the index held the checkpoint back for the stall timeout,
-	// by observed time
-	if params.StallTimeout > 0 && c.stalledFor() >= params.StallTimeout {
-		return append(out, oldest), next, true
-	}
-	return out, next, false
 }
 
 // newBackoff returns the handover backoff of an Index with the current

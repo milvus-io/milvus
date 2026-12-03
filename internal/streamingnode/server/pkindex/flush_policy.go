@@ -1,0 +1,135 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"slices"
+	"time"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/pkindex/index"
+)
+
+// This file holds the pure flush-trigger policy for primary key index
+// handovers. "Flush" here means rotating a vchannel's active generation into
+// L0 SSTs, uploading them to object storage, and committing the flush to the
+// manifest (as distinct from Pebble's internal memtable flush and the WAL's
+// ManualFlush message).
+//
+// The policy operates on a read-only snapshot collected by the handover driver
+// and never acquires locks or touches engine state.
+
+// flushCandidate is the point-in-time state of one dirty vchannel Index used
+// to evaluate flush triggers.
+type flushCandidate struct {
+	idx           *index.Index
+	runnable      bool      // not running, not stopped, and Ready()
+	retryAt       time.Time // zero when not in backoff
+	dirty         bool
+	hasPending    bool
+	lastCommitted uint64
+	flushTT       uint64
+	activeBytes   uint64
+}
+
+// flushPolicyState is the point-in-time pchannel state evaluated by
+// pickFlushes.
+type flushPolicyState struct {
+	lastObserved        uint64
+	tail                WALTailSnapshot
+	holdsCheckpointBack bool
+	stalledFor          time.Duration
+	candidates          []flushCandidate
+}
+
+// pickFlushes evaluates all flush triggers at now against state. It returns
+// the indexes to hand over now, the earliest instant at which a dirty Index in
+// backoff may retry (zero when none is), and whether the stall trigger picked.
+//
+// Per-index triggers (pending retry, explicit flush, active generation size)
+// run independently for each runnable candidate. PChannel WAL-bound triggers
+// (tail size, soft pressure, checkpoint stall) hand over only the dirty Index
+// with the oldest commit—the one holding LastAcked back. When that oldest
+// Index cannot run now, WAL-bound triggers pick nothing because handing over a
+// younger Index would not move LastAcked.
+func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []*index.Index, next time.Time, stalled bool) {
+	var oldest *flushCandidate
+	oldestRunnable := false
+	for i := range state.candidates {
+		c := &state.candidates[i]
+		runnable := c.runnable
+		if runnable && now.Before(c.retryAt) {
+			if next.IsZero() || c.retryAt.Before(next) {
+				next = c.retryAt
+			}
+			runnable = false
+		}
+		if c.dirty && (oldest == nil || c.lastCommitted < oldest.lastCommitted) {
+			oldest, oldestRunnable = c, runnable
+		}
+		if !runnable {
+			continue
+		}
+		if shouldFlushPending(*c) ||
+			shouldFlushExplicit(*c, state.lastObserved) ||
+			shouldFlushBySize(*c, params.ActiveBytes) {
+			out = append(out, c.idx)
+		}
+	}
+	// WAL-bound triggers fire only when the index holds the WAL checkpoint
+	// back. Otherwise another component holds the tail, and a handover only
+	// produces a small table.
+	if oldest == nil || !oldestRunnable || slices.Contains(out, oldest.idx) || !state.holdsCheckpointBack {
+		return out, next, false
+	}
+	if shouldFlushForWALTail(state.tail, params) {
+		return append(out, oldest.idx), next, false
+	}
+	if shouldFlushForStall(state.stalledFor, params) {
+		return append(out, oldest.idx), next, true
+	}
+	return out, next, false
+}
+
+// shouldFlushPending reports whether a prepared handover is waiting to retry
+// its upload or commit. Pending requests are retried regardless of size or tail.
+func shouldFlushPending(c flushCandidate) bool {
+	return c.hasPending
+}
+
+// shouldFlushExplicit reports whether an observed ManualFlush / FlushAll at
+// c.flushTT is covered by lastObserved and not yet committed (trigger 5).
+func shouldFlushExplicit(c flushCandidate, lastObserved uint64) bool {
+	return c.dirty && c.lastCommitted < c.flushTT && lastObserved >= c.flushTT
+}
+
+// shouldFlushBySize reports whether the active generation reached the size
+// threshold (trigger 1).
+func shouldFlushBySize(c flushCandidate, activeBytes uint64) bool {
+	return c.dirty && c.activeBytes >= activeBytes
+}
+
+// shouldFlushForWALTail reports whether the unpublished WAL tail reached the
+// early tail threshold (trigger 2) or the soft-pressure fallback (trigger 3).
+func shouldFlushForWALTail(tail WALTailSnapshot, params Params) bool {
+	return tail.Bytes >= params.TailBytes || tail.Bytes >= params.SoftWatermark
+}
+
+// shouldFlushForStall reports whether the index has held the WAL checkpoint
+// back for at least StallTimeout in observed time (trigger 4).
+func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
+	return params.StallTimeout > 0 && stalledFor >= params.StallTimeout
+}
