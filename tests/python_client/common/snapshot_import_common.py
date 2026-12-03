@@ -78,25 +78,38 @@ def _export_request(url, action, payload, db_name, api_key):
         timeout=30,
     )
     response.raise_for_status()
-    result = response.json()
-    assert result["code"] == 0, result
-    return result["data"]
+    return response.json()
 
 
 def export_snapshot(url, collection, snapshot, prefix, db_name, api_key, external_spec=None):
-    """Start a snapshot export and return its job ID as a string.
+    """Return the create response, job ID, and whether teardown must retain resources.
 
-    Pass the destination prefix and, for external storage, an external spec.
-    Use wait_for_snapshot_export to check the outcome.
+    Pass a destination prefix and an external spec for external storage.
+    A returned job ID takes precedence; call wait_for_snapshot_export before cleanup.
+    HTTP, transport and decoding errors propagate before the caller can clear protection.
     """
     payload = {"collectionName": collection, "snapshotName": snapshot, "targetS3Path": prefix}
     if external_spec is not None:
         payload["externalSpec"] = external_spec
     result = _export_request(url, "", payload, db_name, api_key)
-    job_id = str(result["jobId"])
-    assert int(job_id) > 0, result
-    log.info(f"Snapshot export job_id={job_id}, prefix={prefix}")
-    return job_id
+    code, data = result["code"], result.get("data")
+    assert type(code) is int and (data is None or isinstance(data, dict)), "Invalid Export create response"
+    raw_job_id = (data or {}).get("jobId")
+    job_id = str(raw_job_id) if re.fullmatch(r"[1-9][0-9]*", str(raw_job_id)) else None
+    # REST binding rejects missing fields before calling Proxy. A missing or blank
+    # target path is also rejected by Proxy/DataCoord before allocating a job ID.
+    message = result.get("message", "")
+    rejected = (
+        raw_job_id is None
+        and isinstance(message, str)
+        and (
+            (code == 1802 and "missing required parameters" in message)
+            or (code in (1100, 1101) and "target_s3_path is required" in message)
+        )
+    )
+    if job_id:
+        log.info(f"Snapshot export job_id={job_id}, prefix={prefix}")
+    return result, job_id, not rejected
 
 
 def wait_for_snapshot_export(url, job_id, db_name, api_key, timeout=300):
@@ -108,7 +121,9 @@ def wait_for_snapshot_export(url, job_id, db_name, api_key, timeout=300):
     deadline = time.monotonic() + timeout
     progress = None
     while time.monotonic() < deadline:
-        progress = _export_request(url, "/describe", {"jobId": str(job_id)}, db_name, api_key)
+        response = _export_request(url, "/describe", {"jobId": str(job_id)}, db_name, api_key)
+        assert response["code"] == 0, response
+        progress = response["data"]
         assert str(progress["jobId"]) == str(job_id), progress
         if progress["state"] in ("ExportSnapshotCompleted", "ExportSnapshotFailed"):
             return progress
@@ -233,7 +248,7 @@ def _snapshot_read_path(path, metadata, metadata_key, bucket, layout):
     return new_prefix + path.removeprefix(old_prefix)
 
 
-def read_snapshot_objects(store, bucket, metadata_uri, layout="referenced"):
+def read_snapshot_objects(store, bucket, metadata_uri, layout="referenced", *, allow_empty=False):
     """Read the exact metadata and segment descriptors; do not follow live metadata."""
     uri = urlsplit(metadata_uri)
     assert uri.scheme in ("s3", "minio") and uri.netloc and not uri.query and not uri.fragment
@@ -245,7 +260,7 @@ def read_snapshot_objects(store, bucket, metadata_uri, layout="referenced"):
     layouts = {"referenced": ("SnapshotLayoutReferenced", 1), "self_contained": ("SnapshotLayoutSelfContained", 2)}
     assert metadata.get("layout") in layouts[layout], metadata.get("layout")
     paths = metadata.get("manifest_list", [])
-    assert paths and len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
+    assert (paths or allow_empty) and len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
     for path in paths:
         path = _snapshot_read_path(path, metadata, key, bucket, layout)
         objects[path] = _read_object(store, bucket, path)
@@ -267,29 +282,36 @@ def read_referenced_snapshot(store, bucket, metadata_uri):
     return metadata, segments, objects
 
 
-def read_snapshot_inventory(store, bucket, metadata_uri, layout="referenced", pk_type=DataType.INT64):
+def read_snapshot_inventory(
+    store, bucket, metadata_uri, layout="referenced", pk_type=DataType.INT64, *, allow_empty=False
+):
     """Inspect the small fixture's captured V3 data and plaintext legacy L0.
 
     This is not a general snapshot reader: V3 L0 needs a separate manifest-aware
     inspector. Refuse that fixture instead of treating pathless summaries as empty.
     Returned object bytes include metadata, descriptors and inspected delete files.
+    With allow_empty, a valid snapshot without data can be inspected as an incomplete fixture.
     """
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout)
+    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
     _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
     metadata = json.loads(objects[metadata_key])
+    version = int(metadata.get("format_version", 0))
+    assert version >= 0, f"Invalid snapshot format: {version}"
     segments = [
         _segment_header(
             objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            int(metadata["format_version"]),
+            version,
             include_logs=True,
         )
-        for path in metadata["manifest_list"]
+        for path in metadata.get("manifest_list", [])
     ]
     assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata["segment_ids"]}
+    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
     data_segments = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
-    assert data_segments and all(s["storage_version"] == 3 for s in data_segments)
-    assert len({s["channel_name"] for s in data_segments}) == 1, "Fixture requires one source channel"
+    assert data_segments or allow_empty, "Fixture requires at least one data segment"
+    assert all(s["storage_version"] == 3 for s in data_segments)
+    if data_segments:
+        assert len({s["channel_name"] for s in data_segments}) == 1, "Fixture requires one source channel"
     manifests = snapshot_manifest_versions(metadata)
     assert all(s["segment_id"] in manifests for s in data_segments)
     deleted = set()
@@ -317,23 +339,28 @@ def read_snapshot_inventory(store, bucket, metadata_uri, layout="referenced", pk
     return metadata, segments, objects, deleted
 
 
-def read_snapshot_partition_inventory(store, bucket, metadata_uri, layout="referenced", case_id="SI-FN-05"):
-    """Keep each captured legacy L0's source scope; never flatten cross-partition deletes."""
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout)
+def read_snapshot_partition_inventory(
+    store, bucket, metadata_uri, layout="referenced", case_id="SI-FN-05", *, allow_empty=False
+):
+    """Keep each captured legacy L0's source scope; optionally inspect an empty capture."""
+    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
     _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
     metadata = json.loads(objects[metadata_key])
+    version = int(metadata.get("format_version", 0))
+    assert version >= 0, f"Invalid snapshot format: {version}"
     segments = [
         _segment_header(
             objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            int(metadata["format_version"]),
+            version,
             include_logs=True,
         )
-        for path in metadata["manifest_list"]
+        for path in metadata.get("manifest_list", [])
     ]
     assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata["segment_ids"]}
+    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
     data = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
-    assert data and all(s["storage_version"] == 3 and s["channel_name"] for s in data)
+    assert data or allow_empty, "Fixture requires at least one data segment"
+    assert all(s["storage_version"] == 3 and s["channel_name"] for s in data)
     manifests = snapshot_manifest_versions(metadata)
     assert all(s["segment_id"] in manifests for s in data)
     deletes = {}
@@ -416,13 +443,13 @@ def _legacy_delete_records(data, pk_type=DataType.INT64):
 
 
 def _segment_header(data, format_version, include_logs=False):
-    """Read the V2-V5 binary prefix, or the V6 self-describing Avro record.
+    """Read the V2-V5 binary prefix, or the V6+ self-describing Avro record.
 
     include_logs reads through deltalog_files using the version-specific prefix;
     later fields are not needed for these fixture checks.
     """
-    if format_version == 6:
-        assert data.startswith(b"Obj\x01"), "Snapshot V6 requires an Avro container"
+    if format_version >= 6:
+        assert data.startswith(b"Obj\x01"), f"Snapshot V{format_version} requires an Avro container"
         records = list(reader(io.BytesIO(data)))
         assert len(records) == 1, "Expected one segment per descriptor"
         return records[0]
@@ -505,6 +532,42 @@ def plain_rows(pks, marker_offset=1000):
     return [{"id": pk, "marker": marker_offset + pk, "vec": [(pk * 16 + j) / 4096 for j in range(16)]} for pk in pks]
 
 
+def request_snapshot_import(url, payload, api_key):
+    """Return the create response, job ID and whether submission is still uncertain.
+
+    Pass the REST payload and the session's API key. A returned job ID always
+    takes precedence. HTTP/transport/decoding failures propagate so the caller
+    keeps its resources protected.
+    """
+    __tracebackhide__ = True
+    headers = {"DB-Name": payload["dbName"]}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    response = requests.post(
+        f"{url.rstrip('/')}/v2/vectordb/jobs/import/create", json=payload, headers=headers, timeout=30
+    )
+    response.raise_for_status()
+    result = response.json()
+    code = result["code"]
+    data = result.get("data")
+    assert type(code) is int and (data is None or isinstance(data, dict)), "Invalid Import create response"
+    job_id = (data or {}).get("jobId")
+    # These codes come from Import's collection/partition/DB and request validation.
+    # The message prefixes are added by DataCoord before it broadcasts the job.
+    message = result.get("message", "")
+    admission_rejected = (
+        code != 0
+        and isinstance(message, str)
+        and bool(message.strip())
+        and (
+            code in (100, 200, 800, 1100, 1101, 1102, 2100)
+            or "failed to validate import request:" in message
+            or "failed to capture snapshot import source:" in message
+        )
+    )
+    return result, job_id, not job_id and not admission_rejected
+
+
 class BatchContext:
     """One test owns every collection, snapshot and copied object it creates."""
 
@@ -574,16 +637,24 @@ class BatchContext:
         self.client.create_snapshot(name, source, db_name=self.db, compaction_protection_seconds=protect)
         uri = self.client.describe_snapshot(name, source, db_name=self.db).s3_location
         if layout == "self_contained":
-            location = urlsplit(uri)
-            export = location._replace(path=f"/{self.bucket}/{self.prefix}export_{len(self.snapshots)}/").geturl()
-            self.uncertain = True
-            job = export_snapshot(self.url, source, name, export, self.db, cf.param_info.param_token)
-            result = wait_for_snapshot_export(self.url, job, self.db, cf.param_info.param_token)
-            self.uncertain = False
-            assert result["state"] == "ExportSnapshotCompleted", self.redact(result)
-            uri = result["snapshotMetadataURI"]
+            uri = self.export(source, name, uri)
         self.record("snapshot", source=source, layout=layout, uri=uri)
         return uri
+
+    def export(self, source, name, uri):
+        """Export the specified existing snapshot into this test's private object prefix."""
+        location = urlsplit(uri)
+        export = location._replace(path=f"/{self.bucket}/{self.prefix}export_{len(self.snapshots)}/").geturl()
+        self.uncertain = True
+        submit, job, self.uncertain = export_snapshot(
+            self.url, source, name, export, self.db, cf.param_info.param_token
+        )
+        assert job, self.redact(submit)
+        result = wait_for_snapshot_export(self.url, job, self.db, cf.param_info.param_token)
+        self.uncertain = False
+        assert submit["code"] == 0, self.redact(submit)
+        assert result["state"] == "ExportSnapshotCompleted", self.redact(result)
+        return result["snapshotMetadataURI"]
 
     def put(self, key, data):
         """Write raw bytes or JSON-encoded data to a key under this test's private prefix."""
@@ -629,21 +700,11 @@ class BatchContext:
         }
         if partition is not None:
             payload["partitionName"] = partition
-        headers = {"DB-Name": self.db}
-        if cf.param_info.param_token:
-            headers["Authorization"] = "Bearer " + cf.param_info.param_token
         self.uncertain = True
-        response = requests.post(
-            self.url + "/v2/vectordb/jobs/import/create", json=payload, headers=headers, timeout=30
-        )
-        response.raise_for_status()
-        result = response.json()
-        job = (result.get("data") or {}).get("jobId")
+        result, job, self.uncertain = request_snapshot_import(self.url, payload, cf.param_info.param_token)
         if job:
             self.jobs.add(str(job))
-        if result["code"] == 0:
-            assert job, self.redact(result)
-        self.uncertain = False
+        assert not self.uncertain, self.redact(result)
         log.info(f"SNAPSHOT_BATCH node={self.node}, label={label}, job_id={job}, code={result.get('code')}")
         self.record("request", label=label, target=target, response=result)
         return result
@@ -992,27 +1053,9 @@ def assert_source_readonly(source, target_bucket, fingerprints):
     assert error.value.code == "AccessDenied", error.value.code
 
 
-def assert_external_credentials_rejected(url, target, metadata_uri, options, db_name, api_key):
-    """Verify that a wrong source secret causes an authentication failure before job creation."""
+def assert_external_credentials_rejected(rejected):
+    """Assert that a create response rejected the source storage identity before admitting a job."""
     __tracebackhide__ = True
-    invalid = json.loads(options["external_spec"])
-    invalid["extfs"]["access_key_value"] = "invalid-" + uuid4().hex
-    headers = {"DB-Name": db_name}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    response = requests.post(
-        f"{url.rstrip('/')}/v2/vectordb/jobs/import/create",
-        headers=headers,
-        json={
-            "collectionName": target,
-            "dbName": db_name,
-            "files": [[metadata_uri]],
-            "options": {**options, "external_spec": json.dumps(invalid)},
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    rejected = response.json()
     assert rejected["code"] != 0, "Invalid source credentials unexpectedly admitted an Import"
     assert not (rejected.get("data") or {}).get("jobId"), "Invalid credentials created an Import job"
     _, _, cause = rejected.get("message", "").lower().partition("failed to capture snapshot import source:")
@@ -1356,15 +1399,14 @@ def copy_legacy_descriptors(batch, uri, layout):
         manifest["base_path"] = new_base
         item["manifest"] = json.dumps(manifest)
     commits = []
+    format_version = int(original["format_version"])
     for index, path in enumerate(original["manifest_list"]):
         resolved = _snapshot_read_path(path, original, key, batch.bucket, layout)
         data = object_bytes(batch.store, batch.bucket, resolved)
-        if int(original["format_version"]) == 6:
-            records = list(fastavro.reader(io.BytesIO(data)))
-            assert len(records) == 1
-            record = records[0]
+        if format_version >= 6:
+            record = _segment_header(data, format_version)
         else:
-            record = fastavro.schemaless_reader(io.BytesIO(data), legacy_schema(int(original["format_version"])))
+            record = fastavro.schemaless_reader(io.BytesIO(data), legacy_schema(format_version))
         for field in record.get("deltalog_files", []):
             for entry in field["binlogs"]:
                 old_path = _snapshot_read_path(entry["log_path"], original, key, batch.bucket, layout)
@@ -1575,9 +1617,13 @@ def reexport_owned_legacy_snapshot(batch, source, uri, restore_dir):
             batch.store.put_object(batch.bucket, path, io.BytesIO(data), len(data))
             assert object_bytes(batch.store, batch.bucket, path) == data
         batch.uncertain = True
-        job = export_snapshot(batch.url, source, snapshot_name, export_uri, batch.db, cf.param_info.param_token)
+        submit, job, batch.uncertain = export_snapshot(
+            batch.url, source, snapshot_name, export_uri, batch.db, cf.param_info.param_token
+        )
+        assert job, batch.redact(submit)
         progress = wait_for_snapshot_export(batch.url, job, batch.db, cf.param_info.param_token)
         batch.uncertain = False
+        assert submit["code"] == 0, batch.redact(submit)
         assert progress["state"] == "ExportSnapshotCompleted", progress
         exported = progress["snapshotMetadataURI"]
     finally:
@@ -1706,7 +1752,7 @@ def assert_owned_index_definition(definitions, index_name, index_type, index_par
     assert {key: int(index[key]) for key in index_params} == index_params
 
 
-def _index_objects(base, entry, segment, root, collection_id, layout, bundle_root, direct_paths=None):
+def _index_objects(base, entry, segment, index_root, collection_id, direct_paths=None):
     """Match ManifestIndexRelativePath and IndexPathBuilder, including legitimate '..' walks."""
     if direct_paths is None:
         path = entry["path"]
@@ -1722,20 +1768,17 @@ def _index_objects(base, entry, segment, root, collection_id, layout, bundle_roo
         names = [posixpath.basename(path) for path in files]
     build, version = int(entry["build_id"]), int(entry["index_version"])
     assert build > 0 and version >= 0
-    if layout == "referenced":
-        path_version = int(entry["index_store_path_version"])
-        if path_version == 2:
-            expected = posixpath.join(base, "_index", str(build), str(version))
-        elif path_version == 1:
-            suffix = f"index_v1/{collection_id}/{segment['partition_id']}/{segment['segment_id']}/{build}/{version}"
-            expected = posixpath.join(root, suffix)
-        else:
-            assert path_version == 0, f"Unsupported index path version: {path_version}"
-            suffix = f"index_files/{build}/{version}/{segment['partition_id']}/{segment['segment_id']}"
-            expected = posixpath.join(root, suffix)
-        assert directory == expected, (directory, expected)
+    path_version = int(entry["index_store_path_version"])
+    if path_version == 2:
+        expected = posixpath.join(base, "_index", str(build), str(version))
+    elif path_version == 1:
+        suffix = f"index_v1/{collection_id}/{segment['partition_id']}/{segment['segment_id']}/{build}/{version}"
+        expected = posixpath.join(index_root, suffix)
     else:
-        assert directory.startswith(bundle_root + "/files/"), "Exported index escapes its private bundle"
+        assert path_version == 0, f"Unsupported index path version: {path_version}"
+        suffix = f"index_files/{build}/{version}/{segment['partition_id']}/{segment['segment_id']}"
+        expected = posixpath.join(index_root, suffix)
+    assert directory == expected, f"Index path version {path_version}: expected {expected}, got {directory}"
     assert names and len(names) == len(set(names))
     assert all(name and "/" not in name and name not in (".", "..") for name in names)
     return files
@@ -1772,6 +1815,7 @@ def inspect_snapshot_ownership(
     anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
     assert anchor
     root = anchor[1] or ""
+    index_root = root if layout == "referenced" else posixpath.join(root, "files")
     versions = snapshot_manifest_versions(metadata)
     found = {
         "index_id": int(definition["indexID"]),
@@ -1835,7 +1879,7 @@ def inspect_snapshot_ownership(
             if not paths and int(entry["serialized_size"]) == 0:
                 continue  # An empty finished record does not prove an index was built.
             assert int(entry["serialized_size"]) > 0
-            keys = _index_objects(base, entry, segment, root, collection_id, layout, root, direct_paths)
+            keys = _index_objects(base, entry, segment, index_root, collection_id, direct_paths)
             found["index_files"].update(keys)
             if segment["segment_id"] in eligible_segments:
                 assert entry["index_type"].upper() == index_type, entry

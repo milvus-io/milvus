@@ -19,7 +19,6 @@ from uuid import uuid4
 import ml_dtypes
 import numpy as np
 import pytest
-import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
@@ -65,6 +64,7 @@ from common.snapshot_import_common import (
     read_snapshot_partition_inventory,
     relocate_snapshot_bundle,
     remove_snapshot_export,
+    request_snapshot_import,
     scalar_fields,
     scalar_filters,
     scalar_rows,
@@ -76,7 +76,7 @@ from minio.credentials import StaticProvider
 from minio.error import S3Error
 from minio.minioadmin import MinioAdmin
 from pymilvus import DataType
-from pymilvus.bulk_writer import abort_import, bulk_import, commit_import, get_import_progress
+from pymilvus.bulk_writer import abort_import, commit_import, get_import_progress
 from pymilvus.exceptions import MilvusException
 from sklearn.utils import murmurhash3_32
 from utils.util_log import test_log as log
@@ -157,16 +157,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
         # Step 4: Import the original URI with auto_commit=true; do not call CommitImport.
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[metadata_uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            metadata_uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -244,9 +241,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         # Step 2: Export a snapshot into this test's private export_a.
         self.create_snapshot(client, snapshot, source, db_name=db_name)
         self._retain_import_resources = True
-        export_id = export_snapshot(url, source, snapshot, export_a, db_name, api_key)
+        submit, export_id, self._retain_import_resources = export_snapshot(
+            url, source, snapshot, export_a, db_name, api_key
+        )
+        assert export_id, submit
         exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
         self._retain_import_resources = False
+        assert submit["code"] == 0, submit
         assert exported["state"] == "ExportSnapshotCompleted", exported
         assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
         assert int(exported["totalBytes"]) > 0, exported
@@ -258,16 +259,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert not list(store.list_objects(bucket, prefix=export_a, recursive=True))
 
         # Step 4: Import from export_b and wait for Uncommitted without publishing rows.
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[moved_uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            moved_uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "false"},
-            api_key=api_key,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -310,17 +308,11 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
         api_key = cf.param_info.param_token
 
-        # Step 1: Create one source and two empty targets; freeze both independent oracles.
-        self._create_collection(client, source, "src_vec_idx", shards_num=1)
-        source_info = self.describe_collection(client, source)[0]
-        assert source_info["num_shards"] == 1
-        source_fields = source_info["fields"]
+        # Step 1: Create the two empty targets and freeze both independent oracles.
+        target_fields = []
         for target in targets:
             self._create_collection(client, target, "dst_vec_idx", shards_num=1)
-            target_fields = self.describe_collection(client, target)[0]["fields"]
-            assert {f["name"]: f["field_id"] for f in source_fields} == {
-                f["name"]: f["field_id"] for f in target_fields
-            }
+            target_fields.append(self.describe_collection(client, target)[0]["fields"])
             self.load_collection(client, target)
             self._assert_rows(client, target, {})
         rows = [
@@ -337,22 +329,44 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         expected_s1 = {row["id"]: row for row in deepcopy(rows[:128])}
         expected_s2 = {row["id"]: row for row in deepcopy(rows[16:])}
 
-        # Step 2: Capture S1 before changing the source.
-        self.insert(client, source, deepcopy(rows[:128]))
-        self.flush(client, source)
-        s1_uri, s1_meta, s1_objects = self._capture_snapshot_input(
-            client, source, snapshots[0], store, bucket, db_name, inserted_rows=128, deleted_pks=set()
-        )
+        # Steps 2–3: Rebuild S1 and S2 together if L0 was compacted before capture.
+        deleted_pks = set(range(16))
+        for attempt in range(1, 4):
+            self._create_collection(client, source, "src_vec_idx", shards_num=1)
+            source_info = self.describe_collection(client, source)[0]
+            assert source_info["num_shards"] == 1
+            assert all(
+                {f["name"]: f["field_id"] for f in source_info["fields"]} == {f["name"]: f["field_id"] for f in fields}
+                for fields in target_fields
+            )
+            assert self.insert(client, source, deepcopy(rows[:128]))[0]["insert_count"] == 128
+            self.flush(client, source)
+            s1_uri, s1_meta, s1_segments, s1_objects, s1_deleted = self._capture_snapshot_input(
+                client, source, snapshots[0], store, bucket, db_name
+            )
+            assert sum(s["num_of_rows"] for s in s1_segments if s["segment_level"] != 1) == 128
+            assert not s1_deleted
 
-        # Step 3: Add 16 rows and delete 16 old rows, then verify S2 really captured both.
-        self.insert(client, source, deepcopy(rows[128:]))
-        self.delete(client, source, ids=list(range(16)))
-        self.flush(client, source)
+            assert self.insert(client, source, deepcopy(rows[128:]))[0]["insert_count"] == 16
+            assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
+            s2_uri, s2_meta, s2_segments, s2_objects, s2_deleted = self._capture_snapshot_input(
+                client, source, snapshots[1], store, bucket, db_name
+            )
+            s2_rows = sum(s["num_of_rows"] for s in s2_segments if s["segment_level"] != 1)
+            assert s2_rows <= 144 and s2_deleted <= deleted_pks, (s2_rows, s2_deleted)
+            evidence = (
+                f"SI-FN-01 L0 fixture attempt={attempt}, source_id={source_info['collection_id']}, "
+                f"S2 rows={s2_rows}/144, deletes={sorted(s2_deleted)}"
+            )
+            if s2_rows == 144 and s2_deleted == deleted_pks:
+                log.info(f"{evidence}, captured")
+                break
+            log.warning(f"{evidence}, incomplete; rebuilding S1 and S2")
+            self._discard_l0_source(client, source, snapshots, db_name)
+        else:
+            pytest.fail(f"{evidence}. L0 fixture preparation failed; Import was not submitted")
         self.load_collection(client, source)
-        self._assert_rows(client, source, expected_s2)  # Validate setup, never derive the oracle from query.
-        s2_uri, s2_meta, s2_objects = self._capture_snapshot_input(
-            client, source, snapshots[1], store, bucket, db_name, inserted_rows=144, deleted_pks=set(range(16))
-        )
+        self._assert_rows(client, source, expected_s2)
         assert_snapshot_objects_unchanged(store, bucket, s1_objects)
 
         # Step 4: Record whether the same source segment actually advanced its manifest version.
@@ -375,9 +389,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         if layout == "self_contained":
             for index, snapshot in enumerate(snapshots):
                 self._retain_import_resources = True
-                export_id = export_snapshot(url, source, snapshot, export_prefixes[index], db_name, api_key)
+                submit, export_id, self._retain_import_resources = export_snapshot(
+                    url, source, snapshot, export_prefixes[index], db_name, api_key
+                )
+                assert export_id, submit
                 exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
                 self._retain_import_resources = False
+                assert submit["code"] == 0, submit
                 assert exported["state"] == "ExportSnapshotCompleted", exported
                 assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
                 input_uris[index] = exported["snapshotMetadataURI"]
@@ -388,16 +406,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
         # Step 6: Import S1 and S2 separately, then compare exact rows before and after reload.
         for target, metadata_uri, expected in zip(targets, input_uris, (expected_s1, expected_s2)):
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[metadata_uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                metadata_uri,
+                db_name,
                 options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=api_key,
-                timeout=30,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -432,12 +447,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         api_key = cf.param_info.param_token
 
         # Step 1: Create matching schemas and freeze the input truth before any API call mutates it.
-        self._create_collection(client, source, "src_vec_idx", pk_type=pk_type, shards_num=1)
         self._create_collection(client, target, "dst_vec_idx", pk_type=pk_type, shards_num=1)
-        source_info = self.describe_collection(client, source)[0]
-        target_info = self.describe_collection(client, target)[0]
-        assert source_info["num_shards"] == target_info["num_shards"] == 1
-        assert source_info["fields"] == target_info["fields"]
         self.load_collection(client, target)
         self._assert_rows(client, target, {}, filter_expr="")
         rows = [
@@ -455,18 +465,15 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         expected = {row["id"]: row for row in deepcopy(rows[32:])}
 
         # Step 2: Require 128 captured raw rows plus the 32 actual applicable L0 deletes.
-        assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
-        self.flush(client, source)
-        assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
-        self.flush(client, source)
-        metadata_uri, _, source_objects = self._capture_snapshot_input(
+        metadata_uri, source_objects = self._capture_snapshot_with_l0(
             client,
             source,
+            target,
             snapshot,
             store,
             bucket,
             db_name,
-            len(rows),
+            rows,
             deleted_pks,
             pk_type=pk_type,
             case_id="SI-FN-02",
@@ -476,9 +483,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         captured_objects = [source_objects]
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
@@ -488,16 +499,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             captured_objects.append(objects)
 
         # Step 4: Automatically commit one Import into the empty target.
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[metadata_uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            metadata_uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=api_key,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -542,12 +550,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         api_key = cf.param_info.param_token
 
         # Step 1: Prepare independent truth for original, reinserted and target-existing rows.
-        self._create_collection(client, source, "src_vec_idx", pk_type=pk_type, shards_num=1)
         self._create_collection(client, target, "dst_vec_idx", pk_type=pk_type, shards_num=1)
-        source_info = self.describe_collection(client, source)[0]
-        target_info = self.describe_collection(client, target)[0]
-        assert source_info["num_shards"] == target_info["num_shards"] == 1
-        assert source_info["fields"] == target_info["fields"]
         rows = [
             {
                 "id": i if pk_type == DataType.INT64 else f"pk_{i:03d}",
@@ -577,34 +580,35 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.flush(client, target)
         self.load_collection(client, target)
         self._assert_rows(client, target, expected_before, filter_expr="")
-        assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
-        self.flush(client, source)
-        assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
-        assert self.insert(client, source, deepcopy(reinserted))[0]["insert_count"] == len(reinserted)
-        self.flush(client, source)
 
-        # Step 3: Require old + new source rows and real applicable L0, not just a live query result.
+        # Step 3: Require old + new source rows and applicable L0 in the captured snapshot.
         raw_rows = len(rows) + len(reinserted)
-        metadata_uri, _, source_objects = self._capture_snapshot_input(
+        metadata_uri, source_objects = self._capture_snapshot_with_l0(
             client,
             source,
+            target,
             snapshot,
             store,
             bucket,
             db_name,
-            raw_rows,
+            rows,
             deleted_pks,
             pk_type=pk_type,
             case_id="SI-FN-03",
+            reinserted=reinserted,
         )
         self.load_collection(client, source)
         self._assert_rows(client, source, expected_source, filter_expr="")
         captured_objects = [source_objects]
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
@@ -614,16 +618,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             captured_objects.append(objects)
 
         # Step 4: Import without publishing; existing target rows must remain the only visible rows.
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[metadata_uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            metadata_uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "false"},
-            api_key=api_key,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -678,16 +679,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
         uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         progress = self._wait_for_import(url, response["data"]["jobId"], db_name)
         self._retain_import_resources = progress["state"] not in ("Completed", "Failed")
@@ -708,16 +706,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
         api_key = cf.param_info.param_token
 
-        # Step 1: Two source shards, three target shards, and explicit named partitions.
-        self._create_collection(client, source, "src_vec_idx", shards_num=2)
-        for partition in ("A", "B"):
-            self.create_partition(client, source, partition)
-        source_info = self.describe_collection(client, source)[0]
-        assert source_info["num_shards"] == 2
+        # Step 1: Prepare the three-shard target collections and named partitions.
+        target_fields = []
         for target in targets:
             self._create_collection(client, target, "dst_vec_idx", shards_num=3)
             info = self.describe_collection(client, target)[0]
-            assert info["num_shards"] == 3 and info["fields"] == source_info["fields"]
+            assert info["num_shards"] == 3
+            target_fields.append(info["fields"])
             for partition in ("X", "Y"):
                 self.create_partition(client, target, partition)
 
@@ -738,28 +733,49 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         expected_a = {r["id"]: deepcopy(r) for r in rows["A"] if r["id"] != 10}
         expected_b = {r["id"]: deepcopy(r) for r in rows["B"]}
         expected_all = {**expected_a, **expected_b}
-        for partition in ("A", "B"):
-            result = self.insert(client, source, deepcopy(rows[partition]), partition_name=partition)[0]
-            assert result["insert_count"] == 65
-        self.flush(client, source)
-        self.load_collection(client, source)
-        for partition in ("A", "B"):
-            self._assert_rows(client, source, {r["id"]: r for r in rows[partition]}, partition_names=[partition])
-        assert self.delete(client, source, ids=[10], partition_name="A")[0]["delete_count"] == 1
-        self.flush(client, source)
+        # Step 3: Recreate the two-shard, A/B source until the snapshot captures A-only L0.
+        for attempt in range(1, 4):
+            self._create_collection(client, source, "src_vec_idx", shards_num=2)
+            source_info = self.describe_collection(client, source)[0]
+            assert source_info["num_shards"] == 2
+            assert all(fields == source_info["fields"] for fields in target_fields)
+            for partition in ("A", "B"):
+                self.create_partition(client, source, partition)
+                result = self.insert(client, source, deepcopy(rows[partition]), partition_name=partition)[0]
+                assert result["insert_count"] == 65
+            self.flush(client, source)
+            self.load_collection(client, source)
+            for partition in ("A", "B"):
+                self._assert_rows(client, source, {r["id"]: r for r in rows[partition]}, partition_names=[partition])
+            assert self.delete(client, source, ids=[10], partition_name="A")[0]["delete_count"] == 1
+            self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
+            metadata_uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
+            metadata, data, deletes, objects = read_snapshot_partition_inventory(
+                store, bucket, metadata_uri, allow_empty=True
+            )
+            evidence = (
+                f"SI-FN-05 L0 fixture attempt={attempt}, source_id={source_info['collection_id']}, "
+                f"raw_rows={sum(s['num_of_rows'] for s in data)}, deletes={deletes}"
+            )
+            if self._partition_delete_fixture_ready(metadata, data, deletes):
+                log.info(f"{evidence}, captured")
+                break
+            log.warning(f"{evidence}, incomplete")
+            self._discard_l0_source(client, source, (snapshot,), db_name)
+        else:
+            pytest.fail(f"{evidence}. L0 fixture preparation failed; Import was not submitted")
         self._assert_rows(client, source, expected_a, partition_names=["A"])
         self._assert_rows(client, source, expected_b, partition_names=["B"])
-
-        # Step 3: Require 65 raw rows in each partition and actual A-only L0 for PK=10.
-        metadata_uri, metadata, data, deletes, objects = self._capture_partition_delete_snapshot(
-            client, source, snapshot, store, bucket, db_name
-        )
         captured_objects = [objects]
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
@@ -779,21 +795,18 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         for target, b_destination in zip(targets, ("Y", "X")):
             mapping = {name: "X" for name in metadata["collection"]["partitions"]}
             mapping["B"] = b_destination  # Includes the empty source _default partition.
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[metadata_uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                metadata_uri,
+                db_name,
                 options={
                     "backup": "true",
                     "source_type": "snapshot",
                     "auto_commit": "true",
                     "partition_mapping": json.dumps(mapping),
                 },
-                api_key=api_key,
-                timeout=30,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -877,9 +890,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         captured_objects = [objects]
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
@@ -910,17 +927,14 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             # Step 4: No partition_mapping. Omitted SDK partition_name serializes as an empty name.
             destination = "_default" if partition_name is None else partition_name
             partition_options = {} if partition_name is None else {"partition_name": partition_name}
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[metadata_uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                metadata_uri,
+                db_name,
                 options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=api_key,
-                timeout=30,
                 **partition_options,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -1051,9 +1065,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert metadata_uri
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
@@ -1074,21 +1092,18 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         ):
             assert set(mapping) == set(source_partitions)
             assert set(self.list_partitions(client, target)[0]) == set(expected_partitions)
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[metadata_uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                metadata_uri,
+                db_name,
                 options={
                     "backup": "true",
                     "source_type": "snapshot",
                     "auto_commit": "false",
                     "partition_mapping": json.dumps(mapping),
                 },
-                api_key=api_key,
-                timeout=30,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -1189,25 +1204,26 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert metadata_uri
         if layout == "self_contained":
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, api_key)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, api_key
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             metadata_uri = exported["snapshotMetadataURI"]
             assert metadata_uri
 
         # Step 3: Import without a field-name mapping; the schema's actual IDs define correspondence.
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[metadata_uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            metadata_uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=api_key,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -1298,16 +1314,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
         # Step 3: One Import checks all valid rules in the same target collection.
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -1402,16 +1415,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 url, target, uri, db_name, r"nullable mismatch for field required_value .*source true, target false"
             )
         else:
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                uri,
+                db_name,
                 options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=cf.param_info.param_token,
-                timeout=30,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -1497,16 +1507,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
         # Step 3: Submit one automatically committed Import for this source/layout.
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -1674,26 +1681,21 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     url, target, uri, db_name, rf"vector dimension mismatch for field vec .*source {DIM}, target 16"
                 )
             else:
-                # Step 3: Only the matching schema failure is accepted, at admission or in an admitted job.
-                self._retain_import_resources = True
-                try:
-                    response = bulk_import(
-                        url=url,
-                        collection_name=target,
-                        db_name=db_name,
-                        files=[[uri]],
-                        options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                        api_key=cf.param_info.param_token,
-                        timeout=30,
-                    ).json()
-                except MilvusException as exc:
-                    self._assert_schema_import_error(str(exc), error_kind)
-                    self._retain_import_resources = False
+                # Step 3: Require the matching schema failure at admission or in an admitted job.
+                response = self._request_snapshot_import(
+                    url,
+                    target,
+                    uri,
+                    db_name,
+                    options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
+                )
+                if response["code"] != 0:
+                    assert not self._retain_import_resources, response
+                    self._assert_schema_import_error(response.get("message", ""), error_kind)
                     log.info(
                         f"SI-FN-12 scenario={error_kind}, layout={layout}, target={target}, admission_rejected=True"
                     )
                 else:
-                    assert response["code"] == 0, response
                     job_id = response["data"]["jobId"]
                     assert job_id
                     log.info(f"SI-FN-12 scenario={error_kind}, layout={layout}, target={target}, job_id={job_id}")
@@ -1715,16 +1717,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         target = targets["compatible"]
         target_fields = self._create_schema_import_collection(client, target, "compatible")
         self._assert_schema_import_fields(source_fields, target_fields, "compatible")
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -1797,16 +1796,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 )
                 expected = {10000: sentinel}
             else:
-                self._retain_import_resources = True
-                response = bulk_import(
-                    url=url,
-                    collection_name=name,
-                    db_name=db_name,
-                    files=[[uri]],
+                response = self._request_snapshot_import(
+                    url,
+                    name,
+                    uri,
+                    db_name,
                     options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                    api_key=cf.param_info.param_token,
-                    timeout=30,
-                ).json()
+                )
                 assert response["code"] == 0, response
                 job_id = response["data"]["jobId"]
                 assert job_id
@@ -2018,16 +2014,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
         # Step 3: Backup Import must retain PKs, including when the target has AutoID enabled.
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -2087,13 +2080,16 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         """
         target: SI-FN-14, preserve MinHash or embedding outputs and their PK association
         method: 1. Insert/Referenced snapshot 32 source rows; 2. Import and compare outputs; 3. search and reload
-        expected: Completed/32 rows; exact stored output values by PK; same data after reload
+        expected: Completed/32 rows; exact outputs by PK; both identical MinHash documents score 1 after reload
         """
         client, source, target, snapshot = snapshot_resources
         source_fields = self._create_function_collection(client, source, family, input_type, tei_endpoint)
         target_fields = self._create_function_collection(client, target, family, input_type, tei_endpoint)
         assert source_fields == target_fields
         rows = function_rows()
+        if family == "minhash":
+            rows[0]["doc"] = "cedar granite lantern quartz meadow copper valley spruce"
+            rows[1]["doc"] = rows[0]["doc"]
         self.insert(client, source, deepcopy(rows))
         self.flush(client, source)
         self.load_collection(client, source)
@@ -2102,6 +2098,10 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
         expected_outputs = self._read_function_outputs(client, source, family)
         assert set(expected_outputs) == {row["id"] for row in rows}
+        if family == "minhash":
+            signature = expected_outputs[rows[0]["id"]]
+            exact_matches = {pk for pk, output in expected_outputs.items() if output == signature}
+            assert exact_matches == {rows[0]["id"], rows[1]["id"]}, exact_matches
         definitions = self._definitions(client, target)
 
         # Compare against frozen source outputs rather than another model inference.
@@ -2178,16 +2178,9 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
         api_key = cf.param_info.param_token
 
-        # Step 1: Match physical fields and prepare source truth independently of Import.
-        self._create_collection(client, source, "src_vec_idx", shards_num=1)
+        # Step 1: Prepare the target and freeze the source truth independently of Import.
         self._create_collection(client, target, "dst_vec_idx", shards_num=2)
-        assert (
-            self.describe_collection(client, source)[0]["fields"]
-            == self.describe_collection(client, target)[0]["fields"]
-        )
         if scenario == "mapping":
-            for partition in ("A", "B"):
-                self.create_partition(client, source, partition)
             for partition in ("X", "Y"):
                 self.create_partition(client, target, partition)
         rows = [
@@ -2201,34 +2194,55 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             }
             for pk in range(128)
         ]
-        if scenario == "mapping":
-            self.insert(client, source, deepcopy(rows[:64]), partition_name="A")
-            self.insert(client, source, deepcopy(rows[64:]), partition_name="B")
-        else:
-            self.insert(client, source, deepcopy(rows))
-        self.flush(client, source)
-        self.load_collection(client, source)
-        self._assert_rows(client, source, {row["id"]: row for row in rows})
         deleted = set(range(32)) if scenario == "l0" else set()
         if deleted:
-            assert self.delete(client, source, ids=sorted(deleted))[0]["delete_count"] == len(deleted)
+            uri, _ = self._capture_snapshot_with_l0(
+                client,
+                source,
+                target,
+                snapshot,
+                store,
+                target_bucket,
+                db_name,
+                rows,
+                deleted,
+                case_id="SI-FN-16",
+                target_shards=2,
+            )
+        else:
+            self._create_collection(client, source, "src_vec_idx", shards_num=1)
+            assert (
+                self.describe_collection(client, source)[0]["fields"]
+                == self.describe_collection(client, target)[0]["fields"]
+            )
+            if scenario == "mapping":
+                for partition, partition_rows in (("A", rows[:64]), ("B", rows[64:])):
+                    self.create_partition(client, source, partition)
+                    self.insert(client, source, deepcopy(partition_rows), partition_name=partition)
+            else:
+                self.insert(client, source, deepcopy(rows))
             self.flush(client, source)
+            uri, _, segments, _, captured_deletes = self._capture_snapshot_input(
+                client, source, snapshot, store, target_bucket, db_name
+            )
+            assert sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1) == len(rows)
+            assert not captured_deletes
         expected = {row["id"]: deepcopy(row) for row in rows if row["id"] not in deleted}
+        self.load_collection(client, source)
         self._assert_rows(client, source, expected)
         self.load_collection(client, target)
         definitions = self._definitions(client, target)
 
-        # Step 2: Require captured raw rows plus actual applicable L0, then export to a new bucket.
-        uri, _, _ = self._capture_snapshot_input(
-            client, source, snapshot, store, target_bucket, db_name, 128, deleted, case_id="SI-FN-16"
-        )
+        # Step 2: Export the captured input to the test's other bucket.
         export_uri = foreign_export_uri(uri, external.bucket, external.prefix)
         self._retain_import_resources = True
-        export_id = export_snapshot(
+        submit, export_id, self._retain_import_resources = export_snapshot(
             url, source, snapshot, export_uri, db_name, api_key, external_spec=external.write_spec
         )
+        assert export_id, submit
         exported = wait_for_snapshot_export(url, export_id, db_name, api_key)
         self._retain_import_resources = False
+        assert submit["code"] == 0, submit
         assert exported["state"] == "ExportSnapshotCompleted" and int(exported["totalBytes"]) > 0, exported
         uri = exported["snapshotMetadataURI"]
         metadata, segments, _, captured_deletes = read_snapshot_inventory(
@@ -2252,20 +2266,25 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert set(mapping) == set(metadata["collection"]["partitions"])
             options["partition_mapping"] = json.dumps(mapping)
         if scenario == "plain":
-            self._retain_import_resources = True
-            assert_external_credentials_rejected(url, target, uri, options, db_name, api_key)
-            self._retain_import_resources = False
+            invalid_spec = json.loads(external.read_spec)
+            invalid_spec["extfs"]["access_key_value"] = f"invalid-{uuid4().hex}"
+            rejected = self._request_snapshot_import(
+                url,
+                target,
+                uri,
+                db_name,
+                options={**options, "external_spec": json.dumps(invalid_spec)},
+            )
+            assert_external_credentials_rejected(rejected)
+            assert not self._retain_import_resources, "Source credential rejection did not resolve submission"
             self._assert_rows(client, target, {})
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options=options,
-            api_key=api_key,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -2378,9 +2397,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         ]
         source_fingerprints = snapshot_file_fingerprints(store, bucket, source_files)
         self._retain_import_resources = True
-        export_id = export_snapshot(url, source, snapshot, prefix, db_name, api_key)
+        submit, export_id, self._retain_import_resources = export_snapshot(
+            url, source, snapshot, prefix, db_name, api_key
+        )
+        assert export_id, submit
         exported = wait_for_snapshot_export(url, export_id, db_name, api_key, timeout=600)
         self._retain_import_resources = False
+        assert submit["code"] == 0, submit
         assert exported["state"] == "ExportSnapshotCompleted" and int(exported["totalBytes"]) > 0, exported
         uri = exported["snapshotMetadataURI"]
         inspect_snapshot_ownership(
@@ -2398,16 +2421,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         # Step 3: Same immutable snapshot, exactly two Imports; never load the unindexed target yet.
         final_definitions, target_evidence = {}, {}
         for scenario, target in targets.items():
-            self._retain_import_resources = True
-            response = bulk_import(
-                url=url,
-                collection_name=target,
-                db_name=db_name,
-                files=[[uri]],
+            response = self._request_snapshot_import(
+                url,
+                target,
+                uri,
+                db_name,
                 options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-                api_key=api_key,
-                timeout=30,
-            ).json()
+            )
             assert response["code"] == 0, response
             job_id = response["data"]["jobId"]
             assert job_id
@@ -2476,7 +2496,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
     ):
         """
         target: SI-FN-18, commit/abort normal and fully deleted Referenced snapshots into a nonempty target
-        method: write to the target while a normal import is Uncommitted, then commit or abort, reload and reuse
+        method: write to the target and reload while a normal import is Uncommitted, then commit or abort and reload
         expected: target writes survive either outcome and reload; only committed snapshot rows become visible
         """
         client, source, target, snapshot, next_source, next_snapshot = snapshot_lifecycle_resources
@@ -2487,31 +2507,42 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         sentinel = self._snapshot_lifecycle_rows([10000], "sentinel")[0]
         expected = {sentinel["id"]: deepcopy(sentinel)}
 
-        # Step 1: Real source rows/deletes; the target already has one independent row.
-        self._create_collection(client, source, "src_vec_idx", shards_num=1)
+        # Step 1: Seed the target before any source deletes, then capture the source.
         self._create_collection(client, target, "dst_vec_idx", shards_num=1)
-        assert (
-            self.describe_collection(client, source)[0]["fields"]
-            == self.describe_collection(client, target)[0]["fields"]
-        )
         before = self._definitions(client, target)
-        assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
         assert self.insert(client, target, [deepcopy(sentinel)])[0]["insert_count"] == 1
-        self.flush(client, source)
         self.flush(client, target)
-        self.load_collection(client, source)
         self.load_collection(client, target)
-        self._assert_rows(client, source, source_expected)
         self._assert_rows(client, target, expected)
-        deleted = set(source_expected) if source_case == "all_deleted" else set()
-        if deleted:
-            assert self.delete(client, source, ids=sorted(deleted))[0]["delete_count"] == len(deleted)
-            self.flush(client, source)
+        if source_case == "all_deleted":
+            uri, objects = self._capture_snapshot_with_l0(
+                client,
+                source,
+                target,
+                snapshot,
+                store,
+                minio_bucket,
+                db_name,
+                rows,
+                set(source_expected),
+                case_id="SI-FN-18",
+            )
+            self.load_collection(client, source)
             source_expected = {}
             self._assert_rows(client, source, source_expected)
-        uri, objects = self._capture_lifecycle_snapshot(
-            client, source, snapshot, store, minio_bucket, db_name, len(rows), deleted
-        )
+        else:
+            self._create_collection(client, source, "src_vec_idx", shards_num=1)
+            assert (
+                self.describe_collection(client, source)[0]["fields"]
+                == self.describe_collection(client, target)[0]["fields"]
+            )
+            assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
+            self.flush(client, source)
+            self.load_collection(client, source)
+            self._assert_rows(client, source, source_expected)
+            uri, objects = self._capture_lifecycle_snapshot(
+                client, source, snapshot, store, minio_bucket, db_name, len(rows), set()
+            )
 
         # Step 2: A manual job must park without exposing any source row, even when its output is zero.
         job_id = self._submit_lifecycle_import(
@@ -2539,8 +2570,16 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 assert self.upsert(client, target, [deepcopy(updated)])[0]["upsert_count"] == 1
                 assert self.insert(client, target, [deepcopy(inserted)])[0]["insert_count"] == 1
                 expected.update({updated["id"]: updated, inserted["id"]: inserted})
-            self._assert_rows(client, target, expected)
             self._assert_lifecycle_search(client, target, expected)
+            if source_case == "normal":
+                self._reload_lifecycle_target(client, target, expected, before)
+                pending = get_import_progress(**job_args).json()
+                assert pending["code"] == 0, pending
+                pending = pending["data"]
+                assert str(pending["jobId"]) == str(job_id) and pending["state"] == "Uncommitted", pending
+                assert pending["importedRows"] == len(source_expected), pending
+            else:
+                self._assert_rows(client, target, expected)
             operation = commit_import if action == "commit" else abort_import
             assert operation(**job_args).json()["code"] == 0
             progress = self._wait_for_import(url, job_id, db_name, expected_state=terminal)
@@ -2637,16 +2676,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
         uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0 and response["data"]["jobId"], response
         job_id = response["data"]["jobId"]
         log.info(f"SI-FN-19 group={group}, target={target}, job_id={job_id}, uri={uri}")
@@ -2791,16 +2827,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         )
 
     def _submit_lifecycle_import(self, url, target, uri, db_name, auto_commit, phase):
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": str(auto_commit).lower()},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0, response
         job_id = response["data"]["jobId"]
         assert job_id
@@ -3024,16 +3057,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
     def _import_function_snapshot(self, target, uri, db_name):
         url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        self._retain_import_resources = True
-        response = bulk_import(
-            url=url,
-            collection_name=target,
-            db_name=db_name,
-            files=[[uri]],
+        response = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
             options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            api_key=cf.param_info.param_token,
-            timeout=30,
-        ).json()
+        )
         assert response["code"] == 0 and response["data"]["jobId"], response
         job_id = response["data"]["jobId"]
         log.info(f"SI-FN-14 Import job_id={job_id}, target={target}, uri={uri}")
@@ -3099,7 +3129,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert distances == sorted(distances, reverse=metric == "MHJACCARD")
         if family == "minhash":
             scores_by_pk = dict(zip(ids, distances))
-            assert scores_by_pk.get(query_pk) == pytest.approx(1.0), hits
+            for pk in (query_pk, rows[1]["id"]):
+                assert scores_by_pk.get(pk) == pytest.approx(1.0), (pk, hits)
         else:
             assert family == "embedding_float"
             assert set(outputs) == set(expected)
@@ -3134,27 +3165,35 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             else:
                 remove_snapshot_export(store, bucket, prefix)
 
-    def _assert_snapshot_import_admission_rejected(self, url, target, uri, db_name, reason):
-        # bulk_import raises on rejection, so inspect the REST response to verify that it has no job ID.
+    def _request_snapshot_import(self, url, collection_name, uri, db_name, options, partition_name=""):
+        """Submit one snapshot URI with the given options and optional target partition.
+
+        Teardown retains the inputs if creation returned a job or could not be confirmed.
+        Callers check admission or wait for the job separately.
+        """
+        __tracebackhide__ = True
         self._retain_import_resources = True
-        headers = {"DB-Name": db_name}
-        if cf.param_info.param_token:
-            headers["Authorization"] = f"Bearer {cf.param_info.param_token}"
-        response = requests.post(
-            f"{url.rstrip('/')}/v2/vectordb/jobs/import/create",
-            headers=headers,
-            json={
-                "collectionName": target,
-                "dbName": db_name,
-                "files": [[uri]],
-                "options": {"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
-            },
-            timeout=30,
+        payload = {
+            "collectionName": collection_name,
+            "dbName": db_name,
+            "partitionName": partition_name,
+            "files": [[uri]],
+            "options": options,
+        }
+        result, job_id, uncertain = request_snapshot_import(url, payload, cf.param_info.param_token)
+        self._retain_import_resources = bool(job_id) or uncertain
+        return result
+
+    def _assert_snapshot_import_admission_rejected(self, url, target, uri, db_name, reason):
+        """Check the create error for the snapshot URI against the expected reason."""
+        result = self._request_snapshot_import(
+            url,
+            target,
+            uri,
+            db_name,
+            options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
         )
-        response.raise_for_status()
-        result = response.json()
-        assert result["code"] != 0 and not (result.get("data") or {}).get("jobId"), result
-        self._retain_import_resources = False
+        assert result["code"] != 0 and not self._retain_import_resources, result
         assert re.search(reason, result.get("message", ""), re.IGNORECASE), result
         log.info(f"Snapshot Import admission rejected for {target}: {result['message']}")
 
@@ -3186,9 +3225,13 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         if layout == "self_contained":
             url = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
             self._retain_import_resources = True
-            export_id = export_snapshot(url, source, snapshot, export_prefix, db_name, cf.param_info.param_token)
+            submit, export_id, self._retain_import_resources = export_snapshot(
+                url, source, snapshot, export_prefix, db_name, cf.param_info.param_token
+            )
+            assert export_id, submit
             exported = wait_for_snapshot_export(url, export_id, db_name, cf.param_info.param_token)
             self._retain_import_resources = False
+            assert submit["code"] == 0, submit
             assert exported["state"] == "ExportSnapshotCompleted", exported
             assert exported["collectionName"] == source and exported["snapshotName"] == snapshot
             uri = exported["snapshotMetadataURI"]
@@ -3353,19 +3396,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 return False
         return counts["A"] == counts["B"] == 65 and len(channels["A"]) == len(channels["B"]) == 2 and bool(active)
 
-    def _capture_partition_delete_snapshot(self, client, source, snapshot, store, bucket, db_name):
-        for attempt in range(3):
-            self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
-            uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
-            inventory = read_snapshot_partition_inventory(store, bucket, uri)
-            if self._partition_delete_fixture_ready(*inventory[:3]):
-                return uri, *inventory
-            log.warning(f"SI-FN-05 incomplete captured fixture attempt={attempt + 1}")
-            self.drop_snapshot(client, snapshot, source, db_name=db_name)
-            if attempt < 2:
-                time.sleep(2)
-        pytest.fail("SI-FN-05 fixture not captured after 3 attempts: require A/B raw rows, two channels and A-only L0")
-
     @pytest.fixture
     def snapshot_partition_resources(self, snapshot_resources, minio_host, minio_bucket):
         client, source, target, snapshot = snapshot_resources
@@ -3401,38 +3431,77 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             else:
                 remove_snapshot_export(store, bucket, prefix)
 
-    def _capture_snapshot_input(
+    def _capture_snapshot_with_l0(
         self,
         client,
         source,
+        target,
         snapshot,
         store,
         bucket,
         db_name,
-        inserted_rows,
+        rows,
         deleted_pks,
+        *,
+        case_id,
         pk_type=DataType.INT64,
-        case_id="SI-FN-01",
+        reinserted=(),
+        target_shards=1,
     ):
-        """Retry only an incomplete capture, never an API/storage/decoder error."""
-        for attempt in range(3):
-            self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
-            uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
-            metadata, segments, objects, deleted = read_snapshot_inventory(store, bucket, uri, pk_type=pk_type)
-            row_count = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
-            assert row_count <= inserted_rows and deleted <= deleted_pks, (row_count, deleted)
-            if row_count == inserted_rows and deleted == deleted_pks:
-                log.info(
-                    f"{case_id} snapshot={snapshot}, captured_rows={row_count}, captured_deletes={sorted(deleted)}"
-                )
-                return uri, metadata, objects
-            log.warning(
-                f"{case_id} incomplete fixture attempt={attempt + 1}: rows={row_count}, deletes={sorted(deleted)}"
+        """Capture raw rows plus the exact applicable L0 PKs on a fresh source per attempt.
+
+        The caller owns the named source and snapshot. The helper drops incomplete captures
+        before rebuilding and leaves the accepted capture for the caller to export or import.
+        """
+        assert deleted_pks
+        expected_rows = len(rows) + len(reinserted)
+        target_info = self.describe_collection(client, target)[0]
+        collection_ids = set()
+        for attempt in range(1, 4):
+            self._create_collection(client, source, "src_vec_idx", pk_type=pk_type, shards_num=1)
+            source_info = self.describe_collection(client, source)[0]
+            assert source_info["num_shards"] == 1 and target_info["num_shards"] == target_shards
+            assert source_info["fields"] == target_info["fields"]
+            collection_id = source_info["collection_id"]
+            assert collection_id not in collection_ids, collection_id
+            collection_ids.add(collection_id)
+
+            assert self.insert(client, source, deepcopy(rows))[0]["insert_count"] == len(rows)
+            self.flush(client, source)
+            assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
+            if reinserted:
+                assert self.insert(client, source, deepcopy(reinserted))[0]["insert_count"] == len(reinserted)
+            # CreateSnapshot persists earlier L1 and L0 writes at its WAL boundary.
+            uri, _, segments, objects, deleted = self._capture_snapshot_input(
+                client, source, snapshot, store, bucket, db_name, pk_type=pk_type
             )
-            self.drop_snapshot(client, snapshot, source, db_name=db_name)
-            if attempt < 2:
-                time.sleep(2)
-        pytest.fail(f"{case_id} fixture not ready after 3 captures: rows={row_count}, deletes={sorted(deleted)}")
+            row_count = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
+            assert row_count <= expected_rows and deleted <= deleted_pks, (row_count, sorted(deleted))
+            evidence = (
+                f"{case_id} L0 fixture attempt={attempt}, source_id={collection_id}, "
+                f"rows={row_count}/{expected_rows}, deletes={len(deleted)}/{len(deleted_pks)}, "
+                f"missing_delete_pks={sorted(deleted_pks - deleted)}"
+            )
+            if row_count == expected_rows and deleted == deleted_pks:
+                log.info(f"{evidence}, captured")
+                return uri, objects
+
+            log.warning(f"{evidence}, incomplete")
+            self._discard_l0_source(client, source, (snapshot,), db_name)
+        pytest.fail(f"{evidence}. L0 fixture preparation failed after 3 fresh sources; Import was not submitted")
+
+    def _capture_snapshot_input(self, client, source, snapshot, store, bucket, db_name, pk_type=DataType.INT64):
+        """Capture once and return its inventory, including a valid empty capture."""
+        self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
+        uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
+        return uri, *read_snapshot_inventory(store, bucket, uri, pk_type=pk_type, allow_empty=True)
+
+    def _discard_l0_source(self, client, source, snapshots, db_name):
+        """Remove one incomplete capture and its source before replaying fixture writes."""
+        for snapshot in reversed(snapshots):
+            assert self.drop_snapshot(client, snapshot, source, db_name=db_name)[1]
+        assert self.drop_collection(client, source)[1]
+        assert not self.has_collection(client, source)[0]
 
     @pytest.fixture
     def snapshot_l0_resources(self, snapshot_resources, minio_host, minio_bucket):
@@ -3715,8 +3784,8 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
     def test_batch_er03_compatible_future_ocf(self, batch):
         """
         target: SI-ER-03, compatible future OCF version is not incorrectly treated as unsupported
-        method: 1. export actual V6 OCF fixture 2. change only format identifier 3. Import/reload
-        expected: compatible self-describing descriptors still import 32 exact rows
+        method: 1. export OCF fixture 2. change only format identifier 3. inspect with Python 4. Import/reload
+        expected: Python reads the descriptor inventory and Milvus imports all 32 exact rows
         """
         source, target = batch.create("source"), batch.create("target")
         rows = plain_rows(range(32))
@@ -3725,10 +3794,15 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
         uri = batch.snapshot(source, "self_contained")
         metadata = batch.metadata(uri)
         assert int(metadata["format_version"]) >= 6
-        metadata["format_version"] = 999
+        future_version = 999
+        metadata["format_version"] = future_version
         key = urlsplit(uri).path.split("/" + batch.bucket + "/", 1)[1]
         batch.put(key, metadata)
-        batch.import_ok(target, uri, 32, label="SI-ER-03/future_OCF")
+        captured, segments, _, deleted = read_snapshot_inventory(batch.store, batch.bucket, uri, "self_contained")
+        assert captured["format_version"] == future_version
+        assert sum(segment["num_of_rows"] for segment in segments) == len(rows)
+        assert not deleted
+        batch.import_ok(target, uri, len(rows), label="SI-ER-03/future_OCF")
         batch.reload_assert(target, rows)
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -3877,6 +3951,39 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         batch.client.flush(source)
         uri = batch.snapshot(source)
         return source, uri, rows
+
+    @staticmethod
+    def _source_with_l0(batch):
+        """Capture the real eight deletes before exporting the private fault input."""
+        rows = plain_rows(range(32))
+        deleted = set(range(8))
+        for attempt in range(1, 4):
+            source = batch.create(f"source_l0_{attempt}", properties={"collection.autocompaction.enabled": "false"})
+            source_id = batch.client.describe_collection(source)["collection_id"]
+            assert batch.client.insert(source, deepcopy(rows))["insert_count"] == len(rows)
+            batch.client.flush(source)
+            assert batch.client.delete(source, ids=sorted(deleted))["delete_count"] == len(deleted)
+            uri = batch.snapshot(source)
+            _, snapshot = batch.snapshots[-1]
+            _, segments, _, captured = read_snapshot_inventory(batch.store, batch.bucket, uri, allow_empty=True)
+            count = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
+            assert count <= len(rows) and captured <= deleted, (count, captured)
+            evidence = (
+                f"{batch.node} L0 fixture attempt={attempt}, source_id={source_id}, "
+                f"raw_rows={count}/{len(rows)}, deletes={sorted(captured)}"
+            )
+            if count == len(rows) and captured == deleted:
+                log.info(f"{evidence}, captured")
+                uri = batch.export(source, snapshot, uri)
+                _, segments, _, exported = read_snapshot_inventory(batch.store, batch.bucket, uri, "self_contained")
+                assert sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1) == count
+                assert exported == deleted
+                return source, uri
+            log.warning(f"{evidence}, incomplete")
+            batch.client.drop_snapshot(snapshot, source, db_name=batch.db)
+            batch.client.drop_collection(source)
+            assert not batch.client.has_collection(source)
+        pytest.fail(f"{evidence}. L0 fixture preparation failed; Import was not submitted")
 
     @staticmethod
     def _target(batch, suffix="target", partitions=()):
@@ -4104,15 +4211,16 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         method: copy only private metadata or snapshot real empty source; require failure; preserve sentinel
         expected: unsupported metadata/input rejected, target unchanged
         """
-        source, uri, _ = self._source(batch)
-        if variant == "empty_snapshot":
-            empty = batch.create("empty_source")
-            uri = batch.snapshot(empty)
+        if variant == "l0_only":
+            source, uri = self._source_with_l0(batch)
         else:
-            if variant == "l0_only":
-                batch.client.delete(source, ids=list(range(8)))
-                batch.client.flush(source)
-            uri = batch.snapshot(source, "self_contained")
+            source, uri, _ = self._source(batch)
+            if variant == "empty_snapshot":
+                empty = batch.create("empty_source")
+                uri = batch.snapshot(empty)
+            else:
+                uri = batch.snapshot(source, "self_contained")
+        if variant != "empty_snapshot":
 
             def mutate(metadata):
                 if variant == "unknown_layout":
@@ -4193,17 +4301,17 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
         expected: rejection/Failed; no writes outside private bundle or source mutation
         """
         extra = [("text", DataType.TEXT, {})] if "lob" in variant else []
-        source = batch.create("source", extra, properties={"collection.autocompaction.enabled": "false"})
         rows = plain_rows(range(32))
-        if extra:
-            for row in rows:
-                row["text"] = "长文本🙂" * 20000 if row["id"] == 1 else "small"
-        batch.client.insert(source, deepcopy(rows))
-        batch.client.flush(source)
-        if "l0" in variant:
-            batch.client.delete(source, ids=list(range(8)))
+        if variant.endswith("_l0"):
+            source, uri = self._source_with_l0(batch)
+        else:
+            source = batch.create("source", extra, properties={"collection.autocompaction.enabled": "false"})
+            if extra:
+                for row in rows:
+                    row["text"] = "长文本🙂" * 20000 if row["id"] == 1 else "small"
+            batch.client.insert(source, deepcopy(rows))
             batch.client.flush(source)
-        uri = batch.snapshot(source, "self_contained")
+            uri = batch.snapshot(source, "self_contained")
         metadata = batch.metadata(uri)
         key = urlsplit(uri).path.split("/" + batch.bucket + "/", 1)[1]
         root = key.rsplit("/snapshots/", 1)[0]
@@ -4509,7 +4617,7 @@ class TestSnapshotImportSecurity(SnapshotBatchBase):
             batch.secret_tokens.extend([spec["extfs"]["access_key_value"]])
             export_uri = foreign_export_uri(uri, external.bucket, external.prefix)
             batch.uncertain = True
-            export = export_snapshot(
+            submit, export, batch.uncertain = export_snapshot(
                 batch.url,
                 source,
                 batch.snapshots[-1][1],
@@ -4518,8 +4626,10 @@ class TestSnapshotImportSecurity(SnapshotBatchBase):
                 cf.param_info.param_token,
                 external_spec=external.write_spec,
             )
+            assert export, batch.redact(submit)
             exported = wait_for_snapshot_export(batch.url, export, batch.db, cf.param_info.param_token)
             batch.uncertain = False
+            assert submit["code"] == 0, batch.redact(submit)
             assert exported["state"] == "ExportSnapshotCompleted"
             foreign_uri = exported["snapshotMetadataURI"]
             keys = [
@@ -4777,7 +4887,7 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
         """
         target: SI-FN-20, preserve six ordinary vector types and nullable vectors
         method: 1. insert encoded truth 2. Import 32 rows 3. verify values/search 4. reload and repeat
-        expected: exact PK/value/NULL associations and valid distances for both vector fields
+        expected: exact PK/value/NULL associations, valid search distances, and zero hits for NULL-only candidates
         """
         source = batch.create(
             "source",
@@ -4868,6 +4978,16 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
     @staticmethod
     def _assert_vectors(batch, name, dtype, truth):
         batch.assert_rows(name, list(truth.values()), fields=["id", "marker", "vec"])
+        search_params = {
+            "metric_type": (
+                "HAMMING"
+                if dtype == DataType.BINARY_VECTOR
+                else "IP"
+                if dtype == DataType.SPARSE_FLOAT_VECTOR
+                else "L2"
+            ),
+            "params": {"ef": 64} if dtype == DataType.INT8_VECTOR else {},
+        }
         for field in ("required", "optional"):
             actual = batch.client.query(name, filter="", output_fields=["id", field], limit=33)
             assert len(actual) == 32 and {row["id"] for row in actual} == set(truth)
@@ -4887,14 +5007,7 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
                     [truth[pk][field]],
                     anns_field=field,
                     limit=5,
-                    search_params={
-                        "metric_type": "HAMMING"
-                        if dtype == DataType.BINARY_VECTOR
-                        else "IP"
-                        if dtype == DataType.SPARSE_FLOAT_VECTOR
-                        else "L2",
-                        "params": {"ef": 64} if dtype == DataType.INT8_VECTOR else {},
-                    },
+                    search_params=search_params,
                     output_fields=["marker"],
                 )
                 assert len(results) == 1, (name, field, pk, len(results))
@@ -4933,3 +5046,15 @@ class TestSnapshotImportVectors(SnapshotBatchBase):
                     assert np.isclose(hit["distance"], expected, rtol=1e-5, atol=1e-5), (hit, expected)
                     scores.append(hit["distance"])
                 assert scores == sorted(scores, reverse=dtype == DataType.SPARSE_FLOAT_VECTOR)
+            if field == "optional":
+                null_pks = sorted(set(truth) - valid)
+                assert null_pks
+                results = batch.client.search(
+                    name,
+                    [truth[1][field]],
+                    anns_field=field,
+                    filter=f"id in {null_pks}",
+                    limit=5,
+                    search_params=search_params,
+                )
+                assert len(results) == 1 and not results[0], (name, dtype, null_pks, results)
