@@ -27,6 +27,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -2926,19 +2927,25 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 	require.NoFileExists(t, legacy, "the retired build is reclaimable once its last snapshot is dropped")
 }
 
-func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.T) {
-	const collectionID, segmentID, indexID, buildID = 1, 3, 4, 51
+const (
+	replacedColumnCollectionID = 1
+	replacedColumnSegmentID    = 3
+	replacedColumnIndexID      = 4
+	replacedColumnBuildID      = 51
+)
+
+func newIndexedColumnReplacement(t *testing.T) (*Server, *indexpb.StorageConfig, string, string, func()) {
+	t.Helper()
+	const collectionID, segmentID, indexID, buildID = replacedColumnCollectionID, replacedColumnSegmentID, replacedColumnIndexID, replacedColumnBuildID
 	ctx := t.Context()
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	mt.ChunkManager = cm
-	sm, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, cm)
-	require.NoError(t, err)
-	t.Cleanup(sm.LoaderCancel)
-	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
-	seedCollections(handler.s, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	server := &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	seedCollections(server, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: indexID, FieldID: 100, IndexName: "scalar"}))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 		CollectionID: collectionID, PartitionID: 2, SegmentID: segmentID, IndexID: indexID, BuildID: buildID, IndexVersion: 1,
@@ -2951,7 +2958,7 @@ func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.
 	require.NoError(t, err)
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: segmentID, CollectionID: collectionID, PartitionID: 2, InsertChannel: "ch-1", StorageVersion: storage.StorageV3,
-		State: commonpb.SegmentState_Flushed, ManifestPath: oldManifest, CommitTimestamp: 10, NumOfRows: 10,
+		State: commonpb.SegmentState_Flushed, ManifestPath: oldManifest, CommitTimestamp: 10, NumOfRows: 10, TransformStartAfterTimetick: 10,
 	})))
 
 	replacement := path.Join(base, "_data", "new-values.parquet")
@@ -2966,6 +2973,18 @@ func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.
 			}},
 		}))
 	}
+	return server, cfg, oldManifest, replacement, replace
+}
+
+func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.T) {
+	const collectionID, segmentID, buildID = replacedColumnCollectionID, replacedColumnSegmentID, replacedColumnBuildID
+	ctx := t.Context()
+	server, cfg, oldManifest, replacement, replace := newIndexedColumnReplacement(t)
+	mt := server.meta
+	sm, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, mt.ChunkManager)
+	require.NoError(t, err)
+	t.Cleanup(sm.LoaderCancel)
+	handler := &ServerHandler{s: server}
 	// Force the same commit after the collection-level index read on both
 	// implementations. The old read also returns the now-retired task.
 	var readDefinitions func(*index.IndexMeta, int64, string) []*model.Index
@@ -2976,10 +2995,10 @@ func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.
 			return indexes
 		}).Build()
 	defer definitions.UnPatch()
-	var readTasks func(*index.IndexMeta, int64, []int64) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex)
+	var readTasks func(*index.IndexMeta, int64, []int64, func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex)
 	tasks := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Origin(&readTasks).
-		To(func(im *index.IndexMeta, id int64, segments []int64) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
-			indexes, records := readTasks(im, id, segments)
+		To(func(im *index.IndexMeta, id int64, segments []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+			indexes, records := readTasks(im, id, segments, capture)
 			replace()
 			return indexes, records
 		}).Build()
@@ -2987,7 +3006,7 @@ func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.
 
 	data, err := handler.GenSnapshot(ctx, collectionID, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
 	require.NoError(t, err)
-	require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
+	require.False(t, server.indexMeta.HasBuildInfo(buildID))
 	require.Len(t, data.Segments, 1)
 	data.SnapshotInfo.Id = 9
 	data.SnapshotInfo.Name = "replaced-column"
@@ -3012,4 +3031,70 @@ func TestSnapshotRestoreSourceKeepsManifestAndIndexInventoryTogether(t *testing.
 	require.Len(t, groups[0].Files, 1)
 	require.Equal(t, replacement, groups[0].Files[0].Path)
 	require.Empty(t, source.GetIndexFiles(), "restore must not install the retired index over the replacement column")
+}
+
+func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
+	const collectionID, segmentID, indexID, buildID = replacedColumnCollectionID, replacedColumnSegmentID, replacedColumnIndexID, replacedColumnBuildID
+	for _, name := range []string{"local QueryView", "full QueryView", "GetIndexInfos"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			server, _, oldManifest, _, replace := newIndexedColumnReplacement(t)
+			var readTasks func(*index.IndexMeta, int64, []int64, func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex)
+			tasks := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Origin(&readTasks).
+				To(func(im *index.IndexMeta, id int64, segments []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+					definitions, records := readTasks(im, id, segments, capture)
+					// Commit after collecting the old tasks. Their revision must
+					// already be captured, and no reader locks can remain held.
+					replace()
+					return definitions, records
+				}).Build()
+			defer tasks.UnPatch()
+
+			if name == "GetIndexInfos" {
+				var captured *datapb.SegmentInfo
+				var resolve func(*meta.Meta, context.Context, *datapb.SegmentInfo, map[int64]*model.SegmentIndex, map[int64]*indexpb.IndexInfo) (map[int64]*model.SegmentIndex, error)
+				defer mockey.Mock((*meta.Meta).ResolveSegmentIndexes).Origin(&resolve).
+					To(func(m *meta.Meta, ctx context.Context, segment *datapb.SegmentInfo, records map[int64]*model.SegmentIndex, defs map[int64]*indexpb.IndexInfo) (map[int64]*model.SegmentIndex, error) {
+						captured = segment
+						return resolve(m, ctx, segment, records, defs)
+					}).Build().UnPatch()
+				req := &indexpb.GetIndexInfoRequest{CollectionID: collectionID, SegmentIDs: []int64{segmentID}}
+				resp, err := server.GetIndexInfos(ctx, req)
+				require.NoError(t, merr.CheckRPCCall(resp, err))
+				require.Equal(t, oldManifest, captured.GetManifestPath())
+				require.Len(t, resp.GetSegmentInfo()[segmentID].GetIndexInfos(), 1)
+				require.EqualValues(t, buildID, resp.GetSegmentInfo()[segmentID].GetIndexInfos()[0].GetBuildID())
+				tasks.UnPatch()
+				resp, err = server.GetIndexInfos(ctx, req)
+				require.NoError(t, merr.CheckRPCCall(resp, err))
+				require.NotEqual(t, oldManifest, captured.GetManifestPath())
+				require.Empty(t, resp.GetSegmentInfo()[segmentID].GetIndexInfos())
+				return
+			}
+
+			mode := types.QueryViewIndexFull
+			if name == "local QueryView" {
+				mode = types.QueryViewIndexResolveLocally
+			}
+			results, defs, err := server.GetQueryViewSegmentLoadInfos(ctx, collectionID, []int64{segmentID}, mode)
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(results[0].GetStatus()))
+			require.EqualValues(t, indexID, defs[0].GetIndexID())
+			require.Equal(t, oldManifest, results[0].GetLoadInfo().GetManifestPath())
+			if mode == types.QueryViewIndexResolveLocally {
+				require.Len(t, results[0].GetManifestIndexes().GetFinishedTasks(), 1)
+				require.EqualValues(t, buildID, results[0].GetManifestIndexes().GetFinishedTasks()[0].GetBuildID())
+			} else {
+				require.Len(t, results[0].GetLoadInfo().GetIndexInfos(), 1)
+				require.EqualValues(t, buildID, results[0].GetLoadInfo().GetIndexInfos()[0].GetBuildID())
+			}
+			tasks.UnPatch()
+			results, _, err = server.GetQueryViewSegmentLoadInfos(ctx, collectionID, []int64{segmentID}, mode)
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(results[0].GetStatus()))
+			require.NotEqual(t, oldManifest, results[0].GetLoadInfo().GetManifestPath())
+			require.Empty(t, results[0].GetManifestIndexes().GetFinishedTasks())
+			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
+		})
+	}
 }

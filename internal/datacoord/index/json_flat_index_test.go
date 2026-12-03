@@ -32,13 +32,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
-	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -171,7 +170,7 @@ func TestJSONFlatIndexManifestBackfillEligibility(t *testing.T) {
 		StorageVersion: storage.StorageV3,
 	}})
 	mutation := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: 1010}
-				work, pending := NewManifestIndexBackfillInspector(ctx, mt, im).scan(ctx)
+	work, pending := NewManifestIndexBackfillInspector(ctx, mt, im).scan(ctx)
 	require.Len(t, work, 1)
 	assert.Equal(t, 2, pending)
 	require.Len(t, work[0].records, 2)
@@ -218,7 +217,7 @@ func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 		ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 	}})
 	meta.WithSegmentIndexManifestWrites(t, true)
-	WithManifestIndexBackfillEnabled(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 	backfill := NewManifestIndexBackfillInspector(ctx, mt, im)
 	work, pending := backfill.scan(ctx)
 	assert.Empty(t, work)
@@ -226,7 +225,7 @@ func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 	assert.True(t, backfill.runOnce(ctx), "unresolved records must stay on the retry loop")
 	assert.Len(t, im.GetAllSegmentIndexSummaries(100), 2)
 	schema = jsonFlatTestSchema()
-	work, pending := backfill.scan(ctx)
+	work, pending = backfill.scan(ctx)
 	require.Len(t, work, 1)
 	require.Len(t, work[0].records, 1)
 	assert.EqualValues(t, 1011, work[0].records[0].BuildID)
@@ -383,7 +382,7 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				assert.Equal(t, physical, len(im.GetSegmentIndexTasks(1, 100)) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentsIndexTasks(1, []int64{100})[100]) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
-				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100})
+				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100}, nil)
 				if physical {
 					require.Len(t, defs, 1)
 					assert.Same(t, im.Indexes[1][definition.IndexID], defs[0])
@@ -722,8 +721,6 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 			}
 			_, exists := im.GetIndexJob(1001)
 			require.False(t, exists, "ownership recovery must not enable new flat builds")
-
-
 		})
 	}
 }

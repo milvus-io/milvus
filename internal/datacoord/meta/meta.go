@@ -2073,9 +2073,27 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
-	m.Segments.PublishSegments(committedUpdates)
+	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
 	return committedUpdates, nil
+}
+
+// publishUpdatedSegments installs a durable update under the segment writer
+// locks. A finished legacy index may have appeared while its segment was still
+// importing, when the migration inspector deliberately skips it.
+func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
+	wakeBackfill := m.IndexCatalog != nil && slices.ContainsFunc(updates, func(segment *SegmentInfo) bool {
+		if segment.GetIsImporting() || segment.GetStorageVersion() != storage.StorageV3 ||
+			segment.GetState() != commonpb.SegmentState_Flushed || segment.GetLevel() == datapb.SegmentLevel_L0 {
+			return false
+		}
+		previous := m.Segments.GetSegment(segment.GetID())
+		return previous != nil && (previous.GetIsImporting() || previous.GetState() == commonpb.SegmentState_Importing)
+	})
+	m.Segments.PublishSegments(updates)
+	if wakeBackfill {
+		m.IndexCatalog.WakeManifestIndexBackfill()
+	}
 }
 
 // UpdateSegmentsInfoAndDataView persists SegmentMeta and its DataView before
@@ -2140,7 +2158,7 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 	if updatePack != nil {
 		// update memory status
 		updates = lo.Values(updatePack.Segments)
-		m.Segments.PublishSegments(updates)
+		m.publishUpdatedSegments(updates)
 	}
 	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
 	return true, nil

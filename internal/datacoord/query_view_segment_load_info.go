@@ -21,6 +21,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// captureLoadIndexSnapshot takes the field-index read lock before each segment
+// writer lock, matching column replacement and manifest publication.
+func (s *Server) captureLoadIndexSnapshot(ctx context.Context, collectionID int64, segmentIDs []int64) (
+	[]*model.Index, map[int64]map[int64]*model.SegmentIndex, map[int64]*meta.SegmentInfo,
+) {
+	segments := make(map[int64]*meta.SegmentInfo, len(segmentIDs))
+	indexes, tasks := s.indexMeta.GetQueryViewIndexSnapshot(collectionID, segmentIDs, func(id int64, readTasks func()) {
+		defer s.meta.LockSegments(id)()
+		segments[id] = s.meta.GetSegment(ctx, id)
+		readTasks()
+	})
+	return indexes, tasks, segments
+}
+
 func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return nil, nil, err
@@ -40,14 +54,14 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	}
 
 	segmentIDs = lo.Uniq(segmentIDs)
-	indexes, segmentIndexes := s.indexMeta.GetQueryViewIndexSnapshot(collectionID, segmentIDs)
+	indexes, segmentIndexes, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
 	indexInfos := packQueryViewCollectionIndexInfos(indexes)
 	results := make([]*querypb.QueryViewSegmentLoadInfoResult, len(segmentIDs))
 	liveIndexes := lo.SliceToMap(indexInfos, func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
 		return index.GetIndexID(), index
 	})
 	load := func(i int, segmentID int64) {
-		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, liveIndexes, segmentIndexes[segmentID], indexMode)
+		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, segments[segmentID], liveIndexes, segmentIndexes[segmentID], indexMode)
 		results[i] = &querypb.QueryViewSegmentLoadInfoResult{
 			SegmentID: segmentID, Status: merr.Status(err), LoadInfo: info, ManifestIndexes: indexes,
 		}
@@ -72,8 +86,7 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	return results, indexInfos, nil
 }
 
-func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
-	segment := s.meta.GetSegment(ctx, segmentID)
+func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, segment *meta.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
 	if segment == nil {
 		return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "missing segment info for query view")
 	}

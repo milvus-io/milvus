@@ -54,10 +54,21 @@ func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 	require.Equal(t, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}, deltalogs)
 }
 
+func mockLoadIndexSnapshot(definitions []*model.Index, tasks map[int64]map[int64]*model.SegmentIndex) *mockey.Mocker {
+	return mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
+		func(_ *index.IndexMeta, _ int64, ids []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+			for _, id := range ids {
+				capture(id, func() {})
+			}
+			return definitions, tasks
+		},
+	).Build()
+}
+
 func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 	im := &index.IndexMeta{}
 	m := &meta.Meta{IndexCatalog: im}
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index(nil), map[int64]map[UniqueID]*model.SegmentIndex(nil)).Build()
+	patchIndexes := mockLoadIndexSnapshot(nil, nil)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 10, CollectionID: 1}}).Build()
 	defer patchSegment.UnPatch()
@@ -72,7 +83,7 @@ func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 }
 
 func TestQueryViewSegmentLoadInfoBatchIsolation(t *testing.T) {
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index{{CollectionID: 1, IndexID: 5}}, map[int64]map[UniqueID]*model.SegmentIndex(nil)).Build()
+	patchIndexes := mockLoadIndexSnapshot([]*model.Index{{CollectionID: 1, IndexID: 5}}, nil)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		switch id {
@@ -175,7 +186,7 @@ func TestQueryViewSegmentLoadInfoManifestErrorIsolation(t *testing.T) {
 			IndexFileKeys:         []string{"index.bin"},
 		}}
 	}
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index{{CollectionID: 1, FieldID: 100, IndexID: 5}}, segmentIndexes).Build()
+	patchIndexes := mockLoadIndexSnapshot([]*model.Index{{CollectionID: 1, FieldID: 100, IndexID: 5}}, segmentIndexes)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		return segments[id]
@@ -305,7 +316,10 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	collection := &meta.CollectionInfo{Schema: &schemapb.CollectionSchema{}}
 	require.False(t, im.UsesSegmentSummaries())
 	defer mockey.Mock((*meta.Meta).GetCollection).Return(collection).Build().UnPatch()
-	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(func(*index.IndexMeta, int64, []int64) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(func(_ *index.IndexMeta, _ int64, ids []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+		for _, id := range ids {
+			capture(id, func() {})
+		}
 		return definitions, map[int64]map[int64]*model.SegmentIndex{segmentID: {
 			5: {
 				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 5, BuildID: 29,
@@ -421,18 +435,15 @@ func TestQueryViewFullManifestReadsAreBoundedAndIsolated(t *testing.T) {
 		segments[id] = &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: id, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV3,
 			ManifestPath: path, TransformStartAfterTimetick: 100, ManifestHasIndex: true,
-			IndexSummaries: []*datapb.SegmentIndexSummary{{
-				IndexId: 5, FieldId: 100, BuildId: id + 10, IndexVersion: 4, HasArtifact: true,
-			}},
 		}}
 	}
 	defer mockey.Mock((*index.IndexMeta).UsesSegmentSummaries).Return(true).Build().UnPatch()
 	defer mockey.Mock((*meta.Meta).GetCollection).Return(&meta.CollectionInfo{
 		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "source_column"}}},
 	}).Build().UnPatch()
-	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return(
+	defer mockLoadIndexSnapshot(
 		[]*model.Index{{CollectionID: 1, IndexID: 5, FieldID: 100}}, nil,
-	).Build().UnPatch()
+	).UnPatch()
 	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		return segments[id]
 	}).Build().UnPatch()

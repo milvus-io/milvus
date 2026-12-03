@@ -49,23 +49,28 @@ func (gc *GarbageCollector) removeIndexRecordLocked(ctx context.Context, record 
 	return gc.Option.IndexMeta.RemoveSegmentIndex(ctx, record.BuildID)
 }
 
-// Keep V0 aliases for every artifact-bearing summary, including dropped
-// segments and builds whose current physical layout is segment-rooted.
-func (gc *GarbageCollector) excludeV0SummaryOwners(ctx context.Context, builds map[int64]struct{}) {
+// v0SummaryVersions records the published version of each candidate with
+// artifacts. Forward migration preserves IndexVersion and the V0 alias uses
+// the same version as the segment-rooted manifest entry.
+func (gc *GarbageCollector) v0SummaryVersions(ctx context.Context, builds map[int64]struct{}) map[int64]int64 {
 	if len(builds) == 0 || ctx.Err() != nil || gc.Meta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
-		return
+		return nil
 	}
+	versions := make(map[int64]int64)
 	gc.Meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		for _, summary := range segment.GetIndexSummaries() {
-			if summary.GetHasArtifact() {
-				delete(builds, summary.GetBuildId())
+			id := summary.GetBuildId()
+			if _, candidate := builds[id]; candidate && summary.GetHasArtifact() {
+				versions[id] = summary.GetIndexVersion()
+				delete(builds, id)
 			}
 		}
 		return len(builds) != 0
 	})
+	return versions
 }
 
 // Each orphan traversal keeps only the most recently read manifest revision.

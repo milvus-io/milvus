@@ -18,21 +18,35 @@ package copysegment
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestRestorePublicationRetriesWithoutNewState(t *testing.T) {
@@ -217,6 +231,145 @@ func TestSnapshotRestoreLatencyMetrics_InvalidStartTime(t *testing.T) {
 			elapsed := after.GetHistogram().GetSampleSum() - before.GetHistogram().GetSampleSum()
 			require.GreaterOrEqual(t, elapsed, float64(0))
 			require.LessOrEqual(t, elapsed, float64(time.Since(started).Milliseconds()))
+		})
+	}
+}
+
+type restoreLocalIndexCopier struct {
+	*storage.LocalChunkManager
+	removeBeforeCopy string
+}
+
+func (copier restoreLocalIndexCopier) CopyCrossBucket(ctx context.Context, _, source, _, target string) error {
+	if source == copier.removeBeforeCopy {
+		if err := copier.Remove(ctx, source); err != nil {
+			return err
+		}
+	}
+	return copier.Copy(ctx, source, target)
+}
+
+func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
+	for _, writeToManifest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manifest=%t", writeToManifest), func(t *testing.T) {
+			const targetCollection, targetSegment, fieldID, targetIndexID = 100, 2001, 101, 301
+			ctx := t.Context()
+			meta.WithSegmentIndexManifestWrites(t, writeToManifest)
+			index.SetMigrationTestParam(t, &paramtable.Get().DataCoordCfg.SegmentChangeEnabled, "false")
+			meta.DrainBuildIndexChForTest()
+			t.Cleanup(func() { meta.DrainBuildIndexChForTest(); meta.DrainStatsBuildChForTest() })
+
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: cm.RootPath()}
+			defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
+			base := filepath.Join(cm.RootPath(), "insert_log", "1", "2", "1")
+			dataFile := filepath.Join(base, "_data", "columns.parquet")
+			require.NoError(t, cm.Write(ctx, dataFile, []byte("segment data")))
+			manifest, err := packed.CreateManifestForSegment(base, []string{"101"}, "parquet",
+				[]packed.Fragment{{FilePath: dataFile, EndRow: 2}}, cfg)
+			require.NoError(t, err)
+
+			schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+				FieldID: 100, Fields: []*schemapb.FieldSchema{{
+					FieldID: fieldID, Name: "items[value]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32,
+				}},
+			}}}
+			legacy := &indexpb.IndexFilePathInfo{
+				FieldID: fieldID, IndexID: 11, BuildID: 51, IndexName: "nested", IndexType: "INVERTED", IndexVersion: 1,
+				IndexFilePaths: []string{filepath.Join(cm.RootPath(), "index_files", "51", "1", "2", "1", "legacy.idx")},
+				IndexParams:    []*commonpb.KeyValuePair{{Key: common.LegacyRowDomainKey, Value: "true"}},
+			}
+			snapshot := &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1},
+				Collection:   &datapb.CollectionDescription{Schema: schema},
+				Indexes:      []*indexpb.IndexInfo{{FieldID: fieldID, IndexID: 11, IndexName: "nested"}},
+				Segments: []*datapb.SegmentDescription{{
+					SegmentId: 1, PartitionId: 2, NumOfRows: 2, StorageVersion: storage.StorageV3, ManifestPath: manifest,
+					ManifestHasIndex: proto.Bool(false), IndexFiles: []*indexpb.IndexFilePathInfo{legacy},
+				}},
+			}
+			defer mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).Return(snapshot, nil).Build().UnPatch()
+			task := CreateTestCopyTask(targetCollection, targetSegment).(*Task)
+			UpdateCopyTaskIndexWriteToManifest(writeToManifest)(task)
+			copies, m := NewCopySegmentTaskTestMeta(t, task)
+			m.ChunkManager = cm
+			m.AddCollection(&meta.CollectionInfo{ID: targetCollection, Schema: schema})
+			im, err := index.NewIndexMeta(ctx, m.Catalog, []int64{targetCollection})
+			require.NoError(t, err)
+			require.NoError(t, im.UseSegmentSummaries(m.MetaStore))
+			m.IndexCatalog = im
+			require.NoError(t, im.CreateIndex(ctx, &model.Index{
+				CollectionID: targetCollection, FieldID: fieldID, IndexID: targetIndexID, IndexName: "nested",
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
+			}))
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: targetSegment, CollectionID: targetCollection, PartitionID: 10, InsertChannel: "ch",
+				State: commonpb.SegmentState_Importing, IsImporting: true, StorageVersion: storage.StorageV3, NumOfRows: 2,
+			})))
+
+			task.Meta, task.indexMeta, task.SnapshotMeta = m, im, &restoreSnapshotSource{}
+			alloc := meta.NewMockAllocator(t)
+			alloc.EXPECT().AllocID(mock.Anything).Return(int64(52), nil).Maybe()
+			task.Alloc = alloc
+			job := NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+			job.CreatesCollection = true
+			job.SourceCollectionId = 1
+			job.IdMappings = task.GetIdMappings()
+			job.SnapshotCache = &CopySegmentSnapshotCache{}
+			require.NoError(t, copies.AddJob(ctx, job))
+
+			request, err := AssembleCopySegmentRequest(task, job)
+			require.NoError(t, err)
+			require.Empty(t, request.GetSources()[0].GetIndexFiles())
+			require.Empty(t, request.GetTargets()[0].GetNewBuildIds())
+			require.Len(t, snapshot.Segments[0].GetIndexFiles(), 1, "the shared snapshot retains source ownership")
+			target := request.GetTargets()[0]
+			target.TargetIndexes = request.GetTargetIndexes()
+			if writeToManifest {
+				require.Len(t, target.GetTargetIndexes(), 1)
+				require.EqualValues(t, targetIndexID, target.GetTargetIndexes()[0].GetIndexId())
+			}
+			copyFiles := func(removeBeforeCopy string) (*datapb.CopySegmentResult, []string, error) {
+				copier := restoreLocalIndexCopier{LocalChunkManager: cm, removeBeforeCopy: removeBeforeCopy}
+				return importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, copier, "", "",
+					request.GetSources()[0], target, nil)
+			}
+			_, _, err = copyFiles(dataFile)
+			require.ErrorContains(t, err, dataFile, "a data file lost after listing must fail the copy")
+			require.True(t, m.GetSegment(ctx, targetSegment).GetIsImporting())
+			meta.AssertNoBuildIndexEvent(t)
+
+			require.NoError(t, cm.Write(ctx, dataFile, []byte("segment data")))
+			result, files, err := copyFiles("")
+			require.NoError(t, err, "the legacy index file is deliberately absent")
+			require.Contains(t, files, filepath.Join(cm.RootPath(), "insert_log", "100", "10", "2001", "_data", "columns.parquet"))
+			require.Empty(t, result.GetIndexInfos())
+			require.Empty(t, result.GetManifestIndexBuildIds())
+			resp := &datapb.QueryCopySegmentResponse{
+				TaskID:         task.GetTaskId(),
+				State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+				SegmentResults: []*datapb.CopySegmentResult{result},
+			}
+			require.NoError(t, SyncCopySegmentTask(ctx, task, resp, copies, m, im))
+			meta.AssertBuildIndexEvents(t, targetSegment)
+			require.True(t, m.GetSegment(ctx, targetSegment).GetIsImporting(), "Copy observes the restore publication fence")
+
+			reloaded, err := index.NewIndexMeta(ctx, m.Catalog, []int64{targetCollection})
+			require.NoError(t, err)
+			require.NoError(t, reloaded.UseSegmentSummaries(m.MetaStore))
+			require.True(t, reloaded.IsIndexExist(targetCollection, targetIndexID))
+			require.True(t, reloaded.GetUnIndexedSegmentIDsForIndexTask(targetCollection, []int64{targetSegment}).Contain(targetSegment))
+			require.Empty(t, m.GetSegment(ctx, targetSegment).GetIndexSummaries())
+			require.False(t, m.GetSegment(ctx, targetSegment).GetManifestHasIndex())
+			copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, reloaded, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, SyncCopySegmentTask(ctx, copies.GetTask(ctx, task.GetTaskId()), resp, copies, m, reloaded))
+			meta.AssertNoBuildIndexEvent(t)
+			defer mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(nil).Build().UnPatch()
+			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: m, CollectionRestorer: &restoreCollectionTarget{}}
+			checker.finishJob(job, 2)
+			require.False(t, m.GetSegment(ctx, targetSegment).GetIsImporting())
+			require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copies.GetJob(ctx, job.GetJobId()).GetState())
 		})
 	}
 }

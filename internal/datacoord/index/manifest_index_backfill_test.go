@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -595,4 +596,66 @@ func TestManifestIndexBackfillScanDoesNotDuplicateArtifactMetadata(t *testing.T)
 	require.Equal(t, 4, pending)
 	require.Len(t, work, 1)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "batch selection must not copy the backlog's file-key slices")
+}
+
+func TestBulkImportCommitWakesIdleManifestIndexBackfill(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged=%t", staged), func(t *testing.T) {
+			ctx := t.Context()
+			meta.WithSegmentIndexManifestWrites(t, true)
+			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
+			SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillInterval, "1")
+			meta.NewFakeManifestStore(t)
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
+			im := mt.IndexCatalog.(*IndexMeta)
+			SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)
+			require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(meta.RestartSegID, true)))
+
+			inspector := NewMigrationBackfillInspector(ctx, mt)
+			loopCtx, cancel := context.WithCancel(ctx)
+			scans := make(chan bool, 1)
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				inspector.RunLoopForTest(loopCtx, func(active bool) {
+					select {
+					case scans <- active:
+					case <-loopCtx.Done():
+					}
+				})
+			}()
+			defer func() {
+				cancel()
+				<-stopped
+			}()
+			select {
+			case active := <-scans:
+				require.False(t, active, "the finished legacy row is still importing")
+			case <-time.After(5 * time.Second):
+				t.Fatal("backfill did not scan the importing segment")
+			}
+			require.True(t, im.HasBuildInfo(meta.RestartBuildID))
+
+			if staged {
+				group, admitted, err := mt.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+					GroupID: 10, SourceJobID: 10, Source: model.SegmentChangeSourceImportJob,
+					CollectionID: meta.RestartCollID, PartitionID: RestartPartID, NewSegmentIDs: []int64{meta.RestartSegID},
+				}, true, meta.UpdateCommitTimestamp(meta.RestartSegID, 10))
+				require.NoError(t, err)
+				require.True(t, admitted)
+				require.Equal(t, model.SegmentChangeStateStaged, group.State)
+			} else {
+				require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+					meta.UpdateCommitTimestamp(meta.RestartSegID, 10), meta.UpdateIsImporting(meta.RestartSegID, false)))
+			}
+			require.False(t, mt.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
+			require.Eventually(t, func() bool { return !im.HasBuildInfo(meta.RestartBuildID) },
+				5*time.Second, 20*time.Millisecond, "the segment commit must wake the idle inspector")
+			require.Len(t, mt.GetSegment(ctx, meta.RestartSegID).GetIndexSummaries(), 1)
+			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+		})
+	}
 }

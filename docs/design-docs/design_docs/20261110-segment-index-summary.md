@@ -46,7 +46,8 @@ groups them by segment. Each artifact is copied server-side into the segment's
 corresponding records commit atomically. Artifact-free completions need only a
 catalog transaction. Batches respect the existing copy and catalog limits. An
 uncommitted batch retains its catalog records for retry. Restart scans the
-remaining records.
+remaining records. Direct and staged import commits wake the inspector when
+their segment metadata has durably cleared import protection.
 
 Existing local artifact files that need relocation remain catalog-backed.
 Legacy row-domain StructArray indexes remain catalog-backed until rebuilt by compaction.
@@ -86,8 +87,10 @@ They filter entries by those definitions and validate identity and paths. They
 also read live finished task rows, such as a build that completes after its
 segment is dropped. A finished catalog build wins when its BuildID is at least
 the manifest BuildID, preserving the source files during a migration handoff.
-Batch reads share the manifest I/O budget and preserve empty results for
-missing segments. Manifest read and validation failures propagate.
+DataCoord captures the segment revision and current catalog rows together
+under the segment writer lock. It releases metadata locks before opening the
+manifest. Batch reads share the manifest I/O budget and preserve empty results
+for missing segments. Manifest read and validation failures propagate.
 
 Resource preflight requests an index projection alongside `GetSegmentInfo`.
 The projection combines the returned segment's summaries with
@@ -174,7 +177,8 @@ deletion to its own build directory. In-flight Copy tasks reserve the build
 prefix before dispatch. After enumerating candidates, GC scans Copy claims once,
 checks the installed rows, then scans published summaries once. This order
 covers a Copy claim handed off to a row or summary, and a row retired into a
-summary. For a recovered v3.0.7 task without reserved prefixes, GC checks the
+summary. The summary protects its published index version and GC can reclaim
+listed artifacts from older attempts under the same build ID. For a recovered v3.0.7 task without reserved prefixes, GC checks the
 partition and segment IDs in a complete listing of each directory. A matching
 or unrecognized key defers the build. For an unrelated directory, deletion
 uses only the listed keys and checks current snapshot protection.
@@ -200,7 +204,9 @@ without copying its index artifacts, causing the target to rebuild them.
 Copy/restore validates the worker result against the placement recorded at dispatch.
 Targets publish their manifest and summaries or retain catalog records before
 becoming visible. Legacy snapshots can supply explicit index files in either
-catalog-backed layout. Workers that do not report a separate copied-index memory
+catalog-backed layout. Restore omits artifacts marked as legacy row-domain
+and keeps their index definitions, so the target can build current indexes
+over the restored data. Workers that do not report a separate copied-index memory
 estimate retain the serialized-size fallback.
 L0 delete segments keep their existing format. When a snapshot captures no
 index definitions, physical manifest entries left by dropped indexes are

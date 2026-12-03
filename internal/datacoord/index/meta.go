@@ -1193,8 +1193,10 @@ func (m *IndexMeta) GetSegmentsIndexTasks(collectionID UniqueID, segIDs []Unique
 // GetQueryViewIndexSnapshot returns collection index definitions and segment
 // index records from the same field-index metadata snapshot. Callers must use
 // the returned collection definitions to build FieldIndexInfo instead of
-// looking the definitions up again after this method returns.
-func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs []UniqueID) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+// looking the definitions up again after this method returns. If supplied,
+// captureSegment reads the segment under its writer lock and invokes the task
+// read under that same lock. Neither read may open a manifest.
+func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs []UniqueID, captureSegment func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
@@ -1207,7 +1209,14 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 	}
 	segmentIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
-		segmentIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID, classify)
+		readTasks := func() {
+			segmentIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID, classify)
+		}
+		if captureSegment != nil {
+			captureSegment(segmentID, readTasks)
+		} else {
+			readTasks()
+		}
 	}
 	return indexes, segmentIndexes
 }

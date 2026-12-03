@@ -151,7 +151,9 @@ clears index readiness before removing files and keeps the manifest and task
 rows for retry.
 
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
-It then checks installed rows and scans published summaries once. A recovered
+It then checks installed rows and scans published summaries once. A live
+summary retains the published V0 version and leaves older attempts eligible
+for exact-key cleanup. A recovered
 v3.0.7 Copy task has only its destination partition and segment IDs. While
 that task can still publish, GC keeps directories containing matching or
 unrecognized objects. GC classifies each remaining directory and rechecks

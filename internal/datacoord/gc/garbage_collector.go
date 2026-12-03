@@ -2316,10 +2316,9 @@ func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix 
 	return legacyTargets, known && ctx.Err() == nil
 }
 
-// Use a complete listing to establish which objects are unrelated to legacy
-// work. The caller submits only these keys for deletion, since a worker can
-// add objects under the build prefix after this walk.
-func (gc *GarbageCollector) unrelatedV0CopyFiles(ctx context.Context, buildPrefix string, targets map[v0CopyTarget]struct{}) ([]string, error) {
+// Use a complete listing to identify abandoned versions while honoring legacy
+// Copy claims. Workers can add objects later, so only return classified keys.
+func (gc *GarbageCollector) reclaimableV0Files(ctx context.Context, buildPrefix string, targets map[v0CopyTarget]struct{}, publishedVersion *int64) ([]string, error) {
 	var files []string
 	protected := false
 	err := gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(object *storage.ChunkObjectInfo) bool {
@@ -2338,11 +2337,15 @@ func (gc *GarbageCollector) unrelatedV0CopyFiles(ctx context.Context, buildPrefi
 		partitionID, partitionErr := strconv.ParseInt(parts[1], 10, 64)
 		segmentID, segmentErr := strconv.ParseInt(parts[2], 10, 64)
 		_, owned := targets[v0CopyTarget{partitionID, segmentID}]
-		if owned || versionErr != nil || partitionErr != nil || segmentErr != nil || version < 0 || partitionID <= 0 || segmentID <= 0 {
+		if owned || versionErr != nil || partitionErr != nil || segmentErr != nil || version < 0 || partitionID <= 0 || segmentID <= 0 ||
+			strconv.FormatInt(version, 10) != parts[0] || strconv.FormatInt(partitionID, 10) != parts[1] ||
+			strconv.FormatInt(segmentID, 10) != parts[2] {
 			protected = true
 			return true
 		}
-		files = append(files, object.FilePath)
+		if publishedVersion == nil || version < *publishedVersion {
+			files = append(files, object.FilePath)
+		}
 		return true
 	})
 	if protected || err != nil {
@@ -2485,23 +2488,27 @@ func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix str
 		}
 		builds[buildID] = struct{}{}
 	}
-	gc.excludeV0SummaryOwners(ctx, builds)
+	publishedVersions := gc.v0SummaryVersions(ctx, builds)
 	for prefix, buildID := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, unowned := builds[buildID]; !unowned {
-			continue
+		version, published := publishedVersions[buildID]
+		var keepVersion *int64
+		if published {
+			if version <= 0 {
+				continue
+			}
+			keepVersion = &version
 		}
-		// Active legacy Copy tasks can still write to an existing directory.
-		// Classify and reclaim one listing at a time, keeping only exact keys
-		// unrelated to its frozen targets.
+		// A summary protects its published version. Legacy Copy can still
+		// add objects to this directory, so submit only the classified keys.
 		var files []string
-		if len(targets) != 0 {
+		if len(targets) != 0 || published {
 			var err error
-			files, err = gc.unrelatedV0CopyFiles(ctx, prefix, targets)
+			files, err = gc.reclaimableV0Files(ctx, prefix, targets, keepVersion)
 			if err != nil {
-				mlog.Warn(ctx, "failed to list V0 index files for legacy copy ownership", mlog.String("prefix", prefix), mlog.Err(err))
+				mlog.Warn(ctx, "failed to list reclaimable V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
 			}
 			if len(files) == 0 {
 				continue

@@ -1323,7 +1323,7 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 	}
 
 	segmentIDs := lo.Uniq(req.GetSegmentIDs())
-	indexes, segmentsIndexes := s.indexMeta.GetQueryViewIndexSnapshot(req.GetCollectionID(), segmentIDs)
+	indexes, segmentsIndexes, segments := s.captureLoadIndexSnapshot(ctx, req.GetCollectionID(), segmentIDs)
 	definitions := lo.SliceToMap(packQueryViewCollectionIndexInfos(indexes), func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
 		return index.GetIndexID(), index
 	})
@@ -1336,7 +1336,7 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 			if err := readCtx.Err(); err != nil {
 				return err
 			}
-			segment := s.meta.GetSegment(readCtx, segID)
+			segment := segments[segID]
 			if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
 				return nil
 			}

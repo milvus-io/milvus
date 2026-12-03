@@ -119,20 +119,28 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			require.NoError(t, err)
 			countedCopies := &countedV0CopyTasks{CopySegmentMeta: copies}
 
-			var directories, orphans, retained []string
-			write := func(buildID int64) string {
+			var directories, orphans, retiredAttempts, retained []string
+			write := func(buildID, partitionID, segmentID int64, attempt int) string {
 				dir := path.Join(root, "index_files", fmt.Sprint(buildID))
-				file := path.Join(dir, "1/10/2001/artifact")
+				file := path.Join(dir, fmt.Sprintf("%d/%d/%d/artifact", attempt, partitionID, segmentID))
 				require.NoError(t, cm.Write(ctx, file, []byte("index bytes")))
 				directories = append(directories, dir+"/")
 				return file
 			}
 			for id := range orphanCount {
-				orphans = append(orphans, write(int64(orphanBase+id)))
+				orphans = append(orphans, write(int64(orphanBase+id), 10, 2001, 1))
 			}
 			for id := range migrations {
 				index.SeedLegacyBackfillRecord(t, mt, int64(segmentBase+id), int64(buildBase+id))
-				retained = append(retained, write(int64(buildBase+id)))
+				buildID := int64(buildBase + id)
+				record, ok := dm.IndexMeta.GetIndexJob(buildID)
+				require.True(t, ok)
+				record.IndexVersion = 2
+				require.NoError(t, dm.IndexMeta.AlterSegmentIndexesForTest([]*model.SegmentIndex{record}))
+				retained = append(retained, write(buildID, record.PartitionID, record.SegmentID, 2))
+				retired := fmt.Sprintf("%s/index_files/%d/1/%d/%d/abandoned", root, buildID, record.PartitionID, record.SegmentID)
+				require.NoError(t, cm.Write(ctx, retired, []byte("partial index bytes")))
+				retiredAttempts = append(retiredAttempts, retired)
 			}
 			for id := migrations; id < 256; id++ {
 				index.SeedLegacyBackfillRecord(t, mt, int64(segmentBase+id), int64(buildBase+id))
@@ -166,7 +174,7 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			require.Equal(t, retainedTaskCount, countedCopies.visits)
 			require.Equal(t, 1, store.sweeps)
 			require.Equal(t, 256, store.visits)
-			for _, file := range orphans {
+			for _, file := range append(orphans, retiredAttempts...) {
 				require.NoFileExists(t, file)
 			}
 			for _, file := range retained {

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1028,6 +1029,14 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 				source.IndexFiles = append(source.IndexFiles, info)
 			}
 		}
+		// The target index definition remains live. Its inspector can build a
+		// native element-domain index from the restored data. The copy result
+		// cannot represent the legacy row-domain marker.
+		source.IndexFiles = lo.Filter(source.GetIndexFiles(), func(index *indexpb.IndexFilePathInfo, _ int) bool {
+			return !slices.ContainsFunc(index.GetIndexParams(), func(param *commonpb.KeyValuePair) bool {
+				return param.GetKey() == common.LegacyRowDomainKey && param.GetValue() == "true"
+			})
+		})
 		sources = append(sources, source)
 
 		// Collect all unique source build IDs from index files and allocate new ones
