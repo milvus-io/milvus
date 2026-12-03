@@ -85,7 +85,7 @@ func TestBootstrapRetriesTransformReads(t *testing.T) {
 	store := walsummary.NewStore(cm, "p1", 1)
 	entry := messageutil.BuildTransformLogEntry(newPartitionDeleteMessage(t, 10, true), messageutil.TransformEntryOption{})
 	footer, size, err := store.WriteChunk(ctx, 0, map[string]*walsummary.ChunkSections{
-		"v1": {Transform: []*streamingpb.VChannelSummaryTransformRecord{{TimeTick: entry.GetTimeTick(), Delete: entry.GetDelete()}}},
+		"v1": {Transform: []*streamingpb.TransformLogEntry{entry}},
 	}, walsummary.TimeTickRange{Start: 1, End: 100})
 	require.NoError(t, err)
 	require.NoError(t, store.WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{

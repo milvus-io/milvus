@@ -422,8 +422,7 @@ func (s *dispatchSubscription) catchupPage() (bool, error) {
 
 // Called only by ordered PChannel observation while Manager.mu is held. This
 // path does not wait for storage, callbacks, gRPC, or a slow subscription.
-func (m *Manager) dispatchTransformLocked(vchannel string, entry *streamingpb.TransformLogEntry, tick uint64) {
-	size := 32 + proto.Size(entry)
+func (m *Manager) dispatchTransformLocked(vchannel string, entry *streamingpb.TransformLogEntry, tick uint64, entryBytes int) {
 	for sub := range m.transformSubscribers[vchannel] {
 		stream := sub.stream
 		stream.mu.Lock()
@@ -440,7 +439,7 @@ func (m *Manager) dispatchTransformLocked(vchannel string, entry *streamingpb.Tr
 		if entry != nil && tick > sub.opt.StartAfterTimeTick {
 			delivery.event.Entry = entry
 			delivery.event.SyncUp = nil
-			delivery.size = size
+			delivery.size += entryBytes
 		}
 		if sub.live {
 			// A whole ordered Delete already proves coverage through its tick.
@@ -477,11 +476,11 @@ func (m *Manager) dispatchTransformLocked(vchannel string, entry *streamingpb.Tr
 	}
 }
 
-func (m *Manager) dispatchTransformMessageLocked(msg message.ImmutableMessage, entry *streamingpb.TransformLogEntry) {
+func (m *Manager) dispatchTransformMessageLocked(msg message.ImmutableMessage, entry *streamingpb.TransformLogEntry, entryBytes int) {
 	if msg.IsPChannelLevel() || msg.VChannel() == "" {
 		if messageutil.IsPChannelTransformBarrier(msg.MessageType()) || msg.MessageType() == message.MessageTypeRecoveryBarrier {
 			for vchannel := range m.transformSubscribers {
-				m.dispatchTransformLocked(vchannel, nil, msg.TimeTick())
+				m.dispatchTransformLocked(vchannel, nil, msg.TimeTick(), 0)
 			}
 		}
 		return
@@ -492,9 +491,9 @@ func (m *Manager) dispatchTransformMessageLocked(msg message.ImmutableMessage, e
 		}
 		// Classify the assembled transaction, but use the original outer timestamp.
 		if messageutil.AdvancesQueryTransformMVCC(message.AsImmutableTxnMessage(msg).Commit()) {
-			m.dispatchTransformLocked(msg.VChannel(), entry, msg.TimeTick())
+			m.dispatchTransformLocked(msg.VChannel(), entry, msg.TimeTick(), entryBytes)
 		}
 	} else if messageutil.AdvancesQueryTransformMVCC(msg) {
-		m.dispatchTransformLocked(msg.VChannel(), entry, msg.TimeTick())
+		m.dispatchTransformLocked(msg.VChannel(), entry, msg.TimeTick(), entryBytes)
 	}
 }

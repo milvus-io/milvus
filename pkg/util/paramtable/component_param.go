@@ -10234,9 +10234,10 @@ type streamingConfig struct {
 	FlushGrowingSegmentBytesLwmThreshold ParamItem `refreshable:"true"`
 
 	// Flush control
-	FlushL0MaxLifetime ParamItem `refreshable:"true"`
-	FlushL0MaxRowNum   ParamItem `refreshable:"true"`
-	FlushL0MaxSize     ParamItem `refreshable:"true"`
+	FlushL0MaxLifetime  ParamItem `refreshable:"true"`
+	FlushL0MaxRowNum    ParamItem `refreshable:"true"`
+	FlushL0MaxSize      ParamItem `refreshable:"true"`
+	FlushL0MaxTaskBytes ParamItem `refreshable:"true"`
 
 	// summary store retention
 	SummaryMaxRetentionBytes        ParamItem `refreshable:"false"`
@@ -10787,6 +10788,15 @@ If the binary size of l0 segment is greater than this size, it will be flushed.`
 		Export:       true,
 	}
 	p.FlushL0MaxSize.Init(base.mgr)
+
+	p.FlushL0MaxTaskBytes = ParamItem{
+		Key:          "streaming.flush.l0.maxTaskBytes",
+		Version:      "3.1.0",
+		DefaultValue: "64m",
+		Export:       true,
+		Doc:          "Soft byte limit for one WAL L0 materialization task. The first message or transaction is always kept whole. Nonpositive values use 64 MiB.",
+	}
+	p.FlushL0MaxTaskBytes.Init(base.mgr)
 
 	p.SummaryMaxRetentionBytes = ParamItem{
 		Key:          "streaming.summary.maxRetentionBytes",
