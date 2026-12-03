@@ -594,15 +594,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
             state->slice_crcs[slice_index] = RangeCrc{
                 Crc32cValue(target.data(), target.size()), target.size()};
             if (file != nullptr) {
-                co_await RunLocalFileIOAsync(
-                    [&] {
-                        ThrowIfCancelled(cancellation_token,
-                                         "AsyncIndexEntryReader::WriteSlice");
-                        file->staging->WriteAt(file->offset + slice.offset,
-                                               buffer.data(),
-                                               buffer.size());
-                    },
-                    priority);
+                co_await file->staging->WriteAtAsync(
+                    file->offset + slice.offset,
+                    buffer.data(),
+                    buffer.size(),
+                    cancellation_token);
             }
 
             auto remaining =

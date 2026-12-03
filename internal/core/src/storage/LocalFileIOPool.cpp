@@ -16,6 +16,7 @@
 
 #include "storage/LocalFileIOPool.h"
 #include "storage/AsyncLoadExecutor.h"
+#include "folly/coro/Baton.h"
 #include "folly/coro/WithCancellation.h"
 
 #include <algorithm>
@@ -27,6 +28,18 @@
 #include "log/Log.h"
 
 namespace milvus::storage {
+
+struct LocalFileIOPool::PendingWritePermit {
+    enum class State { Pending, Granted, Cancelled };
+
+    // State and queue membership change under permit_mutex_. Only the winner
+    // of grant/cancellation posts ready, and terminal state is immutable.
+    State state{State::Pending};
+    bool queued{false};
+    PendingPermits::iterator position;
+    WritePermit permit;
+    folly::coro::Baton ready;
+};
 
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
@@ -85,9 +98,8 @@ LocalFileIOPool::WritePermit::~WritePermit() {
 
 void
 LocalFileIOPool::WritePermit::Release() noexcept {
-    if (owner_ != nullptr) {
-        owner_->ReleaseWritePermit();
-        owner_ = nullptr;
+    if (auto* owner = std::exchange(owner_, nullptr)) {
+        owner->ReleaseWritePermit();
     }
 }
 
@@ -100,7 +112,7 @@ LocalFileIOPool::GetInstance() {
 void
 LocalFileIOPool::Configure(const int worker_count) {
     const int effective_worker_count = ClampWorkerCount(worker_count);
-    std::lock_guard configure_lock(configure_mutex_);
+    std::unique_lock configure_lock(configure_mutex_);
 
     std::shared_ptr<Executor> executor_to_resize;
     std::shared_ptr<Executor> retired_executor;
@@ -142,13 +154,19 @@ LocalFileIOPool::Configure(const int worker_count) {
         retired_executor->join();
     }
 
+    PendingPermits ready;
     {
         std::lock_guard permit_lock(permit_mutex_);
         write_concurrency_limit_.store(
             static_cast<size_t>(effective_worker_count),
             std::memory_order_release);
+        GrantWritePermitsLocked(ready);
     }
+    configure_lock.unlock();
     permit_cv_.notify_all();
+    for (const auto& pending : ready) {
+        pending->ready.post();
+    }
 
     LOG_INFO("Set local file I/O worker count to {}", effective_worker_count);
 }
@@ -183,12 +201,99 @@ LocalFileIOPool::AcquireWritePermit() {
 }
 
 void
+LocalFileIOPool::GrantWritePermitsLocked(PendingPermits& ready) noexcept {
+    const auto limit = write_concurrency_limit_.load(std::memory_order_acquire);
+    while (!pending_write_permits_.empty() &&
+           (limit == 0 || active_write_permits_ < limit)) {
+        auto& pending = *pending_write_permits_.front();
+        if (limit != 0) {
+            ++active_write_permits_;
+            pending.permit = WritePermit(this);
+        }
+        pending.state = PendingWritePermit::State::Granted;
+        pending.queued = false;
+        ready.splice(ready.end(),
+                     pending_write_permits_,
+                     pending_write_permits_.begin());
+    }
+}
+
+folly::coro::Task<LocalFileIOPool::WritePermit>
+LocalFileIOPool::AcquireWritePermitAsync(
+    folly::CancellationToken cancellation_token) {
+    const auto token = folly::cancellation_token_merge(
+        cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    if (token.isCancellationRequested()) {
+        throw folly::OperationCancelled{};
+    }
+    if (write_concurrency_limit_.load(std::memory_order_acquire) == 0) {
+        co_return WritePermit{};
+    }
+    {
+        std::lock_guard lock(permit_mutex_);
+        const auto limit =
+            write_concurrency_limit_.load(std::memory_order_acquire);
+        if (limit == 0) {
+            co_return WritePermit{};
+        }
+        if (active_write_permits_ < limit && pending_write_permits_.empty()) {
+            ++active_write_permits_;
+            co_return WritePermit(this);
+        }
+    }
+
+    auto pending = std::make_shared<PendingWritePermit>();
+    PendingPermits prepared{pending};
+    folly::CancellationCallback cancellation(token, [this, pending] {
+        {
+            std::lock_guard lock(permit_mutex_);
+            if (pending->state != PendingWritePermit::State::Pending) {
+                return;
+            }
+            pending->state = PendingWritePermit::State::Cancelled;
+            if (pending->queued) {
+                pending_write_permits_.erase(pending->position);
+                pending->queued = false;
+            }
+        }
+        pending->ready.post();
+    });
+    PendingPermits ready;
+    {
+        std::lock_guard lock(permit_mutex_);
+        if (pending->state == PendingWritePermit::State::Pending) {
+            pending->position = prepared.begin();
+            pending->queued = true;
+            pending_write_permits_.splice(pending_write_permits_.end(),
+                                          prepared);
+            // Recheck after callback registration: a release or Configure may
+            // have made capacity available before this request was queued.
+            GrantWritePermitsLocked(ready);
+        }
+    }
+    for (const auto& granted : ready) {
+        granted->ready.post();
+    }
+    co_await pending->ready;
+    if (pending->state == PendingWritePermit::State::Cancelled) {
+        throw folly::OperationCancelled{};
+    }
+    co_return std::move(pending->permit);
+}
+
+void
 LocalFileIOPool::ReleaseWritePermit() noexcept {
+    PendingPermits ready;
     {
         std::lock_guard lock(permit_mutex_);
         --active_write_permits_;
+        GrantWritePermitsLocked(ready);
     }
     permit_cv_.notify_one();
+    for (const auto& pending : ready) {
+        pending->ready.post();
+    }
 }
 
 LocalFileIOPool::~LocalFileIOPool() {

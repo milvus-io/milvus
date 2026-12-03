@@ -24,6 +24,7 @@
 #include "common/Array.h"
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
+#include "common/ChunkWritePlan.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/Types.h"
@@ -238,9 +239,14 @@ DefaultValueChunkTranslator::estimated_loading_usage(
             cell_bytes += value_size * rows;
         }
     }
+    // Only struct cells serialize during loading; other buffers are pre-built.
+    const int64_t write_buffers =
+        use_mmap_ && !mmap_dir_path_.empty() && struct_offsets_ && !cids.empty()
+            ? ChunkWritePlan::kMaxBufferBytes
+            : 0;
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
                       : cachinglayer::ResourceUsage{cell_bytes, 0},
-            {},
+            {write_buffers, 0},
             {}};
 }
 

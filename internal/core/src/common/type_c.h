@@ -120,6 +120,8 @@ typedef struct CDiskWriteConfig {
     uint64_t buffer_size_kb;
     int nr_threads;
     CDiskWriteRateLimiterConfig rate_limiter_config;
+    // Null retains the pool default for existing C++ aggregate initializers.
+    const char* backend;
 } CDiskWriteConfig;
 
 typedef struct CArrowReaderConfig {

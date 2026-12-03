@@ -56,6 +56,15 @@ IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
     writer_->WriteAt(offset, data, bytes);
 }
 
+folly::coro::Task<void>
+IndexFileTarget::WriteAtAsync(size_t offset,
+                              const void* data,
+                              size_t bytes,
+                              folly::CancellationToken token) {
+    AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
+    co_await writer_->WriteAtAsync(offset, data, bytes, std::move(token));
+}
+
 void
 IndexFileTarget::Finish() {
     if (finished_) {
