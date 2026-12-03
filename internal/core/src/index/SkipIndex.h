@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -57,6 +58,48 @@ struct IsAllowedType {
 // default constructed view is unbound and never skips.
 class FieldSkipMetricsView {
  public:
+    using Predicate = std::function<bool(const FieldSkipMetricsView&, int64_t)>;
+
+    // Expressions supply typed literals; only the column selects physical statistics.
+    template <typename T, typename Literal>
+    static Predicate
+    UnaryRange(OpType op, Literal value) {
+        return [op, value = std::move(value)](const FieldSkipMetricsView& view,
+                                              int64_t id) {
+            return view.CanSkipUnaryRange<T>(id, op, value);
+        };
+    }
+
+    template <typename T, typename Literal>
+    static Predicate
+    BinaryRange(Literal lower,
+                Literal upper,
+                bool lower_inclusive,
+                bool upper_inclusive) {
+        return [lower = std::move(lower),
+                upper = std::move(upper),
+                lower_inclusive,
+                upper_inclusive](const FieldSkipMetricsView& view, int64_t id) {
+            return view.CanSkipBinaryRange<T>(
+                id, lower, upper, lower_inclusive, upper_inclusive);
+        };
+    }
+
+    // The prepared IN values are owned by the expression throughout the read.
+    static Predicate
+    InQuery(const index::PreparedInQuery& query) {
+        return [&query](const FieldSkipMetricsView& view, int64_t id) {
+            return view.CanSkipInQuery(id, query);
+        };
+    }
+
+    std::function<bool(int64_t)>
+    Bind(Predicate skip) && {
+        return [view = std::move(*this), skip = std::move(skip)](int64_t id) {
+            return skip(view, id);
+        };
+    }
+
     FieldSkipMetricsView() = default;
     FieldSkipMetricsView(std::shared_ptr<FieldChunkMetricsProvider> owner,
                          const SkipMetricsList* list,

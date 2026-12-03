@@ -63,7 +63,7 @@
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 
 using namespace milvus::storage;
@@ -233,6 +233,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return std::make_shared<MockDecryptor>();
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 

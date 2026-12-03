@@ -43,7 +43,7 @@
 #include "common/Span.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "cachinglayer/Translator.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "mmap/ColumnOffsetLookup.h"
 
 namespace milvus {
@@ -147,10 +147,20 @@ std::pair<std::vector<milvus::cachinglayer::cid_t>,
 }
 
 // Shared Raw read implementation, not part of the backend-neutral Column API.
-class RawColumnBase : public ChunkedColumnInterface {
+class RawColumnBase : public ChunkStorage {
  public:
+    void
+    PrefetchFrom(OpContext* ctx,
+                 int64_t start,
+                 const detail::ColumnFilterPtr& filter) const override;
+
     ScanResult
     Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override;
+
+    void
+    ReadArrayLengths(OpContext* ctx,
+                     const ArrayLengthRows& rows,
+                     const ArrayLengthConsumer& consume) const override;
 
     TakeResultPtr
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override;
@@ -166,9 +176,6 @@ class RawColumnBase : public ChunkedColumnInterface {
     MakeTakeCellAccess(
         milvus::OpContext* op_ctx,
         const std::vector<int64_t>* batch_cell_ids = nullptr) const = 0;
-
-    virtual std::optional<DataType>
-    GetDefaultScanDataType() const = 0;
 
     virtual detail::OffsetLookupOptions
     GetOffsetLookupOptions() const = 0;
@@ -603,31 +610,6 @@ class ChunkedVariableColumn : public ChunkedColumnBase {
             std::move(ca),
             static_cast<StringChunk*>(chunk)->ViewsByOffsets(offsets));
     }
-
-    void
-    BulkRawBsonAt(milvus::OpContext* op_ctx,
-                  std::function<void(BsonView, uint32_t, uint32_t)> fn,
-                  const uint32_t* row_offsets,
-                  const uint32_t* value_offsets,
-                  int64_t count) const override {
-        if (count == 0) {
-            return;
-        }
-        AssertInfo(row_offsets != nullptr && value_offsets != nullptr,
-                   "row_offsets and value_offsets must be provided");
-
-        auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(row_offsets, count);
-        auto ca = SemiInlineGet(slot_->PinCells(op_ctx, cids));
-        for (int64_t i = 0; i < count; i++) {
-            auto chunk = ca->get_cell_of(cids[i]);
-            auto str_view = static_cast<StringChunk*>(chunk)->operator[](
-                offsets_in_chunk[i]);
-            fn(BsonView(reinterpret_cast<const uint8_t*>(str_view.data()),
-                        str_view.size()),
-               row_offsets[i],
-               value_offsets[i]);
-        }
-    }
 };
 
 class ChunkedArrayColumn : public ChunkedColumnBase {
@@ -638,22 +620,6 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
           is_nested_array_(field_meta.is_native_list_array()),
           has_nullable_element_(field_meta.has_nullable_array_element()),
           field_name_(field_meta.get_name().get()) {
-    }
-
-    void
-    BulkArrayValueAt(milvus::OpContext* op_ctx,
-                     std::function<void(ScalarFieldProto&&, size_t)> fn,
-                     const int64_t* offsets,
-                     int64_t count) const override {
-        AssertInfo(is_nested_array_,
-                   "BulkArrayValueAt requires a nested ARRAY field");
-        auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
-        auto ca = SemiInlineGet(slot_->PinCells(op_ctx, cids));
-        for (int64_t i = 0; i < count; ++i) {
-            auto* chunk =
-                static_cast<ColumnarArrayChunk*>(ca->get_cell_of(cids[i]));
-            fn(chunk->output_data(offsets_in_chunk[i]), i);
-        }
     }
 
     PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>
@@ -809,34 +775,34 @@ class ChunkedVectorArrayColumn : public ChunkedColumnBase {
     }
 };
 
-inline std::shared_ptr<ChunkedColumnInterface>
+inline std::shared_ptr<ChunkStorage>
 MakeChunkedColumnBase(
     DataType data_type,
     std::shared_ptr<cachinglayer::CacheSlot<milvus::Chunk>> slot,
     const FieldMeta& field_meta) {
-    if (ChunkedColumnInterface::IsChunkedVariableColumnDataType(data_type)) {
+    if (ChunkStorage::IsChunkedVariableColumnDataType(data_type)) {
         if (data_type == DataType::JSON) {
-            return std::static_pointer_cast<ChunkedColumnInterface>(
+            return std::static_pointer_cast<ChunkStorage>(
                 std::make_shared<ChunkedVariableColumn<milvus::Json>>(
                     std::move(slot), field_meta));
         }
-        return std::static_pointer_cast<ChunkedColumnInterface>(
+        return std::static_pointer_cast<ChunkStorage>(
             std::make_shared<ChunkedVariableColumn<std::string>>(
                 std::move(slot), field_meta));
     }
 
-    if (ChunkedColumnInterface::IsChunkedArrayColumnDataType(data_type)) {
-        return std::static_pointer_cast<ChunkedColumnInterface>(
+    if (ChunkStorage::IsChunkedArrayColumnDataType(data_type)) {
+        return std::static_pointer_cast<ChunkStorage>(
             std::make_shared<ChunkedArrayColumn>(std::move(slot), field_meta));
     }
 
-    if (ChunkedColumnInterface::IsChunkedVectorArrayColumnDataType(data_type)) {
-        return std::static_pointer_cast<ChunkedColumnInterface>(
+    if (ChunkStorage::IsChunkedVectorArrayColumnDataType(data_type)) {
+        return std::static_pointer_cast<ChunkStorage>(
             std::make_shared<ChunkedVectorArrayColumn>(std::move(slot),
                                                        field_meta));
     }
 
-    return std::static_pointer_cast<ChunkedColumnInterface>(
+    return std::static_pointer_cast<ChunkStorage>(
         std::make_shared<ChunkedColumn>(std::move(slot), field_meta));
 }
 

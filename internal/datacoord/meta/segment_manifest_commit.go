@@ -558,7 +558,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			}
 			return err
 		}
-		updated.ManifestPath = manifestPath
+		moveFieldLogicalSizes(updated.SegmentInfo, manifestPath)
 		for _, staged := range stagedIndexes {
 			if !staged.PublishSummary || staged.Summary == nil {
 				continue
@@ -995,6 +995,7 @@ func validateManifestIndexRecordProjection(entry packed.ManifestIndexInfo, segId
 		entry.SerializedSize != int64(segIdx.IndexSerializedSize) || entry.MemSize != int64(segIdx.IndexMemSize) ||
 		entry.CurrentIndexVersion != segIdx.CurrentIndexVersion ||
 		entry.CurrentScalarIndexVersion != segIdx.CurrentScalarIndexVersion ||
+		entry.EncryptionState() != segIdx.EncryptionState ||
 		entry.IndexStorePathVersion != segIdx.IndexStorePathVersion ||
 		!slices.Equal(entry.IndexFileKeys, segIdx.IndexFileKeys) {
 		return merr.WrapErrServiceInternalMsg(
@@ -1595,7 +1596,7 @@ func (m *Meta) publishSegmentManifestOperator(prepared preparedSegmentManifest) 
 			return true
 		}
 		applySegmentCatalogTypedFields(segment, commit.CatalogMutation)
-		segment.ManifestPath = prepared.manifestPath
+		moveFieldLogicalSizes(segment.SegmentInfo, prepared.manifestPath)
 		return true
 	}
 }

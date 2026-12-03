@@ -277,6 +277,45 @@ ParsePksFromIDs(std::vector<PkType>& pks,
     }
 }
 
+std::optional<PkType>
+LookupSegmentPk(const SegmentInternalInterface& segment,
+                FieldId pk_field_id,
+                int64_t offset,
+                milvus::OpContext* op_context,
+                SearchResult& search_result) {
+    if (offset < 0) {
+        return std::nullopt;
+    }
+    CheckCancellation(op_context,
+                      segment.get_segment_id(),
+                      pk_field_id.get(),
+                      "SearchIteratorV2TiePk");
+    milvus::OpContext local_ctx;
+    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    if (op_context != nullptr) {
+        local_ctx.cancellation_token = op_context->cancellation_token;
+        local_ctx.runtime_load_priority =
+            op_context->runtime_load_priority.value_or(
+                milvus::proto::common::LoadPriority::HIGH);
+    }
+    auto field_data =
+        segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
+    const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();
+    const auto total_bytes = local_ctx.storage_usage.scanned_total_bytes.load();
+    if (op_context != nullptr) {
+        op_context->storage_usage.scanned_cold_bytes.fetch_add(cold_bytes);
+        op_context->storage_usage.scanned_total_bytes.fetch_add(total_bytes);
+    }
+    search_result.search_storage_cost_.scanned_remote_bytes += cold_bytes;
+    search_result.search_storage_cost_.scanned_total_bytes += total_bytes;
+    if (field_data == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<PkType> pks(1);
+    ParsePksFromFieldData(pks, *field_data);
+    return pks[0];
+}
+
 int64_t
 GetSizeOfIdArray(const IdArray& data) {
     if (data.has_int_id()) {
@@ -1534,13 +1573,12 @@ PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
         // Persisted index_params never carry nullability, and an artifact
         // without a validity sidecar rebuilds validity from its postings only
         // when the field is nullable. Use the build boundary's rule: a typed
-        // JSON projection is nullable unless its cast is JSON or ARRAY_*.
+        // JSON projection is nullable unless its cast is ARRAY_*.
         bool nullable = load_index_info.schema.nullable();
         if (field_type == DataType::JSON) {
             const auto cast = JsonCastType::FromString(
                 config.at(JSON_CAST_TYPE).get<std::string>());
-            if (cast.data_type() != JsonCastType::DataType::JSON &&
-                cast.data_type() != JsonCastType::DataType::ARRAY) {
+            if (cast.data_type() != JsonCastType::DataType::ARRAY) {
                 nullable = true;
             }
         }
@@ -1618,9 +1656,6 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
             is_ngram = adapted.family == index::families::kNgram;
         }
         const auto cast_type = JsonCastType::FromString(cast->second);
-        // Full JSON uses the json_flat reader, including its NGRAM spelling.
-        is_ngram =
-            is_ngram && cast_type.data_type() != JsonCastType::DataType::JSON;
         registration.json_path = path->second;
         registration.json_cast_type = index::RuntimeJsonCastType(
             is_ngram ? index::NGRAM_INDEX_TYPE : "", cast_type);
@@ -1680,6 +1715,15 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
     // Each index owns the cache for its storage.
     auto loader = std::make_unique<milvus::segcore::SealedIndexLoader>(
         load_index_info, ctx, file_manager_context, config, op_ctx);
+    if (loader->IsSkipped()) {
+        load_index_info->skipped = true;
+        load_index_info->index_family.clear();
+        load_index_info->index_value_type = DataType::NONE;
+        load_index_info->index_caps = {};
+        load_index_info->index = nullptr;
+        return;
+    }
+    load_index_info->skipped = false;
     load_index_info->index_family = loader->Family();
     load_index_info->index_value_type = loader->ValueType();
     load_index_info->index_caps = loader->Caps();

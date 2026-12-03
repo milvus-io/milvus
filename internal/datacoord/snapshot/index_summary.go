@@ -25,15 +25,23 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func validateSummarySnapshot(ctx context.Context, mt *meta.Meta, snapshot *snapshotstorage.SnapshotData, foreignConfig *indexpb.StorageConfig) error {
 	liveIndexes := make(map[int64]struct{}, len(snapshot.Indexes))
 	for _, definition := range snapshot.Indexes {
-		if definition != nil {
-			liveIndexes[definition.GetIndexID()] = struct{}{}
+		if definition == nil {
+			continue
 		}
+		field := typeutil.GetFieldByID(snapshot.Collection.GetSchema(), definition.GetFieldID())
+		// Export retains logical JSON flat definitions without their artifacts.
+		if indexparams.IsJSONFlatIndex(field.GetDataType(), definition.GetIndexParams()) {
+			continue
+		}
+		liveIndexes[definition.GetIndexID()] = struct{}{}
 	}
 	type manifestCheck struct {
 		segmentID int64
@@ -61,7 +69,9 @@ func validateSummarySnapshot(ctx context.Context, mt *meta.Meta, snapshot *snaps
 				captured[index.GetIndexID()] = struct{}{}
 			}
 		}
-		if segment.GetManifestHasIndex() && len(captured) < len(liveIndexes) {
+		// Manifest-backed snapshots were resolved against their captured build IDs
+		// during load. Other entries in the pinned revision are outside the snapshot.
+		if !snapshot.IndexFilesFromManifest && segment.GetManifestHasIndex() && len(captured) < len(liveIndexes) {
 			path := segment.GetManifestPath()
 			if foreignConfig != nil && foreignConfig.GetStorageType() != "local" {
 				revision, err := packed.ParseManifestPath(path)

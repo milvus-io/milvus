@@ -473,6 +473,24 @@ class VectorArrayView {
                    "non-empty vector array payload cannot be null");
     }
 
+    // Rebind both borrowed pieces (compact payload and element validity) to the owner.
+    VectorArrayView
+    CopyTo(VectorArray& owner) const {
+        owner = VectorArray(data_,
+                            length_,
+                            dim_,
+                            element_type_,
+                            element_valid_data_,
+                            element_nullable_);
+        return VectorArrayView(const_cast<char*>(owner.data()),
+                               dim_,
+                               length_,
+                               size_,
+                               element_type_,
+                               owner.element_validity_view(),
+                               element_nullable_);
+    }
+
     VectorFieldProto
     output_data() const {
         VectorFieldProto vector_field;

@@ -80,7 +80,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
@@ -98,46 +98,30 @@
 
 namespace milvus::index {
 
+JsonKeyStats::ShreddingReader::ShreddingReader(
+    std::shared_ptr<ColumnInterface> column, JSONType type, OpContext* ctx)
+    : column_(std::move(column)), reader_([&]() -> Readers {
+          switch (type) {
+              case JSONType::STRING:
+                  return column_->OpenGetter<std::string_view>(ctx);
+              case JSONType::BOOL:
+                  return column_->OpenGetter<bool>(ctx);
+              case JSONType::INT64:
+                  return column_->OpenGetter<int64_t>(ctx);
+              default:
+                  ThrowInfo(ErrorCode::UnexpectedError,
+                            "unsupported JSON stats scalar reader type");
+          }
+      }()) {
+}
+
 std::optional<JsonKeyStats::ShreddingReader::Value>
-JsonKeyStats::ShreddingReader::Get(milvus::OpContext* op_ctx, int64_t row_id) {
-    AssertInfo(row_id >= 0 && row_id < column_->NumRows(),
-               "JSON stats row {} is outside column bounds {}",
-               row_id,
-               column_->NumRows());
-    const auto [chunk_id, offset] = column_->GetChunkIDByOffset(row_id);
-    auto it = pins_.find(chunk_id);
-    if (it == pins_.end()) {
-        auto pin = column_->GetChunk(op_ctx, chunk_id);
-        it = pins_.emplace(chunk_id, std::move(pin)).first;
-    }
-    auto* chunk = it->second.get();
-    AssertInfo(chunk != nullptr && offset < chunk->RowNums(),
-               "JSON stats chunk does not cover row {}",
-               row_id);
-    if (!chunk->isValid(offset)) {
-        return std::nullopt;
-    }
-    switch (type_) {
-        case JSONType::STRING: {
-            auto* strings = dynamic_cast<StringChunk*>(chunk);
-            AssertInfo(strings != nullptr,
-                       "JSON stats string column has an incompatible chunk");
-            return Value(std::string((*strings)[offset]));
-        }
-        case JSONType::BOOL: {
-            bool value;
-            std::memcpy(&value, chunk->ValueAt(offset), sizeof(value));
-            return Value(value);
-        }
-        case JSONType::INT64: {
-            int64_t value;
-            std::memcpy(&value, chunk->ValueAt(offset), sizeof(value));
-            return Value(value);
-        }
-        default:
-            ThrowInfo(ErrorCode::UnexpectedError,
-                      "unsupported JSON stats scalar reader type");
-    }
+JsonKeyStats::ShreddingReader::Get(int64_t row_id) {
+    return std::visit(
+        [&](auto& reader) -> std::optional<Value> {
+            return reader.GetOwn(row_id);
+        },
+        reader_);
 }
 
 bool
@@ -164,7 +148,8 @@ JsonKeyStats::IsShreddingReaderSupported(const std::string& pointer,
 std::unique_ptr<JsonKeyStats::ShreddingReader>
 JsonKeyStats::CreateShreddingReader(const std::string& pointer,
                                     JSONType type,
-                                    int64_t segment_rows) const {
+                                    int64_t segment_rows,
+                                    OpContext* ctx) const {
     if (!IsShreddingReaderSupported(pointer, type)) {
         return nullptr;
     }
@@ -187,9 +172,62 @@ JsonKeyStats::CreateShreddingReader(const std::string& pointer,
                    "JSON stats rows do not match segment rows {}",
                    segment_rows);
         return std::unique_ptr<ShreddingReader>(
-            new ShreddingReader(column->second, type));
+            new ShreddingReader(column->second, type, ctx));
     }
     return nullptr;
+}
+
+namespace {
+
+bool
+PrefetchCanceled(OpContext* ctx) {
+    return ctx && ctx->cancellation_token.isCancellationRequested();
+}
+
+void
+PrefetchStatsColumn(OpContext* ctx,
+                    const std::shared_ptr<ColumnInterface>& column) {
+    if (!PrefetchCanceled(ctx)) {
+        column->PrefetchFrom(ctx, 0, nullptr);
+    }
+}
+
+}  // namespace
+
+void
+JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
+    if (bson_index_cache_slot_ && !PrefetchCanceled(ctx)) {
+        // Posting lists select the shared BSON rows during evaluation.
+        GetBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchTypedColumns(
+    OpContext* ctx,
+    const std::string& pointer,
+    std::initializer_list<JSONType> types) const {
+    bool uses_shared = false;
+    for (const auto type : types) {
+        const auto field = GetShreddingField(pointer, type);
+        if (field.empty()) {
+            uses_shared = true;
+        } else {
+            PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+        }
+    }
+    if (uses_shared) {
+        PrefetchBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
+                                    const std::string& pointer) const {
+    for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
+        PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+    }
+    PrefetchBsonIndex(ctx);
 }
 
 struct JsonStatsParquetMetadata {
@@ -2425,7 +2463,7 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    OpContext* op_ctx) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     index::IndexLoadContext preparation_ctx(
         op_ctx, GetValueFromConfig<int32_t>(config, LOAD_PRIORITY).value_or(0));
     auto* context = &preparation_ctx.ctx;
