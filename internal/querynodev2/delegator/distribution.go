@@ -428,28 +428,33 @@ func (d *distribution) AddGrowing(entries ...SegmentEntry) {
 	d.mut.Unlock()
 }
 
-// AddOffline set segmentIDs to offlines.
+// MarkOfflineSegments marks sealed segments offline regardless of their owner.
 func (d *distribution) MarkOfflineSegments(segmentIDs ...int64) {
+	d.markOfflineSegmentsOnNode(wildcardNodeID, segmentIDs)
+}
+
+// A failed read can arrive after its segments have moved to another worker.
+func (d *distribution) markOfflineSegmentsOnNode(nodeID int64, segmentIDs []int64) {
 	d.mut.Lock()
 	defer d.mut.Unlock()
 
-	updated := false
+	var marked []int64
 	for _, segmentID := range segmentIDs {
 		entry, ok := d.sealedSegments[segmentID]
-		if !ok {
+		if !ok || (nodeID != wildcardNodeID && entry.NodeID != nodeID) {
 			continue
 		}
-		updated = true
 		entry.Offline = true
 		entry.Version = unreadableTargetVersion
 		entry.NodeID = -1
 		d.sealedSegments[segmentID] = entry
+		marked = append(marked, segmentID)
 	}
 
-	if updated {
+	if len(marked) > 0 {
 		mlog.Info(context.TODO(), "mark sealed segment offline from distribution",
 			mlog.String("channelName", d.channelName),
-			mlog.Int64s("segmentIDs", segmentIDs))
+			mlog.Int64s("segmentIDs", marked))
 		d.genSnapshot()
 		d.updateServiceable("MarkOfflineSegments")
 	}
