@@ -6021,44 +6021,106 @@ func TestProxyStructTextMatchParamAdmission(t *testing.T) {
 	field := &schemapb.FieldSchema{
 		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
 			{Key: common.EnableAnalyzerKey, Value: "true"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
 		},
 	}
-	require.ErrorContains(t, ValidateField(field, &schemapb.CollectionSchema{}), "is reserved")
+	require.NoError(t, ValidateField(field, &schemapb.CollectionSchema{}))
 	parent := &schemapb.StructArrayFieldSchema{Name: "reviews", Fields: []*schemapb.FieldSchema{field}}
 	require.ErrorContains(t, validateAddStructSubFieldProperties(parent), "is reserved")
 
 	// RejectStructSubFieldOriginParams still rejects provenance while
 	// ValidateStructSubFieldTextMatchMarker allows ArrayTextMatchKey="true" on
-	// VarChar struct children when enable_analyzer=true.
+	// VarChar struct children and top-level VarChar arrays when enable_analyzer=true.
 	require.NoError(t, schemautil.RejectStructSubFieldOriginParams(field))
 	require.NoError(t, schemautil.ValidateStructSubFieldTextMatchMarker(field))
 
+	addedField := &schemapb.FieldSchema{
+		Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
+	}
+	addSchema, err := proto.Marshal(addedField)
+	require.NoError(t, err)
+	oldSchema := constructCollectionSchemaWithStructArrayField("TestAddRejectsMarker"+funcutil.GenRandomStr(), testStructArrayField, false)
+	oldSchema.Fields = append(oldSchema.Fields, &schemapb.FieldSchema{
+		FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+	})
+	ctx := context.Background()
+	addTask := &AddCollectionFieldTask{
+		Condition: NewTaskCondition(ctx),
+		AddCollectionFieldRequest: &milvuspb.AddCollectionFieldRequest{
+			CollectionName: oldSchema.GetName(), Schema: addSchema,
+		},
+		ctx:       ctx,
+		oldSchema: oldSchema,
+	}
+	require.NoError(t, addTask.OnEnqueue())
+	err = addTask.PreExecute(ctx)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.ArrayTextMatchKey)
+
+	alterAddTask := &AlterCollectionSchemaTask{
+		Condition: NewTaskCondition(ctx),
+		AlterCollectionSchemaRequest: &milvuspb.AlterCollectionSchemaRequest{
+			CollectionName: oldSchema.GetName(),
+			Action: &milvuspb.AlterCollectionSchemaRequest_Action{
+				Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{
+					AddRequest: &milvuspb.AlterCollectionSchemaRequest_AddRequest{
+						FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{
+							FieldSchema: proto.Clone(addedField).(*schemapb.FieldSchema),
+						}},
+					},
+				},
+			},
+		},
+		ctx:       ctx,
+		oldSchema: oldSchema,
+	}
+	require.NoError(t, alterAddTask.OnEnqueue())
+	err = alterAddTask.PreExecute(ctx)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.ArrayTextMatchKey)
+
 	withoutAnalyzer := &schemapb.FieldSchema{
 		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
 	}
-	err := schemautil.ValidateStructSubFieldTextMatchMarker(withoutAnalyzer)
+	err = ValidateField(withoutAnalyzer, &schemapb.CollectionSchema{})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, "requires enable_analyzer=true")
 
 	disabledAnalyzer := &schemapb.FieldSchema{
 		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
 			{Key: common.EnableAnalyzerKey, Value: "false"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
 		},
 	}
-	err = schemautil.ValidateStructSubFieldTextMatchMarker(disabledAnalyzer)
+	err = ValidateField(disabledAnalyzer, &schemapb.CollectionSchema{})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, "requires enable_analyzer=true")
 
 	bad := &schemapb.FieldSchema{
 		Name: "count", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
-		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
 	}
-	require.ErrorContains(t, schemautil.ValidateStructSubFieldTextMatchMarker(bad), common.ArrayTextMatchKey)
+	require.ErrorContains(t, ValidateField(bad, &schemapb.CollectionSchema{}), common.ArrayTextMatchKey)
 }
 
 // TestCreateCollectionTaskPreserveFieldIDs pins the proxy side of the
@@ -6358,6 +6420,70 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		sub := schema.GetStructArrayFields()[0].GetFields()[0]
 		sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		require.NoError(t, newTask(t, schema, preserve).PreExecute(ctx))
+	})
+
+	t.Run("top-level Array<VarChar> mirrors struct child admission in create", func(t *testing.T) {
+		findField := func(schema *schemapb.CollectionSchema, name string) *schemapb.FieldSchema {
+			for _, field := range schema.GetFields() {
+				if field.GetName() == name {
+					return field
+				}
+			}
+			return nil
+		}
+		topSchema := func(params ...*commonpb.KeyValuePair) *schemapb.CollectionSchema {
+			s := baseSchema()
+			s.Fields = append(s.Fields, &schemapb.FieldSchema{
+				FieldID: 950, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: append([]*commonpb.KeyValuePair{
+					{Key: common.MaxCapacityKey, Value: "4"},
+					{Key: common.MaxLengthKey, Value: "16"},
+				}, params...),
+			})
+			return s
+		}
+		// Valid marked top-level array accepted in both public create and preserve_field_ids=true.
+		markedTask := newTask(t, topSchema(
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"},
+		), preserve)
+		require.NoError(t, markedTask.PreExecute(ctx))
+		forwarded := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(markedTask.Schema, forwarded))
+		require.True(t, typeutil.IsTextMatchEnabled(findField(forwarded, "tags")))
+
+		pub := topSchema(
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"},
+		)
+		pub.Fields = pub.Fields[:len(pub.Fields)-2] // remove $meta before recreating with new fields
+		pub.EnableDynamicField = false
+		pub.Fields = append(pub.Fields, &schemapb.FieldSchema{
+			FieldID: 950, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxCapacityKey, Value: "4"},
+				{Key: common.MaxLengthKey, Value: "16"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+			},
+		})
+		require.NoError(t, newTask(t, pub, nil).PreExecute(ctx))
+
+		// Unmarked legacy top-level array with enable_match without enable_analyzer stays allowed under preserve_field_ids=true.
+		unmarked := topSchema(&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		unmarkedTask := newTask(t, unmarked, preserve)
+		require.NoError(t, unmarkedTask.PreExecute(ctx))
+		forwardedUnmarked := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(unmarkedTask.Schema, forwardedUnmarked))
+		require.False(t, typeutil.IsTextMatchEnabled(findField(forwardedUnmarked, "tags")))
+
+		// Marked top-level array without enable_analyzer=true is rejected.
+		err := newTask(t, topSchema(&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"}), preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "requires enable_analyzer=true")
 	})
 }
 

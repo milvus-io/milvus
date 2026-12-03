@@ -399,7 +399,10 @@ func checkFieldParams(params []*commonpb.KeyValuePair, kind string, allowStored 
 
 func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, verifiedMilvusTable bool) error {
 	for _, fieldSchema := range fieldSchemas {
-		if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
+		if err := schemautil.RejectStructSubFieldOriginParams(fieldSchema); err != nil {
+			return err
+		}
+		if err := schemautil.ValidateStructSubFieldTextMatchMarker(fieldSchema); err != nil {
 			return err
 		}
 		if err := typeutil.ValidateFieldTypeSchema(fieldSchema); err != nil {
