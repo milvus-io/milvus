@@ -162,8 +162,7 @@ func (c *ClientConfig) WithTLSConfig(tlsConfig *tls.Config) *ClientConfig {
 }
 
 // WithGrpcAuthority sets the gRPC :authority header, used for proxy-based routing.
-// DefaultGrpcOpts are always applied by dialOptions(), so only the authority option is needed here.
 func (c *ClientConfig) WithGrpcAuthority(authority string) *ClientConfig {
-	c.DialOptions = []grpc.DialOption{grpc.WithAuthority(authority)}
+	c.DialOptions = append(c.DialOptions, grpc.WithAuthority(authority))
 	return c
 }
