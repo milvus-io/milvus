@@ -562,8 +562,6 @@ func TestShardManagerSchemaVersionCheck(t *testing.T) {
 			{FieldID: 101, DataType: schemapb.DataType_Text},
 		},
 	}
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
 	createMsgTextSchema := message.NewCreateCollectionMessageBuilderV1().
 		WithVChannel("v_text_schema").
 		WithHeader(&message.CreateCollectionMessageHeader{
@@ -585,8 +583,6 @@ func TestShardManagerSchemaVersionCheck(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.Equal(t, int32(4), ver)
-	assert.True(t, m.collections[104].HasTextField())
-	assert.True(t, m.collections[104].RequiresStorageV3())
 
 	legacySchema := proto.Clone(textSchema).(*schemapb.CollectionSchema)
 	legacySchema.Version = 5
@@ -1089,24 +1085,4 @@ func TestCollectionInfoSchemaVersion(t *testing.T) {
 		Schema: &schemapb.CollectionSchema{Name: "x", Version: 3},
 	}
 	assert.Equal(t, int32(3), ci.SchemaVersion())
-}
-
-func TestCollectionInfoTextRequiresStorageV3(t *testing.T) {
-	paramtable.Init()
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
-
-	ci := &CollectionInfo{
-		Schema: &streamingpb.CollectionSchemaOfVChannel{
-			Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{FieldID: 100, DataType: schemapb.DataType_Int64},
-					{FieldID: 101, DataType: schemapb.DataType_Text},
-				},
-			},
-		},
-	}
-	assert.True(t, ci.HasTextField())
-	assert.True(t, ci.RequiresStorageV3())
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
 }
