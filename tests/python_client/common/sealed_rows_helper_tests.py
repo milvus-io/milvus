@@ -12,36 +12,57 @@ from pymilvus.grpc_gen import common_pb2
 def _segments(ids=(1,), rows=100, assigned=True):
     return SimpleNamespace(
         status=common_pb2.Status(),
-        infos=[SimpleNamespace(
-            segmentID=i, collectionID=1, num_rows=rows, state=common_pb2.Sealed,
-            nodeIds=[10] if assigned else [], is_sorted=True,
-            level=common_pb2.SegmentLevel.L1, storage_version=3,
-        ) for i in ids],
+        infos=[
+            SimpleNamespace(
+                segmentID=i,
+                collectionID=1,
+                num_rows=rows,
+                state=common_pb2.Sealed,
+                nodeIds=[10] if assigned else [],
+                is_sorted=True,
+                level=common_pb2.SegmentLevel.L1,
+                storage_version=3,
+            )
+            for i in ids
+        ],
     )
 
 
 @pytest.fixture
 def sealed_wait(monkeypatch):
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(compaction_utils, "time", SimpleNamespace(
-        monotonic=lambda: clock.now,
-        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
-    ))
+    monkeypatch.setattr(
+        compaction_utils,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now,
+            sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+        ),
+    )
     stub = SimpleNamespace(
         GetPersistentSegmentInfo=Mock(return_value=_segments()),
         GetQuerySegmentInfo=Mock(return_value=_segments()),
         LoadCollection=Mock(return_value=common_pb2.Status()),
-        GetLoadingProgress=Mock(return_value=SimpleNamespace(status=common_pb2.Status(), progress=100, refresh_progress=100)),
+        GetLoadingProgress=Mock(
+            return_value=SimpleNamespace(status=common_pb2.Status(), progress=100, refresh_progress=100)
+        ),
     )
     handler = SimpleNamespace(_stub=stub)
+
     def wait(timeout=5):
         return compaction_utils.wait_for_sealed_rows(handler, "sealed_fixture", 100, timeout=timeout, poll_interval=1)
+
     return clock, stub, wait
 
 
 def test_sealed_rows_waits_for_full_coverage_and_handoff(sealed_wait):
     clock, stub, wait = sealed_wait
-    stub.GetQuerySegmentInfo.side_effect = [_segments(()), _segments((2,)), _segments(assigned=False), _segments((1, 1))]
+    stub.GetQuerySegmentInfo.side_effect = [
+        _segments(()),
+        _segments((2,)),
+        _segments(assigned=False),
+        _segments((1, 1)),
+    ]
     stub.GetLoadingProgress.side_effect = [
         SimpleNamespace(status=common_pb2.Status(), progress=100, refresh_progress=0),
         SimpleNamespace(status=common_pb2.Status(), progress=100, refresh_progress=100),
@@ -70,9 +91,11 @@ def test_sealed_rows_preserves_nontransient_failure(sealed_wait):
 
 def test_sealed_rows_rejects_late_matching_response(sealed_wait):
     clock, stub, wait = sealed_wait
+
     def late(*args, **kwargs):
         clock.now = 6
         return _segments()
+
     stub.GetQuerySegmentInfo.side_effect = late
     with pytest.raises(AssertionError, match="did not publish/load"):
         wait()

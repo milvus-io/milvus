@@ -892,8 +892,11 @@ class TestMilvusClientV2Base(Base):
 
     def wait_for_sealed_rows(self, client, collection_name, expected_rows, timeout=TIMEOUT):
         return wait_for_sealed_rows(
-            client._get_connection(), collection_name, expected_rows,
-            timeout=timeout, context=client._generate_call_context(),
+            client._get_connection(),
+            collection_name,
+            expected_rows,
+            timeout=timeout,
+            context=client._generate_call_context(),
         )
 
     def wait_for_index_ready(self, client, collection_name, index_name, timeout=None, **kwargs):

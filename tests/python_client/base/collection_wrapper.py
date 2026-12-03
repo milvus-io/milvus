@@ -516,7 +516,9 @@ class ApiCollectionWrapper:
         handler, context = self.collection._get_connection()
         return wait_for_sealed_rows(handler, self.collection.name, expected_rows, timeout=timeout, context=context)
 
-    def wait_for_compaction_eligible_segments(self, minimum_segment_count, timeout=30, poll_interval=2, index_name=None):
+    def wait_for_compaction_eligible_segments(
+        self, minimum_segment_count, timeout=30, poll_interval=2, index_name=None
+    ):
         handler, context = self.collection._get_connection()
         return wait_for_compaction_eligible_segments(
             handler,
