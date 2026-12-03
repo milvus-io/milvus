@@ -264,7 +264,6 @@ func (s *DelegatorDataSuite) genCollectionWithFunction() {
 }
 
 func (s *DelegatorDataSuite) SetupTest() {
-
 	s.workerManager = &cluster.MockManager{}
 	s.manager = segments.NewManager()
 	s.loader = &segments.MockLoader{}

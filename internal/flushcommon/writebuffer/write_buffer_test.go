@@ -214,7 +214,6 @@ func (s *WriteBufferSuite) TestSealSegmentsMissingSegment() {
 		err := s.wb.SealSegments(context.Background(), []int64{segmentID})
 		s.ErrorIs(err, merr.ErrSegmentNotFound)
 	})
-
 }
 
 func (s *WriteBufferSuite) TestSealAllSegments() {

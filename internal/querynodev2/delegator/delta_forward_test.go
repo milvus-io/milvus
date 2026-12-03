@@ -67,7 +67,6 @@ func (s *StreamingForwardSuite) SetupSuite() {
 }
 
 func (s *StreamingForwardSuite) SetupTest() {
-
 	s.collectionID = 1000
 	s.partitionIDs = []int64{500, 501}
 	s.replicaID = 65535
@@ -302,7 +301,6 @@ func (s *GrowingMergeL0Suite) SetupSuite() {
 }
 
 func (s *GrowingMergeL0Suite) SetupTest() {
-
 	s.collectionID = 1000
 	s.partitionIDs = []int64{500, 501}
 	s.replicaID = 65535

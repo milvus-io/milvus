@@ -230,7 +230,6 @@ func (s *L0WriteBufferSuite) createTextSegment(wb WriteBuffer, segmentID int64) 
 
 func (s *L0WriteBufferSuite) TestBufferData() {
 	s.Run("normal_run", func() {
-
 		metaCache := metacache.NewMetaCache(&datapb.ChannelWatchInfo{
 			Schema: s.collSchema,
 			Vchan:  &datapb.VchannelInfo{CollectionID: s.collID, ChannelName: s.channelName},
