@@ -105,74 +105,40 @@ PhyFilterBitsNode::PhyFilterBitsNode(
         const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
         const auto schema = query_context_->get_read_schema();
         const auto vec_type = (*schema)[info.field_id_].get_data_type();
-        const bool supported_vec_type =
-            vec_type == DataType::VECTOR_FLOAT ||
-            vec_type == DataType::VECTOR_FLOAT16 ||
-            vec_type == DataType::VECTOR_BFLOAT16 ||
-            vec_type == DataType::VECTOR_INT8;
+        const bool supported_vec_type = vec_type == DataType::VECTOR_FLOAT ||
+                                        vec_type == DataType::VECTOR_FLOAT16 ||
+                                        vec_type == DataType::VECTOR_BFLOAT16 ||
+                                        vec_type == DataType::VECTOR_INT8;
         const bool supported =
             query_context_->offset_predicate == nullptr &&
             need_process_rows_ > 0 &&
             query_context_->get_segment()->type() == SegmentType::Sealed &&
-            placeholders->size() == 1 && !placeholders->front().element_level_ &&
+            placeholders->size() == 1 &&
+            !placeholders->front().element_level_ &&
             !schema->get_ttl_field_id().has_value() && supported_vec_type &&
             !info.iterative_filter_execution &&
             !info.iterator_v2_info_.has_value() &&
             info.group_by_field_ids_.empty() &&
             !info.materialized_view_involved && !info.global_refine_enable_ &&
             exprs_->expr(0)->SupportOffsetInput() &&
-            query_context_->get_segment()->SupportsDeferredFilter(
+            query_context_->get_segment()->SupportsFilterStrategy(
                 query_context_->get_op_context(),
                 info.field_id_,
-                knowhere::DeferredFilterStrategy::Iterative);
+                knowhere::FilterStrategy::Iterative);
         if (supported) {
-            auto pred =
-                std::make_shared<OffsetPredicate>(filter->filter(),
-                                                  query_context_);
+            auto pred = std::make_shared<OffsetPredicate>(filter->filter(),
+                                                          query_context_);
             if (is_explicit_hint) {
                 query_context_->offset_predicate = std::move(pred);
                 return;
             }
-            int32_t sampled_rows = 0;
-            const auto sampled_ratio = pred->SampleFilterRatio(
-                info.auto_iterative_sample_rows, &sampled_rows);
+            const auto sampled_ratio =
+                pred->SampleFilterRatio(info.auto_iterative_sample_rows);
             if (sampled_ratio.has_value()) {
-                const auto& sp = info.search_params_;
-                CSegmentFilterSampleInput sample_in{};
-                sample_in.segment_rows = need_process_rows_;
-                sample_in.topk = info.topk_;
-                sample_in.filter_ratio = *sampled_ratio;
-                sample_in.sampled_rows = sampled_rows;
-                sample_in.level = 1;
-                if (sp.contains("level") && sp["level"].is_number_integer()) {
-                    sample_in.level =
-                        static_cast<int32_t>(sp["level"].get<int64_t>());
-                }
-                if (sp.contains("for_tuning") &&
-                    sp["for_tuning"].is_boolean()) {
-                    sample_in.for_tuning = sp["for_tuning"].get<bool>();
-                }
-                if (sp.contains("ef") && sp["ef"].is_number_integer()) {
-                    sample_in.has_ef = true;
-                    sample_in.base_ef = sp["ef"].get<int64_t>();
-                }
-                if (sp.contains("search_list") &&
-                    sp["search_list"].is_number_integer()) {
-                    sample_in.has_search_list = true;
-                    sample_in.base_search_list =
-                        sp["search_list"].get<int64_t>();
-                }
-                CSegmentFilterDecision decision{};
-                if (SegcoreEvaluateIterativeDecision(sample_in, &decision) &&
-                    decision.use_iterative) {
-                    if (sample_in.has_ef && decision.ef > 0) {
-                        query_context_->deferred_ef_override = decision.ef;
-                    }
-                    if (sample_in.has_search_list &&
-                        decision.search_list > 0) {
-                        query_context_->deferred_search_list_override =
-                            decision.search_list;
-                    }
+                const double multiplier =
+                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
+                if (multiplier > 0.0) {
+                    query_context_->deferred_search_multiplier = multiplier;
                     query_context_->offset_predicate = std::move(pred);
                     return;
                 }

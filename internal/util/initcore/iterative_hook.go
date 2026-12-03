@@ -21,7 +21,7 @@ package initcore
 
 #include "segcore/segcore_init_c.h"
 
-extern CSegmentFilterDecision milvusDecideSegmentIterative(CSegmentFilterSampleInput input);
+extern double milvusDecideSegmentIterative(double filterRatio);
 
 static inline void registerMilvusIterativeDecisionHook(void) {
     SegcoreRegisterIterativeDecisionHook(milvusDecideSegmentIterative);
@@ -29,10 +29,7 @@ static inline void registerMilvusIterativeDecisionHook(void) {
 */
 import "C"
 
-import (
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
-	"github.com/milvus-io/milvus/pkg/v3/extension"
-)
+import "github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 
 func init() {
 	RegisterIterativeDecisionHook()
@@ -40,32 +37,20 @@ func init() {
 
 // RegisterIterativeDecisionHook installs the in-process CGO callback that bridges
 // segment-level single-chunk filter sampling in C++ Segcore to the active Go
-// IterativeFilterQueryHook (Jump 2).
+// IterativeFilterQueryHook.
 func RegisterIterativeDecisionHook() {
 	C.registerMilvusIterativeDecisionHook()
 }
 
 //export milvusDecideSegmentIterative
-func milvusDecideSegmentIterative(input C.CSegmentFilterSampleInput) C.CSegmentFilterDecision {
-	var out C.CSegmentFilterDecision
+func milvusDecideSegmentIterative(filterRatio C.double) C.double {
 	hook := optimizers.ActiveIterativeFilterHook()
 	if hook == nil {
-		return out
+		return 0
 	}
-	decision := hook.DecideSegmentIterative(extension.SegmentFilterSampleInput{
-		SegmentRows:    int64(input.segment_rows),
-		TopK:           int64(input.topk),
-		BaseEf:         int64(input.base_ef),
-		BaseSearchList: int64(input.base_search_list),
-		FilterRatio:    float64(input.filter_ratio),
-		Level:          int32(input.level),
-		SampledRows:    int32(input.sampled_rows),
-		ForTuning:      bool(input.for_tuning),
-		HasEf:          bool(input.has_ef),
-		HasSearchList:  bool(input.has_search_list),
-	})
-	out.use_iterative = C.bool(decision.UseIterative)
-	out.ef = C.int64_t(decision.Ef)
-	out.search_list = C.int64_t(decision.SearchList)
-	return out
+	useIterative, mult := hook.DecideSegmentIterative(float64(filterRatio))
+	if !useIterative {
+		return 0
+	}
+	return C.double(max(1.0, mult))
 }

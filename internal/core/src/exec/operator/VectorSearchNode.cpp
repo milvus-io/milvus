@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <ratio>
 #include <utility>
@@ -204,16 +205,24 @@ PhyVectorSearchNode::GetOutput() {
                   "deferred filtering requires an offset predicate");
     }
     if (predicate != nullptr) {
-        if (query_context_->deferred_ef_override.has_value()) {
-            search_info_.search_params_["ef"] =
-                *query_context_->deferred_ef_override;
-        }
-        if (query_context_->deferred_search_list_override.has_value()) {
-            search_info_.search_params_["search_list"] =
-                *query_context_->deferred_search_list_override;
+        auto& sp = search_info_.search_params_;
+        const bool for_tuning = sp.contains("for_tuning") &&
+                                sp["for_tuning"].is_boolean() &&
+                                sp["for_tuning"].get<bool>();
+        if (query_context_->deferred_search_multiplier > 1.0 && !for_tuning) {
+            for (const char* key : {"ef", "search_list"}) {
+                if (sp.contains(key) && sp[key].is_number_integer()) {
+                    const auto base = sp[key].get<int64_t>();
+                    if (base > 0) {
+                        sp[key] = static_cast<int64_t>(std::ceil(
+                            static_cast<double>(base) *
+                            query_context_->deferred_search_multiplier));
+                    }
+                }
+            }
         }
         search_view.set_candidate_evaluator(
-            &predicate->view(), knowhere::DeferredFilterStrategy::Iterative);
+            &predicate->view(), knowhere::FilterStrategy::Iterative);
     }
     auto op_context = query_context_->get_op_context();
     try {

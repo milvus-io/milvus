@@ -23,7 +23,6 @@ type fakePolicyQueryHook struct {
 	sampleRows         int32
 	observedInput      *extension.FilterStrategyInput
 	lastRunParams      map[string]any
-	policyRaw          string
 }
 
 func (f *fakePolicyQueryHook) Run(params map[string]any) error {
@@ -37,10 +36,6 @@ func (f *fakePolicyQueryHook) DeleteTuningConfig(string) error          { return
 func (f *fakePolicyQueryHook) CalculateEffectiveSegmentNum(rowCounts []int64, _ int64) int {
 	return len(rowCounts)
 }
-func (f *fakePolicyQueryHook) InitFilterPolicy(raw string) error {
-	f.policyRaw = raw
-	return nil
-}
 func (f *fakePolicyQueryHook) ShouldUseAutoIterative(input extension.FilterStrategyInput) (bool, int32) {
 	copied := input
 	f.observedInput = &copied
@@ -50,11 +45,11 @@ func (f *fakePolicyQueryHook) ShouldUseAutoIterative(input extension.FilterStrat
 	}
 	return f.allowAutoIterative, rows
 }
-func (f *fakePolicyQueryHook) DecideSegmentIterative(in extension.SegmentFilterSampleInput) extension.SegmentFilterDecision {
-	if in.FilterRatio > 0.90 {
-		return extension.SegmentFilterDecision{UseIterative: false}
+func (f *fakePolicyQueryHook) DecideSegmentIterative(ratio float64) (bool, float64) {
+	if ratio > 0.90 {
+		return false, 0
 	}
-	return extension.SegmentFilterDecision{UseIterative: true, Ef: in.BaseEf * 2}
+	return true, 2.0
 }
 
 func makeSearchReqWithPlan(t *testing.T, anns *planpb.VectorANNS) *querypb.SearchRequest {
@@ -107,10 +102,9 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", func(int64) string { return "" })
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
-		assert.False(t, ShouldUseTwoStageSearch(req, 8))
 		require.NotNil(t, hook.observedInput)
 		assert.Equal(t, "HNSW", hook.observedInput.IndexType)
 		require.NotNil(t, hook.observedInput.Anns)
@@ -136,17 +130,10 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"__auto_iterative_filter":true}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", func(fieldID int64) string {
-			if fieldID == 102 {
-				return "STL_SORT"
-			}
-			return ""
-		})
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
 		require.NoError(t, err)
 		assert.False(t, skipTwoStage)
 		assert.True(t, ShouldUseTwoStageSearch(req, 8))
-		require.NotNil(t, hook.observedInput)
-		assert.Equal(t, "STL_SORT", hook.observedInput.ScalarIndexTypeFunc(102))
 	})
 
 	t.Run("explicit inner-iterative hint bypasses TwoStage directly", func(t *testing.T) {
@@ -157,10 +144,9 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "inner-iterative", SearchParams: `{"level":1}`},
 		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW")
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
-		assert.False(t, ShouldUseTwoStageSearch(req, 8))
 		assert.Nil(t, hook.observedInput)
 	})
 }

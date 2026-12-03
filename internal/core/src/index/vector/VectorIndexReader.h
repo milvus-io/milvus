@@ -141,8 +141,7 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     RefineEnabled() const override;
 
     bool
-    SupportsDeferredFilter(
-        knowhere::DeferredFilterStrategy strategy) const override;
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const override;
 
     bool
     HasRawData() const override;

@@ -400,15 +400,15 @@ VectorIndexReader::RefineEnabled() const {
 }
 
 bool
-VectorIndexReader::SupportsDeferredFilter(
-    knowhere::DeferredFilterStrategy strategy) const {
+VectorIndexReader::SupportsFilterStrategy(
+    knowhere::FilterStrategy strategy) const {
     if (IsGrowingGeneration()) {
-        return false;
+        return strategy == knowhere::FilterStrategy::Pre;
     }
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
     return !IsEmptyEngine(engine) &&
-           engine.native_index.SupportsDeferredFilter(strategy);
+           engine.native_index.SupportsFilterStrategy(strategy);
 }
 
 bool

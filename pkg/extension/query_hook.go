@@ -34,47 +34,21 @@ type QueryHook interface {
 
 // FilterStrategyInput carries query, plan, and index metadata for evaluating
 // whether a filtered vector search should skip Two-Stage pre-filtering and use
-// segment-level iterative deferred evaluation (Jump 1).
+// segment-level iterative deferred evaluation.
 type FilterStrategyInput struct {
-	CollectionID        int64
 	IndexType           string
 	ExplicitHint        string
 	IsRangeSearch       bool
 	GlobalRefineEnabled bool
 	Anns                *planpb.VectorANNS
-	ScalarIndexTypeFunc func(fieldID int64) string
-}
-
-// SegmentFilterSampleInput carries per-segment runtime facts and the single-chunk
-// sampled user-predicate filter ratio in [0, 1] for segment-level iterative
-// admission and search-width scaling (Jump 2).
-type SegmentFilterSampleInput struct {
-	SegmentRows    int64
-	TopK           int64
-	BaseEf         int64
-	BaseSearchList int64
-	FilterRatio    float64
-	Level          int32
-	SampledRows    int32
-	ForTuning      bool
-	HasEf          bool
-	HasSearchList  bool
-}
-
-// SegmentFilterDecision is the closed-loop decision for one sealed segment.
-type SegmentFilterDecision struct {
-	UseIterative bool
-	Ef           int64
-	SearchList   int64
 }
 
 // IterativeFilterQueryHook is an optional extension implemented by QueryHook
-// implementations that manage iterative deferred filter eligibility (Jump 1)
-// and segment-level filter-ratio threshold / search-width scaling (Jump 2).
+// implementations that manage iterative deferred filter eligibility and
+// segment-level filter-ratio threshold / search-width scaling.
 type IterativeFilterQueryHook interface {
-	InitFilterPolicy(raw string) error
 	ShouldUseAutoIterative(input FilterStrategyInput) (useAuto bool, sampleRows int32)
-	DecideSegmentIterative(input SegmentFilterSampleInput) SegmentFilterDecision
+	DecideSegmentIterative(sampledFilterRatio float64) (useIterative bool, searchMultiplier float64)
 }
 
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and

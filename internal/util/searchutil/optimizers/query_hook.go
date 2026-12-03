@@ -187,10 +187,7 @@ func ShouldUseTwoStageSearch(req *querypb.SearchRequest, effectiveSegmentNum int
 	if effectiveSegmentNum < paramtable.Get().AutoIndexConfig.TwoStageSearchMinNumSegments.GetAsInt() || req.GetReq().GetTopk() < paramtable.Get().AutoIndexConfig.TwoStageSearchMinTopk.GetAsInt64() {
 		return false
 	}
-	if req.GetReq().GetSearchType() != internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER {
-		return false
-	}
-	return !hasIterativeFilterSelection(req)
+	return req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
 }
 
 // applyStrictGroupSettings runs after the hook, including when it is disabled.

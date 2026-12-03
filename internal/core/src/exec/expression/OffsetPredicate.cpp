@@ -105,8 +105,8 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
                     ((active[i / 64] >> (i % 64)) & uint64_t{1}) == 0) {
                     continue;
                 }
-                if (ids[i] < 0 ||
-                    static_cast<size_t>(ids[i]) >= worker.owner.view_.row_count) {
+                if (ids[i] < 0 || static_cast<size_t>(ids[i]) >=
+                                      worker.owner.view_.row_count) {
                     return EvalStatus::InvalidArgument;
                 }
                 worker.offsets.push_back(ids[i]);
@@ -129,8 +129,7 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
             TargetBitmapView valid(column->GetValidRawData(), column->size());
             for (size_t i = 0; i < worker.offsets.size(); ++i) {
                 if (valid[i] && truth[i]) {
-                    const auto lane =
-                        active != nullptr ? worker.lanes[i] : i;
+                    const auto lane = active != nullptr ? worker.lanes[i] : i;
                     accepted[lane / 64] |= uint64_t{1} << (lane % 64);
                 }
             }
@@ -143,8 +142,7 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
 }
 
 std::optional<double>
-OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
-                                   int32_t* out_sampled_rows) const {
+OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
     if (requested_rows <= 0 || query_ == nullptr) {
         return std::nullopt;
     }
@@ -216,9 +214,6 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
         if (valid[i] && truth[i]) {
             ++accepted;
         }
-    }
-    if (out_sampled_rows != nullptr) {
-        *out_sampled_rows = static_cast<int32_t>(count);
     }
     return 1.0 - static_cast<double>(accepted) / static_cast<double>(count);
 }
