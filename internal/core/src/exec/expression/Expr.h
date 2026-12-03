@@ -730,8 +730,8 @@ class SegmentExpr : public Expr {
     }
 
     ExprExecPath
-    GetExecPath(bool on_prefetch_thread = false) const {
-        EnsureExecPathDetermined(on_prefetch_thread);
+    GetExecPath() const {
+        EnsureExecPathDetermined();
         return exec_path_;
     }
 
@@ -3255,8 +3255,8 @@ class SegmentExpr : public Expr {
     // decide index paths in DetermineExecPath() and leave RawData for the
     // paths they could not serve; this hook upgrades that RawData to
     // JsonStats when the segment has stats for the field.
-    void
-    FallbackToJsonStatsIfEligible() {
+    bool
+    FallbackToJsonStatsIfEligible(bool on_prefetch_thread) {
         if (exec_path_ == ExprExecPath::RawData &&
             SupportsJsonStatsExecPath() && CanUseJsonStatsAtInit()) {
             // Numeric/bool predicates never read shredded string columns.
@@ -3269,23 +3269,37 @@ class SegmentExpr : public Expr {
                 // the expression result stayed cached.
                 if (TryCacheGet()) {
                     exec_path_ = ExprExecPath::JsonStats;
-                    return;
+                    return true;
                 }
-                auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+                std::shared_ptr<index::JsonKeyStats> stats;
+                try {
+                    stats = segment_->GetJsonStats(op_ctx_, field_id_);
+                } catch (const std::exception&) {
+                    // Capability reads are speculative on the prefetch worker,
+                    // just like projection reads. Leave the path unselected so
+                    // demand can retry and report its own error if still needed.
+                    if (on_prefetch_thread) {
+                        json_stats_path_deferred_.store(
+                            true, std::memory_order_release);
+                        return false;
+                    }
+                    throw;
+                }
                 if (stats == nullptr) {
-                    return;
+                    return true;
                 }
                 if (!stats->CanUseForPath(milvus::Json::pointer(nested_path_),
                                           /*include_descendants=*/
                                           JsonStatsRequiresDescendants())) {
                     if (!SupportsLegacyJsonStatsRecheck()) {
-                        return;
+                        return true;
                     }
                     recheck_legacy_json_stats_nulls_ = true;
                 }
             }
             exec_path_ = ExprExecPath::JsonStats;
         }
+        return true;
     }
 
     virtual bool
@@ -3315,29 +3329,41 @@ class SegmentExpr : public Expr {
         return exec_path_ == ExprExecPath::ScalarIndex;
     }
 
-    void
+    bool
     EnsureExecPathDetermined(bool on_prefetch_thread = false) const {
         if (!exec_path_ready_.load(std::memory_order_acquire)) {
             using Clock = std::chrono::steady_clock;
             const auto start =
                 on_prefetch_thread ? Clock::time_point{} : Clock::now();
             bool selected_here = false;
-            std::call_once(determine_exec_path_once_, [&]() {
+            std::lock_guard lock(determine_exec_path_mutex_);
+            if (!exec_path_ready_.load(std::memory_order_relaxed)) {
                 selected_here = true;
                 exec_path_selected_by_prefetch_ = on_prefetch_thread;
-                // Publish a terminal failure as well as a successful path. Letting
-                // an exception escape can leave pthread_once active on this runtime,
-                // so cleanup's second call would wait forever after prefetch fails.
-                try {
-                    auto self = const_cast<SegmentExpr*>(this);
-                    self->DetermineExecPath();
-                    self->FallbackToJsonStatsIfEligible();
-                    self->RecordExecPath();
-                } catch (...) {
-                    determine_exec_path_error_ = std::current_exception();
+                auto self = const_cast<SegmentExpr*>(this);
+                // Index selection remains one-shot, including terminal errors.
+                // Never let an exception escape pthread_once: cleanup must not
+                // wait forever after a failed prefetch.
+                std::call_once(determine_exec_path_once_, [&]() {
+                    try {
+                        self->DetermineExecPath();
+                    } catch (...) {
+                        determine_exec_path_error_ = std::current_exception();
+                    }
+                });
+                if (!determine_exec_path_error_) {
+                    try {
+                        if (!self->FallbackToJsonStatsIfEligible(
+                                on_prefetch_thread)) {
+                            return false;
+                        }
+                        self->RecordExecPath();
+                    } catch (...) {
+                        determine_exec_path_error_ = std::current_exception();
+                    }
                 }
                 exec_path_ready_.store(true, std::memory_order_release);
-            });
+            }
             // Only the foreground time spent waiting for path selection by
             // prefetch contributes to this metric. A later future join measures
             // only the remaining wait.
@@ -3351,6 +3377,7 @@ class SegmentExpr : public Expr {
         if (determine_exec_path_error_) {
             std::rethrow_exception(determine_exec_path_error_);
         }
+        return true;
     }
 
     // Whether this expression's execution path is a user-visible feature
@@ -3574,7 +3601,10 @@ class SegmentExpr : public Expr {
             op_ctx_->cancellation_token.isCancellationRequested()) {
             return;
         }
-        EnsureExecPathDetermined(/*on_prefetch_thread=*/true);
+        if (json_stats_path_deferred_.load(std::memory_order_acquire) ||
+            !EnsureExecPathDetermined(/*on_prefetch_thread=*/true)) {
+            return;
+        }
         if (exec_path_ == ExprExecPath::JsonStats) {
             PrefetchJsonStats();
             return;
@@ -3677,7 +3707,13 @@ class SegmentExpr : public Expr {
             JoinPrefetch(prefetch_future_);
             return;
         }
-        EnsureExecPathDetermined();
+        // Cleanup may join a skipped leaf through a cache wrapper that ran
+        // prefetch inline. Only Eval or a path consumer should retry its stats
+        // capability read; completed selections still report terminal errors.
+        if (exec_path_ready_.load(std::memory_order_acquire) ||
+            !json_stats_path_deferred_.load(std::memory_order_acquire)) {
+            EnsureExecPathDetermined();
+        }
     }
 
  protected:
@@ -3728,9 +3764,11 @@ class SegmentExpr : public Expr {
     ExprExecPath exec_path_{ExprExecPath::RawData};
     bool recheck_legacy_json_stats_nulls_{false};
     bool legacy_json_stats_validity_unrepaired_{false};
+    std::atomic<bool> json_stats_path_deferred_{false};
+    mutable std::mutex determine_exec_path_mutex_;
     mutable std::once_flag determine_exec_path_once_;
     mutable std::atomic<bool> exec_path_ready_{false};
-    // Written by the once callback and read after std::call_once returns.
+    // Protected by determine_exec_path_mutex_ until exec_path_ready_ is set.
     mutable bool exec_path_selected_by_prefetch_{false};
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.

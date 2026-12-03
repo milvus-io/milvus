@@ -51,6 +51,7 @@
 #include "exec/expression/ExprCacheFlight.h"
 #include "index/Meta.h"
 #include "exec/expression/TermExpr.h"
+#include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/UnaryExpr.h"
 #include "exec/operator/FilterBitsNode.h"
 #include "exec/Task.h"
@@ -896,7 +897,9 @@ EventStringEquals(FieldId field,
 }
 
 void
-CheckStringPredicatePrefetch(StatsLoadFailure failure) {
+CheckStringPredicatePrefetch(StatsLoadFailure failure,
+                             bool explicit_wait = true,
+                             bool wrap_cache = false) {
     const auto segment_id = 3404 + static_cast<int>(failure);
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("json", DataType::JSON);
@@ -918,11 +921,31 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure) {
         3,
         3,
         0);
+    const bool cache_was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto restore_cache = folly::makeGuard(
+        [&] { exec::ExprResCacheManager::SetEnabled(cache_was_enabled); });
+    auto snapshot = segment->CaptureReadSnapshot();
+    std::shared_ptr<exec::Expr> evaluated = predicate;
+    if (wrap_cache) {
+        exec::ExprResCacheManager::SetEnabled(true);
+        predicate->SetSnapshot(snapshot.get());
+        evaluated = std::make_shared<exec::RawExprCacheAdapter>(
+            predicate, nullptr, true);
+    }
     auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(1);
     ASSERT_EQ(counted.translator->LoadCount(), 0);
     counted.translator->FailLoads(failure != StatsLoadFailure::None);
-    predicate->PrefetchAsync(workers);
-    ASSERT_NO_THROW(predicate->WaitPrefetch());
+    evaluated->PrefetchAsync(workers);
+    if (explicit_wait) {
+        ASSERT_NO_THROW(evaluated->WaitPrefetch());
+        ASSERT_NO_THROW(evaluated->WaitPrefetch());
+    } else {
+        // Finish the speculative read without consuming its future. Eval must
+        // retry path selection even when it joins that future itself.
+        // A live Future keeps its executor alive, so joining the pool here
+        // would wait for the very future Eval still needs to consume.
+        folly::via(workers.get(), [] {}).get();
+    }
     EXPECT_EQ(counted.translator->LoadCount(), 1);
     if (failure == StatsLoadFailure::None) {
         auto stats = sealed->GetJsonStats(nullptr, field);
@@ -943,11 +966,14 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure) {
     exec::EvalCtx context(&exec_context);
     VectorPtr rows;
     if (failure == StatsLoadFailure::Persistent) {
-        EXPECT_ANY_THROW(predicate->Eval(context, rows));
+        EXPECT_ANY_THROW(evaluated->Eval(context, rows));
+        EXPECT_EQ(counted.translator->LoadCount(), 2);
+        // A failed demand selection stays terminal for cleanup and later calls.
+        EXPECT_ANY_THROW(evaluated->WaitPrefetch());
         EXPECT_EQ(counted.translator->LoadCount(), 2);
         return;
     }
-    predicate->Eval(context, rows);
+    evaluated->Eval(context, rows);
     EXPECT_EQ(counted.translator->LoadCount(),
               failure == StatsLoadFailure::None ? 1 : 2);
     auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
@@ -1117,6 +1143,21 @@ TEST(JsonStatsLazyInitializationTest,
 
 TEST(JsonStatsLazyInitializationTest, DemandRetriesFailedSpeculativeStatsRead) {
     CheckStringPredicatePrefetch(StatsLoadFailure::Transient);
+}
+
+TEST(JsonStatsLazyInitializationTest,
+     DemandRetriesFailedStatsReadWithoutExplicitWait) {
+    CheckStringPredicatePrefetch(StatsLoadFailure::Transient, false);
+    CheckStringPredicatePrefetch(StatsLoadFailure::Persistent, false);
+}
+
+TEST(JsonStatsLazyInitializationTest, CachedPredicateRetriesFailedStatsRead) {
+    for (bool explicit_wait : {false, true}) {
+        CheckStringPredicatePrefetch(
+            StatsLoadFailure::Transient, explicit_wait, true);
+        CheckStringPredicatePrefetch(
+            StatsLoadFailure::Persistent, explicit_wait, true);
+    }
 }
 
 TEST(JsonStatsLazyInitializationTest, DemandReportsPersistentStatsReadFailure) {
@@ -3392,11 +3433,11 @@ TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
                 auto has_cached_leaf = [&] {
                     exec::ExprResCacheManager::Value cached;
                     cached.active_count = n;
-                    return cache.Get(
-                        exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
-                                                       fixture.snapshot.get(),
-                                                       filter->ToString()),
-                        cached);
+                    return cache.Get(exec::ExprCacheHelper::MakeKey(
+                                         fixture.segment.get(),
+                                         fixture.snapshot.get(),
+                                         filter->CacheSignature()),
+                                     cached);
                 };
                 // A direct filter needs no raw JSON to recover FALSE vs UNKNOWN.
                 // Only complete new-format results may enter the shared cache.
@@ -3542,11 +3583,11 @@ TEST(JsonStatsEmptyStringTest, CachedFiltersDoNotLoadColdStats) {
             ASSERT_EQ(counted.translator->LoadCount(), loads_before + 1);
             exec::ExprResCacheManager::Value cached;
             cached.active_count = raw.size();
-            ASSERT_TRUE(
-                cache.Get(exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
-                                                         fixture.snapshot.get(),
-                                                         filter->ToString()),
-                          cached));
+            ASSERT_TRUE(cache.Get(
+                exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
+                                               fixture.snapshot.get(),
+                                               filter->CacheSignature()),
+                cached));
 
             // Keep the result bitmap cached while making the stats cell cold.
             ASSERT_TRUE(counted.slot->ManualEvictAll());

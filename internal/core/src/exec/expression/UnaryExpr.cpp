@@ -173,6 +173,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         SetHasOffsetInput(true);
     }
     WaitPrefetch();
+    EnsureExecPathDetermined();
     SetHasOffsetInput(input != nullptr);
     tracer::AutoSpan span(
         "PhyUnaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
