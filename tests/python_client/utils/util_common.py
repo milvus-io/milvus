@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+from decimal import Decimal
 
 from utils.util_log import test_log as log
 from yaml import full_load
@@ -125,6 +126,16 @@ def parse_duration_seconds(value):
     if pos != len(text) or not math.isfinite(total) or total <= 0:
         raise ValueError(f"Invalid duration format: {value!r}")
     return total
+
+
+def format_duration_seconds(value):
+    seconds = parse_duration_seconds(value)
+    if seconds.is_integer():
+        return f"{int(seconds)}s"
+    text = f"{Decimal(str(seconds)):f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{text}s"
 
 
 def resolve_wait_signal_timeout(timeout=None, request_duration=None):

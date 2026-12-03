@@ -12,6 +12,7 @@ from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
 from utils.util_common import (
+    format_duration_seconds,
     gen_experiment_config,
     parse_duration_seconds,
     update_key_name,
@@ -192,8 +193,8 @@ class TestChaosApply:
         if "m" in chaos_interval:
             schedule = f"00 */{chaos_interval[:-1]} * * * *"
         update_key_value(chaos_config, "schedule", schedule)
-        # update chaos_duration from string to int with unit second
-        update_key_value(chaos_config, "duration", f"{int(chaos_duration_seconds) // 60}m")
+        # preserve seconds precision when setting the Chaos Mesh fault duration
+        update_key_value(chaos_config, "duration", format_duration_seconds(chaos_duration_seconds))
         if self.deploy_by == "milvus-operator":
             update_key_name(chaos_config, "component", "app.kubernetes.io/component")
         chaos_configs = split_container_kill_configs_by_pod_containers(chaos_config, self.milvus_ns)

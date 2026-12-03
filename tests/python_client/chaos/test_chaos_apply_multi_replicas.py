@@ -10,7 +10,7 @@ import yaml
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import parse_duration_seconds, wait_signal_to_apply_chaos
+from utils.util_common import format_duration_seconds, parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import get_milvus_deploy_tool, get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
@@ -360,9 +360,7 @@ class TestChaosApplyMultiReplicas:
             Event record dict with per-component details.
         """
         release_name = self.release_name
-        duration_str = (
-            f"{int(chaos_duration_seconds) // 60}m" if chaos_duration_seconds >= 60 else f"{chaos_duration_seconds}s"
-        )
+        duration_str = format_duration_seconds(chaos_duration_seconds)
 
         record = {
             "target_rg": target_rg,

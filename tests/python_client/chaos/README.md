@@ -68,16 +68,6 @@ Run multiple test scenario in a category manually(take network partition chaos f
 
    pytest test_chaos.py --host ${Milvus_IP} -v
    ```
-### Automation Scripts
-Run test scenario automatically:
-1. update chaos type and pod in `chaos_test.sh`
-2. run the commands below:
-   ```bash
-   cd /milvus/tests/python_client/chaos
-   # in this step, script will install milvus with replicas_num and run testcase
-   bash chaos_test.sh ${pod} ${chaos_type} ${chaos_task} ${replicas_num}
-   # example: bash chaos_test.sh querynode pod_kill chaos-test 2
-   ```
 ### Nightly 
 still in planning 
 
