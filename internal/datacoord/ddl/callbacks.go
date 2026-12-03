@@ -86,13 +86,7 @@ func (c *Callbacks) StartBroadcastWithCollectionID(ctx context.Context, collecti
 	if err != nil {
 		return nil, err
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(dbName), message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
-	if err != nil {
-		return nil, err
-	}
-	return broadcaster, nil
+	return broadcast.StartCollectionBroadcast(ctx, coll, c.Meta.GetCollectionOrNotFound, message.NewExclusiveCollectionNameResourceKey, broadcast.StartBroadcastWithResourceKeys)
 }
 
 // StartLocalFlushBroadcast serializes local collection operations on either role.
@@ -103,9 +97,7 @@ func (c *Callbacks) StartLocalFlushBroadcast(ctx context.Context, collectionID i
 	if err != nil {
 		return nil, err
 	}
-	return broadcast.StartUnreplicableBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()))
+	return broadcast.StartCollectionBroadcast(ctx, coll, c.Meta.GetCollectionOrNotFound, message.NewExclusiveCollectionNameResourceKey, broadcast.StartUnreplicableBroadcastWithResourceKeys)
 }
 
 // StartBroadcastForRestoreSnapshot starts a broadcast for restore snapshot operations.
@@ -117,15 +109,7 @@ func (c *Callbacks) StartBroadcastForRestoreSnapshot(ctx context.Context, collec
 	if err != nil {
 		return nil, merr.Wrapf(err, "collection %d does not exist", collectionID)
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-
-	b, err := broadcast.StartBroadcastWithResourceKeys(
-		ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
-		message.NewExclusiveSnapshotNameResourceKey(collectionID, snapshotName),
-	)
+	b, err := broadcast.StartCollectionBroadcast(ctx, coll, c.Meta.GetCollectionOrNotFound, message.NewExclusiveCollectionNameResourceKey, broadcast.StartBroadcastWithResourceKeys, message.NewExclusiveSnapshotNameResourceKey(collectionID, snapshotName))
 	if err != nil {
 		return nil, err
 	}

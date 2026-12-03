@@ -156,6 +156,7 @@ type Core struct {
 	idAllocator  allocator.Interface
 	tsoAllocator tso2.Allocator
 
+	partitionInUse func(collectionID, partitionID int64) (bool, error)
 	mixCoord       types.MixCoord
 	streamingCoord *streamingcoord.Server
 	quotaCenter    *QuotaCenter
@@ -418,6 +419,11 @@ func (c *Core) tsLoop() {
 
 func (c *Core) SetProxyCreator(f func(ctx context.Context, addr string, nodeID int64) (types.ProxyClient, error)) {
 	c.proxyCreator = f
+}
+
+// SetPartitionLoadChecker connects local QueryCoord admission to partition DDL.
+func (c *Core) SetPartitionLoadChecker(check func(int64, int64) (bool, error)) {
+	c.partitionInUse = check
 }
 
 func (c *Core) SetMixCoord(s types.MixCoord) error {
@@ -1286,8 +1292,9 @@ func (c *Core) describeCollection(ctx context.Context, in *milvuspb.DescribeColl
 
 func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName string) *milvuspb.DescribeCollectionResponse {
 	resp := &milvuspb.DescribeCollectionResponse{
-		Status: merr.Success(),
-		DbName: dbName,
+		IsMaterializedView: collInfo.MaterializedView != nil,
+		Status:             merr.Success(),
+		DbName:             dbName,
 	}
 
 	// Use the dbName parameter (resolved from the request) for consistency

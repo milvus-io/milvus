@@ -543,7 +543,7 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
-			assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			assert.EqualValues(t, 7, batchStore.walkWithPrefix.Load())
 		})
 	}
 }

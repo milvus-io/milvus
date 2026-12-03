@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1043,23 +1042,6 @@ func isCollectionLoaded(ctx context.Context, mc types.MixCoordClient, collID int
 		}
 	}
 	return false, nil
-}
-
-func isPartitionLoaded(ctx context.Context, mc types.MixCoordClient, collID int64, partID int64) (bool, error) {
-	// get all loading collections
-	resp, err := mc.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
-		CollectionID: collID,
-		PartitionIDs: []int64{partID},
-	})
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		// qc returns error if partition not loaded
-		if errors.Is(err, merr.ErrPartitionNotLoaded) {
-			return false, nil
-		}
-		return false, err
-	}
-
-	return true, nil
 }
 
 func isPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, colName string) (bool, error) {

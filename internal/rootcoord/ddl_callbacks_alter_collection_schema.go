@@ -140,7 +140,7 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 		properties = updateMaxFieldIDProperty(properties, maxAssignedFieldIDFromSchema(schema))
 		schema.Properties = properties
 	}
-	if err := validateSchemaEvolution(coll, schema); err != nil {
+	if err := c.validateMaterializedSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 	if plan.HasFunction() {
@@ -522,7 +522,7 @@ func (c *Core) broadcastAlterCollectionSchemaDrop(ctx context.Context, broadcast
 	if err != nil {
 		return err
 	}
-	if err := validateSchemaEvolution(coll, schema); err != nil {
+	if err := c.validateMaterializedSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 

@@ -604,8 +604,17 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 	}
 	// Publish Summary records and complete coverage before VChannel tasks
 	// can request the new materialization boundary.
+	inserts, deliver, err := r.vchannelManager.PrepareMaterializedInputs(ctx, retained)
+	if err != nil {
+		retained.IntoPoisoned()
+		mlog.Error(ctx, "cannot derive materialized view input", mlog.Err(err))
+		return
+	}
 	if r.summaryManager != nil {
-		r.summaryManager.ObserveMessage(ctx, retained.Message())
+		r.summaryManager.ObserveMessageWithTargets(ctx, retained.Message(), inserts)
+	}
+	if deliver != nil {
+		deliver()
 	}
 	// Ordinary confirmations are PChannel recovery progress, not VChannel
 	// resource events. Keep Tracker/Summary coverage without a shard-wide fanout.

@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
@@ -279,4 +280,42 @@ func TestQueryViewReleaseIsolatesCollectionErrors(t *testing.T) {
 	require.NoError(t, s.waitQueryViewsReleased(t.Context(), 200))
 	require.True(t, registry.HasCollectionShards(100))
 	require.False(t, registry.HasCollectionShards(200))
+}
+
+func TestPartitionDropChecksOldServingAndPreparingScopes(t *testing.T) {
+	s := newReleaseTestServer(t)
+	_, err := s.PartitionInUse(100, 10)
+	require.Error(t, err)
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	s.qviewsRuntime.loadConfigStore = store
+	put := func(ids ...int64) uint64 {
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{CollectionID: 100, PartitionIDs: ids, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}}}))
+		return store.GetConfigVersion(100)
+	}
+	assertUse := func(id int64, want bool) {
+		t.Helper()
+		got, err := s.PartitionInUse(100, id)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	old := put(10, 11)
+	assertUse(10, true)
+	release, err := store.AcquireLoadInfo(t.Context(), 100, old)
+	require.NoError(t, err)
+	defer release()
+	current := put(11)
+	stats := &coordview.ShardStats{}
+	patch := mockey.Mock((*coordview.ShardViewSnapshot).StatsMap).Return(map[qviews.ShardID]*coordview.ShardStats{{ReplicaID: 1, VChannel: "p_100v0"}: stats}).Build()
+	defer patch.UnPatch()
+	stats.UpBySchema = map[int32]coordview.SchemaUpView{1: {LoadInfoVersion: old}, 2: {LoadInfoVersion: current}}
+	assertUse(10, true)
+	delete(stats.UpBySchema, 1)
+	stats.PreparingVersion = &qviews.QueryViewVersion{}
+	stats.PreparingLoadInfoVersion = old
+	assertUse(10, true)
+	stats.PreparingVersion = nil
+	assertUse(10, false)
+	assertUse(11, true)
 }

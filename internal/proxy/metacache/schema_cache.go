@@ -42,5 +42,10 @@ func loadCollectionSchema(ctx context.Context, collection *milvuspb.DescribeColl
 			schema.Fields = append(schema.Fields, field)
 		}
 	}
-	return NewSchemaInfo(schema)
+	info, err := NewSchemaInfo(schema)
+	if err != nil {
+		return nil, err
+	}
+	info.IsMaterializedView = collection.GetIsMaterializedView()
+	return info, nil
 }

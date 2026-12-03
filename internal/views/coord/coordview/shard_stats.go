@@ -48,7 +48,8 @@ type ShardStats struct {
 
 	// PreparingVersion is the version of the current Preparing or Ready view,
 	// if any. Nil when there is no in-flight view.
-	PreparingVersion *qviews.QueryViewVersion
+	PreparingVersion         *qviews.QueryViewVersion
+	PreparingLoadInfoVersion uint64
 
 	// Segments lists every segment currently placed for this shard, keyed by
 	// segmentID. The value is node-level state: the same segment may appear on

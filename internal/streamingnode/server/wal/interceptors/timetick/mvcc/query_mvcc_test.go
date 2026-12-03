@@ -315,3 +315,25 @@ func TestQueryMVCCRetainedACKsDoNotRegressPublishedBarrier(t *testing.T) {
 	require.True(t, ready)
 	require.Zero(t, got)
 }
+
+func TestMaterializedFlushPublishesSourceSnapshot(t *testing.T) {
+	for _, kind := range []message.MessageType{message.MessageTypeFlush, message.MessageTypeManualFlush} {
+		cm := NewQueryMVCCManager(10)
+		cm.ApplyRecoveryBarrier("src", 10)
+		cm.ApplyRecoveryBarrier("other", 10)
+		cm.SetFlushChannelResolver(func(ch string) string {
+			require.Equal(t, "target", ch)
+			return "src"
+		})
+		insert := createQueryTestMessage(t, 20, "src", message.MessageTypeInsert, false, true)
+		flush := createQueryTestMessage(t, 30, "target", kind, false, true)
+		cm.ObserveAppend(flush)
+		require.EqualValues(t, 30, cm.Minimum("src", true))
+		require.EqualValues(t, 10, cm.Minimum("other", true))
+		require.EqualValues(t, 10, cm.Minimum("target", true))
+		publishQueryTestPrefix(t, cm, 30, insert, flush)
+		cm.ObserveAppend(flush)
+		require.Empty(t, cm.pending)
+		require.Equal(t, map[string]QueryVChannelMVCC{"src": {20, 30}, "other": {10, 10}}, cm.frontiers)
+	}
+}

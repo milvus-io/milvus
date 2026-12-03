@@ -59,6 +59,9 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	if coll.MaterializedView != nil || req.GetNewDBName() != req.GetDbName() && len(c.meta.ListMaterializedViewsBySource(coll.CollectionID, false)) > 0 {
+		return merr.WrapErrParameterInvalidMsg("operation is not supported for a bound materialized view: %s", coll.Name)
+	}
 
 	updateMask := &fieldmaskpb.FieldMask{
 		Paths: []string{},

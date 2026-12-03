@@ -40,6 +40,8 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 		CipherEnabled:  true,
 		DMLMessageType: true,
 	},
+	MessageTypeCreateMaterializedView: {ExclusiveRequired: true},
+	MessageTypeDropMaterializedView:   {ExclusiveRequired: true},
 	MessageTypeCreateCollection: {
 		ExclusiveRequired: true,
 	},

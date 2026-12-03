@@ -8064,3 +8064,53 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotAdmissionForDroppedMaterializedView(t *testing.T) {
+	const targetID, sourceID = 12, 10
+	target := &meta.CollectionInfo{ID: targetID, SourceCollectionID: sourceID, DatabaseName: "db", Schema: &schemapb.CollectionSchema{Name: "target"}}
+	source := &meta.CollectionInfo{ID: sourceID, DatabaseName: "db", Schema: &schemapb.CollectionSchema{Name: "source"}}
+	s := &Server{handler: &embeddedHandler{}, snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	snap := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(&datapb.SnapshotInfo{Name: "snap"}, nil).Build()
+	defer snap.UnPatch()
+	get := mockey.Mock((*embeddedHandler).GetCollection).Return(nil, context.Canceled).Build()
+	defer get.UnPatch()
+	closed := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
+	defer closed.UnPatch()
+	drop := func() error {
+		return merr.CheckRPCCall(s.DropSnapshot(t.Context(), &datapb.DropSnapshotRequest{Name: "snap", CollectionId: targetID}))
+	}
+	export := func() error {
+		return merr.CheckRPCCall(s.ExportSnapshot(t.Context(), &datapb.ExportSnapshotRequest{Name: "snap", CollectionId: targetID, TargetS3Path: "s3://bucket/test"}))
+	}
+	require.Error(t, drop())
+	require.Error(t, export())
+	get.Return(nil, nil)
+	require.ErrorIs(t, drop(), merr.ErrCollectionNotFound)
+	require.ErrorIs(t, export(), merr.ErrCollectionNotFound)
+
+	var dropped, shared bool
+	get.To(func(_ *embeddedHandler, _ context.Context, id int64) (*meta.CollectionInfo, error) {
+		if id == sourceID {
+			return source, nil
+		}
+		if dropped {
+			return nil, nil
+		}
+		return target, nil
+	})
+	lock := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		want := []message.ResourceKey{message.NewSharedDBNameResourceKey("db"), message.NewExclusiveCollectionNameResourceKey("db", "source"), message.NewExclusiveSnapshotNameResourceKey(targetID, "snap")}
+		if shared {
+			want[1] = message.NewSharedCollectionNameResourceKey("db", "source")
+			want[2] = message.NewSharedSnapshotNameResourceKey(targetID, "snap")
+		}
+		require.Equal(t, want, keys)
+		dropped = true
+		return &embeddedBroadcastAPI{}, nil
+	}).Build()
+	defer lock.UnPatch()
+	require.ErrorIs(t, drop(), merr.ErrCollectionNotFound)
+	dropped, shared = false, true
+	require.ErrorIs(t, export(), merr.ErrCollectionNotFound)
+}

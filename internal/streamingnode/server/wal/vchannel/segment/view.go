@@ -71,6 +71,7 @@ func newSegmentView(
 		segmentID:                   meta.GetSegmentId(),
 		vchannel:                    meta.GetVchannel(),
 		owner:                       config.owner,
+		materializedView:            config.materializedView,
 	}
 }
 
@@ -171,7 +172,8 @@ func newSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreat
 
 // SegmentView tracks the metadata and durability state of a growing segment.
 type SegmentView struct {
-	mu sync.Mutex
+	materializedView bool
+	mu               sync.Mutex
 
 	// meta is the in-memory segment recovery state. It is updated synchronously
 	// by WAL observe and is used to recover the live write path. Its checkpoint
@@ -342,8 +344,13 @@ func (s *SegmentView) ObserveInsert(
 	for _, assignment := range batch.assignments {
 		s.observeInsertMetaLocked(batch.timeTick, assignment)
 	}
+	if s.materializedView {
+		filtered := batch.inputRows - batch.rows
+		s.pending.filteredRows += filtered
+		s.meta.Stat.ModifiedRows += filtered
+	}
 	s.pending.appendMessage(owned.Clone(), batch.rows, batch.binarySize)
-	if s.flushPolicy != nil && s.flushPolicy.ShouldFlush(s.pending, batch.timeTick) {
+	if (s.materializedView && s.pending.rows == 0) || (s.flushPolicy != nil && s.flushPolicy.ShouldFlush(s.pending, batch.timeTick)) {
 		s.newFlushL1BufferTaskLocked()
 		s.maybeSubmitNextLocked()
 	}
@@ -407,7 +414,17 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 		s.mu.Unlock()
 		return nil
 	}
-	result := s.pendingFlushChunkLocked(targetTimeTick).persisted
+	chunkToWrite := s.pendingFlushChunkLocked(targetTimeTick)
+	if s.materializedView && pack.Rows == 0 {
+		applyInsertStat(s.durableMeta, *chunkToWrite)
+		handles := s.markPendingDataDurableLocked(targetTimeTick)
+		s.mu.Unlock()
+		s.NotifyDataUpdated()
+		releaseMessages(handles)
+		return nil
+	}
+	firstOutput := chunkToWrite.firstOutput
+	result := chunkToWrite.persisted
 	s.mu.Unlock()
 	if result == nil {
 		var err error
@@ -434,7 +451,11 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 	if pack.Meta.GetStat().GetModifiedRows() == pack.Rows {
 		// Only the first data pack publishes StartPosition. Once its recovery
 		// snapshot exists, DataCoord already owns the position across restarts.
-		start = utility.NewMessagePosition(pack.Inserts[0], pack.VChannel)
+		first := pack.Inserts[0]
+		if s.materializedView && firstOutput != nil {
+			first = firstOutput
+		}
+		start = utility.NewMessagePosition(first, pack.VChannel)
 	}
 	checkpoint := utility.NewMessagePosition(pack.Inserts[len(pack.Inserts)-1], pack.VChannel)
 	if err := s.lifecycle.PersistGrowingSegment(ctx, pack.Meta, start, checkpoint); err != nil {
@@ -876,6 +897,9 @@ func (s *SegmentView) flushPackForTimeTickLocked(timetick uint64) *flushPack {
 	pack := chunk.flushPack(s.durableMeta, s.schema)
 	applyInsertStat(pack.Meta, *chunk)
 	pack.Meta.CheckpointTimeTick = chunk.toTimeTick
+	if s.materializedView {
+		pack.Meta.Stat.ModifiedRows = persistedOutputRows(pack.Meta) + chunk.rows
+	}
 	return pack
 }
 
@@ -902,7 +926,7 @@ func applyInsertStat(meta *streamingpb.SegmentAssignmentMeta, chunk writeOnlyIns
 	if meta.Stat == nil {
 		meta.Stat = &streamingpb.SegmentAssignmentStat{}
 	}
-	meta.Stat.ModifiedRows += chunk.rows
+	meta.Stat.ModifiedRows += chunk.rows + chunk.filteredRows
 	meta.Stat.ModifiedBinarySize += chunk.binarySize
 	meta.Stat.LastModifiedTimestamp = tsoutil.PhysicalTime(chunk.toTimeTick).Unix()
 }
@@ -992,4 +1016,17 @@ func (info *SegmentView) ConsumeDirtyAndGetSnapshot() *streamingpb.SegmentAssign
 	}
 	info.pendingDirtySnapshot = proto.Clone(info.durableMeta).(*streamingpb.SegmentAssignmentMeta)
 	return proto.Clone(info.pendingDirtySnapshot).(*streamingpb.SegmentAssignmentMeta)
+}
+
+// Each column group covers the same rows. Count one field per persisted pack.
+func persistedOutputRows(meta *streamingpb.SegmentAssignmentMeta) uint64 {
+	var rows uint64
+	for _, pack := range meta.GetPersistedStorage().GetBinlogs() {
+		if fields := pack.GetFieldBinlog(); len(fields) > 0 {
+			for _, binlog := range fields[0].GetBinlogs() {
+				rows += uint64(binlog.GetEntriesNum())
+			}
+		}
+	}
+	return rows
 }

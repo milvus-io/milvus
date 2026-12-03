@@ -221,6 +221,7 @@ func (s *mixCoordImpl) initInternal() error {
 		s.datacoordServer.SetTiKVClient(s.tikvCli)
 	}
 
+	s.rootcoordServer.SetPartitionLoadChecker(s.queryCoordServer.PartitionInUse)
 	s.rootcoordServer.SetMixCoord(s)
 	s.datacoordServer.SetMixCoord(s)
 	s.queryCoordServer.SetMixCoord(s)
@@ -1713,4 +1714,12 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 
 func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
 	return s.datacoordServer.GetDataViewRetention(ctx, req)
+}
+
+func (s *mixCoordImpl) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return s.rootcoordServer.CreateMaterializedView(ctx, in)
+}
+
+func (s *mixCoordImpl) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	return s.rootcoordServer.DropMaterializedView(ctx, in)
 }

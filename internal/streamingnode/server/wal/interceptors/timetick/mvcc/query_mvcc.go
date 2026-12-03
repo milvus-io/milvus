@@ -25,12 +25,28 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // callbacks merely raise a minimum prefix for Strong reads; they may run after
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
-	mu         sync.Mutex
-	frontiers  map[string]QueryVChannelMVCC
-	pending    map[string]uint64
-	pendingAll uint64
-	through    uint64
-	changed    chan struct{}
+	flushChannel func(string) string
+	mu           sync.Mutex
+	frontiers    map[string]QueryVChannelMVCC
+	pending      map[string]uint64
+	pendingAll   uint64
+	through      uint64
+	changed      chan struct{}
+}
+
+// SetFlushChannelResolver is installed during WAL recovery before admission opens.
+func (cm *QueryMVCCManager) SetFlushChannelResolver(resolve func(string) string) {
+	cm.flushChannel = resolve
+}
+
+func (cm *QueryMVCCManager) publicationChannel(channel string, kind message.MessageType) string {
+	switch kind {
+	case message.MessageTypeFlush, message.MessageTypeManualFlush:
+		if cm.flushChannel != nil {
+			return cm.flushChannel(channel)
+		}
+	}
+	return channel
 }
 
 // ApplyRecoveryBarrier runs for live channels before append admission opens.
@@ -49,7 +65,7 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 	if !msg.IsPersisted() || (msg.TxnContext() != nil && msg.MessageType() != message.MessageTypeCommitTxn) {
 		return
 	}
-	kind, channel, tick := msg.MessageType(), msg.VChannel(), msg.TimeTick()
+	kind, channel, tick := msg.MessageType(), cm.publicationChannel(msg.VChannel(), msg.MessageType()), msg.TimeTick()
 	if kind != message.MessageTypeInsert && !messageutil.AdvancesQueryTransformMVCC(msg) {
 		return
 	}
@@ -140,8 +156,8 @@ func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage,
 			if msg.TimeTick() <= cm.through {
 				continue
 			}
-			cm.applyLocked(msg, insertOnly)
-			channel := msg.VChannel()
+			channel := cm.publicationChannel(msg.VChannel(), msg.MessageType())
+			cm.applyLocked(channel, msg, insertOnly)
 			if cm.pending[channel] <= through {
 				delete(cm.pending, channel)
 			}
@@ -162,11 +178,11 @@ func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage,
 	cm.changed = make(chan struct{})
 }
 
-func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly bool) {
+func (cm *QueryMVCCManager) applyLocked(channel string, msg message.ImmutableMessage, insertOnly bool) {
 	if !msg.IsPersisted() || (msg.TxnContext() != nil && msg.MessageType() != message.MessageTypeCommitTxn) {
 		return
 	}
-	channel, kind, tick := msg.VChannel(), msg.MessageType(), msg.TimeTick()
+	kind, tick := msg.MessageType(), msg.TimeTick()
 	if channel == "" || msg.IsPChannelLevel() {
 		if messageutil.IsPChannelTransformBarrier(kind) {
 			for channel, current := range cm.frontiers {

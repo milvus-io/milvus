@@ -114,6 +114,8 @@ func (m mockMetaTable) GetDatabaseByName(ctx context.Context, dbName string, ts 
 	return m.DescribeDatabaseFunc(ctx, dbName)
 }
 
+func (m mockMetaTable) ListMaterializedViewsBySource(int64, bool) []*model.Collection { return nil }
+
 func (m mockMetaTable) GetAvailableCollectionCount(ctx context.Context, dbID int64) (int, int, bool) {
 	return m.GetAvailableCollectionCountFunc(ctx, dbID)
 }

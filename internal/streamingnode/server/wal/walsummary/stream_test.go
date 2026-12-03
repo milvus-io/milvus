@@ -134,3 +134,21 @@ func TestDataViewRetentionPinsMaterializedDeletes(t *testing.T) {
 	manager.SetDataViewRetention("v1", math.MaxUint64)
 	require.Len(t, manager.computeRetention(), 1)
 }
+
+func TestMaterializedViewSharesDeleteRetention(t *testing.T) {
+	manager := NewManager(ManagerConfig{MaxRetentionBytes: 0})
+	manager.manifest.Chunks = []*streamingpb.PChannelSummaryChunkIndexEntry{{Generation: 1, ObjectSize: 10, Vchannels: []*streamingpb.VChannelSummaryChunkIndex{{Vchannel: "source", Transform: &streamingpb.VChannelSummaryTransformIndex{EndTimeTick: 20}}}}}
+	manager.SetDataViewRetention("source", 100)
+	manager.BindMaterializedView("source", "earlier", 10)
+	manager.BindMaterializedView("source", "later", 25)
+	require.Empty(t, manager.computeRetention())
+	manager.AdvanceGCTimeTick("earlier", 20)
+	manager.SetDataViewRetention("earlier", 12)
+	require.Empty(t, manager.computeRetention())
+	manager.SetDataViewRetention("earlier", 20)
+	require.Len(t, manager.computeRetention(), 1)
+	manager.BindMaterializedView("source", "slow", 5)
+	require.Empty(t, manager.computeRetention())
+	manager.ReleaseMaterializedView("slow")
+	require.Len(t, manager.computeRetention(), 1)
+}

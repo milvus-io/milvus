@@ -19,6 +19,7 @@ package querycoordv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"testing"
@@ -1010,6 +1011,12 @@ func (suite *ServiceSuite) TestLoadPartition() {
 		if suite.loadTypes[collection] != querypb.LoadType_LoadPartition {
 			continue
 		}
+		original, ok := suite.metaStore.GetCollection(collection)
+		suite.Require().True(ok)
+		updated := *original
+		updated.Partitions = append(slices.Clone(original.Partitions), 999)
+		suite.metaStore.PutCollection(&updated)
+
 		req := &querypb.LoadPartitionsRequest{
 			CollectionID: collection,
 			PartitionIDs: append(suite.partitions[collection], 999),

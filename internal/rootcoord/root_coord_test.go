@@ -243,6 +243,7 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 		withTsoAllocator(tso),
 		withBroker(newValidMockBroker()),
 	)
+	core.SetPartitionLoadChecker(func(int64, int64) (bool, error) { return false, nil })
 	registry.ResetRegistration()
 	RegisterDDLCallbacks(core)
 	// TODO: we should merge all coordinator code into one package unit,

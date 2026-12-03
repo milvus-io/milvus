@@ -137,6 +137,11 @@ func (m *Manager) requestMaterializationBacklog(ctx context.Context, now time.Ti
 			if through > max(m.gcFrontiers[vc], m.materializedFrontiers[vc]) {
 				requests[vc] = through
 			}
+			for target, source := range m.materializedSources {
+				if source == vc && through > max(m.materializedStarts[target], m.gcFrontiers[target], m.materializedFrontiers[target]) {
+					requests[target] = through
+				}
+			}
 		}
 	}
 	m.mu.Unlock()

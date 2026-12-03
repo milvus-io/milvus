@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -1213,5 +1214,26 @@ func drainSummary(ctx context.Context, manager *Manager) error {
 		if !progress {
 			return nil
 		}
+	}
+}
+
+func TestMaterializedViewInsertSummaryPersistsWithSource(t *testing.T) {
+	manager, store := newTestManagerWithStore(t)
+	src := newTestIdempotentInsertMessage(t, "source", 100, "client-key", []int64{1, 2, 3}, nil)
+	ids := func(keys ...int64) *schemapb.IDs {
+		return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: keys}}}
+	}
+	manager.ObserveMessageWithTargets(t.Context(), src, map[string]*schemapb.IDs{"hits": ids(1, 3), "empty": ids()})
+	persist(t, manager)
+	sections, _, err := store.ReadChunk(t.Context(), 0, 1)
+	require.NoError(t, err)
+	require.Len(t, sections["source"].Idempotency, 1)
+	for channel, keys := range map[string][]int64{"hits": {1, 3}, "empty": nil} {
+		s := sections[channel]
+		require.Len(t, s.Inserts, 1)
+		require.Equal(t, keys, s.Inserts[0].Ids.GetIntId().GetData())
+		require.Equal(t, src.TimeTick(), s.Inserts[0].SourceTimetick)
+		require.True(t, proto.Equal(s.Inserts[0].SourceMessageId, sections["source"].Inserts[0].SourceMessageId))
+		require.Empty(t, s.Idempotency)
 	}
 }

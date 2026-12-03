@@ -2411,6 +2411,21 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 	return nil
 }
 
+func (s *Server) startSnapshotBroadcast(ctx context.Context, coll *meta.CollectionInfo, snapshotKey message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+	lookup := func(id int64) (*meta.CollectionInfo, error) {
+		info, err := s.handler.GetCollection(ctx, id)
+		if err == nil && info == nil {
+			return nil, merr.WrapErrCollectionNotFound(id)
+		}
+		return info, err
+	}
+	collectionKey := message.NewExclusiveCollectionNameResourceKey
+	if snapshotKey.Shared {
+		collectionKey = message.NewSharedCollectionNameResourceKey
+	}
+	return broadcast.StartCollectionBroadcast(ctx, coll, lookup, collectionKey, broadcast.StartBroadcastWithResourceKeys, snapshotKey)
+}
+
 func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
 	started := time.Now()
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
@@ -2457,8 +2472,6 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
 	collectionID := strconv.FormatInt(req.GetCollectionId(), 10)
 	status := metrics.FailLabel
 	recordDuration := true
@@ -2482,11 +2495,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		}
 	}()
 
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
-		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
-	)
+	broadcaster, err := s.startSnapshotBroadcast(ctx, coll, message.NewExclusiveSnapshotNameResourceKey(coll.ID, req.GetName()))
 	if err != nil {
 		if !collectionCreated() {
 			recordDuration = false
@@ -2559,12 +2568,8 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		mlog.Warn(ctx, "BatchUpdateManifest failed to get collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewSharedCollectionNameResourceKey(dbName, collectionName),
-	)
+	broadcaster, err := broadcast.StartCollectionBroadcast(ctx, coll, s.meta.GetCollectionOrNotFound,
+		message.NewSharedCollectionNameResourceKey, broadcast.StartBroadcastWithResourceKeys)
 	if err != nil {
 		mlog.Warn(context.TODO(), "BatchUpdateManifest failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
@@ -2632,17 +2637,7 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 		mlog.Warn(context.TODO(), "DropSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-
-	// Start broadcast with DB + collection + per-collection snapshot locks.
-	// The snapshot resource key is namespaced by collectionID so DropSnapshot on
-	// (collA, "backup") does not falsely block DropSnapshot on (collB, "backup").
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
-		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
-	)
+	broadcaster, err := s.startSnapshotBroadcast(ctx, coll, message.NewExclusiveSnapshotNameResourceKey(coll.ID, req.GetName()))
 	if err != nil {
 		mlog.Error(context.TODO(), "DropSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
@@ -2871,13 +2866,7 @@ func (s *Server) ExportSnapshot(ctx context.Context, req *datapb.ExportSnapshotR
 			Status: merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())),
 		}, nil
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-	locker, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewSharedCollectionNameResourceKey(dbName, collectionName),
-		message.NewSharedSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
-	)
+	locker, err := s.startSnapshotBroadcast(ctx, coll, message.NewSharedSnapshotNameResourceKey(coll.ID, req.GetName()))
 	if err != nil {
 		mlog.Warn(ctx, "ExportSnapshot failed to acquire resource key lock", mlog.Err(err))
 		return &datapb.ExportSnapshotResponse{Status: merr.Status(err)}, nil
@@ -2888,8 +2877,8 @@ func (s *Server) ExportSnapshot(ctx context.Context, req *datapb.ExportSnapshotR
 		ctx,
 		req.GetCollectionId(),
 		req.GetName(),
-		dbName,
-		collectionName,
+		coll.DatabaseName,
+		coll.Schema.GetName(),
 		req.GetTargetS3Path(),
 		req.GetExternalSpec(),
 	)
@@ -3049,9 +3038,6 @@ func (s *Server) PinSnapshotData(ctx context.Context, req *datapb.PinSnapshotDat
 			Status: merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())),
 		}, nil
 	}
-	dbName := coll.DatabaseName
-	collectionName := coll.Schema.GetName()
-
 	// Acquire a SHARED snapshot-name lock so that:
 	//   - multiple concurrent Pins on the same snapshot can proceed in parallel
 	//     (shared vs shared),
@@ -3065,11 +3051,7 @@ func (s *Server) PinSnapshotData(ctx context.Context, req *datapb.PinSnapshotDat
 	// (b) trigger ErrSnapshotPinned inside the retry-forever loop.
 	//
 	// Lock-only mode: no Broadcast() is called, Close() just releases the keys.
-	locker, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(dbName),
-		message.NewSharedCollectionNameResourceKey(dbName, collectionName),
-		message.NewSharedSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
-	)
+	locker, err := s.startSnapshotBroadcast(ctx, coll, message.NewSharedSnapshotNameResourceKey(coll.ID, req.GetName()))
 	if err != nil {
 		mlog.Warn(context.TODO(), "PinSnapshotData failed to acquire resource key lock", mlog.Err(err))
 		return &datapb.PinSnapshotDataResponse{

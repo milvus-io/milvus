@@ -1805,6 +1805,7 @@ func (t *DescribeCollectionTask) Execute(ctx context.Context) error {
 		t.result.CollectionName = result.GetCollectionName()
 	}
 
+	t.result.IsMaterializedView = result.GetIsMaterializedView()
 	t.result.Schema, err = ProjectDescribeCollectionSchema(result.GetSchema(), false)
 	if err != nil {
 		return err
@@ -2888,32 +2889,6 @@ func (t *DropPartitionTask) PreExecute(ctx context.Context) error {
 
 	if err := validatePartitionTag(partitionTag, true); err != nil {
 		return err
-	}
-
-	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
-	if err != nil {
-		return err
-	}
-	partID, err := t.GetMetaCache().GetPartitionID(ctx, t.GetDbName(), t.GetCollectionName(), t.GetPartitionName())
-	if err != nil {
-		if errors.Is(merr.ErrPartitionNotFound, err) || errors.Is(merr.ErrCollectionNotFound, err) || errors.Is(merr.ErrDatabaseNotFound, err) {
-			return nil
-		}
-		return err
-	}
-
-	collLoaded, err := isCollectionLoaded(ctx, t.mixCoord, collID)
-	if err != nil {
-		return err
-	}
-	if collLoaded {
-		loaded, err := isPartitionLoaded(ctx, t.mixCoord, collID, partID)
-		if err != nil {
-			return err
-		}
-		if loaded {
-			return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
-		}
 	}
 
 	return nil

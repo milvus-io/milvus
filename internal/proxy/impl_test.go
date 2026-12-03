@@ -4445,3 +4445,20 @@ func TestRegisterRestRouterOnlyPublishesConsolePaths(t *testing.T) {
 			route.Method, route.Path)
 	}
 }
+
+func TestMaterializedViewDDLRejectsInvalidRequests(t *testing.T) {
+	node := &Proxy{}
+	for _, state := range []commonpb.StateCode{commonpb.StateCode_Abnormal, commonpb.StateCode_Healthy} {
+		node.UpdateStateCode(state)
+		create := &milvuspb.CreateMaterializedViewRequest{MaterializedViewName: "bad.name"}
+		created, err := node.CreateMaterializedView(t.Context(), create)
+		require.NoError(t, err)
+		require.Error(t, merr.Error(created.Status))
+		require.Empty(t, create.DbName)
+		drop := &milvuspb.DropMaterializedViewRequest{MaterializedViewName: "bad.name"}
+		dropped, err := node.DropMaterializedView(t.Context(), drop)
+		require.NoError(t, err)
+		require.Error(t, merr.Error(dropped.Status))
+		require.Empty(t, drop.DbName)
+	}
+}

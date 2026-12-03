@@ -198,6 +198,13 @@ func (kc *Catalog) CreateCollection(ctx context.Context, coll *model.Collection,
 // type-switch case (accumulated into a single txn.Builder) apply the exact
 // same kv encoding.
 func buildCollectionKV(coll *model.Collection) (string, string, error) {
+	if coll.MaterializedView != nil {
+		record := proto.CloneOf(coll.MaterializedView)
+		record.Meta.CollectionState = &coll.State
+		record.Meta.UpdateTimetick = coll.UpdateTimestamp
+		value, err := proto.Marshal(record)
+		return materializedViewKey(coll.DBID, coll.CollectionID), string(value), err
+	}
 	k := BuildCollectionKey(coll.DBID, coll.CollectionID)
 	collInfo := model.MarshalCollectionModel(coll)
 	v, err := proto.Marshal(collInfo)
@@ -213,6 +220,9 @@ func buildCollectionKV(coll *model.Collection) (string, string, error) {
 // Catalog.Update's CollectionEntry/ActionAdd type-switch case apply the exact
 // same kv encoding.
 func buildCreateCollectionChildKvs(coll *model.Collection) (map[string]string, error) {
+	if coll.MaterializedView != nil {
+		return nil, nil
+	}
 	kvs := map[string]string{}
 
 	// save partition info to new path.
@@ -573,6 +583,16 @@ func (kc *Catalog) loadChildMetadata(ctx context.Context, collection *model.Coll
 
 func (kc *Catalog) GetCollectionByID(ctx context.Context, dbID int64, ts typeutil.Timestamp, collectionID typeutil.UniqueID) (*model.Collection, error) {
 	collMeta, err := kc.loadCollection(ctx, dbID, collectionID, ts)
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		raw, loadErr := kc.Txn.Load(ctx, materializedViewKey(dbID, collectionID))
+		if errors.Is(loadErr, merr.ErrIoKeyNotFound) || loadErr == nil && IsTombstone(raw) {
+			return nil, err
+		}
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return decodeMaterializedView([]byte(raw))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -635,6 +655,9 @@ func buildDropCollectionKeys(collectionInfo *model.Collection) (string, []string
 			BuildAliasKey(alias),
 			BuildAliasKeyWithDB(collectionInfo.DBID, alias),
 		)
+	}
+	if collectionInfo.MaterializedView != nil {
+		return materializedViewKey(collectionInfo.DBID, collectionInfo.CollectionID), delMetakeysSnap
 	}
 	// Snapshot will list all (k, v) pairs and then use Txn.MultiSave to save tombstone for these keys when it prepares
 	// to remove a prefix, so though we have very few prefixes, the final operations may exceed the max txn number.
@@ -760,6 +783,13 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 }
 
 func (kc *Catalog) AlterCollection(ctx context.Context, oldColl *model.Collection, newColl *model.Collection, alterType metastore.AlterType, ts typeutil.Timestamp, fieldModify bool) error {
+	if alterType == metastore.MODIFY && oldColl.MaterializedView != nil {
+		k, v, err := buildCollectionKV(newColl)
+		if err != nil {
+			return err
+		}
+		return kc.Txn.Save(ctx, k, v)
+	}
 	switch alterType {
 	case metastore.MODIFY:
 		return kc.alterModifyCollection(ctx, oldColl, newColl, ts, fieldModify)
@@ -911,6 +941,15 @@ func (kc *Catalog) GetCollectionByName(ctx context.Context, dbID int64, dbName s
 		}
 	}
 
+	views, err := kc.listMaterializedViews(ctx, dbID)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range views {
+		if v.Name == collectionName {
+			return v, nil
+		}
+	}
 	return nil, merr.WrapErrCollectionNotFoundWithDB(dbName, collectionName, fmt.Sprintf("timestamp = %d", ts))
 }
 
@@ -963,7 +1002,11 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 		return nil, err
 	}
 	mlog.Info(ctx, "unmarshal all collection details cost", mlog.Int64("db", dbID), mlog.Duration("cost", time.Since(start)))
-	return colls, nil
+	views, err := kc.listMaterializedViews(ctx, dbID)
+	if err != nil {
+		return nil, err
+	}
+	return append(colls, views...), nil
 }
 
 // fixDefaultDBIDConsistency fix dbID consistency for collectionInfo.

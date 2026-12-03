@@ -43,6 +43,9 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 	if err != nil {
 		return err
 	}
+	if coll.MaterializedView != nil || len(c.meta.ListMaterializedViewsBySource(coll.CollectionID, false)) > 0 {
+		return merr.WrapErrParameterInvalidMsg("operation is not supported for a bound materialized view: %s", coll.Name)
+	}
 
 	header := &messagespb.TruncateCollectionMessageHeader{
 		DbId:         coll.DBID,

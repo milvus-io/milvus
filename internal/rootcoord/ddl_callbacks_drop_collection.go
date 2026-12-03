@@ -72,6 +72,11 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 	msg := result.Message
 	header := msg.Header()
 	body := msg.MustBody()
+	for _, target := range c.meta.ListMaterializedViewsBySource(header.CollectionId, true) {
+		if err := c.releaseMaterializedCollection(ctx, target, result.Results, msg.BroadcastHeader().BroadcastID); err != nil {
+			return err
+		}
+	}
 	for vchannel, result := range result.Results {
 		collectionID := msg.Header().CollectionId
 		if funcutil.IsControlChannel(vchannel) {

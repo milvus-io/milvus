@@ -35,6 +35,7 @@ import (
 // ShallowClone: they are read-only. To change a field, replace it with
 // a modified CloneField, or modify a Clone of the collection.
 type Collection struct {
+	MaterializedView  *pb.MaterializedViewInfo // Immutable catalog record for a derived collection.
 	TenantID          string
 	DBID              int64
 	CollectionID      int64
@@ -78,6 +79,7 @@ func (c *Collection) Available() bool {
 
 func (c *Collection) ShallowClone() *Collection {
 	return &Collection{
+		MaterializedView:     c.MaterializedView,
 		TenantID:             c.TenantID,
 		DBID:                 c.DBID,
 		CollectionID:         c.CollectionID,
@@ -119,6 +121,7 @@ func (c *Collection) Clone() *Collection {
 		}
 	}
 	return &Collection{
+		MaterializedView:     c.MaterializedView,
 		TenantID:             c.TenantID,
 		DBID:                 c.DBID,
 		CollectionID:         c.CollectionID,

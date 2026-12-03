@@ -33,9 +33,9 @@ func TestFunctionBackfillAdmissionPrecedesBroadcast(t *testing.T) {
 			},
 		}
 	}
-	// A nil broadcaster and uninitialized Core make any allocation/broadcast
+	// A nil broadcaster and allocator make any allocation/broadcast
 	// before rejection fail this test. Direct Coord callers bypass Proxy guards.
-	core := &Core{}
+	core := &Core{meta: newMockMetaTable()}
 	for _, item := range items {
 		t.Run(item.Key, func(t *testing.T) {
 			require.NoError(t, Params.Save(item.Key, "false"))

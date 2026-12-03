@@ -83,6 +83,7 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 	schema := collectionSchemaPB(coll, dbName)
 	return &metacache.CollectionInfo{
 		ID:                 coll.CollectionID,
+		SourceCollectionID: coll.MaterializedView.GetMeta().GetSourceBinding().GetSourceCollectionId(),
 		Schema:             schema,
 		State:              state,
 		Partitions:         partitions,
