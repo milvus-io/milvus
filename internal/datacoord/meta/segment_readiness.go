@@ -17,7 +17,19 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// PK-ready policy values for dataCoord.segmentPKReadyPolicy (design §5.3).
+// auto is the default and falls back to the legacy sortCompaction.enable
+// switch; the other values are explicit collection-level policies.
+const (
+	pkReadyPolicyAuto      = "auto"
+	pkReadyPolicySorted    = "sorted"
+	pkReadyPolicyPkIndexed = "pk_indexed"
+	pkReadyPolicyEither    = "either"
+	pkReadyPolicyNone      = "none"
 )
 
 // segmentReadiness is the shared write-time readiness predicate for segment
@@ -30,8 +42,9 @@ import (
 //   - index: every target index on the collection is Finished for the segment,
 //     unless the collection has no index requirement or the small sorted-leaf
 //     exemption applies;
-//   - sort: the segment carries the sorted flag when sort compaction is enabled
-//     and the collection is not external;
+//   - sort: the segment satisfies the collection's PK-ready policy
+//     (dataCoord.segmentPKReadyPolicy: sorted / pk_indexed / either / none)
+//     when the gate applies and the collection is not external;
 //   - stats: text / JSON-key stats have been written back (the same needDo*
 //     artifact checks also used by statsInspector, without scheduling gates);
 //   - schema: the segment's SchemaVersion is not behind the collection's.
@@ -49,9 +62,13 @@ type segmentReadiness struct {
 	HasIndex       bool
 	TargetFieldIDs []int64
 
-	// Sort term: requires the sorted flag when enableSortCompaction() and the
-	// collection is not external.
+	// Sort term: how a segment earns PK-lookup readiness. The collection-level
+	// policy (design §5.3) is resolved once from dataCoord.segmentPKReadyPolicy
+	// (auto falls back to EnableSortCompaction); RequireSorted is the gate
+	// boolean — none removes the gate entirely, every other policy gates on
+	// when the collection is not external.
 	RequireSorted bool
+	pkPolicy      string
 
 	// Stats term.
 	RequireTextStats     bool
@@ -76,12 +93,14 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	if collection == nil || collection.Schema == nil {
 		return nil
 	}
+	policy := resolvePKReadyPolicy()
 	r := &segmentReadiness{
 		collectionID:         collection.ID,
 		collection:           collection,
 		indexMeta:            m.IndexCatalog,
 		SchemaVersion:        collection.Schema.GetVersion(),
-		RequireSorted:        EnableSortCompaction() && !collection.IsExternal(),
+		RequireSorted:        policy != pkReadyPolicyNone && !collection.IsExternal(),
+		pkPolicy:             policy,
 		minRowsToEnableIndex: Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64(),
 	}
 
@@ -130,7 +149,7 @@ func (r *segmentReadiness) Ready(segment *SegmentInfo) bool {
 	}
 	return r.DataReady(segment) &&
 		r.IndexReady(segment) &&
-		r.SortReady(segment) &&
+		r.PKLookupReady(segment) &&
 		r.StatsReady(segment) &&
 		r.SchemaReady(segment)
 }
@@ -182,13 +201,68 @@ func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
-// sortReady requires the sorted flag when sort compaction is enabled for the
-// collection and the collection is not external.
-func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
+// resolvePKReadyPolicy returns the effective collection-level PK-ready policy
+// from dataCoord.segmentPKReadyPolicy (design §5.3). auto (or an empty value)
+// falls back to the legacy sortCompaction.enable switch: true -> sorted,
+// false -> none — byte-identical to today's gate for existing deployments.
+// An unknown value degrades to the same legacy behavior rather than guess: an
+// operator typo never over-permits readiness.
+func resolvePKReadyPolicy() string {
+	policy := Params.DataCoordCfg.SegmentPKReadyPolicy.GetValue()
+	switch policy {
+	case pkReadyPolicySorted, pkReadyPolicyPkIndexed, pkReadyPolicyEither, pkReadyPolicyNone:
+		return policy
+	default: // empty, auto, or an unknown value -> legacy fallback
+		if EnableSortCompaction() {
+			return pkReadyPolicySorted
+		}
+		return pkReadyPolicyNone
+	}
+}
+
+// PKLookupReady is the policy dispatch over the old SortReady (design §5.3):
+// a segment can serve PK queries when the collection's PK-ready policy accepts
+// one of the access paths —
+//
+//   - sorted (data_sorted, the legacy default): physically PK-ordered, the PK
+//     column is the access path — the legacy
+//     `GetIsSorted() || GetIsSortedByNamespace()` logic, byte-identical for
+//     existing collections; a pk_indexed artifact does not exempt;
+//   - pk_indexed (STL_SORT/OTHER): a PK lookup index artifact is persisted —
+//     `GetPKIndexReady()` (etcd track: SegmentIndex row State=Finished;
+//     manifest track: _index/ artifact entry present). A pk_indexed segment
+//     whose type is UNKNOWN (zero) carries no usable lookup index: a bug or
+//     legacy metadata must not grant the exemption; a data_sorted segment does
+//     not exempt;
+//   - either: sorted OR pk_indexed — accepts segments upgraded from the legacy
+//     sorted layout while the fleet migrates to the index strategy;
+//   - none: no PK-ready gate — every segment is ready (today's behavior when
+//     sort compaction is disabled).
+//
+// When the resolved policy leaves the gate off (none), or the collection is
+// external, every segment is ready.
+func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	// data_sorted is the legacy access path; pk_indexed is an explicit
+	// per-segment opt-in that must carry a persisted artifact of a real
+	// implementation (UNKNOWN is the reserved proto3 zero).
+	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	pkIndexed := segment.GetPkIndexed() &&
+		segment.GetPkIndexType() != datapb.PKIndexType_PK_INDEX_TYPE_UNKNOWN &&
+		segment.GetPkIndexReady()
+	switch r.pkPolicy {
+	case pkReadyPolicySorted:
+		return dataSorted
+	case pkReadyPolicyPkIndexed:
+		return pkIndexed
+	case pkReadyPolicyEither:
+		return dataSorted || pkIndexed
+	}
+	// resolvePKReadyPolicy never returns none/auto/unknown here (they gate off
+	// or degrade to sorted); keep the strictest fallback as a defense in depth.
+	return dataSorted
 }
 
 // statsReady checks produced artifacts independently of scheduling eligibility.
