@@ -74,7 +74,8 @@ NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
                                CPluginContext* c_plugin_context,
                                int64_t collection_id,
                                const char* external_source,
-                               const char* external_spec);
+                               const char* external_spec,
+                               int64_t buffer_size);
 
 /**
  * @brief Creates a new packed FFI reader from explicit column groups.
@@ -93,7 +94,8 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
                                    CPluginContext* c_plugin_context,
                                    int64_t collection_id,
                                    const char* external_source,
-                                   const char* external_spec);
+                                   const char* external_spec,
+                                   int64_t buffer_size);
 
 /**
  * @brief Gets an ArrowArrayStream from the FFI reader for streaming data access.

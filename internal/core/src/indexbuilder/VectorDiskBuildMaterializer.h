@@ -211,7 +211,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     index::BuilderInputSpec input_spec_;
     Builder builder_;
     milvus::OpContext* op_context_{nullptr};
-    std::unique_ptr<uint8_t[]> input_;
+    knowhere::DataSet::TensorPtr input_;
 };
 
 }  // namespace milvus::indexbuilder

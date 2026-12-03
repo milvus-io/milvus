@@ -250,7 +250,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     bool consumed_{false};
     State state_;
     milvus::OpContext* op_context_{nullptr};
-    std::unique_ptr<uint8_t[]> input_;
+    knowhere::DataSet::TensorPtr input_;
 };
 
 }  // namespace milvus::indexbuilder

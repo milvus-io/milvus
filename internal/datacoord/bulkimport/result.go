@@ -68,8 +68,7 @@ func validateReshardManifest(manifest *importv3pb.ReshardManifest) error {
 	}
 	seen := make(map[string]struct{}, len(manifest.GetFragments()))
 	for _, fragment := range manifest.GetFragments() {
-		// LogicalBytes is the fragment's normalized decoded bytes; it only sizes
-		// segment plans, so the check stays a non-negativity guard.
+		// Older manifests may omit logical bytes; preserve those tasks during recovery.
 		if fragment == nil || fragment.GetPath() == "" || fragment.GetRows() < 0 || fragment.GetLogicalBytes() < 0 || fragment.GetVchannelIndex() < 0 || fragment.GetPartitionId() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("invalid reshard fragment descriptor")
 		}

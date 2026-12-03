@@ -108,6 +108,12 @@ WriteRawData(const std::string& path, const void* data, size_t bytes) {
                   strerror(errno));
     }
     WriteAll(fd, data, bytes, path, "vector build input");
+    if (::fsync(fd) != 0) {
+        ThrowInfo(FileWriteFailed,
+                  "failed to fsync vector build input {}: {}",
+                  path,
+                  strerror(errno));
+    }
     if (::close(std::exchange(fd, -1)) != 0) {
         ThrowInfo(FileWriteFailed,
                   "failed to close vector build input {}: {}",
@@ -2067,16 +2073,7 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
         auto read = [&]() -> arrow::Result<size_t> {
             auto columns = std::make_shared<std::vector<std::string>>(
                 std::vector<std::string>{column});
-            auto reader_properties =
-                std::make_shared<milvus_storage::api::Properties>(*properties);
-            const auto error = milvus_storage::api::SetValue(
-                *reader_properties,
-                PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
-                "bytes");
-            if (error.has_value()) {
-                return arrow::Status::Invalid(
-                    PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, ": ", *error);
-            }
+            auto reader_properties = MakeInternalProperties(properties);
             auto reader = milvus_storage::api::Reader::create(
                 column_groups, nullptr, columns, reader_properties);
             if (PluginLoader::GetInstance().getCipherPlugin()) {
@@ -2092,93 +2089,97 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
                                   reader->get_chunk_reader_async(i, columns)
                                       .via(pool.get())
                                       .get());
-            std::vector<int64_t> chunk_indices(
-                chunks->total_number_of_chunks());
-            std::iota(chunk_indices.begin(), chunk_indices.end(), 0);
-            auto batches_future =
-                chunks->get_chunks_async(chunk_indices, parallelism)
-                    .via(pool.get());
-            // Keep the reader alive if allocation fails while I/O is in flight.
-            auto wait_for_read = folly::makeGuard([&] {
-                if (batches_future.valid()) {
-                    batches_future.wait();
-                }
-            });
             const auto row_bytes =
                 vector_bytes_per_element(type, context.indexMeta.dim);
+            const size_t total_chunks = chunks->total_number_of_chunks();
             auto* destination = allocate();
-            // The parallel copies establish destination pages after decoding.
-            ARROW_ASSIGN_OR_RAISE(auto batches,
-                                  std::move(batches_future).get());
-            std::vector<folly::Future<arrow::Status>> copies;
-            copies.reserve(std::min(batches.size(), parallelism));
-            std::vector<size_t> offsets;
-            offsets.reserve(batches.size());
-            // An input error or submission failure must not release the
-            // destination while previously submitted copies are still writing.
-            auto wait_for_copies = folly::makeGuard([&] {
-                for (auto& copy : copies) {
-                    if (copy.valid()) {
-                        copy.wait();
-                    }
-                }
-            });
+
+            // Stream in bounded chunk rounds so decoded Arrow batches for only
+            // one window coexist with the target tensor (~1x peak RSS).
+            constexpr size_t kReadRounds = 4;
+            const size_t window_chunks =
+                std::max<size_t>(1, (total_chunks + kReadRounds - 1) / kReadRounds);
             size_t rows = 0;
-            // Storage restores chunk order after asynchronous completion.
-            // Assign disjoint destinations in that order; copies can then run
-            // independently on the existing read pool.
-            for (auto& batch : batches) {
-                if (batch->num_columns() != 1) {
-                    return arrow::Status::Invalid(
-                        "Vector input requires a single projected column");
+            for (size_t chunk_begin = 0; chunk_begin < total_chunks;
+                 chunk_begin += window_chunks) {
+                const size_t chunk_end =
+                    std::min(total_chunks, chunk_begin + window_chunks);
+                std::vector<int64_t> win_indices(chunk_end - chunk_begin);
+                std::iota(win_indices.begin(), win_indices.end(),
+                          static_cast<int64_t>(chunk_begin));
+                ARROW_ASSIGN_OR_RAISE(
+                    auto batches,
+                    chunks->get_chunks_async(win_indices, parallelism)
+                        .via(pool.get())
+                        .get());
+
+                std::vector<size_t> offsets;
+                offsets.reserve(batches.size());
+                for (auto& batch : batches) {
+                    if (batch->num_columns() != 1) {
+                        return arrow::Status::Invalid(
+                            "Vector input requires a single projected column");
+                    }
+                    if (rows > expected_rows ||
+                        batch->num_rows() > expected_rows - rows) {
+                        return arrow::Status::Invalid(
+                            "Vector input does not match its destination");
+                    }
+                    offsets.push_back(rows * row_bytes);
+                    rows += batch->num_rows();
                 }
-                if (rows > expected_rows ||
-                    batch->num_rows() > expected_rows - rows) {
-                    return arrow::Status::Invalid(
-                        "Vector input does not match its destination");
+
+                std::vector<folly::Future<arrow::Status>> copies;
+                const auto copy_tasks = std::min(batches.size(), parallelism);
+                copies.reserve(copy_tasks);
+                auto wait_for_copies = folly::makeGuard([&] {
+                    for (auto& copy : copies) {
+                        if (copy.valid()) {
+                            copy.wait();
+                        }
+                    }
+                });
+                for (size_t task = 0; task < copy_tasks; ++task) {
+                    const auto first = task * batches.size() / copy_tasks;
+                    const auto last = (task + 1) * batches.size() / copy_tasks;
+                    copies.push_back(folly::via(
+                        pool.get(), [&, first, last]() -> arrow::Status {
+                            for (size_t index = first; index < last; ++index) {
+                                const auto& batch = batches[index];
+                                if (batch->num_rows() == 0) {
+                                    batches[index].reset();
+                                    continue;
+                                }
+                                auto values = batch->column(0);
+                                if (values->type_id() !=
+                                        arrow::Type::FIXED_SIZE_BINARY ||
+                                    values->null_count() != 0) {
+                                    return arrow::Status::Invalid(
+                                        "Vector input requires non-null "
+                                        "fixed-size binary values");
+                                }
+                                auto binary = std::static_pointer_cast<
+                                    arrow::FixedSizeBinaryArray>(values);
+                                if (binary->byte_width() != row_bytes) {
+                                    return arrow::Status::Invalid(
+                                        "Vector input does not match its "
+                                        "destination");
+                                }
+                                std::memcpy(destination + offsets[index],
+                                            binary->raw_values(),
+                                            batch->num_rows() * row_bytes);
+                                batches[index].reset();
+                            }
+                            return arrow::Status::OK();
+                        }));
                 }
-                offsets.push_back(rows * row_bytes);
-                rows += batch->num_rows();
+                for (auto& copy : copies) {
+                    ARROW_RETURN_NOT_OK(std::move(copy).get());
+                }
             }
             if (rows != expected_rows) {
                 return arrow::Status::Invalid(
                     "Vector input returned an unexpected row count");
-            }
-            // Group adjacent batches into a bounded number of copy tasks.
-            // Each task still starts only after every read/decode completed.
-            const auto copy_tasks = std::min(batches.size(), parallelism);
-            for (size_t task = 0; task < copy_tasks; ++task) {
-                const auto first = task * batches.size() / copy_tasks;
-                const auto last = (task + 1) * batches.size() / copy_tasks;
-                copies.push_back(
-                    folly::via(pool.get(), [&, first, last]() -> arrow::Status {
-                        for (size_t index = first; index < last; ++index) {
-                            const auto& batch = batches[index];
-                            auto values = batch->column(0);
-                            if (values->type_id() !=
-                                    arrow::Type::FIXED_SIZE_BINARY ||
-                                values->null_count() != 0) {
-                                return arrow::Status::Invalid(
-                                    "Vector input requires non-null fixed-size "
-                                    "binary values");
-                            }
-                            auto binary = std::static_pointer_cast<
-                                arrow::FixedSizeBinaryArray>(values);
-                            if (binary->byte_width() != row_bytes) {
-                                return arrow::Status::Invalid(
-                                    "Vector input does not match its "
-                                    "destination");
-                            }
-                            std::memcpy(destination + offsets[index],
-                                        binary->raw_values(),
-                                        batch->num_rows() * row_bytes);
-                            batches[index].reset();
-                        }
-                        return arrow::Status::OK();
-                    }));
-            }
-            for (auto& copy : copies) {
-                ARROW_RETURN_NOT_OK(std::move(copy).get());
             }
             return rows;
         }();
@@ -2334,8 +2335,9 @@ VisitFieldDataFromManifestPaged(
 
     auto needed_cols_ptr =
         std::make_shared<std::vector<std::string>>(needed_columns);
+    auto scan_properties = MakeInternalProperties(loon_ffi_properties);
     auto reader = milvus_storage::api::Reader::create(
-        column_groups, reader_schema, needed_cols_ptr, loon_ffi_properties);
+        column_groups, reader_schema, needed_cols_ptr, std::move(scan_properties));
 
     if (!(reader != nullptr)) {
         ThrowInfo(ErrorCode::FileReadFailed, "Failed to create reader");
@@ -2647,21 +2649,6 @@ VisitFieldDataFromManifestPaged(
             chunk_indices[0],
             parallel_degree);
 
-        auto chunks_result =
-            chunk_reader->get_chunks(chunk_indices, parallel_degree);
-        if (!chunks_result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(chunks_result.status());
-            ThrowInfo(error.get_error_code(),
-                      "Failed to read chunks: {}",
-                      error.what());
-        }
-        auto batches = chunks_result.ValueOrDie();
-
-        // Compute the intra-chunk offset for the first batch.
-        // The first chunk returned starts at a global row index equal to
-        // sum(chunk_rows[0..first_chunk_index-1]).  The requested range
-        // starts at signed_offset, so we must skip the leading rows in
-        // the first batch that precede the requested range.
         int64_t first_chunk_global_start = 0;
         for (int64_t ci = 0; ci < static_cast<int64_t>(chunk_indices[0]);
              ci++) {
@@ -2672,59 +2659,105 @@ VisitFieldDataFromManifestPaged(
                    "skip_in_first must be non-negative, got: " +
                        std::to_string(skip_in_first));
 
+        // Partition chunk_indices into bounded inflight windows so max_rows > 0
+        // honors max_inflight_bytes instead of buffering all chunks at once.
+        std::vector<uint64_t> chunk_estimated_sizes;
+        if (max_inflight_bytes > 0) {
+            auto sz_res = chunk_reader->get_chunk_estimated_size();
+            if (sz_res.ok()) {
+                chunk_estimated_sizes = std::move(sz_res).ValueOrDie();
+            }
+        }
         int64_t consumed_rows = 0;
-        for (size_t i = 0; i < batches.size(); i++) {
-            batch = batches[i];
-            int64_t num_rows = batch->num_rows();
-            if (num_rows == 0) {
-                continue;
+        size_t chunk_cursor = 0;
+        bool is_very_first_batch = true;
+        while (chunk_cursor < chunk_indices.size() && !stopped &&
+               consumed_rows < effective_rows) {
+            std::vector<int64_t> win_chunks;
+            size_t win_bytes = 0;
+            while (chunk_cursor < chunk_indices.size()) {
+                int64_t cid = chunk_indices[chunk_cursor];
+                size_t est_bytes = 0;
+                if (cid >= 0 &&
+                    static_cast<size_t>(cid) < chunk_estimated_sizes.size()) {
+                    est_bytes = chunk_estimated_sizes[static_cast<size_t>(cid)];
+                }
+                if (!win_chunks.empty() && max_inflight_bytes > 0 &&
+                    win_bytes + est_bytes > max_inflight_bytes) {
+                    break;
+                }
+                win_chunks.push_back(cid);
+                win_bytes += est_bytes;
+                ++chunk_cursor;
+                if (max_inflight_bytes > 0 && win_bytes >= max_inflight_bytes) {
+                    break;
+                }
             }
 
-            // Slice the first batch to skip rows before the requested
-            // offset, and slice any batch that would exceed effective_rows.
-            int64_t slice_offset = 0;
-            int64_t slice_length = num_rows;
-            if (i == 0 && skip_in_first > 0) {
-                slice_offset = skip_in_first;
-                slice_length -= skip_in_first;
+            auto chunks_result =
+                chunk_reader->get_chunks(win_chunks, parallel_degree);
+            if (!chunks_result.ok()) {
+                auto error =
+                    milvus_storage::ToSegcoreError(chunks_result.status());
+                ThrowInfo(error.get_error_code(),
+                          "Failed to read chunks: {}",
+                          error.what());
             }
-            int64_t remaining = effective_rows - consumed_rows;
-            if (slice_length > remaining) {
-                slice_length = remaining;
-            }
+            auto batches = chunks_result.ValueOrDie();
+            for (size_t i = 0; i < batches.size(); i++) {
+                batch = batches[i];
+                int64_t num_rows = batch->num_rows();
+                if (num_rows == 0) {
+                    continue;
+                }
 
-            if (slice_offset != 0 || slice_length != num_rows) {
-                batch = batch->Slice(slice_offset, slice_length);
-                num_rows = batch->num_rows();
-            }
+                int64_t slice_offset = 0;
+                int64_t slice_length = num_rows;
+                if (is_very_first_batch && skip_in_first > 0) {
+                    slice_offset = skip_in_first;
+                    slice_length -= skip_in_first;
+                }
+                is_very_first_batch = false;
+                int64_t remaining = effective_rows - consumed_rows;
+                if (slice_length > remaining) {
+                    slice_length = remaining;
+                }
 
-            auto raw_column = batch->GetColumnByName(column_name);
-            if (is_external) {
-                raw_column = NormalizeExternalArrowByType(raw_column,
-                                                          data_type_v,
-                                                          dim,
-                                                          nullable,
-                                                          element_type_v,
-                                                          *normalize_field_meta,
-                                                          false,
-                                                          column_name);
-            }
-            auto chunked_array =
-                std::make_shared<arrow::ChunkedArray>(raw_column);
-            auto field_data = CreateFieldData(
-                data_type_v, element_type_v, nullable, dim, num_rows);
-            field_data->FillFieldData(chunked_array);
-            if (visitor(std::move(field_data)) == VisitControl::Stop) {
-                stopped = true;
-                break;
-            }
-            consumed_rows += num_rows;
-            ++batch_count;
-            if (consumed_rows >= effective_rows) {
-                LOG_DEBUG("[StorageV3] max_rows: {} reached, consumed rows: {}",
-                          max_rows,
-                          consumed_rows);
-                break;
+                if (slice_offset != 0 || slice_length != num_rows) {
+                    batch = batch->Slice(slice_offset, slice_length);
+                    num_rows = batch->num_rows();
+                }
+
+                auto raw_column = batch->GetColumnByName(column_name);
+                if (is_external) {
+                    raw_column = NormalizeExternalArrowByType(
+                        raw_column,
+                        data_type_v,
+                        dim,
+                        nullable,
+                        element_type_v,
+                        *normalize_field_meta,
+                        false,
+                        column_name);
+                }
+                auto chunked_array =
+                    std::make_shared<arrow::ChunkedArray>(raw_column);
+                auto field_data = CreateFieldData(
+                    data_type_v, element_type_v, nullable, dim, num_rows);
+                field_data->FillFieldData(chunked_array);
+                if (visitor(std::move(field_data)) == VisitControl::Stop) {
+                    stopped = true;
+                    break;
+                }
+                consumed_rows += num_rows;
+                ++batch_count;
+                if (consumed_rows >= effective_rows) {
+                    LOG_DEBUG(
+                        "[StorageV3] max_rows: {} reached, consumed rows: {}",
+                        max_rows,
+                        consumed_rows);
+                    break;
+                }
             }
         }
     }

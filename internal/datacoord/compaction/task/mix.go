@@ -25,7 +25,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ CompactionTask = (*MixCompactionTask)(nil)
@@ -57,18 +56,17 @@ func (t *MixCompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource prices a sort compaction by the segment it sorts (it reads
-// and rewrites all of it) and a mix compaction by its writer, simultaneously
-// resident merge-sort readers, and delete maps (mixCompactionInputs).
+// GetTaskResource prices both sort and mix compaction under the unified
+// 2 * min(inputSize, segmentSize) model.
 func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		taskProto := t.GetTaskProto()
 		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
-			inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.Meta, taskProto)
+			inputSize, ok := compactionInputSize(t.Meta, taskProto)
 			if !ok {
 				return taskresource.Default(), false
 			}
-			return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+			return taskresource.MixCompaction(inputSize, t.GetTaskProto().GetMaxSize()), true
 		}
 		inputs := taskProto.GetInputSegments()
 		segment := t.Meta.GetHealthySegment(context.TODO(), inputs[0])
@@ -576,42 +574,4 @@ func compactionInputSize(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 		size += taskresource.EstimateSegmentSize(segment, taskProto.GetSchema())
 	}
 	return size, true
-}
-
-// mixCompactionInputs walks a mix compaction's inputs once and returns their
-// streamed size (as compactionInputSize), reader windows and delete-map memory the worker
-// holds at once. mergeSplit reads one input at a time and drops its map before
-// the next, so the largest input's map is what it holds. storage.MergeSort
-// keeps the map of every input until the merge ends, so on that path they add
-// up. The worker picks the path with compaction.CanMergeSort from the plan's sorted
-// flags, the input count and the compaction params, which DataCoord generates
-// for the plan using compaction.GenParams. Both use the shared predicate.
-// ok=false when an input is not in meta or the schema has no primary key.
-func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (inputSize, readerBytes, deleteMapBytes int64, ok bool) {
-	schema := taskProto.GetSchema()
-	pk, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	inputs := taskProto.GetInputSegments()
-	plan := &datapb.CompactionPlan{Schema: schema}
-	var sum, largest int64
-	for _, segID := range inputs {
-		segment := compactionMeta.GetHealthySegment(context.TODO(), segID)
-		if segment == nil {
-			return 0, 0, 0, false
-		}
-		inputSize += taskresource.EstimateSegmentSize(segment, schema)
-		readerBytes += taskresource.CompactionReaderMemory(segment, schema)
-		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			IsSorted: segment.GetIsSorted(), IsSortedByNamespace: segment.GetIsSortedByNamespace(),
-		})
-		bytes := taskresource.DeleteMapBytes(segment, pk.GetDataType())
-		sum += bytes
-		largest = max(largest, bytes)
-	}
-	if compaction.CanMergeSort(plan, compaction.GenParams()) {
-		return inputSize, readerBytes, sum, true
-	}
-	return inputSize, 0, largest, true
 }

@@ -85,52 +85,57 @@ func testResourceSchema() *schemapb.CollectionSchema {
 func TestTaskResource_Formulas(t *testing.T) {
 	paramtable.Init()
 	defaultCPU := paramtable.Get().DataCoordCfg.TaskResourceDefaultCPU.GetAsInt64()
+	scalarIndexCPU := paramtable.Get().DataCoordCfg.TaskResourceScalarIndexCPU.GetAsInt64()
+	mixCPU := paramtable.Get().DataCoordCfg.TaskResourceMixCompactionCPU.GetAsInt64()
+	l0CPU := paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64()
+	statsCPU := paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64()
+	importCPU := paramtable.Get().DataCoordCfg.TaskResourceImportCPU.GetAsInt64()
+	externalRefreshCPU := paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64()
 	minMem := paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()
 
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Index(testGiB, true))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, Index(testGiB, false))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, Stats(testGiB))
+	assert.Equal(t, taskcommon.Resource{CPU: scalarIndexCPU, Memory: 2 * testGiB}, Index(testGiB, false))
+	assert.Equal(t, taskcommon.Resource{CPU: statsCPU, Memory: 2 * testGiB}, Stats(testGiB))
 	// Sort compaction is the stats formula over the whole segment, same factor.
 	assert.Equal(t, Stats(testGiB), SortCompaction(testGiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
 	// The targets' stats logs are loaded in full on top of the scaled deltas.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2*testGiB + 100*testMiB}, L0Compaction(testGiB, 100*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2*testGiB + 100*testMiB}, L0Compaction(testGiB, 100*testMiB))
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Lightweight())
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 1 << 30}, ExternalRefresh())
+	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 1 << 30}, ExternalRefresh())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Default())
 
-	// Mix compaction streams: its input, bounded by one output segment; an
-	// unknown input is priced at the bound.
-	maxSegment := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * testMiB
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 300 * testMiB}, MixCompaction(300*testMiB, 0, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment}, MixCompaction(5*testGiB, 0, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment}, MixCompaction(0, 0, 0))
-	// Delete maps are not streamed: they come on top of the streaming cap.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment + 2*testGiB}, MixCompaction(5*testGiB, 0, 2*testGiB))
-	// Merge-sort's simultaneous reader windows are not bounded by one output
-	// segment, and its delete maps are retained on top of both budgets.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment + 3*testGiB + 128*testMiB},
-		MixCompaction(10*testGiB, 3*testGiB, 128*testMiB))
+	// Mix compaction and Import/Reshard V3 uniformly budget 2 * min(input, outputSegmentSize),
+	// falling back to SegmentMaxSizeBytes() when outputSegmentSize <= 0 and 2 * bound when input is unknown.
+	maxSegment := SegmentMaxSizeBytes()
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * 300 * testMiB}, MixCompaction(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(5*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(0, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * 2 * testGiB}, MixCompaction(5*testGiB, 2*testGiB))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(0, 0))
 
-	// Clustering: its input, bounded by nothing else.
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 10 * testGiB}, ClusteringCompaction(10*testGiB))
+	// Clustering: uniformly 2 * outputSegmentSize when input is positive.
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * maxSegment}, ClusteringCompaction(10*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * 2 * testGiB}, ClusteringCompaction(10*testGiB, 2*testGiB))
 
 	// Analyze: raw vectors times the factor.
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Analyze(testGiB))
 
 	// Import: what its read buffers hold, times the factor; fixed reservations
 	// such as delete budgets are added once, not scaled.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * 300 * testMiB}, Import(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2*300*testMiB + 128*testMiB}, Import(300*testMiB, 128*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * 300 * testMiB}, Import(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2*300*testMiB + 128*testMiB}, Import(300*testMiB, 128*testMiB))
 	// Pre-import: the same buffers, nothing in flight.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 300 * testMiB}, PreImport(300*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 300 * testMiB}, PreImport(300*testMiB))
 
 	// Nothing is ever priced below the floor: a 0-byte input still costs minTaskMemory.
 	assert.Equal(t, minMem, Index(0, true).Memory)
 	assert.Equal(t, minMem, Stats(0).Memory)
 	assert.Equal(t, minMem, L0Compaction(0, 0).Memory)
 	assert.Equal(t, minMem, Analyze(0).Memory)
-	assert.Equal(t, minMem, ClusteringCompaction(0).Memory)
+	assert.Equal(t, minMem, ClusteringCompaction(0, 0).Memory)
 	assert.Equal(t, minMem, Import(0, 0).Memory)
 	assert.Equal(t, minMem, PreImport(0).Memory)
 }
@@ -235,7 +240,7 @@ func TestTaskResource_ConfigFloors(t *testing.T) {
 	assert.Equal(t, int64(1), Default().CPU)
 	assert.Equal(t, int64(1), Index(testGiB, true).CPU)
 	assert.Equal(t, int64(1), Analyze(testGiB).CPU)
-	assert.Equal(t, int64(1), ClusteringCompaction(testGiB).CPU)
+	assert.Equal(t, int64(1), ClusteringCompaction(testGiB, 0).CPU)
 }
 
 func TestEstimateSegmentSize(t *testing.T) {

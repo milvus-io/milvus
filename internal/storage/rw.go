@@ -971,7 +971,6 @@ func NewDeltalogReaderFromBinlogs(
 
 func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragment, error) {
 	fragments := make([]packed.Fragment, 0, len(binlogs))
-	var offset int64
 	for _, binlog := range binlogs {
 		if binlog == nil {
 			continue
@@ -984,14 +983,12 @@ func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragm
 		if entriesNum <= 0 {
 			return nil, merr.WrapErrServiceInternal(fmt.Sprintf("deltalog %s has non-positive entries num %d", path, entriesNum))
 		}
-		end := offset + entriesNum
 		fragments = append(fragments, packed.Fragment{
 			FilePath: path,
-			StartRow: offset,
-			EndRow:   end,
+			StartRow: 0,
+			EndRow:   entriesNum,
 			RowCount: entriesNum,
 		})
-		offset = end
 	}
 	return fragments, nil
 }

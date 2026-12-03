@@ -129,18 +129,18 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 		wantCPU      int64
 		wantMemory   int64
 	}{
-		{"ngram payload", "NGRAM", schemapb.DataType_Text, 1 << 30, 0, 1, 2 << 30},
-		{"inverted payload", "INVERTED", schemapb.DataType_Text, 1 << 30, 0, 1, 2 << 30},
-		{"varchar payload", "INVERTED", schemapb.DataType_VarChar, 32000000, 0, 1, 64000000},
+		{"ngram payload", "NGRAM", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
+		{"inverted payload", "INVERTED", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
+		{"varchar payload", "INVERTED", schemapb.DataType_VarChar, 32000000, 0, 4, 64000000},
 		// Half the million 128-dimensional vectors are null: 256 MB of values
 		// plus a 125 KB validity bitmap, with the existing 2x index factor.
 		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
 		// With the default FM parameters, the suffix-array phase determines
 		// these peaks for one million VARCHAR rows (including empty values).
-		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 1, 373930884},
-		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 1, 1 << 20},
-		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 1, 1 << 20},
-		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 1, 64930884},
+		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 373930884},
+		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 4, 1 << 20},
+		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 4, 1 << 20},
+		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 64930884},
 		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 1 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,7 +234,7 @@ func TestTaskResource_IndexUnknownText(t *testing.T) {
 				it := NewIndexBuildTask(&model.SegmentIndex{
 					CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000,
 				}, 1, mt, im, nil, nil, nil)
-				assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: tc.wantMemory}, it.GetTaskResource())
+				assert.Equal(t, taskcommon.Resource{CPU: taskresource.ScalarIndexCPU(), Memory: tc.wantMemory}, it.GetTaskResource())
 			})
 		}
 	}

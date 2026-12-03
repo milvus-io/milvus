@@ -250,16 +250,22 @@ func (t *mixCompactionTask) mergeSplit(
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
 	for i, seg := range t.plan.GetSegmentBinlogs() {
-		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i)
+		input, err := t.prepareMixSegment(ctx, seg, pkField)
 		if err != nil {
-			mWriter.Close()
+			_ = mWriter.Abort()
+			return nil, err
+		}
+		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema, lineage, i)
+		input.close()
+		if err != nil {
+			_ = mWriter.Abort()
 			return nil, err
 		}
 		deletedRowCount += del
 		expiredRowCount += exp
 	}
 	if err := mWriter.Close(); err != nil {
-		mlog.Warn(context.TODO(), "compact wrong, failed to finish writer", mlog.Err(err))
+		mlog.Warn(ctx, "compact wrong, failed to finish writer", mlog.Err(err))
 		return nil, err
 	}
 	res := mWriter.GetCompactionSegments()
@@ -290,37 +296,64 @@ func (t *mixCompactionTask) mergeSplit(
 	return res, nil
 }
 
-func (t *mixCompactionTask) writeSegment(ctx context.Context,
-	seg *datapb.CompactionSegmentBinlogs,
-	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
-	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
-) (deletedRowCount, expiredRowCount int64, err error) {
+type mixSegmentInput struct {
+	reader         storage.RecordReader
+	existingFields map[int64]struct{}
+	delta          map[any]typeutil.Timestamp
+}
+
+func (input *mixSegmentInput) close() {
+	if input.reader != nil {
+		_ = input.reader.Close()
+		input.reader = nil
+	}
+}
+
+func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, pkField *schemapb.FieldSchema,
+) (*mixSegmentInput, error) {
 	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, fail to merge deltalogs", mlog.Err(err))
-		return
+		return nil, err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
+	readBasis := compactionReadBasis(t.plan, seg)
+	readBufferSize := compactionReaderBufferSize(
+		readBasis,
+		paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64(),
+		1,
+		int64(packed.DefaultReadBufferSize),
+		paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize(),
+	)
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithVersion(seg.GetStorageVersion()),
+		storage.WithBufferSize(readBufferSize),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 	)
 	if err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, failed to new insert binlogs reader", mlog.Err(err))
-		return
+		return nil, err
 	}
-	defer reader.Close()
+	return &mixSegmentInput{reader: reader, existingFields: existingFields, delta: delta}, nil
+}
 
-	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
+func (t *mixCompactionTask) writeSegment(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
+	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
+	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+) (deletedRowCount, expiredRowCount int64, err error) {
+	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
+
+	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
 	if err != nil {
 		mlog.Warn(ctx, "compact wrong, failed to init record materializer", mlog.Err(err))
 		return
@@ -329,7 +362,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 	write := mWriter.Write
 	if lineage != nil {
-		lineage.sources[source].present = existingFields
+		lineage.sources[source].present = input.existingFields
 		write = func(r storage.Record) error {
 			if err := mWriter.Write(r); err != nil {
 				return err
@@ -343,7 +376,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 	for {
 		var r storage.Record
-		r, err = reader.Next()
+		r, err = input.reader.Next()
 		if err != nil {
 			if err == sio.EOF {
 				err = nil
@@ -458,7 +491,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	if lineage != nil {
 		lineage.sources[source].read = totalRowsRead
 	}
-	deltalogDeleteEntriesCount := len(delta)
+	deltalogDeleteEntriesCount := len(input.delta)
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())
 

@@ -147,7 +147,7 @@ func planImportV3(jc *importV3JobContext) error {
 	taskSpecs := segmentPlans
 	// totalFragmentBytes is the normalized data volume (same metric as the
 	// legacy CheckDiskQuota's TotalMemorySize); CheckImportV3DiskQuota reserves
-	// it as the job's object-store footprint (merge intermediates are local).
+	// it as the job's object-store footprint.
 	requestedDiskSize, err := CheckImportV3DiskQuota(ctx, job, jc.meta, jc.importMeta, totalFragmentBytes)
 	if err != nil {
 		return err
@@ -287,10 +287,7 @@ type importTaskV3Spec struct {
 // buildImportV3SegmentPlans packs the canonical fragment sequence into per-bucket
 // task specs. Each fragment carries its absolute partition id, so no job-wide
 // partition array is consulted. Both the target and f.bytes are normalized
-// decoded logical bytes (see importV3PlanningFragment.bytes): with the default 1GiB
-// segment target and 128MiB fragment target a plan holds on the order of 8
-// fragments, inside fragmentMergeFanIn (16), so segments usually merge in
-// one round; the exact count is schema-dependent.
+// decoded logical bytes (see importV3PlanningFragment.bytes).
 func buildImportV3SegmentPlans(fragments []importV3PlanningFragment, vchannels []string, target int64) []importTaskV3Spec {
 	specs := make([]importTaskV3Spec, 0)
 	var current *importTaskV3Spec
@@ -302,7 +299,7 @@ func buildImportV3SegmentPlans(fragments []importV3PlanningFragment, vchannels [
 			current = &specs[len(specs)-1]
 			currentBytes = 0
 		}
-		current.fragments = append(current.fragments, &importv3pb.FragmentRef{Path: f.path, Rows: f.rows})
+		current.fragments = append(current.fragments, &importv3pb.FragmentRef{Path: f.path, Rows: f.rows, LogicalBytes: f.bytes})
 		current.rows += f.rows
 		currentBytes += f.bytes
 	}

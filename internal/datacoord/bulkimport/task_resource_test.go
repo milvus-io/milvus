@@ -95,27 +95,26 @@ func TestImportTaskResource(t *testing.T) {
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job)
 	importMeta.EXPECT().GetJob(mock.Anything, int64(2)).Return(nil)
 
-	// Three files, each larger than the (base x 2 x 3) buffer it is read with,
-	// so each is charged a whole buffer.
+	// Three files exceeding SegmentMaxSizeBytes() are bounded at 2 * SegmentMaxSizeBytes().
 	imp := &Task{ImportMeta: importMeta}
 	imp.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 3, FileStats: []*datapb.ImportFileStats{
 		{TotalMemorySize: base * 100}, {TotalMemorySize: base * 100}, {TotalMemorySize: base * 100},
 	}})
-	assert.Equal(t, taskresource.Import(3*base*2*3, 0), imp.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: max(3*base*2*3*2, 64<<20)}, imp.GetTaskResource())
+	maxSeg := taskresource.SegmentMaxSizeBytes()
+	assert.Equal(t, taskresource.Import(maxSeg, 0), imp.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * maxSeg}, imp.GetTaskResource())
 
-	// Files smaller than the buffer are charged their own bytes: a buffer never
-	// fills beyond the file it reads.
+	// Files smaller than SegmentMaxSizeBytes() are charged 2 * total input size.
 	smallFiles := &Task{ImportMeta: importMeta}
 	smallFiles.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 7, FileStats: []*datapb.ImportFileStats{
 		{TotalMemorySize: base}, {TotalMemorySize: base / 2},
 	}})
 	assert.Equal(t, taskresource.Import(base+base/2, 0), smallFiles.GetTaskResource())
 
-	// Pre-import: one base buffer per file, no job lookup needed.
+	// Pre-import with unknown file sizes falls back to 2 * SegmentMaxSizeBytes().
 	pre := &PreImportTask{ImportMeta: importMeta}
 	pre.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 4, FileStats: []*datapb.ImportFileStats{{}, {}}})
-	assert.Equal(t, taskresource.PreImport(2*base), pre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImport(2*maxSeg), pre.GetTaskResource())
 
 	// Job dropped between enqueue and dispatch: the floor, never zero.
 	orphanImport := &Task{ImportMeta: importMeta}
@@ -126,7 +125,7 @@ func TestImportTaskResource(t *testing.T) {
 	// not change its answer.
 	orphanPre := &PreImportTask{ImportMeta: importMeta}
 	orphanPre.Task.Store(&datapb.PreImportTask{JobID: 2, TaskID: 6, FileStats: []*datapb.ImportFileStats{{}}})
-	assert.Equal(t, taskresource.PreImport(base), orphanPre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImport(2*maxSeg), orphanPre.GetTaskResource())
 }
 
 // TestSnapshotImportTaskResource: a snapshot-source reader reserves its row
@@ -250,27 +249,25 @@ func TestImportNodeMemoryShare(t *testing.T) {
 // parquet file is priced the same.
 func TestPreImportV3TaskResource(t *testing.T) {
 	paramtable.Init()
-	files := func(n int) *preImportV3Task {
-		stats := make([]*datapb.ImportV3FileStats, n)
-		for i := range stats {
-			stats[i] = &datapb.ImportV3FileStats{FileId: int64(i + 1)}
+	filesWithSizes := func(sizes ...int64) *preImportV3Task {
+		stats := make([]*datapb.ImportV3FileStats, len(sizes))
+		for i, sz := range sizes {
+			stats[i] = &datapb.ImportV3FileStats{FileId: int64(i + 1), TotalMemorySize: sz}
 		}
 		return newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 2, FileStats: stats}, nil)
 	}
 	price := func(task *preImportV3Task) taskcommon.Resource {
 		return task.GetTaskResource()
 	}
-	base := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	maxSeg := taskresource.SegmentMaxSizeBytes()
+	const mib = int64(1 << 20)
 
-	assert.Equal(t, taskresource.PreImport(2*base), price(files(2)))
-	// With the default 16MB buffer a few files stay at the floor.
-	assert.Equal(t, taskresource.Default(), price(files(2)))
-	assert.Equal(t, taskresource.Default(), price(files(0)))
-	assert.Equal(t, int64(1), files(2).GetTaskSlot())
+	// Unknown input sizes fall back to 2 * SegmentMaxSizeBytes().
+	assert.Equal(t, taskresource.PreImport(2*maxSeg), price(filesWithSizes(0, 0)))
+	assert.Equal(t, taskresource.PreImport(2*maxSeg), price(filesWithSizes()))
+	assert.Equal(t, int64(1), filesWithSizes(0, 0).GetTaskSlot())
 
-	// A larger read buffer raises the price with it.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key, "128")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key)
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.DefaultCPU(), Memory: 2 * 128 << 20}, price(files(2)))
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.DefaultCPU(), Memory: 5 * 128 << 20}, price(files(5)))
+	// Known input sizes budget 2 * min(inputSize, SegmentMaxSizeBytes()).
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * 100 * mib}, price(filesWithSizes(60*mib, 40*mib)))
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 2 * maxSeg}, price(filesWithSizes(2*maxSeg)))
 }

@@ -369,6 +369,7 @@ type commonConfig struct {
 	ArrowCPUThreadPoolMaxCapacity       ParamItem `refreshable:"false"`
 	ArrowIOThreadPoolCoefficient        ParamItem `refreshable:"false"`
 	ArrowIOThreadPoolMaxCapacity        ParamItem `refreshable:"false"`
+	ReadBatchCount                      ParamItem `refreshable:"false"`
 	ArrowReaderHoleSizeLimitBytes       ParamItem `refreshable:"true"`
 	ArrowReaderRangeSizeLimitBytes      ParamItem `refreshable:"true"`
 	StorageReaderThreadPoolSize         ParamItem `refreshable:"true"`
@@ -998,6 +999,15 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export:    false,
 	}
 	p.ArrowIOThreadPoolMaxCapacity.Init(base.mgr)
+
+	p.ReadBatchCount = ParamItem{
+		Key:          "common.storage.readBatchCount",
+		Version:      "3.0.0",
+		DefaultValue: "4",
+		Doc:          "Number of streaming read rounds to divide task read memory budget.",
+		Export:       true,
+	}
+	p.ReadBatchCount.Init(base.mgr)
 
 	p.ArrowReaderHoleSizeLimitBytes = ParamItem{
 		Key:          "common.arrow.reader.holeSizeLimitBytes",
@@ -7096,8 +7106,14 @@ type dataCoordConfig struct {
 	// Two-dimensional task pricing (dataCoord.taskResource.*). CPU in cores,
 	// memory as a multiplier of the input size or an absolute size.
 	TaskResourceVectorIndexCPU           ParamItem `refreshable:"true"`
+	TaskResourceScalarIndexCPU           ParamItem `refreshable:"true"`
 	TaskResourceAnalyzeCPU               ParamItem `refreshable:"true"`
 	TaskResourceClusteringCompactionCPU  ParamItem `refreshable:"true"`
+	TaskResourceMixCompactionCPU         ParamItem `refreshable:"true"`
+	TaskResourceL0CompactionCPU          ParamItem `refreshable:"true"`
+	TaskResourceStatsCPU                 ParamItem `refreshable:"true"`
+	TaskResourceImportCPU                ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshCPU       ParamItem `refreshable:"true"`
 	TaskResourceDefaultCPU               ParamItem `refreshable:"true"`
 	TaskResourceIndexMemoryFactor        ParamItem `refreshable:"true"`
 	TaskResourceStatsMemoryFactor        ParamItem `refreshable:"true"`
@@ -8823,13 +8839,9 @@ raise this for files written with small row groups, many columns, or untruncated
 	}
 
 	p.ReshardFlushConcurrency = ParamItem{
-		Key:     "dataCoord.import.reshardFlushConcurrency",
-		Version: "3.0.0",
-		Doc: "Number of fragment writes one ImportTaskV3 reshard task keeps detached and in flight. " +
-			"A full bucket's sort/encode/upload runs on its own goroutine so it overlaps reading and hashing " +
-			"the next batches instead of stalling them. Every detached write holds its fragment input plus one " +
-			"sort copy, so the reshard slot estimate charges this many of them: raising it trades node task " +
-			"concurrency for per-task latency.",
+		Key:          "dataCoord.import.reshardFlushConcurrency",
+		Version:      "3.0.0",
+		Doc:          "Number of concurrent fragment writes assumed when sizing an ImportTaskV3 reshard task's memory and slots.",
 		DefaultValue: "2",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -9106,6 +9118,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.TaskResourceVectorIndexCPU.Init(base.mgr)
 
+	p.TaskResourceScalarIndexCPU = ParamItem{
+		Key:          "dataCoord.taskResource.scalarIndexCPU",
+		Version:      "3.0.1",
+		DefaultValue: "4",
+		Doc:          "cpu cores a scalar index or FM-index build task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceScalarIndexCPU.Init(base.mgr)
+
 	p.TaskResourceAnalyzeCPU = ParamItem{
 		Key:          "dataCoord.taskResource.analyzeCPU",
 		Version:      "3.0.1",
@@ -9123,6 +9144,51 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Export:       false,
 	}
 	p.TaskResourceClusteringCompactionCPU.Init(base.mgr)
+
+	p.TaskResourceMixCompactionCPU = ParamItem{
+		Key:          "dataCoord.taskResource.mixCompactionCPU",
+		Version:      "3.0.1",
+		DefaultValue: "4",
+		Doc:          "cpu cores a mix compaction task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceMixCompactionCPU.Init(base.mgr)
+
+	p.TaskResourceStatsCPU = ParamItem{
+		Key:          "dataCoord.taskResource.statsCPU",
+		Version:      "3.0.1",
+		DefaultValue: "4",
+		Doc:          "cpu cores a stats or sort compaction task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceStatsCPU.Init(base.mgr)
+
+	p.TaskResourceImportCPU = ParamItem{
+		Key:          "dataCoord.taskResource.importCPU",
+		Version:      "3.0.1",
+		DefaultValue: "4",
+		Doc:          "cpu cores an import, pre-import, or reshard task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceImportCPU.Init(base.mgr)
+
+	p.TaskResourceL0CompactionCPU = ParamItem{
+		Key:          "dataCoord.taskResource.l0CompactionCPU",
+		Version:      "3.0.1",
+		DefaultValue: "1",
+		Doc:          "cpu cores an L0 compaction task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceL0CompactionCPU.Init(base.mgr)
+
+	p.TaskResourceExternalRefreshCPU = ParamItem{
+		Key:          "dataCoord.taskResource.externalRefreshCPU",
+		Version:      "3.0.1",
+		DefaultValue: "1",
+		Doc:          "cpu cores an external-collection refresh task is expected to use",
+		Export:       false,
+	}
+	p.TaskResourceExternalRefreshCPU.Init(base.mgr)
 
 	p.TaskResourceDefaultCPU = ParamItem{
 		Key:          "dataCoord.taskResource.defaultCPU",

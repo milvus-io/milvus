@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
@@ -71,7 +72,8 @@ type MultiSegmentWriter struct {
 	batchSize     int
 	binLogMaxSize uint64
 
-	res []*datapb.CompactionSegment
+	res     []*datapb.CompactionSegment
+	commits storage.OutputCommits[*datapb.CompactionSegment]
 
 	storageVersion int64
 	params         compaction.Params
@@ -196,26 +198,34 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 		return err
 	}
 
-	if err := w.closeWriter(); err != nil {
+	if err := w.sealWriter(); err != nil {
 		return err
 	}
 
-	chunkSize := w.binLogMaxSize
+	if err := w.openWriter(newSegmentID); err != nil {
+		if _, commitErr := w.commits.Wait(); commitErr != nil {
+			return commitErr
+		}
+		return err
+	}
+	return nil
+}
 
-	w.rwOption = append(w.rwOption,
+func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
+	options := append(slices.Clone(w.rwOption),
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return w.binlogIO.Upload(ctx, kvs)
 		}),
 		storage.WithVersion(w.storageVersion),
 	)
-	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, newSegmentID,
-		w.schema, w.allocator.logIDAlloc, chunkSize, w.maxRows, w.rwOption...,
+	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, segmentID,
+		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.maxRows, options...,
 	)
 	if err != nil {
 		return err
 	}
 
-	w.currentSegmentID = newSegmentID
+	w.currentSegmentID = segmentID
 	w.currentRows = 0
 	w.writer = storage.NewBinlogValueWriter(rw, w.batchSize)
 	return nil
@@ -345,11 +355,55 @@ func (w *MultiSegmentWriter) FlushChunk() error {
 	return w.writer.FlushChunk()
 }
 
-func (w *MultiSegmentWriter) Close() error {
-	if w.writer != nil {
-		return w.closeWriter()
+func (w *MultiSegmentWriter) sealWriter() error {
+	if w.writer == nil {
+		return nil
 	}
+	sealed := *w
+	sealed.commits = storage.OutputCommits[*datapb.CompactionSegment]{}
+	sealed.res = nil
+	w.writer = nil
+	w.commits.Seal(func() (*datapb.CompactionSegment, error) {
+		if aborter, ok := sealed.writer.BinlogRecordWriter.(interface{ Abort() }); ok {
+			defer aborter.Abort()
+		}
+		if err := sealed.closeWriter(); err != nil {
+			return nil, err
+		}
+		return sealed.res[0], nil
+	})
 	return nil
+}
+
+func (w *MultiSegmentWriter) Close() error {
+	if err := w.sealWriter(); err != nil {
+		return err
+	}
+	results, err := w.commits.Wait()
+	if err != nil {
+		return err
+	}
+	w.res = append(w.res, results...)
+	return nil
+}
+
+// Abort discards any unsealed packed segment writer and waits for already
+// sealed segment commits to finish.
+func (w *MultiSegmentWriter) Abort() error {
+	if w == nil {
+		return nil
+	}
+	if w.writer != nil {
+		if aborter, ok := w.writer.BinlogRecordWriter.(interface{ Abort() }); ok {
+			aborter.Abort()
+			w.writer = nil
+		} else if err := w.closeWriter(); err != nil {
+			_, _ = w.commits.Wait()
+			return err
+		}
+	}
+	_, err := w.commits.Wait()
+	return err
 }
 
 type SegmentWriter struct {
