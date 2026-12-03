@@ -4163,32 +4163,39 @@ func (node *Proxy) GetPersistentSegmentInfo(ctx context.Context, req *milvuspb.G
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
-
-	// get Segment info
-	infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
-			commonpbutil.WithSourceID(paramtable.GetNodeID()),
-		),
-		SegmentIDs:       getSegmentsByStatesResponse.Segments,
-		IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
-	})
-	if err != nil {
-		mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
-			mlog.Err(err))
-		resp.Status = merr.Status(err)
+	if status := getSegmentsByStatesResponse.GetStatus(); !merr.Ok(status) {
+		resp.Status = status
 		return resp, nil
 	}
-	err = merr.Error(infoResp.GetStatus())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
+
+	infos := getSegmentsByStatesResponse.GetInfos()
+	if len(infos) == 0 && len(getSegmentsByStatesResponse.GetSegments()) > 0 {
+		// Fallback for a coordinator that returns IDs only.
+		infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			Base: commonpbutil.NewMsgBase(
+				commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
+				commonpbutil.WithSourceID(paramtable.GetNodeID()),
+			),
+			SegmentIDs:       getSegmentsByStatesResponse.GetSegments(),
+			IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
+		})
+		if err != nil {
+			mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
+				mlog.Err(err))
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		err = merr.Error(infoResp.GetStatus())
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		infos = infoResp.GetInfos()
 	}
 	mlog.Debug(ctx, "GetPersistentSegmentInfo",
-		mlog.Int("len(infos)", len(infoResp.Infos)),
-		mlog.Any("status", infoResp.Status))
-	persistentInfos := make([]*milvuspb.PersistentSegmentInfo, 0, len(infoResp.Infos))
-	for _, info := range infoResp.Infos {
+		mlog.Int("len(infos)", len(infos)))
+	persistentInfos := make([]*milvuspb.PersistentSegmentInfo, 0, len(infos))
+	for _, info := range infos {
 		// Segment state may have changed since GetSegmentsByStates selected its ID.
 		if !lo.Contains(states, info.GetState()) {
 			continue

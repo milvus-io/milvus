@@ -1159,6 +1159,29 @@ func TestGetSegmentsByStates(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 		assert.ElementsMatch(t, []int64{5, 8, 12}, resp.GetSegments())
+
+		// Every selected ID carries its details, healthy or
+		// dropped, so the caller needs no second lookup by ID.
+		for _, states := range [][]commonpb.SegmentState{
+			{commonpb.SegmentState_Sealed, commonpb.SegmentState_Flushed},
+			{commonpb.SegmentState_Growing, commonpb.SegmentState_Dropped},
+		} {
+			resp, err = svr.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1,
+				PartitionID:  -1,
+				States:       states,
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+			assert.NotEmpty(t, resp.GetSegments())
+			assert.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				assert.Equal(t, resp.GetSegments()[i], info.GetID())
+				assert.Contains(t, states, info.GetState())
+				assert.EqualValues(t, 1, info.GetCollectionID())
+				assert.Equal(t, svr.meta.GetSegment(context.TODO(), info.GetID()).GetNumOfRows(), info.GetNumOfRows())
+			}
+		}
 	})
 
 	t.Run("with closed server", func(t *testing.T) {
