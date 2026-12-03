@@ -107,8 +107,12 @@ func TestManifestIndexBackfillPersistsSummariesAcrossRestart(t *testing.T) {
 	afterRestart := restarted.GetSegment(ctx, meta.RestartSegID)
 
 	restartedIndex := restarted.IndexCatalog.(*IndexMeta)
+	definitions := map[int64]*indexpb.IndexInfo{
+		meta.RestartIndexID: {FieldID: meta.RestartFieldID},
+		legacyIndex.IndexID: {FieldID: legacyIndex.FieldID},
+	}
 	records, err := restarted.ResolveSegmentIndexes(ctx, afterRestart.SegmentInfo,
-		restartedIndex.GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID), nil)
+		restartedIndex.GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID), definitions)
 	require.NoError(t, err)
 	require.Equal(t, []string{"0", "1"}, records[meta.RestartIndexID].IndexFileKeys)
 	require.Equal(t, []string{"legacy.bin"}, records[legacyIndex.IndexID].IndexFileKeys)
@@ -229,7 +233,8 @@ func TestManifestIndexBackfillMovesCatalogRowAtomically(t *testing.T) {
 	restarted := BootMigrationMeta(t, catalog, meta.RestartCollID)
 
 	segment := restarted.GetSegment(ctx, meta.RestartSegID)
-	inventory, err := restarted.ResolveSegmentIndexes(ctx, segment.SegmentInfo, nil, nil)
+	definitions := map[int64]*indexpb.IndexInfo{meta.RestartIndexID: {FieldID: meta.RestartFieldID}}
+	inventory, err := restarted.ResolveSegmentIndexes(ctx, segment.SegmentInfo, nil, definitions)
 	require.NoError(t, err)
 	recovered := inventory[meta.RestartIndexID]
 	require.NotNil(t, recovered)

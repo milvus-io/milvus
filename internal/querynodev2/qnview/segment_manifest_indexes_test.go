@@ -27,6 +27,10 @@ func TestResolveQueryViewManifestIndexesUsesSelectedRevisionAndDefinition(t *tes
 			ColumnName: "100", IndexName: "vector", IndexType: "HNSW", FieldID: 100, IndexID: 5,
 			BuildID: 30, IndexVersion: 4, Path: "30/4", NumRows: 2000, MemSize: 1024,
 			IndexFileKeys: []string{"index.bin"}, IndexStorePathVersion: pathVersion,
+		}, {
+			ColumnName: "101", IndexName: "unselected", IndexType: "HNSW", FieldID: 101, IndexID: 8,
+			BuildID: 33, IndexVersion: 4, Path: "33/4",
+			IndexFileKeys: []string{"unselected.bin"}, IndexStorePathVersion: pathVersion,
 		}},
 	})
 	require.NoError(t, err)
@@ -46,10 +50,7 @@ func TestResolveQueryViewManifestIndexesUsesSelectedRevisionAndDefinition(t *tes
 	}
 	metadata := &querypb.QueryViewManifestIndexes{
 		Summaries: []*datapb.SegmentIndexSummary{
-			{IndexId: 5, FieldId: 100, BuildId: 30, IndexVersion: 4, HasArtifact: true},
-			{IndexId: 6, FieldId: 101, BuildId: 31, IndexVersion: 4, HasArtifact: true},
 			{IndexId: 7, FieldId: 102, BuildId: 32},
-			{IndexId: 8, FieldId: 103, BuildId: 33, IndexVersion: 4, HasArtifact: true},
 		},
 		FinishedTasks: []*indexpb.IndexFilePathInfo{
 			{SegmentID: 3, IndexID: 6, FieldID: 101, BuildID: 31, IndexVersion: 4, IndexFilePaths: []string{"task-index"}},
@@ -57,7 +58,7 @@ func TestResolveQueryViewManifestIndexesUsesSelectedRevisionAndDefinition(t *tes
 	}
 	result, err := resolveQueryViewManifestIndexes(info, metadata, definitions, manifest, root)
 	require.NoError(t, err)
-	require.Len(t, result, 3)
+	require.Len(t, result, 2)
 	indexes := make(map[int64]*querypb.FieldIndexInfo)
 	for _, idx := range result {
 		indexes[idx.GetIndexID()] = idx
@@ -71,10 +72,32 @@ func TestResolveQueryViewManifestIndexesUsesSelectedRevisionAndDefinition(t *tes
 	require.Equal(t, "128", params[common.DimKey])
 	require.Equal(t, "FLAT", definitions[5].GetIndexParams()[0].GetValue())
 	require.Equal(t, []string{"task-index"}, indexes[6].GetIndexFilePaths())
-	require.Empty(t, indexes[7].GetIndexFilePaths())
+	require.NotContains(t, indexes, int64(7))
+	require.NotContains(t, indexes, int64(8))
 
-	bad := proto.CloneOf(metadata)
-	bad.Summaries[0].IndexVersion++
-	_, err = resolveQueryViewManifestIndexes(info, bad, definitions, manifest, root)
+	for _, build := range []int64{29, 30, 31} {
+		task := &indexpb.IndexFilePathInfo{
+			SegmentID: 3, IndexID: 5, FieldID: 100, BuildID: build,
+			IndexFilePaths: []string{"catalog.bin"},
+			IndexParams:    []*commonpb.KeyValuePair{{Key: common.LegacyRowDomainKey, Value: "true"}},
+		}
+		result, err := resolveQueryViewManifestIndexes(info, &querypb.QueryViewManifestIndexes{
+			FinishedTasks: []*indexpb.IndexFilePathInfo{task},
+		}, definitions, manifest, root)
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		if build < 30 {
+			require.Equal(t, int64(30), result[0].GetBuildID())
+			require.Equal(t, indexes[5].GetIndexFilePaths(), result[0].GetIndexFilePaths())
+		} else {
+			require.Equal(t, build, result[0].GetBuildID())
+			require.Equal(t, task.GetIndexFilePaths(), result[0].GetIndexFilePaths())
+			require.Contains(t, result[0].GetIndexParams(), task.IndexParams[0])
+		}
+	}
+
+	bad := proto.CloneOf(definitions[5])
+	bad.FieldID = 101
+	_, err = resolveQueryViewManifestIndexes(info, &querypb.QueryViewManifestIndexes{}, map[int64]*indexpb.IndexInfo{5: bad}, manifest, root)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

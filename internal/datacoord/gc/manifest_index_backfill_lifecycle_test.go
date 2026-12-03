@@ -164,7 +164,11 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 
 			segment := restarted.GetSegment(ctx, meta.RestartSegID)
 
-			inventory, err := restarted.ResolveSegmentIndexes(ctx, segment.SegmentInfo, nil, nil)
+			definitions := map[int64]*indexpb.IndexInfo{
+				first.IndexID:  {FieldID: meta.RestartFieldID},
+				second.IndexID: {FieldID: meta.RestartFieldID},
+			}
+			inventory, err := restarted.ResolveSegmentIndexes(ctx, segment.SegmentInfo, nil, definitions)
 			require.NoError(t, err)
 			for _, record := range []*model.SegmentIndex{first, second} {
 				recovered := inventory[record.IndexID]

@@ -107,7 +107,11 @@ and summary and retire the task in one catalog transaction. An artifact-free
 completion records a summary without creating a manifest entry. The write
 switch chooses placement for newly created tasks. Forward migration also
 requires `dataCoord.index.manifestIndexBackfill.enabled`, which defaults to false.
-Consumers combine existing records and summaries independently of both settings.
+Inventory consumers combine existing records and summaries independently of
+both settings. Full QueryView and `GetIndexInfos` resolve load files from live
+catalog tasks and the pinned manifest when its index marker is set. Local
+QueryView resolves files from live catalog tasks and the manifest it already
+opened for preparation.
 
 The prepared-version form of `CommitBackfillResult` publishes the requested
 forward revision without opening either manifest. A supplied source version

@@ -291,6 +291,7 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 		Stats: &datapb.Statistics{InsertBinlogSize: 512},
 		IndexSummaries: []*datapb.SegmentIndexSummary{
 			{IndexId: 5, FieldId: 100, BuildId: 30, IndexVersion: 4, HasArtifact: true},
+			{IndexId: 8, FieldId: 103, BuildId: 34},
 			{IndexId: 6, FieldId: 101, BuildId: 31, IndexVersion: 4, HasArtifact: true},
 			{IndexId: 7, FieldId: 102, BuildId: 32, IndexVersion: 4, HasArtifact: true},
 		},
@@ -299,9 +300,10 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 		{CollectionID: 1, IndexID: 5, FieldID: 100, IndexName: "vector"},
 		{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "retained"},
 		{CollectionID: 1, IndexID: 7, FieldID: 102, IndexName: "newer"},
+		{CollectionID: 1, IndexID: 8, FieldID: 103, IndexName: "empty"},
 	}
 	collection := &meta.CollectionInfo{Schema: &schemapb.CollectionSchema{}}
-	defer mockey.Mock((*index.IndexMeta).UsesSegmentSummaries).Return(true).Build().UnPatch()
+	require.False(t, im.UsesSegmentSummaries())
 	defer mockey.Mock((*meta.Meta).GetCollection).Return(collection).Build().UnPatch()
 	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(func(*index.IndexMeta, int64, []int64) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
 		return definitions, map[int64]map[int64]*model.SegmentIndex{segmentID: {
@@ -346,9 +348,8 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.EqualValues(t, 100, local[0].GetLoadInfo().GetTransformStartAfterTimetick())
 	require.EqualValues(t, 512, local[0].GetLoadInfo().GetStats().GetInsertBinlogSize())
 	require.Empty(t, local[0].GetLoadInfo().GetIndexInfos())
-	require.Len(t, local[0].GetManifestIndexes().GetSummaries(), 1)
-	require.EqualValues(t, 30, local[0].GetManifestIndexes().GetSummaries()[0].GetBuildId())
-	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 2)
+	require.Empty(t, local[0].GetManifestIndexes().GetSummaries())
+	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 3)
 	taskFiles := make(map[int64][]string)
 	legacyFlag := &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"}
 	for _, info := range local[0].GetManifestIndexes().GetFinishedTasks() {
@@ -361,6 +362,7 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 			require.NotContains(t, loaded.GetIndexParams(), legacyFlag)
 		}
 	}
+	require.Contains(t, taskFiles, int64(29))
 	require.Contains(t, taskFiles, int64(31))
 	require.Contains(t, taskFiles, int64(33))
 	require.NoError(t, merr.Error(local[1].GetStatus()))
@@ -373,13 +375,13 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.Zero(t, open.Times())
 	require.Nil(t, diagnostics[0].GetManifestIndexes())
 	diagnosticIndexes := diagnostics[0].GetLoadInfo().GetIndexInfos()
-	require.Len(t, diagnosticIndexes, 3)
+	require.Len(t, diagnosticIndexes, 4)
 	names := make(map[int64]string)
 	for _, info := range diagnosticIndexes {
 		names[info.GetBuildID()] = info.GetIndexName()
 		require.Empty(t, info.GetIndexFilePaths())
 	}
-	require.Equal(t, map[int64]string{30: "vector", 31: "retained", 33: "newer"}, names)
+	require.Equal(t, map[int64]string{30: "vector", 31: "retained", 33: "newer", 34: "empty"}, names)
 
 	full, _, err := s.GetQueryViewSegmentLoadInfos(t.Context(), 1, []int64{segmentID}, types.QueryViewIndexFull)
 	require.NoError(t, err)

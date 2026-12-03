@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -464,15 +463,11 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
 			snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
 			snapshot.LoadInfo.ManifestPath = first
-			buildID := int64(30)
 			if f.manifest.Load() == secondVersion {
 				snapshot.LoadInfo.ManifestPath = second
 				snapshot.LoadInfo.TransformStartAfterTimetick = 55
-				buildID = 31
 			}
-			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{Summaries: []*datapb.SegmentIndexSummary{{
-				IndexId: 5, FieldId: 100, BuildId: buildID, IndexVersion: 1, HasArtifact: true,
-			}}}
+			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
 			return snapshot, nil
 		}).Build()
 
@@ -702,9 +697,6 @@ func TestSegmentResourceRetriesWithCurrentManifestAfterArtifactRemoval(t *testin
 			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
 			if f.gets.Add(1) == 1 {
 				snapshot.LoadInfo.ManifestPath = old
-				snapshot.ManifestIndexes.Summaries = []*datapb.SegmentIndexSummary{{
-					IndexId: 5, FieldId: 100, BuildId: 30, IndexVersion: 1, HasArtifact: true,
-				}}
 			} else {
 				snapshot.LoadInfo.ManifestPath = manifest
 				snapshot.LoadInfo.TransformStartAfterTimetick = 55

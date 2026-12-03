@@ -28,8 +28,9 @@ settings before each scan.
 | true | false | Manifest layout | Remain catalog-backed |
 | true | true | Manifest layout | Eligible rows migrate |
 
-The table assumes Loon FFI is enabled. Readers continue to use existing
-summaries in every configuration.
+The table assumes Loon FFI is enabled. In every configuration, inventory
+consumers read existing summaries and artifact readers resolve catalog files
+and published manifest entries.
 
 During a mixed-binary rollout, disable manifest writes and upgrade every
 coordinator, DataNode and QueryNode before enabling manifest writes or backfill.
@@ -49,7 +50,7 @@ remaining records.
 
 Existing local artifact files that need relocation remain catalog-backed.
 Legacy row-domain StructArray indexes remain catalog-backed until rebuilt by compaction.
-Readers always combine the catalog records and summaries. After publish, GC
+Inventory readers combine the catalog records and summaries. After publish, GC
 protects the old and new layout for live builds and keeps snapshot pins
 effective across placement changes.
 
@@ -74,15 +75,19 @@ pending-cleanup tasks. It has no file metadata and performs no manifest I/O.
 Summary lookup, deletion staging and accounting consume this inventory directly.
 A summary-only removal has no SegmentIndex task record or task-catalog action;
 its inventory and counters are retired only after the segment update succeeds.
-Consumers that need files resolve task records or the owning manifest explicitly;
-a task record takes precedence when the same BuildID also has a persisted summary.
+Snapshot capture uses this inventory to select manifest builds and keeps the
+catalog record when both placements describe the same BuildID.
 
-Readiness, build deduplication, progress and compaction decisions use summaries
-plus catalog records. Load responses resolve artifact details from the exact manifest
-revision paired with the segment snapshot. Load also reads live finished task
-rows, such as a build that completes after its segment is dropped. Batch reads
-share the manifest I/O budget and preserve empty results for missing segments.
-Manifest read failures propagate.
+Index build readiness, deduplication, progress and compaction decisions use
+summaries plus catalog records. Full QueryView and `GetIndexInfos` resolve
+artifact details from the exact revision selected by the segment snapshot when
+`manifest_has_index` is set and the collection has live index definitions.
+They filter entries by those definitions and validate identity and paths. They
+also read live finished task rows, such as a build that completes after its
+segment is dropped. A finished catalog build wins when its BuildID is at least
+the manifest BuildID, preserving the source files during a migration handoff.
+Batch reads share the manifest I/O budget and preserve empty results for
+missing segments. Manifest read and validation failures propagate.
 
 Resource preflight requests an index projection alongside `GetSegmentInfo`.
 The projection combines the returned segment's summaries with
@@ -94,17 +99,24 @@ field existed, estimates use the segment's persisted row count. Full load
 responses still resolve manifest-backed indexes from the manifest.
 
 For an ordinary StorageV3 QueryView segment, QueryNode can
-request local index resolution. DataCoord returns the summaries, retained
-finished tasks, manifest pointer and matching replay cursor from the accepted
+request local index resolution. DataCoord returns live finished catalog tasks,
+the manifest pointer and matching replay cursor from the accepted
 snapshot without opening the manifest. QueryNode opens that revision once per
 preparation and uses it for index artifacts, column groups, delta paths and stats.
 The manifest closes when preparation ends. Read states of the same revision
-share the imported column groups. The View's index definitions supply its load
-parameters. A finished catalog record for the same or a newer build supplies
-the artifact metadata. Complete load metadata remains available for older
-consumers, external collections and StorageV2. Segment diagnostics use the
-selected segment's summaries and finished tasks directly. Full metadata batches
-use the shared manifest I/O limit and return per-segment errors.
+share the imported column groups. The View's selected index definitions supply
+its load parameters and filter the manifest entries. Finished catalog builds
+have the same precedence as in full metadata. Full QueryView remains
+available for callers that omit local resolution, external collections and
+StorageV2. Released 3.0 reads catalog-backed artifacts through `GetIndexInfos`.
+Segment diagnostics read the selected segment's summaries and finished tasks
+without opening the manifest. Full metadata batches use the shared manifest
+I/O limit and return per-segment errors.
+
+First load and read-state preparation require raw field data or an enabled
+index with a file list for each selected function output. An empty catalog
+completion does not satisfy this check. An artifact-free manifest completion
+remains visible to inventory consumers through its summary.
 
 A QueryView load does not pin index files in DataCoord GC. If preparation
 fails after a newer revision retracts an index, an ordinary StorageV3 binding
@@ -121,6 +133,15 @@ publication lock and reports per-segment statuses. The manifest producer is
 responsible for preserving published index entries and the indexed data.
 The deprecated `BatchUpdateManifest` keeps its existing broadcast and
 pointer-update behavior with the obsolete summary-mode guard removed.
+
+Same-segment external refresh currently stages the index section from its
+dispatch revision. A concurrent build or GC retraction can publish a newer
+index inventory before the refresh result is adopted. The refresh can then
+omit the new artifact or reintroduce a retired entry while retaining the
+current marker. Full load and `GetIndexInfos` can consequently omit a live
+index even when its summary still reports completion. A refresh that
+reintroduces a retired entry can leave it in a manifest whose marker is false.
+Fencing refresh publication against its base manifest is a follow-up.
 
 ## Cleanup and restore
 
@@ -182,8 +203,8 @@ and artifacts. No new replicated side effect or WAL message is introduced.
 ## Validation
 
 Exercise the four write and backfill switch combinations, restart with both
-switches disabled, mixed catalog and summary
-reads and snapshots, a switch change with in-flight builds and copy tasks,
+switches disabled, mixed catalog and manifest artifact reads, zero-I/O summary
+projections and snapshots, a switch change with in-flight builds and copy tasks,
 atomic catalog failure and retry, source artifact retention during and after
 migration, and data replacement and index deletion races. Use the matching
 Milvus development container for focused Go and native checks. A live upgrade
