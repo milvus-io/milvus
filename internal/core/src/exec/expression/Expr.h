@@ -355,6 +355,19 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return true;
     }
 
+    // Minimum segment row end covered by any evaluated growing text index in
+    // this subtree, or max() when none left an uncommitted tail.
+    virtual int64_t
+    GrowingTextCoveredRowEnd() const {
+        int64_t covered = std::numeric_limits<int64_t>::max();
+        for (const auto& input : inputs_) {
+            if (input) {
+                covered = std::min(covered, input->GrowingTextCoveredRowEnd());
+            }
+        }
+        return covered;
+    }
+
     virtual bool
     CanUseNestedIndex() const {
         return false;
@@ -3340,6 +3353,13 @@ class SegmentExpr : public Expr {
     virtual bool
     IsElementLevelExpression() const {
         return false;
+    }
+
+    // Ordinary scalar indexes return parent rows. A leaf with its own
+    // element-document index can select that reader instead.
+    virtual bool
+    RequiresRawArrayElements() const {
+        return IsElementLevelExpression();
     }
 
     size_t
