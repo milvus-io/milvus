@@ -173,8 +173,7 @@ func TestPublishGroup_WithDataView(t *testing.T) {
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok, "kv catalog must implement the DataView Catalog interface")
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
@@ -254,8 +253,7 @@ func TestPublishGroup_CollectionDropped(t *testing.T) {
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok)
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
@@ -278,7 +276,7 @@ func TestPublishGroup_IdempotentReplay(t *testing.T) {
 
 	// Simulate the recovery probe outcome "members visible but no COMMITTED
 	// evidence" (design C7): the members were flipped by an earlier chunked
-	// fallback flush while the commit marker did not land. The group is still
+	// fallback flush while the DataView Update did not land. The group is still
 	// ALIVE (READY), so a replayed publish must converge idempotently.
 	// Inject the persisted crash state directly; ordinary metadata writes are
 	// forbidden from exposing an ALIVE member outside its owning publish.

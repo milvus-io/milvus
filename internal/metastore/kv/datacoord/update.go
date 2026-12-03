@@ -18,9 +18,6 @@ package datacoord
 
 import (
 	"context"
-	"strconv"
-
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
@@ -46,7 +43,22 @@ import (
 // only model type values accept one. An Update with a condition commits in
 // one txn, and an unmet condition fails it with an error matching
 // predicates.ErrNotMet.
+//
+// No op is commit-marked: on the fallback every op lands in the caller's
+// order. A caller whose last writes must be visible together (a DataView
+// with the segment records it publishes) issues them in a later
+// UpdateAtomic.
 func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return kc.update(ctx, false, actions)
+}
+
+// UpdateAtomic is Update without the chunked fallback: it commits actions in
+// one txn, or fails without writing when they do not fit.
+func (kc *Catalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return kc.update(ctx, true, actions)
+}
+
+func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.UpdateAction) error {
 	_, revisioned := kc.MetaKv.(revisionLoader)
 	b := txn.New()
 	for _, action := range actions {
@@ -63,66 +75,34 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 		}
 		switch e := action.Entry.(type) {
 		case metastore.SegmentEntry:
-			if err := kc.applySegmentEntry(ctx, b, action.Type, e, publishesSegmentVersion(e.Segment, actions)); err != nil {
+			if err := kc.applySegmentEntry(ctx, b, action.Type, e); err != nil {
 				return err
 			}
-		case metastore.DataViewEntry:
-			if action.Type != metastore.ActionAdd {
-				return unsupportedAction(action)
-			}
-			if e.DataView == nil || e.DataView.GetDataVersion() == nil {
-				return merr.WrapErrServiceInternalMsg("datacoord catalog: nil DataView or DataVersion in UpdateAction")
-			}
-			key := buildDataViewVersionKey(
-				e.DataView.GetCollectionId(),
-				e.DataView.GetDataVersion().GetStreamingVersion(),
-				e.DataView.GetDataVersion().GetCompactVersion(),
-			)
-			value, err := proto.Marshal(e.DataView)
-			if err != nil {
-				return err
-			}
-			// The snapshot key is immutable per version; a new version always
-			// writes a fresh key, so the write is idempotent-safe. CommitSave
-			// marks the DataView key as the visibility point of the whole
-			// composite write: in the over-limit fallback, every SegmentMeta op
-			// recorded before it is flushed first and the DataView lands in the
-			// final txn, so a visible DataView implies its SegmentMeta
-			// is committed.
-			b.CommitSave(key, string(value))
-		case metastore.PartitionStatsVersionEntry:
+		case metastore.SegmentBinlogsEntry:
 			if action.Type != metastore.ActionUpdate {
 				return unsupportedAction(action)
 			}
-			b.CommitSave(buildCurrentPartitionStatsVersionPath(e.CollectionID, e.PartitionID, e.VChannel),
-				strconv.FormatInt(e.Version, 10))
+			kvs, removals, err := buildBinlogIncrementKvs(e.Binlogs)
+			if err != nil {
+				return err
+			}
+			for k, v := range kvs {
+				b.Save(k, v)
+			}
+			for _, k := range removals {
+				b.Remove(k)
+			}
 		default:
 			return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
 		}
 	}
-	if metastore.Writes(actions, metastore.SegmentIndexType) {
+	if atomic || metastore.Writes(actions, metastore.SegmentIndexType) {
 		// A segment index removal and the segment manifest pointer that
 		// publishes or retracts its artifact must land together. Refuse a
 		// chunked fallback that could expose only half of the transition.
 		return txn.CommitWithoutFallback(ctx, kc.MetaKv, b)
 	}
 	return txn.Commit(ctx, kc.MetaKv, b)
-}
-
-// publishesSegmentVersion identifies a first Flush publication. Later compaction
-// views must not pull all previously published segment records into the final txn.
-func publishesSegmentVersion(segment *datapb.SegmentInfo, actions []metastore.UpdateAction) bool {
-	if segment.GetSealedAtDataVersion() == nil {
-		return false
-	}
-	for _, action := range actions {
-		if entry, ok := action.Entry.(metastore.DataViewEntry); ok &&
-			entry.DataView.GetCollectionId() == segment.GetCollectionID() &&
-			proto.Equal(entry.DataView.GetDataVersion(), segment.GetSealedAtDataVersion()) {
-			return true
-		}
-	}
-	return false
 }
 
 // applySegmentEntry stages the kv writes for a segment action.
@@ -134,24 +114,11 @@ func publishesSegmentVersion(segment *datapb.SegmentInfo, actions []metastore.Up
 //     handleDroppedSegment GC-compat binlog KVs.
 //   - anything else (e.g. ActionDelete: physical segment removal) is not
 //     wired yet and is rejected.
-func (kc *Catalog) applySegmentEntry(ctx context.Context, b *txn.Builder, t metastore.ActionType, e metastore.SegmentEntry, publishesVersion bool) error {
+func (kc *Catalog) applySegmentEntry(ctx context.Context, b *txn.Builder, t metastore.ActionType, e metastore.SegmentEntry) error {
 	if e.Segment == nil {
 		return merr.WrapErrServiceInternalMsg("datacoord catalog: nil segment in UpdateAction")
 	}
-	// A durable first-publication binding must never precede its DataView.
-	// Keep just the segment record (not its potentially large binlog set) in
-	// the final atomic transaction with the DataView on the chunked path.
 	save := b.Save
-	if publishesVersion {
-		segmentKey := buildSegmentPath(e.Segment.GetCollectionID(), e.Segment.GetPartitionID(), e.Segment.GetID())
-		save = func(key, value string) {
-			if key == segmentKey {
-				b.CommitSave(key, value)
-			} else {
-				b.Save(key, value)
-			}
-		}
-	}
 	switch t {
 	case metastore.ActionAdd:
 		// C26: honor the caller's increments (including DroppedBinlogFieldIDs

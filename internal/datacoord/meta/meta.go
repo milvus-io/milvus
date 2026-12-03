@@ -2097,8 +2097,8 @@ func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
 }
 
 // UpdateSegmentsInfoAndDataView persists SegmentMeta and its DataView before
-// publishing either in memory. On the over-limit fallback, binlogs land first;
-// the first-publication binding and DataView commit together in the final txn.
+// publishing either in memory. Binlogs land first; the first-publication
+// binding and DataView commit together in a final atomic Update.
 // dataView may be nil to commit SegmentMeta alone. A supplied DataView is saved
 // even without SegmentMeta mutations; (false, nil) means both are absent.
 // Catalog retries overwrite the same actions until success or cancellation.
@@ -2119,9 +2119,13 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 		return false, nil
 	}
 
-	actions := make([]metastore.UpdateAction, 0, 1)
+	// The flushed segments, sealed at the DataView's version, become visible
+	// with it: their records and the DataView land together in a final
+	// atomic Update. Everything else, their binlogs included, lands first,
+	// so a crash in between leaves the publication invisible, and keeps the
+	// final Update small.
+	var first, visible []metastore.UpdateAction
 	if updatePack != nil {
-		actions = make([]metastore.UpdateAction, 0, len(updatePack.Segments)+1)
 		for _, segment := range updatePack.Segments {
 			// Pair each segment with its binlog increment (if any) so the legacy
 			// AlterSegments encoding persists record + binlog KVs together.
@@ -2129,31 +2133,48 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 			if inc, ok := updatePack.Increments[segment.GetID()]; ok {
 				binlogs = []metastore.BinlogsIncrement{inc}
 			}
-			actions = append(actions, metastore.UpdateAction{
-				Type: metastore.ActionUpdate,
-				Entry: metastore.SegmentEntry{
-					Segment:       segment.SegmentInfo,
-					Binlogs:       binlogs,
-					AlterEncoding: true,
-				},
+			if dataView == nil || !proto.Equal(segment.GetSealedAtDataVersion(), dataView.GetDataVersion()) {
+				first = append(first, metastore.UpdateAction{
+					Type:  metastore.ActionUpdate,
+					Entry: metastore.SegmentEntry{Segment: segment.SegmentInfo, Binlogs: binlogs, AlterEncoding: true},
+				})
+				continue
+			}
+			if len(binlogs) > 0 {
+				first = append(first, metastore.UpdateAction{
+					Type:  metastore.ActionUpdate,
+					Entry: metastore.SegmentBinlogsEntry{Binlogs: binlogs},
+				})
+			}
+			visible = append(visible, metastore.UpdateAction{
+				Type:  metastore.ActionUpdate,
+				Entry: metastore.SegmentEntry{Segment: segment.SegmentInfo, AlterEncoding: true},
 			})
 		}
 	}
 	if dataView != nil {
-		actions = append(actions, metastore.SaveDataView(dataView))
+		visible = append(visible, metastore.SaveDataView(dataView))
 	}
 	// The flush publish must keep retrying: catalog.Update is an idempotent
 	// overwrite of the same actions, so an in-function retry converges to a
 	// durable streaming_version without replaying caller-side effects.
 	// retry.Do short-circuits InputError-typed errors unless an explicit
 	// RetryErr predicate is supplied, so AttemptAlways alone is not enough.
-	if err := retry.Do(ctx, func() error {
-		return m.Catalog.Update(ctx, actions...)
-	}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
-		retry.RetryErr(func(error) bool { return true })); err != nil {
-		mlog.Error(ctx, "meta update: update flush segments info and DataView - failed to store into Etcd",
-			mlog.Err(err))
-		return false, err
+	for _, batch := range []struct {
+		update  func(context.Context, ...metastore.UpdateAction) error
+		actions []metastore.UpdateAction
+	}{{m.Catalog.Update, first}, {m.Catalog.UpdateAtomic, visible}} {
+		if len(batch.actions) == 0 {
+			continue
+		}
+		if err := retry.Do(ctx, func() error {
+			return batch.update(ctx, batch.actions...)
+		}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
+			retry.RetryErr(func(error) bool { return true })); err != nil {
+			mlog.Error(ctx, "meta update: update flush segments info and DataView - failed to store into Etcd",
+				mlog.Err(err))
+			return false, err
+		}
 	}
 	if updatePack != nil {
 		// update memory status

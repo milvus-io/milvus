@@ -138,10 +138,10 @@ func TestAnalyzeTask_ListAndGet(t *testing.T) {
 
 // TestAnalyzeTask_ComposesWithUnmigratedTypes covers a partition-stats
 // cleanup: the registered analyze-task and partition-stats info deletes and
-// the typed version pointer in one Update. On the chunked fallback, which a
-// cleanup of three ops takes only under a txn limit below three, the
-// removals are flushed first in the caller's order and the version pointer,
-// a commit op, lands last.
+// the typed version pointer in one Update. The cleanup is an UpdateAtomic,
+// so under a txn limit below three ops it fails without writing; a plain
+// Update takes the chunked fallback in the caller's order, holding nothing
+// back.
 func TestAnalyzeTask_ComposesWithUnmigratedTypes(t *testing.T) {
 	ctx := context.Background()
 	info := &datapb.PartitionStatsInfo{CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 100}
@@ -150,12 +150,15 @@ func TestAnalyzeTask_ComposesWithUnmigratedTypes(t *testing.T) {
 		metastore.SavePartitionStatsVersion(1, 2, "ch-1", 90),
 		metastore.DropPartitionStats(info),
 	}
+
 	catalog, r := newRecordingCatalog(t, 2)
+	require.ErrorIs(t, catalog.UpdateAtomic(ctx, actions...), merr.ErrServiceInternal)
+	require.Empty(t, r.recorded())
+
 	require.NoError(t, catalog.Update(ctx, actions...))
 	calls := r.recorded()
-	require.Len(t, calls, 2)
-	require.Equal(t, []string{goldenAnalyzeTaskKey, buildPartitionStatsInfoPath(info)}, calls[0].removals)
-	require.Empty(t, calls[0].saves)
-	require.Equal(t, map[string]string{buildCurrentPartitionStatsVersionPath(1, 2, "ch-1"): "90"}, calls[1].saves)
-	require.Empty(t, calls[1].removals, "the commit op lands last")
+	require.Len(t, calls, 3)
+	require.Equal(t, []string{goldenAnalyzeTaskKey}, calls[0].removals)
+	require.Equal(t, map[string]string{"datacoord-meta/current-partition-stats-version/1/2/ch-1": "90"}, calls[1].saves)
+	require.Equal(t, []string{"datacoord-meta/partition-stats/1/2/ch-1/100"}, calls[2].removals)
 }

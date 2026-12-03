@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -69,7 +70,7 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 			// Read durable records directly, as a new Coordinator would after a
 			// crash. Never infer success from this process's in-memory state.
 			read := func(segment *datapb.SegmentInfo) *datapb.SegmentInfo {
-				data, err := kv.Load(ctx, buildSegmentPath(100, 1, segment.GetID()))
+				data, err := kv.Load(ctx, fmt.Sprintf("datacoord-meta/s/100/1/%v", segment.GetID()))
 				require.NoError(t, err)
 				result := &datapb.SegmentInfo{}
 				require.NoError(t, proto.Unmarshal([]byte(data), result))
@@ -77,7 +78,7 @@ func TestL0PublicationPreservesPrefixAcrossPartialWrites(t *testing.T) {
 			}
 			published := read(target)
 			if published.GetTransformStartAfterTimetick() == 200 {
-				_, values, err := kv.LoadWithPrefix(ctx, buildFieldDeltalogPathPrefix(100, 1, 20))
+				_, values, err := kv.LoadWithPrefix(ctx, "datacoord-meta/deltalog/100/1/20/")
 				require.NoError(t, err)
 				require.Len(t, values, 1, "new cursor must never precede its deltalog")
 			}

@@ -894,8 +894,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ReconcilesDataView() {
 	copyMeta, m := NewCopySegmentTaskTestMeta(s.T(), task)
 	s.Require().NoError(m.AddSegment(ctx, NewTestCopySegment(2001)))
 
-	catalog, ok := m.Catalog.(dataview.Catalog)
-	s.Require().True(ok)
+	catalog := m.Catalog
 	m.DataViewManager = dataview.NewManager(catalog, nil)
 
 	resp := &datapb.QueryCopySegmentResponse{

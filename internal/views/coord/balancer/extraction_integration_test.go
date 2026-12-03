@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
@@ -52,7 +53,7 @@ func TestCoordinatorComponentsSixQNAndTwoSN(t *testing.T) {
 		native = append(native, api.PrepareCollectionDataView(data))
 	}
 	for _, patch := range []*mockey.Mocker{
-		mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return(views, nil).Build(),
+		mockey.Mock(metastore.ListDataViews).Return(views, nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetCollections).Return([]*querypb.CollectionLoadInfo{}, nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetPartitions).Return(map[int64][]*querypb.PartitionLoadInfo{}, nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetReplicas).Return([]*querypb.Replica{}, nil).Build(),

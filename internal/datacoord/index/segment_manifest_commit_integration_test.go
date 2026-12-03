@@ -102,7 +102,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   oldManifest,
 	})))
-	manager, err := dataview.RecoverManager(ctx, mt.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
 	require.NoError(t, err)
 	mt.DataViewManager = manager
 	loadable, err := mt.LoadableProjection(ctx, collectionID, nil)

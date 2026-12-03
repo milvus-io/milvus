@@ -258,8 +258,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok, "kv catalog must implement the DataView Catalog interface")
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
@@ -340,7 +339,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 
 	// The snapshot is durably persisted: reload lists both the skeleton (1,0)
 	// and the published (1,1) version.
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	require.NotNil(t, abortView)
@@ -361,8 +360,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok)
+	dataViewCatalog := m.Catalog
 	view := &viewpb.DataViewOfCollection{
 		CollectionId: 10,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1},
@@ -378,7 +376,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	err = m.UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx, view, nil)
 	require.NoError(t, err)
 
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, int64(10), views[0].GetCollectionId())

@@ -128,8 +128,7 @@ func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUpdatesLatestDataViewWithoutV
 	} {
 		s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
 	}
-	dataViewCatalog, ok := mt.Catalog.(dataview.Catalog)
-	s.Require().True(ok)
+	dataViewCatalog := mt.Catalog
 	mt.DataViewManager = dataview.NewManager(dataViewCatalog, nil)
 	_, err = mt.DataViewManager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{
 		CollectionID: 1,

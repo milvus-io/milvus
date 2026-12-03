@@ -23,6 +23,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -34,7 +35,7 @@ func TestRecoveryStartsWorkerOnlyAfterSuccess(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			catalog := datacoord.NewCatalog(nil, "", "")
-			list := mockey.Mock((*datacoord.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{
+			list := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{
 				{CollectionId: 1, DataVersion: version(1, 0)},
 			}, nil).Build()
 			defer list.UnPatch()
@@ -43,7 +44,7 @@ func TestRecoveryStartsWorkerOnlyAfterSuccess(t *testing.T) {
 			if mode == "cleanup-failure" {
 				cleanupErr = recoveryErr
 			}
-			drop := mockey.Mock((*datacoord.Catalog).DropDataViews).Return(cleanupErr).Build()
+			drop := mockey.Mock((*datacoord.Catalog).Update).Return(cleanupErr).Build()
 			defer drop.UnPatch()
 			validatedLiveCollection := false
 			start := mockey.Mock((*dataViewManager).startWorker).To(func(*dataViewManager) {

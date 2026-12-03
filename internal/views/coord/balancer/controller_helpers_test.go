@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
@@ -26,7 +27,7 @@ func emptyRegistry(t *testing.T, syncCallbacks ...func(context.Context, syncer.S
 	t.Helper()
 	// Existing placement fixtures use collection 1 at (1,0) or (1,1).
 	// Back their references with a real Manager; row estimates are published separately by each test.
-	patch := mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{
+	patch := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{
 		{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
 		{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1}},
 		{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 2}},
