@@ -355,6 +355,10 @@ func TestExprCacheConfig(t *testing.T) {
 	require.NoError(t, base.Save(params.ExprParseCacheEnabled.Key, "false"))
 	require.False(t, params.ExprParseCacheEnabled.GetAsBool())
 
+	require.True(t, params.ExprParserGalopEnabled.GetAsBool())
+	require.NoError(t, base.Save(params.ExprParserGalopEnabled.Key, "false"))
+	require.False(t, params.ExprParserGalopEnabled.GetAsBool())
+
 	for _, tc := range []struct {
 		item     *ParamItem
 		fallback int

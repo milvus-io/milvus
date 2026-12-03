@@ -2861,6 +2861,7 @@ type proxyConfig struct {
 	ExprParseCacheMaxEntries    ParamItem `refreshable:"false"`
 	ExprParseCacheMaxBytes      ParamItem `refreshable:"false"`
 	ExprParseCacheMaxEntryBytes ParamItem `refreshable:"false"`
+	ExprParserGalopEnabled      ParamItem `refreshable:"true"`
 
 	TimeTickInterval               ParamItem `refreshable:"false"`
 	HealthCheckTimeout             ParamItem `refreshable:"true"`
@@ -2987,6 +2988,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.ExprParseCacheMaxEntryBytes.Init(base.mgr)
+
+	p.ExprParserGalopEnabled = ParamItem{
+		Key:          "proxy.exprParser.galopEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Parse filter expressions with the galop-generated parser. Set to false to fall back to the ANTLR parser; both accept the same expressions and build the same parse trees. Applies to all components using the expression parser, not only Proxy. Takes effect without restart; cached parse results are kept.",
+		Export:       true,
+	}
+	p.ExprParserGalopEnabled.Init(base.mgr)
 
 	p.SplitChunkProxy = ParamItem{
 		Key:          "proxy.splitChunk",
