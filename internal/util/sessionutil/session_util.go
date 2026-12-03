@@ -137,6 +137,12 @@ type SessionRaw struct {
 
 	HostName     string            `json:"HostName,omitempty"`
 	ServerLabels map[string]string `json:"ServerLabels,omitempty"`
+	// WAL is present on StreamingNodes that publish their own writer routes, even when idle.
+	WAL *WALRoutes `json:"WAL,omitempty"`
+}
+
+type WALRoutes struct {
+	WriterTerms map[string]int64 `json:"WriterTerms,omitempty"`
 }
 
 func (s *SessionRaw) GetAddress() string {
@@ -185,6 +191,7 @@ type Session struct {
 
 	registered         atomic.Value
 	registeredRevision atomic.Int64
+	walSessionMu       sync.Mutex
 	disconnected       atomic.Value
 
 	isStandby           atomic.Value
@@ -820,6 +827,38 @@ func sessionRequestContext(parent context.Context) (context.Context, context.Can
 	return context.WithTimeout(parent, timeout)
 }
 
+// PublishWALRoutes serializes writer announcements with the local stopping
+// transition. Only this StreamingNode writes its session.
+func (s *Session) PublishWALRoutes(ctx context.Context, terms map[string]int64) error {
+	s.walSessionMu.Lock()
+	defer s.walSessionMu.Unlock()
+	if !s.Registered() {
+		return merr.WrapErrServiceUnavailable("StreamingNode session is not registered")
+	}
+	if s.Stopping {
+		return nil
+	}
+	record := s.SessionRaw
+	record.WAL = &WALRoutes{WriterTerms: terms}
+	return s.putWALSession(ctx, record)
+}
+
+// Guard the registration identity even if the lease expires or the key is
+// replaced while the process is still alive. Never recreate a missing key.
+func (s *Session) putWALSession(ctx context.Context, record SessionRaw) error {
+	value, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	key := s.getCompleteKey()
+	result, err := s.etcdCli.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(key), "=", int64(*s.LeaseID))).
+		Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).Commit()
+	if err == nil && !result.Succeeded {
+		return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
+	}
+	return err
+}
+
 func (s *Session) GoingStop() error {
 	if s == nil || s.etcdCli == nil || s.LeaseID == nil {
 		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
@@ -832,6 +871,14 @@ func (s *Session) GoingStop() error {
 	completeKey := s.getCompleteKey()
 	ctx, cancel := sessionRequestContext(s.ctx)
 	defer cancel()
+	if s.WAL != nil {
+		s.walSessionMu.Lock()
+		defer s.walSessionMu.Unlock()
+		s.Stopping = true
+		return retry.Do(ctx, func() error { return s.putWALSession(ctx, s.SessionRaw) },
+			retry.AttemptAlways(), retry.RetryErr(etcd.IsRetriableEtcdErr))
+	}
+
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot
 	// wait indefinitely for etcd to recover.
@@ -1007,6 +1054,10 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 				continue
 			}
 			if !w.validate(session) {
+				continue
+			}
+			if ev.IsModify() && session.WAL != nil && !session.Stopping {
+				// WAL ownership changes do not change node membership.
 				continue
 			}
 			if session.Stopping {

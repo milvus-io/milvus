@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 func TestOpenManager(t *testing.T) {
 	resource.InitForTest(t)
 
-	m, err := OpenManager()
+	m, err := OpenManager(func(context.Context, map[string]int64) error { return nil })
 	assert.NoError(t, err)
 	assert.NotNil(t, m)
 	m.Close()
@@ -195,4 +195,63 @@ func TestManagerCloseCancelsOpen(t *testing.T) {
 		t.Fatal("manager close is blocked by the in-progress wal open")
 	}
 	assert.ErrorIs(t, <-openErr, context.Canceled)
+}
+
+type sessionWriter struct {
+	wal.WAL
+	channel types.PChannelInfo
+	fenced  chan struct{}
+}
+
+func (w *sessionWriter) Channel() types.PChannelInfo  { return w.channel }
+func (w *sessionWriter) Unavailable() <-chan struct{} { return w.fenced }
+func (w *sessionWriter) IsAvailable() bool {
+	select {
+	case <-w.fenced:
+		return false
+	default:
+		return true
+	}
+}
+func (w *sessionWriter) Close() {}
+
+type sessionOpener struct {
+	wal.Opener
+	writer *sessionWriter
+}
+
+func (o *sessionOpener) Open(context.Context, *wal.OpenOption) (wal.WAL, error) { return o.writer, nil }
+func (o *sessionOpener) Close()                                                 {}
+
+func TestPublishFencedWriter(t *testing.T) {
+	resource.InitForTest(t)
+	writer := &sessionWriter{channel: types.PChannelInfo{Name: "p", Term: 1}, fenced: make(chan struct{})}
+	m := newManager(&sessionOpener{writer: writer})
+	defer m.Close()
+	m.routeChanged = make(routeChanges, 1)
+	published := make(chan map[string]int64, 8)
+	m.publisher.Go(func() {
+		failed := false
+		m.publishRoutes(func(_ context.Context, terms map[string]int64) error {
+			if !failed {
+				failed = true
+				return context.DeadlineExceeded
+			}
+			published <- terms
+			return nil
+		})
+	})
+	require.NoError(t, m.Open(t.Context(), writer.channel))
+	expect := func(terms map[string]int64) {
+		t.Helper()
+		select {
+		case got := <-published:
+			require.Equal(t, terms, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing WAL announcement")
+		}
+	}
+	expect(map[string]int64{"p": 1})
+	close(writer.fenced)
+	expect(map[string]int64{})
 }

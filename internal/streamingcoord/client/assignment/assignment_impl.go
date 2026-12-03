@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -20,7 +21,16 @@ import (
 )
 
 // NewAssignmentService creates a new assignment service.
-func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
+func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient], sessions resolver.Resolver) *AssignmentServiceImpl {
+	s := newAssignmentService(service)
+	go sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
+		s.watcher.updateSessions(state.Sessions())
+		return nil
+	})
+	return s
+}
+
+func newAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AssignmentServiceImpl{
 		ctx:            ctx,

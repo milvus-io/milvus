@@ -2,6 +2,8 @@ package walmanager
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -24,11 +26,14 @@ var errWALManagerClosed = status.NewOnShutdownError("wal manager is closed")
 
 // OpenManager create a WAL Manager, which now uses dynamic opener that can handle multiple WALNames at runtime.
 // The specific WALName will be determined when opening each channel based on checkpoint's MessageID.WALName
-func OpenManager() (Manager, error) {
+func OpenManager(publish func(context.Context, map[string]int64) error) (Manager, error) {
 	resource.Resource().Logger().Info(context.TODO(), "open wal manager with dynamic opener")
 	// Create dynamic opener directly with interceptors
 	opener := adaptor.NewOpenerAdaptor(newInterceptorBuilders())
-	return newManager(opener), nil
+	m := newManager(opener)
+	m.routeChanged = make(routeChanges, 1)
+	m.publisher.Go(func() { m.publishRoutes(publish) })
+	return m, nil
 }
 
 // newInterceptorBuilders keeps shard validation ahead of partial-update write
@@ -50,7 +55,7 @@ func newInterceptorBuilders() []interceptors.InterceptorBuilder {
 }
 
 // newManager create a wal manager.
-func newManager(opener wal.Opener) Manager {
+func newManager(opener wal.Opener) *managerImpl {
 	openingCtx, cancelOpening := context.WithCancel(context.Background())
 	return &managerImpl{
 		lifetime:      typeutil.NewGenericLifetime[managerState](managerOpenable | managerRemoveable | managerGetable),
@@ -64,13 +69,46 @@ func newManager(opener wal.Opener) Manager {
 
 // All management operation for a wal will be serialized with order of term.
 type managerImpl struct {
-	lifetime *typeutil.GenericLifetime[managerState]
+	publisher    sync.WaitGroup
+	routeChanged routeChanges
+	lifetime     *typeutil.GenericLifetime[managerState]
 
 	wltMap        *typeutil.ConcurrentMap[string, *walLifetime]
 	opener        wal.Opener // wal allocator
 	logger        *mlog.Logger
 	openingCtx    context.Context    // done when the manager is closing, all wal open operations are canceled.
 	cancelOpening context.CancelFunc // cancels openingCtx.
+}
+
+// publishRoutes coalesces WAL transitions. On failure it takes a fresh snapshot
+// before retrying, so an etcd outage cannot serialize or stall WAL handoff.
+func (m *managerImpl) publishRoutes(publish func(context.Context, map[string]int64) error) {
+	for {
+		select {
+		case <-m.openingCtx.Done():
+			return
+		case <-m.routeChanged:
+		}
+		for {
+			terms := make(map[string]int64)
+			m.wltMap.Range(func(name string, lifetime *walLifetime) bool {
+				if w := lifetime.GetWAL(); w != nil && w.IsAvailable() && w.Channel().AccessMode == types.AccessModeRW {
+					terms[name] = w.Channel().Term
+				}
+				return true
+			})
+			if err := publish(m.openingCtx, terms); err == nil {
+				break
+			} else {
+				m.logger.Warn(m.openingCtx, "failed to publish WAL session routes", mlog.Err(err))
+			}
+			select {
+			case <-m.openingCtx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
 }
 
 // Open opens a wal instance for the channel on this Manager.
@@ -169,6 +207,7 @@ func (m *managerImpl) Close() {
 	m.lifetime.SetState(managerRemoveable)
 	// Cancel the in-progress wal open operations, so the Open calls waiting for them can return.
 	m.cancelOpening()
+	m.publisher.Wait()
 	m.lifetime.Wait()
 	// close all underlying walLifetime.
 	m.wltMap.Range(func(channel string, wlt *walLifetime) bool {
@@ -189,7 +228,7 @@ func (m *managerImpl) getWALLifetime(channel string) *walLifetime {
 	}
 
 	// Perform a cas here.
-	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger)
+	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger, m.routeChanged)
 	wlt, loaded := m.wltMap.GetOrInsert(channel, newWLT)
 	// if loaded, lifetime is exist, close the redundant lifetime.
 	if loaded {
