@@ -179,7 +179,7 @@ func TestSegmentChangeImportCommittedFenceCannotBeAbandoned(t *testing.T) {
 	aborted.State = model.SegmentChangeStateAborted
 	require.ErrorIs(t, m.UpdateSegmentChangeGroup(t.Context(), aborted), merr.ErrDataIntegrity)
 	seg := m.GetSegment(t.Context(), 1001)
-	require.NoError(t, m.Catalog.DropSegment(t.Context(), seg.SegmentInfo))
+	require.NoError(t, metastore.DropSegment(t.Context(), m.Catalog, seg.SegmentInfo))
 	recovered := reloadSegmentChangeMeta(t, m)
 	require.ErrorIs(t, recovered.ReconcileSegmentChangeGroups(t.Context(), nil, liveSegmentChangeCollection), merr.ErrDataIntegrity)
 }

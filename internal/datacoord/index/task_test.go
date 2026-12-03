@@ -71,7 +71,7 @@ func (s *indexTaskSuite) SetupSuite() {
 	s.segID = 1179
 	s.targetID = 1180
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 	segments := meta.NewSegmentsInfo(metacache.NewMetaStore(nil))
 	segments.SetSegment(s.segID, &meta.SegmentInfo{
@@ -210,7 +210,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorker() {
 
 	s.Run("update version failed", func() {
 		it.SetState(indexpb.JobState_JobStateInit, "")
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(fmt.Errorf("mock error"))
 		s.im.Catalog = catalogMock
 
@@ -220,7 +220,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorker() {
 	})
 
 	s.Run("create job on worker failed", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 		cluster := session.NewMockCluster(s.T())
@@ -232,7 +232,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorker() {
 	})
 
 	s.Run("Update Inprogress failed", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(fmt.Errorf("mock error")).Once()
 		s.im.Catalog = catalogMock
@@ -246,7 +246,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorker() {
 	})
 
 	s.Run("successful creation", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -333,7 +333,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMaxSimRequiresEnoughVe
 
 	for _, tc := range tests {
 		s.Run(tc.name, func() {
-			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			catalog := catalogmocks.NewGenericCatalog(s.T())
 			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 
 			mt := &meta.Meta{
@@ -413,7 +413,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayEstimateFailureMarksFa
 		enoughRows = int64(10000)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 	mt := &meta.Meta{
@@ -542,7 +542,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayManifestBackedProceeds
 		enoughRows = int64(10000)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 	mt := &meta.Meta{
@@ -770,7 +770,7 @@ func (s *indexTaskSuite) TestEstimateVectorArrayElementCountForAddedNullableStru
 func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSubField() {
 	const dim = 128
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
 	im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
 	mt.IndexCatalog = im
@@ -847,7 +847,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil)
 	it.NodeID = 1
 	s.Run("worker not found", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -868,7 +868,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("task finished", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -886,7 +886,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("return retry", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -907,7 +907,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("return none", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -926,7 +926,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("worker does not have task", func() {
-		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+		catalogMock := catalogmocks.NewGenericCatalog(s.T())
 		catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		s.im.Catalog = catalogMock
 
@@ -942,7 +942,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 // newInProgressTaskWithMeta builds an isolated meta whose only index task is
 // InProgress on worker 1, so tests can drop its index/segment without leaking
 // state into the shared suite meta.
-func (s *indexTaskSuite) newInProgressTaskWithMeta(catalog *catalogmocks.DataCoordCatalog) (*indexBuildTask, *meta.Meta) {
+func (s *indexTaskSuite) newInProgressTaskWithMeta(catalog *catalogmocks.GenericCatalog) (*indexBuildTask, *meta.Meta) {
 	mt := &meta.Meta{
 		// A real meta always has a collection cache; task pricing reads it.
 		MetaStore: metacache.NewMetaStore(nil),
@@ -978,7 +978,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	}
 
 	s.Run("index dropped", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		it, _ := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
@@ -995,7 +995,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("segment dropped", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		it, mt := s.newInProgressTaskWithMeta(catalog)
 		mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Dropped
@@ -1010,7 +1010,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("segment removed from meta", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		it, mt := s.newInProgressTaskWithMeta(catalog)
 		mt.Segments.DropSegment(s.segID)
@@ -1024,7 +1024,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("worker node gone counts as dropped", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		it, _ := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
@@ -1038,7 +1038,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("drop on worker failed keeps task retryable", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		it, _ := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
 
@@ -1053,7 +1053,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("meta update failed keeps task in progress", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(fmt.Errorf("mock error"))
 		it, _ := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
@@ -1068,7 +1068,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	})
 
 	s.Run("live target still polls worker", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		it, _ := s.newInProgressTaskWithMeta(catalog)
 
 		cluster := session.NewMockCluster(s.T())
@@ -1183,7 +1183,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerNullableVectorEffectiveRows() {
 			s.mt.Segments.GetSegment(s.segID).Stats = &datapb.Statistics{
 				NullCounts: tc.nullCounts,
 			}
-			catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
+			catalogMock := catalogmocks.NewGenericCatalog(s.T())
 			catalogMock.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 			s.im.Catalog = catalogMock
 
@@ -1227,7 +1227,7 @@ func (s *indexTaskSuite) TestSetJobInfo() {
 	}
 
 	s.Run("save index result failed", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		s.im.Catalog = catalog
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(fmt.Errorf("mock error"))
 		err := it.SetJobInfo(result)
@@ -1235,7 +1235,7 @@ func (s *indexTaskSuite) TestSetJobInfo() {
 	})
 
 	s.Run("successful update", func() {
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		catalog := catalogmocks.NewGenericCatalog(s.T())
 		s.im.Catalog = catalog
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
@@ -1254,7 +1254,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestArraySortSoftwareGate() {
 	for _, dataType := range []schemapb.DataType{schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_FloatVector} {
 		for _, savedGate := range []string{"", "true", "false"} {
 			s.Run(dataType.String()+"/saved="+savedGate, func() {
-				catalog := catalogmocks.NewDataCoordCatalog(s.T())
+				catalog := catalogmocks.NewGenericCatalog(s.T())
 				im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
 				mt := &meta.Meta{IndexCatalog: im}
 				segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
@@ -1380,7 +1380,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 
 	for _, tc := range tests {
 		s.Run(tc.name, func() {
-			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			catalog := catalogmocks.NewGenericCatalog(s.T())
 			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 
 			info := &datapb.SegmentInfo{

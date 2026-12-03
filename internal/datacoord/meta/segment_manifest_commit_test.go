@@ -248,7 +248,7 @@ func TestCommitSegmentManifestLeavesMemoryUntouchedOnCatalogFailure(t *testing.T
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   oldManifest,
 	})))
-	catalog := metastoremocks.NewDataCoordCatalog(t)
+	catalog := metastoremocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(merr.WrapErrServiceUnavailableMsg("catalog unavailable")).Once()
 	meta.Catalog = catalog
 

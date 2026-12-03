@@ -145,7 +145,7 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 				defer shards.UnPatch()
 				caches := mockey.Mock((*DDLCallback).ExpireCaches).Return(nil).Build()
 				defer caches.UnPatch()
-				manager, err := dataview.RecoverManager(ctx, datacoordkv.NewCatalog(store, "", ""), func(context.Context, int64) (bool, error) {
+				manager, err := dataview.RecoverManager(ctx, datacoordkv.NewCatalog(store, ""), func(context.Context, int64) (bool, error) {
 					return true, nil
 				}, nil, nil, nil)
 				require.NoError(t, err)

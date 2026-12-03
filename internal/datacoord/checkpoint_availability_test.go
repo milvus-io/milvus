@@ -47,7 +47,7 @@ func TestRecycleChannelCPMetaReadsCollectionView(t *testing.T) {
 		{"missing-confirmed", nil, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 			checkpoints := map[string]*msgpb.MsgPosition{
 				"cluster-rootcoord-dm_0_123v0": nil,
 				"cluster-rootcoord-dm_1_123v0": nil,
@@ -56,7 +56,7 @@ func TestRecycleChannelCPMetaReadsCollectionView(t *testing.T) {
 			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(checkpoints), nil).Once()
 			if !tc.coll.IsCreated() {
 				// Once per collection, not per channel.
-				catalog.EXPECT().GcConfirm(mock.Anything, mock.Anything, int64(-1)).Return(tc.confirm).Twice()
+				catalogmocks.ExpectHasSegments(catalog, !(tc.confirm))
 			}
 			if tc.dropped {
 				// Each dropped collection's DataCoord meta, its stored
@@ -88,7 +88,7 @@ func TestRecycleChannelCPMetaReadsCollectionView(t *testing.T) {
 }
 
 func TestRecycleChannelCPMetaSkipsCanceledAndPaused(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	checkpoints := map[string]*msgpb.MsgPosition{
 		"cluster-rootcoord-dm_0_123v0": nil,
 	}

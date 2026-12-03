@@ -44,7 +44,7 @@ func TestDataViewAdapterRequiresInitializedManager(t *testing.T) {
 func TestCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 	for _, version := range []int32{0, 7} {
 		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
-			catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			manager := recoverCreationTestDataViews(t, catalog)
 			server := &Server{dataViewManager: manager}
 			result := dataViewCreationResult(version)
@@ -75,7 +75,7 @@ func TestCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 }
 
 func TestCreateCollectionDataViewLegacyZeroVersion(t *testing.T) {
-	manager := recoverCreationTestDataViews(t, datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", ""))
+	manager := recoverCreationTestDataViews(t, datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), ""))
 	server := &Server{dataViewManager: manager}
 	_, err := server.CreateCollectionDataView(t.Context(), 1, []string{"v1"})
 	require.NoError(t, err)

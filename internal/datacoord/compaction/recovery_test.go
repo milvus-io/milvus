@@ -161,7 +161,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 	for _, failure := range []error{merr.WrapErrDataIntegrityMsg("conflicting lineage"), merr.WrapErrServiceUnavailableMsg("retry"), context.DeadlineExceeded} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			mt := ctask.NewMockCompactionMeta(t)
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 			plan := &datapb.CompactionTask{
 				PlanID: 10, Type: datapb.CompactionType_MixCompaction,
@@ -180,7 +180,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 
 func TestLoadMetaDiscardsObsoletePlan(t *testing.T) {
 	mt := ctask.NewMockCompactionMeta(t)
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 	plan := &datapb.CompactionTask{
 		PlanID: 10, Type: datapb.CompactionType_MixCompaction,

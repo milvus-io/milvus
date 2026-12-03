@@ -46,7 +46,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 	for _, legacyVersion := range []int64{storage.StorageV1, storage.StorageV2} {
 		t.Run(fmt.Sprintf("storage_%d", legacyVersion), func(t *testing.T) {
 			ctx := context.Background()
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, dm := snapshot.BootMetaForRestartWithSnapshot(t, catalog, 100)
 			root := t.TempDir()
 			m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))

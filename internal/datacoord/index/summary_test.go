@@ -109,7 +109,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	require.NoError(t, task.SetJobInfo(result))
-	persisted, err := mt.Catalog.ListSegments(ctx, 1)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Len(t, persisted[0].GetIndexSummaries(), 1)
@@ -192,7 +192,7 @@ func TestFinishTaskSummaryModeFallback(t *testing.T) {
 func TestSummaryModeRestartPreservesInventory(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	manifests := meta.NewFakeManifestStore(t)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, mt, dm.IndexMeta)
 	require.False(t, dm.IndexMeta.HasBuildInfo(meta.RestartBuildID))
@@ -233,7 +233,7 @@ func TestSummaryModeEmptyCompletionAfterDropIndex(t *testing.T) {
 				require.NoError(t, im.RemoveIndex(ctx, 1, 10))
 			}
 			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: 20, State: commonpb.IndexState_Finished}))
-			persisted, err := mt.Catalog.ListSegments(ctx, 1)
+			persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Empty(t, persisted[0].GetIndexSummaries())

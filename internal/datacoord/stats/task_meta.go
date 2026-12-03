@@ -38,7 +38,7 @@ import (
 
 type StatsTaskMeta struct {
 	ctx     context.Context
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 
 	keyLock *lock.KeyLock[UniqueID]
 	// taskID -> statsTask
@@ -50,7 +50,7 @@ type StatsTaskMeta struct {
 	deprecatedSortTaskIDs []int64
 }
 
-func NewStatsTaskMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*StatsTaskMeta, error) {
+func NewStatsTaskMeta(ctx context.Context, catalog metastore.GenericCatalog) (*StatsTaskMeta, error) {
 	stm := &StatsTaskMeta{
 		ctx:             ctx,
 		catalog:         catalog,

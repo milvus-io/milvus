@@ -49,7 +49,7 @@ func (s *AnalyzeMetaSuite) initParams() {
 func (s *AnalyzeMetaSuite) Test_AnalyzeMeta() {
 	s.initParams()
 
-	catalog := mocks.NewDataCoordCatalog(s.T())
+	catalog := mocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{Values: analyzeTaskEntries([]*indexpb.AnalyzeTask{
 		{
 			CollectionID: s.collectionID,
@@ -160,7 +160,7 @@ func (s *AnalyzeMetaSuite) Test_AnalyzeMeta() {
 func (s *AnalyzeMetaSuite) Test_failCase() {
 	s.initParams()
 
-	catalog := mocks.NewDataCoordCatalog(s.T())
+	catalog := mocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, errors.New("error")).Once()
 	ctx := context.Background()
 	am, err := NewAnalyzeMeta(ctx, catalog)

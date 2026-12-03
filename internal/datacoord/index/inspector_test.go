@@ -56,7 +56,7 @@ func TestIndexInspector_inspect(t *testing.T) {
 		handler := meta.NewNMockHandler(t)
 		storage := mocks.NewChunkManager(t)
 		versionManager := NewIndexEngineVersionManager()
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 
 		store := metacache.NewMetaStore(nil)
 		im := &IndexMeta{
@@ -150,7 +150,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	store := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -279,7 +279,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 	scheduler := task.NewMockGlobalScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	ms := metacache.NewMetaStore(nil)
 	im := CreateTestIndexMeta(t, collID, map[int64]*model.Index{
 		indexID: {CollectionID: collID, FieldID: fieldID, IndexID: indexID, IndexName: "default_idx"},
@@ -393,7 +393,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
 		KeyLock:          lock.NewKeyLock[UniqueID](),
@@ -478,7 +478,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 			handler := meta.NewNMockHandler(t)
 			storage := mocks.NewChunkManager(t)
 			versionManager := NewIndexEngineVersionManager()
-			catalog := mocks2.NewDataCoordCatalog(t)
+			catalog := mocks2.NewGenericCatalog(t)
 
 			ms := metacache.NewMetaStore(nil)
 			im := &IndexMeta{
@@ -558,7 +558,7 @@ func TestIndexInspector_ReloadFromMetaNeverResolvesThroughHandler(t *testing.T) 
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -716,7 +716,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -818,7 +818,7 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -886,7 +886,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -1309,7 +1309,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{

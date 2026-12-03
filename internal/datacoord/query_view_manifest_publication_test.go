@@ -20,7 +20,7 @@ import (
 func TestQueryViewManifestPublicationAdvancesDataViewWithoutWatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, nil, nil)

@@ -56,7 +56,7 @@ type IndexTestMetas struct {
 }
 
 // loadIndexTestMetas returns a DomainMetaLoader that builds only the index meta into out and returns it as the index catalog.
-func LoadIndexTestMetas(catalog metastore.DataCoordCatalog, out *IndexTestMetas) meta.DomainMetaLoader {
+func LoadIndexTestMetas(catalog metastore.GenericCatalog, out *IndexTestMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		var err error
 		out.IndexMeta, err = NewIndexMeta(ctx, catalog, collectionIDs)
@@ -68,8 +68,8 @@ func LoadIndexTestMetas(catalog metastore.DataCoordCatalog, out *IndexTestMetas)
 }
 
 // withIndexTestMetas returns a factory of loaders that build only the index meta into out.
-func withIndexTestMetas(out *IndexTestMetas) func(metastore.DataCoordCatalog, storage.ChunkManager) meta.DomainMetaLoader {
-	return func(catalog metastore.DataCoordCatalog, _ storage.ChunkManager) meta.DomainMetaLoader {
+func withIndexTestMetas(out *IndexTestMetas) func(metastore.GenericCatalog, storage.ChunkManager) meta.DomainMetaLoader {
+	return func(catalog metastore.GenericCatalog, _ storage.ChunkManager) meta.DomainMetaLoader {
 		return LoadIndexTestMetas(catalog, out)
 	}
 }
@@ -83,14 +83,14 @@ func NewMemoryMetaWithIndex(t *testing.T) (*meta.Meta, *IndexTestMetas, error) {
 
 // bootMetaForRestart runs the real newMeta against a caller-owned catalog, so
 // two calls with the same catalog model a DataCoord restart.
-func BootMetaForRestart(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64) (*meta.Meta, *IndexTestMetas) {
+func BootMetaForRestart(t *testing.T, catalog metastore.GenericCatalog, collectionID int64) (*meta.Meta, *IndexTestMetas) {
 	t.Helper()
 	dm := &IndexTestMetas{}
 	m := meta.BootMetaWithLoader(t, catalog, collectionID, withIndexTestMetas(dm))
 	return m, dm
 }
 
-func NewSegmentIndexMeta(catalog metastore.DataCoordCatalog) *IndexMeta {
+func NewSegmentIndexMeta(catalog metastore.GenericCatalog) *IndexMeta {
 	return &IndexMeta{
 		KeyLock:          lock.NewKeyLock[UniqueID](),
 		ctx:              context.Background(),
@@ -175,12 +175,12 @@ func PublishRestartTask(t *testing.T, m *meta.Meta, im *IndexMeta) {
 
 // createTestIndexMeta creates an indexMeta with pre-registered index definitions for testing.
 // If catalog is nil, a default mock catalog (Update returns nil) is used.
-func CreateTestIndexMeta(t *testing.T, collectionID int64, indexes map[int64]*model.Index, catalog ...metastore.DataCoordCatalog) *IndexMeta {
-	var cat metastore.DataCoordCatalog
+func CreateTestIndexMeta(t *testing.T, collectionID int64, indexes map[int64]*model.Index, catalog ...metastore.GenericCatalog) *IndexMeta {
+	var cat metastore.GenericCatalog
 	if len(catalog) > 0 && catalog[0] != nil {
 		cat = catalog[0]
 	} else {
-		mockCat := catalogmocks.NewDataCoordCatalog(t)
+		mockCat := catalogmocks.NewGenericCatalog(t)
 		mockCat.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 		cat = mockCat
 	}
@@ -263,7 +263,7 @@ func (i *ManifestIndexBackfillInspector) ScanForTest(ctx context.Context) ([]seg
 
 const RestartPartID = restartPartID
 
-func BootMigrationMeta(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64) *meta.Meta {
+func BootMigrationMeta(t *testing.T, catalog metastore.GenericCatalog, collectionID int64) *meta.Meta {
 	m, _ := BootMetaForRestart(t, catalog, collectionID)
 	return m
 }

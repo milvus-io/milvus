@@ -42,7 +42,7 @@ type CopySegmentInspectorSuite struct {
 	collectionID int64
 	jobID        int64
 
-	catalog   *mocks.DataCoordCatalog
+	catalog   *mocks.GenericCatalog
 	broker    *broker.MockBroker
 	meta      *meta.Meta
 	copyMeta  CopySegmentMeta
@@ -56,7 +56,7 @@ func (s *CopySegmentInspectorSuite) SetupTest() {
 	s.collectionID = 1
 	s.jobID = 100
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
+	s.catalog = mocks.NewGenericCatalog(s.T())
 	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
@@ -235,8 +235,8 @@ func (s *CopySegmentInspectorSuite) TestProcessPending() {
 func (s *CopySegmentInspectorSuite) TestProcessFailed_DropTargetSegments() {
 	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 
 	// Create target segments
 	seg1 := meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -351,8 +351,8 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_NoTargetSegment() {
 func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
 	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
 	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 
 	// Create target segment
 	seg1 := meta.NewSegmentInfo(&datapb.SegmentInfo{

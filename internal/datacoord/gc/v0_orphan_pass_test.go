@@ -102,7 +102,7 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			root := t.TempDir()
 			cm := meta.MetadataOnlyCopyManager{ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath(root))}
 			meta.NewFakeManifestStore(t)
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			store := &countedV0Segments{MetaStore: meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID)}
 			dm := &index.IndexTestMetas{}
 			mt, err := meta.NewMeta(ctx, catalog, cm, store, broker.NewMockBroker(t), index.LoadIndexTestMetas(catalog, dm))
@@ -318,7 +318,7 @@ func TestV0RecyclerCancellationDiscardsFrozenOrphans(t *testing.T) {
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	file := path.Join(root, "index_files/5/1/10/2001/orphan")
 	require.NoError(t, cm.Write(ctx, file, []byte("index bytes")))
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := &countedV0Segments{MetaStore: meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID)}
 	dm := &index.IndexTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, store, broker.NewMockBroker(t), index.LoadIndexTestMetas(catalog, dm))

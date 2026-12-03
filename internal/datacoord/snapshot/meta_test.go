@@ -50,7 +50,7 @@ import (
 )
 
 type snapshotExportCatalogFake struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 
 	mu                  sync.Mutex
 	jobs                map[int64]*datapb.ExportSnapshotJob

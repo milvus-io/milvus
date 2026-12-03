@@ -21,7 +21,7 @@ type MmapMigration struct {
 	rootcoordMeta    rootcoord.IMetaTable
 	rootCoordCatalog metastore.RootCoordCatalog
 	tsoAllocator     tso.Allocator
-	datacoordCatalog metastore.DataCoordCatalog
+	datacoordCatalog metastore.GenericCatalog
 }
 
 func (m *MmapMigration) Migrate(ctx context.Context) {
@@ -103,7 +103,7 @@ func (m *MmapMigration) MigrateIndexCoordCollection(ctx context.Context) {
 	}
 }
 
-func NewMmapMigration(rootcoordMeta rootcoord.IMetaTable, tsoAllocator tso.Allocator, datacoordCatalog metastore.DataCoordCatalog, rootCoordCatalog metastore.RootCoordCatalog) *MmapMigration {
+func NewMmapMigration(rootcoordMeta rootcoord.IMetaTable, tsoAllocator tso.Allocator, datacoordCatalog metastore.GenericCatalog, rootCoordCatalog metastore.RootCoordCatalog) *MmapMigration {
 	return &MmapMigration{
 		rootcoordMeta:    rootcoordMeta,
 		rootCoordCatalog: rootCoordCatalog,

@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -127,11 +128,11 @@ func TestFirstPackTransformCoveragePersistence(t *testing.T) {
 	}})
 	// A failed catalog write must leave both persisted and in-memory coverage
 	// unknown, so the caller retries before acknowledging the first data pack.
-	failure := mockey.Mock((*catalogkv.Catalog).AlterSegments).Return(merr.ErrServiceUnavailable).Build()
+	failure := mockey.Mock((*catalogkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
 	t.Cleanup(func() { failure.UnPatch() })
 	require.ErrorIs(t, m.UpdateSegmentsInfo(ctx, first), merr.ErrServiceUnavailable)
 	require.Zero(t, m.GetSegment(ctx, 1).GetTransformStartAfterTimetick())
-	stored, err := m.Catalog.ListSegments(ctx, 100)
+	stored, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.Zero(t, stored[0].GetTransformStartAfterTimetick())
@@ -139,7 +140,7 @@ func TestFirstPackTransformCoveragePersistence(t *testing.T) {
 
 	require.NoError(t, m.UpdateSegmentsInfo(ctx, first))
 	require.NoError(t, m.UpdateSegmentsInfo(ctx, first), "first-pack replay is idempotent")
-	stored, err = m.Catalog.ListSegments(ctx, 100)
+	stored, err = metastore.ListSegments(ctx, m.Catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.Equal(t, uint64(100), stored[0].GetTransformStartAfterTimetick())

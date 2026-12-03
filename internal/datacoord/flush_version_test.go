@@ -181,7 +181,7 @@ func (s *ServerSuite) TestSegmentChangeFlushToSort() {
 }
 
 func (s *ServerSuite) setupFlushVersionCatalog() (*datacoordkv.Catalog, dataview.Manager) {
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	manager := dataview.NewManager(catalog, nil)
 	_, err := manager.OnCreateCollection(context.Background(), dataview.CreateCollectionDataViewEvent{
 		CollectionID: 100, VChannels: []string{"ch1"},
@@ -235,7 +235,7 @@ func (s *ServerSuite) TestFlushVersionSurvivesRetryRecoveryAndDataViewGC() {
 
 	// Reload both sides from catalog, simulating a coordinator restart after
 	// the first RPC response was lost and other segments advanced the view.
-	segments, err := catalog.ListSegments(ctx, 100)
+	segments, err := metastore.ListSegments(ctx, catalog, 100, "")
 	require.NoError(s.T(), err)
 	// Background compaction still reads segment indexes during this simulated restart.
 	segmentIDs := make([]int64, 0, len(segments))
@@ -343,23 +343,21 @@ func (s *ServerSuite) TestFlushVersionFailedPublicationDoesNotInstallBinding() {
 // its many source records must remain eligible for the chunked write phase.
 func TestFlushVersionDoesNotExpandCompactionCommit(t *testing.T) {
 	ctx := context.Background()
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	limit := mockey.Mock((*memkv.MemoryKV).MaxTxnOps).Return(2).Build()
 	defer limit.UnPatch()
 	var actions []metastore.UpdateAction
 	for id := int64(1); id <= 5; id++ {
-		actions = append(actions, metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: metastore.SegmentEntry{
-			Segment: &datapb.SegmentInfo{
-				ID: id, CollectionID: 100, PartitionID: 10,
-				State: commonpb.SegmentState_Dropped, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2},
-			},
-		}})
+		actions = append(actions, metastore.UpdateSegment(&datapb.SegmentInfo{
+			ID: id, CollectionID: 100, PartitionID: 10,
+			State: commonpb.SegmentState_Dropped, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2},
+		}))
 	}
 	actions = append(actions, metastore.SaveDataView(&viewpb.DataViewOfCollection{
 		CollectionId: 100, DataVersion: &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
 	}))
 	require.NoError(t, catalog.Update(ctx, actions...))
-	segments, err := catalog.ListSegments(ctx, 100)
+	segments, err := metastore.ListSegments(ctx, catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, segments, 5)
 	views, err := metastore.ListDataViews(ctx, catalog)
@@ -407,7 +405,7 @@ func (s *ServerSuite) TestFlushPublishesCommittedSize() {
 
 func (s *ServerSuite) TestDualFrontierFlushTransactionAndCheckpointIsolation() {
 	t := s.T()
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	manager := dataview.NewManager(catalog, nil,
 		dataview.WithFrontierProjector(func(context.Context, int64) (map[string]uint64, error) {
 			t.Fatal("native Flush must not read collection cache or checkpoint")

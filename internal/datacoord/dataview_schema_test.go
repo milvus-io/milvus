@@ -14,7 +14,7 @@ import (
 
 func TestPrepareDataViewSchema(t *testing.T) {
 	m := meta.NewEmptyTestMeta()
-	m.DataViewManager = dataview.NewManager(datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), nil)
+	m.DataViewManager = dataview.NewManager(datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), ""), nil)
 	_, err := m.DataViewManager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 1, SchemaVersion: 1, VChannels: []string{"v1"}})
 	require.NoError(t, err)
 	s := &Server{meta: m, dataViewManager: m.DataViewManager}

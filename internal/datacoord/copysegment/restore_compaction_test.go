@@ -48,7 +48,7 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 	mockey.PatchConvey("durable per-partition coverage gates publication", t, func() {
 		paramtable.Init()
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -181,7 +181,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mockey.PatchConvey("only a durable success permits restore publication", t, func() {
 				ctx := t.Context()
-				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				store := metacache.NewMetaStore(nil)
 				m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
 				taskMeta, err := ctask.NewCompactionTaskMeta(ctx, catalog)
@@ -217,7 +217,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 func TestRestoreL0AdmissionRetry(t *testing.T) {
 	mockey.PatchConvey("rejected admission reuses its durable plan ID", t, func() {
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -346,7 +346,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			legacy.SnapshotInfo.S3Location = uri
 			fingerprint, err := snapshotstorage.SnapshotFingerprint(legacy)
 			require.NoError(t, err)
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 				JobId: 100, External: true, SnapshotS3Location: uri, SnapshotFingerprint: fingerprint,
 				State: datapb.CopySegmentJobState_CopySegmentJobExecuting,

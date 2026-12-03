@@ -41,7 +41,7 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 	mockey.PatchConvey("restored task keeps its mode and derives targets from the restored job", t, func() {
 		paramtable.Init()
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 		job := &datapb.CopySegmentJob{JobId: 100, State: datapb.CopySegmentJobState_CopySegmentJobExecuting}
@@ -123,7 +123,7 @@ func TestRestoreL0SharesChannelExclusion(t *testing.T) {
 func TestRestoreL0DerivesEmptyTargetSet(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(nil)
 	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	job := &datapb.CopySegmentJob{JobId: 100, State: datapb.CopySegmentJobState_CopySegmentJobExecuting}

@@ -46,11 +46,10 @@ func TestCatalog_Update_Atomic(t *testing.T) {
 			removals = keys
 			return nil
 		}).Once()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	seg := &datapb.SegmentInfo{ID: 1, CollectionID: 1, PartitionID: 1, State: commonpb.SegmentState_Flushed}
-	err := c.Update(context.TODO(),
-		metastore.AddSegment(seg),
-		metastore.DropChannelFlag("ch-1"))
+	err := c.Update(context.TODO(), append(metastore.AddSegment(seg),
+		metastore.DropChannelFlag("ch-1"))...)
 	assert.NoError(t, err)
 	assert.Contains(t, removals, "datacoord-meta/channel-removal/ch-1")
 }
@@ -58,151 +57,9 @@ func TestCatalog_Update_Atomic(t *testing.T) {
 func TestCatalog_Update_Empty(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO())
 	assert.NoError(t, err)
-}
-
-// TestCatalog_Update_AddSegmentEncodingMatchesLegacy proves AddSegment writes
-// the same kvs as the legacy AlterSegments (record + binlog KVs).
-func TestCatalog_Update_AddSegmentEncodingMatchesLegacy(t *testing.T) {
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	seg := &datapb.SegmentInfo{ID: 1, CollectionID: 1, PartitionID: 1, State: commonpb.SegmentState_Flushed}
-
-	var legacySaves map[string]string
-	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string]string) error {
-		legacySaves = kvs
-		return nil
-	}).Once()
-	c := NewCatalog(metakv, "", "")
-	assert.NoError(t, c.AlterSegments(context.TODO(), []*datapb.SegmentInfo{seg}, metastore.BinlogsIncrement{Segment: seg}))
-
-	var compositeSaves map[string]string
-	metakv2 := mocks.NewMetaKv(t)
-	metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
-			compositeSaves = saves
-			assert.Empty(t, removals)
-			return nil
-		}).Once()
-	c2 := NewCatalog(metakv2, "", "")
-	assert.NoError(t, c2.Update(context.TODO(), metastore.AddSegment(seg)))
-
-	assert.Equal(t, legacySaves, compositeSaves)
-}
-
-// TestCatalog_Update_UpdateSegmentEncodingMatchesLegacy proves UpdateSegment
-// (record-only) writes the same kvs as the legacy SaveDroppedSegmentsInBatch.
-func TestCatalog_Update_UpdateSegmentEncodingMatchesLegacy(t *testing.T) {
-	seg := &datapb.SegmentInfo{
-		ID:           1,
-		CollectionID: 1,
-		PartitionID:  1,
-		State:        commonpb.SegmentState_Dropped,
-		Binlogs:      []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
-	}
-
-	var legacySaves map[string]string
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string]string) error {
-		legacySaves = kvs
-		return nil
-	}).Once()
-	c := NewCatalog(metakv, "", "")
-	assert.NoError(t, c.SaveDroppedSegmentsInBatch(context.TODO(), []*datapb.SegmentInfo{seg}))
-
-	var compositeSaves map[string]string
-	metakv2 := mocks.NewMetaKv(t)
-	metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
-			compositeSaves = saves
-			assert.Empty(t, removals)
-			return nil
-		}).Once()
-	c2 := NewCatalog(metakv2, "", "")
-	assert.NoError(t, c2.Update(context.TODO(), metastore.UpdateSegment(seg)))
-
-	assert.Equal(t, legacySaves, compositeSaves)
-	// UpdateSegment writes the record only - no binlog KVs, unlike AddSegment.
-	assert.Len(t, compositeSaves, 1)
-}
-
-// TestCatalog_Update_AlterSegmentEncodingMatchesLegacy proves AlterSegment
-// (the compaction compactFrom path) writes the same kvs as the legacy
-// AlterSegments - including the handleDroppedSegment GC-compat binlog write
-// that fires for a dropped segment lacking binlog-prefix KVs (the pre-split
-// inline-binlog format). This is the baseline the record-only UpdateSegment
-// path does NOT match, which is why compaction uses AlterSegment.
-func TestCatalog_Update_AlterSegmentEncodingMatchesLegacy(t *testing.T) {
-	seg := &datapb.SegmentInfo{
-		ID:           1,
-		CollectionID: 1,
-		PartitionID:  1,
-		State:        commonpb.SegmentState_Dropped,
-		Binlogs:      []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
-	}
-
-	// No binlog-prefix KVs exist, so handleDroppedSegment writes the GC-compat
-	// binlog KVs from the inline Binlogs on both paths.
-	var legacySaves map[string]string
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv.EXPECT().HasPrefix(mock.Anything, mock.Anything).Return(false, nil)
-	metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string]string) error {
-		legacySaves = kvs
-		return nil
-	}).Once()
-	c := NewCatalog(metakv, "", "")
-	assert.NoError(t, c.AlterSegments(context.TODO(), []*datapb.SegmentInfo{seg}))
-
-	var compositeSaves map[string]string
-	metakv2 := mocks.NewMetaKv(t)
-	metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv2.EXPECT().HasPrefix(mock.Anything, mock.Anything).Return(false, nil)
-	metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
-			compositeSaves = saves
-			assert.Empty(t, removals)
-			return nil
-		}).Once()
-	c2 := NewCatalog(metakv2, "", "")
-	assert.NoError(t, c2.Update(context.TODO(), metastore.AlterSegment(seg)))
-
-	assert.Equal(t, legacySaves, compositeSaves)
-	// record KV + at least one GC-compat binlog KV - proves the compat write is
-	// preserved, unlike the record-only UpdateSegment path (which writes 1 KV).
-	assert.Greater(t, len(compositeSaves), 1)
-}
-
-// TestCatalog_Update_SegmentRecordPersistedAsIs proves UpdateSegment persists
-// the caller-supplied segment record as-is: the caller sets the desired state
-// (e.g. Dropped) before calling, and the catalog performs no mutation of its
-// own.
-func TestCatalog_Update_SegmentRecordPersistedAsIs(t *testing.T) {
-	seg := &datapb.SegmentInfo{ID: 1, CollectionID: 1, PartitionID: 1, State: commonpb.SegmentState_Dropped}
-
-	var saved map[string]string
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, _ []string, _ ...predicates.Predicate) error {
-			saved = saves
-			return nil
-		}).Once()
-	c := NewCatalog(metakv, "", "")
-
-	err := c.Update(context.TODO(), metastore.UpdateSegment(seg))
-	assert.NoError(t, err)
-
-	// The persisted record reflects the caller-supplied state.
-	key := buildSegmentPath(seg.CollectionID, seg.PartitionID, seg.ID)
-	persisted := &datapb.SegmentInfo{}
-	assert.NoError(t, proto.Unmarshal([]byte(saved[key]), persisted))
-	assert.Equal(t, commonpb.SegmentState_Dropped, persisted.GetState())
 }
 
 // TestCatalog_Update_RejectsForeignEntry proves the datacoord catalog's
@@ -212,7 +69,7 @@ func TestCatalog_Update_SegmentRecordPersistedAsIs(t *testing.T) {
 func TestCatalog_Update_RejectsForeignEntry(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO(), metastore.UpdateAction{
 		Type:  metastore.ActionAdd,
 		Entry: metastore.CollectionEntry{},
@@ -228,11 +85,10 @@ func TestCatalog_Update_RejectsForeignEntry(t *testing.T) {
 func TestCatalog_Update_RejectsUnsupportedType(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
-	seg := &datapb.SegmentInfo{ID: 1, CollectionID: 1, PartitionID: 1, State: commonpb.SegmentState_Flushed}
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO(), metastore.UpdateAction{
 		Type:  metastore.ActionDelete,
-		Entry: metastore.SegmentEntry{Segment: seg},
+		Entry: metastore.ReplicaKeyEntry{CollectionID: 1, ReplicaID: 1},
 	})
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
 }
@@ -250,7 +106,7 @@ func TestCatalog_Update_DropRefreshJobAndTasks(t *testing.T) {
 			removals = dels
 			return nil
 		}).Once()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 
 	err := c.Update(context.TODO(),
 		metastore.DropRefreshTask(1001),
@@ -300,7 +156,7 @@ func TestCatalog_Update_SaveRefreshTasksAndJobEncodingMatchesLegacy(t *testing.T
 			assert.Empty(t, removals)
 			return nil
 		}).Once()
-	assert.NoError(t, NewCatalog(metakv, "", "").Update(context.TODO(), actions...))
+	assert.NoError(t, NewCatalog(metakv, "").Update(context.TODO(), actions...))
 	assert.Equal(t, legacy, compositeSaves)
 
 	// Over the limit: chunks in the caller's order, the job last.
@@ -312,7 +168,7 @@ func TestCatalog_Update_SaveRefreshTasksAndJobEncodingMatchesLegacy(t *testing.T
 			chunks = append(chunks, saves)
 			return nil
 		}).Times(2)
-	assert.NoError(t, NewCatalog(metakv2, "", "").Update(context.TODO(), actions...))
+	assert.NoError(t, NewCatalog(metakv2, "").Update(context.TODO(), actions...))
 	assert.Len(t, chunks, 2)
 	assert.Equal(t, map[string]string{jobKey: legacy[jobKey]}, chunks[1])
 }
@@ -336,7 +192,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 				removals = dels
 				return nil
 			}).Once()
-		c := NewCatalog(metakv, "", "")
+		c := NewCatalog(metakv, "")
 
 		err := c.Update(context.TODO(),
 			metastore.DropAnalyzeTask(55),
@@ -364,7 +220,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 				removals = dels
 				return nil
 			}).Once()
-		c := NewCatalog(metakv, "", "")
+		c := NewCatalog(metakv, "")
 
 		err := c.Update(context.TODO(),
 			metastore.DropAnalyzeTask(55),
@@ -384,7 +240,7 @@ func TestCatalog_Update_DropPartitionStatsAndAnalyzeTask(t *testing.T) {
 func TestCatalog_Update_DropPartitionStats_RejectsNilInfo(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 
 	err := c.Update(context.TODO(), metastore.DropPartitionStats(nil))
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
@@ -395,7 +251,7 @@ func TestCatalog_Update_DropPartitionStats_RejectsNilInfo(t *testing.T) {
 func TestCatalog_Update_AddPartitionStats_RejectsNilInfo(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 
 	err := c.Update(context.TODO(), metastore.AddPartitionStats(nil))
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
@@ -427,7 +283,7 @@ func TestCatalog_Update_AddPartitionStatsAndVersionEncodingMatchesLegacy(t *test
 			assert.Empty(t, removals)
 			return nil
 		}).Once()
-	c2 := NewCatalog(metakv2, "", "")
+	c2 := NewCatalog(metakv2, "")
 	assert.NoError(t, c2.Update(context.TODO(),
 		metastore.AddPartitionStats(info),
 		metastore.SavePartitionStatsVersion(1, 2, "ch-1", 100)))
@@ -444,9 +300,9 @@ func TestCatalog_Update_IndexAndManifestRejectNonAtomicFallback(t *testing.T) {
 	metakv.EXPECT().MaxTxnOps().Return(1).Maybe()
 	// No write expectation: the catalog must refuse before touching the store.
 
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO(),
-		metastore.AlterSegment(&datapb.SegmentInfo{
+		metastore.UpdateSegment(&datapb.SegmentInfo{
 			ID: 1, CollectionID: 2, PartitionID: 3,
 			State: commonpb.SegmentState_Flushed,
 		}),
@@ -474,7 +330,7 @@ func TestCatalog_UpdateAtomic(t *testing.T) {
 			if !tc.atomic {
 				metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Times(2)
 			}
-			c := NewCatalog(metakv, "", "")
+			c := NewCatalog(metakv, "")
 			update := c.Update
 			if tc.atomic {
 				update = c.UpdateAtomic
@@ -492,7 +348,7 @@ func TestCatalog_UpdateAtomic(t *testing.T) {
 func TestCatalog_Update_SegmentIndexRejectsNilAndUnsupportedType(t *testing.T) {
 	metakv := mocks.NewMetaKv(t)
 	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 
 	err := c.Update(context.TODO(), metastore.DropSegmentIndex(nil))
 	assert.Error(t, err)
@@ -523,7 +379,7 @@ func TestCatalog_Update_IndexRollbackEncodingAndAtomicity(t *testing.T) {
 					return nil
 				}).Once()
 		}
-		err := NewCatalog(kv, "", "").Update(ctx,
+		err := NewCatalog(kv, "").Update(ctx,
 			metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Dropped}),
 			metastore.SaveSegmentIndex(record))
 		if limit == 1 {
@@ -549,9 +405,9 @@ func TestCatalog_Update_IndexRemovalAndManifestAreOneWrite(t *testing.T) {
 			return nil
 		}).Once()
 
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO(),
-		metastore.AlterSegment(&datapb.SegmentInfo{
+		metastore.UpdateSegment(&datapb.SegmentInfo{
 			ID: 1, CollectionID: 2, PartitionID: 3,
 			State:        commonpb.SegmentState_Flushed,
 			ManifestPath: `{"base_path":"a","ver":5}`,
@@ -574,9 +430,9 @@ func TestCatalog_Update_IndexRemovalRejectsNonAtomicFallback(t *testing.T) {
 	metakv.EXPECT().MaxTxnOps().Return(1).Maybe()
 	// No write expectation: the catalog must refuse before touching the store.
 
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	err := c.Update(context.TODO(),
-		metastore.AlterSegment(&datapb.SegmentInfo{
+		metastore.UpdateSegment(&datapb.SegmentInfo{
 			ID: 1, CollectionID: 2, PartitionID: 3,
 			State: commonpb.SegmentState_Flushed,
 		}),
@@ -614,7 +470,7 @@ func TestCatalog_Update_DataViewEntryEncoding(t *testing.T) {
 			removals = r
 			return nil
 		}).Once()
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	assert.NoError(t, c.Update(context.TODO(), metastore.SaveDataView(dv)))
 
 	assert.Empty(t, removals)
@@ -649,7 +505,7 @@ func TestCatalog_Update_FallbackKeepsCallerOrder(t *testing.T) {
 		chunks = append(chunks, saves)
 		return nil
 	}).Times(2)
-	c := NewCatalog(metakv, "", "")
+	c := NewCatalog(metakv, "")
 	assert.NoError(t, c.Update(context.TODO(), metastore.AddPartitionStats(stats),
 		metastore.SavePartitionStatsVersion(10, 100, "ch-1", 5000),
 		metastore.SaveSegmentChangeGroup(group), metastore.SaveDataView(view)))
@@ -659,31 +515,6 @@ func TestCatalog_Update_FallbackKeepsCallerOrder(t *testing.T) {
 	assert.Contains(t, chunks[0], "datacoord-meta/current-partition-stats-version/10/100/ch-1")
 	assert.Contains(t, chunks[0], recordKeyOf(t, metastore.SegmentGroupType, []string{"10", "5000"}))
 	assert.Equal(t, []string{"coord/dv/10/versions/1/1"}, lo.Keys(chunks[1]))
-}
-
-// TestCatalog_Update_SegmentBinlogsEntry checks that a binlogs entry writes
-// the binlog KVs of its increments and removes their dropped fields, but no
-// segment record; a V3 segment writes none.
-func TestCatalog_Update_SegmentBinlogsEntry(t *testing.T) {
-	binlog := &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 7, EntriesNum: 10}}}
-	v2 := &datapb.SegmentInfo{ID: 1, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{binlog}}
-	v3 := &datapb.SegmentInfo{ID: 4, CollectionID: 2, PartitionID: 3, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{binlog}, ManifestPath: "manifest"}
-	metakv := mocks.NewMetaKv(t)
-	metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
-			assert.Equal(t, []string{buildFieldBinlogPath(2, 3, 1, 100)}, lo.Keys(saves))
-			assert.Equal(t, []string{buildFieldBinlogPath(2, 3, 1, 101)}, removals)
-			return nil
-		}).Once()
-	c := NewCatalog(metakv, "", "")
-	assert.NoError(t, c.Update(context.TODO(), metastore.UpdateAction{
-		Type: metastore.ActionUpdate,
-		Entry: metastore.SegmentBinlogsEntry{Binlogs: []metastore.BinlogsIncrement{
-			{Segment: v2, DroppedBinlogFieldIDs: []int64{101}},
-			{Segment: v3},
-		}},
-	}))
 }
 
 // recordKeyOf is the key of the record of t at coord.

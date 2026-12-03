@@ -40,8 +40,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func assignedJSONFlatSchedulerTask(t *testing.T) (*indexBuildTask, *IndexMeta, *catalogmocks.DataCoordCatalog) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+func assignedJSONFlatSchedulerTask(t *testing.T) (*indexBuildTask, *IndexMeta, *catalogmocks.GenericCatalog) {
+	catalog := catalogmocks.NewGenericCatalog(t)
 	im := NewSegmentIndexMeta(catalog)
 	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
 	im.updateCollectionIndex(jsonFlatDefinition())

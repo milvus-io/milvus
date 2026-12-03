@@ -19,6 +19,8 @@ package mocks
 import (
 	"context"
 	"reflect"
+	"strconv"
+	"sync/atomic"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
 // Helpers for expectations on the generic catalog primitives. They are
@@ -48,16 +51,25 @@ func actionOf(t *metastore.ModelType, types ...metastore.ActionType) any {
 	})
 }
 
-// ExpectSaves expects, any number of times, an Update that saves one to
-// eight values of t and returns err.
-func ExpectSaves(c *DataCoordCatalog, t *metastore.ModelType, err error) {
-	for n := 1; n <= 8; n++ {
+// expectUpdates expects, any number of times, an Update of 1 to max
+// actions that each match matcher, and answers with ret. The mock takes
+// the actions as separate arguments, so each count is an expectation.
+func expectUpdates(c *GenericCatalog, matcher any, max int, ret any) []*mock.Call {
+	calls := make([]*mock.Call, 0, max)
+	for n := 1; n <= max; n++ {
 		args := []any{mock.Anything}
 		for i := 0; i < n; i++ {
-			args = append(args, SaveOf(t))
+			args = append(args, matcher)
 		}
-		c.On("Update", args...).Return(err).Maybe()
+		calls = append(calls, c.On("Update", args...).Return(ret).Maybe())
 	}
+	return calls
+}
+
+// ExpectSaves expects, any number of times, an Update that saves one to
+// eight values of t and returns err.
+func ExpectSaves(c *GenericCatalog, t *metastore.ModelType, err error) {
+	expectUpdates(c, SaveOf(t), 8, err)
 }
 
 // TypeIn matches a model type argument that is one of types.
@@ -111,4 +123,108 @@ func RunSaved[T any](f func(ctx context.Context, v T)) func(context.Context, ...
 	return func(ctx context.Context, actions ...metastore.UpdateAction) {
 		f(ctx, actions[0].Entry.(T))
 	}
+}
+
+// binlogTypes are the model types of the four kinds of V2 segment binlog,
+// and segmentTypes those of a segment: its record and its binlogs.
+var (
+	binlogTypes = []*metastore.ModelType{
+		metastore.InsertBinlogType, metastore.DeltaBinlogType,
+		metastore.StatsBinlogType, metastore.BM25BinlogType,
+	}
+	segmentTypes = append([]*metastore.ModelType{metastore.SegmentType}, binlogTypes...)
+)
+
+// SegmentAction matches one Update argument that writes or removes a
+// segment record or binlog, or a subtree of a segment's binlogs.
+func SegmentAction() any {
+	return mock.MatchedBy(isSegmentAction)
+}
+
+func isSegmentAction(a metastore.UpdateAction) bool {
+	if subtree, ok := a.Entry.(metastore.Subtree); ok {
+		return lo.Contains(segmentTypes, subtree.Type)
+	}
+	t, ok := metastore.ModelTypeOf(a.Entry)
+	return ok && lo.Contains(segmentTypes, t)
+}
+
+// maxSegmentActions bounds the number of actions of an Update that
+// ExpectSegmentWrites accepts.
+const maxSegmentActions = 32
+
+// SegmentWrites are the expectations ExpectSegmentWrites sets.
+type SegmentWrites struct {
+	unset *atomic.Bool
+}
+
+// Unset stops the expectations from matching, so later ones answer
+// instead. mock.Call.Unset cannot find a call whose arguments are
+// mock.MatchedBy matchers, so the matchers check a flag instead.
+func (w SegmentWrites) Unset() {
+	w.unset.Store(true)
+}
+
+// ExpectSegmentWrites expects, any number of times, an Update of 1 to
+// maxSegmentActions segment actions (SegmentAction), as metastore.AddSegment,
+// AlterSegments, UpdateSegment and DropSegment write them. It answers with
+// ret: an error, or a func(context.Context, ...metastore.UpdateAction) error.
+// It also answers the stored-binlog lookups of AlterSegments for a dropped
+// segment: none are stored.
+func ExpectSegmentWrites(c *GenericCatalog, ret any) SegmentWrites {
+	unset := &atomic.Bool{}
+	expectUpdates(c, mock.MatchedBy(func(a metastore.UpdateAction) bool {
+		return !unset.Load() && isSegmentAction(a)
+	}), maxSegmentActions, ret)
+	c.On("List", mock.Anything, mock.MatchedBy(func(t *metastore.ModelType) bool {
+		return !unset.Load() && lo.Contains(binlogTypes, t)
+	}), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	return SegmentWrites{unset: unset}
+}
+
+// SegmentsOf returns the segment records among actions, in order.
+func SegmentsOf(actions []metastore.UpdateAction) []*datapb.SegmentInfo {
+	var segments []*datapb.SegmentInfo
+	for _, action := range actions {
+		if segment, ok := action.Entry.(*datapb.SegmentInfo); ok {
+			segments = append(segments, segment)
+		}
+	}
+	return segments
+}
+
+// ExpectListSegments expects the segment load of metastore.ListSegments for
+// collectionID (an int64, or mock.Anything for any collection). It lists
+// segments themselves, which keep their binlogs on the records, or fails
+// with err; the returned call is the record list, to bound its count.
+func ExpectListSegments(c *GenericCatalog, collectionID any, segments []*datapb.SegmentInfo, err error) *mock.Call {
+	return ExpectListSegmentsFunc(c, collectionID, func() ([]*datapb.SegmentInfo, error) { return segments, err })
+}
+
+// ExpectListSegmentsFunc is ExpectListSegments listing what list returns
+// at each load.
+func ExpectListSegmentsFunc(c *GenericCatalog, collectionID any, list func() ([]*datapb.SegmentInfo, error)) *mock.Call {
+	prefix := any(mock.Anything)
+	if id, ok := collectionID.(int64); ok {
+		prefix = []string{strconv.FormatInt(id, 10)}
+	}
+	c.On("List", mock.Anything, TypeIn(binlogTypes...), prefix, mock.Anything).
+		Return(metastore.ListResult{}, nil).Maybe()
+	return c.On("List", mock.Anything, metastore.SegmentType, prefix, mock.Anything).
+		Return(func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error) {
+			segments, err := list()
+			return ListResultOf(segments), err
+		})
+}
+
+// ExpectHasSegments answers the segment lookup of metastore.HasSegments,
+// which GC confirmation makes, with has.
+func ExpectHasSegments(c *GenericCatalog, has bool) *mock.Call {
+	var values []*datapb.SegmentInfo
+	if has {
+		values = append(values, &datapb.SegmentInfo{})
+	}
+	return c.On("List", mock.Anything, metastore.SegmentType, mock.Anything,
+		mock.MatchedBy(func(o metastore.ListOptions) bool { return o.Limit == 1 })).
+		Return(ListResultOf(values), nil)
 }

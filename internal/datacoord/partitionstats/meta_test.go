@@ -31,7 +31,7 @@ import (
 type PartitionStatsMetaSuite struct {
 	suite.Suite
 
-	catalog *mocks.DataCoordCatalog
+	catalog *mocks.GenericCatalog
 	meta    *PartitionStatsMeta
 }
 
@@ -40,7 +40,7 @@ func TestPartitionStatsMetaSuite(t *testing.T) {
 }
 
 func (s *PartitionStatsMetaSuite) SetupTest() {
-	catalog := mocks.NewDataCoordCatalog(s.T())
+	catalog := mocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	s.catalog = catalog
 }

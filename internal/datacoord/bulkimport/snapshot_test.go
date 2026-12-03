@@ -246,7 +246,7 @@ func TestPrepareSnapshotImportAdmissionErrors(t *testing.T) {
 func TestSnapshotPreparationPersistence(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
@@ -425,7 +425,7 @@ func TestReadSnapshotImportMetadataStorageErrors(t *testing.T) {
 func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()

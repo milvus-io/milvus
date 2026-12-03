@@ -18,7 +18,6 @@ package metastore
 
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
@@ -40,58 +39,13 @@ const (
 	//
 	// ActionUpdate is a placeholder for a future partial-update (mutator) API:
 	// a transactional read-modify-write that applies a func(current) to a clone
-	// at the apply site, so a caller could touch only the fields it changes
-	// (see the SegmentEntry note on the deferred mutator field). Until such a
-	// caller exists, treat ActionUpdate as replace, not patch.
+	// at the apply site, so a caller could touch only the fields it changes.
+	// Until such a caller exists, treat ActionUpdate as replace, not patch.
 	ActionUpdate
 	// ActionDelete physically removes an entry's keys from the store (e.g.
 	// collection drop; reserved for future segment GC).
 	ActionDelete
 )
-
-// SegmentEntry targets a single segment.
-//
-// For ActionAdd, Segment is the full new segment: its record and its binlog
-// KVs are persisted. For ActionUpdate, Segment is the segment's new value and
-// only its record is rewritten; AlterEncoding selects which legacy encoding
-// the record rewrite reproduces (see below).
-//
-// Under the single-writer meta lock the caller holds the authoritative
-// in-memory value and supplies the already-mutated segment directly, so no
-// mutator callback is needed. If we ever want a transactional
-// read-modify-write - a remote catalog that reads the current value and
-// applies the change server-side, or an in-process mutation that must observe
-// the latest persisted value - SegmentEntry will need a mutator field
-// (func(*datapb.SegmentInfo)) applied to a clone at the apply site. It is
-// intentionally omitted until such a caller exists.
-type SegmentEntry struct {
-	Segment *datapb.SegmentInfo
-	// Binlogs carries per-segment binlog increments for an ActionUpdate with
-	// AlterEncoding (the legacy AlterSegments encoding). Compaction's
-	// AlterSegment leaves it nil (a retirement rewrite); flush and batch
-	// publication compose it so binlogs persist atomically with the segment
-	// record and the corresponding DataView or segment change group.
-	Binlogs []BinlogsIncrement
-	// AlterEncoding selects the legacy AlterSegments key/value encoding for an
-	// ActionUpdate instead of the record-only SaveDroppedSegmentsInBatch
-	// encoding. It matters only for a Dropped segment: AlterSegments also
-	// writes the per-field binlog KVs that GC needs when the segment predates
-	// binlog-prefix persistence (the handleDroppedSegment compat write).
-	// Compaction sets it (via AlterSegment) to retire its compactFrom inputs
-	// byte-identically to the legacy catalog.AlterSegments path; channel drop
-	// leaves it false (via UpdateSegment) so an unbounded batch of dropped
-	// segments avoids a per-segment prefix-existence read.
-	AlterEncoding bool
-}
-
-// SegmentBinlogsEntry writes the binlog KVs of binlog increments, and removes
-// their dropped binlog fields, without the segment records; only
-// ActionUpdate is wired. A publication writes the binlogs of the segments
-// it publishes before a final UpdateAtomic that holds their records
-// and the DataView, so that final Update stays small.
-type SegmentBinlogsEntry struct {
-	Binlogs []BinlogsIncrement
-}
 
 // CollectionEntry targets a collection and its children.
 type CollectionEntry struct {
@@ -113,7 +67,7 @@ type ReplicaKeyEntry struct {
 // UpdateAction is a single composable write against a metastore catalog,
 // applied via that catalog's composite Update. Entry is what to write: a
 // value of a registered ModelType, a Subtree, or a typed entry
-// (SegmentEntry, CollectionEntry, ...) of a type not migrated yet. A catalog
+// (CollectionEntry, ...) of a type not migrated yet. A catalog
 // rejects, before any write, an entry it does not recognize for its own
 // metadata domain or a Type it does not support.
 //
@@ -193,35 +147,6 @@ func UnchangedSince(revision Revision) Condition {
 type Subtree struct {
 	Type       *ModelType
 	Coordinate []string
-}
-
-// AddSegment returns an UpdateAction that persists seg as a new segment
-// (record plus its binlog KVs).
-func AddSegment(seg *datapb.SegmentInfo) UpdateAction {
-	return UpdateAction{Type: ActionAdd, Entry: SegmentEntry{Segment: seg}}
-}
-
-// UpdateSegment returns an UpdateAction that persists a change to an existing
-// segment's record using the record-only SaveDroppedSegmentsInBatch encoding.
-// seg is the new value; the caller sets the desired fields (e.g. State =
-// Dropped) before calling. Only the segment record is rewritten - binlog KVs
-// are untouched, and no prefix-existence read is issued (safe for an unbounded
-// batch, e.g. dropping every segment on a channel). See SegmentEntry for why
-// there is no mutator callback. Use AlterSegment instead when the legacy
-// AlterSegments GC-compat behavior is required.
-func UpdateSegment(seg *datapb.SegmentInfo) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: SegmentEntry{Segment: seg}}
-}
-
-// AlterSegment returns an UpdateAction that rewrites an existing segment's
-// record using the legacy AlterSegments encoding. For a Dropped segment it
-// additionally persists the GC-compat binlog KVs a pre-binlog-prefix segment
-// needs (the handleDroppedSegment compat write), so it stays byte-identical to
-// catalog.AlterSegments. Compaction uses it to retire its compactFrom inputs;
-// prefer UpdateSegment for the record-only batch-drop case, which avoids the
-// per-segment prefix-existence read this path performs.
-func AlterSegment(seg *datapb.SegmentInfo) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: SegmentEntry{Segment: seg, AlterEncoding: true}}
 }
 
 // CreateCollection returns an UpdateAction that creates coll.

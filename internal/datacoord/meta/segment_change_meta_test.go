@@ -389,7 +389,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_RejectsForeignActions(t *testing
 	ctx := context.Background()
 
 	err = m.UpdateSegmentsInfoAndChangeGroups(ctx,
-		[]metastore.UpdateAction{metastore.AddSegment(&datapb.SegmentInfo{ID: 1})},
+		[]metastore.UpdateAction{metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1})},
 	)
 	require.Error(t, err)
 }

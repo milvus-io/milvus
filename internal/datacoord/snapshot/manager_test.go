@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -1991,7 +1992,7 @@ func TestCreateRestoreJob_PropagatesPinID(t *testing.T) {
 	assert.Equal(t, int64(100), captured.GetSourceCollectionId())
 }
 
-type snapshotRegistrationCatalogTarget struct{ metastore.DataCoordCatalog }
+type snapshotRegistrationCatalogTarget struct{ metastore.GenericCatalog }
 
 func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 	for _, registrationFails := range []bool{false, true} {
@@ -2011,7 +2012,7 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 			mt.Segments.SetSegment(11, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11}))
 			expectedErr := merr.WrapErrServiceUnavailable("registration failed")
 			var writes, checkpoints int
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).AddSegment).To(func(_ context.Context, seg *datapb.SegmentInfo) error {
+			addSegment := func(seg *datapb.SegmentInfo) error {
 				writes++
 				require.Equal(t, int64(2001), seg.GetID())
 				require.Equal(t, int64(200), seg.GetCollectionID())
@@ -2026,8 +2027,12 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 					return expectedErr
 				}
 				return nil
-			}).Build().UnPatch()
+			}
 			defer mockey.Mock((*snapshotRegistrationCatalogTarget).Update).To(func(_ context.Context, actions ...metastore.UpdateAction) error {
+				if segments := catalogmocks.SegmentsOf(actions); len(segments) != 0 {
+					require.Len(t, segments, 1)
+					return addSegment(segments[0])
+				}
 				require.True(t, metastore.Writes(actions, metastore.ChannelCheckpointType))
 				checkpoints++
 				require.Equal(t, "dst-ch", actions[0].Entry.(*msgpb.MsgPosition).GetChannelName())

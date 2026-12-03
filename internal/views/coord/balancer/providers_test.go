@@ -36,7 +36,7 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}
-	m, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, "", ""),
+	m, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, ""),
 		func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	version, err := m.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{

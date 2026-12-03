@@ -78,9 +78,9 @@ func TestAllocNewGrowingSegment(t *testing.T) {
 		segmentManager := NewSegmentManager(mt)
 
 		metakv := mockkv.NewMetaKv(t)
-		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		mt.Catalog = &datacoord.Catalog{MetaKv: metakv}
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		mt.Catalog = datacoord.NewCatalog(metakv, "")
 
 		segment, err := segmentManager.AllocNewGrowingSegment(ctx, AllocNewGrowingSegmentRequest{
 			CollectionID:         1,

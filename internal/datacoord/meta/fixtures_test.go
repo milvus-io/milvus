@@ -31,7 +31,7 @@ var _ kv.MetaKv = &metaMemoryKV{}
 func newMetaWithEtcd(t *testing.T, rootPath string) (*Meta, error) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	catalogKV := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	return newMetaWithLoader(t, datacoord.NewCatalog(catalogKV, "", rootPath), nil, withoutDomainMetas)
+	return newMetaWithLoader(t, datacoord.NewCatalog(catalogKV, rootPath), nil, withoutDomainMetas)
 }
 
 var (

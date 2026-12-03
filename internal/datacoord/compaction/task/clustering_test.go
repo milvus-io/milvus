@@ -75,7 +75,7 @@ type ClusteringCompactionTaskSuite struct {
 func (s *ClusteringCompactionTaskSuite) SetupTest() {
 	ctx := context.Background()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(""))
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	broker := broker.NewMockBroker(s.T())
 	dm := &compactionTaskTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, metacache.NewMetaStore(catalog), broker, loadCompactionTaskTestMetas(catalog, cm, dm))
@@ -1123,7 +1123,7 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		// the second succeeds. No DropCompaction may be issued in this branch --
 		// the worker keeps the failed entry until doCompact drops it.
 		realCatalog := s.dm.compactionTaskMeta.catalog
-		failing := catalogmocks.NewDataCoordCatalog(s.T())
+		failing := catalogmocks.NewGenericCatalog(s.T())
 		calls := 0
 		failing.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(ctx context.Context, t *datapb.CompactionTask) error {
 			calls++

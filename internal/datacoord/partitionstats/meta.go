@@ -15,7 +15,7 @@ const EmptyPartitionStatsVersion = int64(0)
 type PartitionStatsMeta struct {
 	sync.RWMutex
 	ctx                 context.Context
-	catalog             metastore.DataCoordCatalog
+	catalog             metastore.GenericCatalog
 	PartitionStatsInfos map[string]map[int64]*PartitionStatsInfo // channel -> partition -> PartitionStatsInfo
 }
 
@@ -24,7 +24,7 @@ type PartitionStatsInfo struct {
 	Infos          map[int64]*datapb.PartitionStatsInfo
 }
 
-func NewPartitionStatsMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*PartitionStatsMeta, error) {
+func NewPartitionStatsMeta(ctx context.Context, catalog metastore.GenericCatalog) (*PartitionStatsMeta, error) {
 	psm := &PartitionStatsMeta{
 		RWMutex:             sync.RWMutex{},
 		ctx:                 ctx,

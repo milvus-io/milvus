@@ -21,33 +21,18 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Update applies a composite set of UpdateActions as a single write. Each
-// action is dispatched on its (Entry, Type) into a kv encoding, accumulated
-// into a txn.Builder, and committed via txn.Commit - atomically when the op
+// Update applies UpdateActions as a single write: atomically when the op
 // count fits the store's txn op limit, else via the caller-ordered chunked
-// fallback.
+// fallback (txn.Commit). Every entry is a value of a registered model type
+// or a Subtree (model.go); any other entry, or a Type the entry does not
+// support, is a caller programming error, rejected with a ServiceInternal
+// error and no write.
 //
-// The segment encoding is chosen by action type: an ActionAdd writes the
-// segment record plus its binlog KVs (a new segment); an ActionUpdate writes
-// the segment record, record-only by default, or via the legacy AlterSegments
-// encoding (record + GC-compat binlog KVs for a dropped pre-prefix segment)
-// when SegmentEntry.AlterEncoding is set. Entries this catalog does not own,
-// or Type/Entry combinations it does not implement, are a caller programming
-// error and are rejected with a ServiceInternal error and no write.
-//
-// An action's Condition guards its own record (model.go applyCondition);
-// only model type values accept one. An Update with a condition commits in
-// one txn, and an unmet condition fails it with an error matching
-// predicates.ErrNotMet.
-//
-// No op is commit-marked: on the fallback every op lands in the caller's
-// order. A caller whose last writes must be visible together (a DataView
-// with the segment records it publishes) issues them in a later
-// UpdateAtomic.
+// An action's Condition guards its own record (model.go applyCondition).
+// An Update with a condition commits in one txn, and an unmet condition
+// fails it with an error matching predicates.ErrNotMet.
 func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
 	return kc.update(ctx, false, actions)
 }
@@ -62,38 +47,8 @@ func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.
 	_, revisioned := kc.MetaKv.(revisionLoader)
 	b := txn.New()
 	for _, action := range actions {
-		// Values of registered model types and subtrees are generic
-		// (model.go); only the types not migrated yet keep a case below.
-		if generic, err := applyGeneric(b, action, revisioned); generic {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		if action.Cond.Kind != metastore.CondNone {
-			return merr.WrapErrServiceInternalMsg("datacoord catalog: entry %T takes no condition", action.Entry)
-		}
-		switch e := action.Entry.(type) {
-		case metastore.SegmentEntry:
-			if err := kc.applySegmentEntry(ctx, b, action.Type, e); err != nil {
-				return err
-			}
-		case metastore.SegmentBinlogsEntry:
-			if action.Type != metastore.ActionUpdate {
-				return unsupportedAction(action)
-			}
-			kvs, removals, err := buildBinlogIncrementKvs(e.Binlogs)
-			if err != nil {
-				return err
-			}
-			for k, v := range kvs {
-				b.Save(k, v)
-			}
-			for _, k := range removals {
-				b.Remove(k)
-			}
-		default:
-			return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
+		if err := applyAction(b, action, revisioned); err != nil {
+			return err
 		}
 	}
 	if atomic || metastore.Writes(actions, metastore.SegmentIndexType) {
@@ -103,87 +58,4 @@ func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.
 		return txn.CommitWithoutFallback(ctx, kc.MetaKv, b)
 	}
 	return txn.Commit(ctx, kc.MetaKv, b)
-}
-
-// applySegmentEntry stages the kv writes for a segment action.
-//   - ActionAdd    -> segment record + its binlog KVs (a new segment).
-//   - ActionUpdate -> segment record rewrite; the caller supplies the
-//     already-mutated segment value. AlterEncoding selects the encoding:
-//     false -> record-only (SaveDroppedSegmentsInBatch), true -> the legacy
-//     AlterSegments encoding, which for a Dropped segment also writes the
-//     handleDroppedSegment GC-compat binlog KVs.
-//   - anything else (e.g. ActionDelete: physical segment removal) is not
-//     wired yet and is rejected.
-func (kc *Catalog) applySegmentEntry(ctx context.Context, b *txn.Builder, t metastore.ActionType, e metastore.SegmentEntry) error {
-	if e.Segment == nil {
-		return merr.WrapErrServiceInternalMsg("datacoord catalog: nil segment in UpdateAction")
-	}
-	save := b.Save
-	switch t {
-	case metastore.ActionAdd:
-		// C26: honor the caller's increments (including DroppedBinlogFieldIDs
-		// removals) instead of silently overwriting them with a default; a
-		// dropped binlog field whose removal is omitted would be resurrected by
-		// the prefix scan in listBinlogs on restart. Fall back to the full
-		// segment increment only when none is supplied.
-		increments := e.Binlogs
-		if len(increments) == 0 {
-			increments = []metastore.BinlogsIncrement{{Segment: e.Segment}}
-		}
-		kvs, removals, err := kc.buildAlterSegmentsKvs(ctx,
-			[]*datapb.SegmentInfo{e.Segment},
-			increments)
-		if err != nil {
-			return err
-		}
-		for k, v := range kvs {
-			save(k, v)
-		}
-		for _, k := range removals {
-			b.Remove(k)
-		}
-	case metastore.ActionUpdate:
-		if e.AlterEncoding {
-			// Legacy AlterSegments encoding. A nil binlog increment persists no
-			// new binlog KVs (the segment is being retired, not extended); for a
-			// Dropped segment buildAlterSegmentsKvs still emits the
-			// handleDroppedSegment GC-compat write when the segment predates
-			// binlog-prefix persistence, keeping compaction's compactFrom
-			// retirement byte-identical to catalog.AlterSegments.
-			kvs, removals, err := kc.buildAlterSegmentsKvs(ctx, []*datapb.SegmentInfo{e.Segment}, e.Binlogs)
-			if err != nil {
-				return err
-			}
-			for k, v := range kvs {
-				save(k, v)
-			}
-			for _, k := range removals {
-				b.Remove(k)
-			}
-			return nil
-		}
-		kvs, err := buildDroppedSegmentKvs([]*datapb.SegmentInfo{e.Segment})
-		if err != nil {
-			return err
-		}
-		for k, v := range kvs {
-			save(k, v)
-		}
-		if len(e.Binlogs) > 0 {
-			// C26: the record-only (non-AlterEncoding) ActionUpdate persists no
-			// binlog KVs and cannot honor DroppedBinlogFieldIDs removals —
-			// silently dropping them would resurrect zombie binlog entries.
-			// Reject per the Update contract ("reject what you cannot
-			// implement") instead of losing the removals without an error.
-			return merr.WrapErrServiceInternalMsg(
-				"datacoord catalog: binlog increments are not supported on a record-only segment update; use AlterEncoding")
-		}
-	default:
-		return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply action type %v to a segment", t)
-	}
-	return nil
-}
-
-func unsupportedAction(action metastore.UpdateAction) error {
-	return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply action type %v to entry %T", action.Type, action.Entry)
 }

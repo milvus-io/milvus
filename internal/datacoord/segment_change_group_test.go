@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -282,7 +283,7 @@ func TestPublishGroup_IdempotentReplay(t *testing.T) {
 	// forbidden from exposing an ALIVE member outside its owning publish.
 	partial := m.GetSegment(ctx, 1001).Clone()
 	partial.IsInvisible = false
-	require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{partial.SegmentInfo}))
+	require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{partial.SegmentInfo}))
 	m.Segments.SetSegment(1001, partial)
 
 	require.NoError(t, m.PublishGroup(ctx, ready, meta.NewMockAllocator(t)))

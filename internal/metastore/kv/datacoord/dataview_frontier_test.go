@@ -61,7 +61,7 @@ func TestDataViewPersistsVersionBoundDualFrontiers(t *testing.T) {
 		},
 	}
 	original := proto.Clone(view)
-	catalog := NewCatalog(store, "", "")
+	catalog := NewCatalog(store, "")
 	require.NoError(t, catalog.Update(context.Background(), metastore.SaveDataView(view)))
 	require.True(t, proto.Equal(original, view), "persistence must not mutate a published runtime snapshot")
 	require.Len(t, values, 1)
