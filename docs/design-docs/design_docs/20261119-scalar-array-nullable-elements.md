@@ -8,8 +8,8 @@ logical slots, including nulls. Existing schemas keep their original format.
 The insert payload uses the same element bitmap and compact typed values as an
 element-nullable StructArray child. The proxy materializes dense scalar slots
 for storage. V2/V3 use the existing Arrow list representation with independent
-list and child validity. V1 and growing-source flush retain their native-list
-restrictions. CDC carries the field flag and element validity in existing
+list and child validity. V1 retains its native-list restrictions.
+CDC carries the field flag and element validity in existing
 schema and insert messages.
 
 Partial upsert preserves an omitted array. PATH_REPLACE takes a one-slot
