@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/contracts/query/INullReader.h"
@@ -356,6 +357,124 @@ TEST(SortedIndexReaderTest, MembershipMatchesScanAfterHeapAndMmapReload) {
         "SortedVarchar",
         strings,
         {dictionary[4], dictionary[2], "missing", "", dictionary[2]});
+}
+
+TEST(SortedIndexReaderTest, PkLookupContainIsPointMembership) {
+    const std::array<int64_t, 5> values{5, 1, 3, 3, 9};
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    ASSERT_NE(reader, nullptr);
+
+    // The STL_SORT reader IS a PK lookup reader, and therefore also a scalar
+    // predicate reader (IPkLookupReader inherits IScalarPredicateReader).
+    const auto* pk =
+        dynamic_cast<const IPkLookupReader<int64_t>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+    ASSERT_NE(dynamic_cast<const IScalarPredicateReader<int64_t>*>(pk),
+              nullptr);
+
+    EXPECT_TRUE(pk->Contain(1));
+    EXPECT_TRUE(pk->Contain(3));
+    EXPECT_TRUE(pk->Contain(5));
+    EXPECT_TRUE(pk->Contain(9));
+    EXPECT_FALSE(pk->Contain(7));
+    EXPECT_FALSE(pk->Contain(0));
+}
+
+TEST(SortedIndexReaderTest, PkLookupContainVarchar) {
+    const std::array<std::string_view, 4> values{"banana",
+                                                 "apple",
+                                                 "cherry",
+                                                 "apple"};
+    const std::array<ScalarBuildBatch<std::string_view>, 1> batches{
+        ScalarBuildBatch<std::string_view>{values, {}}};
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto reader = backend.Create(ScalarBuildInput<std::string_view>{batches});
+    ASSERT_NE(reader, nullptr);
+
+    const auto* pk = dynamic_cast<const IPkLookupReader<std::string_view>*>(
+        reader.get());
+    ASSERT_NE(pk, nullptr);
+    EXPECT_TRUE(pk->Contain("apple"));
+    EXPECT_TRUE(pk->Contain("banana"));
+    EXPECT_TRUE(pk->Contain("cherry"));
+    EXPECT_FALSE(pk->Contain("mango"));
+}
+
+TEST(SortedIndexReaderTest, PkLookupFindFirstNIsPkOrdered) {
+    // Rows are built in input order 0..4; STL_SORT orders the data by value,
+    // so the PK-ordered row sequence is (1,row1),(3,row2),(3,row3),(5,row0),
+    // (9,row4).
+    const std::array<int64_t, 5> values{5, 1, 3, 3, 9};
+    const std::array<ScalarBuildBatch<int64_t>, 1> batches{
+        ScalarBuildBatch<int64_t>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    auto reader = backend.Create(ScalarBuildInput<int64_t>{batches});
+    ASSERT_NE(reader, nullptr);
+    const auto* pk =
+        dynamic_cast<const IPkLookupReader<int64_t>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+
+    const TargetBitmap unfiltered(5, false);
+    const BitsetTypeView all = unfiltered.view();
+    const auto [all_offsets, all_more] = pk->FindFirstN(5, all);
+    EXPECT_FALSE(all_more);
+    EXPECT_EQ(all_offsets, (std::vector<int64_t>{1, 2, 3, 0, 4}));
+
+    // limit <= 0 means "no limit" at the index layer (Unlimited/NoLimit map
+    // through segcore before reaching the reader).
+    const auto [unlimited, unlimited_more] = pk->FindFirstN(-1, all);
+    EXPECT_FALSE(unlimited_more);
+    EXPECT_EQ(unlimited, all_offsets);
+
+    // A limit below the passing count reports more rows beyond it.
+    const auto [two, two_more] = pk->FindFirstN(2, all);
+    EXPECT_EQ(two, (std::vector<int64_t>{1, 2}));
+    EXPECT_TRUE(two_more);
+
+    // Filtering: bitset 1 = filtered out. Dropping row 0 (value 5) leaves the
+    // PK-ordered sequence 1,2,3,4.
+    TargetBitmap filtered(5, false);
+    filtered.set(0);
+    const BitsetTypeView fview = filtered.view();
+    const auto [fh, fh_more] = pk->FindFirstN(3, fview);
+    EXPECT_EQ(fh, (std::vector<int64_t>{1, 2, 3}));
+    EXPECT_TRUE(fh_more);
+    const auto [frest, frest_more] = pk->FindFirstN(0, fview);
+    EXPECT_EQ(frest, (std::vector<int64_t>{1, 2, 3, 4}));
+    EXPECT_FALSE(frest_more);
+}
+
+TEST(SortedIndexReaderTest, PkLookupFindFirstNVarchar) {
+    // The string layout stores unique values in PK order; each posting holds
+    // that value's rows. PK order: apple (rows 1,3), banana (row 0), cherry
+    // (row 2).
+    const std::array<std::string_view, 4> values{"banana",
+                                                 "apple",
+                                                 "cherry",
+                                                 "apple"};
+    const std::array<ScalarBuildBatch<std::string_view>, 1> batches{
+        ScalarBuildBatch<std::string_view>{values, {}}};
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto reader = backend.Create(ScalarBuildInput<std::string_view>{batches});
+    ASSERT_NE(reader, nullptr);
+    const auto* pk = dynamic_cast<const IPkLookupReader<std::string_view>*>(
+        reader.get());
+    ASSERT_NE(pk, nullptr);
+
+    const TargetBitmap unfiltered(4, false);
+    const BitsetTypeView all = unfiltered.view();
+    const auto [all_offsets, all_more] = pk->FindFirstN(4, all);
+    EXPECT_FALSE(all_more);
+    EXPECT_EQ(all_offsets, (std::vector<int64_t>{1, 3, 0, 2}));
+
+    const auto [two, two_more] = pk->FindFirstN(2, all);
+    EXPECT_EQ(two, (std::vector<int64_t>{1, 3}));
+    EXPECT_TRUE(two_more);
 }
 
 }  // namespace

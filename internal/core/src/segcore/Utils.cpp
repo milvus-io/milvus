@@ -1663,6 +1663,16 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
                                                           : IndexKind::Scalar;
+    // DataCoord-set pk_indexed segments carry the PK lookup index type in the
+    // system-reserved index-param key (design 20261119). User scalar indexes on
+    // the PK field never do, so this stays UNKNOWN for them.
+    const auto pk_index_type = info.index_params.find(index::PK_INDEX_TYPE);
+    if (pk_index_type != info.index_params.end()) {
+        registration.pk_index_type =
+            pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT
+                ? PkIndexType::STL_SORT
+                : PkIndexType::OTHER;
+    }
     return registration;
 }
 
@@ -1675,6 +1685,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     IndexCapabilityEntry meta{registration.key};
     meta.json_path = std::move(registration.json_path);
     meta.json_cast_type = registration.json_cast_type;
+    meta.pk_index_type = registration.pk_index_type;
     meta.family = info.index_family;
     meta.value_type = info.index_value_type;
     meta.caps = info.index_caps;
