@@ -11,10 +11,6 @@
 
 #pragma once
 
-#ifdef MILVUS_UNIT_TEST
-#include <folly/coro/BlockingWait.h>
-#endif
-
 #include <folly/ExceptionWrapper.h>
 #include <stdint.h>
 #include <any>
@@ -88,22 +84,10 @@
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
-#ifdef MILVUS_UNIT_TEST
-#include "storage/AsyncLoadExecutor.h"
-#endif
 
 namespace milvus::monitor {
 class SegmentLoadTiming;
 }
-
-namespace folly::coro {
-// Task is only used as an incomplete return type in the private coroutine
-// declarations below. Task.h is included by the implementations and by
-// unit-test translation units through BlockingWait.h, so this header does
-// not pull in the full coroutine dependency for every includer.
-template <typename T>
-class Task;
-}  // namespace folly::coro
 
 namespace milvus::segcore {
 
@@ -1546,12 +1530,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                         milvus::OpContext* op_ctx,
                         StagedStateCommitter& committer);
 
-    folly::coro::Task<void>
-    BuildInterimIndexesAsync(const std::vector<std::vector<FieldId>>& groups,
-                             const SealedFieldLayoutPtr& layout,
-                             milvus::OpContext* op_ctx,
-                             StagedStateCommitter& committer);
-
     bool
     generate_interim_index(const FieldMeta& field_meta,
                            const SealedFieldLayoutPtr& layout,
@@ -1572,8 +1550,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
-    folly::coro::Task<std::vector<ManifestLoadTask>>
-    PrepareManifestLoadTasksAsync(
+    [[nodiscard]] std::vector<ManifestLoadTask>
+    PrepareManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
         const SealedFieldLayoutPtr& schema_snapshot,
         const SegmentLoadInfo& segment_load_info,
@@ -1861,9 +1839,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             info_proto,
         const std::string& shard);
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadBatchJsonKeyIndexesAsync(
+    void
+    LoadBatchJsonKeyIndexes(
         milvus::OpContext* op_ctx,
         const std::unordered_map<
             FieldId,
@@ -2110,30 +2087,26 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                     bool is_replace,
                                     StagedStateCommitter& committer);
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadBatchIndexesAsync(
-        milvus::tracer::TraceContext& trace_ctx,
-        std::unordered_map<FieldId, std::vector<LoadIndexInfo>>&
-            field_id_to_index_info,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        milvus::OpContext* op_ctx,
-        bool is_replace,
-        StagedStateCommitter& committer);
+    void
+    LoadBatchIndexes(milvus::tracer::TraceContext& trace_ctx,
+                     std::unordered_map<FieldId, std::vector<LoadIndexInfo>>&
+                         field_id_to_index_info,
+                     const SealedFieldLayoutPtr& schema_snapshot,
+                     milvus::OpContext* op_ctx,
+                     bool is_replace,
+                     StagedStateCommitter& committer);
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadBatchFieldDataAsync(
-        milvus::tracer::TraceContext& trace_ctx,
-        std::vector<
-            std::pair<std::vector<FieldId>, proto::segcore::FieldBinlog>>&
-            field_binlog_to_load,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        milvus::OpContext* op_ctx,
-        bool is_replace,
-        StagedStateCommitter& committer,
-        const std::unordered_set<FieldId>& index_raw_fields);
+    void
+    LoadBatchFieldData(milvus::tracer::TraceContext& trace_ctx,
+                       std::vector<std::pair<std::vector<FieldId>,
+                                             proto::segcore::FieldBinlog>>&
+                           field_binlog_to_load,
+                       const SegmentLoadInfo& segment_load_info,
+                       const SealedFieldLayoutPtr& schema_snapshot,
+                       milvus::OpContext* op_ctx,
+                       bool is_replace,
+                       StagedStateCommitter& committer,
+                       const std::unordered_set<FieldId>& index_raw_fields);
 
     void
     InitTextLobPaths(const std::string& manifest_path,
@@ -2153,28 +2126,30 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     SynthesizeExternalSystemFields(RuntimeResourceState* runtime);
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadColumnGroupsAsync(
-        std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups,
-        std::shared_ptr<const milvus_storage::api::Properties> properties,
-        std::vector<std::pair<int, std::vector<FieldId>>> eager_cg_field_ids,
-        std::vector<std::pair<int, std::vector<FieldId>>> lazy_cg_field_ids,
-        std::vector<VortexColumnGroupLocalFormat> local_formats,
+    // Loads eager and lazy column group projections in one parallel batch.
+    void
+    LoadColumnGroups(
+        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
+        const std::vector<std::pair<int, std::vector<FieldId>>>&
+            eager_cg_field_ids,
+        const std::vector<std::pair<int, std::vector<FieldId>>>&
+            lazy_cg_field_ids,
+        const std::vector<VortexColumnGroupLocalFormat>& local_formats,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer);
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadColumnGroupsAsync(const SegmentLoadInfo& segment_load_info,
-                          const SealedFieldLayoutPtr& schema_snapshot,
-                          milvus::OpContext* op_ctx,
-                          bool is_replace,
-                          StagedStateCommitter& committer,
-                          std::shared_ptr<const PublishedSegmentState> current);
+    // Load external collection column groups from staged segment load info.
+    void
+    LoadColumnGroups(const SegmentLoadInfo& segment_load_info,
+                     const SealedFieldLayoutPtr& schema_snapshot,
+                     milvus::OpContext* op_ctx,
+                     bool is_replace,
+                     StagedStateCommitter& committer);
 
     void
     LoadColumnGroup(
@@ -2194,8 +2169,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             preopened_chunk_reader,
         bool enable_async_load,
         bool lazy_materialization,
-        bool use_vortex,
-        const std::shared_ptr<milvus_storage::api::Reader>& reader);
+        bool use_vortex);
 
     void
     LoadVortexColumnGroup(
@@ -2219,9 +2193,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
-    // Coroutine orchestration; blocking leaves are submitted to MIDDLE.
-    folly::coro::Task<void>
-    LoadBatchTextIndexesAsync(
+    void
+    LoadBatchTextIndexes(
         milvus::OpContext* op_ctx,
         std::unordered_map<FieldId,
                            std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>&
@@ -2275,15 +2248,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
 
-    // Owns the preparation fan-out, dependent completion and final retirement.
-    folly::coro::Task<void>
-    ExecuteLoadDiffAsync(milvus::OpContext* op_ctx,
-                         SegmentLoadInfo& segment_load_info,
-                         LoadDiff& load_diff,
-                         const SealedFieldLayoutPtr& schema_snapshot,
-                         StagedStateCommitter& committer,
-                         std::shared_ptr<const PublishedSegmentState> current,
-                         milvus::monitor::SegmentLoadTiming* timing = nullptr);
+    void
+    PrepareLoadDiffForReopen(
+        milvus::OpContext* op_ctx,
+        SegmentLoadInfo& segment_load_info,
+        LoadDiff& load_diff,
+        const SealedFieldLayoutPtr& schema_snapshot,
+        StagedStateCommitter& committer,
+        milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
     FinalizeLoadDiffForReopen(milvus::OpContext* op_ctx,
@@ -2472,12 +2444,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         staged->runtime = runtime;
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
         milvus::tracer::TraceContext trace_ctx{};
-        folly::coro::blockingWait(LoadBatchIndexesAsync(trace_ctx,
-                                                        indexes,
-                                                        current->fields,
-                                                        op_ctx,
-                                                        is_replace,
-                                                        committer));
+        LoadBatchIndexes(
+            trace_ctx, indexes, current->fields, op_ctx, is_replace, committer);
         auto delta = MakeStateDelta(current->fields,
                                     current->load_info,
                                     ToConstRuntimeState(std::move(runtime)),
@@ -2504,8 +2472,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         std::unordered_map<FieldId,
                            std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>
             indexes{{FieldId(info->fieldid()), info}};
-        folly::coro::blockingWait(LoadBatchTextIndexesAsync(
-            op_ctx, indexes, current->fields, *current->load_info, committer));
+        LoadBatchTextIndexes(
+            op_ctx, indexes, current->fields, *current->load_info, committer);
         auto delta = MakeStateDelta(current->fields,
                                     current->load_info,
                                     ToConstRuntimeState(std::move(runtime)),
@@ -2622,8 +2590,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         std::vector<std::pair<int, std::vector<FieldId>>> lazy_cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const TestFieldLayout& schema_snapshot,
-        std::shared_ptr<milvus_storage::api::Reader> reader,
-        milvus::OpContext* op_ctx = nullptr) {
+        std::shared_ptr<milvus_storage::api::Reader> reader) {
         auto current = CapturePublishedState();
         std::unordered_set<FieldId> loaded_fields;
         for (const auto* groups : {&eager_cg_field_ids, &lazy_cg_field_ids}) {
@@ -2645,23 +2612,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         NormalizePublishedState(*staged);
 
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor({},
-                                              segment_load_info.GetPriority()),
-            LoadColumnGroupsAsync(column_groups,
-                                  properties,
-                                  eager_cg_field_ids,
-                                  lazy_cg_field_ids,
-                                  ResolveVortexColumnGroupLocalFormats(
-                                      column_groups, schema_snapshot),
-                                  segment_load_info,
-                                  schema_snapshot,
-                                  op_ctx,
-                                  false,
-                                  committer)));
+        LoadColumnGroups(column_groups,
+                         properties,
+                         eager_cg_field_ids,
+                         lazy_cg_field_ids,
+                         ResolveVortexColumnGroupLocalFormats(column_groups,
+                                                              schema_snapshot),
+                         segment_load_info,
+                         schema_snapshot,
+                         nullptr,
+                         false,
+                         committer);
 
         BuildInterimIndexes(
-            interim_indexes, schema_snapshot, op_ctx, committer);
+            interim_indexes, schema_snapshot, nullptr, committer);
         std::vector<std::shared_ptr<ChunkStorage>> columns;
         for (const auto* cg_field_ids :
              {&eager_cg_field_ids, &lazy_cg_field_ids}) {
@@ -2908,10 +2872,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx = nullptr) {
         auto current = CapturePublishedState();
         auto layout = current->fields;
-        // Keep the historical idempotency guard: an existing vector
-        // registration (persisted or interim) is not replaced here. The
-        // production direct path re-plans a retained interim build only when
-        // its column is replaced.
         if (!layout->has_field(field_id) ||
             RuntimeVectorIndexReady(current->runtime.get(), field_id)) {
             return false;

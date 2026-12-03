@@ -5545,7 +5545,7 @@ TEST(SealedSegmentReopen, TextBuildUsesPlannedDataPreparation) {
     }
 }
 
-TEST(SealedSegmentReopen, FailedFieldFanoutDoesNotPublishAndCanRetry) {
+TEST(SealedSegmentReopen, FailedFieldLoadDoesNotPublishAndCanRetry) {
     const FieldId pk(100);
     const FieldId first(101);
     const FieldId second(102);
@@ -6652,124 +6652,6 @@ TEST(SealedSegmentCowState, StagedEagerAndLazyManifestTasksOpenInOneBatch) {
         schema,
         std::make_shared<RendezvousTestReader>(column_groups, /*parties=*/2));
 
-    ASSERT_EQ(columns.size(), 2);
-    EXPECT_EQ(columns[0]->DataByteSize(), 1);
-    EXPECT_EQ(columns[1]->DataByteSize(), 1);
-}
-
-TEST(SealedSegmentCowState,
-     AsyncManifestFailureAndCancellationDrainPendingOpen) {
-    LazyColumnGroupConfigGuard lazy_group_guard(false);
-    auto async_guard = SetLoadAsyncReadForTest(true);
-    for (const bool cancel : {false, true}) {
-        SCOPED_TRACE(cancel);
-        auto schema = std::make_shared<Schema>();
-        const auto first = schema->AddDebugField("first", DataType::INT64);
-        const auto second = schema->AddDebugField("second", DataType::INT64);
-        auto segment = CreateSealedSegment(schema);
-        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-        ASSERT_NE(sealed, nullptr);
-        const auto before = sealed->TestGetPublishedStateSnapshot();
-        proto::segcore::SegmentLoadInfo proto;
-        proto.set_segmentid(1010);
-        proto.set_num_of_rows(1);
-        SegmentLoadInfo info(proto, schema);
-        auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
-        for (const auto field : {first, second}) {
-            auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
-            group->columns = {std::to_string(field.get())};
-            groups->push_back(std::move(group));
-        }
-        auto reader = std::make_shared<ControlledAsyncTestReader>(groups);
-        folly::CancellationSource cancellation;
-        OpContext context;
-        context.cancellation_token = cancellation.getToken();
-        auto load = std::async(std::launch::async, [&] {
-            return sealed->TestStageLoadColumnGroupsWithReader(
-                groups,
-                std::make_shared<milvus_storage::api::Properties>(),
-                {{0, {first}}, {1, {second}}},
-                {},
-                info,
-                schema,
-                reader,
-                &context);
-        });
-        auto release = folly::makeGuard([&] { reader->Release(); });
-        ASSERT_TRUE(reader->WaitForOpens(2));
-        if (cancel) {
-            cancellation.requestCancellation();
-        } else {
-            reader->Fail(0);
-        }
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
-                  std::future_status::timeout);
-        EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
-        reader->Release();
-        EXPECT_THROW(load.get(), SegcoreError);
-        EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
-    }
-}
-
-TEST(SealedSegmentCowState,
-     AsyncManifestOpenProgressesWithOnlyMiddleWorkerBusy) {
-    LazyColumnGroupConfigGuard lazy_group_guard(false);
-    auto async_guard = SetLoadAsyncReadForTest(true);
-    auto& middle = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
-    const auto previous_threads = middle.numThreads();
-    middle.setNumThreads(1);
-    auto restore_threads =
-        folly::makeGuard([&] { middle.setNumThreads(previous_threads); });
-    auto schema = std::make_shared<Schema>();
-    const auto first = schema->AddDebugField("first", DataType::INT64);
-    const auto second = schema->AddDebugField("second", DataType::INT64);
-    auto segment = CreateSealedSegment(schema);
-    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-    ASSERT_NE(sealed, nullptr);
-    proto::segcore::SegmentLoadInfo proto;
-    proto.set_segmentid(1011);
-    proto.set_num_of_rows(1);
-    SegmentLoadInfo info(proto, schema);
-    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
-    for (const auto field : {first, second}) {
-        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
-        group->columns = {std::to_string(field.get())};
-        groups->push_back(std::move(group));
-    }
-    auto reader = std::make_shared<ControlledAsyncTestReader>(groups);
-    std::promise<void> worker_started;
-    std::promise<void> unblock;
-    auto unblocked = unblock.get_future();
-    auto blocker = folly::via(&middle, [&] {
-        worker_started.set_value();
-        unblocked.wait();
-    });
-    worker_started.get_future().wait();
-    auto load = std::async(std::launch::async, [&] {
-        return sealed->TestStageLoadColumnGroupsWithReader(
-            groups,
-            std::make_shared<milvus_storage::api::Properties>(),
-            {{0, {first}}, {1, {second}}},
-            {},
-            info,
-            schema,
-            reader);
-    });
-    bool released = false;
-    auto release = folly::makeGuard([&] {
-        reader->Release();
-        if (!released) {
-            unblock.set_value();
-        }
-    });
-    ASSERT_TRUE(reader->WaitForOpens(2));
-    reader->Release();
-    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
-              std::future_status::timeout);
-    unblock.set_value();
-    released = true;
-    std::move(blocker).get();
-    const auto columns = load.get();
     ASSERT_EQ(columns.size(), 2);
     EXPECT_EQ(columns[0]->DataByteSize(), 1);
     EXPECT_EQ(columns[1]->DataByteSize(), 1);

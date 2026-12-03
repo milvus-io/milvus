@@ -166,8 +166,8 @@ struct LoadDiff {
 
 Location: `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp`
 
-`ApplyLoadDiff()` prepares a cloned runtime state and uses the same
-`ExecuteLoadDiffAsync()` orchestration as Reopen. It publishes the new snapshot
+`ApplyLoadDiff()` prepares a cloned runtime state and uses the same sequential
+preparation and finalization helpers as Reopen. It publishes the new snapshot
 only after all preparation and resource finalization succeeds. Existing readers
 retain their original snapshot while the new state is prepared.
 
@@ -344,7 +344,7 @@ newly required data using the input snapshot.
 ### Text and interim planning
 
 `text_indexes_to_create` is the set of Text builds scheduled from raw data. All
-field and formal-index preparation tasks are joined before any Text build
+field and formal-index preparation batches finish before any Text build
 starts, so existing and newly loaded sources need no separate dependency
 states. Every default-value field is filled before the single Text-build pass,
 so a build never observes a field that is still awaiting its defaults. The Text
@@ -384,46 +384,38 @@ separate groups.
 ### Execution boundary
 
 Load and both Reopen paths retain their caller-side lock, input snapshot, staged
-resources, and final publication. A single outer `blockingWait` runs
-`ExecuteLoadDiffAsync()` on ASYNC_LOAD:
+resources, and final publication. This change improves the LoadDiff plan without
+introducing cross-category asynchronous fan-out or dispatching the overall load
+orchestration to ASYNC_LOAD.
 
-1. Capture source columns and index raw-data capabilities from the input snapshot
-   and the target's cached metadata capabilities before starting any tasks.
-   Explicit prepared resource requests retain precedence over metadata estimates;
-   sorted-PK and retained-index snapshot handling are unchanged.
-   Initialize shared LOB metadata
-   before concurrent readers can access it.
-2. Start independent formal-index, raw-field, pre-built Text, and JSON
-   preparation tasks together. Their task vector is joined before dependent
-   operations begin.
-3. Build struct offsets, fill defaults, then create every planned Text index in
-   one pass in an ordered MIDDLE task.
-4. Finalize resource removals in staged state, then execute the planned interim
-   groups. Each group's fields build serially; separate groups may overlap.
-5. Return to the caller and publish the complete snapshot.
+1. Compute field actions, default fills, Text builds, and interim groups from the
+   target metadata and immutable input snapshot. Before executing batches, resolve
+   index raw-data capabilities using target metadata, explicit prepared requests,
+   and retained indexes. A replaced column cannot be skipped because its old
+   interim index still carries raw data.
+2. Execute the existing preparation batches in order: formal indexes, manifest
+   column groups, Text LOB metadata, and field binlogs. Each batch retains its
+   existing internal parallelism and waits for completion before the next batch.
+   Manifest preparation retains the existing reader-open dependency and external
+   system-field synthesis after column-group loading.
+3. Build struct offsets, load pre-built Text and JSON stats indexes, fill defaults,
+   then create missing Text indexes from the prepared values.
+4. Finalize resource removals in staged state, retire interim indexes bound to
+   replaced columns, and prepare the planned interim groups. Fields within each
+   group are processed serially; separate groups may run in parallel on MIDDLE.
+5. Publish the complete snapshot only after preparation and finalization succeed.
 
-ASYNC_LOAD runs orchestration and asynchronous reader waits. MIDDLE runs the
-synchronous leaves, including materialization, cache-slot construction, and index
-Deserialize. A MIDDLE leaf does not submit more MIDDLE work and block waiting for
-it. Batch orchestration awaits futures without occupying a MIDDLE worker. Native
-Load phase timing counts the overlapping preparation tree once as
-`parallel_prepare`; existing batch and worker metrics retain their own timings.
-Default filling, Text creation, finalization and publication remain sequential
-phase intervals.
-Test-only index loading accessors block directly on the coroutine implementations.
+The existing synchronous batch entry points and native Load phase metrics are
+retained. Asynchronous reader support inside storage loading is unchanged. This
+PR makes no cross-category overlap or load-latency improvement claim.
 
-Preparation failures are collected only after every started task finishes.
-Submission failures also drain work already submitted by that batch. Awaiting
-those borrowed-state operations suppresses early coroutine cancellation; the
-operations retain their existing `OpContext` cancellation checks. The caller's
-snapshot and staged state therefore outlive all workers, and failed preparation
-does not publish a partial result.
+The LoadDiff plan selects the required actions; execution still checks
+cancellation, configuration, supported index types, row thresholds, and actual
+data. A failed load/reopen does not publish the staged state. Interim task
+submission failures drain already submitted work before releasing borrowed state.
 
-Concurrent preparation can make more categories of work active at once; existing
-load budgets continue to govern admission. This change does not claim a lower
-peak memory footprint. It does not introduce asynchronous cache-slot APIs or
-remove MIDDLE, and preserves the restriction against dropping a vector index
-while retaining its field.
+The existing restriction against dropping a vector index while retaining its
+field remains unchanged.
 
 ## Testing
 
