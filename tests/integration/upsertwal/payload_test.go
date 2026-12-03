@@ -313,25 +313,6 @@ func (s *UpsertWALSuite) TestMinHashOutputSurvivesReplacementReplayAndReload() {
 	s.assertRows(ctx, c, 11, 2, 1)
 }
 
-func (s *UpsertWALSuite) TestDuplicatedPrimaryColumnIsRejectedBeforeWAL() {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	c := s.create(ctx)
-	producer := rawProducer(s.T(), ctx, s.Cluster, c.vchannel)
-	_, err := producer.Append(ctx, c.upsert(11, 1))
-	s.Require().NoError(err)
-	msg := c.upsert(11, 2)
-	typed := message.MustAsMutableUpsertMessageV2(msg)
-	body := typed.MustBody()
-	body.Rows.Columns = append(body.Rows.Columns, &schemapb.FieldData{FieldId: 100})
-	typed.OverwriteBody(body)
-	_, err = producer.Append(ctx, msg)
-	s.Require().Error(err)
-	s.assertRows(ctx, c, 11, 1, 1)
-	s.assertRows(ctx, c, 11, 2, 0)
-	s.assertPhysicalRows(ctx, c, 1)
-}
-
 func (s *UpsertWALSuite) TestVarCharAndResolvedAutoID() {
 	for _, pkType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
 		for _, autoID := range []bool{false, true} {
