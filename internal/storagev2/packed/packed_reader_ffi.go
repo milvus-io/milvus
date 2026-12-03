@@ -82,7 +82,7 @@ func NewFFIPackedReaderWithExtfs(
 	storagePluginContext *indexcgopb.StoragePluginContext,
 	extfs ExternalSpecContext,
 ) (*FFIPackedReader, error) {
-	cLoonManifest, err := GetManifestHandleWithExtfs(manifestPath, storageConfig, extfs)
+	cLoonManifest, err := GetManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, extfs)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get manifest")
 	}
@@ -429,13 +429,14 @@ func (r *FFIPackedReader) Release() {
 }
 
 func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig, talonStages ...uint32) (loonManifestHandle *C.LoonManifest, err error) {
-	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
+	return GetManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 }
 
 // GetManifestHandleWithExtfs opens a StorageV3 manifest with optional extfs
 // properties so external source manifests can be resolved with their own
 // storage credentials and endpoint aliases.
 func GetManifestHandleWithExtfs(
+	ctx context.Context,
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
@@ -445,7 +446,7 @@ func GetManifestHandleWithExtfs(
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to parse manifest path")
 	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
 	if err != nil {
@@ -455,7 +456,7 @@ func GetManifestHandleWithExtfs(
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 		return nil, merr.Wrap(err, "inject extfs")
 	}
-	return openManifest(manifest, cProperties)
+	return openManifest(ctx, manifest, cProperties)
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface

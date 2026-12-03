@@ -92,8 +92,8 @@ func TestMilvusTableRefreshReadsTargetManifestOnce(t *testing.T) {
 	sourceDeltas := mockey.Mock(packed.GetMilvusTableSourceDeltalogs).Return(nil, nil).Build()
 	defer sourceDeltas.UnPatch()
 	targetReads := 0
-	open := mockey.Mock(packed.GetManifestHandle).
-		When(func(manifestPath string, _ *indexpb.StorageConfig, _ ...uint32) bool {
+	open := mockey.Mock(packed.GetManifestHandleWithExtfs).
+		When(func(_ context.Context, manifestPath string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) bool {
 			if manifestPath == manifest {
 				targetReads++
 			}

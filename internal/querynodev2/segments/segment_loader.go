@@ -718,7 +718,7 @@ func (loader *segmentLoader) loadBloomFilterSet(ctx context.Context, schema *sch
 	// Calculate total memory size needed for bloom filters (PK stats)
 	var totalMemorySize int64
 	for _, info := range infos {
-		memSize, _ := packed.NewStatsResolverFromLoadInfo(info).BloomFilterMemorySize(pkFieldID)
+		memSize, _ := packed.NewStatsResolverFromLoadInfo(info).BloomFilterMemorySize(ctx, pkFieldID)
 		totalMemorySize += memSize
 	}
 
@@ -735,7 +735,7 @@ func (loader *segmentLoader) loadBloomFilterSet(ctx context.Context, schema *sch
 		bfs := bfSets[idx]
 
 		mlog.Debug(ctx, "loading bloom filter for remote...")
-		pkStatsBinlogs, err := packed.NewStatsResolverFromLoadInfo(loadInfo).BloomFilterPaths(pkFieldID)
+		pkStatsBinlogs, err := packed.NewStatsResolverFromLoadInfo(loadInfo).BloomFilterPaths(ctx, pkFieldID)
 		if err != nil {
 			return err
 		}
@@ -1103,7 +1103,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		if bf, ok := segment.pkCandidate.(*pkoracle.BloomFilterSet); ok {
 			mlog.Info(context.TODO(), "loading statslog...")
 			resolver := packed.NewStatsResolverFromLoadInfo(loadInfo)
-			bfPaths, err := resolver.BloomFilterPaths(pkField.GetFieldID())
+			bfPaths, err := resolver.BloomFilterPaths(ctx, pkField.GetFieldID())
 			if err != nil {
 				return err
 			}
@@ -1209,11 +1209,11 @@ func (loader *segmentLoader) loadLazyBloomFilter(
 ) error {
 	// Use a fresh resolver on each attempt so a failed manifest read can retry.
 	resolver := packed.NewStatsResolverFromLoadInfo(statsInfo)
-	paths, err := resolver.BloomFilterPaths(pkFieldID)
+	paths, err := resolver.BloomFilterPaths(ctx, pkFieldID)
 	if err != nil || len(paths) == 0 {
 		return err
 	}
-	memSize, err := resolver.BloomFilterMemorySize(pkFieldID)
+	memSize, err := resolver.BloomFilterMemorySize(ctx, pkFieldID)
 	if err != nil {
 		return err
 	}

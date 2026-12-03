@@ -23,6 +23,7 @@ package packed
 import "C"
 
 import (
+	"context"
 	"strconv"
 	"unsafe"
 
@@ -131,7 +132,16 @@ func GetManifestStats(
 	storageConfig *indexpb.StorageConfig,
 	talonStages ...uint32,
 ) (map[string]ManifestStat, error) {
-	cManifest, err := GetManifestHandle(manifestPath, storageConfig, talonStages...)
+	return getManifestStats(context.Background(), manifestPath, storageConfig, talonStages...)
+}
+
+func getManifestStats(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	talonStages ...uint32,
+) (map[string]ManifestStat, error) {
+	cManifest, err := GetManifestHandleWithExtfs(ctx, manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get manifest")
 	}

@@ -285,7 +285,9 @@ candidate until the 100 ms cooldown expires.
 With tiered eviction enabled, the worker tries once to reserve loading memory
 and charges the completed filter while holding the reservation. A failed load
 uses a per-candidate backoff of 1 to 30 seconds.
-Release cancels the candidate and prevents late publication.
+Release cancels the candidate and prevents late publication. A worker waiting
+for a V3 manifest I/O slot exits on cancellation. A native open already in
+progress can finish.
 The legacy delegator loads sealed stats before admitting a segment, keeping
 storage reads outside its delete lock.
 
