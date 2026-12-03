@@ -142,8 +142,8 @@ class RecoveryContinuationChecker(Checker):
         try:
             if hasattr(self, "milvus_client"):
                 self.milvus_client.close()
-            if hasattr(self, "alias"):
-                connections.disconnect(self.alias)
+            if getattr(self, "_legacy_alias", None) is not None:
+                connections.disconnect(self._legacy_alias)
         finally:
             self.journal.close()
 
