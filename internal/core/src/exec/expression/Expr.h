@@ -670,10 +670,9 @@ class SegmentExpr : public Expr {
 
     bool
     HasChunkedFieldDataForSampling() const {
-        return segment_ != nullptr &&
-               segment_->type() == SegmentType::Sealed && !is_pk_field_ &&
-               !segment_->HasIndex(field_id_) && has_field_data_at_init_ &&
-               num_data_chunk_ > 0;
+        return segment_ != nullptr && segment_->type() == SegmentType::Sealed &&
+               !is_pk_field_ && !segment_->HasIndex(field_id_) &&
+               has_field_data_at_init_ && num_data_chunk_ > 0;
     }
 
     int64_t
@@ -691,8 +690,8 @@ class SegmentExpr : public Expr {
     GetSamplingChunkSpan(int64_t chunk_id, int64_t active_count) const {
         if (segment_->is_chunked()) {
             const auto first = NumRowsUntilChunk(field_id_, chunk_id);
-            const auto rows = std::min<int64_t>(
-                ChunkSize(field_id_, chunk_id), active_count - first);
+            const auto rows = std::min<int64_t>(ChunkSize(field_id_, chunk_id),
+                                                active_count - first);
             return {first, rows};
         }
         const auto first = chunk_id * size_per_chunk_;

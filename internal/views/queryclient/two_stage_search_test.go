@@ -519,10 +519,12 @@ func (*testFilterPolicyHook) DeleteTuningConfig(string) error          { return 
 func (*testFilterPolicyHook) CalculateEffectiveSegmentNum([]int64, int64) int {
 	return 1
 }
+
 func (h *testFilterPolicyHook) ShouldUseAutoIterative(in extension.FilterStrategyInput) (bool, int32) {
 	h.gotInput = in
 	return h.decision, 20
 }
+
 func (*testFilterPolicyHook) DecideSegmentIterative(float64) (bool, float64) {
 	return false, 0
 }
