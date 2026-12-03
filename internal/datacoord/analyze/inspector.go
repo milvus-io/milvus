@@ -19,8 +19,6 @@ package analyze
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -60,10 +58,6 @@ func (ai *AnalyzeInspector) reloadFromMeta() {
 			t.GetState() != indexpb.JobState_JobStateInProgress {
 			continue
 		}
-		ai.scheduler.Enqueue(NewAnalyzeTask(
-			proto.Clone(t).(*indexpb.AnalyzeTask),
-			ai.mt,
-			ai.analyzeMeta,
-		))
+		ai.scheduler.Enqueue(NewAnalyzeTask(t, ai.mt, ai.analyzeMeta))
 	}
 }

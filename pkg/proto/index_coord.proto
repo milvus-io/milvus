@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/indexpb";
 
 import "common.proto";
+import "clustering.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -332,15 +333,25 @@ message AnalyzeTask {
     string fail_reason = 11;
     int64 dim = 12;
     string centroids_file = 13;
+    clustering.AnalyzeMode mode = 14;
+    clustering.ClusterSnapshotRef expected_snapshot = 15;
+    int64 num_clusters = 16;
+    string metric_type = 17;
+}
+
+// The physical column group ID owns the V2 namespace.
+message AnalyzeColumnGroup {
+    int64 group_id = 1;
+    repeated int64 log_ids = 2;
 }
 
 message SegmentStats {
     int64 ID = 1;
     int64 num_rows = 2;
-    // logIDs (V1) and manifest_path (V3) are mutually exclusive: the producer
-    // sets exactly one. A non-empty manifest_path marks a StorageV3 segment.
+    // V1 logIDs, V2 packed_log and V3 manifest_path are mutually exclusive.
     repeated int64 logIDs = 3;
     string manifest_path = 4;
+    AnalyzeColumnGroup packed_log = 5;
 }
 
 message FieldLogPath {
@@ -387,4 +398,5 @@ enum StatsSubJob {
     TextIndexJob = 2;
     BM25Job=3;
     JsonKeyIndexJob = 4;
+    ClusterScore = 5;
 }

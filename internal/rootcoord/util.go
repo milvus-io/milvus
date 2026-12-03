@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -839,6 +840,24 @@ func updateMaxFieldIDProperty(properties []*commonpb.KeyValuePair, maxFieldID in
 		})
 	}
 	return result
+}
+
+func preserveImplicitClusteringKeyProperty(oldSchema *schemapb.CollectionSchema, properties []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	ck := clustering.GetClusteringKeyField(oldSchema)
+	if ck == nil || ck.GetIsClusteringKey() || ck.GetIsPartitionKey() || ck.GetFieldID() <= 0 {
+		return properties
+	}
+	for _, kv := range properties {
+		if kv.GetKey() == common.ImplicitClusteringKeyFieldIDKey {
+			return properties
+		}
+	}
+	out := make([]*commonpb.KeyValuePair, len(properties), len(properties)+1)
+	copy(out, properties)
+	return append(out, &commonpb.KeyValuePair{
+		Key:   common.ImplicitClusteringKeyFieldIDKey,
+		Value: strconv.FormatInt(ck.GetFieldID(), 10),
+	})
 }
 
 func ensureCollectionMaxFieldIDProperty(coll *model.Collection) {

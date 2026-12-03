@@ -245,10 +245,7 @@ func ClusteringCompaction(inputSize int64) taskcommon.Resource {
 	}
 }
 
-// Analyze: the worker (index/task_analyze.go) trains on the raw
-// vectors of the clustering-key field, so that field's size times the factor. The worker down-samples to
-// maxTrainSizeRatio of its machine when they exceed it; that machine cap is not
-// applied here.
+// Analyze estimates scheduler demand from the input vector field.
 func Analyze(rawDataSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),

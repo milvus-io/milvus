@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -38,7 +39,12 @@ type ChangeGroupDataViewEvent struct {
 	// SupersededSegmentIDs are the retired parents: they are removed from the
 	// snapshot in the same version the members enter, so the snapshot never
 	// lists a Dropped parent next to its replacement.
-	SupersededSegmentIDs []int64
+	SupersededSegmentIDs     []int64
+	ClusterPlanID            int64
+	ExpectedClusterSnapshot  *clusteringpb.ClusterSnapshotRef
+	PublishedClusterSnapshot *clusteringpb.ClusterSnapshotRef
+	// Frozen sources exclude private zero-row outputs retired by this write.
+	ClusterSourceIDs []int64
 }
 
 // PublishChange builds the post-batch-publish DataView snapshot while holding
@@ -79,6 +85,12 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
+	if event.PublishedClusterSnapshot != nil {
+		if err := bindClusterSnapshot(next, event.ClusterPlanID, event.ExpectedClusterSnapshot, event.PublishedClusterSnapshot, event.ClusterSourceIDs); err != nil {
+			unlock()
+			return nil, nil, nil, err
+		}
+	}
 	if err := rejectMemberSupersededOverlap(event.NewSegments, event.SupersededSegmentIDs); err != nil {
 		unlock()
 		return nil, nil, nil, err
@@ -87,11 +99,15 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		unlock()
 		return nil, nil, nil, err
 	}
+	projected := next
+	if m.pendingTransformProjector != nil && len(event.SupersededSegmentIDs) > 0 {
+		projected = canonicalDataViewClone(next)
+	}
 	if err := removeSegments(next, event.SupersededSegmentIDs); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
-	if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
+	if err := m.advanceTransformFrontiersProjected(ctx, next, projected, nil); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
@@ -209,4 +225,46 @@ func removeSegments(view *viewpb.DataViewOfCollection, segmentIDs []int64) error
 		}
 	}
 	return nil
+}
+
+// RecoverClusterChange prepares the missing marker from the latest durable
+// DataView. Startup calls this behind the recovery barrier, before projecting
+// partly written SegmentMeta or starting the manager's reconciliation worker.
+func RecoverClusterChange(ctx context.Context, views []*viewpb.DataViewOfCollection, event ChangeGroupDataViewEvent, options ...Option) (*viewpb.DataViewOfCollection, error) {
+	base, err := ClusterRecoveryBase(views, event.CollectionID)
+	if err != nil {
+		return nil, err
+	}
+	if applied, ok, err := clusterChangeAlreadyApplied(base, event); err != nil || ok {
+		return applied, err
+	}
+	manager := newManager(ctx, nil, nil, options...)
+	state := manager.getOrCreateState(event.CollectionID)
+	state.latest = newVersionEntry(canonicalDataViewClone(base))
+	next, _, abort, err := manager.PublishChange(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+	abort()
+	return next, nil
+}
+
+// ClusterRecoveryBase selects the last committed snapshot before SegmentMeta reconciliation.
+func ClusterRecoveryBase(views []*viewpb.DataViewOfCollection, collectionID int64) (*viewpb.DataViewOfCollection, error) {
+	var base *viewpb.DataViewOfCollection
+	for _, view := range views {
+		if view.GetCollectionId() != collectionID || view.GetDataVersion().GetStreamingVersion() <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid persisted cluster DataView for collection %d", collectionID)
+		}
+		if err := validatePersistedSegmentManifestVersions(view); err != nil {
+			return nil, err
+		}
+		if base == nil || compareDataVersion(view.GetDataVersion(), base.GetDataVersion()) > 0 {
+			base = view
+		}
+	}
+	if base == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("interrupted cluster publication for collection %d has no durable DataView", collectionID)
+	}
+	return base, nil
 }

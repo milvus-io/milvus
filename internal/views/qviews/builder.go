@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -14,6 +15,7 @@ import (
 func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryViewAtCoordBuilder {
 	m := view.GetMeta()
 	b := &QueryViewAtCoordBuilder{
+		clusterRefs: make(map[int64][]*clusteringpb.ClusterSnapshotRef), clusterSegments: make(map[int64]*viewpb.ClusterSegmentBinding),
 		collectionID: m.GetCollectionId(), replicaID: m.GetReplicaId(), vchannel: m.GetVchannel(),
 		dataVersion: FromProtoDataVersion(m.GetVersion().GetDataVersion()), queryVersion: m.GetVersion().GetQueryVersion(),
 		transformStartAfterTimetick: m.GetTransformStartAfterTimetick(),
@@ -27,6 +29,10 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 	for _, node := range view.GetQueryNode() {
 		partitions := make(map[int64][]int64)
 		for _, p := range node.GetPartitions() {
+			b.clusterRefs[p.GetPartitionId()] = p.GetClusterStats()
+			for id, binding := range p.GetClusterSegments() {
+				b.clusterSegments[id] = binding
+			}
 			partitions[p.GetPartitionId()] = slices.Clone(p.GetSegmentIds())
 			for i, id := range p.GetSegmentIds() {
 				if i < len(p.GetSegmentManifestVersions()) {
@@ -47,6 +53,8 @@ func (b *QueryViewAtCoordBuilder) Assignments() map[int64]map[int64][]int64 {
 
 // QueryViewAtCoordBuilder builds a complete QueryViewOfShard from a DataViewOfCollection.
 type QueryViewAtCoordBuilder struct {
+	clusterRefs                 map[int64][]*clusteringpb.ClusterSnapshotRef
+	clusterSegments             map[int64]*viewpb.ClusterSegmentBinding
 	control                     *viewpb.QueryViewControl
 	collectionID                int64
 	replicaID                   int64
@@ -74,8 +82,10 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		panic("vchannel " + vchannel + " not found in DataViewOfCollection")
 	}
 	manifests := make(map[int64]int64)
+	clusterRefs := make(map[int64][]*clusteringpb.ClusterSnapshotRef)
 	stats := make(map[int64]int64)
 	for _, partition := range shardView.GetPartitions() {
+		clusterRefs[partition.GetPartitionId()] = partition.GetClusterStats()
 		stats[partition.GetPartitionId()] = partition.GetPartitionStatsVersion()
 		for idx, segmentID := range partition.GetSegmentIds() {
 			if idx < len(partition.GetSegmentManifestVersions()) {
@@ -94,6 +104,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		assignments:                 make(map[int64]map[int64][]int64),
 		segmentManifestVersions:     manifests,
 		partitionStatsVersions:      stats,
+		clusterRefs:                 clusterRefs,
 	}
 }
 
@@ -101,6 +112,8 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 // Maps are immutable after handing them to the builder; the builder only reads
 // them and never exposes them in the resulting protobuf.
 type QueryViewBuilderMetadata struct {
+	ClusterRefs                 map[int64][]*clusteringpb.ClusterSnapshotRef
+	ClusterSegments             map[int64]*viewpb.ClusterSegmentBinding
 	CollectionID                int64
 	DataVersion                 DataVersion
 	SchemaVersion               int32
@@ -118,6 +131,7 @@ func NewQueryViewAtCoordBuilderFromMetadata(id ShardID, metadata QueryViewBuilde
 		transformStartAfterTimetick: metadata.TransformStartAfterTimetick,
 		segmentManifestVersions:     metadata.SegmentManifestVersions,
 		partitionStatsVersions:      metadata.PartitionStatsVersions,
+		clusterRefs:                 metadata.ClusterRefs, clusterSegments: metadata.ClusterSegments,
 	}
 }
 
@@ -200,6 +214,17 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 			partition := &viewpb.QueryViewOfPartition{
 				PartitionId: partitionID,
 				SegmentIds:  partitionsByID[partitionID],
+			}
+			for _, ref := range b.clusterRefs[partitionID] {
+				partition.ClusterStats = append(partition.ClusterStats, proto.CloneOf(ref))
+			}
+			for _, id := range partition.SegmentIds {
+				if binding := b.clusterSegments[id]; binding != nil {
+					if partition.ClusterSegments == nil {
+						partition.ClusterSegments = make(map[int64]*viewpb.ClusterSegmentBinding)
+					}
+					partition.ClusterSegments[id] = proto.CloneOf(binding)
+				}
 			}
 			if len(b.segmentManifestVersions) != 0 {
 				for _, segmentID := range partition.SegmentIds {

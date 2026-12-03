@@ -908,6 +908,13 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
+  globalIndex:
+    clusterRatio: 0.01 # Initial number of centroids per input row, in (0, 1].
+    shuffleBudgetRatio: 0.25 # Fraction of visible scope rows per shuffle, with a floor of one preferred segment.
+    minShuffleL1Ratio: 0.10 # Minimum fraction of unclustered L1 rows in scope to trigger an incremental shuffle.
+    scoreThreshold: 0.9 # Groups scoring below this value are eligible for repair.
+    scoreDriftTolerance: 0.1 # Maximum cumulative relative centroid drift in a group before re-sampling segment scores.
+    scoreSampleRatio: 0.01 # Sample this fraction of each nonempty segment's physical rows when measuring group score.
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
@@ -1020,11 +1027,6 @@ dataCoord:
       preferSegmentSizeRatio: 0.8
       maxSegmentSizeRatio: 1
       maxTrainSizeRatio: 0.8 # max data size ratio in Kmeans train, if larger than it, will down sampling to meet this limit
-      maxCentroidsNum: 10240 # maximum centroids number in Kmeans train
-      minCentroidsNum: 16 # minimum centroids number in Kmeans train
-      minClusterSizeRatio: 0.01 # minimum cluster size / avg size in Kmeans train
-      maxClusterSizeRatio: 10 # maximum cluster size / avg size in Kmeans train
-      maxClusterSize: 5g # maximum cluster size in Kmeans train
   syncSegmentsInterval: 300 # The time interval for regularly syncing segments
   index:
     memSizeEstimateMultiplier: 2 # When the memory size is not setup by index procedure, multiplier to estimate the memory size of index data
@@ -1953,6 +1955,14 @@ streaming:
 # Any configuration related to the knowhere vector search engine
 knowhere:
   enable: true # When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.
+  cluster:
+    type: KMEANS # Knowhere clustering implementation name.
+    enableRouting: true # Enable snapshot cluster head routing and leaf query compaction.
+    probeRatio: 0.10 # Default fraction of snapshot centroids probed per query when routing searches.
+    analyze: # Provider parameters; coordinator-owned shape and sampling fields take precedence.
+    compactionPlan: # Provider parameters for initial centroid-to-group compaction planning.
+    index:
+      index_type: FLAT # Snapshot cluster head index; other build/search parameters can be configured here.
   AISAQ:
     build:
       max_degree: 56 # Maximum degree of the Vamana graph

@@ -7267,6 +7267,32 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
+	t.Run("vector clustering field follows the collection creation switch", func(t *testing.T) {
+		flag := &paramtable.Get().CommonCfg.EnableVectorClusteringKey
+		old := flag.SwapTempValue("false")
+		defer flag.SwapTempValue(old)
+		field := &schemapb.FieldSchema{Name: "new_vector", DataType: schemapb.DataType_Float16Vector, IsClusteringKey: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}}}
+		assert.ErrorIs(t, validateAddFieldRequest(baseSchema(), field), merr.ErrCollectionVectorClusteringKeyNotAllowed)
+	})
+
+	t.Run("nullable vector field cannot be clustering key", func(t *testing.T) {
+		flag := &paramtable.Get().CommonCfg.EnableVectorClusteringKey
+		old := flag.SwapTempValue("true")
+		defer flag.SwapTempValue(old)
+		field := &schemapb.FieldSchema{Name: "new_vector", DataType: schemapb.DataType_Float16Vector, Nullable: true, IsClusteringKey: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}}}
+		assert.ErrorIs(t, validateAddFieldRequest(baseSchema(), field), merr.ErrParameterInvalid)
+
+		schema := baseSchema()
+		schema.Fields = append(schema.Fields, proto.Clone(field).(*schemapb.FieldSchema))
+		create := &CreateCollectionTask{
+			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: "nullable_vec_cluster"},
+			schema:                  schema,
+		}
+		assert.ErrorIs(t, create.validateClusteringKey(context.Background()), merr.ErrCollectionIllegalSchema)
+	})
+
 	t.Run("timestamptz clustering key", func(t *testing.T) {
 		schema := baseSchema()
 		newField := &schemapb.FieldSchema{
@@ -7291,6 +7317,33 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		err := validateAddFieldRequest(schema, newField)
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("implicit vector clustering key blocks second clustering key and drop", func(t *testing.T) {
+		enFlag := &paramtable.Get().CommonCfg.EnableVectorClusteringKey
+		useFlag := &paramtable.Get().CommonCfg.UseVectorAsClusteringKey
+		oldEn := enFlag.SwapTempValue("true")
+		oldUse := useFlag.SwapTempValue("true")
+		defer enFlag.SwapTempValue(oldEn)
+		defer useFlag.SwapTempValue(oldUse)
+
+		schema := &schemapb.CollectionSchema{
+			Name: "implicit_vec_ck",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec1", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}}},
+			},
+		}
+		secondCK := &schemapb.FieldSchema{Name: "ck2", DataType: schemapb.DataType_Int64, Nullable: true, IsClusteringKey: true}
+		assert.ErrorIs(t, validateAddFieldRequest(schema, secondCK), merr.ErrParameterInvalid)
+
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID: 102, Name: "vec2", DataType: schemapb.DataType_FloatVector, Nullable: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}},
+		})
+		schema.Properties = []*commonpb.KeyValuePair{{Key: common.ImplicitClusteringKeyFieldIDKey, Value: "101"}}
+		assert.ErrorIs(t, validateDropField(schema, "vec1"), merr.ErrParameterInvalid)
+		assert.NoError(t, validateDropField(schema, "vec2"))
 	})
 
 	t.Run("timestamptz clustering key when schema already has one", func(t *testing.T) {

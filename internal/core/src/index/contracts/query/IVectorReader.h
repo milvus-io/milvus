@@ -48,7 +48,6 @@ struct VectorSearchParams {
     tracer::TraceContext trace_ctx_;
 };
 
-/** @brief Vector operations use the context bound by IIndex::CreateReader. */
 class IVectorReader {
  public:
     virtual ~IVectorReader() = default;
@@ -68,6 +67,16 @@ class IVectorReader {
 
     virtual bool
     RefineEnabled() const = 0;
+
+    virtual bool
+    HasClusterSearchLayout(int64_t /*rows*/) const {
+        return false;
+    }
+
+    virtual bool
+    MatchesClusterExpectedRows(int64_t /*rows*/) const {
+        return false;
+    }
 
     // Whether the original vectors can be recovered from the index at all.
     // GetVector and GetSparseVector return owning results. The combined

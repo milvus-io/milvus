@@ -10,6 +10,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -111,23 +113,32 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	return views, triggerID, nil
 }
 
+// Mix plans may combine ordinary segments or segments with the same
+// physical cluster ownership. Maintenance uses a separate scope-wide Shuffle.
+type MixGroupKey struct {
+	view.CompactionGroupLabel
+	Level   datapb.SegmentLevel
+	FieldID int64
+	GroupID int64
+}
+
+func SegmentMixGroup(s *meta.SegmentInfo) MixGroupKey {
+	key := MixGroupKey{Level: clusterutil.MixLevel(s.GetLevel()), CompactionGroupLabel: view.CompactionGroupLabel{CollectionID: s.GetCollectionID(), PartitionID: s.GetPartitionID(), Channel: s.GetInsertChannel()}}
+	key.FieldID = s.GetClusterFieldId()
+	key.GroupID = s.GetClusterGroupId()
+	return key
+}
 func groupByPartitionChannel(segments []*meta.SegmentInfo) map[*view.CompactionGroupLabel][]*meta.SegmentInfo {
-	groups := make(map[view.CompactionGroupLabel][]*meta.SegmentInfo)
+	groups := make(map[MixGroupKey][]*meta.SegmentInfo)
 	for _, seg := range segments {
-		label := view.CompactionGroupLabel{
-			CollectionID: seg.GetCollectionID(),
-			PartitionID:  seg.GetPartitionID(),
-			Channel:      seg.GetInsertChannel(),
-		}
-		groups[label] = append(groups[label], seg)
+		k := SegmentMixGroup(seg)
+		groups[k] = append(groups[k], seg)
 	}
-
 	result := make(map[*view.CompactionGroupLabel][]*meta.SegmentInfo, len(groups))
-	for label, group := range groups {
-		label := label
-		result[&label] = group
+	for k, g := range groups {
+		label := k.CompactionGroupLabel
+		result[&label] = g
 	}
-
 	return result
 }
 

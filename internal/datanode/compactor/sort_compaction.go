@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"runtime/debug"
 	"time"
 
@@ -237,6 +238,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
 
+	if clusterutil.HasClusterOwnership(t.plan.GetSegmentBinlogs()[0]) {
+		writerOpts = append(writerOpts, storage.WithClusterRows())
+	}
 	srw, err := storage.NewBinlogRecordWriter(ctx,
 		t.collectionID,
 		t.partitionID,
@@ -264,9 +268,14 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
+	collectionTTL := t.plan.GetCollectionTtl()
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
+	if t.plan.GetDisableEntityTtl() {
+		collectionTTL = 0
+		hasTTLField = false
+	}
 
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	entityFilter := compaction.NewEntityFilter(deletePKs, collectionTTL, t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
 	var predicate func(r storage.Record, ri, i int) bool
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
@@ -444,20 +453,29 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 
 	isNamespaceSorted := common.UsesNamespacePartitionKey(t.plan.GetSchema())
 	isSorted := !isNamespaceSorted
+	clusterStats := storage.GetWriterClusterStats(srw)
+	var clusterSnapVer int64
+	if clusterStats != nil {
+		clusterSnapVer = t.plan.GetSegmentBinlogs()[0].GetClusterSnapshotVersion()
+	}
 	res := []*datapb.CompactionSegment{
 		{
-			PlanID:              t.GetPlanID(),
-			SegmentID:           targetSegmentID,
-			NumOfRows:           int64(numValidRows),
-			InsertLogs:          insertLogs,
-			Field2StatslogPaths: statsLogs,
-			Bm25Logs:            bm25StatsLogs,
-			Channel:             t.GetChannelName(),
-			IsSorted:            isSorted,
-			IsSortedByNamespace: isNamespaceSorted,
-			StorageVersion:      t.storageVersion,
-			Manifest:            manifest,
-			ExpirQuantiles:      expirQuantiles,
+			PlanID:                 t.GetPlanID(),
+			SegmentID:              targetSegmentID,
+			ClusterFieldId:         clusterStats.GetFieldID(),
+			ClusterGroupId:         clusterStats.GetGroupID(),
+			ClusterStatsLogs:       clusterStats.GetStatsLogs(),
+			ClusterSnapshotVersion: clusterSnapVer,
+			NumOfRows:              int64(numValidRows),
+			InsertLogs:             insertLogs,
+			Field2StatslogPaths:    statsLogs,
+			Bm25Logs:               bm25StatsLogs,
+			Channel:                t.GetChannelName(),
+			IsSorted:               isSorted,
+			IsSortedByNamespace:    isNamespaceSorted,
+			StorageVersion:         t.storageVersion,
+			Manifest:               manifest,
+			ExpirQuantiles:         expirQuantiles,
 			// Stats: insert aggregates from the freshly emitted insert
 			// logs, stats footprint from the writer's tracked counter.
 			// The counter covers both V2 (statslog FieldBinlog memory)

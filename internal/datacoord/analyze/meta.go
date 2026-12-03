@@ -18,8 +18,11 @@ package analyze
 
 import (
 	"context"
+	"maps"
+	"strconv"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -37,7 +40,6 @@ type AnalyzeMeta struct {
 	Catalog metastore.DataCoordCatalog
 
 	// taskID -> analyzeStats
-	// TODO: when to mark as dropped?
 	Tasks map[int64]*indexpb.AnalyzeTask
 }
 
@@ -88,6 +90,27 @@ func (m *AnalyzeMeta) GetTask(taskID int64) *indexpb.AnalyzeTask {
 	return m.Tasks[taskID]
 }
 
+func (m *AnalyzeMeta) registeredTask(ctx context.Context, id int64) (*indexpb.AnalyzeTask, error) {
+	m.Lock()
+	defer m.Unlock()
+	if t := m.Tasks[id]; t != nil {
+		return t, nil
+	}
+	v, _, err := m.Catalog.Get(ctx, metastore.AnalyzeTaskType, []string{strconv.FormatInt(id, 10)})
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t := v.(*indexpb.AnalyzeTask)
+	if t.GetTaskID() != id {
+		return nil, merr.WrapErrDataIntegrityMsg("Analyze catalog key %d has task %d", id, t.GetTaskID())
+	}
+	m.Tasks[id] = t
+	return t, nil
+}
+
 func (m *AnalyzeMeta) AddAnalyzeTask(task *indexpb.AnalyzeTask) error {
 	m.Lock()
 	defer m.Unlock()
@@ -97,11 +120,6 @@ func (m *AnalyzeMeta) AddAnalyzeTask(task *indexpb.AnalyzeTask) error {
 	return m.saveTask(task)
 }
 
-// dropTaskFromMemoryLocked removes taskID from in-memory state only, issuing
-// no catalog write. The caller must hold m's write lock. It is used by
-// callers (e.g. partition-stats-and-analyze-task cleanup) that persist the
-// drop via a composite catalog.Update and must not mutate memory until that
-// write has already succeeded.
 func (m *AnalyzeMeta) DropTaskFromMemoryLocked(taskID int64) {
 	delete(m.Tasks, taskID)
 }
@@ -165,6 +183,18 @@ func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) e
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("there is no task with taskID: %d", taskID)
 	}
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("nil analyze result for taskID: %d", taskID)
+	}
+	if result.GetVersion() != 0 && t.GetVersion() != 0 && result.GetVersion() != t.GetVersion() {
+		return merr.WrapErrDataIntegrityMsg("stale Analyze result for task %d", taskID)
+	}
+	if t.GetState() == indexpb.JobState_JobStateFinished || t.GetState() == indexpb.JobState_JobStateFailed {
+		if t.GetState() == result.GetState() && t.GetCentroidsFile() == result.GetCentroidsFile() && t.GetFailReason() == result.GetFailReason() {
+			return nil
+		}
+		return merr.WrapErrDataIntegrityMsg("conflicting terminal Analyze result for task %d", taskID)
+	}
 
 	mlog.Info(m.Ctx, "finish task meta...", mlog.FieldTaskID(taskID), mlog.String("state", result.GetState().String()),
 		mlog.String("failReason", result.GetFailReason()))
@@ -180,7 +210,7 @@ func (m *AnalyzeMeta) GetAllTasks() map[int64]*indexpb.AnalyzeTask {
 	m.RLock()
 	defer m.RUnlock()
 
-	return m.Tasks
+	return maps.Clone(m.Tasks)
 }
 
 func (m *AnalyzeMeta) CheckCleanAnalyzeTask(taskID UniqueID) (bool, *indexpb.AnalyzeTask) {

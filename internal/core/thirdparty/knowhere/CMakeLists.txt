@@ -14,8 +14,8 @@
 # Update KNOWHERE_VERSION for the first occurrence
 milvus_add_pkg_config("knowhere")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( KNOWHERE_VERSION d2e4670e )
-set( GIT_REPOSITORY  "https://github.com/zilliztech/knowhere.git")
+set( KNOWHERE_VERSION df9197c9d216c33be23cbb9bd21a5b52e3161651 )
+set( GIT_REPOSITORY  "https://github.com/foxspy/knowhere.git")
 
 message(STATUS "Knowhere repo: ${GIT_REPOSITORY}")
 message(STATUS "Knowhere version: ${KNOWHERE_VERSION}")
@@ -31,8 +31,13 @@ endif ()
 
 if ( INDEX_ENGINE STREQUAL "cardinal" )
     set(WITH_CARDINAL ON CACHE BOOL "" FORCE )
+    string(TOUPPER "${INDEX_ENGINE}" MILVUS_CLUSTER_ENGINE_UPPER)
+    set(MILVUS_TEST_CLUSTER_BACKEND ON CACHE INTERNAL "Test the registered vector clustering backend")
+    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "${MILVUS_CLUSTER_ENGINE_UPPER}_KMEANS" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
 else ()
     set(WITH_CARDINAL OFF CACHE BOOL "" FORCE )
+    set(MILVUS_TEST_CLUSTER_BACKEND ON CACHE INTERNAL "Test the registered vector clustering backend")
+    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "FAISS_KMEANS" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
 endif()
 
 if ( WITH_GPU AND NOT WITH_CARDINAL )

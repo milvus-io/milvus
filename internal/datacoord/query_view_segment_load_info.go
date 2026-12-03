@@ -150,6 +150,8 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 		return nil, err
 	}
 	loadInfo := &querypb.SegmentLoadInfo{
+		ClusterGroupId:              segment.GetClusterGroupId(),
+		ClusterFieldId:              segment.GetClusterFieldId(),
 		SegmentID:                   segment.GetID(),
 		PartitionID:                 segment.GetPartitionID(),
 		CollectionID:                segment.GetCollectionID(),

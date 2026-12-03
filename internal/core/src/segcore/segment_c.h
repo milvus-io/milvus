@@ -244,6 +244,26 @@ AsyncSearch(CTraceContext c_trace,
             bool filter_only,
             bool enable_expr_cache);
 
+// Same full-NQ search contract; optional stable-ID hints are copied before dispatch.
+CFuture*
+AsyncSearchWithClusterHints(CTraceContext c_trace,
+                            CSegmentInterface c_segment,
+                            CSearchPlan c_plan,
+                            CPlaceholderGroup c_placeholder_group,
+                            uint64_t timestamp,
+                            int32_t consistency_level,
+                            uint64_t collection_ttl,
+                            uint64_t entity_ttl_physical_time_us,
+                            bool filter_only,
+                            bool enable_expr_cache,
+                            int64_t expected_rows,
+                            int64_t field_id,
+                            const uint8_t* presence,
+                            int64_t nq,
+                            const int64_t* boundaries,
+                            const int64_t* cluster_ids,
+                            int64_t cluster_count);
+
 void
 DeleteRetrieveResult(CRetrieveResult* retrieve_result);
 

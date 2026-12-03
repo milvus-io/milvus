@@ -199,6 +199,10 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "SearchTask")
 
 	req := t.req
+	if len(t.others) > 0 && t.hasClusterHints() {
+		req = proto.Clone(t.req).(*querypb.SearchRequest)
+		req.ClusterHints = t.combinedClusterHints()
+	}
 	prepareTimer := taskSearchPrepare.Begin()
 	defer func() { prepareTimer.End(retErr) }()
 	prepareStart := time.Now()
@@ -578,7 +582,7 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 		return false
 	}
 
-	return true
+	return compatibleClusterHints(t, other)
 }
 
 // absorb adds other, which must be a standalone task, to this group without

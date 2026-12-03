@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
@@ -46,6 +47,7 @@ type StatsResolver struct {
 	// Legacy (V2)
 	statslogs     []*datapb.FieldBinlog
 	bm25Logs      []*datapb.FieldBinlog
+	clusterLogs   []*datapb.FieldBinlog
 	textStatsLogs map[int64]*datapb.TextIndexStats
 	jsonKeyStats  map[int64]*datapb.JsonKeyStats
 
@@ -103,9 +105,15 @@ func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
 		storageConfig: CreateStorageConfig(),
 		statslogs:     info.GetStatslogs(),
 		bm25Logs:      info.GetBm25Statslogs(),
+		clusterLogs:   info.GetClusterStatsLogs(),
 		textStatsLogs: info.GetTextStatsLogs(),
 		jsonKeyStats:  info.GetJsonKeyStats(),
 	}
+}
+
+func (r *StatsResolver) WithClusterStatsLogs(c []*datapb.FieldBinlog) *StatsResolver {
+	r.clusterLogs = c
+	return r
 }
 
 func (r *StatsResolver) WithStatslogs(s []*datapb.FieldBinlog) *StatsResolver {
@@ -493,6 +501,55 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 		result[fieldBinlog.FieldID] = logpaths
 	}
 	return result
+}
+
+// ClusterRowStats resolves row-aligned cluster assignment statistics chunks from
+// either a StorageV3 LOON manifest (_stats/cluster.<fieldID>) or V1/V2 FieldBinlogs.
+func (r *StatsResolver) ClusterRowStats(fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, error) {
+	if fieldID <= 0 {
+		return nil, nil, nil
+	}
+	if !r.isManifest() {
+		for _, fb := range r.clusterLogs {
+			if fb.GetFieldID() != fieldID {
+				continue
+			}
+			paths := make([]string, 0, len(fb.GetBinlogs()))
+			rows := make([]int64, 0, len(fb.GetBinlogs()))
+			for _, b := range fb.GetBinlogs() {
+				p := b.GetLogPath()
+				if p == "" && b.GetLogID() > 0 {
+					p = metautil.BuildClusterStatsLogPath(rootPath, collectionID, partitionID, segmentID, fieldID, b.GetLogID())
+				}
+				paths = append(paths, p)
+				rows = append(rows, b.GetEntriesNum())
+			}
+			return paths, rows, nil
+		}
+		return nil, nil, nil
+	}
+
+	if err := r.loadManifest(); err != nil {
+		return nil, nil, err
+	}
+	stat, ok := r.manifestStats[fmt.Sprintf("cluster.%d", fieldID)]
+	if !ok || len(stat.Paths) == 0 {
+		return nil, nil, nil
+	}
+	resolved := r.resolveStatPaths(stat.Paths)
+	rowStrs := strings.Split(stat.Metadata["rows"], ",")
+	if len(rowStrs) != len(resolved) {
+		return nil, nil, merr.WrapErrDataIntegrityMsg("manifest cluster.%d row metadata count mismatch", fieldID)
+	}
+	rows := make([]int64, len(resolved))
+	for i, s := range rowStrs {
+		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil || n <= 0 {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("invalid manifest cluster.%d chunk row count %q", fieldID, s)
+		}
+		rows[i] = n
+	}
+	return resolved, rows, nil
 }
 
 var manifestStats = stage.New("storage", "manifest", "extract_stats_total")

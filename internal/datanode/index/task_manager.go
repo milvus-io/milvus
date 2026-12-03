@@ -260,6 +260,7 @@ type AnalyzeTaskInfo struct {
 	State         indexpb.JobState
 	FailReason    string
 	CentroidsFile string
+	Version       int64
 }
 
 func (m *TaskManager) LoadOrStoreAnalyzeTask(clusterID string, taskID typeutil.UniqueID, info *AnalyzeTaskInfo) *AnalyzeTaskInfo {
@@ -297,18 +298,11 @@ func (m *TaskManager) StoreAnalyzeTaskState(clusterID string, taskID typeutil.Un
 	}
 }
 
-func (m *TaskManager) StoreAnalyzeFilesAndStatistic(
-	ClusterID string,
-	taskID typeutil.UniqueID,
-	expected *AnalyzeTaskInfo,
-	centroidsFile string,
-) {
-	key := Key{ClusterID: ClusterID, TaskID: taskID}
+func (m *TaskManager) StoreAnalyzeFilesAndStatistic(clusterID string, taskID int64, expected *AnalyzeTaskInfo, centroidsFile string) {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-	if info, ok := m.analyzeTasks[key]; ok && info == expected {
+	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
 		info.CentroidsFile = centroidsFile
-		return
 	}
 }
 
@@ -321,6 +315,7 @@ func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.Uniqu
 			Cancel:        info.Cancel,
 			State:         info.State,
 			FailReason:    info.FailReason,
+			Version:       info.Version,
 			CentroidsFile: info.CentroidsFile,
 		}
 	}
@@ -417,6 +412,8 @@ func (m *TaskManager) WaitTaskFinish() {
 }
 
 type StatsTaskInfo struct {
+	ScoreSampleRows  int64
+	ScoreHits        int64
 	Cancel           context.CancelFunc
 	State            indexpb.JobState
 	FailReason       string
@@ -437,6 +434,8 @@ type StatsTaskInfo struct {
 
 func (s *StatsTaskInfo) Clone() *StatsTaskInfo {
 	return &StatsTaskInfo{
+		ScoreSampleRows:  s.ScoreSampleRows,
+		ScoreHits:        s.ScoreHits,
 		Cancel:           s.Cancel,
 		State:            s.State,
 		FailReason:       s.FailReason,
@@ -458,6 +457,8 @@ func (s *StatsTaskInfo) Clone() *StatsTaskInfo {
 
 func (s *StatsTaskInfo) ToStatsResult(taskID int64) *workerpb.StatsResult {
 	return &workerpb.StatsResult{
+		ScoreSampleRows:  s.ScoreSampleRows,
+		ScoreHits:        s.ScoreHits,
 		TaskID:           taskID,
 		State:            s.State,
 		FailReason:       s.FailReason,
@@ -708,5 +709,26 @@ func (m *TaskManager) DeleteAllTasks() {
 		if t.Cancel != nil {
 			t.Cancel()
 		}
+	}
+}
+
+func (m *TaskManager) StoreClusterScoreResult(
+	cluster string,
+	id int64,
+	expected *StatsTaskInfo,
+	collID, partID, segID int64,
+	channel string,
+	numRows, sampleRows, hits int64,
+) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.statsTasks[Key{ClusterID: cluster, TaskID: id}]; info != nil && info == expected {
+		info.CollID = collID
+		info.PartID = partID
+		info.SegID = segID
+		info.InsertChannel = channel
+		info.NumRows = numRows
+		info.ScoreSampleRows = sampleRows
+		info.ScoreHits = hits
 	}
 }

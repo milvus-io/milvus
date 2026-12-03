@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -62,6 +63,10 @@ type FrontierProjector func(ctx context.Context, collectionID int64) (map[string
 type PendingTransformProjector func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error)
 
 type Option func(*dataViewManager)
+
+func WithClusterScopeValidator(live func(*clusteringpb.ClusterScope) bool) Option {
+	return func(m *dataViewManager) { m.clusterScopeLive = live }
+}
 
 func WithFrontierProjector(project FrontierProjector) Option {
 	return func(m *dataViewManager) { m.frontierProjector = project }
@@ -119,6 +124,7 @@ type Manager interface {
 type DataViewRef = qviews.DataViewRef
 
 type LoadableSegment struct {
+	ClusterBinding              *viewpb.ClusterSegmentBinding
 	PartitionStatsVersion       int64
 	SchemaVersion               int32
 	SegmentID                   int64
@@ -193,6 +199,8 @@ type collectionState struct {
 	mu       sync.Mutex
 	changed  *syncutil.VersionedNotifier
 	id       int64
+	dropped  bool   // prevents acquisition through a stale state pointer after drop
+	onDrain  func() // unregister this detached state after its last lease
 	latest   *versionEntry
 	versions map[qviews.DataVersion]*versionEntry
 	// Retain only the latest native projection, not one for every historical version.
@@ -219,6 +227,7 @@ type dataViewManager struct {
 	mu              sync.RWMutex
 	catalog         Catalog
 	states          map[int64]*collectionState
+	detached        map[*collectionState]struct{} // dropped collections with outstanding QueryView/DataView leases
 	// dropped records Collections whose DataViews were removed by
 	// OnDropCollection. Late mutations (in-flight flush, queued recompute)
 	// consult it and no-op instead of resurrecting the state or persisting
@@ -228,6 +237,7 @@ type dataViewManager struct {
 	// projector is the SegmentMeta projection injected at construction; the
 	// async Recompute worker runs against it. nil means the manager is not
 	// wired for async reconciliation (Recompute returns an error).
+	clusterScopeLive          func(*clusteringpb.ClusterScope) bool
 	projector                 Projector
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
@@ -568,6 +578,7 @@ func (m *dataViewManager) recomputeNow(ctx context.Context, collectionID int64, 
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: collectionID}
 	}
+	pruneDroppedClusterScopes(next, m.clusterScopeLive)
 	if err := rebuildSegments(next, segments); err != nil {
 		return nil, err
 	}
@@ -609,6 +620,10 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	state := m.states[collectionID]
 	if state != nil {
 		delete(m.states, collectionID)
+		if m.detached == nil {
+			m.detached = make(map[*collectionState]struct{})
+		}
+		m.detached[state] = struct{}{}
 	}
 	// Never acquire state.mu while holding the manager-global lock:
 	// lockStateForMutation takes state.mu first and only then m.mu.RLock
@@ -620,6 +635,13 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	if state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		state.dropped = true
+		state.onDrain = func() {
+			m.mu.Lock()
+			delete(m.detached, state)
+			m.mu.Unlock()
+		}
+		state.releaseDrained()
 		state.changed.NotifyAll()
 	}
 	// The catalog prefix delete must run under the per-collection state lock
@@ -659,8 +681,11 @@ func (m *dataViewManager) Get(ctx context.Context, collectionID int64, version *
 // before the segment GC sweep. Locks follow the usual per-state order.
 func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 	m.mu.RLock()
-	states := make([]*collectionState, 0, len(m.states))
+	states := make([]*collectionState, 0, len(m.states)+len(m.detached))
 	for _, state := range m.states {
+		states = append(states, state)
+	}
+	for state := range m.detached {
 		states = append(states, state)
 	}
 	m.mu.RUnlock()
@@ -668,7 +693,7 @@ func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 	for _, state := range states {
 		state.mu.Lock()
 		for _, entry := range state.versions {
-			if entry.isTombstone {
+			if entry.isTombstone || (state.dropped && entry.refs.count == 0) {
 				continue
 			}
 			for _, shard := range entry.view.GetShards() {
@@ -810,6 +835,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 					segment.TransformStartAfterTimetick = partition.GetSegmentTransformStartAfterTimeticks()[index]
 				}
 				if stats, ok := entry.stats[segmentID]; ok {
+					segment.ClusterBinding = stats.ClusterBinding
 					segment.RowNum = stats.RowNum
 					segment.LogicalSize = stats.LogicalSize
 				}
@@ -818,6 +844,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 			nativeShard.Partitions = append(nativeShard.Partitions, &api.PartitionDataView{
 				PartitionID:           partition.GetPartitionId(),
 				PartitionStatsVersion: partition.GetPartitionStatsVersion(),
+				ClusterRefs:           partition.GetClusterStats(),
 				Segments:              segments,
 			})
 		}
@@ -1086,6 +1113,9 @@ func (r *dataViewRef) Deref() {
 		defer r.state.mu.Unlock()
 		if r.entry.refs.count > 0 {
 			r.entry.refs.count--
+			if r.state.dropped && r.entry.refs.count == 0 {
+				r.state.releaseDrained()
+			}
 		}
 	})
 }
@@ -1206,7 +1236,16 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		}
 	}
 	for _, shard := range view.GetShards() {
-		shard.Partitions = nil
+		// A field's immutable snapshot outlives its last physical segment.
+		partitions := shard.Partitions[:0]
+		for _, partition := range shard.Partitions {
+			if len(partition.GetClusterStats()) > 0 {
+				partitions = append(partitions, &viewpb.DataViewOfPartition{
+					PartitionId: partition.GetPartitionId(), ClusterStats: partition.GetClusterStats(),
+				})
+			}
+		}
+		shard.Partitions = partitions
 	}
 	for i := range segments {
 		if segments[i].SegmentID == 0 {
@@ -1478,7 +1517,7 @@ func buildSegmentStats(segments []LoadableSegment) map[int64]SegmentStats {
 	stats := make(map[int64]SegmentStats, len(segments))
 	for _, seg := range segments {
 		if seg.SegmentID != 0 {
-			stats[seg.SegmentID] = SegmentStats{RowNum: seg.RowNum, Size: seg.Size}
+			stats[seg.SegmentID] = SegmentStats{RowNum: seg.RowNum, Size: seg.Size, ClusterBinding: seg.ClusterBinding}
 		}
 	}
 	return stats

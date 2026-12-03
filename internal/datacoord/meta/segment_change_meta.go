@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -173,6 +174,9 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 		return err
 	}
 	m.segmentChangeGroups[group.GroupID] = group.Clone()
+	if group.HasCluster() {
+		m.indexClusterOutputsLocked(group.GroupID, group.NewSegmentIDs)
+	}
 	m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
 	if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
 		for _, id := range group.NewSegmentIDs {
@@ -221,6 +225,24 @@ func (m *Meta) validateSegmentChangeGroupOwnershipLocked(group *model.SegmentCha
 // this a single txn carrying two conflicting new groups would both pass and
 // break the invariant at the persistence layer. The caller holds groupMu.
 func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.SegmentChangeGroup, staged, superseded map[int64]int64) error {
+	if group.HasCluster() {
+		if !m.ClusterScopeLive(group.Cluster.Scope()) {
+			return ErrSegmentChangeGroupCollectionDropped
+		}
+		isCalibration := group.Cluster.ExpectedSnapshot != nil && len(group.SupersededSegmentIDs) == 0 && len(group.NewSegmentIDs) == 0
+		if isCalibration {
+			if group.Cluster.AwaitingOutputs || group.Cluster.OutputDigest != "" ||
+				len(group.Cluster.PendingSorts) > 0 || len(group.Cluster.UnusedOutputIDs) > 0 || len(group.SortJobs) > 0 ||
+				group.Cluster.Attempt <= 0 || group.Cluster.InputDigest == "" {
+				return merr.WrapErrDataIntegrityMsg("cluster calibration %d must register a valid partial snapshot attempt", group.SourceJobID)
+			}
+		} else if !group.Cluster.AwaitingOutputs || group.Cluster.OutputDigest != "" || len(group.Cluster.PendingSorts) > 0 || len(group.Cluster.UnusedOutputIDs) > 0 || len(group.SortJobs) > 0 || group.Cluster.Attempt <= 0 || group.Cluster.InputDigest == "" {
+			return merr.WrapErrDataIntegrityMsg("cluster plan %d must register its frozen attempt", group.SourceJobID)
+		}
+		if err := m.validateClusterReservationLocked(group); err != nil {
+			return err
+		}
+	}
 	for _, id := range group.NewSegmentIDs {
 		if seg := m.Segments.GetSegment(id); seg != nil && ((!seg.GetIsInvisible() && !seg.GetIsImporting() && !isEmptySegmentChangeOutput(seg)) || seg.GetCollectionID() != group.CollectionID || seg.GetLevel() == datapb.SegmentLevel_L0) {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d cannot stage visible, foreign, or L0 member %d", group.GroupID, id)
@@ -271,6 +293,18 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d collection mismatch during transition %s -> %s: current=%d supplied=%d",
 			group.GroupID, current.State, group.State, current.CollectionID, group.CollectionID)
+	}
+	if (current.HasCluster() || group.HasCluster()) && !sameClusterAttempt(current, group) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d attempt or frozen inputs changed", group.GroupID)
+	}
+	if current.HasCluster() {
+		if (current.Cluster.SortRequired == nil) != (group.Cluster.SortRequired == nil) ||
+			(current.Cluster.SortRequired != nil && *current.Cluster.SortRequired != *group.Cluster.SortRequired) {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d Sort requirement changed", group.GroupID)
+		}
+		if current.Cluster.AwaitingOutputs != group.Cluster.AwaitingOutputs || current.Cluster.Finalized != group.Cluster.Finalized {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d must materialize through its registered owner", group.GroupID)
+		}
 	}
 	if !current.CanTransitionTo(group.State) {
 		return merr.WrapErrDataIntegrityMsg(
@@ -352,6 +386,11 @@ func (m *Meta) UpdateSegmentChangeGroup(ctx context.Context, group *model.Segmen
 	}
 	if err := m.validateSegmentChangeGroupTransitionLocked(group); err != nil {
 		return err
+	}
+	// A reservation may have a durable output intent whose CAS acknowledgement
+	// was lost. A STAGED replay must leave that catalog value intact.
+	if current.HasCluster() && current.Cluster.AwaitingOutputs && group.State == model.SegmentChangeStateStaged {
+		return nil
 	}
 	// C25: the caller-rebuild pattern supplies only State and transition
 	// metadata; record-owned immutable fields (CollectionID, PartitionID,
@@ -462,14 +501,24 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 	}))
 }
 
-// stagedSegmentMembers is the async-work set: terminal groups remain excluded
-// from queries, but must not acquire new stats work while awaiting reclamation.
+// StagedSegmentMembers returns active members eligible for asynchronous work.
 func (m *Meta) StagedSegmentMembers(collectionID int64) typeutil.UniqueSet {
+	return m.stagedSegmentMembers(collectionID, false)
+}
+
+// UnsortedStatsMembers identifies staged members eligible to build text/JSON
+// stats before Sort, using each global publication's admitted policy.
+func (m *Meta) UnsortedStatsMembers(collectionID int64) typeutil.UniqueSet {
+	return m.stagedSegmentMembers(collectionID, true)
+}
+
+func (m *Meta) stagedSegmentMembers(collectionID int64, unsortedOnly bool) typeutil.UniqueSet {
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
 	ids := typeutil.NewUniqueSet()
+	enabled := EnableSortCompaction()
 	for id, groupID := range m.stagedSegmentToGroup {
-		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) {
+		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) && (!unsortedOnly || !g.RequiresSort(enabled)) {
 			ids.Insert(id)
 		}
 	}
@@ -587,34 +636,71 @@ func (m *Meta) DeleteSegmentChangeGroup(ctx context.Context, collectionID, group
 	return nil
 }
 
-// DropSegmentChangeGroupsOfCollection removes every group of one collection.
-// GC calls it once RootCoord has dropped the collection and all its segments
-// are recycled. It deletes the collection's subtree in the catalog, not the
-// groups in memory: a write that timed out but landed leaves a group only in
-// the catalog, and a corrupt record must not block the cleanup.
+// DropSegmentChangeGroupsOfCollection retires groups when their collection is
+// gone. Keep compact prefix ownership for cluster attempts: an offline worker
+// can still upload after an earlier successful object-store sweep.
 func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collectionID int64) error {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
-	if err := m.Catalog.Update(ctx, metastore.DeleteSegmentChangeGroupsOfCollection(collectionID)); err != nil {
-		return err
-	}
-	for groupID, group := range m.segmentChangeGroups {
-		if group.CollectionID != collectionID {
+	var groups []*model.SegmentChangeGroup
+	hasCluster := false
+	for _, g := range m.segmentChangeGroups {
+		if g.CollectionID != collectionID {
 			continue
 		}
-		for _, id := range group.NewSegmentIDs {
-			if m.stagedSegmentToGroup[id] == groupID {
-				delete(m.stagedSegmentToGroup, id)
-			}
+		hasCluster = hasCluster || g.HasCluster()
+		if !g.ClusterDropped() {
+			groups = append(groups, g)
 		}
-		for _, id := range group.SupersededSegmentIDs {
-			if m.supersededSegmentToGroup[id] == groupID {
-				delete(m.supersededSegmentToGroup, id)
-			}
-		}
-		delete(m.segmentChangeGroups, groupID)
 	}
-	m.rebuildSegmentChangeSuccessorsLocked()
+	if !hasCluster {
+		if err := m.Catalog.Update(ctx, metastore.DeleteSegmentChangeGroupsOfCollection(collectionID)); err != nil {
+			return err
+		}
+		for groupID, group := range m.segmentChangeGroups {
+			if group.CollectionID != collectionID {
+				continue
+			}
+			m.dropGroupReferencesLocked(groupID)
+			delete(m.segmentChangeGroups, groupID)
+		}
+		m.rebuildSegmentChangeSuccessorsLocked()
+		return nil
+	}
+	// Each catalog write can be the last before restart. A successor's
+	// ordinal is its predecessor's ordinal plus one, so retire it first.
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].SubgroupOrdinal != groups[j].SubgroupOrdinal {
+			return groups[i].SubgroupOrdinal > groups[j].SubgroupOrdinal
+		}
+		return groups[i].GroupID < groups[j].GroupID
+	})
+	for _, g := range groups {
+		action := metastore.DeleteSegmentChangeGroup(collectionID, g.GroupID)
+		if g.HasCluster() {
+			fence := g.Clone()
+			if !fence.IsTerminal() {
+				fence.State = model.SegmentChangeStateAborted
+			}
+			fence.Cluster.CollectionDropped = true
+			fence.PreviousGroupID, fence.SubgroupOrdinal = 0, 0
+			fence.Cluster.AwaitingOutputs = false
+			fence.NewSegmentIDs, fence.InitialSegmentIDs, fence.SupersededSegmentIDs, fence.SupersededL0SegmentIDs = nil, nil, nil, nil
+			fence.SortJobs, fence.Cluster.PendingSorts, fence.Cluster.UnusedOutputIDs, fence.PartitionStats = nil, nil, nil, nil
+			action = metastore.SaveSegmentChangeGroup(fence)
+		}
+		if err := m.Catalog.Update(ctx, action); err != nil {
+			return err
+		}
+		if g.HasCluster() {
+			for _, id := range g.ClusterOwnedOutputIDs() {
+				if m.clusterOutputOwners[id] == g.GroupID {
+					delete(m.clusterOutputOwners, id)
+				}
+			}
+		}
+		m.applySegmentChangeGroupActionMemoryLocked(action)
+	}
 	return nil
 }
 
@@ -786,6 +872,9 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			if err := entry.Validate(); err != nil {
 				return err
 			}
+			if entry.HasCluster() && len(groupActions) != 1 {
+				return merr.WrapErrDataIntegrityMsg("cluster plan %d must publish through one group", entry.SourceJobID)
+			}
 			if _, dup := seenGroupIDs[entry.GroupID]; dup {
 				return merr.WrapErrDataIntegrityMsg(
 					"duplicate segment change group %d in one composite write", entry.GroupID)
@@ -813,6 +902,9 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			} else if err := m.validateSegmentChangeGroupTransitionLocked(entry); err != nil {
 				return err
 			} else {
+				if existing := m.segmentChangeGroups[entry.GroupID]; existing.HasCluster() && existing.Cluster.AwaitingOutputs && entry.State == model.SegmentChangeStateStaged {
+					continue // Preserve the durable write-once materialization intent.
+				}
 				// C25: merge the transition onto the stored record so a
 				// caller-rebuilt group cannot zero the record-owned immutable
 				// fields (PartitionID/SourceJobID/CreateTS/...).
@@ -873,6 +965,11 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		if action.Type != metastore.ActionUpdate || entry == nil ||
 			entry.State != model.SegmentChangeStateCommitted {
 			continue
+		}
+		if entry.HasCluster() {
+			if err := m.validateClusterCommitLocked(entry, dataView, updatePack, recovery); err != nil {
+				return err
+			}
 		}
 		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
 			entry.Source == model.SegmentChangeSourceSortCompaction ||
@@ -1220,6 +1317,16 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 		}
 		m.dropGroupReferencesLocked(entry.GroupID)
 		m.segmentChangeGroups[entry.GroupID] = entry.Clone()
+		m.indexPendingClusterSortsLocked(entry)
+		if entry.HasCluster() && !entry.ClusterDropped() {
+			// Only newly issued destinations can extend the historical index.
+			if previous == nil {
+				m.indexClusterOutputsLocked(entry.GroupID, entry.NewSegmentIDs)
+			}
+			for _, job := range entry.Cluster.PendingSorts {
+				m.indexClusterOutputsLocked(entry.GroupID, []int64{job.OutputSegmentID})
+			}
+		}
 		if entry.State == model.SegmentChangeStateStaged || entry.State == model.SegmentChangeStateReady {
 			for _, id := range entry.NewSegmentIDs {
 				m.stagedSegmentToGroup[id] = entry.GroupID
@@ -1250,6 +1357,11 @@ func (m *Meta) dropGroupReferencesLocked(groupID int64) {
 	group := m.segmentChangeGroups[groupID]
 	if group == nil {
 		return
+	}
+	if group.HasCluster() {
+		for _, job := range group.Cluster.PendingSorts {
+			delete(m.clusterPendingSortOutputs, job.OutputSegmentID)
+		}
 	}
 	for _, id := range group.NewSegmentIDs {
 		if m.stagedSegmentToGroup[id] == groupID {

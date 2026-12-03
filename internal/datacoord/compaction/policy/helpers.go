@@ -317,11 +317,17 @@ func IsNormalManualCompactionSegment(segment *meta.SegmentInfo) bool {
 		meta.IsFlushed(segment) &&
 		!segment.GetIsImporting() &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		segment.GetLevel() != datapb.SegmentLevel_L2
+		(segment.GetLevel() != datapb.SegmentLevel_L2 || (segment.GetClusterGroupId() > 0 && segment.GetClusterFieldId() > 0))
 }
 
 func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
-	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
+	if segment.IsCompacting {
+		return false
+	}
+	if mt != nil && (mt.IsSegmentCompactionProtected(segment.GetID()) || mt.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segment.GetID())) {
+		return false
+	}
+	return true
 }
 
 func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {

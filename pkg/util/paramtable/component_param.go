@@ -6968,6 +6968,12 @@ type dataCoordConfig struct {
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
 	// Clustering Compaction
+	GlobalIndexClusterRatio                    ParamItem `refreshable:"true"`
+	GlobalIndexShuffleBudgetRatio              ParamItem `refreshable:"true"`
+	GlobalIndexMinShuffleL1Ratio               ParamItem `refreshable:"true"`
+	GlobalIndexScoreThreshold                  ParamItem `refreshable:"true"`
+	GlobalIndexScoreDriftTolerance             ParamItem `refreshable:"true"`
+	GlobalIndexScoreSampleRatio                ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -6977,12 +6983,8 @@ type dataCoordConfig struct {
 	ClusteringCompactionPreferSegmentSizeRatio ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxSegmentSizeRatio    ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxTrainSizeRatio      ParamItem `refreshable:"true"`
-	ClusteringCompactionTimeoutInSeconds       ParamItem `refreshable:"true"` // deprecated
-	ClusteringCompactionMaxCentroidsNum        ParamItem `refreshable:"true"`
-	ClusteringCompactionMinCentroidsNum        ParamItem `refreshable:"true"`
-	ClusteringCompactionMinClusterSizeRatio    ParamItem `refreshable:"true"`
-	ClusteringCompactionMaxClusterSizeRatio    ParamItem `refreshable:"true"`
-	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
+
+	ClusteringCompactionTimeoutInSeconds ParamItem `refreshable:"true"` // deprecated
 
 	// LevelZero Segment
 	LevelZeroCompactionTriggerMinSize        ParamItem `refreshable:"true"`
@@ -7884,6 +7886,42 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
 
+	p.GlobalIndexClusterRatio = ParamItem{
+		Key: "dataCoord.globalIndex.clusterRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of input rows used to determine the initial centroid count, in (0, 1].",
+	}
+	p.GlobalIndexClusterRatio.Init(base.mgr)
+
+	p.GlobalIndexShuffleBudgetRatio = ParamItem{
+		Key: "dataCoord.globalIndex.shuffleBudgetRatio", Version: "3.1.0", DefaultValue: "0.25", Export: true,
+		Doc: "Fraction of visible scope rows per shuffle, in (0, 1], with a floor of one preferred segment.",
+	}
+	p.GlobalIndexShuffleBudgetRatio.Init(base.mgr)
+
+	p.GlobalIndexMinShuffleL1Ratio = ParamItem{
+		Key: "dataCoord.globalIndex.minShuffleL1Ratio", Version: "3.1.0", DefaultValue: "0.10", Export: true,
+		Doc: "Minimum fraction of unclustered L1 rows in a managed scope to trigger an incremental shuffle, in [0, 1].",
+	}
+	p.GlobalIndexMinShuffleL1Ratio.Init(base.mgr)
+
+	p.GlobalIndexScoreThreshold = ParamItem{
+		Key: "dataCoord.globalIndex.scoreThreshold", Version: "3.1.0", DefaultValue: "0.9", Export: true,
+		Doc: "Groups scoring below this threshold may be repaired by a shuffle.",
+	}
+	p.GlobalIndexScoreThreshold.Init(base.mgr)
+
+	p.GlobalIndexScoreDriftTolerance = ParamItem{
+		Key: "dataCoord.globalIndex.scoreDriftTolerance", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Maximum cumulative relative centroid drift in a group before re-sampling segment scores, in [0, 1].",
+	}
+	p.GlobalIndexScoreDriftTolerance.Init(base.mgr)
+
+	p.GlobalIndexScoreSampleRatio = ParamItem{
+		Key: "dataCoord.globalIndex.scoreSampleRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of physical rows sampled in every nonempty group member when measuring score, in (0, 1].",
+	}
+	p.GlobalIndexScoreSampleRatio.Init(base.mgr)
+
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",
 		Version:      "2.4.7",
@@ -7971,51 +8009,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxTrainSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxCentroidsNum = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxCentroidsNum",
-		Version:      "2.4.7",
-		DefaultValue: "10240",
-		Doc:          "maximum centroids number in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxCentroidsNum.Init(base.mgr)
-
-	p.ClusteringCompactionMinCentroidsNum = ParamItem{
-		Key:          "dataCoord.compaction.clustering.minCentroidsNum",
-		Version:      "2.4.7",
-		DefaultValue: "16",
-		Doc:          "minimum centroids number in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMinCentroidsNum.Init(base.mgr)
-
-	p.ClusteringCompactionMinClusterSizeRatio = ParamItem{
-		Key:          "dataCoord.compaction.clustering.minClusterSizeRatio",
-		Version:      "2.4.7",
-		DefaultValue: "0.01",
-		Doc:          "minimum cluster size / avg size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMinClusterSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxClusterSizeRatio = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxClusterSizeRatio",
-		Version:      "2.4.7",
-		DefaultValue: "10",
-		Doc:          "maximum cluster size / avg size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxClusterSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxClusterSize = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxClusterSize",
-		Version:      "2.4.7",
-		DefaultValue: "5g",
-		Doc:          "maximum cluster size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxClusterSize.Init(base.mgr)
 
 	p.EnableGarbageCollection = ParamItem{
 		Key:          "dataCoord.enableGarbageCollection",
@@ -10187,11 +10180,26 @@ type streamingConfig struct {
 	// Replication pending message queue configuration
 	ReplicationPendingMessagesQueueLength  ParamItem `refreshable:"true"`
 	ReplicationPendingMessagesQueueMaxSize ParamItem `refreshable:"true"`
+
+	ClusterHeadCacheCapacity ParamItem `refreshable:"true"`
+	ClusterHeadMaxMemoryMB   ParamItem `refreshable:"true"`
 }
 
 func (p *streamingConfig) init(base *BaseTable) {
 	p.SchemaCacheTTL = ParamItem{Key: "streaming.schemaCacheTTL", Version: "3.0.5", DefaultValue: "900", Doc: "Idle lifetime in seconds of cached schema bodies. Non-positive values disable schema body retention.", Export: true}
 	p.SchemaCacheTTL.Init(base.mgr)
+
+	p.ClusterHeadCacheCapacity = ParamItem{
+		Key: "streaming.clusterHeadCacheCapacity", Version: "3.1.0", DefaultValue: "256", Export: true,
+		Doc: "Maximum unpinned cluster head bindings retained per vchannel LRU cache.",
+	}
+	p.ClusterHeadCacheCapacity.Init(base.mgr)
+
+	p.ClusterHeadMaxMemoryMB = ParamItem{
+		Key: "streaming.clusterHeadMaxMemoryMB", Version: "3.1.0", DefaultValue: "512", Export: true,
+		Doc: "Maximum memory in MiB budgeted for unpinned cluster head indexes per vchannel.",
+	}
+	p.ClusterHeadMaxMemoryMB.Init(base.mgr)
 
 	p.SplitChunkSN = ParamItem{
 		Key:          "streaming.splitChunkSN",

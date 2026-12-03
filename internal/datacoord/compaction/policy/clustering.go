@@ -19,6 +19,7 @@ package policy
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -28,22 +29,35 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ClusteringCompactionPolicy struct {
+	indexMeta          *index.IndexMeta
+	score              ScoreTracker
 	Meta               *meta.Meta
 	CompactionTaskMeta *ctask.CompactionTaskMeta
 	partitionStatsMeta *partitionstats.PartitionStatsMeta
 	allocator          allocator.Allocator
 	handler            meta.Handler
+
+	cacheMu       sync.Mutex
+	snapshotCache *pathLRUCache[*clusterutil.Snapshot]
+	countsCache   *pathLRUCache[[]int64]
+
+	calibMu       sync.Mutex
+	calibInflight map[string]chan struct{}
 }
 
 // Ensure clusteringCompactionPolicy implements CompactionPolicy interface
@@ -144,7 +158,7 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 	}
 
 	compacting, triggerID := policy.CollectionIsClusteringCompacting(collection.ID)
-	if compacting {
+	if compacting && !typeutil.IsVectorType(clusteringKeyField.GetDataType()) {
 		log.Info(ctx, "collection is clustering compacting", mlog.Int64("triggerID", triggerID))
 		return nil, triggerID, nil
 	}
@@ -172,7 +186,16 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 	for _, group := range partSegments {
 		log := mlog.With(mlog.FieldPartitionID(group.PartitionID), mlog.String("channel", group.ChannelName))
 
-		if !policy.checkAllL2SegmentsContains(ctx, group.CollectionID, group.PartitionID, group.ChannelName) {
+		scope := &clusteringpb.ClusterScope{CollectionId: collectionID, PartitionId: group.PartitionID, Channel: group.ChannelName, FieldId: clusteringKeyField.GetFieldID()}
+		selected, globalPlan, managed, err := policy.selectGlobalInputs(ctx, collection, clusteringKeyField, scope, group.Segments, manual)
+		if err != nil {
+			log.Warn(ctx, "failed to select global cluster inputs", mlog.Err(err))
+			continue
+		}
+		if (!managed && compacting) || (managed && len(selected) == 0) {
+			continue
+		}
+		if !managed && !policy.checkAllL2SegmentsContains(ctx, group.CollectionID, group.PartitionID, group.ChannelName) {
 			log.Warn(ctx, "clustering compaction cannot be done, otherwise the performance will fall back")
 			continue
 		}
@@ -188,7 +211,7 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			continue
 		}
 
-		if !manual {
+		if !manual && !managed {
 			execute, err := TriggerClusteringCompactionPolicy(ctx, policy.partitionStatsMeta, group.CollectionID, group.PartitionID, group.ChannelName, group.Segments)
 			if err != nil {
 				log.Warn(ctx, "failed to trigger clustering compaction", mlog.Err(err))
@@ -199,9 +222,10 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			}
 		}
 
-		segmentViews := view.GetViewsByInfo(group.Segments...)
+		segmentViews := view.GetViewsByInfo(selected...)
 		cv := &ClusteringSegmentsView{
 			Label:              segmentViews[0].Label,
+			GlobalPlan:         globalPlan,
 			Segments:           segmentViews,
 			ClusteringKeyField: clusteringKeyField,
 			CollectionTTL:      collectionTTL,
@@ -258,10 +282,6 @@ func CalculateClusteringCompactionConfig(coll *meta.CollectionInfo, cv view.Comp
 }
 
 func estimateRowsBySegmentSize(segments []*view.SegmentView, expectedSegmentSize int64) (int64, error) {
-	if expectedSegmentSize <= 0 {
-		return 0, merr.WrapErrServiceInternalMsg("invalid expected segment size %d", expectedSegmentSize)
-	}
-
 	var totalSize float64
 	var totalRows int64
 	for _, segment := range segments {
@@ -275,6 +295,13 @@ func estimateRowsBySegmentSize(segments []*view.SegmentView, expectedSegmentSize
 		totalRows += segment.NumOfRows
 	}
 
+	return estimateRowsFromFootprint(totalRows, totalSize, expectedSegmentSize)
+}
+
+func estimateRowsFromFootprint(totalRows int64, totalSize float64, expectedSegmentSize int64) (int64, error) {
+	if expectedSegmentSize <= 0 {
+		return 0, merr.WrapErrServiceInternalMsg("invalid expected segment size %d", expectedSegmentSize)
+	}
 	if totalRows == 0 || totalSize == 0 {
 		return 0, merr.WrapErrServiceInternalMsg("segment view does not contain size info to estimate row count")
 	}
@@ -346,6 +373,7 @@ func TriggerClusteringCompactionPolicy(ctx context.Context, partitionStatsMeta *
 var _ view.CompactionView = (*ClusteringSegmentsView)(nil)
 
 type ClusteringSegmentsView struct {
+	GlobalPlan         *GlobalClusterPlan
 	Label              *view.CompactionGroupLabel
 	Segments           []*view.SegmentView
 	ClusteringKeyField *schemapb.FieldSchema

@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
@@ -209,6 +210,31 @@ func (c *Inspector) checkSchedule() {
 	c.schedule()
 }
 
+func clusterProducer(t *datapb.CompactionTask) bool {
+	return t.GetType() == datapb.CompactionType_ClusteringCompaction && t.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified
+}
+func (c *Inspector) durableClusterOwners() []meta.ClusterCompactionOwner {
+	if durable, ok := c.meta.(interface {
+		ActiveClusterCompactionOwners() []meta.ClusterCompactionOwner
+	}); ok {
+		return durable.ActiveClusterCompactionOwners()
+	}
+	return nil
+}
+
+func (c *Inspector) releaseProducer(t *datapb.CompactionTask) {
+	if clusterProducer(t) {
+		c.compactionTaskMeta.ReleaseClusterProducer(t)
+	}
+}
+
+func (c *Inspector) pendingClusterSort(t *datapb.CompactionTask) bool {
+	if t.GetType() != datapb.CompactionType_SortCompaction || t.GetClusterOwnerPlanId() <= 0 || len(t.GetInputSegments()) != 1 {
+		return false
+	}
+	return meta.PendingClusterSort(c.meta.GetSegmentChangeGroupBySegmentID(context.TODO(), t.GetInputSegments()[0]), t)
+}
+
 func (c *Inspector) schedule() []ctask.CompactionTask {
 	selected := make([]ctask.CompactionTask, 0)
 
@@ -218,7 +244,8 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	// re-prioritize loop iterates zero times.
 	c.queueTasks.SyncPrioritizer(getPrioritizerName())
 
-	if c.queueTasks.Len() == 0 {
+	pending, waiting := c.queueTasks.clusterWaiters()
+	if pending == 0 {
 		return selected
 	}
 
@@ -228,9 +255,35 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	mixLabelExcludes := typeutil.NewSet[string]()
 	clusterLabelExcludes := typeutil.NewSet[string]()
 	stagedL0Excludes := c.segmentChangeL0Exclusions()
+	owners := make(map[string]int64)
+	exclusiveChannels := typeutil.NewSet[string]()
+	own := func(label, channel string, id int64) {
+		if old, ok := owners[label]; ok && old != id {
+			owners[label] = -1
+		} else {
+			owners[label] = id
+		}
+		exclusiveChannels.Insert(channel)
+	}
+	// Groups survive the interval between a worker finishing and the latest
+	// DataView committing, including a coordinator restart during cleanup.
+	for _, o := range c.durableClusterOwners() {
+		own(fmt.Sprintf("%d-%s", o.PartitionID, o.Channel), o.Channel, o.PlanID)
+	}
+	c.cleaningGuard.RLock()
+	for _, t := range c.cleaningTasks {
+		if clusterProducer(t.GetTaskProto()) {
+			own(t.GetLabel(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID())
+		}
+	}
+	c.cleaningGuard.RUnlock()
 
 	c.executingGuard.RLock()
 	for _, t := range c.executingTasks {
+		waiting.rememberDependencies(t)
+		if clusterProducer(t.GetTaskProto()) {
+			own(t.GetLabel(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID())
+		}
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
@@ -248,17 +301,43 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	defer func() {
 		// Add back the excluded tasks
 		for _, t := range excluded {
-			c.queueTasks.Enqueue(t)
+			c.queueTasks.enqueue(t, true)
 		}
 	}()
 
 	// The schedule loop will stop if either:
 	// 1. no more task to schedule (the task queue is empty)
 	// 2. no available slots
-	for {
-		t, err := c.queueTasks.Dequeue()
+	for i := 0; ; i++ {
+		t, err := waiting.dequeue(c.queueTasks, i >= pending)
 		if err != nil {
 			break // 1. no more task to schedule
+		}
+
+		plan := t.GetTaskProto()
+		owner := owners[t.GetLabel()]
+		isL0 := plan.GetType() == datapb.CompactionType_Level0DeleteCompaction || plan.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction
+		privateSort := plan.GetType() == datapb.CompactionType_SortCompaction && plan.GetClusterOwnerPlanId() > 0
+		if privateSort && !c.pendingClusterSort(plan) {
+			// The replacement owns the input. Retire this queued plan without
+			// releasing that claim or touching its parent's publication group.
+			done := t.ShadowClone(ctask.SetState(datapb.CompactionTaskState_cleaned))
+			done.FailReason = "private Sort reservation expired"
+			if err := c.compactionTaskMeta.SaveCompactionTask(context.TODO(), done); err != nil {
+				excluded = append(excluded, t)
+				continue
+			}
+			t.SetTask(done)
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+			continue
+		}
+		if owner != plan.GetPlanID() && waiting.mustWait(t, privateSort) {
+			excluded = append(excluded, t)
+			continue
+		}
+		if (isL0 && exclusiveChannels.Contain(plan.GetChannel())) || (owner != 0 && owner != plan.GetPlanID() && !(privateSort && owner == plan.GetClusterOwnerPlanId())) {
+			excluded = append(excluded, t)
+			continue
 		}
 
 		switch t.GetTaskProto().GetType() {
@@ -309,6 +388,9 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			}
 			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			clusterLabelExcludes.Insert(t.GetLabel())
+			if clusterProducer(plan) {
+				own(t.GetLabel(), plan.GetChannel(), plan.GetPlanID())
+			}
 			selected = append(selected, t)
 		}
 
@@ -475,6 +557,7 @@ func (c *Inspector) RemoveTasksByChannel(channel string) {
 				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
 			)
 			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Pending).Dec()
+			c.releaseProducer(task.GetTaskProto())
 			return true
 		}
 		return false
@@ -491,6 +574,7 @@ func (c *Inspector) RemoveTasksByChannel(channel string) {
 				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
 			)
 			delete(c.executingTasks, id)
+			c.releaseProducer(task.GetTaskProto())
 			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Executing).Dec()
 		}
 	}
@@ -498,7 +582,11 @@ func (c *Inspector) RemoveTasksByChannel(channel string) {
 }
 
 func (c *Inspector) submitTask(t ctask.CompactionTask) error {
-	if err := c.queueTasks.Enqueue(t); err != nil {
+	return c.enqueuePending(t, c.requiredPendingSort(t.GetTaskProto()))
+}
+
+func (c *Inspector) enqueuePending(t ctask.CompactionTask, required bool) error {
+	if err := c.queueTasks.enqueue(t, required); err != nil {
 		return err
 	}
 	metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Inc()
@@ -543,13 +631,62 @@ func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task 
 	return inspector.EnqueueCompaction(task)
 }
 
+func (c *Inspector) releaseInputClaim(t ctask.CompactionTask) {
+	plan := t.GetTaskProto()
+	if plan.GetType() == datapb.CompactionType_SortCompaction && plan.GetClusterOwnerPlanId() > 0 {
+		if owner, ok := c.meta.(interface {
+			ReleaseClusterSortClaim(*datapb.CompactionTask) error
+		}); ok {
+			if err := owner.ReleaseClusterSortClaim(plan); err != nil {
+				mlog.Warn(context.TODO(), "retry releasing private Sort reservation", mlog.Int64("planID", plan.GetPlanID()), mlog.Err(err))
+				c.cleaningGuard.Lock()
+				c.cleaningTasks[plan.GetPlanID()] = t
+				c.cleaningGuard.Unlock()
+			}
+		}
+		return
+	}
+	c.meta.SetSegmentsCompacting(context.Background(), plan.GetInputSegments(), false)
+}
+
 func (c *Inspector) EnqueueCompaction(task *datapb.CompactionTask) error {
 	return c.EnqueueCompactionWithContext(context.Background(), task)
 }
 
-func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error {
+func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	producer := clusterProducer(task)
+	l0 := task.GetType() == datapb.CompactionType_Level0DeleteCompaction
+	if l0 {
+		switch {
+		case c.queueTasks.reserveSlot():
+			defer c.queueTasks.releaseSlot()
+		case c.canPlanL0AtCapacity(task.GetChannel()) && c.queueTasks.reserveL0Turn(task.GetChannel()):
+			defer c.queueTasks.releaseL0Turn(task.GetChannel())
+		default:
+			return errFull
+		}
+	}
+	if producer {
+		if !c.compactionTaskMeta.AdmitClusterProducer(task, false) {
+			return merr.WrapErrCompactionPlanConflict("global producer already admitted for partition and channel")
+		}
+		defer func() {
+			if err != nil {
+				c.compactionTaskMeta.ReleaseClusterProducer(task)
+			}
+		}()
+		if !c.queueTasks.reserveSlot() {
+			return errFull
+		}
+		defer c.queueTasks.releaseSlot()
+		for _, owner := range c.durableClusterOwners() {
+			if owner.PartitionID == task.GetPartitionID() && owner.Channel == task.GetChannel() {
+				return merr.WrapErrCompactionPlanConflict("global publication already owns partition and channel")
+			}
+		}
 	}
 	log := mlog.With(mlog.Int64("planID", task.GetPlanID()), mlog.Int64("triggerID", task.GetTriggerID()), mlog.FieldCollectionID(task.GetCollectionID()), mlog.String("type", task.GetType().String()))
 	t, err := c.admitCompactionTask(task)
@@ -565,14 +702,14 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 
 	taskCreateTS, err := c.allocator.AllocTimestamp(ctx)
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		c.releaseInputClaim(t)
 		log.Warn(ctx, "Failed to enqueue compaction task, unable to allocate task create timestamp", mlog.Err(err))
 		return err
 	}
 	startTime := tsoutil.PhysicalTime(taskCreateTS).Unix()
 	t.SetTask(t.ShadowClone(ctask.SetStartTime(startTime), ctask.SetCreateTs(taskCreateTS)))
 	if err := ctx.Err(); err != nil {
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		c.releaseInputClaim(t)
 		return err
 	}
 	err = c.compactionTaskMeta.SaveCompactionTask(ctx, t.GetTaskProto())
@@ -582,17 +719,17 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 				log.Warn(ctx, "failed to drop compaction task meta after canceled save", mlog.Err(dropErr))
 			}
 		}
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		c.releaseInputClaim(t)
 		log.Warn(ctx, "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
 		return err
 	}
-	if err = c.submitTask(t); err != nil {
+	if err = c.enqueuePending(t, producer || l0 || c.requiredPendingSort(t.GetTaskProto())); err != nil {
 		log.Warn(ctx, "submit compaction task failed", mlog.Err(err))
 		if dropErr := c.compactionTaskMeta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
 			log.Warn(ctx, "failed to drop compaction task meta after submit failure", mlog.Err(dropErr))
 		}
 		c.compactionTaskMeta.RemoveTaskStats(t.GetTaskProto().GetPlanID())
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		c.releaseInputClaim(t)
 		return err
 	}
 	// After the queue accepted it: a full queue makes the trigger plan the
@@ -639,7 +776,19 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 		return nil, merr.WrapErrCompactionPlanConflict("compaction plan already has a durable segment change group")
 	}
 	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.segmentChangeL0Exclusions().Contain(t.GetChannel()) {
-		return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change publication is pending")
+		// Global producers hold the channel fence through publication. Keep
+		// arriving L0 inputs queued with their original age so another
+		// exclusive generation on this channel cannot overtake them.
+		global := false
+		for _, o := range c.durableClusterOwners() {
+			if o.Channel == t.GetChannel() {
+				global = true
+				break
+			}
+		}
+		if !global {
+			return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change publication is pending")
+		}
 	}
 	if err := c.claimCompactionInputs(t); err != nil {
 		return nil, err
@@ -655,6 +804,9 @@ func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
 	}
 	if c.meta.ReserveGroupSort(t) {
 		return nil
+	}
+	if t.GetType() == datapb.CompactionType_SortCompaction && t.GetClusterOwnerPlanId() > 0 {
+		return merr.WrapErrCompactionPlanConflict("private Sort reservation expired")
 	}
 	exist, succeed := c.meta.CheckAndSetSegmentsCompacting(context.TODO(), t.GetInputSegments())
 	if !exist {
@@ -716,6 +868,8 @@ func (c *Inspector) checkCompaction() error {
 				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 				mlog.String("state", t.GetTaskProto().GetState().String()))
 			c.cleaningTasks[t.GetTaskProto().GetPlanID()] = t
+		} else {
+			c.releaseProducer(t.GetTaskProto())
 		}
 	}
 	c.cleaningGuard.Unlock()
@@ -738,6 +892,7 @@ func (c *Inspector) cleanFailedTasks() {
 	c.cleaningGuard.Lock()
 	for _, t := range cleanedTasks {
 		delete(c.cleaningTasks, t.GetTaskProto().GetPlanID())
+		c.releaseProducer(t.GetTaskProto())
 	}
 	c.cleaningGuard.Unlock()
 }
@@ -747,7 +902,7 @@ func (c *Inspector) cleanFailedTasks() {
 // before planning and before each submission, so maxTaskNum is a soft cap.
 func (c *Inspector) isFull() bool {
 	pending := c.queueTasks.Len()
-	if pending >= c.queueTasks.capacity {
+	if c.queueTasks.capacity > 0 && pending >= c.queueTasks.capacity {
 		return true
 	}
 	maxTaskNum := Params.DataCoordCfg.CompactionMaxTaskNum.GetAsInt()

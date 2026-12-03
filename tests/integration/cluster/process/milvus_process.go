@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -309,6 +310,11 @@ func (mp *MilvusProcess) GetMetricsAddr() string {
 		return ""
 	}
 	return "127.0.0.1:" + port
+}
+
+// PublicProxyAddr is the SDK listener. The session address points at the internal RPC server.
+func (mp *MilvusProcess) PublicProxyAddr() string {
+	return net.JoinHostPort(mp.env["PROXY_IP"], mp.env["PROXY_PORT"])
 }
 
 // IsWorking returns true if the Milvus process is working

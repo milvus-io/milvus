@@ -59,6 +59,7 @@ const (
 )
 
 type rwOptions struct {
+	clusterRows         bool
 	version             int64
 	op                  rwOp
 	bufferSize          int64
@@ -712,13 +713,18 @@ func binlogFieldIDSet(binlogs []*datapb.FieldBinlog) (map[FieldID]struct{}, bool
 func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segmentID UniqueID,
 	schema *schemapb.CollectionSchema, allocator allocator.Interface, chunkSize uint64, maxRowNum int64,
 	option ...RwOption,
-) (BinlogRecordWriter, error) {
+) (result BinlogRecordWriter, resultErr error) {
 	rwOptions := DefaultWriterOptions()
 	option = append(option, WithCollectionID(collectionID))
 	for _, opt := range option {
 		opt(rwOptions)
 	}
 
+	defer func() {
+		if resultErr == nil && rwOptions.clusterRows {
+			result = &clusterStatsWriter{BinlogRecordWriter: result, ctx: ctx, options: rwOptions, allocator: allocator, collection: collectionID, partition: partitionID, segment: segmentID}
+		}
+	}()
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
