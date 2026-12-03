@@ -429,7 +429,7 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 					return false, nil
 				}, retry.Attempts(10))
 				if err != nil {
-					log.Warn(ctx, "apply delete for segment failed, marking it offline")
+					log.Warn(ctx, "failed to apply delete to segment", mlog.Stringer("scope", scope), mlog.Err(err))
 					offlineSegments.Insert(segmentEntry.SegmentID)
 				}
 				return struct{}{}, err
@@ -439,11 +439,6 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 	}
 	conc.AwaitAll(futures...)
 	return offlineSegments.Collect()
-}
-
-// markSegmentOffline makes segment go offline and waits for QueryCoord to fix.
-func (sd *shardDelegator) markSegmentOffline(segmentIDs ...int64) {
-	sd.distribution.MarkOfflineSegments(segmentIDs...)
 }
 
 // addGrowing add growing segment record for delegator.

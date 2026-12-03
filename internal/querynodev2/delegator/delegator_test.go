@@ -783,7 +783,7 @@ func (s *DelegatorSuite) TestSearch() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Search(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
@@ -1018,7 +1018,7 @@ func (s *DelegatorSuite) TestQuery() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Query(ctx, &querypb.QueryRequest{
 			Req:         &internalpb.RetrieveRequest{QueryLabel: "query", Base: commonpbutil.NewMsgBase()},
@@ -1307,7 +1307,7 @@ func (s *DelegatorSuite) TestQueryStream() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		client := streamrpc.NewLocalQueryClient(ctx)
 		server := client.CreateServer()
@@ -1484,7 +1484,7 @@ func (s *DelegatorSuite) TestGetStats() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.GetStatistics(ctx, &querypb.GetStatisticsRequest{
 			Req:         &internalpb.GetStatisticsRequest{Base: commonpbutil.NewMsgBase()},
@@ -1619,7 +1619,7 @@ func (s *DelegatorSuite) TestUpdateSchema() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		err := s.delegator.UpdateSchema(ctx, newFunctionRuntimeTestSchemaWithVersion(s.nextSchemaVersion()), 100)
 		s.Error(err)

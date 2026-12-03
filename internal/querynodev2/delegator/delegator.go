@@ -497,7 +497,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
 			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-				sd.distribution.markOfflineSegmentsOnNode(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Search", log)
@@ -820,7 +820,7 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
 		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.markOfflineSegmentsOnNode(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return nil, err
 	}, "QueryStream", log)
@@ -921,7 +921,7 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
 		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.markOfflineSegmentsOnNode(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return resp, err
 	}, "Query", log)

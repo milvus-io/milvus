@@ -277,6 +277,85 @@ func (s *StreamingForwardSuite) TestDirectStreamingForward() {
 	s.ElementsMatch([]int64{100, 101, 102}, deletedSegment.Collect())
 }
 
+func (s *StreamingForwardSuite) TestBFDeleteFailureChecksSegmentOwner() {
+	s.checkDeleteFailureOwner(StreamingForwardPolicyBF)
+}
+
+func (s *StreamingForwardSuite) TestDirectDeleteFailureChecksSegmentOwner() {
+	s.checkDeleteFailureOwner(StreamingForwardPolicyDirect)
+}
+
+func (s *StreamingForwardSuite) checkDeleteFailureOwner(policy string) {
+	key := paramtable.Get().QueryNodeCfg.StreamingDeltaForwardPolicy.Key
+	paramtable.Get().Save(key, policy)
+	defer paramtable.Get().Reset(key)
+
+	localNode := paramtable.GetNodeID()
+	const flushedSegment int64 = 101
+	dist := s.delegator.distribution
+	// Both copies are on the local worker during handoff. Only the growing delete fails.
+	dist.AddGrowing(SegmentEntry{
+		NodeID: localNode, SegmentID: flushedSegment, PartitionID: 1,
+		Candidate: pkoracle.NewCandidateKey(flushedSegment, 1, commonpb.SegmentState_Growing),
+	})
+	dist.AddDistributions(SegmentEntry{
+		NodeID: localNode, SegmentID: flushedSegment, PartitionID: 1, Version: 2,
+		Candidate: pkoracle.NewCandidateKey(flushedSegment, 1, commonpb.SegmentState_Sealed),
+	})
+	local := cluster.NewMockWorker(s.T())
+	s.workerManager.EXPECT().GetWorker(mock.Anything, localNode).Return(local, nil).Twice()
+	failing := cluster.NewMockWorker(s.T())
+	failedSegments := map[int64]int64{102: 2, 103: 3}
+	rows := map[int64]int64{flushedSegment: 1}
+	for segmentID, nodeID := range failedSegments {
+		rows[segmentID] = 1
+		dist.AddDistributions(SegmentEntry{
+			NodeID: nodeID, SegmentID: segmentID, PartitionID: 1,
+			Candidate: pkoracle.NewCandidateKey(segmentID, 1, commonpb.SegmentState_Sealed),
+		})
+		s.workerManager.EXPECT().GetWorker(mock.Anything, nodeID).Return(failing, nil).Once()
+	}
+	withScope := func(scope querypb.DataScope) any {
+		return mock.MatchedBy(func(req interface{ GetScope() querypb.DataScope }) bool { return req.GetScope() == scope })
+	}
+	if policy == StreamingForwardPolicyBF {
+		local.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Historical)).Return(nil).Once()
+		local.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Streaming)).Return(merr.ErrNodeNotFound).Once()
+		failing.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Historical)).Return(merr.ErrNodeNotFound).Twice()
+	} else {
+		local.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Historical)).Return(&querypb.DeleteBatchResponse{}, nil).Once()
+		local.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Streaming)).
+			Return(&querypb.DeleteBatchResponse{FailedIds: []int64{flushedSegment}}, nil).Once()
+		failing.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Historical)).
+			RunAndReturn(func(_ context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
+				return &querypb.DeleteBatchResponse{FailedIds: req.GetSegmentIds()}, nil
+			}).Twice()
+	}
+
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion: 1, SealedInTarget: lo.Keys(rows), SealedSegmentRowCount: rows,
+	}, []int64{1})
+	previousSnapshot := dist.current.Load()
+	var notifiedVersions []int64
+	dist.leaderViewUpdatedCallback = func(string) {
+		notifiedVersions = append(notifiedVersions, dist.current.Load().version)
+	}
+	s.delegator.ProcessDelete([]*DeleteData{{
+		PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(10)},
+		Timestamps: []uint64{10}, RowCount: 1,
+	}}, 10)
+	flushed := dist.sealedSegments[flushedSegment]
+	s.Equal(localNode, flushed.NodeID)
+	s.EqualValues(2, flushed.Version)
+	s.False(flushed.Offline)
+	for segmentID := range failedSegments {
+		s.True(dist.sealedSegments[segmentID].Offline)
+	}
+	currentVersion := dist.current.Load().version
+	s.Equal(previousSnapshot.version+1, currentVersion)
+	s.Equal([]int64{currentVersion}, notifiedVersions)
+}
+
 func TestStreamingForward(t *testing.T) {
 	suite.Run(t, new(StreamingForwardSuite))
 }
