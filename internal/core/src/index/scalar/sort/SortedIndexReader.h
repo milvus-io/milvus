@@ -34,6 +34,7 @@
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/scalar/sort/IndexStructure.h"
@@ -162,6 +163,17 @@ class SortedStorageView {
     void
     ClearEqual(TargetBitmap& result, const T& value) const;
 
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const T& value) const;
+
+    // PK-ordered find_first_n over the sorted data (design 20261119).
+    // bitset: 1 = filtered out, 0 = passes; returns PK-ordered row offsets
+    // and whether more passing rows remain beyond the limit.
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
+
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
@@ -220,6 +232,15 @@ class SortedStorageView<std::string_view> {
 
     void
     ClearEqual(TargetBitmap& result, const std::string_view& value) const;
+
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const std::string_view& value) const;
+
+    // PK-ordered find_first_n over the sorted string layout (design 20261119).
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
     TargetBitmap
     Range(size_t count,
@@ -316,7 +337,7 @@ class SortedIndex final : public IIndex,
 template <typename T>
 class SortedIndexReader final
     : public IIndexReaderBase,
-      public IScalarPredicateReader<T>,
+      public IPkLookupReader<T>,
       public IScalarValueReader<T>,
       public INullReader,
       public PatternMatchReaderAdapter<SortedIndexReader<T>, T> {
@@ -358,6 +379,13 @@ class SortedIndexReader final
 
     TargetBitmap
     Range(const T& lo, bool lo_inc, const T& hi, bool hi_inc) const override;
+
+    // IPkLookupReader: SORTED-equivalent PK lookup ops (design 20261119).
+    bool
+    Contain(const T& value) const override;
+
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const override;
 
     std::optional<owned_t<T>>
     Lookup(int64_t offset) const override;
