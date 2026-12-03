@@ -54,6 +54,10 @@ type ShardStats struct {
 	// if any. Nil when there is no in-flight view.
 	PreparingVersion *qviews.QueryViewVersion
 
+	// HasUnrecoverable distinguishes retained failed views from failure history.
+	// They need a replacement even when the serving layout remains unchanged.
+	HasUnrecoverable bool
+
 	// Segments lists every segment currently placed for this shard, keyed by
 	// segmentID. The value is node-level state: the same segment may appear on
 	// multiple nodes while views overlap, but one node has at most one state.

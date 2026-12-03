@@ -171,6 +171,7 @@ message SegmentPerparingFailure {
         MemoryLimitExceeded = 1;
         DiskLimitExceeded = 2;
         ResourceReservationFailed = 3;
+        UnsupportedCapability = 4;
     }
     int64 segment_id = 1;
     Reason reason = 2;

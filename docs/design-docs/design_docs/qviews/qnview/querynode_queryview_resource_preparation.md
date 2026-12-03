@@ -271,6 +271,11 @@ The failure callback carries the exact rejected Segment ID and an enum reason.
 The QN includes these facts in `QueryViewOfQueryNode.failed_segments` as
 `SegmentPerparingFailure` entries, alongside the existing Unrecoverable state.
 Memory, disk and caching-layer reservation rejection have separate reasons.
+Actual segment preparation returning `ErrSegcoreUnsupported` reports
+`UnsupportedCapability` immediately, without the reservation retry window. It
+identifies only the failing segment and retains already prepared siblings. The
+existing Unrecoverable transition drives Coord replanning; this report adds no
+client-visible error status or persistence contract.
 Readiness and failure lists are independent positive facts: a Segment absent
 from both may still be loading, catching up after releasing its reservation, or
 awaiting its Ready callback. Never infer failure from the Ready-list complement.

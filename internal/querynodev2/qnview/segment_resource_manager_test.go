@@ -644,9 +644,9 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 			},
 		}
 		var admissionManifest *packed.LoadManifest
-		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, error) {
+		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, bool, error) {
 			admissionManifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
-			return nil, merr.ErrServiceUnavailable
+			return nil, false, merr.ErrServiceUnavailable
 		}).Build()
 
 		resource := &segmentResource{manager: manager, id: 1000, collectionID: testCollectionID}

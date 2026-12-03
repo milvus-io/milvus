@@ -42,8 +42,6 @@ func BenchmarkCapacityAllocation(b *testing.B) {
 			c.PublishShard(id, stats)
 			p := newPlanningContext(c)
 			p.targets[10] = nodes
-			p.fanouts = make(map[qviews.ShardID]int)
-			p.search = make(map[qviews.ShardID]*searchCursor)
 			base := make(map[int64]int64)
 			allocate(p, id, base, mode == "optional")
 			b.ReportAllocs()

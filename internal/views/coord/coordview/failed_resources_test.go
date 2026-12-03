@@ -88,13 +88,14 @@ func simulateCapacityFailure(t *testing.T, s *mockSyncer, node qviews.QueryNode,
 	}))
 }
 
-func TestFailedResourcesRequireExplicitCapacityReason(t *testing.T) {
+func TestFailedResourcesRequireExplicitReason(t *testing.T) {
 	for _, reason := range []viewpb.SegmentPerparingFailure_Reason{
 		viewpb.SegmentPerparingFailure_Unknown,
 		viewpb.SegmentPerparingFailure_Reason(99),
 		viewpb.SegmentPerparingFailure_MemoryLimitExceeded,
 		viewpb.SegmentPerparingFailure_DiskLimitExceeded,
 		viewpb.SegmentPerparingFailure_ResourceReservationFailed,
+		viewpb.SegmentPerparingFailure_UnsupportedCapability,
 	} {
 		t.Run(reason.String(), func(t *testing.T) {
 			view := buildTestView(1)

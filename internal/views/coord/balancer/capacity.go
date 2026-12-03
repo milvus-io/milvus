@@ -60,6 +60,8 @@ func newCapacityPlacement(p *planningContext, id qviews.ShardID, segments map[in
 			}
 			result.keys[key.SegmentID] = key
 			switch failure.Reason {
+			case viewpb.SegmentPerparingFailure_UnsupportedCapability:
+				// Capability failures do not imply memory or disk pressure.
 			case viewpb.SegmentPerparingFailure_MemoryLimitExceeded:
 				result.reasons[key.SegmentID] |= 1
 			case viewpb.SegmentPerparingFailure_DiskLimitExceeded:
@@ -109,6 +111,12 @@ func pressureCost(level float64) float64 {
 }
 
 func (c *capacityPlacement) state(segment, node int64) (blocked bool, cost float64, version qviews.QueryViewVersion) {
+	failure, failed := c.failures[node][c.keys[segment]]
+	if failed && failure.Reason == viewpb.SegmentPerparingFailure_UnsupportedCapability {
+		// Watermark recovery cannot restore a missing capability. The existing
+		// all-blocked fallback still permits a new placement when no alternative exists.
+		return true, 0, failure.Version
+	}
 	reason := c.reasons[segment]
 	if reason == 0 {
 		return false, 0, version
@@ -120,7 +128,6 @@ func (c *capacityPlacement) state(segment, node int64) (blocked bool, cost float
 		level = pressure(sample, reason)
 	}
 	cost = pressureCost(level)
-	failure, failed := c.failures[node][c.keys[segment]]
 	if !failed {
 		return known && level >= 100, cost, version
 	}

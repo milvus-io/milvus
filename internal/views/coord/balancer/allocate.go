@@ -116,7 +116,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		}
 		ctx.assign([]*SegmentDataView{segment}, best)
 	}
-	if optional {
+	if optional && ctx.config.OptimizationEnabled && !p.deferOptimization {
 		before := ctx.score()
 		baseline := maps.Clone(ctx.assignments)
 		ctx.optimize(entries)

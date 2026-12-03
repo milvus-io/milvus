@@ -131,7 +131,7 @@ func fillFailedResources(failed map[int64]map[FailedResourceKey]ResourceFailure,
 				}
 				reason := sm.qnPreparationFailures[id][segment]
 				switch reason {
-				case viewpb.SegmentPerparingFailure_MemoryLimitExceeded, viewpb.SegmentPerparingFailure_DiskLimitExceeded, viewpb.SegmentPerparingFailure_ResourceReservationFailed:
+				case viewpb.SegmentPerparingFailure_MemoryLimitExceeded, viewpb.SegmentPerparingFailure_DiskLimitExceeded, viewpb.SegmentPerparingFailure_ResourceReservationFailed, viewpb.SegmentPerparingFailure_UnsupportedCapability:
 				default:
 					continue
 				}
