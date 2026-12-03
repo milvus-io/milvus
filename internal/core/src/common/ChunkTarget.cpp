@@ -18,9 +18,28 @@
 #include <cstring>
 
 #include "File.h"
+#include "folly/coro/BlockingWait.h"
 #include "common/EasyAssert.h"
 
 namespace milvus {
+void
+ChunkTarget::write_zeros(size_t size) {
+    static constexpr char zeros[ALIGNED_SIZE] = {};
+    while (size != 0) {
+        const auto bytes = std::min(size, sizeof(zeros));
+        write(zeros, bytes);
+        size -= bytes;
+    }
+}
+
+void
+ChunkTarget::write_booleans(const uint8_t* bits, size_t offset, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const bool value = (bits[(offset + i) / 8] >> ((offset + i) % 8)) & 1;
+        write(&value, sizeof(value));
+    }
+}
+
 MmapChunkTarget::~MmapChunkTarget() {
     if (mapped_data_ != nullptr) {
         munmap(mapped_data_, cap_);
@@ -59,25 +78,52 @@ MemChunkTarget::tell() {
 }
 
 void
+MmapChunkTarget::CheckWrite(size_t size) const {
+    AssertInfo(plan_.has_value(), "Cannot write a released chunk target");
+    AssertInfo(plan_->Size() <= cap_ && size <= cap_ - plan_->Size(),
+               "Chunk write exceeds target capacity");
+}
+
+void
 MmapChunkTarget::flush() {
-    if (cap_ > size_) {
-        static constexpr size_t kBufSize = 4096;
-        char zeros[kBufSize] = {};
-        auto remaining = cap_ - size_;
-        while (remaining > 0) {
-            auto to_write = std::min(remaining, kBufSize);
-            file_writer_->Write(zeros, to_write);
-            remaining -= to_write;
-        }
-        size_ = cap_;
-    }
+    CheckWrite(0);
+    plan_->AppendZeros(cap_ - plan_->Size());
+    folly::coro::blockingWait(plan_->WriteAsync(*file_writer_));
     file_writer_->Finish();
+    // Release serialization scratch before populating the resulting mmap.
+    plan_.reset();
 }
 
 void
 MmapChunkTarget::write(const void* data, size_t size) {
-    file_writer_->Write(data, size);
-    size_ += size;
+    CheckWrite(size);
+    plan_->AppendCopy(data, size);
+}
+
+void
+MmapChunkTarget::write_view(const void* data, size_t size) {
+    CheckWrite(size);
+    plan_->AppendView(data, size);
+}
+
+void
+MmapChunkTarget::keep_alive(std::shared_ptr<const void> owner) {
+    CheckWrite(0);
+    plan_->KeepAlive(std::move(owner));
+}
+
+void
+MmapChunkTarget::write_zeros(size_t size) {
+    CheckWrite(size);
+    plan_->AppendZeros(size);
+}
+
+void
+MmapChunkTarget::write_booleans(const uint8_t* bits,
+                                size_t offset,
+                                size_t count) {
+    CheckWrite(count);
+    plan_->AppendBooleans(bits, offset, count);
 }
 
 char*
@@ -108,6 +154,6 @@ MmapChunkTarget::TransferOwnership() noexcept {
 
 size_t
 MmapChunkTarget::tell() {
-    return size_;
+    return plan_ ? plan_->Size() : cap_;
 }
 }  // namespace milvus
