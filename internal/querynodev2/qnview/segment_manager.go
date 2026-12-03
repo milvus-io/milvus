@@ -26,8 +26,9 @@ type AcquireSegments struct {
 	OnReady func(readySegments map[int64][]int64)
 
 	// OnUnrecoverable is called when a fatal error prevents segment loading.
+	// A nil cause denotes lifecycle invalidation without a preparation error.
 	// Must NOT be called synchronously during Acquire.
-	OnUnrecoverable func()
+	OnUnrecoverable func(error)
 }
 
 // ReleaseSegments describes a segment release request for a query view.

@@ -8,7 +8,27 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestPreparationFailurePreservesCauseAndFirstFailure(t *testing.T) {
+	meta := buildTestMeta()
+	sm := NewQNQueryViewStateMachine(meta, buildTestQNView())
+	cause := merr.Wrap(merr.ErrSegcoreUnsupported, "backend is unavailable")
+	sm.OnUnrecoverable(cause)
+	report := sm.ConsumeReport()
+	require.ErrorIs(t, merr.Error(report.GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+	require.Contains(t, report.GetMeta().GetPreparationFailure().GetReason(), "backend is unavailable")
+	require.Nil(t, meta.GetPreparationFailure(), "incoming metadata must remain immutable")
+	sm.OnUnrecoverable(merr.ErrServiceNotReady)
+	sm.OnCoordStateDelivered(qviews.QueryViewStatePreparing)
+	report = sm.ConsumeReport()
+	require.ErrorIs(t, merr.Error(report.GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+
+	other := NewQNQueryViewStateMachine(buildTestMeta(), buildTestQNView())
+	other.OnUnrecoverable(nil)
+	require.Nil(t, other.ConsumeReport().GetMeta().GetPreparationFailure(), "lifecycle invalidation has no preparation failure")
+}
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -70,7 +90,7 @@ func newReadySM() *QNQueryViewStateMachine {
 // newUnrecoverableSM returns a SM in Unrecoverable state with all pending drained.
 func newUnrecoverableSM() *QNQueryViewStateMachine {
 	sm := newTestSM()
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	sm.ConsumeReport()
 	return sm
 }
@@ -237,7 +257,7 @@ func TestNormalFlow_FullLifecycle(t *testing.T) {
 func TestErrorPath_PreparingToUnrecoverable(t *testing.T) {
 	sm := newTestSM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
 	assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
 	assertNoReport(t, sm)
@@ -262,7 +282,7 @@ func TestErrorPath_PartialProgressThenUnrecoverable(t *testing.T) {
 	sm.OnSegmentsReady(map[int64][]int64{10: {1000}})
 	sm.ConsumeReport()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
 	assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
 }
@@ -414,7 +434,7 @@ func TestSegments_ZeroSegmentViewReadyImmediately(t *testing.T) {
 func TestUnrecoverable_IgnoredInReady(t *testing.T) {
 	sm := newReadySM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateReady, sm.State())
 	assertNoReport(t, sm)
 }
@@ -422,7 +442,7 @@ func TestUnrecoverable_IgnoredInReady(t *testing.T) {
 func TestUnrecoverable_IgnoredInDropped(t *testing.T) {
 	sm := newDroppedSM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateDropped, sm.State())
 	assertNoReport(t, sm)
 }
@@ -430,7 +450,7 @@ func TestUnrecoverable_IgnoredInDropped(t *testing.T) {
 func TestUnrecoverable_IgnoredInUnrecoverable(t *testing.T) {
 	sm := newUnrecoverableSM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
 	assertNoReport(t, sm)
 }
@@ -614,7 +634,7 @@ func TestDroppedTerminal_IgnoresOnSegmentsReady(t *testing.T) {
 func TestDroppedTerminal_IgnoresOnUnrecoverable(t *testing.T) {
 	sm := newDroppedSM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateDropped, sm.State())
 	assertNoReport(t, sm)
 }
@@ -663,7 +683,7 @@ func TestRecoverability_ReadyAfterCoordCrash(t *testing.T) {
 func TestRecoverability_UnrecoverableAfterCoordCrash(t *testing.T) {
 	sm := newTestSM()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	sm.ConsumeReport()
 
 	// Coord re-pushes Preparing after crash.
@@ -736,7 +756,7 @@ func TestOrdering_UnrecoverableBeforeAnySegments(t *testing.T) {
 	sm := newTestSM()
 
 	// OOM before any segments loaded.
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
 
 	// Subsequent segment notifications ignored.
@@ -753,7 +773,7 @@ func TestOrdering_SegmentsReadyThenUnrecoverable(t *testing.T) {
 	sm.OnSegmentsReady(map[int64][]int64{10: {1000, 1001}})
 	sm.ConsumeReport()
 
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
 	assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
 }
@@ -784,7 +804,7 @@ func TestPendingOverwrite_SegmentsThenUnrecoverable(t *testing.T) {
 	sm := newTestSM()
 
 	sm.OnSegmentsReady(map[int64][]int64{10: {1000}})
-	sm.OnUnrecoverable()
+	sm.OnUnrecoverable(nil)
 
 	assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
 	assertNoReport(t, sm)

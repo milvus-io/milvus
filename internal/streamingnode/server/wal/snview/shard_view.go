@@ -23,11 +23,12 @@ import (
 // contracts require that all callbacks are asynchronous, so this does not
 // cause deadlocks.
 type snShardView struct {
-	replicas        *replicaDirectory
-	maxUpVersion    *qviews.QueryViewVersion
-	preparingViews  int
-	mu              sync.Mutex
-	recoveryChanged chan struct{}
+	replicas         *replicaDirectory
+	maxUpVersion     *qviews.QueryViewVersion
+	maxFailedVersion *qviews.QueryViewVersion
+	preparingViews   int
+	mu               sync.Mutex
+	recoveryChanged  chan struct{}
 	// queriesStopped fails acquisitions with a shutdown error; set by WAL
 	// shutdown before it waits for in-flight queries.
 	queriesStopped  bool
@@ -47,9 +48,10 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
-	leaseDisabled bool // Explicit Down control permanently closes this View's lease.
-	advertisedUp  bool
-	preparing     bool
+	leaseDisabled     bool // Explicit Down control permanently closes this View's lease.
+	advertisedUp      bool
+	advertisedFailure bool
+	preparing         bool
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
 	queryRefs      int
@@ -152,9 +154,10 @@ func (s *snShardView) CloseForHandoff() {
 	s.mu.Lock()
 	s.closed = true
 	if s.replicas != nil {
-		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, nil, false)
+		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, nil, nil, false)
 	}
 	s.maxUpVersion = nil
+	s.maxFailedVersion = nil
 	s.notifyRecoveryChangedLocked()
 	s.detached = true
 	releases := make([]<-chan struct{}, 0, len(s.views))
@@ -212,6 +215,17 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 					s.notifyUnrecoverable(version)
 				},
 			})
+		case qviews.QueryViewStateUnrecoverable:
+			pb := av.View.IntoProto()
+			if failure := pb.GetMeta().GetPreparationFailure(); failure == nil || merr.Ok(failure) {
+				reportUnrecoverable([]handler.ApplyView{*av})
+				return
+			}
+			sm := newSNQueryViewStateMachine(pb.Meta, pb.StreamingNode, pb.QueryNode)
+			sm.OnCoordStateDelivered(pushedState)
+			entry = &snViewEntry{ApplyView: *av, sm: sm}
+			s.views[key.QueryViewVersion] = entry
+			s.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
 		case qviews.QueryViewStateDown, qviews.QueryViewStateDropped:
 			// A missing teardown view means the SN has already lost its local
 			// state and resources. Report Dropped so Coord can finish cleanup
@@ -245,7 +259,7 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 		s.advancePendingDownLocked(key.QueryViewVersion, entry)
 		return
 	}
-	if pushedState == qviews.QueryViewStateDropped {
+	if pushedState == qviews.QueryViewStateDropped || pushedState == qviews.QueryViewStateUnrecoverable {
 		entry.cancelPendingDown()
 	}
 	before := entry.sm.State()
@@ -482,6 +496,8 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 
 	var selected *snViewEntry
 	var selectedVersion qviews.QueryViewVersion
+	var failed *snViewEntry
+	var failedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
@@ -490,6 +506,11 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		}
 		if entry.sm.IsRecovering() {
 			recovering = true
+		}
+		if entry.sm.State() == qviews.QueryViewStateUnrecoverable {
+			if failure := entry.sm.meta.GetPreparationFailure(); failure != nil && !merr.Ok(failure) && (failed == nil || version.GT(failedVersion)) {
+				failed, failedVersion = entry, version
+			}
 		}
 		if entry.leaseDisabled || entry.sm.State() != qviews.QueryViewStateUp {
 			continue
@@ -504,6 +525,9 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	}
 	if recovering {
 		return nil, s.recoveryChangedLocked(), nil
+	}
+	if failed != nil {
+		return nil, nil, merr.Error(failed.sm.meta.GetPreparationFailure())
 	}
 	return nil, nil, viewerror.NewViewNotFound("latest up query view %s is not found", s.shardID.String())
 }
@@ -578,7 +602,9 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		entry.preparing = preparing
 	}
 	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
-	if entry.advertisedUp == up && !preparingChanged {
+	failure := entry.sm.meta.GetPreparationFailure()
+	failed := state == qviews.QueryViewStateUnrecoverable && failure != nil && !merr.Ok(failure)
+	if entry.advertisedUp == up && entry.advertisedFailure == failed && !preparingChanged {
 		return
 	}
 	if entry.advertisedUp != up {
@@ -599,8 +625,25 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 			}
 		}
 	}
+	if entry.advertisedFailure != failed {
+		entry.advertisedFailure = failed
+		version := entry.View.QueryViewKey().QueryViewVersion
+		if failed {
+			if s.maxFailedVersion == nil || version.GT(*s.maxFailedVersion) {
+				s.maxFailedVersion = &version
+			}
+		} else if s.maxFailedVersion != nil && version.EQ(*s.maxFailedVersion) {
+			s.maxFailedVersion = nil
+			for candidate, other := range s.views {
+				if other.advertisedFailure && (s.maxFailedVersion == nil || candidate.GT(*s.maxFailedVersion)) {
+					v := candidate
+					s.maxFailedVersion = &v
+				}
+			}
+		}
+	}
 	if s.replicas != nil {
-		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, s.maxUpVersion, s.preparingViews > 0)
+		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, s.maxUpVersion, s.maxFailedVersion, s.preparingViews > 0)
 	}
 }
 

@@ -130,10 +130,10 @@ func (s *directorySubscription) deliver(update *replicaDirectorySnapshot) {
 	}
 	// Defer only the first snapshot. Existing subscribers must see retired
 	// Up replicas disappear even while replacement views are preparing.
-	if !s.snapshot.Valid && len(update.GetReplicas()) == 0 && update.preparing {
+	if !s.snapshot.Valid && len(update.GetReplicas()) == 0 && len(update.GetFailedReplicas()) == 0 && update.preparing {
 		return
 	}
-	snapshot := qviews.ReplicaSnapshot{Valid: true, Replicas: qviews.ReplicasFromProto(update.GetReplicas())}
+	snapshot := qviews.ReplicaSnapshot{Valid: true, Replicas: qviews.ReplicasFromProto(update.VChannelReplicas)}
 	s.snapshot = qviews.ReplicaSnapshot{Valid: true, Replicas: slices.Clone(snapshot.Replicas)}
 	s.handler(snapshot)
 }

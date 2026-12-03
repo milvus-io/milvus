@@ -41,7 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// EnsureCollectionReady loads an absent collection and waits until all its shards are Up.
+// EnsureCollectionReady loads an absent collection and waits until query planning can proceed.
 func (s *Server) EnsureCollectionReady(ctx context.Context, req *querypb.EnsureCollectionReadyRequest) (*commonpb.Status, error) {
 	path, err := s.ensureCollectionReadyWithPath(ctx, req)
 	status := merr.Status(err)
@@ -81,7 +81,7 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 	collectionID := req.GetCollectionID()
 	runtime := s.qviewsRuntime
 	checkStartedAt := time.Now()
-	progress := loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, req.GetExpectedVchannels())
+	progress := loadstatus.GetForQuery(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, req.GetExpectedVchannels())
 	if progress.Ready() {
 		collectionReadyCheck.Observe(time.Since(checkStartedAt), stage.Success)
 		return stage.PathReady, nil
@@ -202,7 +202,8 @@ func (s *Server) prepareAutoLoadRequest(ctx context.Context, coll *milvuspb.Desc
 }
 
 func (s *Server) waitCollectionReady(ctx context.Context, req *querypb.EnsureCollectionReadyRequest) error {
-	return s.waitCollectionReadyAtSchemaVersion(ctx, req, 0)
+	r := s.qviewsRuntime
+	return loadstatus.WaitForQuery(ctx, r.loadConfigStore, r.shardViewRegistry, r.readyChanges, req.GetCollectionID(), req.GetExpectedVchannels())
 }
 
 func (s *Server) waitCollectionReadyAtSchemaVersion(ctx context.Context, req *querypb.EnsureCollectionReadyRequest, schemaVersion int32) error {

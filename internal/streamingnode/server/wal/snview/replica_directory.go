@@ -9,13 +9,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-// replicaDirectory belongs to one WAL owner. It advertises only locally serving
-// replicas and tracks preparing replicas to defer subscription initialization.
+// replicaDirectory belongs to one WAL owner. It advertises serving replicas and
+// separate failure hints, and defers initial empty snapshots while preparing.
 // All listener registration and publication is serialized by mu. No consumer
 // callback, network operation, or shard lock is taken under this lock.
 type replicaDirectory struct {
 	mu        sync.Mutex
 	replicas  map[string]map[int64]qviews.QueryViewVersion
+	failures  map[string]map[int64]qviews.QueryViewVersion
 	preparing map[string]map[int64]bool
 	listeners map[string]map[*replicaWatch]struct{}
 	done      chan struct{}
@@ -23,21 +24,26 @@ type replicaDirectory struct {
 }
 
 func newReplicaDirectory() *replicaDirectory {
-	return &replicaDirectory{replicas: make(map[string]map[int64]qviews.QueryViewVersion), preparing: make(map[string]map[int64]bool), listeners: make(map[string]map[*replicaWatch]struct{}), done: make(chan struct{})}
+	return &replicaDirectory{replicas: make(map[string]map[int64]qviews.QueryViewVersion), failures: make(map[string]map[int64]qviews.QueryViewVersion), preparing: make(map[string]map[int64]bool), listeners: make(map[string]map[*replicaWatch]struct{}), done: make(chan struct{})}
 }
 
 // Set publishes the maximum locally Up version and whether the shard has any
-// Preparing, Ready or UpRecovering views. Nil removes its serving eligibility.
-// The version is copied, never retained by pointer.
-func (d *replicaDirectory) Set(vchannel string, replicaID int64, version *qviews.QueryViewVersion, preparing bool) {
+// Preparing, Ready or UpRecovering views. Without an Up version, a failure hint
+// lets the planner return the cause. Versions are copied, never retained by pointer.
+func (d *replicaDirectory) Set(vchannel string, replicaID int64, version, failure *qviews.QueryViewVersion, preparing bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return
 	}
 	replicas := d.replicas[vchannel]
+	if version != nil {
+		failure = nil
+	}
 	old, exists := replicas[replicaID]
 	unchanged := (version == nil && !exists) || (version != nil && exists && old.EQ(*version))
+	oldFailure, hadFailure := d.failures[vchannel][replicaID]
+	unchanged = unchanged && ((failure == nil && !hadFailure) || (failure != nil && hadFailure && oldFailure.EQ(*failure)))
 	oldPreparing := len(d.preparing[vchannel]) > 0
 	if preparing {
 		if d.preparing[vchannel] == nil {
@@ -52,6 +58,17 @@ func (d *replicaDirectory) Set(vchannel string, replicaID int64, version *qviews
 	}
 	if unchanged && (len(replicas) > 0 || oldPreparing == (len(d.preparing[vchannel]) > 0)) {
 		return
+	}
+	if failure != nil {
+		if d.failures[vchannel] == nil {
+			d.failures[vchannel] = make(map[int64]qviews.QueryViewVersion)
+		}
+		d.failures[vchannel][replicaID] = *failure
+	} else {
+		delete(d.failures[vchannel], replicaID)
+		if len(d.failures[vchannel]) == 0 {
+			delete(d.failures, vchannel)
+		}
 	}
 	if version != nil {
 		if replicas == nil {
@@ -81,6 +98,7 @@ func (d *replicaDirectory) Close() {
 	if !d.closed {
 		d.closed = true
 		d.replicas = nil
+		d.failures = nil
 		d.preparing = nil
 		d.listeners = nil
 		close(d.done)
@@ -161,6 +179,11 @@ func (w *replicaWatch) Pop() *replicaDirectorySnapshot {
 			result.Replicas = append(result.Replicas, &viewpb.VChannelReplicas_Replica{ReplicaId: id, MaxUpViewVersion: version.IntoProto()})
 		}
 		slices.SortFunc(result.Replicas, func(a, b *viewpb.VChannelReplicas_Replica) int { return cmp.Compare(a.ReplicaId, b.ReplicaId) })
+		result.FailedReplicas = make([]*viewpb.VChannelReplicas_FailedReplica, 0, len(d.failures[vc]))
+		for id, version := range d.failures[vc] {
+			result.FailedReplicas = append(result.FailedReplicas, &viewpb.VChannelReplicas_FailedReplica{ReplicaId: id, MaxFailedViewVersion: version.IntoProto()})
+		}
+		slices.SortFunc(result.FailedReplicas, func(a, b *viewpb.VChannelReplicas_FailedReplica) int { return cmp.Compare(a.ReplicaId, b.ReplicaId) })
 		// One message per wake leaves room for incoming unsubscribe requests.
 		if len(w.pending) != 0 {
 			select {

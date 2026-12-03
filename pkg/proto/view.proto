@@ -138,6 +138,9 @@ message QueryViewMeta {
     uint64 transform_start_after_timetick = 7;
     int32 schema_version = 8; // Required logical collection schema revision.
     QueryViewControl control = 9;
+    // Original resource preparation failure for this exact view. Absent for
+    // lifecycle invalidation (shutdown/replacement) and reports from older nodes.
+    common.Status preparation_failure = 10;
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
@@ -508,11 +511,19 @@ message VChannelReplicas {
     // Complete replacement, including an empty set. Does not certify QN health
     // or the availability of a particular schema version.
     repeated Replica replicas = 2;
+    // Non-serving replicas with a retained preparation failure. Kept separate
+    // so older clients continue to discover serving replicas only. The planner
+    // resolves the cause for the requested schema; this is only a version hint.
+    repeated FailedReplica failed_replicas = 3;
 
     // VChannel plus replica_id identifies the shard. No full View is replicated.
     message Replica {
         int64 replica_id = 1;
         QueryViewVersion max_up_view_version = 2;
+    }
+    message FailedReplica {
+        int64 replica_id = 1;
+        QueryViewVersion max_failed_view_version = 2;
     }
 }
 

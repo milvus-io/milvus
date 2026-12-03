@@ -16,6 +16,14 @@ type SchemaUpView struct {
 	LoadInfoVersion uint64
 }
 
+// ViewPreparationFailure belongs to one immutable preparation generation.
+type ViewPreparationFailure struct {
+	Version         qviews.QueryViewVersion
+	LoadInfoVersion uint64
+	SchemaVersion   int32
+	Err             error
+}
+
 type ShardStats struct {
 	// MaybeUped records whether this manager has seen or recovered evidence of Up.
 	MaybeUped  bool
@@ -41,6 +49,9 @@ type ShardStats struct {
 	// UpLoadInfoVersion is the load-config snapshot version of the current Up view.
 	// Zero when no view is currently Up.
 	UpLoadInfoVersion uint64
+
+	// PreparationFailure is the newest explicit failure, independent of serving views.
+	PreparationFailure *ViewPreparationFailure
 
 	// Schema revisions of the serving and in-flight views.
 	UpSchemaVersion        int32

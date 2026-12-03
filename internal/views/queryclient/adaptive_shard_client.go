@@ -209,6 +209,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		}
 	}
 	tried := make(map[qviews.Replica]bool)
+	var preparationFailures map[qviews.Replica]error
 	deadNodes := make(map[int64]struct{})
 	var sessionChanged <-chan struct{}
 	var lastErr error
@@ -235,10 +236,11 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}
 			retryOverload = false
 		} else {
-			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, choose)
+			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, choose, preparationFailures)
 		}
 		if sessionsUpdated {
 			clear(tried)
+			clear(preparationFailures)
 			clear(deadNodes)
 			sessionChanged = nil
 			continue
@@ -325,6 +327,14 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					return result.plan, nil
 				}
 				lastErr = result.err
+				if result.plan == nil && errors.Is(ToMilvusError(result.err), merr.ErrSegcoreUnsupported) {
+					if preparationFailures == nil {
+						preparationFailures = make(map[qviews.Replica]error)
+					}
+					preparationFailures[result.candidate] = result.err
+					tried[result.candidate] = true
+					continue
+				}
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
 					overloadErr = result.err

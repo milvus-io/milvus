@@ -60,7 +60,7 @@ func remoteForTest(t *testing.T) (*EventStream, *snview.ReplicaDirectoryForTest)
 
 func TestReplicaWatchRemoteInitializationWait(t *testing.T) {
 	stream, d := remoteForTest(t)
-	d.Set("p_1v0", 1, nil, true)
+	d.Set("p_1v0", 1, nil, nil, true)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	sub, err := stream.Subscribe(ctx, "p_1v0", func(qviews.ReplicaSnapshot) {})
@@ -69,16 +69,38 @@ func TestReplicaWatchRemoteInitializationWait(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return other.Snapshot().Valid }, time.Second, time.Millisecond)
 	require.False(t, sub.Snapshot().Valid, "creation ACK does not initialize the replica list")
-	d.Set("p_1v0", 1, &qviews.QueryViewVersion{QueryVersion: 5}, false)
+	d.Set("p_1v0", 1, &qviews.QueryViewVersion{QueryVersion: 5}, nil, false)
 	require.Eventually(t, func() bool { return len(sub.Snapshot().Replicas) == 1 }, time.Second, time.Millisecond)
 	require.EqualValues(t, 5, sub.Snapshot().Replicas[0].MaxUpViewVersion.QueryVersion)
 
-	d.Set("p_3v0", 1, nil, true)
+	d.Set("p_3v0", 1, nil, nil, true)
 	failed, err := stream.Subscribe(ctx, "p_3v0", func(qviews.ReplicaSnapshot) {})
 	require.NoError(t, err)
-	d.Set("p_3v0", 1, nil, false)
+	d.Set("p_3v0", 1, nil, nil, false)
 	require.Eventually(t, func() bool { return failed.Snapshot().Valid }, time.Second, time.Millisecond)
 	require.Empty(t, failed.Snapshot().Replicas)
+}
+
+func TestReplicaWatchRemoteFailureAndRecovery(t *testing.T) {
+	stream, d := remoteForTest(t)
+	d.Set("p_1v0", 1, nil, nil, true)
+	sub, err := stream.Subscribe(t.Context(), "p_1v0", func(qviews.ReplicaSnapshot) {})
+	require.NoError(t, err)
+	failed := qviews.QueryViewVersion{QueryVersion: 7}
+	d.Set("p_1v0", 1, nil, &failed, false)
+	require.Eventually(t, func() bool {
+		s := sub.Snapshot()
+		return s.Valid && len(s.Replicas) == 1 && s.Replicas[0].MaxFailedViewVersion == failed
+	}, time.Second, time.Millisecond)
+	require.Equal(t, qviews.QueryViewVersion{}, sub.Snapshot().Replicas[0].MaxUpViewVersion)
+	up := qviews.QueryViewVersion{QueryVersion: 8}
+	d.Set("p_1v0", 1, &up, &failed, false)
+	require.Eventually(t, func() bool {
+		s := sub.Snapshot()
+		return len(s.Replicas) == 1 && s.Replicas[0].MaxUpViewVersion == up && s.Replicas[0].MaxFailedViewVersion == (qviews.QueryViewVersion{})
+	}, time.Second, time.Millisecond)
+	d.Set("p_1v0", 1, nil, nil, false)
+	require.Eventually(t, func() bool { return len(sub.Snapshot().Replicas) == 0 }, time.Second, time.Millisecond)
 }
 
 func TestReplicaWatchReceiveProgressDuringBlockedSend(t *testing.T) {
@@ -123,7 +145,7 @@ func TestReplicaWatchReceiveProgressDuringBlockedSend(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("receive waits for sender")
 	}
-	d.Set("p_1v0", 7, &qviews.QueryViewVersion{}, false)
+	d.Set("p_1v0", 7, &qviews.QueryViewVersion{}, nil, false)
 	require.Eventually(t, func() bool { return len(first.Snapshot().Replicas) == 1 }, time.Second, time.Millisecond)
 	d.Close()
 	select {
@@ -153,7 +175,7 @@ func TestReplicaWatchPhysicalSubscriptionLifetime(t *testing.T) {
 	second, err := stream.Subscribe(t.Context(), "p_1v0", func(qviews.ReplicaSnapshot) {})
 	require.NoError(t, err)
 	require.NotEqual(t, first.(*eventSubscription).ID(), second.(*eventSubscription).ID())
-	d.Set("p_1v0", 9, &qviews.QueryViewVersion{}, false)
+	d.Set("p_1v0", 9, &qviews.QueryViewVersion{}, nil, false)
 	require.Eventually(t, func() bool { return len(second.Snapshot().Replicas) == 1 }, time.Second, time.Millisecond)
 	require.False(t, first.Snapshot().Valid)
 	require.NoError(t, stream.Close())

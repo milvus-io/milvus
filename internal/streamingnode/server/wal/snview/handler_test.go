@@ -175,6 +175,56 @@ func newSNViewWithState(version int64, state viewpb.QueryViewState) qviews.Query
 	return qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
 }
 
+func TestCoordinatorPreparationFailureRetainedWithoutAcquiringResources(t *testing.T) {
+	for _, preparing := range []bool{false, true} {
+		t.Run(fmt.Sprint(preparing), func(t *testing.T) {
+			cat, resources, reports := newMockCatalog(), newMockResourceManager(), &reportCollector{}
+			h := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, resources, nil)
+			watch := h.replicas.Watch()
+			defer watch.Close()
+			watch.Subscribe(testVChannel)
+			watch.Pop()
+			view := newPreparingSNView(1)
+			if preparing {
+				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
+			}
+			failed := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUnrecoverable).IntoProto()
+			failed.Meta.PreparationFailure = merr.Status(merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable"))
+			h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(failed), OnReport: reports.onReport}})
+			require.Equal(t, qviews.QueryViewStateUnrecoverable, reports.last().State())
+			require.ErrorIs(t, merr.Error(reports.last().IntoProto().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			require.NotNil(t, h.shards[view.ShardID()].views[view.QueryViewKey().QueryViewVersion])
+			snapshot := watch.Pop()
+			require.NotNil(t, snapshot)
+			require.Empty(t, snapshot.GetReplicas())
+			require.Len(t, snapshot.GetFailedReplicas(), 1)
+			acquired, exists := resources.getAcquired(view.QueryViewKey())
+			require.Equal(t, preparing, exists)
+			if exists {
+				acquired.OnReady()
+			}
+			h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(failed), OnReport: reports.onReport}})
+			require.Equal(t, qviews.QueryViewStateUnrecoverable, reports.last().State())
+			require.Zero(t, cat.savedCount(), "a failed view must never be persisted as serving")
+			h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDropped), OnReport: reports.onReport}})
+			resources.invokeReleaseCallback(view.QueryViewKey())
+			require.Empty(t, h.shards, "failure metadata must be released with its view")
+			require.Empty(t, watch.Pop().GetFailedReplicas())
+		})
+	}
+}
+
+func TestPreparationFailureDoesNotHideServingView(t *testing.T) {
+	h, shard, serving, _, reports := leasedUpView(t, 0)
+	failed := newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUnrecoverable).IntoProto()
+	failed.Meta.PreparationFailure = merr.Status(merr.ErrSegcoreUnsupported)
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(failed), OnReport: reports.onReport}})
+	lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	defer lease.Release()
+	require.Equal(t, serving.View.QueryViewKey().QueryViewVersion, lease.Version)
+}
+
 type reportCollector struct {
 	mu      sync.Mutex
 	reports []qviews.QueryViewAtWorkNode

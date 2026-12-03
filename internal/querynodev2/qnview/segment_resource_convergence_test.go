@@ -119,13 +119,14 @@ func TestSegmentResourceMetadataFailureLeavesReadyViewsQueryable(t *testing.T) {
 		f.await(t, 1)
 		f.getMock.UnPatch()
 		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).Return(SegmentLoadInfoSnapshot{}, merr.WrapErrSegmentNotFound(1000)).Build()
-		failed := make(chan struct{}, 1)
+		failed := make(chan error, 1)
 		next := f.request(2, 1, 1)
 		next.View.Partitions[0].SegmentManifestVersions = []int64{2}
-		next.OnUnrecoverable = func() { failed <- struct{}{} }
+		next.OnUnrecoverable = func(err error) { failed <- err }
 		f.manager.Acquire(next)
 		select {
-		case <-failed:
+		case err := <-failed:
+			require.ErrorIs(t, err, merr.ErrSegmentNotFound)
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing metadata failure")
 		}
@@ -144,7 +145,7 @@ func TestSegmentResourceCatchupFailureDoesNotReportReady(t *testing.T) {
 		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(nil, merr.WrapErrServiceNotReadyMsg("buffer unavailable")).Build()
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(error) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:
@@ -240,7 +241,7 @@ func TestSegmentResourceInvalidatesAfterLiveTransformFailure(t *testing.T) {
 		}).Build()
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(error) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		f.await(t, 1)
 		callback := <-observer
@@ -333,7 +334,7 @@ func TestSegmentResourceFailureLeavesOtherInstancesQueryable(t *testing.T) {
 		}).Build()
 		failed := make(chan struct{}, 1)
 		first := f.request(1, 1, 1)
-		first.OnUnrecoverable = func() { failed <- struct{}{} }
+		first.OnUnrecoverable = func(error) { failed <- struct{}{} }
 		f.manager.Acquire(first)
 		f.await(t, 1)
 		healthy := f.request(2, 1, 1)

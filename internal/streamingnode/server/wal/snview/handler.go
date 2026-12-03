@@ -2,6 +2,7 @@ package snview
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -294,6 +296,7 @@ func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID
 		// Check every replica before waiting: a recovering replica must not
 		// hide an already servable one. Never nest shard locks under h.mu.
 		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
+		var failure error
 		for _, candidate := range candidates {
 			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema)
 			if lease != nil {
@@ -301,11 +304,16 @@ func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID
 			}
 			if changed != nil {
 				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+			} else if errors.Is(err, merr.ErrSegcoreUnsupported) {
+				failure = err
 			} else if !viewerror.AsViewError(err).IsViewNotFound() {
 				return nil, err
 			}
 		}
 		if len(waits) == 1 {
+			if failure != nil {
+				return nil, failure
+			}
 			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
 		}
 		// Wake on any replica's progress, without polling or waiter goroutines.

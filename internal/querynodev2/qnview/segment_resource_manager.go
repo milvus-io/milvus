@@ -145,7 +145,7 @@ func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 		m.mu.Unlock()
 		cancel()
 		if closed && req.OnUnrecoverable != nil {
-			go req.OnUnrecoverable()
+			go req.OnUnrecoverable(nil)
 		}
 		return
 	}
@@ -266,7 +266,7 @@ func (m *SegmentResourceManager) failView(v *viewResources, err error) {
 	if notify {
 		mlog.Warn(v.ctx, "query view resource preparation failed", mlog.FieldCollectionID(v.req.Meta.GetCollectionId()), mlog.Err(err))
 		if v.req.OnUnrecoverable != nil {
-			v.req.OnUnrecoverable()
+			v.req.OnUnrecoverable(err)
 		}
 	}
 }
@@ -428,9 +428,10 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		result, err := r.prepare(ctx, b, collection, snapshot)
 		cancel()
 		if err != nil {
-			mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation will retry", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
-			if merr.GetErrorType(err) == merr.InputError {
+			if merr.GetErrorType(err) == merr.InputError || errors.Is(err, merr.ErrSegcoreUnsupported) {
 				m.failView(b.view, err)
+			} else {
+				mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation will retry", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
 			}
 		}
 		m.mu.Lock()

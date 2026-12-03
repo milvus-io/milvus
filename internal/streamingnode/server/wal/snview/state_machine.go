@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // snQueryViewStateMachine manages the lifecycle state machine of a single
@@ -108,6 +109,7 @@ func (sm *snQueryViewStateMachine) UpdateView(view *viewpb.QueryViewOfShard) {
 	}
 	if view.GetMeta() != nil {
 		priority := sm.meta.GetControl().GetPreparationPriority()
+		failure := sm.meta.GetPreparationFailure()
 		sm.meta = proto.Clone(view.GetMeta()).(*viewpb.QueryViewMeta)
 		// Priority belongs to the identity captured at first admission/recovery.
 		// A duplicate command (including an older sender omitting Control) may
@@ -117,6 +119,9 @@ func (sm *snQueryViewStateMachine) UpdateView(view *viewpb.QueryViewOfShard) {
 				sm.meta.Control = &viewpb.QueryViewControl{}
 			}
 			sm.meta.Control.PreparationPriority = priority
+		}
+		if failure != nil {
+			sm.meta.PreparationFailure = failure
 		}
 	}
 	if view.GetStreamingNode() != nil {
@@ -140,6 +145,19 @@ func (sm *snQueryViewStateMachine) OnCoordStateDelivered(pushedState qviews.Quer
 		sm.handleCoordDown()
 	case qviews.QueryViewStateDropped:
 		sm.handleCoordDropped()
+	case qviews.QueryViewStateUnrecoverable:
+		if sm.state == qviews.QueryViewStateDropping || sm.state == qviews.QueryViewStateDropped {
+			return
+		}
+		if failure := sm.meta.GetPreparationFailure(); failure != nil && !merr.Ok(failure) {
+			wasServing := sm.state == qviews.QueryViewStateUp || sm.IsRecovering()
+			sm.state = qviews.QueryViewStateUnrecoverable
+			sm.pendingReport = sm.buildReport()
+			if wasServing {
+				// A later owner must not recover this failed view as Up.
+				sm.pendingPersist = sm.pendingReport
+			}
+		}
 	}
 }
 

@@ -71,6 +71,7 @@ type qviewsRuntime struct {
 	balancer          qviewsBalancer
 	balanceCache      *cache.Cache
 	nodePublisher     *nodeview.QueryNodePublisher
+	stopNodeLiveness  func()
 
 	queryNodeManager     qnmanager.ManagerClient
 	streamingCoordClient streamingcoordclient.Client
@@ -185,6 +186,14 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		return nil, err
 	}
 
+	stopNodeLiveness, err := watchQueryViewNodes(ctx, deps.queryNodeClient, shardViewRegistry)
+	if err != nil {
+		shardViewRegistry.Close()
+		nodePublisher.Close()
+		_ = reliableSyncer.Close()
+		feedback.Close()
+		return nil, err
+	}
 	loadConfigStore.EnableGC()
 	balanceCache := cache.NewFromSources(balancer.DefaultBalanceConfig(), loadConfigStore, deps.dataViewProvider, shardViewRegistry, nodePublisher)
 	var schemaVersion balancer.SchemaVersionProvider
@@ -213,6 +222,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		balancer:             balancerController,
 		balanceCache:         balanceCache,
 		nodePublisher:        nodePublisher,
+		stopNodeLiveness:     stopNodeLiveness,
 		queryNodeManager:     deps.queryNodeManager,
 		streamingCoordClient: deps.streamingCoordClient,
 		streamingNodeHandler: deps.streamingNodeHandler,
@@ -250,6 +260,9 @@ func (r *qviewsRuntime) start(ctx context.Context) {
 
 func (r *qviewsRuntime) stop() {
 	r.stopOnce.Do(func() {
+		if r.stopNodeLiveness != nil {
+			r.stopNodeLiveness()
+		}
 		if r.gcCancel != nil {
 			r.gcCancel()
 			<-r.gcDone

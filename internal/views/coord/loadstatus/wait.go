@@ -16,15 +16,20 @@ func Wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordvi
 	if schemaVersion != 0 {
 		schema = &schemaVersion
 	}
-	return wait(ctx, store, registry, changes, collectionID, vchannels, schema, dataVersion)
+	return wait(ctx, store, registry, changes, collectionID, vchannels, schema, dataVersion, false)
 }
 
 // WaitAtSchema waits for an exact read schema, including version zero.
 func WaitAtSchema(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion int32) error {
-	return wait(ctx, store, registry, changes, collectionID, vchannels, &schemaVersion, qviews.DataVersion{})
+	return wait(ctx, store, registry, changes, collectionID, vchannels, &schemaVersion, qviews.DataVersion{}, false)
 }
 
-func wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion) error {
+// WaitForQuery permits planning without requiring every replica to load.
+func WaitForQuery(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string) error {
+	return wait(ctx, store, registry, changes, collectionID, vchannels, nil, qviews.DataVersion{}, true)
+}
+
+func wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion, forQuery bool) error {
 	// Subscribe before checking so state changes cannot be lost before blocking.
 	subscription := changes.Subscribe(collectionID)
 	defer subscription.Close()
@@ -41,10 +46,14 @@ func wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordvi
 		if released {
 			return merr.WrapErrCollectionNotLoaded(collectionID)
 		}
-		// The same configuration-version-checked result drives public loading
-		// progress and AutoLoad readiness. Observe release again after the read
-		// so a coalesced release/reload cannot satisfy an older subscriber.
-		progress := getAtVersions(store, registry, collectionID, vchannels, schemaVersion, dataVersion, "")
+		// Observe release again after the version-checked read so a coalesced
+		// release/reload cannot satisfy an older subscriber.
+		var progress Progress
+		if forQuery {
+			progress = GetForQuery(store, registry, collectionID, vchannels)
+		} else {
+			progress = getAtVersions(store, registry, collectionID, vchannels, schemaVersion, dataVersion, "")
+		}
 		if progress.Config == nil {
 			return merr.WrapErrCollectionNotLoaded(collectionID)
 		}

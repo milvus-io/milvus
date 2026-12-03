@@ -110,6 +110,9 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		if err != nil {
 			return &querypb.ShowCollectionsResponse{Status: merr.Status(err)}, nil
 		}
+		if !isGetAll && progress.Err != nil {
+			return &querypb.ShowCollectionsResponse{Status: merr.Status(progress.Err)}, nil
+		}
 		cfg := progress.Config
 		if cfg == nil {
 			if isGetAll {
@@ -180,6 +183,9 @@ func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartit
 	progress, err := s.qviewsLoadProgress(ctx, req.GetCollectionID())
 	if err != nil {
 		return &querypb.ShowPartitionsResponse{Status: merr.Status(err)}, nil
+	}
+	if len(req.GetPartitionIDs()) != 0 && progress.Err != nil {
+		return &querypb.ShowPartitionsResponse{Status: merr.Status(progress.Err)}, nil
 	}
 	cfg := progress.Config
 	if cfg == nil {
@@ -263,7 +269,8 @@ func (s *Server) qviewsLoadProgressInResourceGroup(ctx context.Context, collecti
 	if err != nil {
 		return loadstatus.Progress{}, err
 	}
-	return loadstatus.GetInResourceGroup(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.GetVirtualChannelNames(), rg), nil
+	progress := loadstatus.GetInResourceGroup(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.GetVirtualChannelNames(), rg)
+	return progress, nil
 }
 
 func qviewsLoadFieldIDs(cfg *loadmgr.LoadConfig) []int64 {

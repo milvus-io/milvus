@@ -119,7 +119,7 @@ func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 	require.False(t, found)
 	runtime.stop()
 	runtime.stop()
-	require.Equal(t, 4, detached)
+	require.Equal(t, 5, detached)
 }
 
 func TestQViewsRuntimeLoadManagerTriggersBalancer(t *testing.T) {

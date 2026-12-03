@@ -40,12 +40,16 @@ type pendingSnapshots struct {
 }
 
 func (p *pendingSnapshots) update(id int64, vc string, snapshot qviews.ReplicaSnapshot) {
-	replicas := make([]*viewpb.VChannelReplicas_Replica, len(snapshot.Replicas))
-	for i, r := range snapshot.Replicas {
-		replicas[i] = &viewpb.VChannelReplicas_Replica{ReplicaId: r.ReplicaID, MaxUpViewVersion: r.MaxUpViewVersion.IntoProto()}
+	result := &viewpb.VChannelReplicas{Vchannel: vc, Replicas: make([]*viewpb.VChannelReplicas_Replica, 0, len(snapshot.Replicas))}
+	for _, r := range snapshot.Replicas {
+		if r.MaxFailedViewVersion != (qviews.QueryViewVersion{}) {
+			result.FailedReplicas = append(result.FailedReplicas, &viewpb.VChannelReplicas_FailedReplica{ReplicaId: r.ReplicaID, MaxFailedViewVersion: r.MaxFailedViewVersion.IntoProto()})
+		} else {
+			result.Replicas = append(result.Replicas, &viewpb.VChannelReplicas_Replica{ReplicaId: r.ReplicaID, MaxUpViewVersion: r.MaxUpViewVersion.IntoProto()})
+		}
 	}
 	p.mu.Lock()
-	p.snapshots[id] = &streamingpb.ReplicaWatchSnapshot{SubscriptionId: id, Snapshot: &viewpb.VChannelReplicas{Vchannel: vc, Replicas: replicas}}
+	p.snapshots[id] = &streamingpb.ReplicaWatchSnapshot{SubscriptionId: id, Snapshot: result}
 	p.mu.Unlock()
 	select {
 	case p.wake <- struct{}{}:

@@ -6,10 +6,81 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestLostQueryNodeRetiresRecoveredUpView(t *testing.T) {
+	view := buildTestView(1)
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	sm := RecoverCoordQueryViewStateMachineWithRef(view, nil)
+	sm.OnQueryNodeLost(qviews.NewQueryNode(999))
+	require.Equal(t, qviews.QueryViewStateUp, sm.State(), "unrelated nodes must not retire the view")
+	sm.OnQueryNodeLost(qviews.NewQueryNode(1))
+	require.Equal(t, qviews.QueryViewStateDown, sm.State())
+	flush := sm.ConsumeFlush()
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, flush.Persist.Meta.State)
+	require.Len(t, flush.Sync, 1)
+	require.IsType(t, qviews.StreamingNode{}, flush.Sync[0].WorkNode())
+	require.Equal(t, qviews.QueryViewStateDown, flush.Sync[0].State())
+	require.True(t, flush.Sync[0].IntoProto().GetMeta().GetControl().GetPreemptServingLease())
+	require.Nil(t, flush.Persist.Meta.PreparationFailure, "node loss must not invent a backend failure")
+}
+
+func TestPreparationFailurePersistsWithExactView(t *testing.T) {
+	for _, state := range []qviews.QueryViewState{
+		qviews.QueryViewStatePreparing, qviews.QueryViewStateReady,
+		qviews.QueryViewStateUp, qviews.QueryViewStateDown,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			view := buildTestView(1)
+			sm := NewCoordQueryViewStateMachineWithRef(view, nil)
+			sm.state = state
+			sm.ConsumeFlush()
+			report := qnReport(view, 1, qviews.QueryViewStateUnrecoverable).IntoProto()
+			report.Meta.PreparationFailure = merr.Status(merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable"))
+			wire, err := proto.Marshal(report)
+			require.NoError(t, err)
+			decoded := &viewpb.QueryViewOfShard{}
+			require.NoError(t, proto.Unmarshal(wire, decoded))
+			sm.OnNodeStateReported(qviews.NewQueryViewAtWorkNodeFromProto(decoded))
+			flush := sm.ConsumeFlush()
+			require.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
+			require.Len(t, flush.Sync, 1)
+			require.IsType(t, qviews.StreamingNode{}, flush.Sync[0].WorkNode())
+			require.ErrorIs(t, merr.Error(flush.Sync[0].IntoProto().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			require.ErrorIs(t, merr.Error(flush.Persist.GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			require.Nil(t, view.GetMeta().GetPreparationFailure())
+			decoded.Meta.PreparationFailure.Reason = "changed after report"
+			require.Contains(t, sm.View().GetMeta().GetPreparationFailure().GetReason(), "backend unavailable")
+			recovered := RecoverCoordQueryViewStateMachineWithRef(proto.Clone(flush.Persist).(*viewpb.QueryViewOfShard), nil)
+			require.Len(t, recovered.ConsumeFlush().Sync, 1, "recovery must replay the failure to the WAL owner")
+			require.ErrorIs(t, merr.Error(recovered.View().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			recovered.OnNodeStateReported(qnReport(view, 1, qviews.QueryViewStateReady))
+			require.ErrorIs(t, merr.Error(recovered.View().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			decoded.Meta.PreparationFailure = merr.Status(merr.ErrServiceNotReady)
+			recovered.OnNodeStateReported(qviews.NewQueryViewAtWorkNodeFromProto(decoded))
+			require.ErrorIs(t, merr.Error(recovered.View().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
+			replacement := qviews.NewQueryViewAtCoordBuilderFromView(recovered.View()).SetQueryVersion(2).Build()
+			require.Nil(t, replacement.GetMeta().GetPreparationFailure(), "replacement must not inherit the failed placement")
+		})
+	}
+}
+
+func TestPreparationFailurePublishesOnlyUnsupported(t *testing.T) {
+	for _, failure := range []*commonpb.Status{nil, merr.Success(), merr.Status(merr.ErrServiceNotReady)} {
+		view := buildTestView(1)
+		sm := NewCoordQueryViewStateMachineWithRef(view, nil)
+		report := qnReport(view, 1, qviews.QueryViewStateUnrecoverable).IntoProto()
+		report.Meta.PreparationFailure = failure
+		sm.OnNodeStateReported(qviews.NewQueryViewAtWorkNodeFromProto(report))
+		require.Nil(t, sm.ConsumeFlush().Persist.GetMeta().GetPreparationFailure())
+	}
+}
 
 func TestNodeReportProgressUsesPerNodeReadiness(t *testing.T) {
 	view := buildTestView(2)

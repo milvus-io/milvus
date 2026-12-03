@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ---------------------------------------------------------------------------
@@ -1092,6 +1093,52 @@ func TestRecovery_PreparingView(t *testing.T) {
 	require.Len(t, mgr.views, 1)
 	assert.Equal(t, qviews.QueryViewStatePreparing, mgr.views[ver1].State())
 	mgr.mu.Unlock()
+}
+
+func TestExplicitFailureSurvivesReplacementPreparation(t *testing.T) {
+	for _, outcome := range []string{"up", "release", "load_config", "schema", "failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			catalog, syncer := newMockCatalog(), newMockSyncer()
+			failed := buildTestViewWithVersion(1, 1, 1, 1)
+			failed.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+			failed.Meta.LoadInfoVersion = 7
+			failed.Meta.PreparationFailure = merr.Status(merr.ErrSegcoreUnsupported)
+			mgr := newTestManager(t, catalog, syncer, failed)
+			require.NoError(t, mgr.AddPreparing(context.Background(), testBuilder(2, 1, 1).SetLoadInfoVersion(7)))
+			mgr.mu.Lock()
+			state := mgr.views[testVersion(1, 1, 1)].State()
+			mgr.mu.Unlock()
+			require.Equal(t, qviews.QueryViewStateUnrecoverable, state)
+			switch outcome {
+			case "release":
+				require.NoError(t, mgr.RequestRelease(context.Background()))
+			case "load_config":
+				require.NoError(t, mgr.AddPreparing(context.Background(), testBuilder(3, 1, 1).SetLoadInfoVersion(8)))
+			case "schema":
+				mgr.PublishSchema(failed.Meta.SchemaVersion + 1)
+			case "failure":
+				version := testVersion(2, 1, 1)
+				callback := syncer.findOnSyncResponse(testQN1, version)
+				require.NotNil(t, callback)
+				meta := proto.Clone(failed.Meta).(*viewpb.QueryViewMeta)
+				meta.Version = version.IntoProto()
+				callback(qviews.NewQueryViewAtQueryNode(meta, &viewpb.QueryViewOfQueryNode{NodeId: testQN1.ID}))
+				mgr.waitFlush()
+				mgr.mu.Lock()
+				replacementState := mgr.views[version].State()
+				mgr.mu.Unlock()
+				require.Equal(t, qviews.QueryViewStateUnrecoverable, replacementState)
+			case "up":
+				version := testVersion(2, 1, 1)
+				simulateNodeResponse(t, syncer, testQN1, version, qviews.QueryViewStateReady)
+				simulateNodeResponse(t, syncer, testSN, version, qviews.QueryViewStateReady)
+				simulateNodeResponse(t, syncer, testSN, version, qviews.QueryViewStateUp)
+			}
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			require.Equal(t, qviews.QueryViewStateDropping, mgr.views[testVersion(1, 1, 1)].State())
+		})
+	}
 }
 
 func TestRecovery_UnrecoverableView(t *testing.T) {

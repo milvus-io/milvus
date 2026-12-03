@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // QNQueryViewStateMachine manages the lifecycle state machine of a single
@@ -160,11 +161,15 @@ func buildAssignedSegmentSet(qnView *viewpb.QueryViewOfQueryNode) (map[int64]map
 // OnUnrecoverable reports a fatal error (e.g., OOM during segment loading).
 // Transitions from Preparing to Unrecoverable.
 // Only valid in Preparing state; ignored in other states.
-func (sm *QNQueryViewStateMachine) OnUnrecoverable() {
+func (sm *QNQueryViewStateMachine) OnUnrecoverable(err error) {
 	if sm.state != qviews.QueryViewStatePreparing {
 		return
 	}
 	sm.state = qviews.QueryViewStateUnrecoverable
+	if err != nil {
+		sm.meta = proto.Clone(sm.meta).(*viewpb.QueryViewMeta)
+		sm.meta.PreparationFailure = merr.Status(err)
+	}
 	sm.pendingReport = sm.buildReport()
 }
 

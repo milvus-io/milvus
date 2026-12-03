@@ -481,6 +481,13 @@ func (r *ShardViewRegistry) addNodeShardsLocked(shardID qviews.ShardID, stats *S
 	if stats == nil {
 		return
 	}
+	// Empty-partition assignments still participate in view lifecycle.
+	for _, nodeID := range stats.ResidentNodes {
+		if r.nodeShards[nodeID] == nil {
+			r.nodeShards[nodeID] = make(map[qviews.ShardID]struct{})
+		}
+		r.nodeShards[nodeID][shardID] = struct{}{}
+	}
 	for _, segment := range stats.Segments {
 		if segment == nil {
 			continue
@@ -499,6 +506,12 @@ func (r *ShardViewRegistry) addNodeShardsLocked(shardID qviews.ShardID, stats *S
 func (r *ShardViewRegistry) removeNodeShardsLocked(shardID qviews.ShardID, stats *ShardStats) {
 	if stats == nil {
 		return
+	}
+	for _, nodeID := range stats.ResidentNodes {
+		delete(r.nodeShards[nodeID], shardID)
+		if len(r.nodeShards[nodeID]) == 0 {
+			delete(r.nodeShards, nodeID)
+		}
 	}
 	for _, segment := range stats.Segments {
 		if segment == nil {
