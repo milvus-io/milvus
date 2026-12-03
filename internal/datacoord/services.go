@@ -3235,6 +3235,23 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 		return err
 	}
 	defer broadcaster.Close()
+	// A DropCollection issued on this cluster holds the collection-name lock
+	// until its ack callback marks the collection Dropping, so a drop that
+	// finished before this lock was taken is visible here. HasCollection is
+	// the check the import checker uses to fail jobs of dropped collections.
+	// Once the collection is gone, only a job already Committing or Completed
+	// goes on: an earlier commit of it is already durable. Any other job is
+	// rejected, and the import checker fails it.
+	has, err := s.broker.HasCollection(ctx, job.GetCollectionID())
+	if err != nil {
+		return merr.Wrap(err, "failed to check collection before import commit")
+	}
+	if !has {
+		current := s.importMeta.GetJob(ctx, job.GetJobID())
+		if current == nil || !bulkimport.UnfailableJobStates.Contain(current.GetState()) {
+			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
+		}
+	}
 
 	msg := message.NewCommitImportMessageBuilderV2().
 		WithHeader(&message.CommitImportMessageHeader{
