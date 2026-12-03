@@ -345,23 +345,18 @@ SegcoreEnableKnowhereScoreConsistency() {
 }
 
 namespace {
-std::atomic<CSegmentFilterDecisionFn> g_iterative_decision_hook{nullptr};
+std::atomic<CIterativeFilterDecisionFn> g_iterative_decision_hook{nullptr};
 }  // namespace
 
 extern "C" void
-SegcoreRegisterIterativeDecisionHook(CSegmentFilterDecisionFn fn) {
+SegcoreRegisterIterativeDecisionHook(CIterativeFilterDecisionFn fn) {
     g_iterative_decision_hook.store(fn, std::memory_order_release);
 }
 
-extern "C" bool
-SegcoreEvaluateIterativeDecision(CSegmentFilterSampleInput input,
-                                 CSegmentFilterDecision* out) {
+extern "C" double
+SegcoreEvaluateIterativeMultiplier(double filter_ratio) {
     auto fn = g_iterative_decision_hook.load(std::memory_order_acquire);
-    if (fn == nullptr || out == nullptr) {
-        return false;
-    }
-    *out = fn(input);
-    return true;
+    return fn != nullptr ? fn(filter_ratio) : 0.0;
 }
 
 extern "C" void

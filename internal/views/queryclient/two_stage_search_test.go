@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -19,7 +18,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -521,16 +519,15 @@ func (*testFilterPolicyHook) DeleteTuningConfig(string) error          { return 
 func (*testFilterPolicyHook) CalculateEffectiveSegmentNum([]int64, int64) int {
 	return 1
 }
-func (*testFilterPolicyHook) InitFilterPolicy(string) error { return nil }
 func (h *testFilterPolicyHook) ShouldUseAutoIterative(in extension.FilterStrategyInput) (bool, int32) {
 	h.gotInput = in
 	return h.decision, 20
 }
-func (*testFilterPolicyHook) DecideSegmentIterative(extension.SegmentFilterSampleInput) extension.SegmentFilterDecision {
-	return extension.SegmentFilterDecision{}
+func (*testFilterPolicyHook) DecideSegmentIterative(float64) (bool, float64) {
+	return false, 0
 }
 
-func TestTwoStageSearchResolvesScalarAndVectorIndexFromLoadInfo(t *testing.T) {
+func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	enableTwoStageSearch(t)
 	cfg := &paramtable.Get().AutoIndexConfig
 	oldEnable := paramtable.Get().GetWithDefault(cfg.Enable.Key, "")
@@ -543,8 +540,9 @@ func TestTwoStageSearchResolvesScalarAndVectorIndexFromLoadInfo(t *testing.T) {
 				VectorType: planpb.VectorType_FloatVector,
 				FieldId:    101,
 				QueryInfo: &planpb.QueryInfo{
-					Topk:         100,
-					SearchParams: `{"level":1}`,
+					Topk:           100,
+					GroupByFieldId: -1,
+					SearchParams:   `{"level":1}`,
 				},
 				Predicates: &planpb.Expr{
 					Expr: &planpb.Expr_UnaryRangeExpr{
@@ -564,47 +562,26 @@ func TestTwoStageSearchResolvesScalarAndVectorIndexFromLoadInfo(t *testing.T) {
 	require.NoError(t, err)
 
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
-	planResponse := &viewpb.GetQueryPlanResponse{
-		Plan: &viewpb.QueryPlan{
-			ShardId: id.IntoProto(),
-			Request: &viewpb.QueryPlan_LegacySearchRequest{
-				LegacySearchRequest: &internalpb.SearchRequest{
-					CollectionID:       77,
-					FieldId:            101,
-					Topk:               100,
-					SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
-					SerializedExprPlan: serializedPlan,
-				},
-			},
+	planResponse := twoStageResponse(id)
+	planResponse.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID:       77,
+			FieldId:            101,
+			Topk:               100,
+			SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+			SerializedExprPlan: serializedPlan,
 		},
 	}
 
-	hook := &testFilterPolicyHook{decision: false}
+	hook := &testFilterPolicyHook{decision: true}
+	// nil service proves Stage 1 SearchOnView RPC is completely skipped when auto-iterative hits
 	client := newShardViewQueryClient(1, nil, nil)
 	client.queryHook = hook
-	client.loadChecks = patchLoadCheck(t, func(_ context.Context, req *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
-		require.EqualValues(t, 77, req.GetCollectionID())
-		return &querypb.GetQueryViewLoadInfoResponse{
-			Status:       merr.Success(),
-			CollectionID: 77,
-			IndexInfoList: []*indexpb.IndexInfo{
-				{
-					FieldID:     101,
-					IndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "HNSW"}},
-				},
-				{
-					FieldID:     103,
-					IndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "STL_SORT"}},
-				},
-			},
-		}, nil
-	})
 
 	var stage twoStageSearch
 	require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse, id, 1, &stage))
+	require.False(t, stage.completed)
 	require.Equal(t, "HNSW", hook.gotInput.IndexType)
 	require.NotNil(t, hook.gotInput.Anns)
-	require.NotNil(t, hook.gotInput.ScalarIndexTypeFunc)
-	require.Equal(t, "STL_SORT", hook.gotInput.ScalarIndexTypeFunc(103))
 	require.True(t, hook.runCalled)
 }

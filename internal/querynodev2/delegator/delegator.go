@@ -554,29 +554,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	indexType := sd.collection.GetIndexType(req.GetReq().GetFieldId())
-	scalarIndexTypeFunc := func(fieldID int64) string {
-		if idxType := sd.collection.GetIndexType(fieldID); idxType != "" {
-			return idxType
-		}
-		for _, item := range sealed {
-			for _, segEntry := range item.Segments {
-				seg := sd.segmentManager.GetSealed(segEntry.SegmentID)
-				if seg == nil {
-					continue
-				}
-				for _, idx := range seg.Indexes() {
-					if idx != nil && idx.IndexInfo != nil && idx.IndexInfo.GetFieldID() == fieldID {
-						if t := common.GetIndexType(idx.IndexInfo.GetIndexParams()); t != "" {
-							return t
-						}
-						return "SCALAR_INDEX"
-					}
-				}
-			}
-		}
-		return ""
-	}
-	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(ctx, req, sd.queryHook, indexType, scalarIndexTypeFunc)
+	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(ctx, req, sd.queryHook, indexType)
 	if err != nil {
 		mlog.Warn(ctx, "failed to resolve search filter strategy", mlog.Err(err))
 		return nil, err

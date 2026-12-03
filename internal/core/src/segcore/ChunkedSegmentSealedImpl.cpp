@@ -7416,10 +7416,13 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabled(milvus::OpContext* op_ctx,
 }
 
 bool
-ChunkedSegmentSealedImpl::SupportsDeferredFilter(
+ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     milvus::OpContext* op_ctx,
     FieldId field_id,
-    knowhere::DeferredFilterStrategy strategy) const {
+    knowhere::FilterStrategy strategy) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
     std::shared_lock vector_state_lck(mutex_);
     auto snapshot = CapturePublishedState();
     if (!snapshot->system_field_ready ||
@@ -7433,7 +7436,7 @@ ChunkedSegmentSealedImpl::SupportsDeferredFilter(
     }
     const auto* reader =
         dynamic_cast<const index::IVectorReader*>(index_reader.get());
-    return reader != nullptr && reader->SupportsDeferredFilter(strategy);
+    return reader != nullptr && reader->SupportsFilterStrategy(strategy);
 }
 
 DataType

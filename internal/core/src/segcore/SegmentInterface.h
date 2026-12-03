@@ -381,10 +381,10 @@ class SegmentInterface {
     }
 
     virtual bool
-    SupportsDeferredFilter(milvus::OpContext* op_ctx,
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
                            FieldId field_id,
-                           knowhere::DeferredFilterStrategy strategy) const {
-        return false;
+                           knowhere::FilterStrategy strategy) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     virtual void

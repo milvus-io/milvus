@@ -70,8 +70,8 @@ class IVectorReader {
     RefineEnabled() const = 0;
 
     virtual bool
-    SupportsDeferredFilter(knowhere::DeferredFilterStrategy /*strategy*/) const {
-        return false;
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     // Whether the original vectors can be recovered from the index at all.

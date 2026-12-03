@@ -21,27 +21,26 @@ const (
 )
 
 // ResolveSearchFilterStrategy evaluates iterative filter eligibility before
-// Two-Stage Search runs (Jump 1). When iterative deferred filtering is selected,
+// Two-Stage Search runs. When iterative deferred filtering is selected,
 // skipTwoStage is true so Stage 1 full-segment pre-filtering is bypassed.
 func ResolveSearchFilterStrategy(
 	_ context.Context,
 	req *querypb.SearchRequest,
 	queryHook QueryHook,
 	indexType string,
-	scalarIndexTypeFunc func(fieldID int64) string,
 ) (bool, error) {
 	if req == nil || req.GetReq() == nil || len(req.GetReq().GetSerializedExprPlan()) == 0 {
 		return false, nil
 	}
 	var plan planpb.PlanNode
-	if err := proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan); err != nil {
+	if proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan) != nil {
 		return false, nil
 	}
 	anns := plan.GetVectorAnns()
-	if anns == nil || anns.GetQueryInfo() == nil {
+	queryInfo := anns.GetQueryInfo()
+	if queryInfo == nil {
 		return false, nil
 	}
-	queryInfo := anns.GetQueryInfo()
 	params, hadInternal, err := decodeSanitizedSearchParams(queryInfo.GetSearchParams())
 	if err != nil {
 		return false, err
@@ -67,13 +66,11 @@ func ResolveSearchFilterStrategy(
 			}
 			_, isRange := params[searchRadiusKey]
 			autoIterative, sampleRows = policyHook.ShouldUseAutoIterative(extension.FilterStrategyInput{
-				CollectionID:        req.GetReq().GetCollectionID(),
 				IndexType:           effectiveIndexType,
 				ExplicitHint:        explicitHint,
 				IsRangeSearch:       isRange,
 				GlobalRefineEnabled: paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool(),
 				Anns:                anns,
-				ScalarIndexTypeFunc: scalarIndexTypeFunc,
 			})
 		}
 	}
@@ -88,29 +85,6 @@ func ResolveSearchFilterStrategy(
 		return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 	}
 	return false, nil
-}
-
-func hasIterativeFilterSelection(req *querypb.SearchRequest) bool {
-	if req == nil || req.GetReq() == nil || len(req.GetReq().GetSerializedExprPlan()) == 0 {
-		return false
-	}
-	var plan planpb.PlanNode
-	if proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan) != nil {
-		return false
-	}
-	queryInfo := plan.GetVectorAnns().GetQueryInfo()
-	if queryInfo == nil {
-		return false
-	}
-	params, _, err := decodeSanitizedSearchParams(queryInfo.GetSearchParams())
-	if err != nil {
-		return false
-	}
-	if extractExplicitHint(queryInfo, params) == innerIterativeHint {
-		return true
-	}
-	auto, _ := parseAutoIterativeFlags(queryInfo.GetSearchParams())
-	return auto
 }
 
 func decodeSanitizedSearchParams(raw string) (map[string]json.RawMessage, bool, error) {

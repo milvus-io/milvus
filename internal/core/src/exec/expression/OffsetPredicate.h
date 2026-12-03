@@ -20,8 +20,7 @@ class OffsetPredicate {
         return view_;
     }
     std::optional<double>
-    SampleFilterRatio(int32_t requested_rows,
-                      int32_t* out_sampled_rows = nullptr) const;
+    SampleFilterRatio(int32_t requested_rows) const;
     void
     RethrowIfFailed() const;
 

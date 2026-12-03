@@ -185,34 +185,13 @@ UpdateTieredStorageConfig(const int64_t loading_timeout_ms,
                           const CacheWarmupPolicy scalarIndexCacheWarmupPolicy,
                           const CacheWarmupPolicy vectorIndexCacheWarmupPolicy);
 
-typedef struct CSegmentFilterSampleInput {
-    int64_t segment_rows;
-    int64_t topk;
-    int64_t base_ef;
-    int64_t base_search_list;
-    double filter_ratio;
-    int32_t level;
-    int32_t sampled_rows;
-    bool for_tuning;
-    bool has_ef;
-    bool has_search_list;
-} CSegmentFilterSampleInput;
-
-typedef struct CSegmentFilterDecision {
-    bool use_iterative;
-    int64_t ef;
-    int64_t search_list;
-} CSegmentFilterDecision;
-
-typedef CSegmentFilterDecision (*CSegmentFilterDecisionFn)(
-    CSegmentFilterSampleInput input);
+typedef double (*CIterativeFilterDecisionFn)(double filter_ratio);
 
 void
-SegcoreRegisterIterativeDecisionHook(CSegmentFilterDecisionFn fn);
+SegcoreRegisterIterativeDecisionHook(CIterativeFilterDecisionFn fn);
 
-bool
-SegcoreEvaluateIterativeDecision(CSegmentFilterSampleInput input,
-                                 CSegmentFilterDecision* out);
+double
+SegcoreEvaluateIterativeMultiplier(double filter_ratio);
 
 #ifdef __cplusplus
 }

@@ -269,10 +269,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                          FieldId field_id) const override;
 
     bool
-    SupportsDeferredFilter(
-        milvus::OpContext* op_ctx,
-        FieldId field_id,
-        knowhere::DeferredFilterStrategy strategy) const override;
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy) const override;
 
     DataType
     GetFieldDataType(FieldId fieldId) const override;

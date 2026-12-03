@@ -57,11 +57,6 @@ func InitQueryHook(hook QueryHook) error {
 		return merr.Wrap(err, "fail to init tuning configs for the hook")
 	}
 	if iterHook, ok := hook.(extension.IterativeFilterQueryHook); ok {
-		if raw := paramtable.Get().AutoIndexConfig.IterativeFilterPolicy.GetValue(); raw != "" {
-			if err := iterHook.InitFilterPolicy(raw); err != nil {
-				return merr.Wrap(err, "fail to init filter policy for the hook")
-			}
-		}
 		activeIterativeHook.Store(&iterativeHookHolder{hook: iterHook})
 	} else {
 		activeIterativeHook.Store(nil)
@@ -75,7 +70,6 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 	params := paramtable.Get()
 	searchKey := params.AutoIndexConfig.AutoIndexSearchConfig.Key
 	tuningPrefix := params.AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix
-	policyKey := params.AutoIndexConfig.IterativeFilterPolicy.Key
 	search := config.NewHandler(name, func(event *config.Event) {
 		if hook != nil {
 			if err := hook.Init(event.Value); err != nil {
@@ -99,19 +93,10 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 			mlog.Warn(ctx, "failed to refresh hook tuning config", mlog.Err(err))
 		}
 	})
-	policy := config.NewHandler(name+"3", func(event *config.Event) {
-		if iterHook, ok := hook.(extension.IterativeFilterQueryHook); ok {
-			if err := iterHook.InitFilterPolicy(event.Value); err != nil {
-				mlog.Warn(ctx, "failed to refresh hook filter policy", mlog.Err(err))
-			}
-		}
-	})
 	params.Watch(searchKey, search)
 	params.WatchKeyPrefix(tuningPrefix, tuning)
-	params.Watch(policyKey, policy)
 	return func() {
 		params.Unwatch(searchKey, search)
 		params.Unwatch(tuningPrefix, tuning)
-		params.Unwatch(policyKey, policy)
 	}
 }
