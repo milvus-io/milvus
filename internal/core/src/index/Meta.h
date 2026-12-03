@@ -100,6 +100,15 @@ constexpr const char* HYBRID_LOW_CARDINALITY_INDEX_TYPE =
 constexpr const char* HYBRID_HIGH_CARDINALITY_INDEX_TYPE =
     "hybrid_high_cardinality_index_type";
 
+// System-reserved index-param key carrying the PK lookup index type (design
+// 20261119). Only DataCoord-set pk_indexed segments carry it; user scalar
+// indexes on the PK field never do, so segcore can distinguish the explicit
+// pk_indexed fact from a user INVERTED/Trie/STL_SORT index.
+constexpr const char* PK_INDEX_TYPE = "pk_index_type";
+// Values of PK_INDEX_TYPE. STL_SORT is the in-repo PK lookup implementation;
+// OTHER is a future implementation (e.g. a dedicated PK index family).
+constexpr const char* PK_INDEX_TYPE_STL_SORT = "STL_SORT";
+
 // index config key
 constexpr const char* MMAP_FILE_PATH = "mmap_filepath";
 constexpr const char* ENABLE_MMAP = "enable_mmap";
