@@ -250,7 +250,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			return nil, status.NewUnrecoverableError("failed to materialize function fields before WAL append: %s", err.Error())
 		}
 	}
-	if err := checkDMLRecordBudget(ctx, msg, len(header.GetPartitions())); err != nil {
+	if err := checkDMLRecordBudget(ctx, msg, header.GetPartitions()); err != nil {
 		return nil, err
 	}
 	for _, partition := range header.GetPartitions() {
@@ -314,7 +314,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if err := checkDMLRecordBudget(ctx, msg, 0); err != nil {
+	if err := checkDMLRecordBudget(ctx, msg, nil); err != nil {
 		return nil, err
 	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
@@ -677,7 +677,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 	}
 	session := txn.GetTxnSessionFromContext(ctx)
-	if err := checkDMLRecordBudget(ctx, msg, len(header.GetPartitions())); err != nil {
+	if err := checkDMLRecordBudget(ctx, msg, header.GetPartitions()); err != nil {
 		return nil, err
 	}
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
