@@ -30,9 +30,12 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "folly/CancellationToken.h"
+#include "folly/coro/Task.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "pb/common.pb.h"
+#include "storage/AsyncFileIO.h"
 
 namespace milvus::storage {
 
@@ -50,6 +53,13 @@ GetPriorityFromLoadPriority(milvus::proto::common::LoadPriority priority) {
 
 class WriteRateLimiter {
  public:
+    // Retained across partial grants for one logical write; not shared between
+    // concurrent writes. Only forced progress resets the accumulated waits.
+    struct WaitState {
+        int32_t empty_loops{0};
+        int64_t total_wait_us{0};
+    };
+
     static WriteRateLimiter&
     GetInstance() {
         static WriteRateLimiter instance;
@@ -190,6 +200,24 @@ class WriteRateLimiter {
         return refill_period_us_;
     }
 
+    // Waits for a partial grant, or permits all requested bytes after the
+    // existing retry/wait thresholds. Keep state for the entire logical write.
+    [[nodiscard]] size_t
+    AcquireWithWait(size_t bytes,
+                    WaitState& state,
+                    size_t alignment_bytes = 1,
+                    Priority priority = Priority::MIDDLE);
+
+    // Same grant policy as AcquireWithWait, but suspends instead of sleeping
+    // the thread. Borrows state until completion. Cancellation throws
+    // OperationCancelled before a grant; granted bytes are not refundable.
+    [[nodiscard]] folly::coro::Task<size_t>
+    AcquireAsync(size_t bytes,
+                 WaitState& state,
+                 size_t alignment_bytes = 1,
+                 Priority priority = Priority::MIDDLE,
+                 folly::CancellationToken cancellation_token = {});
+
     WriteRateLimiter(const WriteRateLimiter&) = delete;
     WriteRateLimiter&
     operator=(const WriteRateLimiter&) = delete;
@@ -197,7 +225,13 @@ class WriteRateLimiter {
     ~WriteRateLimiter() = default;
 
  private:
+    friend class WriteRateLimiterTestAccessor;
     WriteRateLimiter() = default;
+
+    // Advances the shared retry policy; no duration means force progress and
+    // reset the counters, just as the synchronous writer did previously.
+    std::optional<std::chrono::microseconds>
+    NextWait(WaitState& state) const;
 
     // Set the default rate limit to a valid, reasonable value.
     // These values should always be overridden by the yaml configuration, but
@@ -249,10 +283,12 @@ class FileWriter {
 
     ~FileWriter();
 
-    // Synchronously appends bytes on the calling thread.
+    // Syncs buffered data on Finish; Linux LOW final writeback temporarily uses
+    // IDLE I/O priority. HIGH and MIDDLE leave the thread's priority unchanged.
     void
     SetFdatasyncOnFinish();
 
+    // Synchronously appends bytes on the calling thread.
     void
     Write(const void* data, size_t size);
 
@@ -344,10 +380,38 @@ class PositionedFileWriter {
     void
     WriteAt(size_t file_offset, const void* data, size_t size);
 
+    // Borrows this writer and data until completion, including cancellation
+    // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
+    // must wait for every write. Reports cancellation as ErrorCode::FollyCancel.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAtAsync(size_t file_offset,
+                 const void* data,
+                 size_t size,
+                 folly::CancellationToken token = {});
+
+    // Resolve the pinned backend before a synchronous caller decides whether
+    // to await writes or execute pwrite inline (avoids waiting on its own pool).
+    bool
+    UsingIoUring() const;
+
+    // Sync buffered writes on Finish, using IDLE for LOW final writeback.
+    void
+    SetFdatasyncOnFinish();
+
     size_t
     Finish();
 
  private:
+    friend class PositionedFileWriterTestAccessor;
+
+    // Shared range/lifecycle validation for both synchronous and async writes.
+    void
+    ValidateWrite(size_t file_offset, const void* data, size_t size) const;
+
+    // Per-writer completion injection for short-write/cancellation tests.
+    std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
+        write_hook_for_test_;
+
     void
     WriteBufferedAt(size_t file_offset, const void* data, size_t size);
 
@@ -363,6 +427,8 @@ class PositionedFileWriter {
     FileWriter::WriteMode mode_{FileWriter::WriteMode::BUFFERED};
     bool use_direct_io_{false};
     bool finished_{false};
+    bool fdatasync_on_finish_{false};
+    const AsyncFileIO::Backend async_backend_;
 
     io::Priority priority_;
     io::WriteRateLimiter& rate_limiter_;
