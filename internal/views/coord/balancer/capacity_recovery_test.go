@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 func TestCapacityAllocationDoesNotResolveCollectionPerSegment(t *testing.T) {
@@ -41,7 +42,6 @@ func TestCapacityAllocationDoesNotResolveCollectionPerSegment(t *testing.T) {
 					c.PublishShard(id, stats)
 					p := newPlanningContext(c)
 					p.targets[10] = targets
-					p.fanouts = make(map[qviews.ShardID]int)
 					var original func(qviews.ShardID) (int64, bool)
 					calls := 0
 					patch := mockey.Mock(parseShardCollection).Origin(&original).To(func(id qviews.ShardID) (int64, bool) {
@@ -64,6 +64,10 @@ func TestCapacityAllocationDoesNotResolveCollectionPerSegment(t *testing.T) {
 }
 
 func TestCapacityFailurePlacement(t *testing.T) {
+	testCapacityFailurePlacement(t, viewpb.SegmentPerparingFailure_ResourceReservationFailed)
+}
+
+func testCapacityFailurePlacement(t *testing.T, reason viewpb.SegmentPerparingFailure_Reason) {
 	for _, oldUp := range []bool{false, true} {
 		for _, alternative := range []bool{false, true} {
 			t.Run(fmtCapacityCase(oldUp, alternative), func(t *testing.T) {
@@ -81,23 +85,27 @@ func TestCapacityFailurePlacement(t *testing.T) {
 				if oldUp {
 					stats = upStats(qviews.DataVersion{StreamingVersion: 1}, placement(101, 1, 10, coordview.SegmentStateUp))
 				}
+				c.PublishShard(id, stats)
+				baselinePlan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{id})
+				require.Contains(t, baselinePlan.Prepares, id)
+				baseline := assignmentsFromBuilder(baselinePlan.Prepares[id])[101]
 				key := coordview.FailedResourceKey{PartitionID: 1, SegmentID: 101, DataVersion: dv, LoadInfoVersion: c.GetCollection(1).ConfigVersion()}
-				stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{1: {key: {Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: 1}}}}
+				stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{baseline: {key: {Reason: reason, Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: 1}}}}
 				c.PublishShard(id, stats)
 				plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{id})
 				require.Contains(t, plan.Prepares, id)
 				require.Empty(t, plan.Releases)
-				want := int64(1)
+				want := baseline
 				if alternative {
-					want = 2
+					want = 3 - baseline
 				}
 				require.Equal(t, want, assignmentsFromBuilder(plan.Prepares[id])[101])
 				// A failed different load identity must not poison the next one.
 				key.LoadInfoVersion++
-				stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{1: {key: {Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: 1}}}}
+				stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{baseline: {key: {Reason: reason, Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: 1}}}}
 				c.PublishShard(id, stats)
 				plan = NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{id})
-				require.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[id])[101])
+				require.Equal(t, baseline, assignmentsFromBuilder(plan.Prepares[id])[101])
 			})
 		}
 	}
@@ -115,6 +123,10 @@ func fmtCapacityCase(up, alternative bool) string {
 }
 
 func TestCapacityFailuresTryEveryEligibleNode(t *testing.T) {
+	testCapacityFailuresTryEveryEligibleNode(t, viewpb.SegmentPerparingFailure_ResourceReservationFailed)
+}
+
+func testCapacityFailuresTryEveryEligibleNode(t *testing.T, reason viewpb.SegmentPerparingFailure_Reason) {
 	id := qviews.ShardID{ReplicaID: 10, VChannel: "by-dev-rootcoord-dml_0_1v0"}
 	c := newTestCache(cfgFor(1, 10, []int64{1}, nil))
 	dv := qviews.DataVersion{StreamingVersion: 1}
@@ -124,17 +136,25 @@ func TestCapacityFailuresTryEveryEligibleNode(t *testing.T) {
 	key := coordview.FailedResourceKey{PartitionID: 1, SegmentID: 101, DataVersion: dv, LoadInfoVersion: c.GetCollection(1).ConfigVersion()}
 	stats := &coordview.ShardStats{FailedResources: make(map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure)}
 	policy := NewDefaultBalancePolicy()
-	for attempt, expected := range []int64{1, 2, 3, 1, 2, 3} {
+	var firstRound []int64
+	for attempt := range 6 {
 		c.PublishShard(id, stats)
 		plan := policy.Plan(c, []qviews.ShardID{id})
 		require.Contains(t, plan.Prepares, id)
-		require.Equal(t, expected, assignmentsFromBuilder(plan.Prepares[id])[101])
+		chosen := assignmentsFromBuilder(plan.Prepares[id])[101]
+		if attempt < 3 {
+			require.NotContains(t, firstRound, chosen)
+			firstRound = append(firstRound, chosen)
+		} else {
+			require.Equal(t, firstRound[attempt-3], chosen)
+		}
 		// Publish a fresh snapshot, just as the manager does after a rejection.
 		copy := &coordview.ShardStats{FailedResources: make(map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure)}
 		for node, failed := range stats.FailedResources {
 			copy.FailedResources[node] = failed
 		}
-		copy.FailedResources[expected] = map[coordview.FailedResourceKey]coordview.ResourceFailure{key: {Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: int64(attempt + 1)}}}
+		copy.FailedResources[chosen] = map[coordview.FailedResourceKey]coordview.ResourceFailure{key: {Reason: reason, Version: qviews.QueryViewVersion{DataVersion: dv, QueryVersion: int64(attempt + 1)}}}
 		stats = copy
 	}
+	require.ElementsMatch(t, []int64{1, 2, 3}, firstRound)
 }

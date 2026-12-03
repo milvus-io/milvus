@@ -262,7 +262,8 @@ func (a *segmentPreparation) completeOnce(err error) {
 	}()
 	var catchup *segmentBase
 	var invalidIndexes *invalidManifestIndexesError
-	terminal := err != nil && (merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes))
+	unsupported := errors.Is(err, merr.ErrSegcoreUnsupported)
+	terminal := err != nil && (unsupported || merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes))
 	type capacityReplan struct {
 		view     *viewResources
 		failures []*viewpb.SegmentPerparingFailure
@@ -341,7 +342,13 @@ func (a *segmentPreparation) completeOnce(err error) {
 	if a.result.Base != nil {
 		_ = a.result.Base.Release(context.WithoutCancel(r.ctx))
 	}
-	if keep && terminal {
+	if keep && unsupported {
+		for _, b := range consumers {
+			m.failView(b.view, err, &viewpb.SegmentPerparingFailure{
+				SegmentId: r.id, Reason: viewpb.SegmentPerparingFailure_UnsupportedCapability,
+			})
+		}
+	} else if keep && terminal {
 		for _, b := range consumers {
 			m.failView(b.view, err)
 		}

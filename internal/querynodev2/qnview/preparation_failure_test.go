@@ -10,12 +10,108 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestUnsupportedPrepareAfterSuccessfulReservation(t *testing.T) {
+	mockey.PatchConvey("actual prepare failure reports its segment once and retains prepared siblings", t, func() {
+		f := setupResourceTest(t, nil)
+		var loadAttempts, attempts, siblingReleases atomic.Int32
+		f.releaseMock.UnPatch()
+		mockey.Mock((*fakeTransformSegment).Release).To(func(segment *fakeTransformSegment, _ context.Context) error {
+			if segment.id == 1000 {
+				siblingReleases.Add(1)
+			}
+			return nil
+		}).Build()
+		f.loadMock.To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+			if info.SegmentID == 1001 {
+				loadAttempts.Add(1)
+			}
+			return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+		})
+		h := NewQNQueryViewHandler(f.manager)
+		defer func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = h.Close(ctx)
+			require.NoError(t, h.Close(context.Background()))
+		}()
+		reports := make(chan *viewpb.QueryViewOfShard, 16)
+		siblingReady := make(chan struct{})
+		var siblingReported atomic.Bool
+		apply := func(req AcquireSegments) {
+			h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtQueryNode(req.Meta, req.View), OnReport: func(report qviews.QueryViewAtWorkNode) {
+				pb := proto.Clone(report.IntoProto()).(*viewpb.QueryViewOfShard)
+				if pb.Meta.Version.QueryVersion == 2 {
+					for _, id := range pb.QueryNode[0].Partitions[0].ReadySegmentIds {
+						if id == 1000 && !siblingReported.Swap(true) {
+							close(siblingReady)
+						}
+					}
+				}
+				reports <- pb
+			}}})
+		}
+		await := func(state viewpb.QueryViewState) *viewpb.QueryViewOfShard {
+			t.Helper()
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case report := <-reports:
+					if report.Meta.State == state {
+						return report
+					}
+				case <-timer.C:
+					t.Fatal("missing QN state report", state)
+					return nil
+				}
+			}
+		}
+		apply(f.request(1, 1, 1))
+		await(viewpb.QueryViewState_QueryViewStateReady)
+		f.prepareMock.UnPatch()
+		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			if snapshot.LoadInfo.SegmentID == 1001 {
+				attempts.Add(1)
+				select {
+				case <-siblingReady:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return nil, merr.Wrap(merr.ErrSegcoreUnsupported, "unsupported sealed format")
+			}
+			return &resourceTestRead{}, nil
+		}).Build()
+		req := f.request(2, 1, 1)
+		req.View.Partitions[0].SegmentIds = []int64{1000, 1001}
+		req.View.Partitions[0].SegmentManifestVersions = []int64{1, 1}
+		apply(req)
+		report := await(viewpb.QueryViewState_QueryViewStateUnrecoverable)
+		require.Len(t, report.QueryNode[0].FailedSegments, 1)
+		require.EqualValues(t, 1001, report.QueryNode[0].FailedSegments[0].SegmentId)
+		require.Equal(t, viewpb.SegmentPerparingFailure_UnsupportedCapability, report.QueryNode[0].FailedSegments[0].Reason)
+		require.Contains(t, report.QueryNode[0].Partitions[0].ReadySegmentIds, int64(1000))
+		require.EqualValues(t, 1, loadAttempts.Load())
+		old := f.request(1, 1, 1)
+		old.Meta.State = viewpb.QueryViewState_QueryViewStateDropped
+		apply(old)
+		await(viewpb.QueryViewState_QueryViewStateDropped)
+		require.Zero(t, siblingReleases.Load(), "the failed view itself retains its prepared sibling")
+		require.EqualValues(t, 1, attempts.Load())
+		// Replaying the placement must report the failure without another load.
+		apply(req)
+		await(viewpb.QueryViewState_QueryViewStateUnrecoverable)
+		require.EqualValues(t, 1, attempts.Load())
+		require.EqualValues(t, 1, loadAttempts.Load())
+	})
+}
 
 func TestQNPreparationFailureReportRetainsExactCause(t *testing.T) {
 	for _, lateReady := range []bool{false, true} {
@@ -49,18 +145,18 @@ func TestQNPreparationFailureReportRetainsExactCause(t *testing.T) {
 func TestCapacityFailureReportExcludesCatchupSibling(t *testing.T) {
 	mockey.PatchConvey("released admission is not readiness and does not blame a catching-up sibling", t, func() {
 		f := setupResourceTest(t, nil)
-		f.manager.estimator = &resourceTestEstimator{}
 		catchup := newFakeTransformRegistration()
 		f.registerMock.UnPatch()
 		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(catchup, nil).Build()
-		var released atomic.Bool
-		mockey.Mock((*resourceTestReservation).Release).To(func(*resourceTestReservation) { released.Store(true) }).Build()
-		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, bool, error) {
+		var loadedSibling atomic.Bool
+		f.loadMock.To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
 			if info.SegmentID == 1001 {
-				return &resourceTestReservation{}, false, nil
+				f.loads.Add(1)
+				loadedSibling.Store(true)
+				return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
 			}
-			return nil, !released.Load(), merr.ErrServiceMemoryLimitExceeded
-		}).Build()
+			return nil, competingCapacityError{error: merr.ErrServiceMemoryLimitExceeded, competing: !loadedSibling.Load()}
+		})
 		h := NewQNQueryViewHandler(f.manager)
 		req := f.request(1, 1, 1)
 		req.View.Partitions[0].SegmentIds = []int64{1000, 1001}
@@ -78,7 +174,7 @@ func TestCapacityFailureReportExcludesCatchupSibling(t *testing.T) {
 		}()
 		select {
 		case report := <-reports:
-			require.True(t, released.Load())
+			require.True(t, loadedSibling.Load())
 			require.Equal(t, viewpb.QueryViewState_QueryViewStateUnrecoverable, report.Meta.State)
 			require.Empty(t, report.QueryNode[0].Partitions[0].ReadySegmentIds)
 			require.Len(t, report.QueryNode[0].FailedSegments, 1)
