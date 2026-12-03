@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -112,6 +113,7 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 		r := resource.Resource()
 		cfg := queryresource.Config{
 			RetryFailedPreparation: q.RetryFailedPreparation,
+			NewAssignmentCheck:     q.newAssignmentCheck,
 			CaptureView:            q.capture, Dispatcher: q.dispatch, ChunkManager: r.ChunkManager(),
 			LoadInfoProvider: queryresource.NewFutureLoadInfoProvider(r.MixCoordClient()),
 			Builders: []queryresource.QueryRuntimeModuleBuilder{
@@ -265,9 +267,6 @@ func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint6
 }
 
 func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
-	if err := q.WaitForAssignments(ctx, meta.Vchannel, meta.RequiredStreamingVersion); err != nil {
-		return err
-	}
 	cursor, floor, err := q.buffer.Pin(false)
 	if err != nil {
 		return err
@@ -338,9 +337,6 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 	if required <= covered.Load() {
 		return nil
 	}
-	if err := q.WaitForAssignments(ctx, vc, required); err != nil {
-		return err
-	}
 	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, q.channel)
 	if err != nil {
 		return err
@@ -392,6 +388,64 @@ func (q *ReplicaQueries) waitForWALLocked(ctx context.Context, frontier uint64) 
 	return ctx.Err()
 }
 
+// pendingAssignmentsLocked takes a finite cut. A flush that starts later cannot
+// contribute to a DataVersion already allocated by DataCoord.
+func (m *VChannelRecoveryModule) pendingAssignmentsLocked(required int64) []<-chan struct{} {
+	var pending []<-chan struct{}
+	for _, s := range m.segments {
+		if published := s.PublicationWait(required); published != nil {
+			pending = append(pending, published)
+		}
+	}
+	return pending
+}
+
+// newAssignmentCheck belongs to one QueryView registration. Both scheduler
+// tasks may poll it. A new writer lifetime takes its own cut.
+func (q *ReplicaQueries) newAssignmentCheck(meta *viewpb.QueryViewMeta) func(context.Context) error {
+	vc, required := meta.Vchannel, meta.RequiredStreamingVersion
+	if required == 0 {
+		return nil
+	}
+	var owner context.Context
+	var pending []<-chan struct{}
+	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.recovery == nil {
+			owner, pending = nil, nil
+			return nil // RO receives Preparing after writer confirmation.
+		}
+		m := q.recovery.Module(vc)
+		if m == nil {
+			return nil // Admission handles a retired shard.
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if required <= m.confirmedQueryStreamingVersion {
+			pending = nil
+			return nil
+		}
+		if owner != q.writerContext {
+			owner = q.writerContext
+			pending = m.pendingAssignmentsLocked(required)
+		}
+		for _, published := range pending {
+			select {
+			case <-published:
+			default:
+				return nodescheduler.ErrDelay
+			}
+		}
+		pending = nil
+		m.confirmedQueryStreamingVersion = required
+		return nil
+	}
+}
+
 // WaitForAssignments takes a finite cut of this writer's outstanding commits.
 // DataCoord allocated the target before the command arrived. Every local commit
 // that could have produced it has therefore already started or been recovered.
@@ -414,12 +468,7 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 		m.mu.Unlock()
 		return nil
 	}
-	var pending []<-chan struct{}
-	for _, s := range m.segments {
-		if persisted := s.PublicationWait(required); persisted != nil {
-			pending = append(pending, persisted)
-		}
-	}
+	pending := m.pendingAssignmentsLocked(required)
 	m.mu.Unlock()
 	for _, persisted := range pending {
 		select {

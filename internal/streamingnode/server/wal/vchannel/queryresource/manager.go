@@ -25,7 +25,11 @@ type ViewBuilder func(meta *viewpb.QueryViewMeta) (walview.VChannelWALView, bool
 // install while ordered WAL event delivery is paused at the captured frontier.
 type CaptureView func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) error
 
+// A registration retains the same publication check across scheduler retries.
+type assignmentCheckFactory func(*viewpb.QueryViewMeta) func(context.Context) error
+
 type Config struct {
+	NewAssignmentCheck assignmentCheckFactory
 	// RetryFailedPreparation keeps replica-local failures pending while following a writer.
 	RetryFailedPreparation func() bool
 	CaptureView            CaptureView
@@ -37,6 +41,7 @@ type Config struct {
 }
 
 type Manager struct {
+	newAssignmentCheck     assignmentCheckFactory
 	retryFailedPreparation func() bool
 	captureView            CaptureView
 	chunkManager           storage.ChunkManager
@@ -60,9 +65,10 @@ type Manager struct {
 }
 
 type queryViewRef struct {
-	resources      *viewResources
-	prepared       bool
-	statsResources []*partitionStatsResource
+	checkAssignments func(context.Context) error
+	resources        *viewResources
+	prepared         bool
+	statsResources   []*partitionStatsResource
 	// Published once after successful preparation; borrowed read-only by queries.
 	statsSnapshots  map[int64]*storage.PartitionStatsSnapshot
 	meta            *viewpb.QueryViewMeta
@@ -72,6 +78,7 @@ type queryViewRef struct {
 
 func NewManager(config Config) *Manager {
 	return &Manager{
+		newAssignmentCheck:     config.NewAssignmentCheck,
 		retryFailedPreparation: config.RetryFailedPreparation,
 		captureView:            config.CaptureView,
 		chunkManager:           config.ChunkManager,
@@ -117,6 +124,9 @@ func (m *Manager) TryAcquireLocked(req snview.AcquireResource, build ViewBuilder
 			m.refs = make(map[qviews.QueryViewKey]queryViewRef)
 		}
 		ref.meta = req.Meta
+		if m.newAssignmentCheck != nil {
+			ref.checkAssignments = m.newAssignmentCheck(req.Meta)
+		}
 		ref.statsResources = m.acquirePartitionStatsLocked(snviewAcquireStats{req.Meta.GetCollectionId(), req.Meta.GetVchannel(), req.PartitionStats})
 	}
 	if !exists || req.Retry {
@@ -129,7 +139,7 @@ func (m *Manager) TryAcquireLocked(req snview.AcquireResource, build ViewBuilder
 		ref.prepared = false
 		m.refs[req.Key] = ref
 		if m.runtime == nil && m.task == nil {
-			m.startBuildLocked(m.oldestQueryViewMetaLocked(), build)
+			m.startBuildLocked(m.oldestQueryViewLocked().meta, build)
 		} else if m.runtime != nil && m.task == nil && m.err == nil {
 			if ref.resources == nil {
 				ref.resources = m.runtime.bindView(ref.meta)
@@ -168,7 +178,7 @@ func (m *Manager) TryBuildLocked(build ViewBuilder) {
 	if m.closed || m.err != nil || len(m.refs) == 0 || m.runtime != nil || m.task != nil {
 		return
 	}
-	m.startBuildLocked(m.oldestQueryViewMetaLocked(), build)
+	m.startBuildLocked(m.oldestQueryViewLocked().meta, build)
 }
 
 func (m *Manager) Release(req snview.ReleaseResource) {
@@ -374,10 +384,15 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 				m.mu.Unlock()
 				return nil, context.Canceled
 			}
-			target := m.oldestQueryViewMetaLocked()
+			target := m.oldestQueryViewLocked()
 			m.mu.Unlock()
 			if m.captureView != nil {
-				if err := m.captureView(ctx, target, install); err != nil {
+				if target.checkAssignments != nil {
+					if err := target.checkAssignments(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := m.captureView(ctx, target.meta, install); err != nil {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
@@ -385,7 +400,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 				}
 			} else {
 				capture := func() {
-					if snapshot, ok := build(target); ok {
+					if snapshot, ok := build(target.meta); ok {
 						install(snapshot)
 					} else {
 						captureErr = nodescheduler.ErrDelay
@@ -431,16 +446,16 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 	return true
 }
 
-func (m *Manager) oldestQueryViewMetaLocked() *viewpb.QueryViewMeta {
+func (m *Manager) oldestQueryViewLocked() queryViewRef {
 	var oldest qviews.QueryViewVersion
-	var meta *viewpb.QueryViewMeta
+	var selected queryViewRef
 	for key, ref := range m.refs {
-		if meta == nil || oldest.GT(key.QueryViewVersion) {
+		if selected.meta == nil || oldest.GT(key.QueryViewVersion) {
 			oldest = key.QueryViewVersion
-			meta = ref.meta
+			selected = ref
 		}
 	}
-	return meta
+	return selected
 }
 
 func (m *Manager) resolveLoadInfo(ctx context.Context, view walview.VChannelWALView) (walview.VChannelWALView, error) {
@@ -552,6 +567,11 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			return err
 		}
 		defer end()
+		if ref.checkAssignments != nil {
+			if err := ref.checkAssignments(ctx); err != nil {
+				return err
+			}
+		}
 		for _, resource := range ref.statsResources {
 			if err := resource.prepare(ctx, m.chunkManager); err != nil {
 				return err

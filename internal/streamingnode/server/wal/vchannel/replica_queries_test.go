@@ -536,29 +536,133 @@ func TestReplicaAssignmentCatchupWaitsForLocalWAL(t *testing.T) {
 func TestDemotionCancelsAssignmentFence(t *testing.T) {
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(10), 10)
 	defer q.Close()
-	m, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": restoreSchemaTestMeta()}})
-	require.NoError(t, err)
-	defer m.Close()
-	detach := q.BindWriter(m)
-	mod := m.Module("v1")
+	bind := func() (*VChannelRecoveryModule, func()) {
+		m, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": restoreSchemaTestMeta()}})
+		require.NoError(t, err)
+		t.Cleanup(m.Close)
+		return m.Module("v1"), q.BindWriter(m)
+	}
+	mod, detach := bind()
 	mod.segments = map[int64]*segment.SegmentView{1: new(segment.SegmentView)}
-	entered := make(chan struct{}, 2)
+	entered := make(chan struct{}, 4)
 	blocked := make(chan struct{})
 	defer mockey.Mock((*segment.SegmentView).PublicationWait).To(func(_ *segment.SegmentView, _ int64) <-chan struct{} {
 		entered <- struct{}{}
 		return blocked
 	}).Build().UnPatch()
-	done := make(chan error, 2)
-	go func() {
-		done <- q.capture(t.Context(), &viewpb.QueryViewMeta{Vchannel: "v1", RequiredStreamingVersion: 8}, nil)
-	}()
-	go func() { done <- q.syncAssignments(t.Context(), "v1", new(atomic.Int64), 8, nil) }()
+	ctx := t.Context()
+	meta := &viewpb.QueryViewMeta{Vchannel: "v1", RequiredStreamingVersion: 8}
+	check := q.newAssignmentCheck(meta)
+	require.ErrorIs(t, check(ctx), nodescheduler.ErrDelay)
 	<-entered
+	done := make(chan error, 1)
+	go func() { done <- q.WaitForAssignments(ctx, "v1", 8) }()
 	<-entered
 	detach()
 	require.ErrorIs(t, <-done, context.Canceled)
-	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, check(ctx)) // Follower preparation can resume.
 	require.Zero(t, mod.confirmedQueryStreamingVersion)
+	next, detachNext := bind()
+	defer detachNext()
+	require.NoError(t, check(ctx)) // The new writer has no outstanding commits.
+	require.EqualValues(t, 8, next.confirmedQueryStreamingVersion)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, check(canceled), context.Canceled)
+	meta.Vchannel = "retired"
+	require.NoError(t, q.newAssignmentCheck(meta)(ctx))
+}
+
+func TestQueryViewYieldsWorkerForSegmentPublication(t *testing.T) {
+	scheduler := nodescheduler.New(1)
+	defer scheduler.Close()
+	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+	defer q.Close()
+	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
+	defer mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64) (*viewpb.DataVersion, error) {
+		return &viewpb.DataVersion{StreamingVersion: meta.SegmentId}, nil
+	}).Build().UnPatch()
+	m, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+		PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": restoreSchemaTestMeta()},
+		QueryRetention: q, SegmentLifecycle: lifecycle, Runtime: moduleapi.Runtime{Scheduler: scheduler},
+	})
+	require.NoError(t, err)
+	defer m.Close()
+	detach := q.BindWriter(m)
+	defer detach()
+	mod := m.Module("v1")
+	addClosing := func(id int64) *segment.SegmentView {
+		s := segment.NewSegmentViewFromMetaWithConfig(&streamingpb.SegmentAssignmentMeta{
+			Vchannel: "v1", CollectionId: 1, PartitionId: 10, SegmentId: id, CheckpointTimeTick: 10,
+			State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+		}, nil, mod.segmentViewConfig())
+		mod.mu.Lock()
+		mod.segments[id] = s
+		mod.mu.Unlock()
+		return s
+	}
+	catalog := sncatalog.NewCataLog(nil)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{restoreSchemaTestMeta()}, nil).Build().UnPatch()
+	var published atomic.Value
+	published.Store([]*streamingpb.SegmentAssignmentMeta(nil))
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		return published.Load().([]*streamingpb.SegmentAssignmentMeta), nil
+	}).Build().UnPatch()
+	var captures atomic.Int32
+	defer mockey.Mock(walsummary.ReadSnapshot).To(func(context.Context, *walsummary.Store, int64) (*walsummary.Snapshot, error) {
+		captures.Add(1)
+		return &walsummary.Snapshot{}, nil
+	}).Build().UnPatch()
+	delayed := make(chan int64, 1)
+	manager := queryresource.NewManager(queryresource.Config{
+		Scheduler: scheduler, Dispatcher: q.dispatch, Builders: []queryresource.QueryRuntimeModuleBuilder{nil},
+		NewAssignmentCheck: func(meta *viewpb.QueryViewMeta) func(context.Context) error {
+			check := q.newAssignmentCheck(meta)
+			return func(ctx context.Context) error {
+				err := check(ctx)
+				if err == nodescheduler.ErrDelay {
+					select {
+					case delayed <- meta.RequiredStreamingVersion:
+					default:
+					}
+				}
+				return err
+			}
+		},
+		CaptureView: q.capture,
+	})
+	defer manager.Close()
+	first := addClosing(1)
+	for version := int64(1); version <= 2; version++ {
+		meta := &viewpb.QueryViewMeta{Vchannel: "v1", CollectionId: 1, SchemaVersion: 1, RequiredStreamingVersion: version, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}}}
+		key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
+		ready := make(chan bool, 1)
+		manager.AcquireLocked(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready <- true }}, nil)
+		require.Eventually(t, func() bool {
+			select {
+			case waiting := <-delayed:
+				return waiting == version
+			default:
+				return false
+			}
+		}, 5*time.Second, time.Millisecond)
+		require.EqualValues(t, version-1, captures.Load())
+		// This later flush must only gate the next registration.
+		next := addClosing(version + 1)
+		first.ResumePendingRecovery()
+		require.Eventually(t, func() bool {
+			snapshots := mod.ConsumeDirtySnapshots()
+			for _, snapshot := range snapshots {
+				published.Store(append(published.Load().([]*streamingpb.SegmentAssignmentMeta), snapshot.Payload().(*streamingpb.SegmentAssignmentMeta)))
+				snapshot.MarkPersisted()
+			}
+			return len(snapshots) > 0
+		}, 5*time.Second, time.Millisecond)
+		expectReplicaAdmission(t, ready, true)
+		require.EqualValues(t, 1, captures.Load(), "Ready must reuse the built runtime")
+		first = next
+	}
 }
 
 func TestReplicaSnapshotKeepsUnpublishedFlush(t *testing.T) {
