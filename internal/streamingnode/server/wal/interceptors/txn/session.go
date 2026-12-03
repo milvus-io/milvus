@@ -48,6 +48,8 @@ type TxnSession struct {
 	definitelyNotCommitted bool                         // The rollback is known not to have committed; fencing an unresolved Commit does not establish this.
 	cleanupCallbacks       []func()                     // The cleanup callbacks function for the session.
 	hasNonInsert           bool                         // A successful body requires Transform consumption.
+	hasDelete              bool                         // Successfully appended DELETE body.
+	hasUpdate              bool                         // Successfully appended UPDATE body.
 	metricsGuard           *metricsutil.TxnMetricsGuard // The metrics guard for the session.
 }
 
@@ -86,6 +88,12 @@ func (s *TxnSession) AddNewMessageDoneAndKeepalive(timetick uint64, typ message.
 	defer s.mu.Unlock()
 	if typ != message.MessageTypeInsert {
 		s.hasNonInsert = true
+	}
+	switch typ {
+	case message.MessageTypeDelete:
+		s.hasDelete = true
+	case message.MessageTypeUpdate:
+		s.hasUpdate = true
 	}
 
 	// make a refresh lease here.
@@ -180,6 +188,13 @@ func (s *TxnSession) RequestCommitAndWait(ctx context.Context, timetick uint64, 
 			s.state = message.TxnStateRollbacked
 			s.cleanup()
 			return status.NewInvalidArgument("cannot commit an empty transaction")
+		}
+		// TransformLogEntry represents either DELETE or UPDATE for one commit.
+		// Reject their mixture before CommitTxn reaches WAL, including CDC replay.
+		if s.hasDelete && s.hasUpdate {
+			s.state = message.TxnStateRollbacked
+			s.cleanup()
+			return status.NewInvalidArgument("cannot commit a transaction containing both DELETE and UPDATE")
 		}
 		return nil
 	}
