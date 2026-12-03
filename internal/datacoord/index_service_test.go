@@ -1006,6 +1006,7 @@ func TestServer_AlterIndex(t *testing.T) {
 		resp, err := s.AlterIndex(ctx, evictableReq)
 		assert.NoError(t, merr.CheckRPCCall(resp, err))
 
+		mockGetCollectionInfo() // DescribeIndex resolves the query frontier.
 		describeResp, err := s.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
 			CollectionID: collID,
 			IndexName:    indexName,
@@ -1039,6 +1040,7 @@ func TestServer_AlterIndex(t *testing.T) {
 		resp, err := s.AlterIndex(ctx, deleteReq)
 		assert.NoError(t, merr.CheckRPCCall(resp, err))
 
+		mockGetCollectionInfo() // DescribeIndex resolves the query frontier.
 		describeResp, err := s.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
 			CollectionID: collID,
 			IndexName:    indexName,
