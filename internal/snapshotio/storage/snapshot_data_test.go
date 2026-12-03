@@ -1535,6 +1535,60 @@ func TestSnapshotFingerprintIsDeterministicAndContentSensitive(t *testing.T) {
 	assert.NotEqual(t, leftFingerprint, changedFingerprint)
 }
 
+func TestSnapshotFingerprintVersionsAndStatsSensitivity(t *testing.T) {
+	withoutStats := createTestSnapshotData()
+	withoutStats.Segments[0].Stats = nil
+
+	withStats := createTestSnapshotData()
+	withStats.Segments[0].Stats = &datapb.Statistics{
+		InsertBinlogSize: 64 * 1024 * 1024,
+		StatsBinlogSize:  4096,
+		TimestampFrom:    100,
+		TimestampTo:      200,
+		NullCounts:       map[int64]int64{101: 5},
+	}
+
+	// Current v2 fingerprints include Stats and detect Stats-only mutations.
+	fpWithoutStats, err := snapshotstorage.SnapshotFingerprint(withoutStats)
+	require.NoError(t, err)
+	fpWithStats, err := snapshotstorage.SnapshotFingerprint(withStats)
+	require.NoError(t, err)
+	assert.False(t, snapshotstorage.IsLegacySnapshotFingerprint(fpWithStats))
+	assert.NotEqual(t, fpWithoutStats, fpWithStats)
+
+	matched, err := snapshotstorage.VerifySnapshotFingerprint(withStats, fpWithStats)
+	require.NoError(t, err)
+	assert.True(t, matched)
+
+	mutatedNulls := createTestSnapshotData()
+	mutatedNulls.Segments[0].Stats = proto.Clone(withStats.Segments[0].Stats).(*datapb.Statistics)
+	mutatedNulls.Segments[0].Stats.NullCounts[101] = 99
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(mutatedNulls, fpWithStats)
+	require.NoError(t, err)
+	assert.False(t, matched, "v2 fingerprint must reject NullCounts mutation")
+
+	mutatedTs := createTestSnapshotData()
+	mutatedTs.Segments[0].Stats = proto.Clone(withStats.Segments[0].Stats).(*datapb.Statistics)
+	mutatedTs.Segments[0].Stats.TimestampFrom = 50
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(mutatedTs, fpWithStats)
+	require.NoError(t, err)
+	assert.False(t, matched, "v2 fingerprint must reject TimestampFrom mutation")
+
+	// Legacy v1 fingerprints exclude Stats so in-flight pre-upgrade jobs still verify.
+	legacyWithoutStats, err := snapshotstorage.LegacySnapshotFingerprint(withoutStats)
+	require.NoError(t, err)
+	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(legacyWithoutStats))
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(withStats, legacyWithoutStats)
+	require.NoError(t, err)
+	assert.True(t, matched)
+
+	// Underlying non-Stats changes still fail legacy v1 verification.
+	withStats.Segments[0].NumOfRows++
+	matched, err = snapshotstorage.VerifySnapshotFingerprint(withStats, legacyWithoutStats)
+	require.NoError(t, err)
+	assert.False(t, matched)
+}
+
 func TestRewriteSnapshotWithMapping_RemovesSourcePins(t *testing.T) {
 	snapshot := createTestSnapshotData()
 	snapshot.SnapshotInfo.PinIds = []int64{9001}

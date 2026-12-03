@@ -29,11 +29,16 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metacache"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1003,5 +1008,116 @@ func TestSnapshotExporter_ValidationAndPublicationErrors(t *testing.T) {
 			"target/snapshots/100/metadata/1.json",
 		)
 		require.NoError(t, err)
+	})
+}
+
+func TestSnapshotExporter_V3StatsPreservedAndEnriched(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_export",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	t.Run("enrichSnapshotStatsForExport backfills exact-revision local meta without fabricating estimates", func(t *testing.T) {
+		assert.Nil(t, enrichSnapshotStatsForExport(ctx, nil, nil))
+
+		store := metacache.NewMetaStore(nil)
+		mt := &meta.Meta{MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
+		manifest1 := packed.MarshalManifestPath("files/insert_log/100/1/1001", 2)
+		mt.Segments.SetSegment(1001, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1001, CollectionID: 100, PartitionID: 1, StorageVersion: storage.StorageV3,
+			Level: datapb.SegmentLevel_L1, NumOfRows: 1000, ManifestPath: manifest1,
+			Stats: &datapb.Statistics{InsertBinlogSize: 200 << 20, DeleteNumRows: 5},
+		}))
+
+		snap := &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
+			Collection:   &datapb.CollectionDescription{Schema: schema},
+			Segments: []*datapb.SegmentDescription{
+				nil,
+				{
+					SegmentId: 1001, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1,
+					NumOfRows: 1000, ManifestPath: manifest1,
+				},
+				{
+					SegmentId: 1002, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1,
+					NumOfRows: 500, ManifestPath: packed.MarshalManifestPath("files/insert_log/100/1/1002", 1),
+					Stats: &datapb.Statistics{InsertBinlogSize: 0},
+				},
+				{
+					SegmentId: 1003, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1,
+					NumOfRows: 500, ManifestPath: packed.MarshalManifestPath("files/insert_log/100/1/1003", 1),
+					Stats: &datapb.Statistics{InsertBinlogSize: 0, DeleteNumRows: 25, DeltaBinlogSize: 1024},
+				},
+			},
+		}
+		enriched := enrichSnapshotStatsForExport(ctx, snap, mt)
+		require.Len(t, enriched.Segments, 4)
+		assert.Nil(t, enriched.Segments[0])
+		assert.Equal(t, int64(200<<20), enriched.Segments[1].GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(5), enriched.Segments[1].GetStats().GetDeleteNumRows())
+		// All-zero segment missing from local meta stays nil so restore estimates on demand.
+		assert.Nil(t, enriched.Segments[2].GetStats())
+		// Known delete counters survive export even when InsertBinlogSize is zero.
+		require.NotNil(t, enriched.Segments[3].GetStats())
+		assert.Equal(t, int64(0), enriched.Segments[3].GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(25), enriched.Segments[3].GetStats().GetDeleteNumRows())
+		assert.Equal(t, int64(1024), enriched.Segments[3].GetStats().GetDeltaBinlogSize())
+		// Original snapshot was not mutated.
+		assert.Nil(t, snap.Segments[1].GetStats())
+	})
+
+	t.Run("exporting V3 snapshot clears Binlogs while preserving Stats in OCF", func(t *testing.T) {
+		tempDir := t.TempDir()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(tempDir))
+		base := path.Join(tempDir, "files/insert_log/100/1/1001")
+		manifestFile := path.Join(base, "_metadata/manifest-1.avro")
+		dataFile := path.Join(base, "_data/0.parquet")
+		require.NoError(t, cm.Write(ctx, manifestFile, []byte("manifest")))
+		require.NoError(t, cm.Write(ctx, dataFile, []byte("parquet")))
+		manifestPath := packed.MarshalManifestPath(base, 1)
+
+		defer mockey.Mock(packed.GetManifestLobFiles).Return(nil, nil).Build().UnPatch()
+
+		expectedStats := &datapb.Statistics{
+			InsertBinlogSize:  384 << 20,
+			StatsBinlogSize:   2 << 20,
+			InsertBinlogCount: 4,
+		}
+		snapshotData := createTestSnapshotDataForMeta()
+		snapshotData.Collection.Schema = schema
+		seg := snapshotData.Segments[0]
+		clearSegmentNonInsertFiles(seg)
+		seg.StorageVersion = storage.StorageV3
+		seg.ManifestPath = manifestPath
+		seg.NumOfRows = 10000
+		seg.Binlogs = []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: dataFile, EntriesNum: 10000, MemorySize: 384 << 20}},
+		}}
+		seg.Stats = proto.Clone(expectedStats).(*datapb.Statistics)
+
+		targetRoot := path.Join(tempDir, "exported")
+		copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, srcObject, _, dstObject string) error {
+			data, err := cm.Read(ctx, srcObject)
+			if err != nil {
+				return err
+			}
+			return cm.Write(ctx, dstObject, data)
+		})
+		metadataURI, err := exportSnapshot(ctx, cm, cm, copier, "", "", snapshotData, targetRoot)
+		require.NoError(t, err)
+
+		readBack, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadataURI, true)
+		require.NoError(t, err)
+		require.Len(t, readBack.Segments, 1)
+		assert.Empty(t, readBack.Segments[0].GetBinlogs(), "exported V3 snapshot strips Binlogs")
+		assert.True(t, proto.Equal(expectedStats, readBack.Segments[0].GetStats()), "exported V3 snapshot preserves Stats")
 	})
 }

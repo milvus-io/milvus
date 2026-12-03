@@ -24,6 +24,7 @@ import (
 	"hash"
 	"reflect"
 	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -31,12 +32,59 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-const snapshotFingerprintVersion = "milvus-snapshot-fingerprint-v1"
+const (
+	snapshotFingerprintVersionV1 = "milvus-snapshot-fingerprint-v1"
+	snapshotFingerprintVersionV2 = "milvus-snapshot-fingerprint-v2"
+	snapshotFingerprintV2Prefix  = "v2:"
+)
 
-// SnapshotFingerprint returns a stable content fingerprint for the snapshot
-// state consumed by restore. Top-level sets are sorted before hashing so the
-// value does not depend on manifest or in-memory iteration order.
+// SnapshotFingerprint returns a versioned content fingerprint for the snapshot
+// state consumed by restore, including SegmentDescription.Stats. Top-level sets
+// are sorted before hashing so the value does not depend on manifest or
+// in-memory iteration order.
 func SnapshotFingerprint(snapshot *SnapshotData) (string, error) {
+	digest, err := computeSnapshotFingerprint(snapshot, snapshotFingerprintVersionV2, true)
+	if err != nil {
+		return "", err
+	}
+	return snapshotFingerprintV2Prefix + digest, nil
+}
+
+// LegacySnapshotFingerprint returns the pre-Stats v1 fingerprint format (bare
+// hex excluding SegmentDescription.Stats), used to verify in-flight jobs
+// persisted before v2 fingerprints were introduced.
+func LegacySnapshotFingerprint(snapshot *SnapshotData) (string, error) {
+	return computeSnapshotFingerprint(snapshot, snapshotFingerprintVersionV1, false)
+}
+
+// IsLegacySnapshotFingerprint reports whether fingerprint is a non-empty v1
+// digest persisted before v2 fingerprints were introduced.
+func IsLegacySnapshotFingerprint(fingerprint string) bool {
+	return fingerprint != "" && !strings.HasPrefix(fingerprint, snapshotFingerprintV2Prefix)
+}
+
+// VerifySnapshotFingerprint checks snapshot against a persisted fingerprint,
+// validating "v2:"-prefixed digests with Stats included and bare hex digests
+// with legacy v1 hashing for in-flight rolling-upgrade compatibility.
+func VerifySnapshotFingerprint(snapshot *SnapshotData, expected string) (bool, error) {
+	if expected == "" {
+		return true, nil
+	}
+	if strings.HasPrefix(expected, snapshotFingerprintV2Prefix) {
+		actual, err := SnapshotFingerprint(snapshot)
+		if err != nil {
+			return false, err
+		}
+		return actual == expected, nil
+	}
+	actual, err := LegacySnapshotFingerprint(snapshot)
+	if err != nil {
+		return false, err
+	}
+	return actual == expected, nil
+}
+
+func computeSnapshotFingerprint(snapshot *SnapshotData, version string, includeStats bool) (string, error) {
 	if snapshot == nil {
 		return "", merr.WrapErrDataIntegrityMsg("snapshot cannot be nil")
 	}
@@ -48,7 +96,7 @@ func SnapshotFingerprint(snapshot *SnapshotData) (string, error) {
 	}
 
 	hasher := sha256.New()
-	writeFingerprintBytes(hasher, []byte(snapshotFingerprintVersion))
+	writeFingerprintBytes(hasher, []byte(version))
 	writeFingerprintUint64(hasher, uint64(snapshot.Layout))
 	fingerprintInfo := proto.Clone(snapshot.SnapshotInfo).(*datapb.SnapshotInfo)
 	// Pins protect source objects inside one cluster. They do not change the
@@ -82,7 +130,24 @@ func SnapshotFingerprint(snapshot *SnapshotData) (string, error) {
 		writeFingerprintUint64(hasher, uint64(buildID))
 	}
 
-	if err := writeFingerprintProtoSet(hasher, snapshot.Segments); err != nil {
+	segments := snapshot.Segments
+	if !includeStats {
+		segments = make([]*datapb.SegmentDescription, len(snapshot.Segments))
+		for i, seg := range snapshot.Segments {
+			if seg == nil {
+				continue
+			}
+			if seg.GetStats() == nil {
+				segments[i] = seg
+				continue
+			}
+			cloned := proto.Clone(seg).(*datapb.SegmentDescription)
+			cloned.Stats = nil
+			segments[i] = cloned
+		}
+	}
+
+	if err := writeFingerprintProtoSet(hasher, segments); err != nil {
 		return "", merr.Wrap(err, "failed to fingerprint snapshot segments")
 	}
 	if err := writeFingerprintProtoSet(hasher, snapshot.Indexes); err != nil {
