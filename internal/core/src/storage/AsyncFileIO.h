@@ -22,17 +22,18 @@
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
 #include "folly/fibers/Semaphore.h"
-#include "pb/common.pb.h"
 
-namespace folly {
-class ScopedEventBaseThread;
+struct io_uring;
+
+namespace milvus::storage::io {
+enum class Priority;
 }
 
 namespace milvus::storage {
 
 /** @brief Owns the process-wide io_uring completion thread and request window.
  * Callers must drain their tasks before destroying file descriptors or buffers.
- * Unsupported builds or ring initialization use the blocking local I/O executor.
+ * Unsupported platforms or unavailable kernels use the blocking local executor.
  */
 class AsyncFileIO {
  public:
@@ -53,24 +54,29 @@ class AsyncFileIO {
 
     // Performs one write, returning bytes written or negative errno. Waits for
     // submitted I/O even after cancellation. Borrows fd/data until completion.
-    // Cancellation can throw OperationCancelled only before submission.
+    // Pre-submission cancellation throws FollyCancel or OperationCancelled;
+    // submitted requests always report their actual CQE result.
+    // Linux SQEs use BE priorities 2/4/6 for HIGH/MIDDLE/LOW.
     folly::coro::Task<int>
     Write(int fd,
           const void* data,
           size_t bytes,
           size_t offset,
-          proto::common::LoadPriority priority,
+          io::Priority priority,
           folly::CancellationToken token);
 
     ~AsyncFileIO();
 
  private:
     friend class AsyncFileIOTestAccessor;
-    explicit AsyncFileIO(bool enable_io_uring);
+    explicit AsyncFileIO(bool enable_io_uring,
+                         int (*submit)(io_uring*) = nullptr);
 
-    // Leave room in the ring for EventBase's internal notification requests.
-    folly::fibers::Semaphore requests_{64};
-    std::unique_ptr<folly::ScopedEventBaseThread> thread_;
+    struct Ring;
+    static constexpr size_t kMaxRequests = 64;
+    // Includes queued, submitted and not-yet-resumed requests.
+    folly::fibers::Semaphore requests_{kMaxRequests};
+    std::unique_ptr<Ring> ring_;
 };
 
 }  // namespace milvus::storage
