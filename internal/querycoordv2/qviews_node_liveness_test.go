@@ -31,6 +31,7 @@ func (d *viewNodeDiscovery) RegisterQueryNodeListener(ctx context.Context, liste
 	}
 	return func() { d.mu.Lock(); defer d.mu.Unlock(); d.listener = nil }, nil
 }
+
 func (d *viewNodeDiscovery) remove() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -38,6 +39,7 @@ func (d *viewNodeDiscovery) remove() {
 		d.listener(1, nil)
 	}
 }
+
 func TestQueryViewNodeLiveness(t *testing.T) {
 	for _, initialMissing := range []bool{false, true} {
 		for _, empty := range []bool{false, true} {
@@ -86,6 +88,7 @@ func TestQueryViewNodeLiveness(t *testing.T) {
 		}
 	}
 }
+
 func TestQueryViewNodeLivenessCanceledRegistration(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

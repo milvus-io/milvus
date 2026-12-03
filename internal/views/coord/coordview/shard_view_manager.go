@@ -757,7 +757,8 @@ func (m *ShardViewManager) advanceUnrecoverableToDropping() {
 				continue
 			}
 			failure := meta.GetPreparationFailure()
-			if sm.State() != qviews.QueryViewStateUp && !(sm.State() == qviews.QueryViewStateUnrecoverable && failure != nil && !merr.Ok(failure)) {
+			explicitFailure := sm.State() == qviews.QueryViewStateUnrecoverable && failure != nil && !merr.Ok(failure)
+			if sm.State() != qviews.QueryViewStateUp && !explicitFailure {
 				continue
 			}
 			previous := results[meta.GetSchemaVersion()]

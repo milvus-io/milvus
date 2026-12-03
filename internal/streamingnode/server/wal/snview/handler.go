@@ -2,11 +2,12 @@ package snview
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
