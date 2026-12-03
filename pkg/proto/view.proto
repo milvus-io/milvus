@@ -2,6 +2,7 @@ syntax = "proto3";
 package milvus.proto.view;
 
 import "common.proto";
+import "clustering.proto";
 import "internal.proto";
 
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/viewpb";
@@ -104,6 +105,9 @@ message DataViewOfPartition {
     repeated uint64 segment_transform_start_after_timeticks = 4 [packed = true];
     // Immutable object version; zero means no clustering statistics.
     int64 partition_stats_version = 5;
+    repeated clustering.ClusterSnapshotRef cluster_stats = 6;
+    // Committed incremental centroid drift deltas waiting for ClusterMaintenanceCompaction.
+    repeated clustering.ClusterDeltaRef cluster_deltas = 7;
 }
 
 // QueryViewState represents the distributed lifecycle of a QueryView.
@@ -168,6 +172,13 @@ message QueryViewVersion {
     int64 query_version = 2;
 }
 
+// Immutable physical group ownership in this view. Missing fields use ordinary search.
+message ClusterSegmentBinding {
+    int64 num_rows = 1;
+    int64 cluster_group_id = 45;
+    int64 cluster_field_id = 46;
+}
+
 // QueryViewOfPartition tracks assigned and ready segments for one partition.
 message QueryViewOfPartition {
     int64 partition_id = 1;
@@ -176,6 +187,8 @@ message QueryViewOfPartition {
     // Minimum physical base version required before this view reports Ready.
     // Parallel to segment_ids; zero preserves legacy metadata resolution.
     repeated int64 segment_manifest_versions = 4 [packed = true];
+    repeated clustering.ClusterSnapshotRef cluster_stats = 5;
+    map<int64, ClusterSegmentBinding> cluster_segments = 6;
 }
 
 // SyncRequest carries an atomic state-machine input or closes the stream.
@@ -272,6 +285,8 @@ message QueryPlanWorkNode {
     SegmentSelection segment_selection = 3;
     // Positional, parallel to hybrid subrequests. Each entry is explicit.
     repeated SegmentSelection sub_selections = 4;
+    // Segment ID -> positional hints for query vectors [0, nq).
+    map<int64, clustering.SegmentSearchHints> cluster_hints = 5;
 }
 
 // Selection is relative to the existing View/request scope. All and None carry
@@ -457,6 +472,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // Segment ID -> positional hints for query vectors [0, nq).
+    map<int64, clustering.SegmentSearchHints> cluster_hints = 9;
 }
 
 message SearchOnViewResponse {

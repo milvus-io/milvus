@@ -3,8 +3,10 @@ package clustering
 import (
 	"encoding/binary"
 	"math"
+	"strconv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -53,36 +55,55 @@ func SerializeFloatVector(fv []float32) []byte {
 }
 
 func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	if collectionSchema == nil {
+		return nil
+	}
 	var clusteringKeyField *schemapb.FieldSchema
 	var partitionKeyField *schemapb.FieldSchema
 	vectorFields := make([]*schemapb.FieldSchema, 0)
+	byID := make(map[int64]*schemapb.FieldSchema, len(collectionSchema.GetFields()))
+	totalVectorFields := 0
 	for _, field := range collectionSchema.GetFields() {
+		byID[field.GetFieldID()] = field
 		if field.IsClusteringKey {
 			clusteringKeyField = field
 		}
 		if field.IsPartitionKey {
 			partitionKeyField = field
 		}
-		// todo support other vector type
-		// if typeutil.IsVectorType(field.GetDataType()) {
-		if field.DataType == schemapb.DataType_FloatVector {
-			vectorFields = append(vectorFields, field)
+		if typeutil.IsVectorType(field.GetDataType()) {
+			totalVectorFields++
+			if !field.GetNullable() && typeutil.IsDenseFloatVectorType(field.GetDataType()) {
+				vectorFields = append(vectorFields, field)
+			}
 		}
 	}
 	// in some server mode, we regard partition key field or vector field as clustering key by default.
-	// here is the priority: clusteringKey > partitionKey > vector field(only single vector)
+	// here is the priority: clusteringKey > partitionKey > pinned implicit vector field > vector field(only single vector)
 	if clusteringKeyField != nil {
 		if typeutil.IsVectorType(clusteringKeyField.GetDataType()) &&
-			!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
+			(!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() || clusteringKeyField.GetNullable() || !typeutil.IsDenseFloatVectorType(clusteringKeyField.GetDataType())) {
 			return nil
 		}
 		return clusteringKeyField
-	} else if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil {
+	}
+	if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil {
 		return partitionKeyField
-	} else if paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() &&
-		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
-		len(vectorFields) == 1 {
-		return vectorFields[0]
+	}
+	if paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() &&
+		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() {
+		for _, kv := range collectionSchema.GetProperties() {
+			if kv.GetKey() == common.ImplicitClusteringKeyFieldIDKey {
+				if id, err := strconv.ParseInt(kv.GetValue(), 10, 64); err == nil {
+					if pinned := byID[id]; pinned != nil && !pinned.GetNullable() && typeutil.IsDenseFloatVectorType(pinned.GetDataType()) {
+						return pinned
+					}
+				}
+			}
+		}
+		if totalVectorFields == 1 && len(vectorFields) == 1 {
+			return vectorFields[0]
+		}
 	}
 	return nil
 }
