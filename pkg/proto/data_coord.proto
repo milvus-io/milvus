@@ -408,7 +408,7 @@ message SegmentInfo {
   // binlogs consist of insert binlogs
   repeated FieldBinlog binlogs = 11;
   repeated FieldBinlog statslogs = 12;
-  // deltalogs consists of delete binlogs. FieldID is not used yet since delete is always applied on primary key
+  // deltalogs contains DELETE or UPDATE files. FieldID is unused; both operations target primary keys.
   repeated FieldBinlog deltalogs = 13;
   bool createdByCompaction = 14;
   repeated int64 compactionFrom = 15;
@@ -543,7 +543,7 @@ message Statistics {
   int64 insert_binlog_size = 1;   // sum of MemorySize across insert binlogs
   int64 stats_binlog_size = 2;    // sum of MemorySize across stats binlogs
   int64 delta_binlog_size = 3;    // sum of MemorySize across delta binlogs
-  int64 delete_num_rows = 4;      // sum of EntriesNum across delta binlogs
+  int64 delete_num_rows = 4;      // logical DELETE PK operations across delta binlogs
   int64 insert_binlog_count = 5;  // number of insert binlog files
   int64 delta_binlog_count = 6;   // number of delta binlog files
   reserved 7;                     // was stats_memory_size; dropped — no consumer
@@ -586,6 +586,7 @@ message Statistics {
   // VectorArray indexes.
   map<int64, int64> valid_element_counts = 16;
   FieldLogicalSizes field_logical_sizes = 17;
+  int64 update_num_rows = 18;     // logical UPDATE PK operations across delta binlogs
 }
 
 // Logical sizes of persisted insert values, before compression or indexing.
@@ -731,6 +732,8 @@ message Binlog {
   // valid element counts of the ArrayOfVector (VectorArray) fields in this
   // column group (zero included); see Statistics.valid_element_counts.
   map<int64, int64> field_valid_element_counts = 9;
+  // UPDATE PK operations; zero for legacy DELETE files, whose count is entries_num.
+  int64 update_keys = 10;
 }
 
 message GetRecoveryInfoResponse {
