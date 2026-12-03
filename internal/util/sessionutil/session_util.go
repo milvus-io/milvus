@@ -192,6 +192,7 @@ type Session struct {
 	registered         atomic.Value
 	registeredRevision atomic.Int64
 	walSessionMu       sync.Mutex
+	walSessionRevision int64 // Last known session key ModRevision, protected by walSessionMu.
 	disconnected       atomic.Value
 
 	isStandby           atomic.Value
@@ -853,12 +854,30 @@ func (s *Session) putWALSession(ctx context.Context, record SessionRaw) error {
 		return err
 	}
 	key := s.getCompleteKey()
-	result, err := s.etcdCli.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(key), "=", int64(*s.LeaseID))).
-		Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).Commit()
-	if err == nil && !result.Succeeded {
-		return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
+	lease := int64(*s.LeaseID)
+	// A timed-out request may still commit after the local mutex is released.
+	// Only one publication based on a given key revision may take effect.
+	revision := max(s.registeredRevision.Load(), s.walSessionRevision)
+	for {
+		resp, err := s.etcdCli.Txn(ctx).If(
+			clientv3.Compare(clientv3.LeaseValue(key), "=", lease),
+			clientv3.Compare(clientv3.ModRevision(key), "=", revision),
+		).Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).
+			Else(clientv3.OpGet(key)).Commit()
+		if err != nil {
+			return err
+		}
+		if resp.Succeeded {
+			s.walSessionRevision = resp.Header.Revision
+			return nil
+		}
+		kvs := resp.Responses[0].GetResponseRange().GetKvs()
+		if len(kvs) == 0 || kvs[0].Lease != lease {
+			return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
+		}
+		// An earlier publication committed without a reply. Retry our snapshot.
+		revision = kvs[0].ModRevision
 	}
-	return err
 }
 
 func (s *Session) GoingStop() error {

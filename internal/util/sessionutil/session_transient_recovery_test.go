@@ -29,10 +29,14 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -337,6 +341,71 @@ func newStoppingSession(ctx context.Context, kv clientv3.KV) (*Session, *clientv
 	cli.KV = kv
 	leaseID := clientv3.LeaseID(7)
 	return &Session{ctx: ctx, etcdCli: cli, SessionRaw: SessionRaw{ServerName: typeutil.QueryNodeRole, LeaseID: &leaseID}}, cli
+}
+
+// Capture an actual publish request and let etcd evaluate it on either side of a
+// later publication. The first caller observes a deadline in both orderings.
+func TestWALSessionLateCommit(t *testing.T) {
+	paramtable.Init()
+	shared, _ := kvfactory.GetEtcdAndPath()
+	for _, scenario := range []string{"older commits first", "newer commits first", "stopping commits first"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			type delayTxn struct{}
+			var delayed *etcdserverpb.TxnRequest
+			intercept := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == etcdserverpb.KV_Txn_FullMethodName && ctx.Value(delayTxn{}) != nil {
+					delayed = proto.CloneOf(req.(*etcdserverpb.TxnRequest))
+					return context.DeadlineExceeded
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}
+			cli, err := clientv3.New(clientv3.Config{Endpoints: shared.Endpoints(), DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(intercept)}})
+			require.NoError(t, err)
+			defer cli.Close()
+			root := funcutil.RandomString(12)
+			defer cli.Delete(context.Background(), root+"/", clientv3.WithPrefix())
+			s := NewSessionWithEtcd(ctx, root, cli, WithResueNodeID(false))
+			require.NoError(t, s.Init(typeutil.StreamingNodeRole, "localhost:1234", false))
+			s.WAL = &WALRoutes{}
+			require.NoError(t, s.Register())
+			defer s.Stop()
+
+			require.ErrorIs(t, s.PublishWALRoutes(context.WithValue(ctx, delayTxn{}, true), map[string]int64{"p": 7}), context.DeadlineExceeded)
+			require.NotNil(t, delayed)
+			commitDelayed := func(wantSuccess bool) {
+				t.Helper()
+				resp, err := etcdserverpb.NewKVClient(cli.ActiveConnection()).Txn(ctx, delayed)
+				require.NoError(t, err)
+				require.Equal(t, wantSuccess, resp.Succeeded)
+			}
+			newRoutes := map[string]int64{"p": 7, "q": 1}
+			if scenario == "older commits first" {
+				commitDelayed(true)
+			}
+			stopping := scenario == "stopping commits first"
+			if stopping {
+				require.NoError(t, s.GoingStop())
+			} else {
+				require.NoError(t, s.PublishWALRoutes(ctx, newRoutes))
+			}
+			if scenario != "older commits first" {
+				commitDelayed(false)
+			}
+
+			entry, err := cli.Get(ctx, s.getCompleteKey())
+			require.NoError(t, err)
+			require.Len(t, entry.Kvs, 1)
+			var stored SessionRaw
+			require.NoError(t, json.Unmarshal(entry.Kvs[0].Value, &stored))
+			require.Equal(t, stopping, stored.Stopping)
+			require.Equal(t, int64(*s.LeaseID), entry.Kvs[0].Lease)
+			if !stopping {
+				require.Equal(t, newRoutes, stored.WAL.WriterTerms)
+			}
+		})
+	}
 }
 
 func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {

@@ -120,9 +120,9 @@ func (sw *sessionDiscoverer) watch(ctx context.Context, cb func(VersionedState) 
 	if !sw.exclusive {
 		opts = append(opts, clientv3.WithPrefix())
 	}
-	// start a watcher at background.
+	// Let discovery relist if the watched member loses contact with the quorum.
 	eventCh := sw.etcdCli.Watch(
-		ctx,
+		clientv3.WithRequireLeader(ctx),
 		sw.prefix,
 		opts...,
 	)
