@@ -100,7 +100,7 @@ func TestL0CompactionCursorPublicationIsAtomic(t *testing.T) {
 	defer read.UnPatch()
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 10, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, DmlPosition: &msgpb.MsgPosition{Timestamp: 200}})))
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 20, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 50, NumOfRows: 1, Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 8, LogID: 1}}}}})))
-	catalog := metadata.Catalog.(dataview.Catalog)
+	catalog := metadata.Catalog
 	metadata.DataViewManager, err = dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	_, err = metadata.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 100, VChannels: []string{"p1_100v0"}, TransformStarts: map[string]uint64{"p1_100v0": 50}})

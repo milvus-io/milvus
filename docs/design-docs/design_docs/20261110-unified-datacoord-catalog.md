@@ -292,10 +292,9 @@ unconditional, so every existing constructor keeps its meaning.
 
 The catalog applies all actions of one `Update` call as one write: atomic
 when the op count fits the store's txn limit, otherwise ordered chunks in
-the caller's order (`txn.Commit`), except that the commit-marked ops of
-the types not migrated yet land in one final txn after the others. A
-migrated type has no commit markers: a write that must land last goes in
-a later `Update`; see [Commit markers](#commit-markers). A single-record
+the caller's order (`txn.Commit`). No op is commit-marked: a write that
+must land last goes in a later `Update`; see
+[Commit markers](#commit-markers). A single-record
 write is an `Update` with one action; there is no separate Put or Delete
 primitive.
 
@@ -417,6 +416,7 @@ v, err := catalog.Get(ctx, metastore.SegmentGroupType, []string{"10", "7"})
 ```go
 type GenericCatalog interface {
     Update(ctx context.Context, actions ...UpdateAction) error
+    UpdateAtomic(ctx context.Context, actions ...UpdateAction) error
     Get(ctx context.Context, t *ModelType, coordinate []string) (any, Revision, error)
     List(ctx context.Context, t *ModelType, coordinate []string, opts ListOptions) (ListResult, error)
     Watch(ctx context.Context, t *ModelType, coordinate []string, opts WatchOptions, fn func(EventBatch) error) error
@@ -619,12 +619,10 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      under a txn limit below three would the info removal now land before
      the version rollback.
 3. Types that stay on their typed methods for now:
-   - Segments and their binlogs, and the DataView. They are written with
-     segment changes in one `Update`, and their commit markers make them
-     land last (flush, compaction and clustering publication). A migrated
-     type has no commit marker, so they move together, once the markers go
-     ([Commit markers](#commit-markers)). `GcConfirm` checks segment keys
-     and stays with them.
+   - Segments and their binlogs, and the DataView. They no longer carry
+     commit markers ([Commit markers](#commit-markers)); they move
+     together in a later change. `GcConfirm` checks segment keys and stays
+     with them.
    - The current partition-stats version (`{coll}/{part}/{vchannel}`, a
      decimal string). In a clustering publication it is a commit op in the
      final txn with the group and the DataView; as an unmarked op it could
@@ -652,33 +650,44 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
 
 ### Commit markers
 
-`txn.Commit` keeps its commit markers for the types not migrated yet: over
-the txn limit it flushes the ops without a marker in the recorded order,
-then applies every commit-marked op in one final txn.
+The DataCoord catalog has no commit markers. Over the txn limit an
+`Update` flushes its ops in the caller's order; `txn.Commit` keeps markers
+only for the RootCoord and streaming node catalogs. A write that must
+become visible last, together with others, goes in a later
+`UpdateAtomic`, which fails instead of taking the chunked fallback. The
+fallback exists only for compatibility with the typed methods; every
+caller is to move to `UpdateAtomic`, and `Update` then becomes it.
 
-A migrated type has no markers. A write that must become visible last goes
-in a later `Update` than the writes it depends on. Segment change group
-publication (`applySegmentChangesLocked`) issues two:
+The three writes that had markers now split this way; each caller builds
+its two `Update`s itself:
 
-1. Alive groups, member and superseded segments, partition stats and the
-   DataView (whose own markers still land last within this `Update`).
-2. Terminal groups (COMMITTED/FAILED/ABORTED) and group deletes.
+- Flush (`UpdateSegmentsInfoAndDataView`): the segment binlogs and the
+  other segment records first; then, in an `UpdateAtomic`, the records of the
+  segments the DataView publishes first (`SealedAtDataVersion` is its
+  version) and the DataView. `SegmentBinlogsEntry` writes the binlogs of
+  a published segment without its record, so the final `Update` stays as
+  small as the marked set was.
+- Segment change publication (`applySegmentChangesLocked`): alive groups,
+  member and superseded segments and partition stats infos first; then,
+  in an `UpdateAtomic`, the DataView, the current partition stats versions,
+  terminal groups (COMMITTED/FAILED/ABORTED) and group deletes. The typed
+  write committed terminal groups in a second `Update` after the DataView;
+  they now land with it, so a DataView is never published under a group
+  that is still alive.
+- Partition stats save and cleanup: one `UpdateAtomic` of at most
+  three ops, atomic as before.
 
-Memory follows each `Update` as it lands, so a failure of the second one
-(the retry ends only with its ctx) leaves memory where the catalog is. A
-crash, or such a failure, between them leaves an alive group whose members
-and DataView landed. Recovery already completes that state: a READY group with visible
-members is an interrupted publish, and DataViews are recomputed for
-collections with groups. The cost is a second round trip, and the gap
-between the two now exists for every publication, not only for one over
-the txn limit.
-
-Dropping markers for every type is the next step: the chunked fallback
-follows the caller's order, and a caller that needs its last writes atomic
-issues them as a final `Update` that must not be chunked. Flush is the
-hard case: its DataView and its publishing segment records must stay in
-one txn, after the segment binlogs, so `SegmentEntry` must split into its
-binlogs and its record.
+Memory follows a publication once it has landed, so a failure of a later
+`Update` (the retry ends only with its ctx) leaves memory where the
+catalog is. A crash between the `Update`s leaves the state a single
+`Update` could leave on the chunked fallback before its final txn:
+binlogs and unpublished records written, the publication not visible.
+For flush a retry rewrites both. For a segment change publication,
+recovery completes it: a READY group with visible members is an
+interrupted publish, which rewrites the partition stats versions, and
+DataViews are recomputed for collections with groups. The cost is a
+round trip per `Update`, and these intermediate states now occur on
+every crash between them, not only for a write over the txn limit.
 
 ### Conditional writes
 
@@ -820,8 +829,8 @@ In the POC (type-checked, not yet run):
 - `kv/datacoord/analyze_task_test.go`: the coordinate and legacy key, byte
   identity of a save, an add and a delete, a nil task rejected, `List` and
   `Get`, fail-closed decoding, and the composition with partition-stats
-  actions on the chunked fallback (the version pointer, a commit op, lands
-  last).
+  actions over the txn limit (`UpdateAtomic` fails without writing;
+  `Update` takes the chunked fallback in the caller's order).
 - Business tests in `datacoord/...`: mock expectations move from
   `ListSegmentChangeGroups` / `ListAnalyzeTasks` to `List`, and from
   `DropSegmentChangeGroups` / `SaveAnalyzeTask` to `Update`.
@@ -863,11 +872,6 @@ Hard cases that keep their typed paths for now:
   ts) so that each action can carry its own revision.
 - A check-only action, for a write that depends on a record it does not
   write (write skew), once a caller needs one.
-- Dropping commit markers for the types not migrated yet: a chunked
-  fallback in the caller's order and a final atomic `Update`, with
-  `SegmentEntry` split into binlogs and record
-  ([Commit markers](#commit-markers)). Required before segments and
-  DataViews migrate.
 - A wire identity for a type once the catalog server exists (the root can
   serve), since calls now pass a `*ModelType`.
 - IO that bypasses the catalog: the global ID allocator, the pk-index

@@ -41,7 +41,7 @@ func TestSegmentChangeEmptyOutputs(t *testing.T) {
 			schema := readinessStatsSchema()
 			schema.Version = 2
 			m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: schema, VChannelNames: []string{"ch-1"}})
-			manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+			manager := dataview.NewManager(m.Catalog, nil)
 			m.DataViewManager = manager
 			_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
 			require.NoError(t, err)

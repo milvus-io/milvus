@@ -223,7 +223,7 @@ func TestImportCommitCallbackRecordsPublishedFallbackLoadDemandOnce(t *testing.T
 	server.ddl = newDDLCallbacks(server)
 
 	err := func() error {
-		failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
+		failure := mockey.Mock((*datacoordkv.Catalog).Update).When(writesDataView).Return(context.DeadlineExceeded).Build()
 		defer failure.UnPatch()
 		return server.ddl.CommitImportV2AckCallback(ctx, result)
 	}()
@@ -289,7 +289,7 @@ func TestImportCommitCallbackRecordsTaskOutputsAfterStagingEnabledOnRetry(t *tes
 		return func(ids []int64) { recorded = append(recorded, ids) }
 	}
 
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
+	failure := mockey.Mock((*datacoordkv.Catalog).Update).When(writesDataView).Return(context.DeadlineExceeded).Build()
 	err := server.ddl.CommitImportV2AckCallback(ctx, result)
 	failure.UnPatch()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -510,7 +510,7 @@ func TestImportCommitCallbackAfterCollectionDrop(t *testing.T) {
 				imports, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 				require.NoError(t, err)
 				require.Equal(t, internalpb.ImportJobState_Completed, imports.GetJob(ctx, 1).GetState())
-				views, err := catalog.ListAllDataViews(ctx)
+				views, err := metastore.ListDataViews(ctx, catalog)
 				require.NoError(t, err)
 				require.Empty(t, views, "commit must not resurrect the deleted collection")
 			})
@@ -530,8 +530,15 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 		ID: 30, CollectionID: 100, PartitionID: 1, InsertChannel: "v1", State: commonpb.SegmentState_Flushed, IsImporting: true,
 		Binlogs: []*datapb.FieldBinlog{{FieldID: 100}},
 	}))
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
-	defer failure.UnPatch()
+	// Fail the DataView manager's save of the published snapshot.
+	var update func(*datacoordkv.Catalog, context.Context, ...metastore.UpdateAction) error
+	failure := mockey.Mock((*datacoordkv.Catalog).Update).Origin(&update).To(
+		func(c *datacoordkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+			if metastore.Writes(actions, metastore.DataViewType) {
+				return context.DeadlineExceeded
+			}
+			return update(c, ctx, actions...)
+		}).Build()
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	failure.UnPatch()
 	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(ctx, 1).GetState())
@@ -867,4 +874,9 @@ func failImportJobSave(fail func(job *datapb.ImportJob) bool) *mockey.Mocker {
 			}
 			return origin(kc, ctx, actions...)
 		}).Build()
+}
+
+// writesDataView matches a kv catalog Update that saves a DataView.
+func writesDataView(_ context.Context, actions ...metastore.UpdateAction) bool {
+	return metastore.Writes(actions, metastore.DataViewType)
 }

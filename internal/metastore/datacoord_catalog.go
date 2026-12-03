@@ -75,7 +75,4 @@ type DataCoordCatalog interface {
 	DropSegment(ctx context.Context, segment *datapb.SegmentInfo) error
 
 	GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool
-
-	GetCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) (int64, error)
-	DropCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) error
 }

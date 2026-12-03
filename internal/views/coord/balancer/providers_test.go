@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
@@ -28,8 +29,8 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	ctx := t.Context()
 	shardID := qviews.ShardID{ReplicaID: 10, VChannel: "by-dev-rootcoord-dml_0_1v0"}
 	for _, patch := range []*mockey.Mocker{
-		mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return(nil, nil).Build(),
-		mockey.Mock((*datacatalog.Catalog).SaveDataView).Return(nil).Build(),
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build(),
+		mockey.Mock((*datacatalog.Catalog).Update).Return(nil).Build(),
 
 		mockey.Mock((*stubSyncer).SyncViews).Return(nil).Build(),
 	} {

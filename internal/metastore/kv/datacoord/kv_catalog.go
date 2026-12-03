@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cockroachdb/errors"
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -37,7 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -385,6 +383,19 @@ func (kc *Catalog) buildAlterSegmentsKvs(ctx context.Context, segments []*datapb
 		kvs[k] = v
 	}
 
+	binlogKvs, removals, err := buildBinlogIncrementKvs(binlogs)
+	if err != nil {
+		return nil, nil, err
+	}
+	maps.Copy(kvs, binlogKvs)
+	return kvs, removals, nil
+}
+
+// buildBinlogIncrementKvs computes the per-FieldBinlog KV writes and the
+// removals of dropped binlog fields for binlog increments, without the
+// segment records.
+func buildBinlogIncrementKvs(binlogs []metastore.BinlogsIncrement) (kvs map[string]string, removals []string, err error) {
+	kvs = make(map[string]string)
 	for _, b := range binlogs {
 		segment := b.Segment
 
@@ -418,7 +429,6 @@ func (kc *Catalog) buildAlterSegmentsKvs(ctx context.Context, segments []*datapb
 					fid))
 		}
 	}
-
 	return kvs, removals, nil
 }
 
@@ -543,63 +553,6 @@ func (kc *Catalog) DropSegment(ctx context.Context, segment *datapb.SegmentInfo)
 	return nil
 }
 
-func (kc *Catalog) SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error {
-	key := buildDataViewVersionKey(
-		dataView.GetCollectionId(),
-		dataView.GetDataVersion().GetStreamingVersion(),
-		dataView.GetDataVersion().GetCompactVersion(),
-	)
-	value, err := proto.Marshal(dataView)
-	if err != nil {
-		return err
-	}
-	return kc.MetaKv.Save(ctx, key, string(value))
-}
-
-func (kc *Catalog) ListDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID))
-}
-
-func (kc *Catalog) ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/")
-}
-
-func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) ([]*viewpb.DataViewOfCollection, error) {
-	dataViews := make([]*viewpb.DataViewOfCollection, 0)
-	applyFn := func(key []byte, value []byte) error {
-		dataView := &viewpb.DataViewOfCollection{}
-		if err := proto.Unmarshal(value, dataView); err != nil {
-			// Skip one corrupt value instead of aborting the whole walk: a
-			// single unmarshalable key would otherwise fail ListAllDataViews
-			// on every attempt and block Coordinator startup (the manager's
-			// per-view validation can only run on values that unmarshal).
-			mlog.Warn(context.TODO(), "skip unmarshalable DataView key during ListAllDataViews",
-				mlog.String("key", string(key)),
-				mlog.Err(err))
-			return nil
-		}
-		dataViews = append(dataViews, dataView)
-		return nil
-	}
-
-	if err := kc.MetaKv.WalkWithPrefix(ctx, prefix, kc.paginationSize, applyFn); err != nil {
-		return nil, err
-	}
-	return dataViews, nil
-}
-
-func (kc *Catalog) DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error {
-	return kc.MetaKv.Remove(ctx, buildDataViewVersionKey(
-		collectionID,
-		dataVersion.GetStreamingVersion(),
-		dataVersion.GetCompactVersion(),
-	))
-}
-
-func (kc *Catalog) DropDataViews(ctx context.Context, collectionID int64) error {
-	return kc.MetaKv.RemoveWithPrefix(ctx, buildDataViewVersionPrefix(collectionID))
-}
-
 func (kc *Catalog) getBinlogsWithPrefix(ctx context.Context, binlogType storage.BinlogType, collectionID, partitionID,
 	segmentID typeutil.UniqueID,
 ) ([]string, []string, error) {
@@ -634,22 +587,4 @@ func (kc *Catalog) GcConfirm(ctx context.Context, collectionID, partitionID type
 		return false
 	}
 	return !exists
-}
-
-func (kc *Catalog) GetCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) (int64, error) {
-	key := buildCurrentPartitionStatsVersionPath(collID, partID, vChannel)
-	valueStr, err := kc.MetaKv.Load(ctx, key)
-	if err != nil {
-		if errors.Is(err, merr.ErrIoKeyNotFound) {
-			return 0, nil
-		}
-		return 0, err
-	}
-
-	return strconv.ParseInt(valueStr, 10, 64)
-}
-
-func (kc *Catalog) DropCurrentPartitionStatsVersion(ctx context.Context, collID, partID int64, vChannel string) error {
-	key := buildCurrentPartitionStatsVersionPath(collID, partID, vChannel)
-	return kc.MetaKv.Remove(ctx, key)
 }

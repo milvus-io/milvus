@@ -677,13 +677,14 @@ func (m *Meta) UpdateSegmentsInfoAndChangeGroups(ctx context.Context, groupActio
 }
 
 // UpdateSegmentsInfoAndChangeGroupsAndDataView is the batch publication
-// write: SegmentMeta operators, the DataView snapshot (compact_version +1)
-// and alive group actions land in one Update, so a group's members flip
-// visible and its superseded parents retire together with the new snapshot;
-// the terminal group record, the visibility marker of the publication, lands
-// in a second Update after it. A crash or failure between the two leaves an
-// interrupted publish that recovery completes. dataView may
-// be nil to commit SegmentMeta + groups alone (the dataview-less form).
+// write: SegmentMeta operators and alive group actions land first, so a
+// group's members flip visible and its superseded parents retire; the
+// DataView snapshot (compact_version +1) and the current partition stats
+// versions land next in one atomic Update; the terminal group record, the
+// visibility marker of the publication, lands last. A crash or failure
+// between them leaves an interrupted publish that recovery completes.
+// dataView may be nil to commit SegmentMeta + groups alone (the
+// dataview-less form).
 func (m *Meta) UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
 	return m.updateSegmentsInfoAndChangeGroups(ctx, dataView, groupActions, operators...)
 }
@@ -1153,6 +1154,10 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			publishedStats = append(publishedStats, info)
 		}
 	}
+	// The current partition stats versions, the DataView and the terminal
+	// group actions make the publication visible: they land together in a
+	// final UpdateAtomic, after every member/superseded op.
+	var visible []metastore.UpdateAction
 	if len(publishedStats) > 0 {
 		if m.PartitionStats == nil {
 			return merr.WrapErrServiceInternalMsg("partition stats metadata is unavailable for segment change publication")
@@ -1160,21 +1165,19 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		m.PartitionStats.Lock()
 		defer m.PartitionStats.Unlock()
 		for _, info := range publishedStats {
-			actions = append(actions, metastore.AddPartitionStats(info), metastore.SavePartitionStatsVersion(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), info.GetVersion()))
+			actions = append(actions, metastore.AddPartitionStats(info))
+			visible = append(visible, metastore.SavePartitionStatsVersion(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), info.GetVersion()))
 		}
 	}
-	// The DataView snapshot action is commit-marked (see kv_catalog.update.go):
-	// on the over-limit fallback it lands in the last txn of this Update,
-	// after every member/superseded op.
 	if dataView != nil {
-		actions = append(actions, metastore.SaveDataView(dataView))
+		visible = append(visible, metastore.SaveDataView(dataView))
 	}
 	// TERMINAL group actions (COMMITTED publish / FAILED / ABORTED) and group
-	// deletes are the visibility marker of the whole write: they go in a
-	// second Update, after the first one landed. A crash between the two
-	// leaves an alive group whose members and DataView already landed; the
-	// reconciler completes it (a READY group with visible members is an
-	// interrupted publish).
+	// deletes join them, so a group is never COMMITTED without its DataView
+	// nor the DataView published under an alive group. A crash before the
+	// final UpdateAtomic leaves an alive group whose members already landed;
+	// the reconciler completes it (a READY group with visible members is an
+	// interrupted publish) and recomputes the DataView.
 	var final []metastore.UpdateAction
 	for _, action := range groupActions {
 		entry, ok := action.Entry.(*model.SegmentChangeGroup)
@@ -1187,6 +1190,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			final = append(final, action)
 		}
 	}
+	visible = append(visible, final...)
 
 	// The composite write must keep retrying: catalog.Update is an idempotent
 	// overwrite of the same actions, so an in-function retry converges to a
@@ -1194,12 +1198,12 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	// effects — same as the flush semantics (UpdateSegmentsInfoAndDataView).
 	// retry.Do short-circuits InputError-typed errors unless an explicit
 	// RetryErr predicate is supplied, so AttemptAlways alone is not enough.
-	update := func(batch []metastore.UpdateAction) error {
+	update := func(write func(context.Context, ...metastore.UpdateAction) error, batch []metastore.UpdateAction) error {
 		if len(batch) == 0 {
 			return nil
 		}
 		err := retry.Do(ctx, func() error {
-			return m.Catalog.Update(ctx, batch...)
+			return write(ctx, batch...)
 		}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
 			retry.RetryErr(func(error) bool { return true }))
 		if err != nil {
@@ -1210,11 +1214,14 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		}
 		return err
 	}
-	// Memory follows each Update as it lands, so a failure of the second one
-	// leaves memory where the catalog is: an interrupted publish, as recovery
-	// would load it. The MetaStore emits segment metrics as segments are
-	// installed.
-	if err := update(actions); err != nil {
+	// Memory follows each publication as it lands, so a failure of a later
+	// Update leaves memory where the catalog is: an interrupted publish, as
+	// recovery would load it. The MetaStore emits segment metrics as segments
+	// are installed.
+	if err := update(m.Catalog.Update, actions); err != nil {
+		return err
+	}
+	if err := update(m.Catalog.UpdateAtomic, visible); err != nil {
 		return err
 	}
 	m.publishUpdatedSegments(lo.Values(updatePack.Segments))
@@ -1223,9 +1230,6 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	}
 	for _, action := range actions {
 		m.applySegmentChangeGroupActionMemoryLocked(action)
-	}
-	if err := update(final); err != nil {
-		return err
 	}
 	for _, action := range final {
 		m.applySegmentChangeGroupActionMemoryLocked(action)

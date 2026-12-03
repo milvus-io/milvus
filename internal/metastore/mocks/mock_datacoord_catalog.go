@@ -132,55 +132,6 @@ func (_c *DataCoordCatalog_AlterSegments_Call) RunAndReturn(run func(context.Con
 	return _c
 }
 
-// DropCurrentPartitionStatsVersion provides a mock function with given fields: ctx, collID, partID, vChannel
-func (_m *DataCoordCatalog) DropCurrentPartitionStatsVersion(ctx context.Context, collID int64, partID int64, vChannel string) error {
-	ret := _m.Called(ctx, collID, partID, vChannel)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DropCurrentPartitionStatsVersion")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64, int64, string) error); ok {
-		r0 = rf(ctx, collID, partID, vChannel)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// DataCoordCatalog_DropCurrentPartitionStatsVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropCurrentPartitionStatsVersion'
-type DataCoordCatalog_DropCurrentPartitionStatsVersion_Call struct {
-	*mock.Call
-}
-
-// DropCurrentPartitionStatsVersion is a helper method to define mock.On call
-//   - ctx context.Context
-//   - collID int64
-//   - partID int64
-//   - vChannel string
-func (_e *DataCoordCatalog_Expecter) DropCurrentPartitionStatsVersion(ctx interface{}, collID interface{}, partID interface{}, vChannel interface{}) *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call {
-	return &DataCoordCatalog_DropCurrentPartitionStatsVersion_Call{Call: _e.mock.On("DropCurrentPartitionStatsVersion", ctx, collID, partID, vChannel)}
-}
-
-func (_c *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call) Run(run func(ctx context.Context, collID int64, partID int64, vChannel string)) *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64), args[2].(int64), args[3].(string))
-	})
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call) Return(_a0 error) *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call) RunAndReturn(run func(context.Context, int64, int64, string) error) *DataCoordCatalog_DropCurrentPartitionStatsVersion_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // DropSegment provides a mock function with given fields: ctx, segment
 func (_m *DataCoordCatalog) DropSegment(ctx context.Context, segment *datapb.SegmentInfo) error {
 	ret := _m.Called(ctx, segment)
@@ -339,65 +290,6 @@ func (_c *DataCoordCatalog_Get_Call) Return(_a0 interface{}, _a1 metastore.Revis
 }
 
 func (_c *DataCoordCatalog_Get_Call) RunAndReturn(run func(context.Context, *metastore.ModelType, []string) (interface{}, metastore.Revision, error)) *DataCoordCatalog_Get_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// GetCurrentPartitionStatsVersion provides a mock function with given fields: ctx, collID, partID, vChannel
-func (_m *DataCoordCatalog) GetCurrentPartitionStatsVersion(ctx context.Context, collID int64, partID int64, vChannel string) (int64, error) {
-	ret := _m.Called(ctx, collID, partID, vChannel)
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetCurrentPartitionStatsVersion")
-	}
-
-	var r0 int64
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64, int64, string) (int64, error)); ok {
-		return rf(ctx, collID, partID, vChannel)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, int64, int64, string) int64); ok {
-		r0 = rf(ctx, collID, partID, vChannel)
-	} else {
-		r0 = ret.Get(0).(int64)
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, int64, int64, string) error); ok {
-		r1 = rf(ctx, collID, partID, vChannel)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// DataCoordCatalog_GetCurrentPartitionStatsVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCurrentPartitionStatsVersion'
-type DataCoordCatalog_GetCurrentPartitionStatsVersion_Call struct {
-	*mock.Call
-}
-
-// GetCurrentPartitionStatsVersion is a helper method to define mock.On call
-//   - ctx context.Context
-//   - collID int64
-//   - partID int64
-//   - vChannel string
-func (_e *DataCoordCatalog_Expecter) GetCurrentPartitionStatsVersion(ctx interface{}, collID interface{}, partID interface{}, vChannel interface{}) *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call {
-	return &DataCoordCatalog_GetCurrentPartitionStatsVersion_Call{Call: _e.mock.On("GetCurrentPartitionStatsVersion", ctx, collID, partID, vChannel)}
-}
-
-func (_c *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call) Run(run func(ctx context.Context, collID int64, partID int64, vChannel string)) *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64), args[2].(int64), args[3].(string))
-	})
-	return _c
-}
-
-func (_c *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call) Return(_a0 int64, _a1 error) *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call) RunAndReturn(run func(context.Context, int64, int64, string) (int64, error)) *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -624,6 +516,67 @@ func (_c *DataCoordCatalog_Update_Call) Return(_a0 error) *DataCoordCatalog_Upda
 }
 
 func (_c *DataCoordCatalog_Update_Call) RunAndReturn(run func(context.Context, ...metastore.UpdateAction) error) *DataCoordCatalog_Update_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateAtomic provides a mock function with given fields: ctx, actions
+func (_m *DataCoordCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	_va := make([]interface{}, len(actions))
+	for _i := range actions {
+		_va[_i] = actions[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateAtomic")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, ...metastore.UpdateAction) error); ok {
+		r0 = rf(ctx, actions...)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_UpdateAtomic_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateAtomic'
+type DataCoordCatalog_UpdateAtomic_Call struct {
+	*mock.Call
+}
+
+// UpdateAtomic is a helper method to define mock.On call
+//   - ctx context.Context
+//   - actions ...metastore.UpdateAction
+func (_e *DataCoordCatalog_Expecter) UpdateAtomic(ctx interface{}, actions ...interface{}) *DataCoordCatalog_UpdateAtomic_Call {
+	return &DataCoordCatalog_UpdateAtomic_Call{Call: _e.mock.On("UpdateAtomic",
+		append([]interface{}{ctx}, actions...)...)}
+}
+
+func (_c *DataCoordCatalog_UpdateAtomic_Call) Run(run func(ctx context.Context, actions ...metastore.UpdateAction)) *DataCoordCatalog_UpdateAtomic_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]metastore.UpdateAction, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(metastore.UpdateAction)
+			}
+		}
+		run(args[0].(context.Context), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_UpdateAtomic_Call) Return(_a0 error) *DataCoordCatalog_UpdateAtomic_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_UpdateAtomic_Call) RunAndReturn(run func(context.Context, ...metastore.UpdateAction) error) *DataCoordCatalog_UpdateAtomic_Call {
 	_c.Call.Return(run)
 	return _c
 }

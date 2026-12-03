@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -55,7 +56,7 @@ func TestChannelExists(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			metakv := mocks.NewMetaKv(t)
-			metakv.EXPECT().Load(ctx, buildChannelRemovePath("channel")).Return(tc.value, tc.loadErr).Once()
+			metakv.EXPECT().Load(ctx, "datacoord-meta/channel-removal/channel").Return(tc.value, tc.loadErr).Once()
 			exists, err := metastore.ChannelExists(ctx, NewCatalog(metakv, "", ""), "channel")
 			require.Equal(t, tc.exists, exists)
 			if tc.wantErr == nil {
@@ -76,7 +77,7 @@ func TestChannelFlag_LegacyEncoding(t *testing.T) {
 	catalog := NewCatalog(metakv, "", "")
 
 	require.NoError(t, catalog.Update(ctx, metastore.MarkChannelAdded("ch-1")))
-	stored, err := metakv.Load(ctx, buildChannelRemovePath("ch-1"))
+	stored, err := metakv.Load(ctx, "datacoord-meta/channel-removal/ch-1")
 	require.NoError(t, err)
 	require.Equal(t, "non-removed", stored)
 	exists, err := metastore.ChannelExists(ctx, catalog, "ch-1")
@@ -84,7 +85,7 @@ func TestChannelFlag_LegacyEncoding(t *testing.T) {
 	require.True(t, exists)
 
 	require.NoError(t, catalog.Update(ctx, metastore.DropChannelFlag("ch-1")))
-	_, err = metakv.Load(ctx, buildChannelRemovePath("ch-1"))
+	_, err = metakv.Load(ctx, "datacoord-meta/channel-removal/ch-1")
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 	exists, err = metastore.ChannelExists(ctx, catalog, "ch-1")
 	require.NoError(t, err)
@@ -100,7 +101,7 @@ func TestRemoveDroppedChannelFlags(t *testing.T) {
 			"legacy_channel_1": metastore.ChannelFlagRemoved,
 			"legacy_channel_2": metastore.ChannelFlagRemoved,
 		} {
-			require.NoError(t, metakv.Save(ctx, buildChannelRemovePath(channel), value))
+			require.NoError(t, metakv.Save(ctx, fmt.Sprintf("datacoord-meta/channel-removal/%v", channel), value))
 		}
 		catalog := NewCatalog(metakv, "", "")
 
@@ -110,7 +111,7 @@ func TestRemoveDroppedChannelFlags(t *testing.T) {
 		// Only the "removed" flags go; the live channel keeps its flag.
 		keys, _, err := metakv.LoadWithPrefix(ctx, ChannelRemovePrefix+"/")
 		require.NoError(t, err)
-		assert.Equal(t, []string{buildChannelRemovePath("live_channel")}, keys)
+		assert.Equal(t, []string{"datacoord-meta/channel-removal/live_channel"}, keys)
 
 		count, err = metastore.RemoveDroppedChannelFlags(ctx, catalog)
 		require.NoError(t, err)
@@ -131,7 +132,7 @@ func TestRemoveDroppedChannelFlags(t *testing.T) {
 			RunAndReturn(func(ctx context.Context, prefix string, _ int, fn func([]byte, []byte) error) error {
 				return fn([]byte("root/"+prefix+"ch1"), []byte(metastore.ChannelFlagRemoved))
 			})
-		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, []string{buildChannelRemovePath("ch1")}).
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, []string{"datacoord-meta/channel-removal/ch1"}).
 			Return(errors.New("mock error"))
 		_, err := metastore.RemoveDroppedChannelFlags(context.TODO(), NewCatalog(metakv, "root", ""))
 		assert.Error(t, err)

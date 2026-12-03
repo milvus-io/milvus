@@ -49,7 +49,7 @@ func (psm *PartitionStatsMeta) reloadFromKV() error {
 			psm.PartitionStatsInfos[info.GetVChannel()] = make(map[int64]*PartitionStatsInfo)
 		}
 		if _, ok := psm.PartitionStatsInfos[info.GetVChannel()][info.GetPartitionID()]; !ok {
-			currentPartitionStatsVersion, err := psm.catalog.GetCurrentPartitionStatsVersion(psm.ctx, info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel())
+			currentPartitionStatsVersion, err := metastore.GetCurrentPartitionStatsVersion(psm.ctx, psm.catalog, info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel())
 			if err != nil {
 				return err
 			}
@@ -117,7 +117,7 @@ func (psm *PartitionStatsMeta) SavePartitionStatsAndVersion(info *datapb.Partiti
 	psm.Lock()
 	defer psm.Unlock()
 
-	if err := psm.catalog.Update(psm.ctx,
+	if err := psm.catalog.UpdateAtomic(psm.ctx,
 		metastore.AddPartitionStats(info),
 		metastore.SavePartitionStatsVersion(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), currentVersion),
 	); err != nil {

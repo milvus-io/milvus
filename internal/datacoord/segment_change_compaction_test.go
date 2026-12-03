@@ -74,7 +74,7 @@ func seedMixProducerWithTransformStarts(t *testing.T, starts map[string]uint64) 
 		})))
 	}
 	m.SetSegmentsCompacting(t.Context(), []int64{2001, 2002}, true)
-	manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	manager := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = manager
 	_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}, TransformStarts: starts})
 	require.NoError(t, err)

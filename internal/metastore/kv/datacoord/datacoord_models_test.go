@@ -134,11 +134,16 @@ func TestDataCoordModelTypes(t *testing.T) {
 		},
 		{
 			metastore.ChannelCheckpointType, metastore.SaveChannelCheckpoint("ch-v0", checkpoint),
-			metastore.DropChannelCheckpoint("ch-v0"), buildChannelCPKey("ch-v0"), protoBytes(checkpoint),
+			metastore.DropChannelCheckpoint("ch-v0"), "datacoord-meta/channel-cp/ch-v0", protoBytes(checkpoint),
 		},
 		{
 			metastore.PartitionStatsInfoType, metastore.AddPartitionStats(statsInfo), metastore.DropPartitionStats(statsInfo),
 			"datacoord-meta/partition-stats/1/2/ch-v0/7", protoBytes(statsInfo),
+		},
+		{
+			metastore.PartitionStatsVersionType, metastore.SavePartitionStatsVersion(1, 2, "ch-v0", 7),
+			metastore.UpdateAction{Type: metastore.ActionDelete, Entry: &metastore.PartitionStatsVersion{CollectionID: 1, PartitionID: 2, VChannel: "ch-v0"}},
+			"datacoord-meta/current-partition-stats-version/1/2/ch-v0", "7",
 		},
 	}
 	for _, tt := range tests {
@@ -166,6 +171,27 @@ func TestDataCoordModelTypes(t *testing.T) {
 	}
 }
 
+// TestGetCurrentPartitionStatsVersion covers a missing version, which reads
+// as 0, and a stored value that is not a number.
+func TestGetCurrentPartitionStatsVersion(t *testing.T) {
+	ctx := context.Background()
+	metakv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(metakv, "", "")
+
+	version, err := metastore.GetCurrentPartitionStatsVersion(ctx, catalog, 1, 2, "ch-v0")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), version)
+
+	require.NoError(t, catalog.Update(ctx, metastore.SavePartitionStatsVersion(1, 2, "ch-v0", 7)))
+	version, err = metastore.GetCurrentPartitionStatsVersion(ctx, catalog, 1, 2, "ch-v0")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), version)
+
+	require.NoError(t, metakv.Save(ctx, "datacoord-meta/current-partition-stats-version/1/2/ch-v0", "x"))
+	_, err = metastore.GetCurrentPartitionStatsVersion(ctx, catalog, 1, 2, "ch-v0")
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
 // TestChannelCheckpoint_NamedAfterItsKey covers a checkpoint whose position
 // names another channel: it is saved under the vchannel the caller names,
 // and a stored one (as 2.2.2 wrote) loads named after its key.
@@ -185,7 +211,7 @@ func TestChannelCheckpoint_NamedAfterItsKey(t *testing.T) {
 
 	value, err := proto.Marshal(pos)
 	require.NoError(t, err)
-	require.NoError(t, metakv.Save(ctx, buildChannelCPKey("ch-v1"), string(value)))
+	require.NoError(t, metakv.Save(ctx, "datacoord-meta/channel-cp/ch-v1", string(value)))
 	positions, err = metastore.ListChannelCheckpoints(ctx, catalog)
 	require.NoError(t, err)
 	require.Len(t, positions, 2)

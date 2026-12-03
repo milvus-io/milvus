@@ -19,6 +19,7 @@ package metastore
 import (
 	"context"
 	"reflect"
+	"strconv"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -173,8 +174,8 @@ var PartitionStatsInfoType = registerProtoType("datacoord-meta/partition-stats",
 
 // AddPartitionStats returns an UpdateAction that creates or replaces info.
 // In a clustering publication it precedes the SavePartitionStatsVersion
-// action that repoints the current version to it; the version pointer is a
-// commit marker and lands last.
+// action that repoints the current version to it; the version pointer goes
+// in the publication's final UpdateAtomic.
 func AddPartitionStats(info *datapb.PartitionStatsInfo) UpdateAction { return save(info) }
 
 // DropPartitionStats returns an UpdateAction that removes info. A
@@ -188,4 +189,72 @@ func DropPartitionStats(info *datapb.PartitionStatsInfo) UpdateAction {
 		VChannel:     info.GetVChannel(),
 		Version:      info.GetVersion(),
 	})
+}
+
+// PartitionStatsVersion is the current partition stats version of a
+// channel partition: the version of the PartitionStatsInfo that queries
+// use.
+type PartitionStatsVersion struct {
+	CollectionID int64
+	PartitionID  int64
+	VChannel     string
+	Version      int64
+}
+
+// PartitionStatsVersionType is the model type of current partition stats
+// versions, stored as the bare decimal Version at
+// datacoord-meta/current-partition-stats-version/{collectionID}/{partitionID}/{vchannel}.
+// The identity is taken from the key.
+var PartitionStatsVersionType = RegisterModelType(ModelType{
+	Root:   "datacoord-meta/current-partition-stats-version",
+	Depth:  3,
+	GoType: reflect.TypeOf((*PartitionStatsVersion)(nil)),
+	Coordinate: func(v any) []string {
+		p := v.(*PartitionStatsVersion)
+		return []string{id(p.CollectionID), id(p.PartitionID), p.VChannel}
+	},
+	Marshal: func(v any) ([]byte, error) {
+		return []byte(id(v.(*PartitionStatsVersion).Version)), nil
+	},
+	Unmarshal: func(coordinate []string, value []byte) (any, error) {
+		version, err := strconv.ParseInt(string(value), 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid current partition stats version %q", value)
+		}
+		p := &PartitionStatsVersion{Version: version}
+		if len(coordinate) == 3 {
+			p.VChannel = coordinate[2]
+			if p.CollectionID, err = strconv.ParseInt(coordinate[0], 10, 64); err == nil {
+				p.PartitionID, err = strconv.ParseInt(coordinate[1], 10, 64)
+			}
+			if err != nil {
+				return nil, merr.WrapErrDataIntegrity(err, "invalid current partition stats version key %q", coordinate)
+			}
+		}
+		return p, nil
+	},
+})
+
+// SavePartitionStatsVersion returns an UpdateAction that repoints a
+// channel partition's current partition stats version.
+func SavePartitionStatsVersion(collectionID, partitionID int64, vchannel string, version int64) UpdateAction {
+	return save(&PartitionStatsVersion{
+		CollectionID: collectionID,
+		PartitionID:  partitionID,
+		VChannel:     vchannel,
+		Version:      version,
+	})
+}
+
+// GetCurrentPartitionStatsVersion returns the current partition stats
+// version of a channel partition, 0 when it has none.
+func GetCurrentPartitionStatsVersion(ctx context.Context, c GenericCatalog, collectionID, partitionID int64, vchannel string) (int64, error) {
+	v, _, err := c.Get(ctx, PartitionStatsVersionType, []string{id(collectionID), id(partitionID), vchannel})
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return v.(*PartitionStatsVersion).Version, nil
 }

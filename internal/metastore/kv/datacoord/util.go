@@ -264,10 +264,6 @@ func buildSegmentKv(segment *datapb.SegmentInfo) (string, string, error) {
 	return key, segBytes, nil
 }
 
-func buildCurrentPartitionStatsVersionPath(collID, partID int64, channel string) string {
-	return fmt.Sprintf("%s/%d/%d/%s", PartitionStatsCurrentVersionPrefix, collID, partID, channel)
-}
-
 // buildSegmentPath common logic mapping segment info to corresponding key in kv store
 func buildSegmentPath(collectionID typeutil.UniqueID, partitionID typeutil.UniqueID, segmentID typeutil.UniqueID) string {
 	return fmt.Sprintf("%s/%d/%d/%d", SegmentPrefix, collectionID, partitionID, segmentID)
@@ -317,12 +313,4 @@ func buildCollectionPrefix(collectionID typeutil.UniqueID) string {
 
 func buildPartitionPrefix(collectionID, partitionID typeutil.UniqueID) string {
 	return fmt.Sprintf("%s/%d/%d/", SegmentPrefix, collectionID, partitionID)
-}
-
-func buildDataViewVersionPrefix(collectionID int64) string {
-	return fmt.Sprintf("%s/%d/versions/", DataViewPrefix, collectionID)
-}
-
-func buildDataViewVersionKey(collectionID, streamingVersion, compactVersion int64) string {
-	return fmt.Sprintf("%s/%d/versions/%d/%d", DataViewPrefix, collectionID, streamingVersion, compactVersion)
 }
