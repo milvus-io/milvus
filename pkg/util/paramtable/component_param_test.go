@@ -1710,15 +1710,15 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.ExternalCollectionUseTakeForOutput.Key, "false")
 		assert.False(t, Params.ExternalCollectionUseTakeForOutput.GetAsBool())
 		defer params.Reset(Params.TakeForOutputResultCountLimit.Key)
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "0")
 		assert.Equal(t, int64(0), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "2048")
 		assert.Equal(t, int64(2048), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "-1")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "invalid")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 
 		// test CatchUpStreamingDataTsLag parameter
 		assert.Equal(t, 1*time.Second, Params.CatchUpStreamingDataTsLag.GetAsDurationByParse())
