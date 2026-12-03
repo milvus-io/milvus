@@ -2595,7 +2595,7 @@ func TestAsyncLoadSchedulingWeights(t *testing.T) {
 	pt := &ComponentParam{}
 	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
 	item := &pt.QueryNodeCfg.LoadSchedulingWeights
-	field, ok := reflect.TypeOf(pt.QueryNodeCfg).FieldByName("LoadSchedulingWeights")
+	field, ok := reflect.TypeOf(&pt.QueryNodeCfg).Elem().FieldByName("LoadSchedulingWeights")
 	require.True(t, ok)
 	assert.Equal(t, "true", field.Tag.Get("refreshable"))
 	assert.False(t, item.Export)
