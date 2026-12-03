@@ -20,10 +20,13 @@ import (
 	"context"
 	"math/rand"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -37,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -354,6 +358,78 @@ func (s *StreamingForwardSuite) checkDeleteFailureOwner(policy string) {
 	currentVersion := dist.current.Load().version
 	s.Equal(previousSnapshot.version+1, currentVersion)
 	s.Equal([]int64{currentVersion}, notifiedVersions)
+}
+
+func TestDeleteWaitsForSiblingFailures(t *testing.T) {
+	for _, policy := range []string{StreamingForwardPolicyBF, StreamingForwardPolicyDirect} {
+		t.Run(policy, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				siblingStarted := make(chan struct{})
+				siblingCanceled := make(chan struct{})
+				releaseSibling := make(chan struct{})
+				// The second RPC is in flight when the first fails. Keep its reply pending after cancellation.
+				waitForTurn := func(rpcCtx context.Context, first bool) {
+					if first {
+						select {
+						case <-siblingStarted:
+						case <-ctx.Done():
+						}
+						return
+					}
+					close(siblingStarted)
+					<-rpcCtx.Done()
+					close(siblingCanceled)
+					<-releaseSibling
+				}
+
+				sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
+				worker := cluster.NewMockWorker(t)
+				entries := []SegmentEntry{{SegmentID: 101}, {SegmentID: 102}}
+				first := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, Timestamps: []uint64{1}, RowCount: 1}
+				done := make(chan []int64, 1)
+				want := []int64{102}
+				if policy == StreamingForwardPolicyBF {
+					want = []int64{101, 102}
+					worker.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteRequest) error {
+						waitForTurn(rpcCtx, req.GetSegmentId() == 101)
+						return merr.ErrNodeNotFound
+					}).Twice()
+					go func() {
+						done <- sd.applyDelete(ctx, 10, worker, func(int64) (DeleteData, bool) { return first, true }, entries, querypb.DataScope_Historical)
+					}()
+				} else {
+					second := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(2)}, Timestamps: []uint64{2}, RowCount: 1}
+					worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
+						firstRequest := req.GetTimestamps()[0] == 1
+						waitForTurn(rpcCtx, firstRequest)
+						if firstRequest {
+							// Exhaust ordinary RPC retries to exercise cancellation by the collector.
+							return nil, merr.ErrServiceUnavailable
+						}
+						return &querypb.DeleteBatchResponse{FailedIds: []int64{102}}, nil
+					})
+					go func() {
+						done <- sd.applyDeleteBatch(ctx, 10, worker, []*DeleteData{&first, &second}, entries, querypb.DataScope_Historical)
+					}()
+				}
+				select {
+				case <-siblingCanceled:
+				case <-ctx.Done():
+				}
+				synctest.Wait()
+				close(releaseSibling)
+				require.NoError(t, ctx.Err(), "the collector must cancel the sibling before the parent deadline")
+				select {
+				case failed := <-done:
+					require.ElementsMatch(t, want, failed)
+				case <-ctx.Done():
+					t.Fatal("delete did not finish after releasing the second RPC")
+				}
+			})
+		})
+	}
 }
 
 func TestStreamingForward(t *testing.T) {

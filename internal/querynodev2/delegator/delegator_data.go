@@ -437,8 +437,16 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 			futures = append(futures, future)
 		}
 	}
-	conc.AwaitAll(futures...)
+	waitForDeleteResults(futures, cancel)
 	return offlineSegments.Collect()
+}
+
+func waitForDeleteResults(futures []*conc.Future[struct{}], cancel context.CancelFunc) {
+	if err := conc.AwaitAll(futures...); err != nil {
+		// Cancel outstanding RPCs on failure, then let every task record its result.
+		cancel()
+		_ = conc.BlockOnAll(futures...)
+	}
 }
 
 // addGrowing add growing segment record for delegator.
