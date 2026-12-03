@@ -50,9 +50,8 @@ func (m *Meta) ClusterScopeLive(scope *clusteringpb.ClusterScope) bool {
 	return false
 }
 
-// FreezeClusterInputs records selected inputs and scope L2 group boundaries
-// from one pinned DataView. The coordinator persists the result with
-// the attempt. Publication repeats the same check under the segment writer locks.
+// FreezeClusterInputs records selected inputs (or maintenance deltas) from one
+// pinned DataView. Publication repeats the same check under segment writer locks.
 func (m *Meta) FreezeClusterInputs(ctx context.Context, g *model.SegmentChangeGroup) (string, error) {
 	if m.DataViewManager == nil || g == nil || !g.HasCluster() {
 		return "", merr.WrapErrServiceNotReadyMsg("cluster input freeze requires a group and DataView")
@@ -77,8 +76,30 @@ func (m *Meta) FreezeClusterInputs(ctx context.Context, g *model.SegmentChangeGr
 			break
 		}
 	}
-	if !proto.Equal(bound, g.Cluster.ExpectedSnapshot) {
-		return "", merr.WrapErrDataIntegrityMsg("cluster predecessor changed before input freeze")
+	switch g.Cluster.EffectiveKind() {
+	case model.ClusterChangeKindDeltaAppend:
+		if bound == nil || clusterutil.EffectiveRefTopologyVersion(bound) != g.Cluster.TopologyVersion {
+			return "", merr.WrapErrDataIntegrityMsg("cluster topology changed before delta input freeze")
+		}
+	case model.ClusterChangeKindMaintenance:
+		if !proto.Equal(bound, g.Cluster.ExpectedSnapshot) {
+			return "", merr.WrapErrDataIntegrityMsg("cluster predecessor changed before maintenance input freeze")
+		}
+		presentDeltas := make(map[int64]bool, len(part.GetClusterDeltas()))
+		for _, d := range part.GetClusterDeltas() {
+			if proto.Equal(d.GetScope(), scope) {
+				presentDeltas[d.GetDeltaId()] = true
+			}
+		}
+		for _, id := range g.Cluster.ConsumedDeltaIDs {
+			if !presentDeltas[id] {
+				return "", merr.WrapErrDataIntegrityMsg("cluster maintenance delta %d missing before freeze", id)
+			}
+		}
+	default:
+		if !proto.Equal(bound, g.Cluster.ExpectedSnapshot) {
+			return "", merr.WrapErrDataIntegrityMsg("cluster predecessor changed before input freeze")
+		}
 	}
 	return m.clusterInputRevisions(g, part.GetSegmentIds(), false)
 }
@@ -98,9 +119,11 @@ func sameClusterAttempt(current, supplied *model.SegmentChangeGroup) bool {
 	}
 	cc, sc := current.Cluster, supplied.Cluster
 	return current.GroupID == supplied.GroupID && current.SourceJobID == supplied.SourceJobID && current.Source == supplied.Source &&
-		cc.Attempt == sc.Attempt && cc.InputDigest == sc.InputDigest && cc.FullRetrain == sc.FullRetrain &&
+		cc.EffectiveKind() == sc.EffectiveKind() &&
+		cc.Attempt == sc.Attempt && cc.TopologyVersion == sc.TopologyVersion && cc.InputDigest == sc.InputDigest && cc.FullRetrain == sc.FullRetrain &&
 		cc.Finalized == sc.Finalized && proto.Equal(cc.ExpectedSnapshot, sc.ExpectedSnapshot) &&
-		proto.Equal(cc.CandidateSnapshot, sc.CandidateSnapshot) && proto.Equal(cc.PublishedSnapshot, sc.PublishedSnapshot)
+		proto.Equal(cc.CandidateSnapshot, sc.CandidateSnapshot) && proto.Equal(cc.PublishedSnapshot, sc.PublishedSnapshot) &&
+		proto.Equal(cc.ProducedDelta, sc.ProducedDelta) && slices.Equal(cc.ConsumedDeltaIDs, sc.ConsumedDeltaIDs)
 }
 
 func matchesProducerClusterReservation(current, supplied *model.SegmentChangeGroup) bool {
@@ -114,16 +137,17 @@ func matchesProducerClusterReservation(current, supplied *model.SegmentChangeGro
 		return false
 	}
 	cc, sc := current.Cluster, supplied.Cluster
-	// Recover a reservation after its worker chose R0 instead of the reserved R1.
-	return sc.AwaitingOutputs && cc.CandidateSnapshot != nil && sc.CandidateSnapshot != nil &&
+	if cc.EffectiveKind() != sc.EffectiveKind() {
+		return false
+	}
+	return sc.AwaitingOutputs &&
 		current.GroupID == supplied.GroupID && current.SourceJobID == supplied.SourceJobID &&
-		cc.Attempt == sc.Attempt && cc.InputDigest == sc.InputDigest &&
+		cc.Attempt == sc.Attempt && cc.TopologyVersion == sc.TopologyVersion && cc.InputDigest == sc.InputDigest &&
 		proto.Equal(cc.CandidateSnapshot, sc.CandidateSnapshot) &&
 		proto.Equal(cc.ExpectedSnapshot, sc.ExpectedSnapshot)
 }
 
-// Decode the chosen descriptor once outside the segment writer locks. The
-// commit operator checks the actual post-write physical outputs against it.
+// Decode the chosen descriptor (or stat the produced delta) once outside the segment writer locks.
 func (m *Meta) prepareClusterPublication(ctx context.Context, g *model.SegmentChangeGroup) (UpdateOperator, error) {
 	hasRows := slices.ContainsFunc(g.NewSegmentIDs, func(id int64) bool { return !isEmptySegmentChangeOutput(m.GetSegment(ctx, id)) })
 	groups, err := loadClusterPublicationGroups(ctx, g, m.ChunkManager, hasRows)
@@ -138,10 +162,10 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		return merr.WrapErrDataIntegrityMsg("cluster group %d lacks its registered attempt or prepared DataView", g.GroupID)
 	}
 	c := g.Cluster
-	target := c.PublishedSnapshot
+	kind := c.EffectiveKind()
 	scope := c.Scope()
-	if !proto.Equal(c.ExpectedSnapshot, pack.clusterState.ExpectedSnapshot) || !proto.Equal(target, pack.clusterState.PublishedSnapshot) || c.Attempt <= 0 || c.InputDigest == "" {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d lacks its registered attempt or prepared DataView", g.GroupID)
+	if c.Attempt <= 0 || c.InputDigest == "" {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d lacks its registered attempt or input digest", g.GroupID)
 	}
 	if !m.ClusterScopeLive(scope) {
 		return ErrSegmentChangeGroupCollectionDropped
@@ -153,13 +177,56 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 	if part == nil {
 		return merr.WrapErrDataIntegrityMsg("cluster group %d target partition is absent from commit marker", g.GroupID)
 	}
-	if target == nil {
-		if c.ExpectedSnapshot != nil || slices.ContainsFunc(part.GetClusterStats(), func(ref *clusteringpb.ClusterSnapshotRef) bool { return proto.Equal(ref.GetScope(), scope) }) {
-			return merr.WrapErrDataIntegrityMsg("empty R0 cluster group %d has unexpected snapshot binding in commit marker", g.GroupID)
+
+	if kind == model.ClusterChangeKindMaintenance {
+		target := c.PublishedSnapshot
+		if !proto.Equal(c.ExpectedSnapshot, pack.clusterState.ExpectedSnapshot) || !proto.Equal(target, pack.clusterState.PublishedSnapshot) {
+			return merr.WrapErrDataIntegrityMsg("cluster maintenance group %d lacks matching prepared DataView", g.GroupID)
 		}
-	} else if !slices.ContainsFunc(part.GetClusterStats(), func(ref *clusteringpb.ClusterSnapshotRef) bool { return proto.Equal(ref, target) }) {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d target snapshot is absent from commit marker", g.GroupID)
+		if !slices.ContainsFunc(part.GetClusterStats(), func(ref *clusteringpb.ClusterSnapshotRef) bool { return proto.Equal(ref, target) }) {
+			return merr.WrapErrDataIntegrityMsg("cluster maintenance group %d target snapshot is absent from commit marker", g.GroupID)
+		}
+		consumed := typeutil.NewUniqueSet(c.ConsumedDeltaIDs...)
+		for _, d := range part.GetClusterDeltas() {
+			if proto.Equal(d.GetScope(), scope) && consumed.Contain(d.GetDeltaId()) {
+				return merr.WrapErrDataIntegrityMsg("cluster maintenance group %d failed to remove consumed delta %d", g.GroupID, d.GetDeltaId())
+			}
+		}
+		return nil
 	}
+
+	if kind == model.ClusterChangeKindDeltaAppend {
+		// Check topology version and delta inclusion unless optional (Mix on superseded topology).
+		var currentSnap *clusteringpb.ClusterSnapshotRef
+		for _, ref := range part.GetClusterStats() {
+			if proto.Equal(ref.GetScope(), scope) {
+				currentSnap = ref
+				break
+			}
+		}
+		sameTopology := currentSnap != nil && clusterutil.EffectiveRefTopologyVersion(currentSnap) == c.TopologyVersion
+		if g.Source == model.SegmentChangeSourceClustering && !sameTopology {
+			return merr.WrapErrDataIntegrityMsg("cluster delta group %d topology %d mismatched commit marker", g.GroupID, c.TopologyVersion)
+		}
+		if c.ProducedDelta != nil && sameTopology && !recovery {
+			if !slices.ContainsFunc(part.GetClusterDeltas(), func(d *clusteringpb.ClusterDeltaRef) bool { return proto.Equal(d, c.ProducedDelta) }) {
+				return merr.WrapErrDataIntegrityMsg("cluster delta group %d produced delta %d absent from commit marker", g.GroupID, c.ProducedDelta.GetDeltaId())
+			}
+		}
+	} else {
+		target := c.PublishedSnapshot
+		if !proto.Equal(c.ExpectedSnapshot, pack.clusterState.ExpectedSnapshot) || !proto.Equal(target, pack.clusterState.PublishedSnapshot) {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d lacks its registered attempt or prepared DataView", g.GroupID)
+		}
+		if target == nil {
+			if c.ExpectedSnapshot != nil || slices.ContainsFunc(part.GetClusterStats(), func(ref *clusteringpb.ClusterSnapshotRef) bool { return proto.Equal(ref.GetScope(), scope) }) {
+				return merr.WrapErrDataIntegrityMsg("empty R0 cluster group %d has unexpected snapshot binding in commit marker", g.GroupID)
+			}
+		} else if !slices.ContainsFunc(part.GetClusterStats(), func(ref *clusteringpb.ClusterSnapshotRef) bool { return proto.Equal(ref, target) }) {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d target snapshot is absent from commit marker", g.GroupID)
+		}
+	}
+
 	outputs := typeutil.NewUniqueSet(g.NewSegmentIDs...)
 	before := slices.Clone(g.SupersededSegmentIDs)
 	var nonempty bool
@@ -178,8 +245,10 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		if seg.GetLevel() != datapb.SegmentLevel_L2 || seg.GetClusterSnapshotVersion() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("cluster output %d lacks complete L2 cluster metadata", id)
 		}
-		if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
-			return merr.WrapErrDataIntegrityMsg("cluster output %d uses group %d outside its chosen snapshot", id, seg.GetClusterGroupId())
+		if len(pack.clusterOutputGroups) > 0 {
+			if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
+				return merr.WrapErrDataIntegrityMsg("cluster output %d uses group %d outside its chosen snapshot", id, seg.GetClusterGroupId())
+			}
 		}
 		if m.ChunkManager == nil {
 			return merr.WrapErrServiceNotReadyMsg("cluster output validation requires a storage root")
@@ -207,17 +276,22 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		}
 		nonempty = true
 	}
-	if nonempty && target == nil {
-		return merr.WrapErrDataIntegrityMsg("nonempty cluster group %d lacks its published snapshot", g.GroupID)
-	}
-	if len(g.SupersededSegmentIDs) > 0 && !nonempty && !proto.Equal(c.ExpectedSnapshot, target) {
-		return merr.WrapErrDataIntegrityMsg("empty cluster group %d changed its immutable snapshot", g.GroupID)
+	if kind == model.ClusterChangeKindTopologyReplace {
+		target := c.PublishedSnapshot
+		if nonempty && target == nil {
+			return merr.WrapErrDataIntegrityMsg("nonempty cluster group %d lacks its published snapshot", g.GroupID)
+		}
+		if len(g.SupersededSegmentIDs) > 0 && !nonempty && !proto.Equal(c.ExpectedSnapshot, target) {
+			return merr.WrapErrDataIntegrityMsg("empty cluster group %d changed its immutable snapshot", g.GroupID)
+		}
 	}
 	for _, id := range part.GetSegmentIds() {
 		if !outputs.Contain(id) {
-			if seg := pack.Segments[id]; seg != nil && seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetClusterFieldId() == fieldID && len(pack.clusterOutputGroups) > 0 {
-				if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
-					return merr.WrapErrDataIntegrityMsg("cluster group %d left segment %d with group %d outside target snapshot", g.GroupID, id, seg.GetClusterGroupId())
+			if kind == model.ClusterChangeKindTopologyReplace {
+				if seg := pack.Segments[id]; seg != nil && seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetClusterFieldId() == fieldID && len(pack.clusterOutputGroups) > 0 {
+					if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
+						return merr.WrapErrDataIntegrityMsg("cluster group %d left segment %d with group %d outside target snapshot", g.GroupID, id, seg.GetClusterGroupId())
+					}
 				}
 			}
 			before = append(before, id)
@@ -312,6 +386,18 @@ func (m *Meta) indexClusterOutputsLocked(groupID int64, ids []int64) {
 	}
 }
 
+func scopesOverlapRepairGroups(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, ga := range a {
+		if slices.Contains(b, ga) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Meta) validateClusterReservationLocked(g *model.SegmentChangeGroup) error {
 	if m.segmentChangeGroups[g.GroupID] == nil {
 		for _, id := range g.NewSegmentIDs {
@@ -323,8 +409,11 @@ func (m *Meta) validateClusterReservationLocked(g *model.SegmentChangeGroup) err
 			return err
 		}
 	}
+	kind := g.Cluster.EffectiveKind()
+	scope := g.Cluster.Scope()
 	candidate := clusterCandidate(g)
-	reserveVersion := !proto.Equal(candidate, g.Cluster.ExpectedSnapshot)
+	reserveVersion := candidate != nil && !proto.Equal(candidate, g.Cluster.ExpectedSnapshot)
+
 	for _, other := range m.segmentChangeGroups {
 		if other.GroupID == g.GroupID || !other.HasCluster() {
 			continue
@@ -332,11 +421,34 @@ func (m *Meta) validateClusterReservationLocked(g *model.SegmentChangeGroup) err
 		if other.SourceJobID == g.SourceJobID && (other.State == model.SegmentChangeStateCommitted || !other.IsTerminal() || other.Cluster.Attempt >= g.Cluster.Attempt) {
 			return merr.WrapErrDataIntegrityMsg("cluster plan %d is already owned by group %d", g.SourceJobID, other.GroupID)
 		}
-		if !other.IsTerminal() && other.PartitionID == g.PartitionID && other.VChannel == g.VChannel {
-			return merr.WrapErrCompactionPlanConflict("another cluster producer owns this partition and channel")
+		if !other.IsTerminal() {
+			otherKind := other.Cluster.EffectiveKind()
+			samePartChan := other.PartitionID == g.PartitionID && other.VChannel == g.VChannel
+			sameScope := proto.Equal(other.Cluster.Scope(), scope)
+			switch kind {
+			case model.ClusterChangeKindTopologyReplace:
+				// TopologyReplace (R0 / FullRetrain) is exclusive against every active cluster group on partition+channel.
+				if samePartChan {
+					return merr.WrapErrCompactionPlanConflict("another cluster producer owns this partition and channel")
+				}
+			case model.ClusterChangeKindMaintenance:
+				// Maintenance is single-writer per scope and mutually exclusive with TopologyReplace on partition+channel.
+				if (otherKind == model.ClusterChangeKindTopologyReplace && samePartChan) ||
+					(otherKind == model.ClusterChangeKindMaintenance && sameScope) {
+					return merr.WrapErrCompactionPlanConflict("another cluster maintenance or topology writer owns this scope")
+				}
+			case model.ClusterChangeKindDeltaAppend:
+				// Concurrent DeltaAppend is blocked only by TopologyReplace or overlapping RepairGroupIDs.
+				if otherKind == model.ClusterChangeKindTopologyReplace && samePartChan {
+					return merr.WrapErrCompactionPlanConflict("a topology replacement owns this partition and channel")
+				}
+				if otherKind == model.ClusterChangeKindDeltaAppend && sameScope && scopesOverlapRepairGroups(g.Cluster.RepairGroupIDs, other.Cluster.RepairGroupIDs) {
+					return merr.WrapErrCompactionPlanConflict("another cluster repair owns one of the same L2 groups")
+				}
+			}
 		}
 		used := clusterCandidate(other)
-		if reserveVersion && used.GetVersion() == candidate.GetVersion() && proto.Equal(used.GetScope(), candidate.GetScope()) {
+		if reserveVersion && used != nil && used.GetVersion() == candidate.GetVersion() && proto.Equal(used.GetScope(), candidate.GetScope()) {
 			return merr.WrapErrDataIntegrityMsg("cluster candidate version %d was already reserved", candidate.GetVersion())
 		}
 	}
@@ -344,8 +456,6 @@ func (m *Meta) validateClusterReservationLocked(g *model.SegmentChangeGroup) err
 }
 
 // MaterializeClusterAttempt stages the producer outputs once. Sort can now rewrite them.
-// The complete result is sealed before its first catalog chunk, then replayed
-// idempotently until every private segment and the materialized group are durable.
 func (m *Meta) MaterializeClusterAttempt(ctx context.Context, reservation *model.SegmentChangeGroup, outputs []*SegmentInfo) (*model.SegmentChangeGroup, error) {
 	return m.MaterializeClusterAttemptWithWorkerDecision(ctx, reservation, outputs, "", false, nil)
 }
@@ -362,14 +472,44 @@ func (m *Meta) MaterializeClusterAttemptWithWorkerDecision(
 	snapshotDecided bool,
 	decidedSnapshot *clusteringpb.ClusterSnapshotRef,
 ) (*model.SegmentChangeGroup, error) {
-	if reservation == nil || !reservation.HasCluster() || reservation.Cluster.CandidateSnapshot == nil {
+	return m.MaterializeClusterAttemptWithResult(ctx, reservation, outputs, driftPartialPath, nil, snapshotDecided, decidedSnapshot)
+}
+
+func (m *Meta) MaterializeClusterAttemptWithResult(
+	ctx context.Context,
+	reservation *model.SegmentChangeGroup,
+	outputs []*SegmentInfo,
+	driftPartialPath string,
+	producedDelta *clusteringpb.ClusterDeltaRef,
+	snapshotDecided bool,
+	decidedSnapshot *clusteringpb.ClusterSnapshotRef,
+) (*model.SegmentChangeGroup, error) {
+	if reservation == nil || !reservation.HasCluster() {
 		return nil, merr.WrapErrDataIntegrityMsg("missing cluster reservation")
+	}
+	kind := reservation.Cluster.EffectiveKind()
+	if kind != model.ClusterChangeKindDeltaAppend && reservation.Cluster.CandidateSnapshot == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("missing cluster candidate snapshot reservation")
+	}
+	if kind == model.ClusterChangeKindDeltaAppend && (snapshotDecided || decidedSnapshot != nil) {
+		return nil, merr.WrapErrDataIntegrityMsg("delta append plan %d cannot decide a cluster snapshot", reservation.SourceJobID)
 	}
 	if snapshotDecided && !proto.Equal(decidedSnapshot, reservation.Cluster.CandidateSnapshot) && !proto.Equal(decidedSnapshot, reservation.Cluster.ExpectedSnapshot) {
 		return nil, merr.WrapErrDataIntegrityMsg("worker selected an unreserved cluster snapshot for plan %d", reservation.SourceJobID)
 	}
 	if !snapshotDecided && decidedSnapshot != nil {
 		return nil, merr.WrapErrDataIntegrityMsg("worker passed undecided cluster snapshot for plan %d", reservation.SourceJobID)
+	}
+	if producedDelta != nil {
+		if kind != model.ClusterChangeKindDeltaAppend {
+			return nil, merr.WrapErrDataIntegrityMsg("only delta append plans may attach produced delta on plan %d", reservation.SourceJobID)
+		}
+		if err := clusterutil.ValidateDeltaRef(producedDelta); err != nil {
+			return nil, err
+		}
+		if !proto.Equal(producedDelta.GetScope(), reservation.Cluster.Scope()) || producedDelta.GetTopologyVersion() != reservation.Cluster.TopologyVersion {
+			return nil, merr.WrapErrDataIntegrityMsg("produced delta mismatches plan %d scope or topology", reservation.SourceJobID)
+		}
 	}
 	records := make([]*datapb.SegmentInfo, 0, len(outputs))
 	ids := make([]int64, 0, len(outputs))
@@ -398,12 +538,13 @@ func (m *Meta) MaterializeClusterAttemptWithWorkerDecision(
 	if !current.Cluster.AwaitingOutputs {
 		if (current.State == model.SegmentChangeStateStaged || current.State == model.SegmentChangeStateReady || current.State == model.SegmentChangeStateCommitted) &&
 			current.Cluster.OutputDigest == digest &&
-			(!snapshotDecided || (current.Cluster.SnapshotDecided && proto.Equal(current.Cluster.DecidedSnapshot, decidedSnapshot))) {
+			(!snapshotDecided || (current.Cluster.SnapshotDecided && proto.Equal(current.Cluster.DecidedSnapshot, decidedSnapshot))) &&
+			(producedDelta == nil || proto.Equal(current.Cluster.ProducedDelta, producedDelta)) {
 			return current.Clone(), nil
 		}
 		return nil, merr.WrapErrDataIntegrityMsg("cluster attempt %d was already materialized or retired", current.Cluster.Attempt)
 	}
-	if current.State != model.SegmentChangeStateStaged || !m.ClusterScopeLive(current.Cluster.CandidateSnapshot.GetScope()) {
+	if current.State != model.SegmentChangeStateStaged || !m.ClusterScopeLive(current.Cluster.Scope()) {
 		return nil, merr.WrapErrDataIntegrityMsg("cluster attempt cannot materialize dropped scope")
 	}
 	reserved := typeutil.NewUniqueSet(current.NewSegmentIDs...)
@@ -419,8 +560,6 @@ func (m *Meta) MaterializeClusterAttemptWithWorkerDecision(
 		}
 	}
 	if current.Cluster.OutputDigest == "" {
-		// Existing private metadata without a prior bound result cannot prove
-		// the original member set (including not-yet-written chunks).
 		for _, id := range current.NewSegmentIDs {
 			if m.Segments.GetSegment(id) != nil {
 				return nil, merr.WrapErrDataIntegrityMsg("cluster output %d predates its materialization intent", id)
@@ -447,6 +586,12 @@ func (m *Meta) MaterializeClusterAttemptWithWorkerDecision(
 		}
 		final.Cluster.DriftPartialPath = driftPartialPath
 	}
+	if producedDelta != nil {
+		if final.Cluster.ProducedDelta != nil && !proto.Equal(final.Cluster.ProducedDelta, producedDelta) {
+			return nil, merr.WrapErrDataIntegrityMsg("cluster group %d replay changed its produced delta", current.GroupID)
+		}
+		final.Cluster.ProducedDelta = proto.Clone(producedDelta).(*clusteringpb.ClusterDeltaRef)
+	}
 	if snapshotDecided {
 		final.Cluster.SnapshotDecided = true
 		if decidedSnapshot != nil {
@@ -470,8 +615,6 @@ func (m *Meta) MaterializeClusterAttemptWithWorkerDecision(
 			id := output.GetID()
 			segment := output.Clone()
 			segment.IsInvisible = true
-			// A previous catalog chunk may have stored only the segment header
-			// or a subset of its binlogs. Reissue the entire bound output.
 			pack.Segments[id] = segment
 			pack.Increments[id] = metastore.BinlogsIncrement{Segment: segment.SegmentInfo}
 		}
@@ -491,7 +634,8 @@ func ownsClusterReservation(current, reservation *model.SegmentChangeGroup) bool
 		return false
 	}
 	cc, rc := current.Cluster, reservation.Cluster
-	return cc.Attempt == rc.Attempt && current.SourceJobID == reservation.SourceJobID &&
+	return cc.EffectiveKind() == rc.EffectiveKind() &&
+		cc.Attempt == rc.Attempt && cc.TopologyVersion == rc.TopologyVersion && current.SourceJobID == reservation.SourceJobID &&
 		cc.InputDigest == rc.InputDigest && proto.Equal(cc.CandidateSnapshot, rc.CandidateSnapshot) &&
 		proto.Equal(cc.ExpectedSnapshot, rc.ExpectedSnapshot) && current.CollectionID == reservation.CollectionID &&
 		current.PartitionID == reservation.PartitionID && current.Source == reservation.Source && current.VChannel == reservation.VChannel
@@ -500,16 +644,23 @@ func ownsClusterReservation(current, reservation *model.SegmentChangeGroup) bool
 // FinalizeClusterAttempt seals the producer's choice against the exact physical
 // members it inspected after the last filtering Sort. Replay returns that choice.
 func (m *Meta) FinalizeClusterAttempt(ctx context.Context, observed *model.SegmentChangeGroup, chosen *clusteringpb.ClusterSnapshotRef) (*model.SegmentChangeGroup, error) {
-	if observed == nil || !observed.HasCluster() || observed.Cluster.CandidateSnapshot == nil || (chosen == nil && observed.Cluster.ExpectedSnapshot != nil) {
+	if observed == nil || !observed.HasCluster() {
+		return nil, merr.WrapErrDataIntegrityMsg("missing cluster attempt")
+	}
+	kind := observed.Cluster.EffectiveKind()
+	if kind != model.ClusterChangeKindDeltaAppend && (observed.Cluster.CandidateSnapshot == nil || (chosen == nil && observed.Cluster.ExpectedSnapshot != nil)) {
 		return nil, merr.WrapErrDataIntegrityMsg("missing cluster attempt or selected snapshot")
 	}
 	defer m.LockSegments(segmentChangeGroupSegmentIDs(observed)...)()
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	current := m.segmentChangeGroups[observed.GroupID]
-	if !ownsClusterReservation(current, observed) || observed.Cluster.AwaitingOutputs || current.Cluster.AwaitingOutputs ||
+	if !ownsClusterReservation(current, observed) ||
 		!segmentIDSetEqual(observed.NewSegmentIDs, current.NewSegmentIDs) || !maps.Equal(observed.SortJobs, current.SortJobs) {
 		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d physical outputs changed before finalization", observed.GroupID)
+	}
+	if kind != model.ClusterChangeKindMaintenance && (observed.Cluster.AwaitingOutputs || current.Cluster.AwaitingOutputs) {
+		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d has unmaterialized outputs before finalization", observed.GroupID)
 	}
 	if current.State == model.SegmentChangeStateFailed || current.State == model.SegmentChangeStateAborted {
 		return nil, merr.WrapErrDataIntegrityMsg("cannot finalize retired cluster group %d", observed.GroupID)
@@ -520,11 +671,27 @@ func (m *Meta) FinalizeClusterAttempt(ctx context.Context, observed *model.Segme
 		}
 		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d already selected its snapshot", observed.GroupID)
 	}
-	expected := current.Cluster.ExpectedSnapshot
-	if current.State != model.SegmentChangeStateStaged || !m.ClusterScopeLive(current.Cluster.CandidateSnapshot.GetScope()) ||
-		(!proto.Equal(chosen, current.Cluster.CandidateSnapshot) && !proto.Equal(chosen, expected)) || len(current.Cluster.PendingSorts) != 0 {
-		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d cannot finalize this snapshot", observed.GroupID)
+	if current.State != model.SegmentChangeStateStaged || !m.ClusterScopeLive(current.Cluster.Scope()) || len(current.Cluster.PendingSorts) != 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d cannot finalize in current state", observed.GroupID)
 	}
+
+	if kind == model.ClusterChangeKindMaintenance {
+		expected := current.Cluster.ExpectedSnapshot
+		if !proto.Equal(chosen, current.Cluster.CandidateSnapshot) && !proto.Equal(chosen, expected) {
+			return nil, merr.WrapErrDataIntegrityMsg("maintenance cluster group %d cannot finalize unreserved snapshot", current.GroupID)
+		}
+		final := current.Clone()
+		final.Cluster.AwaitingOutputs = false
+		final.Cluster.Finalized = true
+		final.Cluster.SnapshotDecided = true
+		final.Cluster.DecidedSnapshot = proto.Clone(chosen).(*clusteringpb.ClusterSnapshotRef)
+		final.Cluster.PublishedSnapshot = proto.Clone(chosen).(*clusteringpb.ClusterSnapshotRef)
+		if err := m.updateSegmentsInfoAndChangeGroupsMaterializedLocked(ctx, nil, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(final)}, final); err != nil {
+			return nil, err
+		}
+		return final.Clone(), nil
+	}
+
 	requireSorted := current.RequiresSort(EnableSortCompaction())
 	nonempty := false
 	for _, id := range current.NewSegmentIDs {
@@ -536,6 +703,20 @@ func (m *Meta) FinalizeClusterAttempt(ctx context.Context, observed *model.Segme
 			return nil, merr.WrapErrDataIntegrityMsg("cluster output %d has not finished sorting", id)
 		}
 		nonempty = true
+	}
+
+	if kind == model.ClusterChangeKindDeltaAppend {
+		final := current.Clone()
+		final.Cluster.Finalized = true
+		if err := m.updateSegmentsInfoAndChangeGroupsMaterializedLocked(ctx, nil, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(final)}, final); err != nil {
+			return nil, err
+		}
+		return final.Clone(), nil
+	}
+
+	expected := current.Cluster.ExpectedSnapshot
+	if !proto.Equal(chosen, current.Cluster.CandidateSnapshot) && !proto.Equal(chosen, expected) {
+		return nil, merr.WrapErrDataIntegrityMsg("cluster group %d cannot finalize this snapshot", current.GroupID)
 	}
 	if nonempty && chosen == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("nonempty cluster group %d requires a published snapshot", current.GroupID)

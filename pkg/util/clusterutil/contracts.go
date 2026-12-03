@@ -44,6 +44,50 @@ func EffectiveCentroidsVersion(snapshot *clusteringpb.ClusterStatsSnapshot) int6
 	return snapshot.GetVersion()
 }
 
+// EffectiveTopologyVersion returns the coordinate topology epoch for a snapshot,
+// defaulting zero to the snapshot's own version.
+func EffectiveTopologyVersion(snapshot *clusteringpb.ClusterStatsSnapshot) int64 {
+	if snapshot == nil {
+		return 0
+	}
+	if snapshot.GetTopologyVersion() > 0 {
+		return snapshot.GetTopologyVersion()
+	}
+	return snapshot.GetVersion()
+}
+
+// EffectiveRefTopologyVersion returns the topology epoch carried on a snapshot ref,
+// defaulting zero to the ref's version.
+func EffectiveRefTopologyVersion(ref *clusteringpb.ClusterSnapshotRef) int64 {
+	if ref == nil {
+		return 0
+	}
+	if ref.GetTopologyVersion() > 0 {
+		return ref.GetTopologyVersion()
+	}
+	return ref.GetVersion()
+}
+
+// ValidateDeltaRef verifies a committed MCDP delta reference.
+func ValidateDeltaRef(ref *clusteringpb.ClusterDeltaRef) error {
+	if ref == nil {
+		return merr.WrapErrServiceInternalMsg("missing cluster delta ref")
+	}
+	if err := ValidateScope(ref.GetScope()); err != nil {
+		return err
+	}
+	if ref.GetDeltaId() <= 0 || ref.GetTopologyVersion() <= 0 || ref.GetFileSize() <= 0 {
+		return merr.WrapErrDataIntegrityMsg("incomplete cluster delta metadata for delta %d", ref.GetDeltaId())
+	}
+	if ref.GetPositiveRows() == 0 && ref.GetNegativeRows() == 0 {
+		return merr.WrapErrDataIntegrityMsg("empty cluster delta %d has zero positive and negative rows", ref.GetDeltaId())
+	}
+	if !metautil.MatchesClusterDeltaPath(ref) {
+		return merr.WrapErrDataIntegrityMsg("cluster delta %d path %q does not match scope/delta_id", ref.GetDeltaId(), ref.GetPath())
+	}
+	return nil
+}
+
 // EffectiveGroupScoreVersion returns the snapshot version at which groupID's
 // score baseline was last refreshed, defaulting to the initial snapshot version
 // (or explicit group_score_versions[groupID]) when cumulative drift stays within tolerance.
@@ -90,6 +134,9 @@ func validateSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot, invalid contr
 	}
 	if snapshot.GetCentroidsVersion() < 0 || snapshot.GetCentroidsVersion() > snapshot.GetVersion() {
 		return invalid("invalid cluster snapshot centroids version %d for version %d", snapshot.GetCentroidsVersion(), snapshot.GetVersion())
+	}
+	if snapshot.GetTopologyVersion() < 0 || snapshot.GetTopologyVersion() > snapshot.GetVersion() {
+		return invalid("invalid cluster snapshot topology version %d for version %d", snapshot.GetTopologyVersion(), snapshot.GetVersion())
 	}
 	if snapshot.GetMetricType() == "" {
 		return invalid("missing cluster metric %q", snapshot.GetMetricType())
@@ -170,6 +217,9 @@ func ValidateSnapshotBinding(snapshot *clusteringpb.ClusterStatsSnapshot, ref *c
 	}
 	if !metautil.MatchesClusterStatsSnapshotPath(ref) || snapshot.GetVersion() != ref.GetVersion() || !proto.Equal(snapshot.GetScope(), ref.GetScope()) {
 		return merr.WrapErrServiceInternalMsg("cluster snapshot reference does not match scope/version")
+	}
+	if ref.GetTopologyVersion() > 0 && EffectiveTopologyVersion(snapshot) != ref.GetTopologyVersion() {
+		return merr.WrapErrServiceInternalMsg("cluster snapshot reference topology version %d does not match snapshot %d", ref.GetTopologyVersion(), EffectiveTopologyVersion(snapshot))
 	}
 	return nil
 }

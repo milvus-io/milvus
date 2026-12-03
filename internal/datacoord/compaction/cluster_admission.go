@@ -121,22 +121,34 @@ func (w *clusterWaiters) mustWait(t ctask.CompactionTask, privateSort bool) bool
 		return false
 	}
 	p := t.GetTaskProto()
-	channelProducer := w.byChannel[p.GetChannel()]
-	if channelProducer == nil {
+	if isClusterMaintenance(p) {
+		// Zero-segment ClusterMaintenanceCompaction is independent of L0 and
+		// ordinary segment compactions; exclusive TopologyReplace is enforced
+		// via owners[label] in schedule().
 		return false
 	}
+	channelProducer := w.byChannel[p.GetChannel()]
 	if ctask.IsL0Compaction(p.GetType()) {
-		return admissionOrder(channelProducer, p) < 0
+		return channelProducer != nil && admissionOrder(channelProducer, p) < 0
 	}
 	if p.GetType() == datapb.CompactionType_SortCompaction && len(p.GetInputSegments()) == 1 {
 		if label, child := w.childInputs[p.GetInputSegments()[0]]; child && label == t.GetLabel() {
 			return false
 		}
 	}
-	// L0 requires the entire channel. Let an earlier L0 finish even under a
-	// mix-first heap; other partitions stay independent in its absence.
-	if l0 := w.l0ByChannel[p.GetChannel()]; l0 != nil && admissionOrder(l0, p) < 0 {
-		return true
+	// L0 requires the entire channel. Pause new concurrent AssignOnly shuffles
+	// whenever an L0 task is queued on this channel so in-flight shuffles and
+	// their private Sorts drain and L0 is never starved.
+	if l0 := w.l0ByChannel[p.GetChannel()]; l0 != nil {
+		if isConcurrentClusterShuffle(p) {
+			return true
+		}
+		if channelProducer != nil && admissionOrder(l0, p) < 0 {
+			return true
+		}
+	}
+	if channelProducer == nil {
+		return false
 	}
 	waiter := w.byLabel[t.GetLabel()]
 	return waiter != nil && admissionOrder(waiter, p) < 0
@@ -205,10 +217,15 @@ func (c *Inspector) canPlanL0AtCapacity(channel string) bool {
 			return true
 		}
 	}
+	for _, owner := range c.durableClusterShuffleOwners() {
+		if matches(owner.Channel) {
+			return true
+		}
+	}
 	c.executingGuard.RLock()
 	defer c.executingGuard.RUnlock()
 	for _, job := range c.executingTasks {
-		if p := job.GetTaskProto(); clusterProducer(p) && matches(p.GetChannel()) {
+		if p := job.GetTaskProto(); isGlobalClusteringTask(p) && matches(p.GetChannel()) {
 			return true
 		}
 	}

@@ -34,12 +34,56 @@ type clusterPublicationStore interface {
 	Size(context.Context, string) (int64, error)
 }
 
-// Read and verify a new immutable candidate outside writer locks. Unchanged
-// snapshots can still be reused while an object store reader is unavailable.
+// Read and verify a new immutable candidate (or delta artifact) outside writer locks.
 func loadClusterPublicationGroups(ctx context.Context, g *model.SegmentChangeGroup, store clusterPublicationStore, hasRows bool) (map[int64]struct{}, error) {
 	c := g.Cluster
-	unchanged := c != nil && proto.Equal(c.ExpectedSnapshot, c.PublishedSnapshot)
-	if c == nil || (unchanged && !hasRows) {
+	if c == nil {
+		return nil, nil
+	}
+	kind := c.EffectiveKind()
+	if kind == model.ClusterChangeKindDeltaAppend {
+		if c.ProducedDelta != nil {
+			if err := clusterutil.ValidateDeltaRef(c.ProducedDelta); err != nil {
+				return nil, err
+			}
+			if store == nil {
+				return nil, merr.WrapErrServiceNotReadyMsg("cluster delta publication requires object storage")
+			}
+			scope, deltaID, _, ok := metautil.ParseClusterDeltaPath(store.RootPath(), c.ProducedDelta.GetPath())
+			if !ok || !proto.Equal(scope, c.Scope()) || deltaID != c.ProducedDelta.GetDeltaId() {
+				return nil, merr.WrapErrDataIntegrityMsg("cluster delta %d outside its storage root or scope", c.ProducedDelta.GetDeltaId())
+			}
+			n, err := store.Size(ctx, c.ProducedDelta.GetPath())
+			if err != nil {
+				return nil, merr.Wrap(err, "stat cluster delta artifact")
+			}
+			if n != c.ProducedDelta.GetFileSize() {
+				return nil, merr.WrapErrDataIntegrityMsg("cluster delta %d size mismatch: got %d, want %d", c.ProducedDelta.GetDeltaId(), n, c.ProducedDelta.GetFileSize())
+			}
+		}
+		if !hasRows || c.ExpectedSnapshot == nil {
+			return nil, nil
+		}
+		if store == nil {
+			return nil, merr.WrapErrServiceNotReadyMsg("cluster publication requires object storage")
+		}
+		snapshot, err := readClusterDescriptor(ctx, store, c.ExpectedSnapshot)
+		if err != nil {
+			return nil, err
+		}
+		s := snapshot.Metadata()
+		if err := clusterutil.ValidateSnapshotBinding(s, c.ExpectedSnapshot); err != nil {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid pinned mapping snapshot binding: %v", err)
+		}
+		groups := make(map[int64]struct{}, len(s.GetClusterGroupIds()))
+		for _, id := range s.GetClusterGroupIds() {
+			groups[id] = struct{}{}
+		}
+		return groups, nil
+	}
+
+	unchanged := proto.Equal(c.ExpectedSnapshot, c.PublishedSnapshot)
+	if unchanged && !hasRows {
 		return nil, nil
 	}
 	if store == nil {

@@ -21,10 +21,12 @@ import (
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -145,7 +147,14 @@ func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clu
 	}
 	mlog.Info(context.TODO(), "mixCompactionTask notify compaction tasks to DataNode")
 
-	err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
+	opts := []compactionTaskOpt{SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID)}
+	if plan.GetClusterMappingSnapshot() != nil {
+		ref := proto.Clone(plan.GetClusterMappingSnapshot()).(*clusteringpb.ClusterSnapshotRef)
+		opts = append(opts, func(p *datapb.CompactionTask) {
+			p.MappingSnapshot = ref
+		})
+	}
+	err = t.UpdateAndSaveTaskMeta(opts...)
 	if err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
 	}
@@ -574,6 +583,28 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		if _, err := clusterutil.MixOutputLevel(plan.GetSegmentBinlogs()); err != nil {
 			return nil, err
 		}
+		// Attach the scope's current ClusterSnapshotRef and MCDP delta path when
+		// compacting L2 cluster-owned segments so physical deletes / TTL purges
+		// emit negative centroid deltas for async ClusterMaintenanceCompaction.
+		if len(plan.GetSegmentBinlogs()) > 0 && clusterutil.HasClusterOwnership(plan.GetSegmentBinlogs()[0]) {
+			if m, ok := t.Meta.(*meta.Meta); ok && m.DataViewManager != nil && m.ChunkManager != nil {
+				fieldID := plan.GetSegmentBinlogs()[0].GetClusterFieldId()
+				if ref := lookupMixClusterSnapshot(m, taskProto.GetCollectionID(), taskProto.GetPartitionID(), taskProto.GetChannel(), fieldID); ref != nil {
+					plan.ClusterMappingSnapshot = proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
+					plan.ClusteringKeyField = fieldID
+					plan.ClusterAttempt = 1
+					plan.ClusterDriftPartialPath = metautil.BuildClusterDeltaPath(
+						m.ChunkManager.RootPath(),
+						taskProto.GetCollectionID(),
+						taskProto.GetPartitionID(),
+						taskProto.GetChannel(),
+						fieldID,
+						taskProto.GetPlanID(),
+						1,
+					)
+				}
+			}
+		}
 	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
 		return nil, err
@@ -590,6 +621,37 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	mlog.Info(context.TODO(), "Compaction handler refreshed mix compaction plan", mlog.Int64("maxSize", plan.GetMaxSize()),
 		mlog.Any("PreAllocatedLogIDs", logIDRange), mlog.Any("segID2DeltaLogs", segIDMap))
 	return plan, nil
+}
+
+func lookupMixClusterSnapshot(m *meta.Meta, collectionID, partitionID int64, channel string, fieldID int64) *clusteringpb.ClusterSnapshotRef {
+	if m == nil || m.DataViewManager == nil || fieldID <= 0 {
+		return nil
+	}
+	lease, err := m.DataViewManager.Latest(m.CompactionContext(), collectionID)
+	if err != nil || lease == nil {
+		return nil
+	}
+	defer lease.Deref()
+	dv := lease.DataView()
+	if dv == nil {
+		return nil
+	}
+	for _, shard := range dv.GetShards() {
+		if shard.GetVchannel() != channel {
+			continue
+		}
+		for _, part := range shard.GetPartitions() {
+			if part.GetPartitionId() != partitionID {
+				continue
+			}
+			for _, ref := range part.GetClusterStats() {
+				if ref.GetScope().GetFieldId() == fieldID {
+					return ref
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (t *MixCompactionTask) GetSlotUsage() int64 {

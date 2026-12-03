@@ -82,6 +82,31 @@ func GroupUsesPublishCommitTS(source model.SegmentChangeSource) bool {
 	}
 }
 
+func populateClusterDataViewEvent(ev *dataview.ChangeGroupDataViewEvent, g *model.SegmentChangeGroup) {
+	if !g.HasCluster() {
+		return
+	}
+	c := g.Cluster
+	ev.ClusterPlanID = g.SourceJobID
+	ev.ClusterSourceIDs = g.SupersededSegmentIDs
+	ev.ClusterDeltaScope = c.Scope()
+	switch c.EffectiveKind() {
+	case model.ClusterChangeKindDeltaAppend:
+		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
+		ev.ClusterTopologyVersion = c.TopologyVersion
+		ev.ProducedClusterDelta = c.ProducedDelta
+		ev.ClusterDeltaAppendOptional = g.Source == model.SegmentChangeSourceMixCompaction
+	case model.ClusterChangeKindMaintenance:
+		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
+		ev.PublishedClusterSnapshot = c.PublishedSnapshot
+		ev.ConsumedClusterDeltaIDs = c.ConsumedDeltaIDs
+	default:
+		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
+		ev.PublishedClusterSnapshot = c.PublishedSnapshot
+		ev.ClusterClearDeltas = true
+	}
+}
+
 func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 	return GroupUsesPublishCommitTS(g.Source) && !g.PreserveMemberTimestamps
 }
@@ -277,10 +302,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			SupersededSegmentIDs: retired,
 		}
 		if g.HasCluster() {
-			ev.ClusterPlanID = g.SourceJobID
-			ev.ExpectedClusterSnapshot = g.Cluster.ExpectedSnapshot
-			ev.PublishedClusterSnapshot = g.Cluster.PublishedSnapshot
-			ev.ClusterSourceIDs = g.SupersededSegmentIDs
+			populateClusterDataViewEvent(&ev, g)
 		}
 		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, ev)
 		if err != nil {

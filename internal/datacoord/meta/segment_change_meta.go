@@ -229,12 +229,11 @@ func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.Seg
 		if !m.ClusterScopeLive(group.Cluster.Scope()) {
 			return ErrSegmentChangeGroupCollectionDropped
 		}
-		isCalibration := group.Cluster.ExpectedSnapshot != nil && len(group.SupersededSegmentIDs) == 0 && len(group.NewSegmentIDs) == 0
-		if isCalibration {
-			if group.Cluster.AwaitingOutputs || group.Cluster.OutputDigest != "" ||
-				len(group.Cluster.PendingSorts) > 0 || len(group.Cluster.UnusedOutputIDs) > 0 || len(group.SortJobs) > 0 ||
-				group.Cluster.Attempt <= 0 || group.Cluster.InputDigest == "" {
-				return merr.WrapErrDataIntegrityMsg("cluster calibration %d must register a valid partial snapshot attempt", group.SourceJobID)
+		kind := group.Cluster.EffectiveKind()
+		isMixDelta := group.Source == model.SegmentChangeSourceMixCompaction && kind == model.ClusterChangeKindDeltaAppend
+		if isMixDelta {
+			if group.Cluster.AwaitingOutputs || !group.Cluster.Finalized || group.Cluster.Attempt <= 0 || group.Cluster.InputDigest == "" {
+				return merr.WrapErrDataIntegrityMsg("mix cluster delta %d must register a finalized delta attempt", group.SourceJobID)
 			}
 		} else if !group.Cluster.AwaitingOutputs || group.Cluster.OutputDigest != "" || len(group.Cluster.PendingSorts) > 0 || len(group.Cluster.UnusedOutputIDs) > 0 || len(group.SortJobs) > 0 || group.Cluster.Attempt <= 0 || group.Cluster.InputDigest == "" {
 			return merr.WrapErrDataIntegrityMsg("cluster plan %d must register its frozen attempt", group.SourceJobID)

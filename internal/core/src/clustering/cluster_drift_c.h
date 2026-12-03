@@ -51,30 +51,43 @@ AccumulateClusterDrift(CClusterDrift handle,
                        int64_t bytes,
                        const uint32_t* offsets,
                        int64_t rows,
+                       uint8_t is_negative,
                        void* cancellation_source);
 CStatus
 GetClusterDriftPartialSize(CClusterDrift handle,
-                           uint32_t* buckets,
+                           uint32_t* pos_buckets,
+                           uint32_t* neg_buckets,
                            int64_t* dim);
 CStatus
 ReadClusterDriftPartial(CClusterDrift handle,
-                        uint32_t* offsets,
-                        uint64_t* counts,
-                        double* sums,
-                        uint32_t buckets,
+                        uint32_t* pos_offsets,
+                        uint64_t* pos_counts,
+                        double* pos_sums,
+                        uint32_t pos_buckets,
+                        uint32_t* neg_offsets,
+                        uint64_t* neg_counts,
+                        double* neg_sums,
+                        uint32_t neg_buckets,
                         int64_t dim);
 CStatus
 MergeClusterDriftPartial(CClusterDrift handle,
-                         const uint32_t* offsets,
-                         const uint64_t* counts,
-                         const double* sums,
-                         uint32_t buckets,
+                         const uint32_t* pos_offsets,
+                         const uint64_t* pos_counts,
+                         const double* pos_sums,
+                         uint32_t pos_buckets,
+                         const uint32_t* neg_offsets,
+                         const uint64_t* neg_counts,
+                         const double* neg_sums,
+                         uint32_t neg_buckets,
                          int64_t dim);
 CStatus
 FinalizeClusterDrift(CClusterDrift handle,
                      const int64_t* historical,
                      int64_t count,
+                     double min_survive_ratio,
                      ProtoLayoutInterface candidate,
+                     int64_t* next_counts,
+                     uint8_t* degraded_flags,
                      uint8_t* changed);
 void
 DeleteClusterDrift(CClusterDrift handle);

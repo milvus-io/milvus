@@ -57,7 +57,7 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	// The durable transaction already owns its parents. Reconstruct the
 	// checkpoint instead of claiming them again or rerunning the worker.
 	restored := proto.Clone(t).(*datapb.CompactionTask)
-	if !clusterProducer(t) || !group.HasCluster() || !group.Cluster.AwaitingOutputs {
+	if (!isGlobalClusteringTask(t) && !isClusterMaintenance(t)) || !group.HasCluster() || !group.Cluster.AwaitingOutputs {
 		restored.ResultSegments = meta.CompactionGroupResultIDs(group, t)
 	}
 	switch restored.GetState() {
@@ -65,7 +65,14 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		// Keep terminal decisions so Clean can abort unpublished output.
 	default:
 		switch {
-		case clusterProducer(t) && group.HasCluster():
+		case isClusterMaintenance(t) && group.HasCluster():
+			switch group.State {
+			case model.SegmentChangeStateAborted, model.SegmentChangeStateFailed:
+				restored.State = datapb.CompactionTaskState_failed
+			case model.SegmentChangeStateCommitted:
+				restored.State = datapb.CompactionTaskState_completed
+			}
+		case isGlobalClusteringTask(t) && group.HasCluster():
 			switch {
 			case group.State == model.SegmentChangeStateAborted || group.State == model.SegmentChangeStateFailed:
 				restored.State = datapb.CompactionTaskState_failed
@@ -85,7 +92,7 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		}
 	}
 	task.SetTask(restored)
-	if !group.ClusterDropped() {
+	if !group.ClusterDropped() && len(t.GetInputSegments()) > 0 {
 		c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
 	}
 	return task, nil
@@ -200,8 +207,13 @@ func (c *Inspector) LoadMeta() error {
 				failedTasks = append(failedTasks, task)
 				continue
 			}
-			if clusterProducer(task) {
+			switch {
+			case clusterProducer(task):
 				c.compactionTaskMeta.AdmitClusterProducer(task, true)
+			case isConcurrentClusterShuffle(task):
+				c.compactionTaskMeta.TrackClusterShuffle(task)
+			case isClusterMaintenance(task):
+				c.compactionTaskMeta.AdmitClusterMaintenance(task, true)
 			}
 			if t.NeedReAssignNodeID() {
 				// This task already owns its durable admission. A reduced

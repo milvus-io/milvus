@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -52,55 +53,34 @@ func (w binlogBlobWriter) Write(ctx context.Context, key string, data []byte) er
 }
 
 type stableMapping struct {
+	scope             *clusteringpb.ClusterScope
 	snapshot          *clusterutil.Snapshot
 	snapshotVersion   int64
+	topologyVersion   int64
 	numClusters       int
 	files             map[int64]string
 	groups            map[int64]*ClusterBuffer
 	drift             *analyzecgowrapper.ClusterDrift
-	driftPartialPath  string
+	deltaPath         string
 	vecByteWidth      int
 	hasL1             bool
 	expectedRef       *clusteringpb.ClusterSnapshotRef
-	expectedMeta      *clusteringpb.ClusterStatsSnapshot
-	prevKeys          *clusteringpb.ClusteringCentroidsStats
 	r0Meta            *clusteringpb.ClusterStatsSnapshot
 	r0Keys            *clusteringpb.ClusteringCentroidsStats
 	r0Counts          []int64
-	l1Counts          []int64
 	l2Mu              sync.Mutex
-	l2Deltas          []int64
 	windowTracking    bool
 	totalBuffers      int
 	pendingBuffers    map[int64][]bool
 	publishedSnapshot *clusteringpb.ClusterSnapshotRef
 	snapshotDecided   bool
+	producedDelta     *clusteringpb.ClusterDeltaRef
 }
 
 func (m *stableMapping) close() {
 	if m != nil && m.drift != nil {
 		_ = m.drift.Close()
 		m.drift = nil
-	}
-}
-
-func (m *stableMapping) addL2Deltas(deltas []int64) {
-	m.l2Mu.Lock()
-	defer m.l2Mu.Unlock()
-	for i, d := range deltas {
-		if d != 0 {
-			m.l2Deltas[i] += d
-		}
-	}
-}
-
-func (m *stableMapping) addL1Counts(counts []int64) {
-	m.l2Mu.Lock()
-	defer m.l2Mu.Unlock()
-	for i, c := range counts {
-		if c != 0 {
-			m.l1Counts[i] += c
-		}
 	}
 }
 
@@ -196,6 +176,14 @@ func validateSnapshotRefPath(root string, scope *clusteringpb.ClusterScope, ref 
 		ref.GetPath() == metautil.BuildClusterStatsSnapshotPath(root, scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId, ref.GetVersion())
 }
 
+func vectorByteWidth(dtype schemapb.DataType, dim int64) int {
+	valueBytes := 2
+	if dtype == schemapb.DataType_FloatVector {
+		valueBytes = 4
+	}
+	return int(dim) * valueBytes
+}
+
 func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) error {
 	mode := t.plan.GetAnalyzeMode()
 	if mode != clusteringpb.AnalyzeMode_TrainAndAssign && mode != clusteringpb.AnalyzeMode_AssignOnly {
@@ -215,13 +203,6 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 	if _, _, ok := parseAnalyzeResultPath(root, analyzeResultPath); !ok {
 		return merr.WrapErrDataIntegrityMsg("invalid Analyze result path %q", analyzeResultPath)
 	}
-	driftPartialPath := t.plan.GetClusterDriftPartialPath()
-	if driftPartialPath != "" {
-		planID, _, ok := metautil.ParseClusterDriftPartialPath(root, driftPartialPath)
-		if mode != clusteringpb.AnalyzeMode_AssignOnly || !ok || planID != t.plan.GetPlanID() {
-			return merr.WrapErrDataIntegrityMsg("invalid cluster drift partial path %q", driftPartialPath)
-		}
-	}
 	dim, err := typeutil.GetDim(t.clusteringKeyField)
 	if err != nil {
 		return err
@@ -235,167 +216,109 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 		}
 	}
 
-	candidate := t.plan.GetClusterCandidateSnapshot()
 	var mapping *stableMapping
 	var descriptor *clusteringpb.ClusterStatsSnapshot
 
-	if candidate != nil {
-		if t.plan.GetClusterAttempt() <= 0 || !validateSnapshotRefPath(root, scope, candidate) {
-			return merr.WrapErrDataIntegrityMsg("invalid candidate cluster snapshot on plan %d", t.plan.GetPlanID())
+	if mode == clusteringpb.AnalyzeMode_TrainAndAssign {
+		candidate := t.plan.GetClusterCandidateSnapshot()
+		if candidate == nil || t.plan.GetClusterAttempt() <= 0 || !validateSnapshotRefPath(root, scope, candidate) {
+			return merr.WrapErrDataIntegrityMsg("invalid TrainAndAssign candidate cluster snapshot on plan %d", t.plan.GetPlanID())
 		}
-		if mode == clusteringpb.AnalyzeMode_TrainAndAssign {
-			expected := t.plan.GetClusterExpectedSnapshot()
-			if expected != nil && (!validateSnapshotRefPath(root, scope, expected) || candidate.GetVersion() <= expected.GetVersion()) {
-				return merr.WrapErrDataIntegrityMsg("invalid TrainAndAssign expected/candidate snapshot pair on plan %d", t.plan.GetPlanID())
-			}
-			centroidsFile := t.plan.GetAnalyzeCentroidsFile()
-			if centroidsFile == "" || !strings.HasPrefix(centroidsFile, strings.TrimSuffix(analyzeResultPath, "/")+"/") {
-				return merr.WrapErrDataIntegrityMsg("invalid trained centroids file %q", centroidsFile)
-			}
-			blobs, err := t.binlogIO.Download(ctx, []string{centroidsFile})
-			if err != nil {
-				return err
-			}
-			if len(blobs) != 1 {
-				return merr.WrapErrDataIntegrityMsg("missing trained centroids file %q", centroidsFile)
-			}
-			keys := new(clusteringpb.ClusteringCentroidsStats)
-			if err := proto.Unmarshal(blobs[0], keys); err != nil {
-				return merr.WrapErrDataIntegrity(err, "decode trained centroids")
-			}
-			counts := keys.GetNumInCentroid()
-			if int64(len(keys.GetCentroids())) != t.plan.GetClusterNumClusters() || len(counts) != len(keys.GetCentroids()) {
-				return merr.WrapErrDataIntegrityMsg("unexpected first training geometry")
-			}
-			cfg := &paramtable.Get().KnowhereConfig
-			planParams := maps.Clone(cfg.GetCompactionPlanParams())
-			if planParams == nil {
-				planParams = make(map[string]string, 1)
-			}
-			planParams["metric_type"] = t.plan.GetClusterMetricType()
-			groups, err := analyzecgowrapper.BuildCompactionPlan(ctx, keys, t.clusteringKeyField.GetDataType(), counts, cfg.ClusterType.GetValue(), planParams, t.plan.GetPreferSegmentRows())
-			if err != nil {
-				return err
-			}
-			ids, groupIDs, err := initialClusterIdentities(t.plan.GetClusterStableIdBegin(), groups, counts)
-			if err != nil {
-				return err
-			}
-			attemptPrefix := metautil.ClusterAttemptPrefix(root, t.plan.GetPlanID(), t.plan.GetClusterAttempt())
-			storedKeys := proto.Clone(keys).(*clusteringpb.ClusteringCentroidsStats)
-			storedKeys.NumInCentroid = nil
-			keyBytes, err := proto.Marshal(storedKeys)
-			if err != nil {
-				return err
-			}
-			md := &clusteringpb.ClusterStatsSnapshot{
-				FormatVersion:      clusterutil.SnapshotFormatVersion,
-				Scope:              scope,
-				Version:            candidate.GetVersion(),
-				CentroidsVersion:   candidate.GetVersion(),
-				DataType:           t.clusteringKeyField.GetDataType(),
-				Dim:                dim,
-				MetricType:         t.plan.GetClusterMetricType(),
-				ClusterIds:         ids,
-				ClusterGroupIds:    groupIDs,
-				CentroidsFile:      attemptPrefix + "centroids.pb",
-				CentroidsFileSize:  int64(len(keyBytes)),
-				HeadIndexFiles:     []string{attemptPrefix + "head/placeholder"},
-				HeadIndexVersion:   clusteringindex.DefaultHeadVersion(),
-				HeadIndexParams:    maps.Clone(cfg.GetClusterIndexParams()),
-				ClusterCountFile:   attemptPrefix + "cluster_counts",
-				GroupScoreVersions: analyzecgowrapper.InitialGroupScoreVersions(candidate.GetVersion(), groupIDs),
-			}
-			snapshot, err := clusterutil.NewSnapshot(md)
-			if err != nil {
-				return err
-			}
-			descriptor = md
-			mapping = &stableMapping{
-				snapshot:        snapshot,
-				snapshotVersion: candidate.GetVersion(),
-				numClusters:     len(ids),
-				files:           make(map[int64]string, len(t.plan.GetSegmentBinlogs())),
-				groups:          make(map[int64]*ClusterBuffer),
-				hasL1:           hasL1,
-				expectedRef:     expected,
-				r0Meta:          md,
-				r0Keys:          storedKeys,
-				r0Counts:        make([]int64, len(ids)),
-			}
-		} else {
-			expected := t.plan.GetClusterExpectedSnapshot()
-			if !validateSnapshotRefPath(root, scope, expected) || candidate.GetVersion() <= expected.GetVersion() {
-				return merr.WrapErrDataIntegrityMsg("invalid AssignOnly expected/candidate snapshot pair on plan %d", t.plan.GetPlanID())
-			}
-			blobs, err := t.binlogIO.Download(ctx, []string{expected.GetPath()})
-			if err != nil {
-				return err
-			}
-			if len(blobs) != 1 {
-				return merr.WrapErrDataIntegrityMsg("missing expected snapshot %q", expected.GetPath())
-			}
-			snapshot, err := clusterutil.UnmarshalSnapshot(blobs[0])
-			if err != nil {
-				return err
-			}
-			descriptor = snapshot.Metadata()
-			if err = clusterutil.ValidateSnapshotBinding(descriptor, expected); err != nil {
-				return err
-			}
-			if descriptor.GetDim() != dim || descriptor.GetDataType() != t.clusteringKeyField.GetDataType() {
-				return merr.WrapErrDataIntegrityMsg("mapping snapshot geometry differs from schema")
-			}
-			k := len(descriptor.GetClusterIds())
-			mapping = &stableMapping{
-				snapshot:         snapshot,
-				snapshotVersion:  descriptor.GetVersion(),
-				numClusters:      k,
-				files:            make(map[int64]string, len(t.plan.GetSegmentBinlogs())),
-				groups:           make(map[int64]*ClusterBuffer),
-				driftPartialPath: driftPartialPath,
-				hasL1:            hasL1,
-				expectedRef:      expected,
-				expectedMeta:     descriptor,
-			}
-			if hasL1 || driftPartialPath != "" {
-				centroidBlobs, err := t.binlogIO.Download(ctx, []string{descriptor.GetCentroidsFile()})
-				if err != nil {
-					return err
-				}
-				if len(centroidBlobs) != 1 || int64(len(centroidBlobs[0])) != descriptor.GetCentroidsFileSize() {
-					return merr.WrapErrDataIntegrityMsg("mapping centroid file size differs from snapshot")
-				}
-				prevKeys := new(clusteringpb.ClusteringCentroidsStats)
-				if err := proto.Unmarshal(centroidBlobs[0], prevKeys); err != nil || len(prevKeys.GetCentroids()) != k {
-					return merr.WrapErrDataIntegrityMsg("invalid frozen centroid file on plan %d", t.plan.GetPlanID())
-				}
-				drift, err := analyzecgowrapper.OpenClusterDrift(
-					centroidBlobs[0],
-					descriptor.GetDataType(),
-					descriptor.GetMetricType(),
-					paramtable.Get().KnowhereConfig.ClusterType.GetValue(),
-					0,
-					uint32(k),
-				)
-				if err != nil {
-					return err
-				}
-				valueBytes := 2
-				if descriptor.GetDataType() == schemapb.DataType_FloatVector {
-					valueBytes = 4
-				}
-				mapping.prevKeys = prevKeys
-				mapping.drift = drift
-				mapping.vecByteWidth = int(dim) * valueBytes
-				mapping.l1Counts = make([]int64, k)
-				mapping.l2Deltas = make([]int64, k)
-			}
+		expected := t.plan.GetClusterExpectedSnapshot()
+		if expected != nil && (!validateSnapshotRefPath(root, scope, expected) || candidate.GetVersion() <= expected.GetVersion()) {
+			return merr.WrapErrDataIntegrityMsg("invalid TrainAndAssign expected/candidate snapshot pair on plan %d", t.plan.GetPlanID())
+		}
+		centroidsFile := t.plan.GetAnalyzeCentroidsFile()
+		if centroidsFile == "" || !strings.HasPrefix(centroidsFile, strings.TrimSuffix(analyzeResultPath, "/")+"/") {
+			return merr.WrapErrDataIntegrityMsg("invalid trained centroids file %q", centroidsFile)
+		}
+		blobs, err := t.binlogIO.Download(ctx, []string{centroidsFile})
+		if err != nil {
+			return err
+		}
+		if len(blobs) != 1 {
+			return merr.WrapErrDataIntegrityMsg("missing trained centroids file %q", centroidsFile)
+		}
+		keys := new(clusteringpb.ClusteringCentroidsStats)
+		if err := proto.Unmarshal(blobs[0], keys); err != nil {
+			return merr.WrapErrDataIntegrity(err, "decode trained centroids")
+		}
+		counts := keys.GetNumInCentroid()
+		if int64(len(keys.GetCentroids())) != t.plan.GetClusterNumClusters() || len(counts) != len(keys.GetCentroids()) {
+			return merr.WrapErrDataIntegrityMsg("unexpected first training geometry")
+		}
+		cfg := &paramtable.Get().KnowhereConfig
+		planParams := maps.Clone(cfg.GetCompactionPlanParams())
+		if planParams == nil {
+			planParams = make(map[string]string, 1)
+		}
+		planParams["metric_type"] = t.plan.GetClusterMetricType()
+		groups, err := analyzecgowrapper.BuildCompactionPlan(ctx, keys, t.clusteringKeyField.GetDataType(), counts, cfg.ClusterType.GetValue(), planParams, t.plan.GetPreferSegmentRows())
+		if err != nil {
+			return err
+		}
+		ids, groupIDs, err := initialClusterIdentities(t.plan.GetClusterStableIdBegin(), groups, counts)
+		if err != nil {
+			return err
+		}
+		attemptPrefix := metautil.ClusterAttemptPrefix(root, t.plan.GetPlanID(), t.plan.GetClusterAttempt())
+		storedKeys := proto.Clone(keys).(*clusteringpb.ClusteringCentroidsStats)
+		storedKeys.NumInCentroid = nil
+		keyBytes, err := proto.Marshal(storedKeys)
+		if err != nil {
+			return err
+		}
+		topoVer := candidate.GetTopologyVersion()
+		if topoVer <= 0 {
+			topoVer = candidate.GetVersion()
+		}
+		md := &clusteringpb.ClusterStatsSnapshot{
+			FormatVersion:      clusterutil.SnapshotFormatVersion,
+			Scope:              scope,
+			Version:            candidate.GetVersion(),
+			CentroidsVersion:   candidate.GetVersion(),
+			TopologyVersion:    topoVer,
+			DataType:           t.clusteringKeyField.GetDataType(),
+			Dim:                dim,
+			MetricType:         t.plan.GetClusterMetricType(),
+			ClusterIds:         ids,
+			ClusterGroupIds:    groupIDs,
+			CentroidsFile:      attemptPrefix + "centroids.pb",
+			CentroidsFileSize:  int64(len(keyBytes)),
+			HeadIndexFiles:     []string{attemptPrefix + "head/placeholder"},
+			HeadIndexVersion:   clusteringindex.DefaultHeadVersion(),
+			HeadIndexParams:    maps.Clone(cfg.GetClusterIndexParams()),
+			ClusterCountFile:   attemptPrefix + "cluster_counts",
+			GroupScoreVersions: analyzecgowrapper.InitialGroupScoreVersions(candidate.GetVersion(), groupIDs),
+		}
+		snapshot, err := clusterutil.NewSnapshot(md)
+		if err != nil {
+			return err
+		}
+		descriptor = md
+		mapping = &stableMapping{
+			scope:           scope,
+			snapshot:        snapshot,
+			snapshotVersion: candidate.GetVersion(),
+			topologyVersion: topoVer,
+			numClusters:     len(ids),
+			files:           make(map[int64]string, len(t.plan.GetSegmentBinlogs())),
+			groups:          make(map[int64]*ClusterBuffer),
+			hasL1:           hasL1,
+			expectedRef:     expected,
+			r0Meta:          md,
+			r0Keys:          storedKeys,
+			r0Counts:        make([]int64, len(ids)),
 		}
 	} else {
+		// AssignOnly: concurrent delta producer. Reads pinned mapping snapshot
+		// and writes L2 segments + a dual-track MCDP delta without touching centroids.
 		ref := t.plan.GetClusterMappingSnapshot()
+		if ref == nil {
+			ref = t.plan.GetClusterExpectedSnapshot()
+		}
 		if !validateSnapshotRefPath(root, scope, ref) {
-			return merr.WrapErrDataIntegrityMsg("foreign mapping snapshot")
+			return merr.WrapErrDataIntegrityMsg("invalid or foreign AssignOnly mapping snapshot on plan %d", t.plan.GetPlanID())
 		}
 		blobs, err := t.binlogIO.Download(ctx, []string{ref.GetPath()})
 		if err != nil {
@@ -416,42 +339,48 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 			return merr.WrapErrDataIntegrityMsg("mapping snapshot geometry differs from schema")
 		}
 		k := len(descriptor.GetClusterIds())
-		mapping = &stableMapping{
-			snapshot:         snapshot,
-			snapshotVersion:  descriptor.GetVersion(),
-			numClusters:      k,
-			files:            make(map[int64]string, len(t.plan.GetSegmentBinlogs())),
-			groups:           make(map[int64]*ClusterBuffer),
-			driftPartialPath: driftPartialPath,
-			hasL1:            hasL1,
+		attempt := max(int64(1), t.plan.GetClusterAttempt())
+		deltaPath := t.plan.GetClusterDriftPartialPath()
+		if deltaPath == "" {
+			deltaPath = metautil.BuildClusterDeltaPath(root, scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId, t.plan.GetPlanID(), attempt)
+		} else {
+			parsedScope, deltaID, _, ok := metautil.ParseClusterDeltaPath(root, deltaPath)
+			if !ok || !proto.Equal(parsedScope, scope) || deltaID != t.plan.GetPlanID() {
+				return merr.WrapErrDataIntegrityMsg("invalid cluster delta path %q", deltaPath)
+			}
 		}
-		if driftPartialPath != "" {
-			centroidBlobs, err := t.binlogIO.Download(ctx, []string{descriptor.GetCentroidsFile()})
-			if err != nil {
-				return err
-			}
-			if len(centroidBlobs) != 1 || int64(len(centroidBlobs[0])) != descriptor.GetCentroidsFileSize() {
-				return merr.WrapErrDataIntegrityMsg("mapping centroid file size differs from snapshot")
-			}
-			drift, err := analyzecgowrapper.OpenClusterDrift(
-				centroidBlobs[0],
-				descriptor.GetDataType(),
-				descriptor.GetMetricType(),
-				paramtable.Get().KnowhereConfig.ClusterType.GetValue(),
-				0,
-				uint32(k),
-			)
-			if err != nil {
-				return err
-			}
-			valueBytes := 2
-			if descriptor.GetDataType() == schemapb.DataType_FloatVector {
-				valueBytes = 4
-			}
-			mapping.drift = drift
-			mapping.vecByteWidth = int(dim) * valueBytes
-			mapping.l1Counts = make([]int64, k)
-			mapping.l2Deltas = make([]int64, k)
+
+		centroidBlobs, err := t.binlogIO.Download(ctx, []string{descriptor.GetCentroidsFile()})
+		if err != nil {
+			return err
+		}
+		if len(centroidBlobs) != 1 || int64(len(centroidBlobs[0])) != descriptor.GetCentroidsFileSize() {
+			return merr.WrapErrDataIntegrityMsg("mapping centroid file size differs from snapshot")
+		}
+		drift, err := analyzecgowrapper.OpenClusterDrift(
+			centroidBlobs[0],
+			descriptor.GetDataType(),
+			descriptor.GetMetricType(),
+			paramtable.Get().KnowhereConfig.ClusterType.GetValue(),
+			0,
+			uint32(k),
+		)
+		if err != nil {
+			return err
+		}
+		mapping = &stableMapping{
+			scope:           scope,
+			snapshot:        snapshot,
+			snapshotVersion: descriptor.GetVersion(),
+			topologyVersion: clusterutil.EffectiveTopologyVersion(descriptor),
+			numClusters:     k,
+			files:           make(map[int64]string, len(t.plan.GetSegmentBinlogs())),
+			groups:          make(map[int64]*ClusterBuffer),
+			drift:           drift,
+			deltaPath:       deltaPath,
+			vecByteWidth:    vectorByteWidth(descriptor.GetDataType(), dim),
+			hasL1:           hasL1,
+			expectedRef:     ref,
 		}
 	}
 
@@ -563,42 +492,18 @@ func (t *clusteringCompactionTask) mapStableWindows(ctx context.Context) ([]*dat
 }
 
 func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Context, segments []*datapb.CompactionSegment) error {
-	if t.stable.drift != nil && t.stable.driftPartialPath != "" {
-		partial, err := t.stable.drift.ExportPartial()
-		if err != nil {
-			return err
+	if t.plan.GetAnalyzeMode() == clusteringpb.AnalyzeMode_TrainAndAssign {
+		candidate := t.plan.GetClusterCandidateSnapshot()
+		if candidate == nil {
+			return nil
 		}
-		for i, delta := range t.stable.l2Deltas {
-			if delta != 0 {
-				if partial.L2CountDeltas == nil {
-					partial.L2CountDeltas = make(map[uint32]int64)
-				}
-				partial.L2CountDeltas[uint32(i)] = delta
+		var hasNonEmptyOutput bool
+		for _, s := range segments {
+			if s.GetNumOfRows() > 0 {
+				hasNonEmptyOutput = true
+				break
 			}
 		}
-		raw, err := clusterutil.MarshalDriftPartial(partial)
-		if err != nil {
-			return err
-		}
-		if err := t.binlogIO.Upload(ctx, map[string][]byte{t.stable.driftPartialPath: raw}); err != nil {
-			return err
-		}
-	}
-
-	candidate := t.plan.GetClusterCandidateSnapshot()
-	if candidate == nil {
-		return nil
-	}
-
-	var hasNonEmptyOutput bool
-	for _, s := range segments {
-		if s.GetNumOfRows() > 0 {
-			hasNonEmptyOutput = true
-			break
-		}
-	}
-
-	if t.plan.GetAnalyzeMode() == clusteringpb.AnalyzeMode_TrainAndAssign {
 		if !hasNonEmptyOutput {
 			if t.stable.expectedRef != nil {
 				t.stable.publishedSnapshot = proto.Clone(t.stable.expectedRef).(*clusteringpb.ClusterSnapshotRef)
@@ -608,7 +513,18 @@ func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Contex
 			t.stable.snapshotDecided = true
 			return nil
 		}
-		if err := t.writeWorkerClusterCandidate(ctx, nil, t.stable.r0Meta, t.stable.r0Keys, t.stable.r0Counts); err != nil {
+		if err := writeClusterSnapshotCandidate(
+			ctx,
+			t.binlogIO,
+			t.compactionParams.StorageConfig.GetRootPath(),
+			t.plan.GetPlanID(),
+			t.plan.GetClusterAttempt(),
+			candidate,
+			nil,
+			t.stable.r0Meta,
+			t.stable.r0Keys,
+			t.stable.r0Counts,
+		); err != nil {
 			return err
 		}
 		t.stable.publishedSnapshot = proto.Clone(candidate).(*clusteringpb.ClusterSnapshotRef)
@@ -616,98 +532,49 @@ func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Contex
 		return nil
 	}
 
-	if !t.stable.hasL1 || !hasNonEmptyOutput {
-		t.stable.publishedSnapshot = proto.Clone(t.stable.expectedRef).(*clusteringpb.ClusterSnapshotRef)
-		t.stable.snapshotDecided = true
+	// AssignOnly: emit only the dual-track MCDP delta (zero-change plans omit upload).
+	if t.stable.drift == nil || t.stable.deltaPath == "" {
 		return nil
 	}
-
-	expectedMeta := t.stable.expectedMeta
-	k := len(expectedMeta.GetClusterIds())
-	countBlobs, err := t.binlogIO.Download(ctx, []string{expectedMeta.GetClusterCountFile()})
+	partial, err := t.stable.drift.ExportPartial(t.stable.topologyVersion)
 	if err != nil {
 		return err
 	}
-	if len(countBlobs) != 1 {
-		return merr.WrapErrDataIntegrityMsg("missing expected cluster count file %q", expectedMeta.GetClusterCountFile())
+	if partial.Empty() {
+		return nil
 	}
-	baseCounts, err := clusterutil.UnmarshalClusterCounts(countBlobs[0], k)
+	raw, err := clusterutil.MarshalDriftPartial(partial)
 	if err != nil {
 		return err
 	}
-
-	histCounts := make([]int64, k)
-	nextCounts := make([]int64, k)
-	for i := 0; i < k; i++ {
-		h := baseCounts[i] + t.stable.l2Deltas[i]
-		if h < 0 {
-			h = 0
-		}
-		histCounts[i] = h
-		if t.stable.l1Counts[i] > math.MaxInt64-h {
-			return merr.WrapErrDataIntegrityMsg("cluster bucket count overflow")
-		}
-		nextCounts[i] = h + t.stable.l1Counts[i]
-	}
-
-	updatedKeys, centroidsChanged, err := t.stable.drift.Finalize(ctx, histCounts)
-	if err != nil {
+	if err := t.binlogIO.Upload(ctx, map[string][]byte{t.stable.deltaPath: raw}); err != nil {
 		return err
 	}
-	countsChanged := !slices.Equal(nextCounts, baseCounts)
-	if centroidsChanged {
-		stepDrift, err := analyzecgowrapper.ComputeGroupCentroidDrift(
-			t.stable.prevKeys,
-			updatedKeys,
-			expectedMeta.GetDataType(),
-			expectedMeta.GetDim(),
-			expectedMeta.GetClusterGroupIds(),
-		)
-		if err != nil {
-			return err
-		}
-		cumDrift, scoreVers := analyzecgowrapper.AdvanceGroupScoreVersions(
-			expectedMeta,
-			candidate.GetVersion(),
-			stepDrift,
-			expectedMeta.GetClusterGroupIds(),
-			t.plan.GetScoreDriftTolerance(),
-		)
-		md := proto.Clone(expectedMeta).(*clusteringpb.ClusterStatsSnapshot)
-		md.Version = candidate.GetVersion()
-		md.CentroidsVersion = candidate.GetVersion()
-		md.GroupCumulativeDrift = cumDrift
-		md.GroupScoreVersions = scoreVers
-		if err := t.writeWorkerClusterCandidate(ctx, expectedMeta, md, updatedKeys, nextCounts); err != nil {
-			return err
-		}
-		t.stable.publishedSnapshot = proto.Clone(candidate).(*clusteringpb.ClusterSnapshotRef)
-		t.stable.snapshotDecided = true
-		return nil
+	t.stable.producedDelta = &clusteringpb.ClusterDeltaRef{
+		Scope:           proto.Clone(t.stable.scope).(*clusteringpb.ClusterScope),
+		DeltaId:         t.plan.GetPlanID(),
+		TopologyVersion: t.stable.topologyVersion,
+		Path:            t.stable.deltaPath,
+		FileSize:        int64(len(raw)),
+		PositiveRows:    partial.Positive.TotalRows(),
+		NegativeRows:    partial.Negative.TotalRows(),
+		CreateTs:        time.Now().Unix(),
 	}
-	if countsChanged {
-		if err := t.writeWorkerPartialCountCandidate(ctx, expectedMeta, nextCounts); err != nil {
-			return err
-		}
-		t.stable.publishedSnapshot = proto.Clone(candidate).(*clusteringpb.ClusterSnapshotRef)
-		t.stable.snapshotDecided = true
-		return nil
-	}
-	t.stable.publishedSnapshot = proto.Clone(t.stable.expectedRef).(*clusteringpb.ClusterSnapshotRef)
-	t.stable.snapshotDecided = true
 	return nil
 }
 
-func (t *clusteringCompactionTask) writeWorkerClusterCandidate(
+func writeClusterSnapshotCandidate(
 	ctx context.Context,
+	binlogIO io.BinlogIO,
+	root string,
+	planID, attempt int64,
+	candidate *clusteringpb.ClusterSnapshotRef,
 	prevMeta *clusteringpb.ClusterStatsSnapshot,
 	md *clusteringpb.ClusterStatsSnapshot,
 	keys *clusteringpb.ClusteringCentroidsStats,
 	counts []int64,
 ) error {
-	root := t.compactionParams.StorageConfig.GetRootPath()
-	candidate := t.plan.GetClusterCandidateSnapshot()
-	prefix := metautil.ClusterAttemptPrefix(root, t.plan.GetPlanID(), t.plan.GetClusterAttempt())
+	prefix := metautil.ClusterAttemptPrefix(root, planID, attempt)
 	storedKeys := proto.Clone(keys).(*clusteringpb.ClusteringCentroidsStats)
 	storedKeys.NumInCentroid = nil
 	keyBytes, err := proto.Marshal(storedKeys)
@@ -720,23 +587,28 @@ func (t *clusteringCompactionTask) writeWorkerClusterCandidate(
 	}
 	md.Version = candidate.GetVersion()
 	md.CentroidsVersion = md.Version
+	if prevMeta != nil && md.TopologyVersion == 0 {
+		md.TopologyVersion = clusterutil.EffectiveTopologyVersion(prevMeta)
+	} else if md.TopologyVersion == 0 {
+		md.TopologyVersion = md.Version
+	}
 	md.CentroidsFile = prefix + "centroids.pb"
 	md.CentroidsFileSize = int64(len(keyBytes))
 	md.HeadIndexVersion = clusteringindex.DefaultHeadVersion()
 	md.HeadIndexParams = maps.Clone(paramtable.Get().KnowhereConfig.GetClusterIndexParams())
 	md.HeadIndexFiles = nil
 	md.ClusterCountFile = prefix + "cluster_counts"
-	if err := t.binlogIO.Upload(ctx, map[string][]byte{
+	if err := binlogIO.Upload(ctx, map[string][]byte{
 		md.CentroidsFile:    keyBytes,
 		md.ClusterCountFile: rawCounts,
 	}); err != nil {
 		return err
 	}
-	md.HeadIndexFiles, err = clusteringindex.Build(ctx, binlogBlobWriter{io: t.binlogIO}, md, storedKeys, prefix)
+	md.HeadIndexFiles, err = clusteringindex.Build(ctx, binlogBlobWriter{io: binlogIO}, md, storedKeys, prefix)
 	if err != nil {
 		return err
 	}
-	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root, t.plan.GetPlanID(), t.plan.GetClusterAttempt()); err != nil {
+	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root, planID, attempt); err != nil {
 		return err
 	}
 	snapshot, err := clusterutil.NewSnapshot(md)
@@ -747,17 +619,21 @@ func (t *clusteringCompactionTask) writeWorkerClusterCandidate(
 	if err != nil {
 		return err
 	}
-	return t.binlogIO.Upload(ctx, map[string][]byte{candidate.GetPath(): snapBytes})
+	return binlogIO.Upload(ctx, map[string][]byte{candidate.GetPath(): snapBytes})
 }
 
-func (t *clusteringCompactionTask) writeWorkerPartialCountCandidate(
+func writeClusterPartialCountCandidate(
 	ctx context.Context,
+	binlogIO io.BinlogIO,
+	root string,
+	planID, attempt int64,
+	candidate *clusteringpb.ClusterSnapshotRef,
 	prevMeta *clusteringpb.ClusterStatsSnapshot,
 	counts []int64,
+	cumDrift map[int64]float64,
+	scoreVers map[int64]int64,
 ) error {
-	root := t.compactionParams.StorageConfig.GetRootPath()
-	candidate := t.plan.GetClusterCandidateSnapshot()
-	prefix := metautil.ClusterAttemptPrefix(root, t.plan.GetPlanID(), t.plan.GetClusterAttempt())
+	prefix := metautil.ClusterAttemptPrefix(root, planID, attempt)
 	rawCounts, err := clusterutil.MarshalClusterCounts(counts)
 	if err != nil {
 		return err
@@ -765,11 +641,18 @@ func (t *clusteringCompactionTask) writeWorkerPartialCountCandidate(
 	md := proto.Clone(prevMeta).(*clusteringpb.ClusterStatsSnapshot)
 	md.Version = candidate.GetVersion()
 	md.CentroidsVersion = clusterutil.EffectiveCentroidsVersion(prevMeta)
+	md.TopologyVersion = clusterutil.EffectiveTopologyVersion(prevMeta)
 	md.ClusterCountFile = prefix + "cluster_counts"
-	if err := t.binlogIO.Upload(ctx, map[string][]byte{md.ClusterCountFile: rawCounts}); err != nil {
+	if cumDrift != nil {
+		md.GroupCumulativeDrift = cumDrift
+	}
+	if scoreVers != nil {
+		md.GroupScoreVersions = scoreVers
+	}
+	if err := binlogIO.Upload(ctx, map[string][]byte{md.ClusterCountFile: rawCounts}); err != nil {
 		return err
 	}
-	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root, t.plan.GetPlanID(), t.plan.GetClusterAttempt()); err != nil {
+	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root, planID, attempt); err != nil {
 		return err
 	}
 	snapshot, err := clusterutil.NewSnapshot(md)
@@ -780,5 +663,5 @@ func (t *clusteringCompactionTask) writeWorkerPartialCountCandidate(
 	if err != nil {
 		return err
 	}
-	return t.binlogIO.Upload(ctx, map[string][]byte{candidate.GetPath(): snapBytes})
+	return binlogIO.Upload(ctx, map[string][]byte{candidate.GetPath(): snapBytes})
 }

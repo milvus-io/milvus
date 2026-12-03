@@ -107,7 +107,7 @@ func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGr
 		return nil, false, nil
 	}
 	g = g.Clone()
-	if g.HasCluster() && g.Cluster.CandidateSnapshot != nil {
+	if g.HasCluster() && g.Source == model.SegmentChangeSourceClustering {
 		g.Cluster.SortRequired = proto.Bool(EnableSortCompaction())
 	}
 	g.State = model.SegmentChangeStateStaged

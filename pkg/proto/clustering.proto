@@ -108,12 +108,29 @@ message ClusterStatsSnapshot {
   map<int64, double> group_cumulative_drift = 16;
   // Effective snapshot version at which each group's score baseline was established; 0 defaults to centroids_version.
   map<int64, int64> group_score_versions = 17;
+  // Coordinate topology epoch; incremented only on R0 initial training or FullRetrain (cluster_ids/group_ids change).
+  // Incremental centroid drift keeps topology_version unchanged so concurrent Shuffle/Mix can append deltas lock-free.
+  int64 topology_version = 18;
 }
 
 message ClusterSnapshotRef {
   ClusterScope scope = 1;
   int64 version = 2;
   string path = 3;
+  // Mirrors ClusterStatsSnapshot.topology_version so DataView validation avoids object-store reads.
+  int64 topology_version = 4;
+}
+
+// Committed incremental centroid drift delta waiting to be merged by ClusterMaintenanceCompaction.
+message ClusterDeltaRef {
+  ClusterScope scope = 1;
+  int64 delta_id = 2;
+  int64 topology_version = 3;
+  string path = 4;
+  int64 file_size = 5;
+  uint64 positive_rows = 6;
+  uint64 negative_rows = 7;
+  int64 create_ts = 8;
 }
 
 // present=false uses ordinary search; present=true with zero IDs selects no candidates.

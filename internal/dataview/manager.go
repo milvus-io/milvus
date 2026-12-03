@@ -1239,9 +1239,11 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		// A field's immutable snapshot outlives its last physical segment.
 		partitions := shard.Partitions[:0]
 		for _, partition := range shard.Partitions {
-			if len(partition.GetClusterStats()) > 0 {
+			if len(partition.GetClusterStats()) > 0 || len(partition.GetClusterDeltas()) > 0 {
 				partitions = append(partitions, &viewpb.DataViewOfPartition{
-					PartitionId: partition.GetPartitionId(), ClusterStats: partition.GetClusterStats(),
+					PartitionId:   partition.GetPartitionId(),
+					ClusterStats:  partition.GetClusterStats(),
+					ClusterDeltas: partition.GetClusterDeltas(),
 				})
 			}
 		}
@@ -1401,6 +1403,9 @@ func canonicalizeDataView(view *viewpb.DataViewOfCollection) {
 		})
 		for _, partition := range shard.GetPartitions() {
 			canonicalizePartitionSegments(partition)
+			if len(partition.ClusterDeltas) > 1 {
+				sortClusterDeltas(partition.ClusterDeltas)
+			}
 		}
 	}
 }

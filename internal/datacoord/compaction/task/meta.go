@@ -65,13 +65,30 @@ type CompactionTaskMeta struct {
 	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
 
 	// Separate from the catalog lock: admission never waits for unrelated KV writes.
-	producerMu    sync.Mutex
-	producerPlans map[producerScope]map[int64]struct{}
+	producerMu       sync.Mutex
+	producerPlans    map[producerScope]map[int64]struct{} // exclusive TopologyReplace (TrainAndAssign)
+	maintenancePlans map[string]map[int64]struct{}        // per-ClusterScope ClusterMaintenanceCompaction
+	shufflePlans     map[string]map[int64]struct{}        // concurrent AssignOnly shuffles per ClusterScope
 }
 
 type producerScope struct {
 	partition int64
 	channel   string
+}
+
+func clusterTaskScopeKey(t *datapb.CompactionTask) string {
+	if s := t.GetClusterScope(); s != nil {
+		return fmt.Sprintf("%d/%d/%s/%d", s.GetCollectionId(), s.GetPartitionId(), s.GetChannel(), s.GetFieldId())
+	}
+	fieldID := int64(0)
+	if f := t.GetClusteringKeyField(); f != nil {
+		fieldID = f.GetFieldID()
+	} else if exp := t.GetExpectedSnapshot(); exp != nil {
+		fieldID = exp.GetScope().GetFieldId()
+	} else if mp := t.GetMappingSnapshot(); mp != nil {
+		fieldID = mp.GetScope().GetFieldId()
+	}
+	return fmt.Sprintf("%d/%d/%s/%d", t.GetCollectionID(), t.GetPartitionID(), t.GetChannel(), fieldID)
 }
 
 func (m *CompactionTaskMeta) HasClusterProducer(partition int64, channel string) bool {
@@ -80,8 +97,8 @@ func (m *CompactionTaskMeta) HasClusterProducer(partition int64, channel string)
 	return len(m.producerPlans[producerScope{partition, channel}]) != 0
 }
 
-// AdmitClusterProducer owns this physical scope from before input claims until
-// cleanup. Recovery must also track previously dispatched jobs through cleanup.
+// AdmitClusterProducer owns this physical scope for exclusive TopologyReplace
+// (TrainAndAssign) from before input claims until cleanup.
 func (m *CompactionTaskMeta) AdmitClusterProducer(t *datapb.CompactionTask, recovered bool) bool {
 	m.producerMu.Lock()
 	defer m.producerMu.Unlock()
@@ -109,6 +126,76 @@ func (m *CompactionTaskMeta) ReleaseClusterProducer(t *datapb.CompactionTask) {
 	delete(plans, t.GetPlanID())
 	if len(plans) == 0 {
 		delete(m.producerPlans, scope)
+	}
+}
+
+func (m *CompactionTaskMeta) HasClusterMaintenance(collectionID, partitionID int64, channel string, fieldID int64) bool {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, channel, fieldID)
+	return len(m.maintenancePlans[key]) != 0
+}
+
+func (m *CompactionTaskMeta) AdmitClusterMaintenance(t *datapb.CompactionTask, recovered bool) bool {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.maintenancePlans[key]
+	if len(plans) != 0 && !recovered {
+		return false
+	}
+	if plans == nil {
+		if m.maintenancePlans == nil {
+			m.maintenancePlans = make(map[string]map[int64]struct{})
+		}
+		plans = make(map[int64]struct{})
+		m.maintenancePlans[key] = plans
+	}
+	plans[t.GetPlanID()] = struct{}{}
+	return true
+}
+
+func (m *CompactionTaskMeta) ReleaseClusterMaintenance(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.maintenancePlans[key]
+	delete(plans, t.GetPlanID())
+	if len(plans) == 0 {
+		delete(m.maintenancePlans, key)
+	}
+}
+
+func (m *CompactionTaskMeta) ActiveClusterShuffleCount(collectionID, partitionID int64, channel string, fieldID int64) int {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, channel, fieldID)
+	return len(m.shufflePlans[key])
+}
+
+func (m *CompactionTaskMeta) TrackClusterShuffle(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.shufflePlans[key]
+	if plans == nil {
+		if m.shufflePlans == nil {
+			m.shufflePlans = make(map[string]map[int64]struct{})
+		}
+		plans = make(map[int64]struct{})
+		m.shufflePlans[key] = plans
+	}
+	plans[t.GetPlanID()] = struct{}{}
+}
+
+func (m *CompactionTaskMeta) ReleaseClusterShuffle(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.shufflePlans[key]
+	delete(plans, t.GetPlanID())
+	if len(plans) == 0 {
+		delete(m.shufflePlans, key)
 	}
 }
 
@@ -144,7 +231,8 @@ func (csm *CompactionTaskMeta) reloadFromKV() error {
 		//   incorrectly marked as failed on reload.
 		if !isCompactionTaskFinished(task) &&
 			task.PreAllocatedSegmentIDs == nil &&
-			!IsL0Compaction(task.GetType()) {
+			!IsL0Compaction(task.GetType()) &&
+			task.GetType() != datapb.CompactionType_ClusterMaintenanceCompaction {
 			mlog.Warn(csm.ctx, "PreAllocatedSegmentIDs is nil, mark the task as failed",
 				mlog.FieldTaskID(task.GetPlanID()),
 				mlog.String("type", task.GetType().String()),

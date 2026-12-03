@@ -44,7 +44,13 @@ type ChangeGroupDataViewEvent struct {
 	ExpectedClusterSnapshot  *clusteringpb.ClusterSnapshotRef
 	PublishedClusterSnapshot *clusteringpb.ClusterSnapshotRef
 	// Frozen sources exclude private zero-row outputs retired by this write.
-	ClusterSourceIDs []int64
+	ClusterSourceIDs           []int64
+	ClusterTopologyVersion     int64
+	ClusterDeltaScope          *clusteringpb.ClusterScope
+	ProducedClusterDelta       *clusteringpb.ClusterDeltaRef
+	ConsumedClusterDeltaIDs    []int64
+	ClusterClearDeltas         bool
+	ClusterDeltaAppendOptional bool
 }
 
 // PublishChange builds the post-batch-publish DataView snapshot while holding
@@ -85,8 +91,8 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
-	if event.PublishedClusterSnapshot != nil {
-		if err := bindClusterSnapshot(next, event.ClusterPlanID, event.ExpectedClusterSnapshot, event.PublishedClusterSnapshot, event.ClusterSourceIDs); err != nil {
+	if event.PublishedClusterSnapshot != nil || event.ClusterTopologyVersion > 0 {
+		if err := applyClusterEvent(next, event); err != nil {
 			unlock()
 			return nil, nil, nil, err
 		}

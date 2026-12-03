@@ -167,9 +167,9 @@ func (s *globalIndexLifecycleSuite) TestPublicationAndQueries() {
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.WaitForLoad(ctx, name)
 
-	// An accepted manual request may find a newly flushed segment still being sorted.
-	// Wait for the actual committed receipt; the trigger ID alone proves no publication.
-	awaitCommit := func(previous *clusteringpb.ClusterSnapshotRef, reuse bool) *model.SegmentChangeGroup {
+	// Wait for the committed snapshot transition (TopologyReplace for R0, or
+	// ClusterMaintenanceCompaction consuming committed Shuffle MCDP deltas).
+	awaitCommit := func(previous *clusteringpb.ClusterSnapshotRef) *model.SegmentChangeGroup {
 		var found *model.SegmentChangeGroup
 		var lastRequest time.Time
 		s.Require().Eventually(func() bool {
@@ -182,7 +182,7 @@ func (s *globalIndexLifecycleSuite) TestPublicationAndQueries() {
 				if g.CollectionID == id && g.State == model.SegmentChangeStateCommitted && g.CommitTS > 0 && g.HasCluster() &&
 					g.Cluster.PublishedSnapshot.GetVersion() > 0 &&
 					proto.Equal(g.Cluster.ExpectedSnapshot, previous) &&
-					(proto.Equal(g.Cluster.PublishedSnapshot, previous) == reuse) {
+					!proto.Equal(g.Cluster.PublishedSnapshot, previous) {
 					found = g
 					return true
 				}
@@ -195,29 +195,60 @@ func (s *globalIndexLifecycleSuite) TestPublicationAndQueries() {
 		}, 2*time.Minute, time.Second)
 		return found
 	}
-	r0 := awaitCommit(nil, false).Cluster.PublishedSnapshot
+	awaitDeltaShuffle := func(pinned *clusteringpb.ClusterSnapshotRef) *model.SegmentChangeGroup {
+		var found *model.SegmentChangeGroup
+		var lastRequest time.Time
+		s.Require().Eventually(func() bool {
+			listed, err := catalog.List(ctx, metastore.SegmentGroupType, nil, metastore.ListOptions{})
+			if err != nil {
+				return false
+			}
+			for _, v := range listed.Values {
+				g := v.(*model.SegmentChangeGroup)
+				if g.CollectionID == id && g.State == model.SegmentChangeStateCommitted && g.CommitTS > 0 &&
+					g.Source == model.SegmentChangeSourceClustering && g.HasCluster() &&
+					g.Cluster.EffectiveKind() == model.ClusterChangeKindDeltaAppend &&
+					proto.Equal(g.Cluster.ExpectedSnapshot, pinned) {
+					found = g
+					return true
+				}
+			}
+			if time.Since(lastRequest) >= 5*time.Second {
+				lastRequest = time.Now()
+				_, _ = client.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{CollectionID: id, MajorCompaction: true})
+			}
+			return false
+		}, 2*time.Minute, time.Second)
+		return found
+	}
+	r0 := awaitCommit(nil).Cluster.PublishedSnapshot
 	insertAndSeal(batch, 4, 4, func(int) float32 { return 100 })
-	r1 := awaitCommit(r0, false).Cluster.PublishedSnapshot
+	r1 := awaitCommit(r0).Cluster.PublishedSnapshot
 
 	// At R1 the positive center has moved away from +10. Inserting extra L1 rows and
-	// triggering manual compaction probes group score and co-repairs the stale L2 group.
+	// triggering manual compaction probes group score and co-repairs the stale L2 group
+	// via AssignOnly Shuffle (DeltaAppend), then ClusterMaintenanceCompaction publishes r2.
 	const extra = 2048
 	insertAndSeal(extra, 1, 8, func(int) float32 { return -1000 })
-	mixed := awaitCommit(r1, false)
+	r2Group := awaitCommit(r1)
 	plans, err := catalog.ListCompactionTask(ctx)
 	s.Require().NoError(err)
 	mixedFound := false
 	for _, plan := range plans {
-		if plan.GetPlanID() == mixed.SourceJobID {
-			s.Require().Equal(clusteringpb.AnalyzeMode_AssignOnly, plan.GetAnalyzeMode())
-			s.Require().EqualValues(2*batch+extra, plan.GetTotalRows())
+		if plan.GetType() == datapb.CompactionType_ClusteringCompaction &&
+			plan.GetAnalyzeMode() == clusteringpb.AnalyzeMode_AssignOnly &&
+			plan.GetTotalRows() == 2*batch+extra {
 			mixedFound = true
 		}
 	}
 	s.Require().True(mixedFound)
-	r2 := mixed.Cluster.PublishedSnapshot
-	pure := awaitCommit(r2, true)
-	s.NotEqual(mixed.SourceJobID, pure.SourceJobID)
+	r2 := r2Group.Cluster.PublishedSnapshot
+	pure := awaitDeltaShuffle(r2)
+	s.NotEqual(r2Group.SourceJobID, pure.SourceJobID)
+	// Drain any delta produced by pure repair if rows migrated across buckets.
+	if pure.Cluster.ProducedDelta != nil {
+		_ = awaitCommit(r2)
+	}
 	// After pure repair stamps ClusterSnapshotVersion = r2.Version, no further repair is planned.
 	resp, err := client.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{CollectionID: id, MajorCompaction: true})
 	s.Require().NoError(merr.CheckRPCCall(resp, err))

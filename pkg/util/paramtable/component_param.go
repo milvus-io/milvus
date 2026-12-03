@@ -6974,6 +6974,13 @@ type dataCoordConfig struct {
 	GlobalIndexScoreThreshold                  ParamItem `refreshable:"true"`
 	GlobalIndexScoreDriftTolerance             ParamItem `refreshable:"true"`
 	GlobalIndexScoreSampleRatio                ParamItem `refreshable:"true"`
+	GlobalIndexMaxConcurrentShufflesPerScope   ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceTriggerInterval      ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceMaxDeltas            ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceMinDeltaRatio        ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceMaxDelay             ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceMinSurviveRatio      ParamItem `refreshable:"true"`
+	GlobalIndexMaintenanceMaxBatchBytes        ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -7921,6 +7928,48 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Doc: "Fraction of physical rows sampled in every nonempty group member when measuring score, in (0, 1].",
 	}
 	p.GlobalIndexScoreSampleRatio.Init(base.mgr)
+
+	p.GlobalIndexMaxConcurrentShufflesPerScope = ParamItem{
+		Key: "dataCoord.globalIndex.maxConcurrentShufflesPerScope", Version: "3.1.0", DefaultValue: "4", Export: true,
+		Doc: "Maximum concurrent AssignOnly shuffle tasks admitted per cluster scope.",
+	}
+	p.GlobalIndexMaxConcurrentShufflesPerScope.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceTriggerInterval = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceTriggerInterval", Version: "3.1.0", DefaultValue: "30", Export: true,
+		Doc: "Interval in seconds for ClusterMaintenanceCompaction policy checks.",
+	}
+	p.GlobalIndexMaintenanceTriggerInterval.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceMaxDeltas = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceMaxDeltas", Version: "3.1.0", DefaultValue: "16", Export: true,
+		Doc: "Maximum unconsumed MCDP deltas per scope before triggering ClusterMaintenanceCompaction.",
+	}
+	p.GlobalIndexMaintenanceMaxDeltas.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceMinDeltaRatio = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceMinDeltaRatio", Version: "3.1.0", DefaultValue: "0.05", Export: true,
+		Doc: "Minimum ratio of changed rows (positive + negative) to visible scope rows to trigger ClusterMaintenanceCompaction.",
+	}
+	p.GlobalIndexMaintenanceMinDeltaRatio.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceMaxDelay = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceMaxDelay", Version: "3.1.0", DefaultValue: "300", Export: true,
+		Doc: "Maximum age in seconds of the oldest unconsumed delta before triggering idle ClusterMaintenanceCompaction.",
+	}
+	p.GlobalIndexMaintenanceMaxDelay.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceMinSurviveRatio = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceMinSurviveRatio", Version: "3.1.0", DefaultValue: "0.5", Export: true,
+		Doc: "Minimum surviving old-row ratio alpha in (0, 1] required for subtractive centroid updates.",
+	}
+	p.GlobalIndexMaintenanceMinSurviveRatio.Init(base.mgr)
+
+	p.GlobalIndexMaintenanceMaxBatchBytes = ParamItem{
+		Key: "dataCoord.globalIndex.maintenanceMaxBatchBytes", Version: "3.1.0", DefaultValue: "268435456", Export: true,
+		Doc: "Maximum total MCDP delta payload bytes consumed in a single ClusterMaintenanceCompaction task.",
+	}
+	p.GlobalIndexMaintenanceMaxBatchBytes.Init(base.mgr)
 
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",

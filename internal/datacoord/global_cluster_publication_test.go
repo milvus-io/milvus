@@ -1107,80 +1107,135 @@ func TestGlobalPureRepairSuppressionSurvivesRestart(t *testing.T) {
 	require.Len(t, plans, 1)
 }
 
-func TestLazyClusterCountCalibrationAndSharedGC(t *testing.T) {
+func TestClusterMaintenancePolicyAndSharedGC(t *testing.T) {
 	ctx := t.Context()
 	m, training := seedClusterPublication(t)
 	require.NoError(t, m.PublishGroup(ctx, training, meta.NewMockAllocator(t)))
 	initialRef := training.Cluster.PublishedSnapshot
+	topoVer := clusterutil.EffectiveRefTopologyVersion(initialRef)
 	initialPrefix := metautil.ClusterAttemptPrefix(m.ChunkManager.RootPath(), training.SourceJobID, training.Cluster.Attempt)
 
-	// Grow segment 1001 from 5 rows to 10 rows (100% > 25% divergence from cluster_counts=[5])
-	// and write real MCLV RowStats so lazy calibration can scan group 1's RowStats.
-	statsPath := metautil.BuildClusterStatsLogPath(m.ChunkManager.RootPath(), 10, 100, 1001, 2, 45)
-	ids := make([]int64, 10)
-	for i := range ids {
-		ids[i] = 1
+	// Publish two concurrent DeltaAppend MCDP files (d1 and d2) under topology_version=topoVer.
+	d1Path := metautil.BuildClusterDeltaPath(m.ChunkManager.RootPath(), 10, 100, "ch", 2, 701, 1)
+	d2Path := metautil.BuildClusterDeltaPath(m.ChunkManager.RootPath(), 10, 100, "ch", 2, 702, 1)
+	require.NoError(t, m.ChunkManager.Write(ctx, d1Path, []byte("delta-1")))
+	require.NoError(t, m.ChunkManager.Write(ctx, d2Path, []byte("delta-2")))
+	d1 := &clusteringpb.ClusterDeltaRef{
+		Scope: initialRef.Scope, DeltaId: 701, TopologyVersion: topoVer,
+		Path: d1Path, FileSize: 7, PositiveRows: 5, CreateTs: time.Now().Unix(),
 	}
-	rowStats, err := (&clusterutil.VectorRowStats{ClusterIDs: ids, Distances: make([]float32, 10)}).MarshalBinary()
-	require.NoError(t, err)
-	require.NoError(t, m.ChunkManager.Write(ctx, statsPath, rowStats))
-	require.NoError(t, m.UpdateSegmentsInfo(ctx, func(pack *meta.UpdateSegmentPack) bool {
-		seg := pack.Get(1001)
-		seg.NumOfRows = 10
-		seg.ClusterStatsLogs[0].Binlogs[0].EntriesNum = 10
-		seg.ClusterStatsLogs[0].Binlogs[0].LogPath = statsPath
-		return true
-	}))
+	d2 := &clusteringpb.ClusterDeltaRef{
+		Scope: initialRef.Scope, DeltaId: 702, TopologyVersion: topoVer,
+		Path: d2Path, FileSize: 7, NegativeRows: 2, CreateTs: time.Now().Unix(),
+	}
+	for _, spec := range []struct {
+		planID int64
+		delta  *clusteringpb.ClusterDeltaRef
+	}{{701, d1}, {702, d2}} {
+		ev := dataview.ChangeGroupDataViewEvent{
+			CollectionID:           10,
+			ClusterPlanID:          spec.planID,
+			ClusterTopologyVersion: topoVer,
+			ProducedClusterDelta:   spec.delta,
+		}
+		_, commit, abort, err := m.DataViewManager.PublishChange(ctx, ev)
+		require.NoError(t, err)
+		commit()
+		_ = abort
+	}
 
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.ClusteringCompactionEnable, "true")
 	setSegmentChangeTestParam(t, &Params.CommonCfg.EnableVectorClusteringKey, "true")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.GlobalIndexMaintenanceMaxDeltas, "2")
 	coll := m.GetCollection(10)
 	coll.Schema = proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
 	coll.Schema.Fields[1].IsClusteringKey = true
 	handler := meta.NewNMockHandler(t)
-	handler.EXPECT().GetCollection(mock.Anything, int64(10)).Return(coll, nil)
+	handler.EXPECT().GetCollection(mock.Anything, int64(10)).Return(coll, nil).Maybe()
 	alloc := meta.NewMockAllocator(t)
 
-	pol := policy.NewClusteringCompactionPolicy(m, ctask.NewTestCompactionTaskMeta(t), nil, alloc, handler)
-	idx, err := index.NewIndexMeta(ctx, m.Catalog, nil)
+	maintPol := policy.NewClusterMaintenancePolicy(m, ctask.NewTestCompactionTaskMeta(t), alloc, handler)
+	views, _, err := maintPol.TriggerOneCollection(ctx, 10, false)
 	require.NoError(t, err)
-	tracker := compaction.NewClusterScoreTracker(nil, m, nil, nil)
-	pol.SetGlobalIndexCatalogs(idx, tracker)
+	require.Len(t, views, 1)
+	mv := views[0].(*policy.ClusterMaintenanceView)
+	require.Len(t, mv.Deltas, 2)
+	require.Equal(t, int64(701), mv.Deltas[0].GetDeltaId())
+	require.Equal(t, int64(702), mv.Deltas[1].GetDeltaId())
 
-	// Automatic idle sweep calibrates cluster_count_file asynchronously via a partial manifest update.
-	plans, _, err := pol.TriggerOneCollection(ctx, 10, false)
+	// Execute a zero-segment ClusterMaintenanceCompaction consuming ONLY d1 (simulating d2 arriving concurrently)
+	// and publishing a partial-update snapshot v800 that reuses v3's centroids + head index with new cluster_counts.
+	maintPlanID := int64(800)
+	maintPrefix := metautil.ClusterAttemptPrefix(m.ChunkManager.RootPath(), maintPlanID, 1)
+	newCountsPath := maintPrefix + "cluster_counts"
+	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{10})
 	require.NoError(t, err)
-	require.Empty(t, plans)
-	pol.WaitPendingCalibrations(ctx, 5*time.Second)
+	require.NoError(t, m.ChunkManager.Write(ctx, newCountsPath, countsRaw))
+	maintRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:           proto.Clone(initialRef.Scope).(*clusteringpb.ClusterScope),
+		Version:         maintPlanID,
+		TopologyVersion: topoVer,
+		Path:            metautil.BuildClusterStatsSnapshotPath(m.ChunkManager.RootPath(), 10, 100, "ch", 2, maintPlanID),
+	}
+	baseRaw, err := m.ChunkManager.Read(ctx, initialRef.GetPath())
+	require.NoError(t, err)
+	baseSnap, err := clusterutil.UnmarshalSnapshot(baseRaw)
+	require.NoError(t, err)
+	nextMD := proto.Clone(baseSnap.Metadata()).(*clusteringpb.ClusterStatsSnapshot)
+	nextMD.Version = maintPlanID
+	nextMD.TopologyVersion = topoVer
+	nextMD.CentroidsVersion = clusterutil.EffectiveCentroidsVersion(baseSnap.Metadata())
+	nextMD.ClusterCountFile = newCountsPath
+	nextSnap, err := clusterutil.NewSnapshot(nextMD)
+	require.NoError(t, err)
+	nextBytes, err := nextSnap.MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, m.ChunkManager.Write(ctx, maintRef.GetPath(), nextBytes))
 
+	maintGroup := &model.SegmentChangeGroup{
+		GroupID:      maintPlanID,
+		SourceJobID:  maintPlanID,
+		Source:       model.SegmentChangeSourceClusterMaintenance,
+		CollectionID: 10,
+		PartitionID:  100,
+		VChannel:     "ch",
+		Cluster: &model.ClusterChangeState{
+			Kind:               model.ClusterChangeKindMaintenance,
+			Attempt:            1,
+			TopologyVersion:    topoVer,
+			ExpectedSnapshot:   proto.Clone(initialRef).(*clusteringpb.ClusterSnapshotRef),
+			CandidateSnapshot:  maintRef,
+			PublishedSnapshot:  maintRef,
+			ConsumedDeltaIDs:   []int64{701},
+			ConsumedDeltaPaths: []string{d1Path},
+			AwaitingOutputs:    true,
+		},
+	}
+	maintGroup.Cluster.InputDigest, err = m.FreezeClusterInputs(ctx, maintGroup)
+	require.NoError(t, err)
+	staged, _, err := m.StageAdmittedChange(ctx, maintGroup, true)
+	require.NoError(t, err)
+	finalized, err := m.FinalizeClusterAttempt(ctx, staged, maintRef)
+	require.NoError(t, err)
+	ready := finalized.Clone()
+	ready.State = model.SegmentChangeStateReady
+	ready.ReadyTS = time.Now().Unix()
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, ready))
+	require.NoError(t, m.PublishGroup(ctx, ready, alloc))
+
+	// Verify DataView advanced to maintRef and still preserves concurrent delta d2!
 	pin, err := m.DataViewManager.Latest(ctx, 10)
 	require.NoError(t, err)
 	part := dataview.ClusterPartition(pin.DataView(), initialRef.Scope)
-	calibratedRef := part.GetClusterStats()[0]
+	require.Len(t, part.GetClusterStats(), 1)
+	require.Equal(t, maintPlanID, part.GetClusterStats()[0].GetVersion())
+	require.Len(t, part.GetClusterDeltas(), 1)
+	require.Equal(t, int64(702), part.GetClusterDeltas()[0].GetDeltaId())
 	pin.Deref()
-	require.Greater(t, calibratedRef.GetVersion(), initialRef.GetVersion())
 
-	raw, err := m.ChunkManager.Read(ctx, calibratedRef.GetPath())
-	require.NoError(t, err)
-	snap, err := clusterutil.UnmarshalSnapshot(raw)
-	require.NoError(t, err)
-	md := snap.Metadata()
-	require.Equal(t, initialPrefix+"centroids", md.GetCentroidsFile(), "partial calibration reuses centroids")
-	require.Equal(t, []string{initialPrefix + "head"}, md.GetHeadIndexFiles(), "partial calibration reuses head index")
-	require.NotEqual(t, initialPrefix+"cluster_counts", md.GetClusterCountFile())
-	countRaw, err := m.ChunkManager.Read(ctx, md.GetClusterCountFile())
-	require.NoError(t, err)
-	counts, err := clusterutil.UnmarshalClusterCounts(countRaw, 1)
-	require.NoError(t, err)
-	require.Equal(t, []int64{10}, counts)
-
-	// Segment 1001 was assigned against initialRef's centroids, so score stays 1.0 despite calibratedRef.Version > 3.
-	score, ok := tracker.SegmentScore(ctx, m.GetSegment(ctx, 1001), calibratedRef, md, 0.1)
-	require.True(t, ok)
-	require.Equal(t, 1.0, score)
-
-	// GC retires initialRef's descriptor and unshared cluster_counts while protecting shared centroids & head!
+	// GC retires initialRef's descriptor, superseded cluster_counts, AND consumed delta d1,
+	// while protecting shared centroids & head AND unconsumed delta d2!
 	require.NoError(t, m.DataViewManager.GarbageCollect(ctx, 10, 1))
 	collector := &gc.GarbageCollector{Meta: m, Option: gc.GcOption{Cli: m.ChunkManager}}
 	collector.RecycleClusterAttempts(ctx, nil)
@@ -1190,10 +1245,16 @@ func TestLazyClusterCountCalibrationAndSharedGC(t *testing.T) {
 	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"cluster_counts")
 	require.NoError(t, err)
 	require.False(t, exists, "superseded count file is deleted")
+	exists, err = m.ChunkManager.Exist(ctx, d1Path)
+	require.NoError(t, err)
+	require.False(t, exists, "consumed delta file is deleted")
 	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"centroids")
 	require.NoError(t, err)
 	require.True(t, exists, "shared centroids file remains protected")
 	exists, err = m.ChunkManager.Exist(ctx, initialPrefix+"head")
 	require.NoError(t, err)
 	require.True(t, exists, "shared head index file remains protected")
+	exists, err = m.ChunkManager.Exist(ctx, d2Path)
+	require.NoError(t, err)
+	require.True(t, exists, "unconsumed concurrent delta file remains protected")
 }

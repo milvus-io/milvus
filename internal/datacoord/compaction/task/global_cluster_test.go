@@ -46,7 +46,7 @@ func TestGlobalClusterValidateSourcesAllowsFullRetrainAndRejectsInitialL2(t *tes
 	}))
 
 	// Initial TrainAndAssign (ExpectedSnapshot == nil) rejects existing L2 inputs.
-	err = validateGlobalSources(ctx, m, &datapb.CompactionTask{
+	_, err = validateGlobalSources(ctx, m, &datapb.CompactionTask{
 		PlanID:             50,
 		AnalyzeMode:        clusteringpb.AnalyzeMode_TrainAndAssign,
 		ClusteringKeyField: field,
@@ -60,7 +60,7 @@ func TestGlobalClusterValidateSourcesAllowsFullRetrainAndRejectsInitialL2(t *tes
 		Version: 3,
 		Path:    "files/cluster_snapshot/10/20/ch/101/3",
 	}
-	err = validateGlobalSources(ctx, m, &datapb.CompactionTask{
+	repairGroups, err := validateGlobalSources(ctx, m, &datapb.CompactionTask{
 		PlanID:             51,
 		AnalyzeMode:        clusteringpb.AnalyzeMode_TrainAndAssign,
 		ExpectedSnapshot:   ref,
@@ -68,4 +68,5 @@ func TestGlobalClusterValidateSourcesAllowsFullRetrainAndRejectsInitialL2(t *tes
 		InputSegments:      []int64{1, 2},
 	})
 	require.NoError(t, err)
+	require.Equal(t, []int64{7}, repairGroups)
 }

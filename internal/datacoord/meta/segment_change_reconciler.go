@@ -125,7 +125,7 @@ func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager data
 
 func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator, options ...dataview.Option) error {
 	if g.HasCluster() && g.Cluster.AwaitingOutputs {
-		if !m.ClusterScopeLive(g.Cluster.CandidateSnapshot.GetScope()) {
+		if !m.ClusterScopeLive(g.Cluster.Scope()) {
 			return m.AbortProducerChange(ctx, g, "cluster scope dropped during upload")
 		}
 		return nil
@@ -277,13 +277,10 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 				return err
 			}
 			event := dataview.ChangeGroupDataViewEvent{
-				CollectionID:             g.CollectionID,
-				ClusterPlanID:            g.SourceJobID,
-				ExpectedClusterSnapshot:  g.Cluster.ExpectedSnapshot,
-				PublishedClusterSnapshot: g.Cluster.PublishedSnapshot,
-				ClusterSourceIDs:         g.SupersededSegmentIDs,
-				SupersededSegmentIDs:     append([]int64(nil), g.SupersededSegmentIDs...),
+				CollectionID:         g.CollectionID,
+				SupersededSegmentIDs: append([]int64(nil), g.SupersededSegmentIDs...),
 			}
+			populateClusterDataViewEvent(&event, g)
 			for _, id := range g.NewSegmentIDs {
 				seg := m.GetSegment(ctx, id)
 				if isEmptySegmentChangeOutput(seg) {

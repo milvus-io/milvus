@@ -54,10 +54,6 @@ type ClusteringCompactionPolicy struct {
 
 	cacheMu       sync.Mutex
 	snapshotCache *pathLRUCache[*clusterutil.Snapshot]
-	countsCache   *pathLRUCache[[]int64]
-
-	calibMu       sync.Mutex
-	calibInflight map[string]chan struct{}
 }
 
 // Ensure clusteringCompactionPolicy implements CompactionPolicy interface
@@ -187,12 +183,12 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		log := mlog.With(mlog.FieldPartitionID(group.PartitionID), mlog.String("channel", group.ChannelName))
 
 		scope := &clusteringpb.ClusterScope{CollectionId: collectionID, PartitionId: group.PartitionID, Channel: group.ChannelName, FieldId: clusteringKeyField.GetFieldID()}
-		selected, globalPlan, managed, err := policy.selectGlobalInputs(ctx, collection, clusteringKeyField, scope, group.Segments, manual)
+		batches, globalPlan, managed, err := policy.selectGlobalInputs(ctx, collection, clusteringKeyField, scope, group.Segments, manual)
 		if err != nil {
 			log.Warn(ctx, "failed to select global cluster inputs", mlog.Err(err))
 			continue
 		}
-		if (!managed && compacting) || (managed && len(selected) == 0) {
+		if (!managed && compacting) || (managed && len(batches) == 0) {
 			continue
 		}
 		if !managed && !policy.checkAllL2SegmentsContains(ctx, group.CollectionID, group.PartitionID, group.ChannelName) {
@@ -222,16 +218,21 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			}
 		}
 
-		segmentViews := view.GetViewsByInfo(selected...)
-		cv := &ClusteringSegmentsView{
-			Label:              segmentViews[0].Label,
-			GlobalPlan:         globalPlan,
-			Segments:           segmentViews,
-			ClusteringKeyField: clusteringKeyField,
-			CollectionTTL:      collectionTTL,
-			TriggerID:          newTriggerID,
+		for _, selected := range batches {
+			if len(selected) == 0 {
+				continue
+			}
+			segmentViews := view.GetViewsByInfo(selected...)
+			cv := &ClusteringSegmentsView{
+				Label:              segmentViews[0].Label,
+				GlobalPlan:         globalPlan,
+				Segments:           segmentViews,
+				ClusteringKeyField: clusteringKeyField,
+				CollectionTTL:      collectionTTL,
+				TriggerID:          newTriggerID,
+			}
+			views = append(views, cv)
 		}
-		views = append(views, cv)
 	}
 
 	log.Info(ctx, "finish trigger collection clustering compaction", mlog.Int("viewNum", len(views)))

@@ -407,8 +407,9 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		Channel:  t.plan.GetChannel(),
 	}
 	if t.stable != nil {
-		if t.stable.drift != nil && t.stable.driftPartialPath != "" {
-			planResult.ClusterDriftPartialPath = t.stable.driftPartialPath
+		if t.stable.producedDelta != nil {
+			planResult.ProducedClusterDelta = t.stable.producedDelta
+			planResult.ClusterDriftPartialPath = t.stable.producedDelta.GetPath()
 		}
 		if t.stable.snapshotDecided {
 			planResult.PublishedClusterSnapshot = t.stable.publishedSnapshot
@@ -638,26 +639,26 @@ func (t *clusteringCompactionTask) mappingSegment(
 	isLaterWindow := t.stable != nil && len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id > 0
 	collectDrift := isWindowZero && t.stable.drift != nil
 	collectR0Counts := isWindowZero && t.stable.r0Counts != nil
-	var driftVecs []byte
-	var driftOffsets []uint32
-	var segL1Counts []int64
-	var segL2Deltas []int64
+	var posVecs []byte
+	var posOffsets []uint32
+	var negVecs []byte
+	var negOffsets []uint32
+	var segR0Counts []int64
 	var pendingBufs []bool
 	if isWindowZero && t.stable.windowTracking && t.stable.totalBuffers > len(t.clusterBuffers) {
 		pendingBufs = make([]bool, t.stable.totalBuffers)
 	}
 	driftBatchCap := 4096
 	if collectDrift {
-		if isL1 {
-			driftBatchCap = max(1, min(4096, (4<<20)/max(t.stable.vecByteWidth, 1)))
-			driftVecs = make([]byte, 0, min(1024, driftBatchCap)*t.stable.vecByteWidth)
-			driftOffsets = make([]uint32, 0, min(1024, driftBatchCap))
-			segL1Counts = make([]int64, t.stable.numClusters)
-		} else {
-			segL2Deltas = make([]int64, len(t.stable.l2Deltas))
+		driftBatchCap = max(1, min(4096, (4<<20)/max(t.stable.vecByteWidth, 1)))
+		posVecs = make([]byte, 0, min(1024, driftBatchCap)*t.stable.vecByteWidth)
+		posOffsets = make([]uint32, 0, min(1024, driftBatchCap))
+		if !isL1 {
+			negVecs = make([]byte, 0, min(1024, driftBatchCap)*t.stable.vecByteWidth)
+			negOffsets = make([]uint32, 0, min(1024, driftBatchCap))
 		}
 	} else if collectR0Counts {
-		segL1Counts = make([]int64, t.stable.numClusters)
+		segR0Counts = make([]int64, t.stable.numClusters)
 	}
 
 	offset := int64(-1)
@@ -717,14 +718,13 @@ func (t *clusteringCompactionTask) mappingSegment(
 		var oldCluster *storage.ClusterRecordData
 		var vecCol *array.FixedSizeBinary
 		if collectDrift {
-			if isL1 {
-				col, exists := storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
-				var ok bool
-				vecCol, ok = col.(*array.FixedSizeBinary)
-				if !exists || !ok || vecCol.NullN() != 0 || vecCol.DataType().(*arrow.FixedSizeBinaryType).ByteWidth != t.stable.vecByteWidth {
-					return merr.WrapErrDataIntegrityMsg("invalid dense vector column on L1 segment %d", segment.GetSegmentID())
-				}
-			} else {
+			col, exists := storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
+			var ok bool
+			vecCol, ok = col.(*array.FixedSizeBinary)
+			if !exists || !ok || vecCol.NullN() != 0 || vecCol.DataType().(*arrow.FixedSizeBinaryType).ByteWidth != t.stable.vecByteWidth {
+				return merr.WrapErrDataIntegrityMsg("invalid dense vector column on segment %d", segment.GetSegmentID())
+			}
+			if !isL1 {
 				oldCluster = storage.GetRecordClusterData(r)
 				if oldCluster == nil || len(oldCluster.Stats.ClusterIDs) != r.Len() {
 					return merr.WrapErrDataIntegrityMsg("missing source L2 cluster rows on segment %d", segment.GetSegmentID())
@@ -760,12 +760,13 @@ func (t *clusteringCompactionTask) mappingSegment(
 					continue
 				}
 			}
+			var oldOff int
 			if collectDrift && !isL1 {
-				oldOff, ok := t.stable.snapshot.Offset(oldCluster.Stats.ClusterIDs[row])
+				var ok bool
+				oldOff, ok = t.stable.snapshot.Offset(oldCluster.Stats.ClusterIDs[row])
 				if !ok {
 					return merr.WrapErrDataIntegrityMsg("unknown historical cluster ID %d on segment %d", oldCluster.Stats.ClusterIDs[row], segment.GetSegmentID())
 				}
-				segL2Deltas[oldOff]--
 			}
 			pk, err := clusteringScalarValue(pkColumn, t.primaryKeyField, row)
 			if err != nil {
@@ -782,26 +783,56 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 			}
 			if entityFilter.Filtered(pk, uint64(tsColumn.Value(row)), expireTs) {
+				// L2 deleted/expired row: record negative vector delta against its historical bucket.
+				if collectDrift && !isL1 {
+					negVecs = append(negVecs, vecCol.Value(row)...)
+					negOffsets = append(negOffsets, uint32(oldOff))
+					if len(negOffsets) >= driftBatchCap {
+						if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
+							return err
+						}
+						negVecs = negVecs[:0]
+						negOffsets = negOffsets[:0]
+					}
+				}
 				continue
 			}
 
 			if collectDrift {
 				if isL1 {
-					segL1Counts[newOffsets[row]]++
-					driftVecs = append(driftVecs, vecCol.Value(row)...)
-					driftOffsets = append(driftOffsets, newOffsets[row])
-					if len(driftOffsets) >= driftBatchCap {
-						if err := t.stable.drift.Accumulate(ctx, driftVecs, driftOffsets); err != nil {
+					posVecs = append(posVecs, vecCol.Value(row)...)
+					posOffsets = append(posOffsets, newOffsets[row])
+					if len(posOffsets) >= driftBatchCap {
+						if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
 							return err
 						}
-						driftVecs = driftVecs[:0]
-						driftOffsets = driftOffsets[:0]
+						posVecs = posVecs[:0]
+						posOffsets = posOffsets[:0]
 					}
-				} else {
-					segL2Deltas[newOffsets[row]]++
+				} else if uint32(oldOff) != newOffsets[row] {
+					// Surviving L2 row migrated across buckets: subtract from oldOff and add to newOff.
+					rawVec := vecCol.Value(row)
+					negVecs = append(negVecs, rawVec...)
+					negOffsets = append(negOffsets, uint32(oldOff))
+					if len(negOffsets) >= driftBatchCap {
+						if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
+							return err
+						}
+						negVecs = negVecs[:0]
+						negOffsets = negOffsets[:0]
+					}
+					posVecs = append(posVecs, rawVec...)
+					posOffsets = append(posOffsets, newOffsets[row])
+					if len(posOffsets) >= driftBatchCap {
+						if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
+							return err
+						}
+						posVecs = posVecs[:0]
+						posOffsets = posOffsets[:0]
+					}
 				}
 			} else if collectR0Counts {
-				segL1Counts[newOffsets[row]]++
+				segR0Counts[newOffsets[row]]++
 			}
 
 			var clusterBuffer *ClusterBuffer
@@ -858,18 +889,18 @@ func (t *clusteringCompactionTask) mappingSegment(
 		}
 	}
 	if collectDrift {
-		if isL1 {
-			if len(driftOffsets) > 0 {
-				if err := t.stable.drift.Accumulate(ctx, driftVecs, driftOffsets); err != nil {
-					return err
-				}
+		if len(posOffsets) > 0 {
+			if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
+				return err
 			}
-			t.stable.addL1Counts(segL1Counts)
-		} else {
-			t.stable.addL2Deltas(segL2Deltas)
+		}
+		if len(negOffsets) > 0 {
+			if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
+				return err
+			}
 		}
 	} else if collectR0Counts {
-		t.stable.addR0Counts(segL1Counts)
+		t.stable.addR0Counts(segR0Counts)
 	}
 	if pendingBufs != nil {
 		t.stable.setSegmentPendingBuffers(segment.GetSegmentID(), pendingBufs)

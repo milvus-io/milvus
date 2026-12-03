@@ -2783,7 +2783,19 @@ func (m *Meta) MaterializeClusterWorkerResult(ctx context.Context, t *datapb.Com
 		return nil, merr.WrapErrDataIntegrityMsg("missing or stale cluster worker result for plan %d", t.GetPlanID())
 	}
 	driftPath := result.GetClusterDriftPartialPath()
-	if driftPath != "" {
+	producedDelta := result.GetProducedClusterDelta()
+	if producedDelta != nil {
+		if t.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AssignOnly {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected produced cluster delta on non-AssignOnly plan %d", t.GetPlanID())
+		}
+		if err := clusterutil.ValidateDeltaRef(producedDelta); err != nil {
+			return nil, err
+		}
+		if _, deltaID, _, ok := metautil.ParseClusterDeltaPath(m.CompactionStorageRoot(), producedDelta.GetPath()); !ok || deltaID != t.GetPlanID() {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid worker cluster delta path %q for plan %d", producedDelta.GetPath(), t.GetPlanID())
+		}
+		driftPath = ""
+	} else if driftPath != "" {
 		planID, _, ok := metautil.ParseClusterDriftPartialPath(m.CompactionStorageRoot(), driftPath)
 		if !ok || planID != t.GetPlanID() || t.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AssignOnly {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid worker cluster drift partial path %q for plan %d", driftPath, t.GetPlanID())
@@ -2797,7 +2809,7 @@ func (m *Meta) MaterializeClusterWorkerResult(ctx context.Context, t *datapb.Com
 	if result.GetClusterSnapshotDecided() {
 		decidedSnapshot = result.GetPublishedClusterSnapshot()
 	}
-	return m.MaterializeClusterAttemptWithWorkerDecision(ctx, g, outputs, driftPath, result.GetClusterSnapshotDecided(), decidedSnapshot)
+	return m.MaterializeClusterAttemptWithResult(ctx, g, outputs, driftPath, producedDelta, result.GetClusterSnapshotDecided(), decidedSnapshot)
 }
 func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
 	compactToSegInfos, newOutputs, err := m.clusterCompactionOutputs(t, result)
@@ -2949,7 +2961,7 @@ func (m *Meta) completeMixCompactionMutation(
 	if m.canStageCompactionOutputs(t, compactToSegments) {
 		// Persist outputs and their group together. Originals remain live and
 		// reserved until the inspector commits the group's publication.
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments, result.GetProducedClusterDelta()); err != nil {
 			return nil, err
 		}
 		return compactToSegments, nil
@@ -3499,7 +3511,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// enclosing producer registers the final publication group.
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && !oldSegment.GetIsImporting() &&
 		(!oldSegment.GetCreatedByCompaction() || !oldSegment.GetIsInvisible()) {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}, nil); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{segment}, nil
@@ -3795,7 +3807,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		newSegment.DroppedAt = uint64(time.Now().UnixNano())
 	}
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}, nil); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{newSegment}, nil

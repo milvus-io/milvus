@@ -77,10 +77,11 @@ func TestClusterDriftAndFirstGrouping(t *testing.T) {
 				require.NoError(t, err)
 				defer func() { require.NoError(t, handle.Close()) }()
 				clear(raw)
-				candidate, changed, err := handle.Finalize(ctx, []int64{80, 0})
+				fin, err := handle.Finalize(ctx, []int64{80, 0}, 0.5)
 				require.NoError(t, err)
-				require.False(t, changed)
-				require.True(t, proto.Equal(candidate.Centroids[0], keys.Centroids[1]))
+				require.False(t, fin.CentroidsMoved)
+				require.Equal(t, []int64{80, 0}, fin.NextCounts)
+				require.True(t, proto.Equal(fin.Centroids.Centroids[0], keys.Centroids[1]))
 				require.Error(t, handle.Accumulate(ctx, encode(added), []uint32{0}))
 				for _, size := range []int{7, 13} {
 					data := []byte{0}
@@ -93,16 +94,18 @@ func TestClusterDriftAndFirstGrouping(t *testing.T) {
 				}
 				require.Error(t, handle.Accumulate(ctx, []byte{0}, []uint32{1}))
 				require.Error(t, handle.Accumulate(ctx, encode([]float32{float32(math.NaN()), 0}), []uint32{1}))
-				_, _, err = handle.Finalize(ctx, []int64{-1, 0})
+				_, err = handle.Finalize(ctx, []int64{-1, 0}, 0.5)
 				require.Error(t, err)
-				candidate, changed, err = handle.Finalize(ctx, []int64{80, 0})
+				fin, err = handle.Finalize(ctx, []int64{80, 0}, 0.5)
 				require.NoError(t, err)
-				require.True(t, changed)
-				require.Len(t, candidate.Centroids, 2)
-				require.True(t, proto.Equal(candidate.Centroids[0], asKey(expected)), "candidate %v, want %v", candidate.Centroids[0], asKey(expected))
+				require.True(t, fin.CentroidsMoved)
+				require.Equal(t, []int64{100, 0}, fin.NextCounts)
+				require.Equal(t, []bool{false, false}, fin.DegradedFlags)
+				require.Len(t, fin.Centroids.Centroids, 2)
+				require.True(t, proto.Equal(fin.Centroids.Centroids[0], asKey(expected)), "candidate %v, want %v", fin.Centroids.Centroids[0], asKey(expected))
 				before, err := proto.Marshal(kept)
 				require.NoError(t, err)
-				after, err := proto.Marshal(candidate.Centroids[1])
+				after, err := proto.Marshal(fin.Centroids.Centroids[1])
 				require.NoError(t, err)
 				require.Equal(t, before, after)
 				require.NoError(t, handle.Close())
@@ -110,4 +113,84 @@ func TestClusterDriftAndFirstGrouping(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestClusterDriftPositiveNegativeFinalize(t *testing.T) {
+	ctx := context.Background()
+	asKey := func(v []float32) *schemapb.VectorField {
+		return &schemapb.VectorField{
+			Dim:  int64(len(v)),
+			Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: v}},
+		}
+	}
+	// 4 buckets:
+	// 0: light delete (10 -> delete 2 at [20,0], add 2 at [0,0]): safe subtract -> (10*[10,0] - 2*[20,0] + 2*[0,0])/10 = [6,0]
+	// 1: heavy delete (10 -> delete 8 at [10,0], add 2 at [30,0]): n_survive=2 < 0.5*10 -> convex fallback (2*[10,0]+2*[30,0])/4 = [20,0], degraded=true
+	// 2: full delete + replace (10 -> delete 10 at [10,0], add 4 at [50,0]): n_survive=0 -> exact pos mean [50,0], degraded=false
+	// 3: full delete empty (5 -> delete 5 at [10,0], add 0): n_survive=0, p=0 -> count=0, preserve old [10,0]
+	keys := &clusteringpb.ClusteringCentroidsStats{
+		Centroids: []*schemapb.VectorField{
+			asKey([]float32{10, 0}),
+			asKey([]float32{10, 0}),
+			asKey([]float32{10, 0}),
+			asKey([]float32{10, 0}),
+		},
+	}
+	raw, err := proto.Marshal(keys)
+	require.NoError(t, err)
+
+	h1, err := OpenClusterDrift(raw, schemapb.DataType_FloatVector, "L2", TestClusterBackend(), 0, 4)
+	require.NoError(t, err)
+	defer h1.Close()
+
+	// Bucket 0: pos 2x[0,0], neg 2x[20,0]
+	require.NoError(t, h1.Accumulate(ctx, typeutil.Float32ArrayToBytes([]float32{0, 0, 0, 0}), []uint32{0, 0}))
+	require.NoError(t, h1.AccumulateNegative(ctx, typeutil.Float32ArrayToBytes([]float32{20, 0, 20, 0}), []uint32{0, 0}))
+
+	// Bucket 1: pos 2x[30,0], neg 8x[10,0]
+	require.NoError(t, h1.Accumulate(ctx, typeutil.Float32ArrayToBytes([]float32{30, 0, 30, 0}), []uint32{1, 1}))
+	neg1 := make([]float32, 0, 16)
+	off1 := make([]uint32, 0, 8)
+	for range 8 {
+		neg1 = append(neg1, 10, 0)
+		off1 = append(off1, 1)
+	}
+	require.NoError(t, h1.AccumulateNegative(ctx, typeutil.Float32ArrayToBytes(neg1), off1))
+
+	// Bucket 2: pos 4x[50,0], neg 10x[10,0]
+	require.NoError(t, h1.Accumulate(ctx, typeutil.Float32ArrayToBytes([]float32{50, 0, 50, 0, 50, 0, 50, 0}), []uint32{2, 2, 2, 2}))
+	neg2 := make([]float32, 0, 20)
+	off2 := make([]uint32, 0, 10)
+	for range 10 {
+		neg2 = append(neg2, 10, 0)
+		off2 = append(off2, 2)
+	}
+	require.NoError(t, h1.AccumulateNegative(ctx, typeutil.Float32ArrayToBytes(neg2), off2))
+
+	// Bucket 3: neg 5x[10,0]
+	neg3 := make([]float32, 0, 10)
+	off3 := make([]uint32, 0, 5)
+	for range 5 {
+		neg3 = append(neg3, 10, 0)
+		off3 = append(off3, 3)
+	}
+	require.NoError(t, h1.AccumulateNegative(ctx, typeutil.Float32ArrayToBytes(neg3), off3))
+
+	// Round-trip through ExportPartial -> MergePartial into a fresh handle.
+	partial, err := h1.ExportPartial(99)
+	require.NoError(t, err)
+	h2, err := OpenClusterDrift(raw, schemapb.DataType_FloatVector, "L2", TestClusterBackend(), 0, 4)
+	require.NoError(t, err)
+	defer h2.Close()
+	require.NoError(t, h2.MergePartial(partial))
+
+	fin, err := h2.Finalize(ctx, []int64{10, 10, 10, 5}, 0.5)
+	require.NoError(t, err)
+	require.True(t, fin.CentroidsMoved)
+	require.Equal(t, []int64{10, 4, 4, 0}, fin.NextCounts)
+	require.Equal(t, []bool{false, true, false, false}, fin.DegradedFlags)
+	require.InDelta(t, float32(6), fin.Centroids.Centroids[0].GetFloatVector().GetData()[0], 1e-4)
+	require.InDelta(t, float32(20), fin.Centroids.Centroids[1].GetFloatVector().GetData()[0], 1e-4)
+	require.InDelta(t, float32(50), fin.Centroids.Centroids[2].GetFloatVector().GetData()[0], 1e-4)
+	require.InDelta(t, float32(10), fin.Centroids.Centroids[3].GetFloatVector().GetData()[0], 1e-4)
 }

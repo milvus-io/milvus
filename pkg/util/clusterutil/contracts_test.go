@@ -154,17 +154,57 @@ func TestClusterCountsAndDriftPartialRoundTrip(t *testing.T) {
 	require.Error(t, err)
 
 	partial := &DriftPartial{
-		Dim:           2,
-		Offsets:       []uint32{0, 2},
-		Counts:        []uint64{3, 5},
-		Sums:          []float64{1.5, -2.5, 0.25, 4.0},
-		L2CountDeltas: map[uint32]int64{0: -2, 1: 2},
+		TopologyVersion: 7,
+		CentroidCount:   3,
+		Dim:             2,
+		DataType:        schemapb.DataType_FloatVector,
+		MetricType:      "L2",
+		Positive: BucketSumTable{
+			Offsets: []uint32{0, 2},
+			Counts:  []uint64{3, 5},
+			Sums:    []float64{1.5, -2.5, 0.25, 4.0},
+		},
+		Negative: BucketSumTable{
+			Offsets: []uint32{0, 1},
+			Counts:  []uint64{2, 4},
+			Sums:    []float64{0.5, -1.0, 2.0, 3.0},
+		},
 	}
 	pWire, err := MarshalDriftPartial(partial)
 	require.NoError(t, err)
-	pGot, err := UnmarshalDriftPartial(pWire, 3, 2)
+	pGot, err := UnmarshalDriftPartial(pWire, 7, 3, 2, schemapb.DataType_FloatVector, "L2")
 	require.NoError(t, err)
 	require.Equal(t, partial, pGot)
+	// Mismatched topology version, metric, or tampered header byte must fail.
+	_, err = UnmarshalDriftPartial(pWire, 8, 3, 2, schemapb.DataType_FloatVector, "L2")
+	require.Error(t, err)
+	_, err = UnmarshalDriftPartial(pWire, 7, 3, 2, schemapb.DataType_FloatVector, "COSINE")
+	require.Error(t, err)
+	tampered := append([]byte(nil), pWire...)
+	tampered[10] ^= 0x01
+	_, err = UnmarshalDriftPartial(tampered, 7, 3, 2, schemapb.DataType_FloatVector, "L2")
+	require.Error(t, err)
+
+	// Pure-positive and pure-negative partials must also round-trip with 0 bytes for the empty section.
+	purePos := &DriftPartial{
+		TopologyVersion: 7,
+		CentroidCount:   3,
+		Dim:             2,
+		DataType:        schemapb.DataType_Float16Vector,
+		MetricType:      "COSINE",
+		Positive: BucketSumTable{
+			Offsets: []uint32{1},
+			Counts:  []uint64{4},
+			Sums:    []float64{1.0, 2.0},
+		},
+	}
+	posWire, err := MarshalDriftPartial(purePos)
+	require.NoError(t, err)
+	require.Equal(t, driftPartialHeaderSize+4+8+2*8, len(posWire))
+	posGot, err := UnmarshalDriftPartial(posWire, 7, 3, 2, schemapb.DataType_Float16Vector, "COSINE")
+	require.NoError(t, err)
+	require.Equal(t, purePos, posGot)
+	require.True(t, posGot.Negative.Empty())
 }
 
 func TestClusterPublicationArtifactOwnershipAndPartialManifestReuse(t *testing.T) {

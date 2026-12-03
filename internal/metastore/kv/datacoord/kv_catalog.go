@@ -1523,7 +1523,8 @@ func (kc *Catalog) BindClusterMaterialization(ctx context.Context, collectionID,
 		return err
 	}
 	if g.CollectionID != collectionID || g.GroupID != groupID || g.Cluster == nil || g.Cluster.Attempt != attempt ||
-		g.Cluster.CandidateSnapshot == nil || g.State != model.SegmentChangeStateStaged || !g.Cluster.AwaitingOutputs || digest == "" {
+		(g.Cluster.EffectiveKind() != model.ClusterChangeKindDeltaAppend && g.Cluster.CandidateSnapshot == nil) ||
+		g.State != model.SegmentChangeStateStaged || !g.Cluster.AwaitingOutputs || digest == "" {
 		return merr.WrapErrDataIntegrityMsg("group %d is not accepting cluster output intent", groupID)
 	}
 	if g.Cluster.OutputDigest != "" {

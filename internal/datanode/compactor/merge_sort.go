@@ -34,7 +34,12 @@ func mergeSortMultipleSegments(ctx context.Context,
 	writerOpts []storage.RwOption,
 	lobContext *compaction.LOBCompactionContext,
 	sortByFields []int64,
+	deleteAcc ...*l2DeleteDeltaAccumulator,
 ) ([]*datapb.CompactionSegment, error) {
+	var acc *l2DeleteDeltaAccumulator
+	if len(deleteAcc) > 0 {
+		acc = deleteAcc[0]
+	}
 	_ = tr.RecordSpan()
 
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "mergeSortMultipleSegments")
@@ -123,7 +128,13 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				if acc != nil {
+					_ = acc.RecordDeleted(r, i)
+				}
+				return false
+			}
+			return true
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
@@ -137,7 +148,13 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				if acc != nil {
+					_ = acc.RecordDeleted(r, i)
+				}
+				return false
+			}
+			return true
 		}
 	default:
 		log.Warn(ctx, "compaction only support int64 and varchar pk field")
@@ -163,6 +180,12 @@ func mergeSortMultipleSegments(ctx context.Context,
 			log.Warn(ctx, "failed to close writer after merge sort error", mlog.Err(closeErr))
 		}
 		return nil, err
+	}
+	if acc != nil && acc.Err() != nil {
+		if closeErr := writer.Close(); closeErr != nil {
+			log.Warn(ctx, "failed to close writer after L2 delete delta error", mlog.Err(closeErr))
+		}
+		return nil, acc.Err()
 	}
 
 	if lobContext != nil && lobContext.HasReuseAllFields() {

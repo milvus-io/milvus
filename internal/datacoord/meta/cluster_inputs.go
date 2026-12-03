@@ -18,6 +18,7 @@ package meta
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"slices"
 	"sort"
@@ -57,19 +58,7 @@ func clusterRevisionLogs(fields []*datapb.FieldBinlog) ([]*datapb.FieldBinlog, e
 	return logs, nil
 }
 
-func clusterInputRevisions(g *model.SegmentChangeGroup, visible []int64, get func(int64) *datapb.SegmentInfo, recovery bool) (string, error) {
-	if !g.HasCluster() {
-		return "", merr.WrapErrDataIntegrityMsg("cluster group %d lacks cluster state", g.GroupID)
-	}
-	field := g.Cluster.Scope().GetFieldId()
-	selected := typeutil.NewUniqueSet(g.SupersededSegmentIDs...)
-	calibrationOnly := len(selected) == 0
-	selectedGroups := typeutil.NewUniqueSet()
-	untouchedGroups := typeutil.NewUniqueSet()
-	// Membership order in the prepared snapshot and in catalog recovery
-	// can differ. A single fixed-size digest keeps large scopes out of etcd.
-	ordered := slices.Clone(visible)
-	slices.Sort(ordered)
+func clusterMaintenanceInputDigest(g *model.SegmentChangeGroup) (string, error) {
 	digest := sha256.New()
 	if expected := g.Cluster.ExpectedSnapshot; expected != nil {
 		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(expected)
@@ -79,6 +68,50 @@ func clusterInputRevisions(g *model.SegmentChangeGroup, visible []int64, get fun
 		part := sha256.Sum256(raw)
 		digest.Write(part[:])
 	}
+	ids := slices.Clone(g.Cluster.ConsumedDeltaIDs)
+	slices.Sort(ids)
+	var buf [8]byte
+	for _, id := range ids {
+		binary.LittleEndian.PutUint64(buf[:], uint64(id))
+		digest.Write(buf[:])
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func clusterInputRevisions(g *model.SegmentChangeGroup, visible []int64, get func(int64) *datapb.SegmentInfo, recovery bool) (string, error) {
+	if !g.HasCluster() {
+		return "", merr.WrapErrDataIntegrityMsg("cluster group %d lacks cluster state", g.GroupID)
+	}
+	kind := g.Cluster.EffectiveKind()
+	if kind == model.ClusterChangeKindMaintenance {
+		return clusterMaintenanceInputDigest(g)
+	}
+
+	field := g.Cluster.Scope().GetFieldId()
+	selected := typeutil.NewUniqueSet(g.SupersededSegmentIDs...)
+	calibrationOnly := len(selected) == 0
+	isDeltaAppend := kind == model.ClusterChangeKindDeltaAppend
+	selectedGroups := typeutil.NewUniqueSet()
+	untouchedGroups := typeutil.NewUniqueSet()
+	ordered := slices.Clone(visible)
+	slices.Sort(ordered)
+	digest := sha256.New()
+
+	if isDeltaAppend {
+		// Concurrent DeltaAppend binds to topology_version (not ExpectedSnapshot.Version)
+		// so Maintenance advancing centroid versions never invalidates in-flight shuffles.
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(g.Cluster.TopologyVersion))
+		digest.Write(buf[:])
+	} else if expected := g.Cluster.ExpectedSnapshot; expected != nil {
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(expected)
+		if err != nil {
+			return "", merr.Wrap(err, "encode expected cluster snapshot")
+		}
+		part := sha256.Sum256(raw)
+		digest.Write(part[:])
+	}
+
 	found := typeutil.NewUniqueSet()
 	for _, id := range ordered {
 		seg := get(id)
@@ -165,7 +198,6 @@ func clusterInputRevisions(g *model.SegmentChangeGroup, visible []int64, get fun
 		if err != nil {
 			return "", merr.Wrap(err, "encode frozen cluster input")
 		}
-		// Each inner digest has fixed length, including segment ID and level.
 		part := sha256.Sum256(data)
 		digest.Write(part[:])
 	}
@@ -174,7 +206,10 @@ func clusterInputRevisions(g *model.SegmentChangeGroup, visible []int64, get fun
 			return "", merr.WrapErrDataIntegrityMsg("cluster plan %d source %d is no longer visible", g.SourceJobID, id)
 		}
 	}
-	if g.Cluster.ExpectedSnapshot != nil && !calibrationOnly {
+	// For Clustering L2 repair (DeltaAppend from Clustering), ensure every visible L2 segment
+	// of each repaired group is covered so group-level score stays coherent.
+	// MixCompaction only merges a subset of L2 fragments inside one group and does not require whole-group coverage.
+	if g.Source == model.SegmentChangeSourceClustering && (isDeltaAppend || g.Cluster.ExpectedSnapshot != nil) && !calibrationOnly {
 		for id := range selectedGroups {
 			if untouchedGroups.Contain(id) {
 				return "", merr.WrapErrDataIntegrityMsg("cluster shuffle %d does not cover all visible segments of group %d", g.SourceJobID, id)

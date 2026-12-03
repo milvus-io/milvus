@@ -19,7 +19,6 @@ package policy
 import (
 	"container/list"
 	"context"
-	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -32,21 +31,17 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
-	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
-	clusterCountCalibrationDivergenceRatio = 0.25
-	clusterPolicyCacheCapacity             = 128
-	maxSafeCentroidBlobBytes               = 512 << 20 // 512 MiB, safely under 2 GiB protobuf limit
+	clusterPolicyCacheCapacity = 128
+	maxSafeCentroidBlobBytes   = 512 << 20 // 512 MiB, safely under 2 GiB protobuf limit
 )
 
 type GlobalClusterPlan struct {
@@ -159,14 +154,16 @@ func resolveScopeVectorIndex(indexes *index.IndexMeta, collectionID, fieldID int
 }
 
 // Vector clustering uses the scope snapshot for every round after initial training.
-func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, collection *meta.CollectionInfo, field *schemapb.FieldSchema, scope *clusteringpb.ClusterScope, available []*meta.SegmentInfo, manual bool) ([]*meta.SegmentInfo, *GlobalClusterPlan, bool, error) {
+// For AssignOnly it may emit multiple disjoint segment batches to run concurrently
+// up to GlobalIndexMaxConcurrentShufflesPerScope.
+func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, collection *meta.CollectionInfo, field *schemapb.FieldSchema, scope *clusteringpb.ClusterScope, available []*meta.SegmentInfo, manual bool) ([][]*meta.SegmentInfo, *GlobalClusterPlan, bool, error) {
 	switch field.GetDataType() {
 	case schemapb.DataType_FloatVector, schemapb.DataType_BFloat16Vector, schemapb.DataType_Float16Vector:
 	default:
 		if typeutil.IsVectorType(field.GetDataType()) {
 			return nil, nil, true, nil
 		}
-		return available, nil, false, nil
+		return [][]*meta.SegmentInfo{available}, nil, false, nil
 	}
 	cfg := &Params.DataCoordCfg
 	if field.GetNullable() || collection.Schema.GetEnableNamespace() || p.Meta.DataViewManager == nil || !cfg.ClusteringCompactionEnable.GetAsBool() {
@@ -189,6 +186,7 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 			break
 		}
 	}
+	// Exclusive TopologyReplace (R0 / FullRetrain) blocks all new shuffles on this partition+channel.
 	if p.CompactionTaskMeta != nil && p.CompactionTaskMeta.HasClusterProducer(scope.PartitionId, scope.Channel) {
 		return nil, nil, true, nil
 	}
@@ -240,7 +238,6 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 			return nil, nil, true, nil
 		}
 		c.MetricType = activeMetric
-		// Bound initial TrainAndAssign inputs so estimated output segments fit within SegmentChangeGroupMaxMembers.
 		maxMembers := cfg.SegmentChangeGroupMaxMembers.GetAsInt64()
 		expectedBytes := GetExpectedSegmentSize(p.indexMeta, collection.ID, collection.Schema)
 		prefer := cfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
@@ -273,7 +270,7 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 		}
 		c.NumClusters = min(c.NumClusters, maxSafeClusterCount(dim, field.GetDataType()))
 		c.Mode = clusteringpb.AnalyzeMode_TrainAndAssign
-		return selected, c, true, nil
+		return [][]*meta.SegmentInfo{selected}, c, true, nil
 	}
 
 	if hasActiveIndex && !indexSupported {
@@ -289,6 +286,15 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 	// B5: If the user dropped and recreated the vector index with a new supported metric,
 	// run an atomic full retrain over all live segments in the scope so no stale-metric L2 remains.
 	if hasActiveIndex && activeMetric != "" && activeMetric != strings.ToUpper(metadata.GetMetricType()) {
+		// FullRetrain requires no active concurrent shuffles or maintenance on the scope.
+		if p.Meta.ActiveClusterShuffleCount(scope) > 0 || p.Meta.HasActiveClusterMaintenance(scope) {
+			return nil, nil, true, nil
+		}
+		if p.CompactionTaskMeta != nil &&
+			(p.CompactionTaskMeta.ActiveClusterShuffleCount(scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId) > 0 ||
+				p.CompactionTaskMeta.HasClusterMaintenance(scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId)) {
+			return nil, nil, true, nil
+		}
 		var retrainSegs []*meta.SegmentInfo
 		var retrainRows, retrainBytes int64
 		for _, id := range part.GetSegmentIds() {
@@ -296,7 +302,6 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 			if seg == nil {
 				full := p.Meta.GetSegment(ctx, id)
 				if full != nil && full.GetNumOfRows() > 0 {
-					// Wait until all non-empty scope segments are available for atomic full retrain.
 					return nil, nil, true, nil
 				}
 				continue
@@ -345,13 +350,24 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 			effectiveDim = metadata.GetDim()
 		}
 		c.NumClusters = min(c.NumClusters, maxSafeClusterCount(effectiveDim, field.GetDataType()))
-		return retrainSegs, c, true, nil
+		return [][]*meta.SegmentInfo{retrainSegs}, c, true, nil
+	}
+
+	maxConcurrent := max(1, cfg.GlobalIndexMaxConcurrentShufflesPerScope.GetAsInt())
+	activeShuffles := p.Meta.ActiveClusterShuffleCount(scope)
+	if p.CompactionTaskMeta != nil {
+		activeShuffles = max(activeShuffles, p.CompactionTaskMeta.ActiveClusterShuffleCount(scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId))
+	}
+	remainingSlots := maxConcurrent - activeShuffles
+	if remainingSlots <= 0 {
+		return nil, nil, true, nil
 	}
 
 	c.Mode = clusteringpb.AnalyzeMode_AssignOnly
 	c.NumClusters = int64(len(metadata.GetClusterIds()))
 	c.MetricType = metadata.GetMetricType()
 
+	activeRepairGroups := p.Meta.ActiveClusterRepairGroups(scope)
 	l2ByGroup := make(map[int64][]*meta.SegmentInfo)
 	var l2Rows int64
 	for _, id := range part.GetSegmentIds() {
@@ -386,6 +402,9 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 		sampleRatio := cfg.GlobalIndexScoreSampleRatio.GetAsFloat()
 		groupIDs := make([]int64, 0, len(l2ByGroup))
 		for gid := range l2ByGroup {
+			if activeRepairGroups[gid] {
+				continue
+			}
 			groupIDs = append(groupIDs, gid)
 		}
 		slices.Sort(groupIDs)
@@ -491,24 +510,59 @@ func (p *ClusteringCompactionPolicy) selectGlobalInputs(ctx context.Context, col
 		}
 	}
 	output := clusterplan.OutputLimit{Groups: int64(len(stableGroups)), MaxSegments: int64(maxOutputs), RowsPerSegment: maxRows, BytesPerSegment: int64(float64(expectedBytes) * min(1, prefer))}
-	plan, err := clusterplan.SelectShuffleWithOutputLimit(l1, groups, budget, scoreThreshold, maxOutputs, output)
-	if err != nil {
-		return nil, nil, true, err
+
+	// Carve up to remainingSlots disjoint concurrent shuffle batches.
+	var batches [][]*meta.SegmentInfo
+	remL1 := l1
+	remGroups := groups
+	for len(batches) < remainingSlots && (len(remL1) > 0 || len(remGroups) > 0) {
+		plan, err := clusterplan.SelectShuffleWithOutputLimit(remL1, remGroups, budget, scoreThreshold, maxOutputs, output)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		if len(plan.Segments) == 0 {
+			if len(batches) == 0 {
+				if plan.RequiredOutputs > 0 {
+					mlog.RatedWarn(ctx, 60, "whole Shuffle input exceeds logical output capacity", mlog.Int64("minimumOutputs", plan.RequiredOutputs), mlog.Int("maxOutputs", maxOutputs))
+				}
+				if plan.RequiredBudget > 0 {
+					mlog.RatedWarn(ctx, 60, "global shuffle input exceeds its hard row budget", mlog.Int64("minimumRows", plan.RequiredBudget), mlog.Int64("budget", budget))
+				}
+			}
+			break
+		}
+		used := make(map[int64]bool, len(plan.Segments))
+		batch := make([]*meta.SegmentInfo, 0, len(plan.Segments))
+		for _, id := range plan.Segments {
+			used[id] = true
+			batch = append(batch, byID[id])
+		}
+		batches = append(batches, batch)
+
+		nextL1 := remL1[:0]
+		for _, seg := range remL1 {
+			if !used[seg.ID] {
+				nextL1 = append(nextL1, seg)
+			}
+		}
+		remL1 = nextL1
+
+		nextGroups := remGroups[:0]
+		for _, g := range remGroups {
+			picked := false
+			for _, seg := range g.Segments {
+				if used[seg.ID] {
+					picked = true
+					break
+				}
+			}
+			if !picked {
+				nextGroups = append(nextGroups, g)
+			}
+		}
+		remGroups = nextGroups
 	}
-	if plan.RequiredOutputs > 0 {
-		mlog.RatedWarn(ctx, 60, "whole Shuffle input exceeds logical output capacity", mlog.Int64("minimumOutputs", plan.RequiredOutputs), mlog.Int("maxOutputs", maxOutputs))
-	}
-	if plan.RequiredBudget > 0 {
-		mlog.RatedWarn(ctx, 60, "global shuffle input exceeds its hard row budget", mlog.Int64("minimumRows", plan.RequiredBudget), mlog.Int64("budget", budget))
-	}
-	selected = nil
-	for _, id := range plan.Segments {
-		selected = append(selected, byID[id])
-	}
-	if len(selected) == 0 && !manual && len(l2ByGroup) > 0 {
-		p.scheduleClusterCountCalibration(scope, ref, snapshot, l2ByGroup, byID, slices.Clone(part.GetSegmentIds()))
-	}
-	return selected, c, true, nil
+	return batches, c, true, nil
 }
 
 func (p *ClusteringCompactionPolicy) loadCachedSnapshot(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*clusterutil.Snapshot, error) {
@@ -540,323 +594,6 @@ func (p *ClusteringCompactionPolicy) loadCachedSnapshot(ctx context.Context, ref
 	p.snapshotCache.put(ref.GetPath(), snapshot)
 	p.cacheMu.Unlock()
 	return snapshot, nil
-}
-
-func (p *ClusteringCompactionPolicy) loadCachedClusterCounts(ctx context.Context, path string, expectedK int) ([]int64, error) {
-	p.cacheMu.Lock()
-	if p.countsCache == nil {
-		p.countsCache = newPathLRUCache[[]int64](clusterPolicyCacheCapacity)
-	}
-	if cached, ok := p.countsCache.get(path); ok && len(cached) == expectedK {
-		out := slices.Clone(cached)
-		p.cacheMu.Unlock()
-		return out, nil
-	}
-	p.cacheMu.Unlock()
-
-	raw, err := p.Meta.ChunkManager.Read(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-	counts, err := clusterutil.UnmarshalClusterCounts(raw, expectedK)
-	if err != nil {
-		return nil, err
-	}
-	p.cacheMu.Lock()
-	if p.countsCache == nil {
-		p.countsCache = newPathLRUCache[[]int64](clusterPolicyCacheCapacity)
-	}
-	p.countsCache.put(path, slices.Clone(counts))
-	p.cacheMu.Unlock()
-	return counts, nil
-}
-
-func calibrationScopeKey(scope *clusteringpb.ClusterScope) string {
-	return fmt.Sprintf("%d/%d/%s/%d", scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId())
-}
-
-func (p *ClusteringCompactionPolicy) scheduleClusterCountCalibration(
-	scope *clusteringpb.ClusterScope,
-	ref *clusteringpb.ClusterSnapshotRef,
-	snapshot *clusterutil.Snapshot,
-	l2ByGroup map[int64][]*meta.SegmentInfo,
-	available map[int64]*meta.SegmentInfo,
-	pinnedSegIDs []int64,
-) {
-	key := calibrationScopeKey(scope)
-	p.calibMu.Lock()
-	if p.calibInflight == nil {
-		p.calibInflight = make(map[string]chan struct{})
-	}
-	if _, exists := p.calibInflight[key]; exists {
-		p.calibMu.Unlock()
-		return
-	}
-	done := make(chan struct{})
-	p.calibInflight[key] = done
-	p.calibMu.Unlock()
-
-	clonedScope := proto.Clone(scope).(*clusteringpb.ClusterScope)
-	clonedRef := proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
-	clonedGroups := make(map[int64][]*meta.SegmentInfo, len(l2ByGroup))
-	for gid, segs := range l2ByGroup {
-		clonedSegs := make([]*meta.SegmentInfo, 0, len(segs))
-		for _, seg := range segs {
-			clonedSegs = append(clonedSegs, seg.Clone())
-		}
-		clonedGroups[gid] = clonedSegs
-	}
-	availIDs := make(map[int64]bool, len(available))
-	for id := range available {
-		availIDs[id] = true
-	}
-
-	baseCtx := p.Meta.CompactionContext()
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	go func() {
-		defer func() {
-			p.calibMu.Lock()
-			delete(p.calibInflight, key)
-			close(done)
-			p.calibMu.Unlock()
-		}()
-		calibCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
-		defer cancel()
-		if err := p.maybeCalibrateClusterCounts(calibCtx, clonedScope, clonedRef, snapshot, clonedGroups, availIDs, pinnedSegIDs); err != nil {
-			mlog.RatedWarn(calibCtx, 60, "lazy cluster count file calibration skipped", mlog.Err(err))
-		}
-	}()
-}
-
-// WaitPendingCalibrations blocks until in-flight background count calibrations
-// finish or timeout/ctx expires.
-func (p *ClusteringCompactionPolicy) WaitPendingCalibrations(ctx context.Context, timeout time.Duration) {
-	if p == nil || timeout <= 0 {
-		return
-	}
-	p.calibMu.Lock()
-	waiters := make([]<-chan struct{}, 0, len(p.calibInflight))
-	for _, ch := range p.calibInflight {
-		waiters = append(waiters, ch)
-	}
-	p.calibMu.Unlock()
-	if len(waiters) == 0 {
-		return
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	for _, ch := range waiters {
-		select {
-		case <-ch:
-		case <-waitCtx.Done():
-			return
-		}
-	}
-}
-
-// maybeCalibrateClusterCounts lazily refreshes cluster_count_file via a
-// zero-segment partial manifest update when ordinary Mix/Drop/TTL has caused
-// any group's recorded row sum to diverge from live L2 RowStats beyond 25%.
-// Follows reserve -> scan -> write -> finalize -> publish so partial files are
-// always owned by a receipt and input membership is frozen before scanning.
-func (p *ClusteringCompactionPolicy) maybeCalibrateClusterCounts(
-	ctx context.Context,
-	scope *clusteringpb.ClusterScope,
-	ref *clusteringpb.ClusterSnapshotRef,
-	snapshot *clusterutil.Snapshot,
-	l2ByGroup map[int64][]*meta.SegmentInfo,
-	availableIDs map[int64]bool,
-	pinnedSegIDs []int64,
-) error {
-	md := snapshot.Metadata()
-	if md.GetClusterCountFile() == "" || p.allocator == nil || p.Meta.ChunkManager == nil {
-		return nil
-	}
-	counts, err := p.loadCachedClusterCounts(ctx, md.GetClusterCountFile(), len(md.GetClusterIds()))
-	if err != nil {
-		return err
-	}
-	recordedByGroup := make(map[int64]int64)
-	for offset, gid := range md.GetClusterGroupIds() {
-		recordedByGroup[gid] += counts[offset]
-	}
-	driftedGroups := make(map[int64]bool)
-	for gid, recorded := range recordedByGroup {
-		var live int64
-		busy := false
-		for _, seg := range l2ByGroup[gid] {
-			if !availableIDs[seg.GetID()] {
-				busy = true
-				break
-			}
-			live += seg.GetNumOfRows()
-		}
-		if busy {
-			continue
-		}
-		diff := recorded - live
-		if diff < 0 {
-			diff = -diff
-		}
-		if (live == 0 && recorded > 0) || (live > 0 && float64(diff) > float64(live)*clusterCountCalibrationDivergenceRatio) {
-			driftedGroups[gid] = true
-		}
-	}
-	if len(driftedGroups) == 0 {
-		return nil
-	}
-
-	// B7: Verify live scope membership still matches the exact pinned segments
-	// and freeze the calibration input digest BEFORE scanning segment RowStats.
-	latestLease, err := p.Meta.DataViewManager.Latest(ctx, scope.GetCollectionId())
-	if err != nil {
-		return err
-	}
-	if latestLease == nil {
-		return nil
-	}
-	currentPart := dataview.ClusterPartition(latestLease.DataView(), scope)
-	var currentSegIDs []int64
-	var sameSnapshot bool
-	if currentPart != nil {
-		currentSegIDs = slices.Clone(currentPart.GetSegmentIds())
-		for _, r := range currentPart.GetClusterStats() {
-			if proto.Equal(r, ref) {
-				sameSnapshot = true
-				break
-			}
-		}
-	}
-	latestLease.Deref()
-	slices.Sort(currentSegIDs)
-	expectedSegIDs := slices.Clone(pinnedSegIDs)
-	slices.Sort(expectedSegIDs)
-	if !sameSnapshot || !slices.Equal(currentSegIDs, expectedSegIDs) {
-		return nil
-	}
-
-	root := p.Meta.ChunkManager.RootPath()
-	planID, err := p.allocator.AllocID(ctx)
-	if err != nil {
-		return err
-	}
-	nextVersion := max(planID, ref.GetVersion()+1)
-	nextRef := &clusteringpb.ClusterSnapshotRef{
-		Scope:   scope,
-		Version: nextVersion,
-		Path:    metautil.BuildClusterStatsSnapshotPath(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), nextVersion),
-	}
-	g := &model.SegmentChangeGroup{
-		GroupID:      planID,
-		SourceJobID:  planID,
-		Source:       model.SegmentChangeSourceClustering,
-		CollectionID: scope.GetCollectionId(),
-		PartitionID:  scope.GetPartitionId(),
-		VChannel:     scope.GetChannel(),
-		Cluster: &model.ClusterChangeState{
-			Attempt:           1,
-			ExpectedSnapshot:  ref,
-			CandidateSnapshot: nextRef,
-			PublishedSnapshot: nextRef,
-			Finalized:         false,
-		},
-	}
-	g.Cluster.InputDigest, err = p.Meta.FreezeClusterInputs(ctx, g)
-	if err != nil {
-		return err
-	}
-	// B8: Stage receipt ownership BEFORE uploading count file or descriptor.
-	staged, _, err := p.Meta.StageAdmittedChange(ctx, g, true)
-	if err != nil {
-		return err
-	}
-	abortOnErr := func(cause error) error {
-		_ = p.Meta.AbortProducerChange(context.Background(), staged, cause.Error())
-		return cause
-	}
-
-	nextCounts := slices.Clone(counts)
-	for offset, gid := range md.GetClusterGroupIds() {
-		if driftedGroups[gid] {
-			nextCounts[offset] = 0
-		}
-	}
-	storageCfg := meta.CreateStorageConfig()
-	for gid := range driftedGroups {
-		for _, seg := range l2ByGroup[gid] {
-			paths, rows, err := packed.NewStatsResolver(seg.GetManifestPath(), storageCfg).
-				WithClusterStatsLogs(seg.GetClusterStatsLogs()).
-				ClusterRowStats(scope.GetFieldId(), root, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID())
-			if err != nil {
-				return abortOnErr(err)
-			}
-			if err := clusterutil.ValidateRowStatsChunks(paths, rows, seg.GetNumOfRows()); err != nil {
-				return abortOnErr(err)
-			}
-			if seg.GetManifestPath() == "" && !metautil.MatchesClusterRowStatsPaths(root, "", seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), scope.GetFieldId(), paths) {
-				return abortOnErr(merr.WrapErrDataIntegrityMsg("segment %d has foreign row stats path during count calibration", seg.GetID()))
-			}
-			for i, pth := range paths {
-				raw, err := p.Meta.ChunkManager.Read(ctx, pth)
-				if err != nil {
-					return abortOnErr(err)
-				}
-				chunk, err := clusterutil.UnmarshalRowStats(raw, rows[i])
-				if err != nil {
-					return abortOnErr(err)
-				}
-				for _, cid := range chunk.ClusterIDs {
-					offset, ok := snapshot.Offset(cid)
-					if !ok || md.GetClusterGroupIds()[offset] != gid {
-						return abortOnErr(merr.WrapErrDataIntegrityMsg("foreign cluster bucket %d during count calibration", cid))
-					}
-					nextCounts[offset]++
-				}
-			}
-		}
-	}
-
-	prefix := metautil.ClusterAttemptPrefix(root, planID, 1)
-	countPath := prefix + "cluster_counts"
-	encodedCounts, err := clusterutil.MarshalClusterCounts(nextCounts)
-	if err != nil {
-		return abortOnErr(err)
-	}
-	if err := p.Meta.ChunkManager.Write(ctx, countPath, encodedCounts); err != nil {
-		return abortOnErr(err)
-	}
-	nextMeta := proto.Clone(md).(*clusteringpb.ClusterStatsSnapshot)
-	nextMeta.Version = nextVersion
-	nextMeta.CentroidsVersion = clusterutil.EffectiveCentroidsVersion(md)
-	nextMeta.ClusterCountFile = countPath
-	nextSnap, err := clusterutil.NewSnapshot(nextMeta)
-	if err != nil {
-		return abortOnErr(err)
-	}
-	rawSnap, err := nextSnap.MarshalBinary()
-	if err != nil {
-		return abortOnErr(err)
-	}
-	if err := p.Meta.ChunkManager.Write(ctx, nextRef.Path, rawSnap); err != nil {
-		return abortOnErr(err)
-	}
-
-	finalized, err := p.Meta.FinalizeClusterAttempt(ctx, staged, nextRef)
-	if err != nil {
-		return abortOnErr(err)
-	}
-	ready := finalized.Clone()
-	ready.State = model.SegmentChangeStateReady
-	ready.ReadyTS = time.Now().Unix()
-	if err := p.Meta.UpdateSegmentChangeGroup(ctx, ready); err != nil {
-		return abortOnErr(err)
-	}
-	if err := p.Meta.PublishGroup(ctx, ready, p.allocator); err != nil {
-		return abortOnErr(err)
-	}
-	return nil
 }
 
 func shuffleRowBudget(lease dataview.DataViewRef, segmentIDs []int64, schema *schemapb.CollectionSchema, expectedBytes, maxRows int64, prefer, ratio float64) (int64, error) {

@@ -115,6 +115,7 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 		FormatVersion:     1,
 		Scope:             scope,
 		Version:           9,
+		TopologyVersion:   9,
 		MetricType:        "L2",
 		DataType:          field.DataType,
 		Dim:               4,
@@ -127,7 +128,7 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 		HeadIndexParams:   map[string]string{"index_type": "FLAT"},
 		ClusterCountFile:  countsPath,
 	}
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 9, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 9)}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 9, TopologyVersion: 9, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 9)}
 	descriptor, err := clusterutil.NewSnapshot(snapshot)
 	require.NoError(t, err)
 	blob, err := descriptor.MarshalBinary()
@@ -137,7 +138,7 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 	analyzeResultPath := metautil.BuildClusterAnalyzeResultPath(root, 11, 1)
 	driftPartialPath := ""
 	if backend != "" {
-		driftPartialPath = metautil.BuildClusterDriftPartialPath(root, 22, 1)
+		driftPartialPath = metautil.BuildClusterDeltaPath(root, 1, 2, "ch", 102, 22, 1)
 	}
 	plan := &datapb.CompactionPlan{
 		PlanID:                  22,
@@ -231,20 +232,30 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 	require.NoError(t, err)
 	require.Len(t, result.GetSegments(), 2)
 
-	// Verify online DriftPartial (MCDP):
-	// Surviving L1 in mapping (TTL=2h): pk=5 (off=1), pk=4 (off=0), pk=2 (off=0) ->
-	// offset 0: count=2, sum=[6,0,0,0]; offset 1: count=1, sum=[5,0,0,0].
-	// L2 input (4 rows originally at offset 0): pk=7 deleted (-1 at off 0),
-	// pk=8 -> off 0, pk=6 -> off 0, pk=1 -> off 1 => net L2 deltas: off 0: -2, off 1: +1!
+	// Verify online dual-track DriftPartial (MCDP):
+	// Surviving L1 in mapping (TTL=2h): pk=5 (off=1), pk=4 (off=0), pk=2 (off=0)
+	// L2 input (4 rows originally at offset 0):
+	// - pk=7 deleted => Negative off=0: vec=[7,0,0,0]
+	// - pk=1 migrated off=0 -> off=1 => Negative off=0: vec=[1,0,0,0] AND Positive off=1: vec=[1,0,0,0]
+	// - pk=8, pk=6 stayed at off=0 => no-op
+	// Net dual-track MCDP:
+	//   Positive: off=0 count=2 sum=[6,0,0,0]; off=1 count=2 sum=[6,0,0,0]
+	//   Negative: off=0 count=2 sum=[8,0,0,0]
 	if driftPartialPath != "" {
+		require.NotNil(t, result.GetProducedClusterDelta())
+		require.Equal(t, int64(9), result.GetProducedClusterDelta().GetTopologyVersion())
+		require.Equal(t, uint64(4), result.GetProducedClusterDelta().GetPositiveRows())
+		require.Equal(t, uint64(2), result.GetProducedClusterDelta().GetNegativeRows())
 		driftBytes, err := cm.Read(ctx, driftPartialPath)
 		require.NoError(t, err)
-		partial, err := clusterutil.UnmarshalDriftPartial(driftBytes, 2, 4)
+		partial, err := clusterutil.UnmarshalDriftPartial(driftBytes, 9, 2, 4, field.DataType, "L2")
 		require.NoError(t, err)
-		require.Equal(t, []uint32{0, 1}, partial.Offsets)
-		require.Equal(t, []uint64{2, 1}, partial.Counts)
-		require.Equal(t, []float64{6, 0, 0, 0, 5, 0, 0, 0}, partial.Sums)
-		require.Equal(t, map[uint32]int64{0: -2, 1: 1}, partial.L2CountDeltas)
+		require.Equal(t, []uint32{0, 1}, partial.Positive.Offsets)
+		require.Equal(t, []uint64{2, 2}, partial.Positive.Counts)
+		require.Equal(t, []float64{6, 0, 0, 0, 6, 0, 0, 0}, partial.Positive.Sums)
+		require.Equal(t, []uint32{0}, partial.Negative.Offsets)
+		require.Equal(t, []uint64{2}, partial.Negative.Counts)
+		require.Equal(t, []float64{8, 0, 0, 0}, partial.Negative.Sums)
 	}
 
 	seen := map[int64]bool{}
@@ -326,21 +337,70 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 	}
 	require.Equal(t, map[int64]bool{1: true, 2: true, 5: true, 6: true, 8: true}, seen)
 
-	// Run the ordinary Mix entry point on the published successors.
+	// Run the ordinary Mix entry point on the published successors, purging pk=6
+	// to verify L2 MixCompaction emits a negative-only MCDP delta.
+	if backend != "" {
+		delTarget := published[0]
+		if version == storage.StorageV3 {
+			delTarget.Deltalogs = writeFixtureDeltalog(t, &fixtureSpec{deletedPKs: map[any]uint64{int64(6): tsoutil.ComposeTSByTime(now.Add(time.Minute))}}, delTarget, cfg)
+		} else {
+			deleted, err := storage.NewDeleteCodec().Serialize(1, 2, delTarget.SegmentID, storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(6)}, []uint64{tsoutil.ComposeTSByTime(now.Add(time.Minute))}))
+			require.NoError(t, err)
+			key := path.Join(root, "deletes", "mix-6")
+			require.NoError(t, cm.Write(ctx, key, deleted.Value))
+			delTarget.Deltalogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: key}}}}
+		}
+		if len(published) > 1 {
+			if version == storage.StorageV3 {
+				published[1].Deltalogs = writeFixtureDeltalog(t, &fixtureSpec{deletedPKs: map[any]uint64{int64(6): tsoutil.ComposeTSByTime(now.Add(time.Minute))}}, published[1], cfg)
+			} else {
+				deleted, err := storage.NewDeleteCodec().Serialize(1, 2, published[1].SegmentID, storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(6)}, []uint64{tsoutil.ComposeTSByTime(now.Add(time.Minute))}))
+				require.NoError(t, err)
+				key := path.Join(root, "deletes", "mix-6-b")
+				require.NoError(t, cm.Write(ctx, key, deleted.Value))
+				published[1].Deltalogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: key}}}}
+			}
+		}
+	}
+	mixDeltaPath := ""
+	var mixMappingRef *clusteringpb.ClusterSnapshotRef
+	if backend != "" {
+		mixDeltaPath = metautil.BuildClusterDeltaPath(root, 1, 2, "ch", 102, 500, 1)
+		mixMappingRef = ref
+	}
 	mixPlan := &datapb.CompactionPlan{
-		PlanID:                 500,
-		Type:                   datapb.CompactionType_MixCompaction,
-		Channel:                "ch",
-		Schema:                 schema,
-		TotalRows:              5,
-		MaxSize:                1 << 20,
-		SegmentBinlogs:         published,
-		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 600, End: 680},
-		PreAllocatedLogIDs:     &datapb.IDRange{Begin: 5100, End: 6500},
+		PlanID:                  500,
+		Type:                    datapb.CompactionType_MixCompaction,
+		Channel:                 "ch",
+		Schema:                  schema,
+		TotalRows:               5,
+		MaxSize:                 1 << 20,
+		SegmentBinlogs:          published,
+		PreAllocatedSegmentIDs:  &datapb.IDRange{Begin: 600, End: 680},
+		PreAllocatedLogIDs:      &datapb.IDRange{Begin: 5100, End: 6500},
+		ClusterMappingSnapshot:  mixMappingRef,
+		ClusteringKeyField:      102,
+		ClusterAttempt:          1,
+		ClusterDriftPartialPath: mixDeltaPath,
 	}
 	mixed, err := NewMixCompactionTask(ctx, binlogio.NewBinlogIO(cm), cm, mixPlan, params, []int64{100}).Compact()
 	require.NoError(t, err)
 	require.NotEmpty(t, mixed.Segments)
+	wantMixRows := 5
+	if backend != "" {
+		wantMixRows = 4 // pk=6 was deleted
+		require.NotNil(t, mixed.GetProducedClusterDelta())
+		require.Equal(t, uint64(0), mixed.GetProducedClusterDelta().GetPositiveRows())
+		require.Equal(t, uint64(1), mixed.GetProducedClusterDelta().GetNegativeRows())
+		mixRaw, err := cm.Read(ctx, mixDeltaPath)
+		require.NoError(t, err)
+		mixPartial, err := clusterutil.UnmarshalDriftPartial(mixRaw, 9, 2, 4, field.DataType, "L2")
+		require.NoError(t, err)
+		require.Empty(t, mixPartial.Positive.Offsets)
+		require.Equal(t, []uint32{0}, mixPartial.Negative.Offsets)
+		require.Equal(t, []uint64{1}, mixPartial.Negative.Counts)
+		require.Equal(t, []float64{6, 0, 0, 0}, mixPartial.Negative.Sums)
+	}
 	var total int
 	for _, s := range mixed.Segments {
 		require.Positive(t, s.ClusterGroupId)
@@ -374,7 +434,7 @@ func testFinalRowsThroughSort(t *testing.T, version int64) {
 		}
 		require.NoError(t, rr.Close())
 	}
-	require.Equal(t, 5, total)
+	require.Equal(t, wantMixRows, total)
 }
 
 func TestWorkerMaterializesClusterCandidateR0AndR1AndSkipsEmptyR0(t *testing.T) {
@@ -482,7 +542,7 @@ func TestWorkerMaterializesClusterCandidateR0AndR1AndSkipsEmptyR0(t *testing.T) 
 	now := time.Now()
 	liveSeg := writeL1Seg(11, []int64{0, 1, 2, 3}, now.Add(-90*time.Minute))
 	writeMappingAssignments(t, cfg, metautil.BuildClusterAssignmentPath(analyzePath, 1, 2, 102, 11), []int64{0, 1, 2, 3})
-	candR0 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 41, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 41)}
+	candR0 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 41, TopologyVersion: 41, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 41)}
 	r0Plan := proto.Clone(emptyPlan).(*datapb.CompactionPlan)
 	r0Plan.PlanID = 41
 	r0Plan.CollectionTtl = int64(2 * time.Hour)
@@ -525,40 +585,62 @@ func TestWorkerMaterializesClusterCandidateR0AndR1AndSkipsEmptyR0(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, mapped0.NumOfRows, sortedRes.Segments[0].NumOfRows)
 
-	// R1 AssignOnly with high ScoreDriftTolerance (0.50): centroids drift slightly, so candidate v42 is published while GroupScoreVersions stays at 41!
+	// Stage 1 (AssignOnly Shuffle): emits only L2 segments + MCDP delta (no snapshot update).
 	r1Seg := writeL1Seg(12, []int64{1}, now)
 	analyzeR1 := metautil.BuildClusterAnalyzeResultPath(root, 32, 1)
 	writeMappingAssignments(t, cfg, metautil.BuildClusterAssignmentPath(analyzeR1, 1, 2, 102, 12), []int64{0})
-	candR1 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 42, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 42)}
+	r1DeltaPath := metautil.BuildClusterDeltaPath(root, 1, 2, "ch", 102, 42, 1)
 	r1Plan := &datapb.CompactionPlan{
-		PlanID:                   42,
-		Type:                     datapb.CompactionType_ClusteringCompaction,
-		Channel:                  "ch",
-		ClusteringKeyField:       102,
-		Schema:                   schema,
-		MaxSize:                  1 << 20,
-		MaxSegmentRows:           10,
-		PreferSegmentRows:        1,
-		PreAllocatedSegmentIDs:   &datapb.IDRange{Begin: 400, End: 420},
-		PreAllocatedLogIDs:       &datapb.IDRange{Begin: 5000, End: 6000},
-		AnalyzeResultPath:        analyzeR1,
-		AnalyzeSegmentIds:        []int64{12},
-		AnalyzeMode:              clusteringpb.AnalyzeMode_AssignOnly,
-		ClusterExpectedSnapshot:  candR0,
-		ClusterCandidateSnapshot: candR1,
-		ClusterAttempt:           1,
-		ScoreDriftTolerance:      0.50,
-		SegmentBinlogs:           []*datapb.CompactionSegmentBinlogs{r1Seg},
+		PlanID:                  42,
+		Type:                    datapb.CompactionType_ClusteringCompaction,
+		Channel:                 "ch",
+		ClusteringKeyField:      102,
+		Schema:                  schema,
+		MaxSize:                 1 << 20,
+		MaxSegmentRows:          10,
+		PreferSegmentRows:       1,
+		PreAllocatedSegmentIDs:  &datapb.IDRange{Begin: 400, End: 420},
+		PreAllocatedLogIDs:      &datapb.IDRange{Begin: 5000, End: 6000},
+		AnalyzeResultPath:       analyzeR1,
+		AnalyzeSegmentIds:       []int64{12},
+		AnalyzeMode:             clusteringpb.AnalyzeMode_AssignOnly,
+		ClusterMappingSnapshot:  candR0,
+		ClusterDriftPartialPath: r1DeltaPath,
+		ClusterAttempt:          1,
+		SegmentBinlogs:          []*datapb.CompactionSegmentBinlogs{r1Seg},
 	}
 	r1Res, err := NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), r1Plan, params).Compact()
 	require.NoError(t, err)
-	require.True(t, r1Res.GetClusterSnapshotDecided())
-	require.True(t, proto.Equal(candR1, r1Res.GetPublishedClusterSnapshot()))
-	snapBytes, err := cm.Read(ctx, candR1.GetPath())
+	require.False(t, r1Res.GetClusterSnapshotDecided())
+	require.Nil(t, r1Res.GetPublishedClusterSnapshot())
+	require.NotNil(t, r1Res.GetProducedClusterDelta())
+	require.Equal(t, uint64(1), r1Res.GetProducedClusterDelta().GetPositiveRows())
+
+	// Stage 2 (ClusterMaintenanceCompaction): merges R1 delta with high ScoreDriftTolerance (0.50),
+	// publishes candidate v43 while preserving topology_version=41 and GroupScoreVersions=41!
+	candMaint := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 43, TopologyVersion: 41, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 102, 43)}
+	maintPlan := &datapb.CompactionPlan{
+		PlanID:                   43,
+		Type:                     datapb.CompactionType_ClusterMaintenanceCompaction,
+		Channel:                  "ch",
+		Schema:                   schema,
+		ClusterExpectedSnapshot:  candR0,
+		ClusterCandidateSnapshot: candMaint,
+		ClusterAttempt:           1,
+		ClusterDeltas:            []*clusteringpb.ClusterDeltaRef{r1Res.GetProducedClusterDelta()},
+		ScoreDriftTolerance:      0.50,
+		MinSurviveRatio:          0.5,
+	}
+	maintRes, err := NewClusterMaintenanceCompactionTask(ctx, binlogio.NewBinlogIO(cm), maintPlan, params).Compact()
 	require.NoError(t, err)
-	snapR1, err := clusterutil.UnmarshalSnapshot(snapBytes)
+	require.True(t, maintRes.GetClusterSnapshotDecided())
+	require.True(t, proto.Equal(candMaint, maintRes.GetPublishedClusterSnapshot()))
+	snapBytes, err := cm.Read(ctx, candMaint.GetPath())
 	require.NoError(t, err)
-	for _, gid := range snapR1.Metadata().GetClusterGroupIds() {
-		require.Equal(t, int64(41), clusterutil.EffectiveGroupScoreVersion(snapR1.Metadata(), gid))
+	snapMaint, err := clusterutil.UnmarshalSnapshot(snapBytes)
+	require.NoError(t, err)
+	require.Equal(t, int64(41), clusterutil.EffectiveTopologyVersion(snapMaint.Metadata()))
+	for _, gid := range snapMaint.Metadata().GetClusterGroupIds() {
+		require.Equal(t, int64(41), clusterutil.EffectiveGroupScoreVersion(snapMaint.Metadata(), gid))
 	}
 }

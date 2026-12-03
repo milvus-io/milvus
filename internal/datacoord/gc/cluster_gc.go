@@ -40,6 +40,7 @@ import (
 type clusterReferences struct {
 	paths         map[string]bool
 	readablePaths map[string]bool
+	deltaPaths    map[string]bool
 	plans         map[int64]bool
 	analyzes      map[int64]bool
 }
@@ -66,6 +67,7 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 	r := &clusterReferences{
 		paths:         make(map[string]bool),
 		readablePaths: make(map[string]bool),
+		deltaPaths:    make(map[string]bool),
 		plans:         make(map[int64]bool),
 		analyzes:      make(map[int64]bool),
 	}
@@ -80,6 +82,13 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 				r.readablePaths[k] = true
 			}
 		}
+		if deltaRegistry, ok := gc.Meta.DataViewManager.(interface{ ReferencedClusterDeltas() map[string]bool }); ok {
+			for k, v := range deltaRegistry.ReferencedClusterDeltas() {
+				if v {
+					r.deltaPaths[k] = true
+				}
+			}
+		}
 	}
 
 	catalog, ok := gc.Meta.Catalog.(clusterViewCatalog)
@@ -90,6 +99,14 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 		if !g.IsTerminal() && g.HasCluster() {
 			r.plans[g.SourceJobID] = true
 			r.pin(g.Cluster.ExpectedSnapshot)
+			if g.Cluster.ProducedDelta != nil && g.Cluster.ProducedDelta.GetPath() != "" {
+				r.deltaPaths[g.Cluster.ProducedDelta.GetPath()] = true
+			}
+			for _, dp := range g.Cluster.ConsumedDeltaPaths {
+				if dp != "" {
+					r.deltaPaths[dp] = true
+				}
+			}
 			if g.Cluster.Finalized {
 				r.pin(g.Cluster.PublishedSnapshot)
 				r.reserveOnly(g.Cluster.CandidateSnapshot)
@@ -108,6 +125,11 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 			for _, part := range shard.GetPartitions() {
 				for _, ref := range part.GetClusterStats() {
 					r.pin(ref)
+				}
+				for _, delta := range part.GetClusterDeltas() {
+					if delta.GetPath() != "" {
+						r.deltaPaths[delta.GetPath()] = true
+					}
 				}
 			}
 		}
@@ -148,7 +170,8 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 		}
 		isCluster := task.GetType() == datapb.CompactionType_ClusteringCompaction && task.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified
 		isClusterSort := task.GetType() == datapb.CompactionType_SortCompaction && task.GetClusterOwnerPlanId() > 0
-		if !isCluster && !isClusterSort {
+		isClusterMaintenance := task.GetType() == datapb.CompactionType_ClusterMaintenanceCompaction
+		if !isCluster && !isClusterSort && !isClusterMaintenance {
 			continue
 		}
 		r.plans[task.GetPlanID()] = true
@@ -160,6 +183,11 @@ func (gc *GarbageCollector) clusterReferences(ctx context.Context, groups []*mod
 		}
 		r.pin(task.GetMappingSnapshot())
 		r.pin(task.GetExpectedSnapshot())
+		for _, d := range task.GetClusterDeltas() {
+			if d.GetPath() != "" {
+				r.deltaPaths[d.GetPath()] = true
+			}
+		}
 	}
 	gc.clusterDependencyMu.Lock()
 	for key := range gc.clusterDependencies {
@@ -201,9 +229,18 @@ func (gc *GarbageCollector) clusterReceiptsPinned(groups []*model.SegmentChangeG
 		return false
 	}
 	pinned := registry.ReferencedClusterSnapshots()
+	var pinnedDeltas map[string]bool
+	if deltaReg, ok := gc.Meta.DataViewManager.(interface{ ReferencedClusterDeltas() map[string]bool }); ok {
+		pinnedDeltas = deltaReg.ReferencedClusterDeltas()
+	}
 	for _, g := range groups {
 		if !g.HasCluster() || g.State != model.SegmentChangeStateCommitted || g.ClusterDropped() {
 			return false
+		}
+		for _, dp := range g.Cluster.ConsumedDeltaPaths {
+			if dp != "" && !pinnedDeltas[dp] {
+				return false
+			}
 		}
 		ref := clusterOwnedCandidate(g)
 		if ref == nil {
@@ -288,6 +325,18 @@ func (gc *GarbageCollector) recycleClusterReceipt(ctx context.Context, g *model.
 		}
 	}
 	if ref != nil && refs.paths[ref.Path] {
+		// Even while a committed Maintenance snapshot remains live in DataView,
+		// eagerly delete any consumed MCDP delta files once no DataView lease
+		// or in-flight task references them.
+		if g.State == model.SegmentChangeStateCommitted {
+			for _, dp := range g.Cluster.ConsumedDeltaPaths {
+				if dp != "" && !refs.deltaPaths[dp] {
+					if _, _, _, ok := metautil.ParseClusterDeltaPath(cli.RootPath(), dp); ok {
+						_ = cli.Remove(ctx, dp)
+					}
+				}
+			}
+		}
 		return nil
 	}
 	needsQuarantine := g.ClusterDropped() && g.State != model.SegmentChangeStateCommitted && g.Cluster.GC&model.ClusterDropQuarantined == 0
@@ -305,6 +354,18 @@ func (gc *GarbageCollector) recycleClusterReceipt(ctx context.Context, g *model.
 				_ = cli.Remove(ctx, dp)
 			}
 		}
+		if pd := g.Cluster.ProducedDelta; pd != nil && pd.GetPath() != "" && !refs.deltaPaths[pd.GetPath()] {
+			if _, deltaID, _, ok := metautil.ParseClusterDeltaPath(cli.RootPath(), pd.GetPath()); ok && deltaID == g.SourceJobID {
+				_ = cli.Remove(ctx, pd.GetPath())
+			}
+		}
+		for _, dp := range g.Cluster.ConsumedDeltaPaths {
+			if dp != "" && !refs.deltaPaths[dp] {
+				if _, _, _, ok := metautil.ParseClusterDeltaPath(cli.RootPath(), dp); ok {
+					_ = cli.Remove(ctx, dp)
+				}
+			}
+		}
 		if solePlanOwner {
 			planPrefix := metautil.ClusterAttemptsPrefix(cli.RootPath()) + strconv.FormatInt(g.SourceJobID, 10) + "/"
 			_ = cli.WalkWithPrefix(ctx, planPrefix, true, func(o *storage.ChunkObjectInfo) bool {
@@ -313,6 +374,18 @@ func (gc *GarbageCollector) recycleClusterReceipt(ctx context.Context, g *model.
 				}
 				return ctx.Err() == nil
 			})
+		}
+	}
+	// Do not retire a committed DeltaAppend receipt while its produced delta is still unconsumed,
+	// nor a committed Maintenance receipt while any consumed delta is still pinned by a live DataView lease.
+	if g.State == model.SegmentChangeStateCommitted {
+		if pd := g.Cluster.ProducedDelta; pd != nil && refs.deltaPaths[pd.GetPath()] {
+			return nil
+		}
+		for _, dp := range g.Cluster.ConsumedDeltaPaths {
+			if refs.deltaPaths[dp] {
+				return nil
+			}
 		}
 	}
 	if len(sharedFiles) > 0 {

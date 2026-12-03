@@ -167,7 +167,8 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	tp := t.GetTaskProto()
 	g := t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, tp.GetPlanID(), tp.GetChannel())
-	if isGlobalClusterTask(tp) && g != nil && (!g.HasCluster() || g.Cluster.Attempt != tp.GetClusterAttempt() || !proto.Equal(g.Cluster.ExpectedSnapshot, tp.GetExpectedSnapshot())) {
+	if isGlobalClusterTask(tp) && g != nil && (!g.HasCluster() || g.Cluster.Attempt != tp.GetClusterAttempt() ||
+		(g.Cluster.EffectiveKind() == model.ClusterChangeKindTopologyReplace && !proto.Equal(g.Cluster.ExpectedSnapshot, tp.GetExpectedSnapshot()))) {
 		return
 	}
 	if g != nil && (!g.HasCluster() || !g.Cluster.AwaitingOutputs) {
@@ -548,19 +549,35 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		if groupErr != nil {
 			return nil, groupErr
 		}
-		if g == nil || !g.HasCluster() || g.Cluster.CandidateSnapshot == nil || g.IsTerminal() || !g.Cluster.AwaitingOutputs {
+		if g == nil || !g.HasCluster() || g.IsTerminal() || !g.Cluster.AwaitingOutputs {
 			return nil, merr.WrapErrDataIntegrityMsg("global compaction plan %d requires an active reservation", taskProto.GetPlanID())
 		}
 		if exp := taskProto.GetExpectedSnapshot(); exp != nil {
 			plan.ClusterExpectedSnapshot = proto.Clone(exp).(*clusteringpb.ClusterSnapshotRef)
 		}
-		plan.ClusterCandidateSnapshot = proto.Clone(g.Cluster.CandidateSnapshot).(*clusteringpb.ClusterSnapshotRef)
 		plan.ClusterAttempt = g.Cluster.Attempt
 		plan.ClusterNumClusters = taskProto.GetNumClusters()
 		plan.ClusterMetricType = taskProto.GetClusterMetricType()
 		plan.ClusterStableIdBegin = taskProto.GetClusterStableIdBegin()
 		plan.AnalyzeCentroidsFile = taskProto.GetAnalyzeCentroidsFile()
 		plan.ScoreDriftTolerance = Params.DataCoordCfg.GlobalIndexScoreDriftTolerance.GetAsFloat()
+		if g.Cluster.EffectiveKind() == model.ClusterChangeKindTopologyReplace {
+			if g.Cluster.CandidateSnapshot == nil {
+				return nil, merr.WrapErrDataIntegrityMsg("TrainAndAssign plan %d missing candidate snapshot", taskProto.GetPlanID())
+			}
+			plan.ClusterCandidateSnapshot = proto.Clone(g.Cluster.CandidateSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		} else {
+			scope := g.Cluster.Scope()
+			plan.ClusterDriftPartialPath = metautil.BuildClusterDeltaPath(
+				t.meta.CompactionStorageRoot(),
+				scope.GetCollectionId(),
+				scope.GetPartitionId(),
+				scope.GetChannel(),
+				scope.GetFieldId(),
+				taskProto.GetPlanID(),
+				g.Cluster.Attempt,
+			)
+		}
 	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
 		return nil, err

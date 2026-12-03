@@ -81,4 +81,26 @@ func (gc *GarbageCollector) RecycleOrphanClusterDriftPartials(ctx context.Contex
 			mlog.Warn(ctx, "failed to list orphan cluster drift partials", mlog.Int64("planID", plan), mlog.Err(err))
 		}
 	}
+
+	// Also sweep orphan MCDP delta objects under <root>/cluster_delta/ that are
+	// neither referenced by any live DataView/receipt/task nor within MissingTolerance.
+	groups := gc.Meta.ClusterGCReceipts()
+	refs, refErr := gc.clusterReferences(ctx, groups)
+	if refErr != nil {
+		return
+	}
+	deltaPrefix := metautil.ClusterDeltasPrefix(cli.RootPath())
+	_ = cli.WalkWithPrefix(ctx, deltaPrefix, true, func(o *storage.ChunkObjectInfo) bool {
+		if o.ModifyTime.IsZero() || time.Since(o.ModifyTime) < gc.Option.MissingTolerance {
+			return true
+		}
+		_, deltaID, _, ok := metautil.ParseClusterDeltaPath(cli.RootPath(), o.FilePath)
+		if !ok || refs.deltaPaths[o.FilePath] || refs.plans[deltaID] || gc.Meta.ClusterPlanRegistered(deltaID) {
+			return true
+		}
+		if err := cli.Remove(ctx, o.FilePath); err != nil {
+			mlog.Warn(ctx, "failed to remove orphan cluster delta", mlog.String("key", o.FilePath), mlog.Err(err))
+		}
+		return ctx.Err() == nil
+	})
 }

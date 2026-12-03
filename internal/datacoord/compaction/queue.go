@@ -283,6 +283,8 @@ var (
 			return 10
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 10
+		case datapb.CompactionType_ClusterMaintenanceCompaction:
+			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:
@@ -298,6 +300,8 @@ var (
 			return 1
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 1
+		case datapb.CompactionType_ClusterMaintenanceCompaction:
+			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:

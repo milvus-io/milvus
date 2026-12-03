@@ -257,9 +257,9 @@ func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
 		kind datapb.CompactionType
 		mode clusteringpb.AnalyzeMode
 	}
+	// Only TrainAndAssign (TopologyReplace) holds partition-channel exclusivity.
 	parents := []taskSpec{
 		{"GlobalTrain", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_TrainAndAssign},
-		{"GlobalShuffle", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_AssignOnly},
 	}
 	others := []taskSpec{
 		{"Sort", datapb.CompactionType_SortCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
@@ -269,6 +269,7 @@ func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
 		{"RestoreL0", datapb.CompactionType_RestoreLevel0DeleteCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
 		{"Clustering", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
 		{"GlobalShuffle", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_AssignOnly},
+		{"ClusterMaintenance", datapb.CompactionType_ClusterMaintenanceCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
 	}
 	for _, parentSpec := range parents {
 		for _, otherSpec := range others {
@@ -284,6 +285,9 @@ func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
 					other := &datapb.CompactionTask{PlanID: 2, Type: otherSpec.kind, Channel: "ch", PartitionID: 10, AnalyzeMode: otherSpec.mode}
 					if otherSpec.mode != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
 						other.ClusterAttempt = 1
+					}
+					if otherSpec.kind == datapb.CompactionType_ClusterMaintenanceCompaction {
+						other.ClusterScope = &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 10, Channel: "ch", FieldId: 101}
 					}
 					a, b := parent, other
 					if !parentFirst {
@@ -301,6 +305,122 @@ func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestConcurrentAssignOnlyAndClusterMaintenanceScheduling(t *testing.T) {
+	t.Run("AssignOnly runs concurrently with AssignOnly, Mix, and ClusterMaintenance", func(t *testing.T) {
+		s := &CompactionPlanHandlerSuite{}
+		s.SetT(t)
+		s.SetupTest()
+		s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+		sh1, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, Type: datapb.CompactionType_ClusteringCompaction,
+			AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 1,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		s.handler.executingTasks[1] = sh1
+
+		sh2, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 2, Type: datapb.CompactionType_ClusteringCompaction,
+			AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 1,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		mix, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 3, Type: datapb.CompactionType_MixCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		maint, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 4, Type: datapb.CompactionType_ClusterMaintenanceCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+			ClusterScope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 10, Channel: "ch", FieldId: 101},
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.handler.queueTasks.Enqueue(sh2))
+		require.NoError(t, s.handler.queueTasks.Enqueue(mix))
+		require.NoError(t, s.handler.queueTasks.Enqueue(maint))
+
+		selected := s.handler.schedule()
+		require.Len(t, selected, 3)
+		require.Equal(t, 0, s.handler.queueTasks.Len())
+	})
+
+	t.Run("ClusterMaintenance serialized per scope and concurrent with L0", func(t *testing.T) {
+		s := &CompactionPlanHandlerSuite{}
+		s.SetT(t)
+		s.SetupTest()
+		s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+		l0, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		s.handler.executingTasks[1] = l0
+
+		m1, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 2, Type: datapb.CompactionType_ClusterMaintenanceCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+			ClusterScope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 10, Channel: "ch", FieldId: 101},
+		})
+		require.NoError(t, err)
+		m2SameScope, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 3, Type: datapb.CompactionType_ClusterMaintenanceCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+			ClusterScope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 10, Channel: "ch", FieldId: 101},
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.handler.queueTasks.Enqueue(m1))
+		require.NoError(t, s.handler.queueTasks.Enqueue(m2SameScope))
+
+		selected := s.handler.schedule()
+		require.Len(t, selected, 1)
+		require.Equal(t, int64(2), selected[0].GetTaskID())
+		require.Equal(t, 1, s.handler.queueTasks.Len())
+	})
+
+	t.Run("Queued L0 pauses new AssignOnly shuffles while allowing private Sort", func(t *testing.T) {
+		s := &CompactionPlanHandlerSuite{}
+		s.SetT(t)
+		s.SetupTest()
+		s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+		// One AssignOnly shuffle is executing; an L0 is queued waiting for it.
+		executingShuffle, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, Type: datapb.CompactionType_ClusteringCompaction,
+			AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 1,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		s.handler.executingTasks[1] = executingShuffle
+
+		l0, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 2, Type: datapb.CompactionType_Level0DeleteCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch", CreateTs: 100,
+		})
+		require.NoError(t, err)
+		newShuffle, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 3, Type: datapb.CompactionType_ClusteringCompaction,
+			AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 1,
+			CollectionID: 1, PartitionID: 10, Channel: "ch", CreateTs: 50,
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.handler.queueTasks.Enqueue(l0))
+		require.NoError(t, s.handler.queueTasks.Enqueue(newShuffle))
+
+		// New AssignOnly shuffle MUST pause while L0 is queued (no L0 starvation).
+		require.Empty(t, s.handler.schedule())
+		require.Equal(t, 2, s.handler.queueTasks.Len())
+
+		// Once executing shuffle drains, L0 runs before the paused AssignOnly shuffle.
+		delete(s.handler.executingTasks, 1)
+		selected := s.handler.schedule()
+		require.Len(t, selected, 1)
+		require.Equal(t, int64(2), selected[0].GetTaskID())
+	})
 }
 
 func TestGlobalRecoveryCheckpoints(t *testing.T) {
@@ -355,7 +475,7 @@ func TestGlobalSortDependencyBypassesQueueBudget(t *testing.T) {
 			PendingSorts:      map[int64]model.SegmentChangeSortJob{3: {InputSegmentID: 20, OutputSegmentID: 21}},
 		},
 	}
-	parent, err := s.handler.newCompactionTask(&datapb.CompactionTask{Type: datapb.CompactionType_ClusteringCompaction, AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 3, PlanID: 1, PartitionID: 10, Channel: "ch"})
+	parent, err := s.handler.newCompactionTask(&datapb.CompactionTask{Type: datapb.CompactionType_ClusteringCompaction, AnalyzeMode: clusteringpb.AnalyzeMode_TrainAndAssign, ClusterAttempt: 3, PlanID: 1, PartitionID: 10, Channel: "ch"})
 	require.NoError(t, err)
 	s.handler.executingTasks[1] = parent
 	outside, err := s.handler.newCompactionTask(&datapb.CompactionTask{Type: datapb.CompactionType_SortCompaction, PlanID: 2, PartitionID: 10, Channel: "ch"})
@@ -381,7 +501,7 @@ func TestGlobalSortDependencyBypassesQueueBudget(t *testing.T) {
 func queuedClusterPlan(id int64, part int64) *datapb.CompactionTask {
 	return &datapb.CompactionTask{PlanID: id, TriggerID: id, InputSegments: []int64{id}, CollectionID: 1,
 		PartitionID: part, Channel: "ch", Type: datapb.CompactionType_ClusteringCompaction,
-		AnalyzeMode: clusteringpb.AnalyzeMode_AssignOnly, ClusterAttempt: 1,
+		AnalyzeMode: clusteringpb.AnalyzeMode_TrainAndAssign, ClusterAttempt: 1,
 		State: datapb.CompactionTaskState_pipelining, CreateTs: uint64(id)}
 }
 

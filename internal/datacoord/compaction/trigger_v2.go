@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -59,6 +60,7 @@ const (
 	BumpSchemaVersionTicker
 	StorageVersionTicker
 	TargetTicker
+	ClusterMaintenanceTicker
 )
 
 type TriggerManager interface {
@@ -86,6 +88,7 @@ type CompactionTriggerManager struct {
 
 	l0Policy                    *policy.L0CompactionPolicy
 	clusteringPolicy            *policy.ClusteringCompactionPolicy
+	clusterMaintenancePolicy    *policy.ClusterMaintenancePolicy
 	singlePolicy                *policy.SingleCompactionPolicy
 	forceMergePolicy            *policy.ForceMergeCompactionPolicy
 	upgradeStorageVersionPolicy *policy.StorageVersionUpgradePolicy
@@ -120,6 +123,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 		scoreTracker = score[0]
 	}
 	m.clusteringPolicy.SetGlobalIndexCatalogs(indexMeta, scoreTracker)
+	m.clusterMaintenancePolicy = policy.NewClusterMaintenancePolicy(mt, compactionTaskMeta, m.allocator, m.handler)
 	m.singlePolicy = policy.NewSingleCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
 
 	m.forceMergePolicy = policy.NewForceMergeCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
@@ -132,6 +136,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 	// Initialize policies map for ticker handling
 	m.policies[L0Ticker] = m.l0Policy
 	m.policies[ClusteringTicker] = m.clusteringPolicy
+	m.policies[ClusterMaintenanceTicker] = m.clusterMaintenancePolicy
 	m.policies[SingleTicker] = m.singlePolicy
 	m.policies[BumpSchemaVersionTicker] = m.bumpSchemaVersionPolicy
 	m.policies[StorageVersionTicker] = m.upgradeStorageVersionPolicy
@@ -187,6 +192,12 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	defer l0Ticker.Stop()
 	clusteringTicker := time.NewTicker(Params.DataCoordCfg.ClusteringCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer clusteringTicker.Stop()
+	maintenanceInterval := Params.DataCoordCfg.GlobalIndexMaintenanceTriggerInterval.GetAsDuration(time.Second)
+	if maintenanceInterval <= 0 {
+		maintenanceInterval = 5 * time.Second
+	}
+	clusterMaintenanceTicker := time.NewTicker(maintenanceInterval)
+	defer clusterMaintenanceTicker.Stop()
 	singleTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer singleTicker.Stop()
 	storageVersionTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
@@ -205,6 +216,8 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			m.handleTicker(ctx, L0Ticker)
 		case <-clusteringTicker.C:
 			m.handleTicker(ctx, ClusteringTicker)
+		case <-clusterMaintenanceTicker.C:
+			m.handleTicker(ctx, ClusterMaintenanceTicker)
 		case <-singleTicker.C:
 			m.handleTicker(ctx, SingleTicker)
 		case <-storageVersionTicker.C:
@@ -225,7 +238,7 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 // task channel after its flush, or by the clustering compaction that wrote it.
 func (m *CompactionTriggerManager) handleSortSignal(ctx context.Context, segID int64) {
 	mlog.Info(ctx, "receive new segment to trigger sort compaction", mlog.Int64("segmentID", segID))
-	if g := m.meta.GetSegmentChangeGroupBySegmentID(ctx, segID); g != nil && g.HasCluster() && g.Cluster.CandidateSnapshot != nil {
+	if g := m.meta.GetSegmentChangeGroupBySegmentID(ctx, segID); g != nil && g.HasCluster() && g.Source == model.SegmentChangeSourceClustering {
 		m.scheduleRequiredGroupSort(ctx)
 		return
 	}
@@ -390,6 +403,23 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 	} else if isClustering {
 		views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
 		events[policy.TriggerTypeClustering] = views
+		if err == nil && m.clusterMaintenancePolicy != nil {
+			maintViews, maintTriggerID, maintErr := m.clusterMaintenancePolicy.TriggerOneCollection(ctx, collectionID, true)
+			if maintErr != nil {
+				mlog.Warn(ctx, "manual cluster maintenance trigger failed", mlog.FieldCollectionID(collectionID), mlog.Err(maintErr))
+			} else if len(maintViews) > 0 {
+				if triggerID == 0 {
+					triggerID = maintTriggerID
+				} else {
+					for _, mv := range maintViews {
+						if cmv, ok := mv.(*policy.ClusterMaintenanceView); ok {
+							cmv.TriggerID = triggerID
+						}
+					}
+				}
+				events[policy.TriggerTypeClusterMaintenance] = maintViews
+			}
+		}
 	}
 	if err != nil {
 		if lifecycleCtx.Err() != nil {
@@ -517,6 +547,10 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 					}
 				case policy.TriggerTypeClustering:
 					if m.SubmitClusteringViewToScheduler(ctx, outView) {
+						enqueued = true
+					}
+				case policy.TriggerTypeClusterMaintenance:
+					if m.SubmitClusterMaintenanceViewToScheduler(ctx, outView) {
 						enqueued = true
 					}
 				case policy.TriggerTypeSingle, policy.TriggerTypeSort, policy.TriggerTypeStorageVersionUpgrade:
@@ -1030,4 +1064,63 @@ func (m *CompactionTriggerManager) SubmitBumpSchemaVersionViewToScheduler(ctx co
 		mlog.String("type", task.GetType().String()),
 	)
 	return enqueued
+}
+
+func (m *CompactionTriggerManager) SubmitClusterMaintenanceViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
+	log := mlog.With(mlog.String("view", cv.String()))
+	mv, ok := cv.(*policy.ClusterMaintenanceView)
+	if !ok || mv.Scope == nil || mv.ExpectedSnapshot == nil || len(mv.Deltas) == 0 {
+		log.Warn(ctx, "invalid cluster maintenance compaction view")
+		return false
+	}
+	collection, err := m.handler.GetCollection(ctx, mv.Scope.GetCollectionId())
+	if err != nil {
+		log.Warn(ctx, "Failed to submit cluster maintenance compaction because get collection fail", mlog.Err(err))
+		return false
+	}
+	if collection == nil || collection.IsExternal() {
+		return false
+	}
+	planID, err := m.allocator.AllocID(ctx)
+	if err != nil {
+		log.Warn(ctx, "Failed to allocate plan ID for cluster maintenance compaction", mlog.Err(err))
+		return false
+	}
+	now := time.Now().Unix()
+	deltas := make([]*clusteringpb.ClusterDeltaRef, 0, len(mv.Deltas))
+	for _, d := range mv.Deltas {
+		deltas = append(deltas, proto.Clone(d).(*clusteringpb.ClusterDeltaRef))
+	}
+	task := &datapb.CompactionTask{
+		PlanID:             planID,
+		TriggerID:          mv.TriggerID,
+		State:              datapb.CompactionTaskState_pipelining,
+		StartTime:          now,
+		LastStateStartTime: now,
+		Type:               datapb.CompactionType_ClusterMaintenanceCompaction,
+		CollectionID:       mv.Scope.GetCollectionId(),
+		PartitionID:        mv.Scope.GetPartitionId(),
+		Channel:            mv.Scope.GetChannel(),
+		Schema:             collection.Schema,
+		ExpectedSnapshot:   proto.Clone(mv.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef),
+		ClusterDeltas:      deltas,
+		ClusterScope:       proto.Clone(mv.Scope).(*clusteringpb.ClusterScope),
+		ClusterAttempt:     1,
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if err := enqueueCompaction(ctx, m.inspector, task); err != nil {
+		log.Warn(ctx, "Failed to enqueue cluster maintenance compaction task",
+			mlog.Int64("triggerID", task.GetTriggerID()),
+			mlog.Int64("planID", task.GetPlanID()),
+			mlog.Err(err))
+		return false
+	}
+	log.Info(ctx, "Finish to submit a cluster maintenance compaction task",
+		mlog.Int64("triggerID", task.GetTriggerID()),
+		mlog.Int64("planID", task.GetPlanID()),
+		mlog.Int("deltas", len(deltas)),
+	)
+	return true
 }

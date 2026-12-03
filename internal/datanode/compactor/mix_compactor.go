@@ -220,7 +220,12 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 
 func (t *mixCompactionTask) mergeSplit(
 	ctx context.Context,
+	deleteAcc ...*l2DeleteDeltaAccumulator,
 ) ([]*datapb.CompactionSegment, error) {
+	var acc *l2DeleteDeltaAccumulator
+	if len(deleteAcc) > 0 {
+		acc = deleteAcc[0]
+	}
 	_ = t.tr.RecordSpan()
 
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "MergeSplit")
@@ -260,7 +265,7 @@ func (t *mixCompactionTask) mergeSplit(
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
 	for i, seg := range t.plan.GetSegmentBinlogs() {
-		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i)
+		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i, acc)
 		if err != nil {
 			mWriter.Close()
 			return nil, err
@@ -304,6 +309,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+	deleteAcc *l2DeleteDeltaAccumulator,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
 		storage.WithDownloader(t.binlogIO.Download),
@@ -405,6 +411,15 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				}
 			}
 			if entityFilter.Filtered(pk, ts, expireTs) {
+				if deleteAcc != nil {
+					if err = deleteAcc.RecordDeleted(r, i); err != nil {
+						if rb != nil {
+							rb.Release()
+						}
+						cleanupMaterializedRecord(r)
+						return 0, 0, err
+					}
+				}
 				if rb == nil {
 					rb = storage.NewRecordBuilder(writerSchema)
 				}
@@ -517,16 +532,22 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		return nil, err
 	}
 
+	deleteAcc, err := newL2DeleteDeltaAccumulator(ctxTimeout, t.binlogIO, t.plan)
+	if err != nil {
+		mlog.Warn(ctx, "compact wrong, failed to init L2 delete delta accumulator", mlog.Err(err))
+		return nil, err
+	}
+	defer deleteAcc.Close()
+
 	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
 
 	var res []*datapb.CompactionSegment
-	var err error
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
 		writerOpts := t.buildWriterOptions(ctx)
 		res, err = mergeSortMultipleSegments(ctxTimeout, t.plan, t.collectionID, t.partitionID, t.maxRows, t.binlogIO,
 			t.plan.GetSegmentBinlogs(), t.tr, t.currentTime, t.plan.GetCollectionTtl(), t.compactionParams,
-			writerOpts, t.lobContext, t.sortByFieldIDs)
+			writerOpts, t.lobContext, t.sortByFieldIDs, deleteAcc)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -539,11 +560,17 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			return nil, err
 		}
 	} else {
-		res, err = t.mergeSplit(ctxTimeout)
+		res, err = t.mergeSplit(ctxTimeout, deleteAcc)
 		if err != nil {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err
 		}
+	}
+
+	producedDelta, err := deleteAcc.Finish(ctxTimeout)
+	if err != nil {
+		mlog.Warn(ctx, "compact wrong, failed to emit L2 delete cluster delta", mlog.Err(err))
+		return nil, err
 	}
 
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
@@ -605,11 +632,12 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	mlog.Info(context.TODO(), "compact create text index done", mlog.Duration("createTextIndexCost", createTextIndexCost))
 
 	planResult := &datapb.CompactionPlanResult{
-		State:    datapb.CompactionTaskState_completed,
-		PlanID:   t.GetPlanID(),
-		Channel:  t.GetChannelName(),
-		Segments: res,
-		Type:     t.plan.GetType(),
+		State:                datapb.CompactionTaskState_completed,
+		PlanID:               t.GetPlanID(),
+		Channel:              t.GetChannelName(),
+		Segments:             res,
+		Type:                 t.plan.GetType(),
+		ProducedClusterDelta: producedDelta,
 	}
 	return planResult, nil
 }

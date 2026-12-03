@@ -41,12 +41,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// ClusterDrift owns one immutable centroid table and the surviving L1 partial
-// sums for a contiguous range of snapshot offsets. Release it with Close.
+// ClusterDrift owns one immutable centroid table and separate Positive/Negative
+// partial sums for a contiguous range of snapshot offsets. Release it with Close.
 type ClusterDrift struct {
 	mu          sync.Mutex
 	handle      C.CClusterDrift
 	bucketCount uint32
+	dataType    schemapb.DataType
+	metric      string
 }
 
 // OpenClusterDrift copies the frozen typed centroid file into the backend.
@@ -64,13 +66,22 @@ func OpenClusterDrift(centroids []byte, fieldType schemapb.DataType, metric, clu
 	if err := HandleCStatus(&status, "open cluster drift shard"); err != nil {
 		return nil, err
 	}
-	result := &ClusterDrift{handle: handle, bucketCount: bucketCount}
+	result := &ClusterDrift{handle: handle, bucketCount: bucketCount, dataType: fieldType, metric: metric}
 	runtime.SetFinalizer(result, func(shard *ClusterDrift) { _ = shard.Close() })
 	return result, nil
 }
 
-// Accumulate atomically merges one batch of surviving L1 vectors.
+// Accumulate atomically merges one batch of positive (inserted/migrated-in) vectors.
 func (d *ClusterDrift) Accumulate(ctx context.Context, vectors []byte, offsets []uint32) error {
+	return d.accumulate(ctx, vectors, offsets, false)
+}
+
+// AccumulateNegative atomically merges one batch of negative (deleted/expired/migrated-out) vectors.
+func (d *ClusterDrift) AccumulateNegative(ctx context.Context, vectors []byte, offsets []uint32) error {
+	return d.accumulate(ctx, vectors, offsets, true)
+}
+
+func (d *ClusterDrift) accumulate(ctx context.Context, vectors []byte, offsets []uint32, negative bool) error {
 	if d == nil {
 		return merr.WrapErrParameterInvalidMsg("missing cluster drift shard")
 	}
@@ -82,11 +93,15 @@ func (d *ClusterDrift) Accumulate(ctx context.Context, vectors []byte, offsets [
 	if d.handle == nil {
 		return merr.WrapErrServiceInternalMsg("cluster drift shard is closed")
 	}
+	var isNeg C.uint8_t
+	if negative {
+		isNeg = 1
+	}
 	guard := segcore.NewCancellationGuard(ctx)
 	defer guard.Close()
 	status := C.AccumulateClusterDrift(d.handle, (*C.uint8_t)(unsafe.SliceData(vectors)), C.int64_t(len(vectors)),
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(offsets))), C.int64_t(len(offsets)), guard.Source())
-	if err := HandleCStatus(&status, "accumulate surviving L1 rows"); err != nil {
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(offsets))), C.int64_t(len(offsets)), isNeg, guard.Source())
+	if err := HandleCStatus(&status, "accumulate cluster drift rows"); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -95,8 +110,8 @@ func (d *ClusterDrift) Accumulate(ctx context.Context, vectors []byte, offsets [
 	return nil
 }
 
-// ExportPartial copies the accumulated CentroidPartial from the native handle.
-func (d *ClusterDrift) ExportPartial() (*clusterutil.DriftPartial, error) {
+// ExportPartial copies both Positive and Negative CentroidPartials from the native handle.
+func (d *ClusterDrift) ExportPartial(topologyVersion int64) (*clusterutil.DriftPartial, error) {
 	if d == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("missing cluster drift shard")
 	}
@@ -105,31 +120,53 @@ func (d *ClusterDrift) ExportPartial() (*clusterutil.DriftPartial, error) {
 	if d.handle == nil {
 		return nil, merr.WrapErrServiceInternalMsg("cluster drift shard is closed")
 	}
-	var buckets C.uint32_t
+	var posBuckets, negBuckets C.uint32_t
 	var dim C.int64_t
-	status := C.GetClusterDriftPartialSize(d.handle, &buckets, &dim)
+	status := C.GetClusterDriftPartialSize(d.handle, &posBuckets, &negBuckets, &dim)
 	if err := HandleCStatus(&status, "get cluster drift partial size"); err != nil {
 		return nil, err
 	}
-	out := &clusterutil.DriftPartial{Dim: int64(dim)}
-	if buckets == 0 {
+	out := &clusterutil.DriftPartial{
+		TopologyVersion: topologyVersion,
+		CentroidCount:   d.bucketCount,
+		Dim:             uint32(dim),
+		DataType:        d.dataType,
+		MetricType:      d.metric,
+	}
+	if posBuckets == 0 && negBuckets == 0 {
 		return out, nil
 	}
-	out.Offsets = make([]uint32, int(buckets))
-	out.Counts = make([]uint64, int(buckets))
-	out.Sums = make([]float64, int(buckets)*int(dim))
+	if posBuckets > 0 {
+		out.Positive = clusterutil.BucketSumTable{
+			Offsets: make([]uint32, int(posBuckets)),
+			Counts:  make([]uint64, int(posBuckets)),
+			Sums:    make([]float64, int(posBuckets)*int(dim)),
+		}
+	}
+	if negBuckets > 0 {
+		out.Negative = clusterutil.BucketSumTable{
+			Offsets: make([]uint32, int(negBuckets)),
+			Counts:  make([]uint64, int(negBuckets)),
+			Sums:    make([]float64, int(negBuckets)*int(dim)),
+		}
+	}
 	status = C.ReadClusterDriftPartial(d.handle,
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(out.Offsets))),
-		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(out.Counts))),
-		(*C.double)(unsafe.Pointer(unsafe.SliceData(out.Sums))),
-		buckets, dim)
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(out.Positive.Offsets))),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(out.Positive.Counts))),
+		(*C.double)(unsafe.Pointer(unsafe.SliceData(out.Positive.Sums))),
+		posBuckets,
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(out.Negative.Offsets))),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(out.Negative.Counts))),
+		(*C.double)(unsafe.Pointer(unsafe.SliceData(out.Negative.Sums))),
+		negBuckets,
+		dim)
 	if err := HandleCStatus(&status, "read cluster drift partial"); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// MergePartial merges a previously exported DriftPartial into this shard.
+// MergePartial merges a previously exported dual-track DriftPartial into this shard.
 func (d *ClusterDrift) MergePartial(p *clusterutil.DriftPartial) error {
 	if d == nil || p == nil {
 		return merr.WrapErrParameterInvalidMsg("missing cluster drift shard or partial")
@@ -139,54 +176,90 @@ func (d *ClusterDrift) MergePartial(p *clusterutil.DriftPartial) error {
 	if d.handle == nil {
 		return merr.WrapErrServiceInternalMsg("cluster drift shard is closed")
 	}
-	if len(p.Offsets) == 0 {
+	if p.Empty() {
 		return nil
 	}
-	if len(p.Offsets) != len(p.Counts) || len(p.Sums) != len(p.Offsets)*int(p.Dim) {
+	if len(p.Positive.Offsets) != len(p.Positive.Counts) || len(p.Positive.Sums) != len(p.Positive.Offsets)*int(p.Dim) ||
+		len(p.Negative.Offsets) != len(p.Negative.Counts) || len(p.Negative.Sums) != len(p.Negative.Offsets)*int(p.Dim) {
 		return merr.WrapErrParameterInvalidMsg("mismatched drift partial slices")
 	}
 	status := C.MergeClusterDriftPartial(d.handle,
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(p.Offsets))),
-		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(p.Counts))),
-		(*C.double)(unsafe.Pointer(unsafe.SliceData(p.Sums))),
-		C.uint32_t(len(p.Offsets)), C.int64_t(p.Dim))
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(p.Positive.Offsets))),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(p.Positive.Counts))),
+		(*C.double)(unsafe.Pointer(unsafe.SliceData(p.Positive.Sums))),
+		C.uint32_t(len(p.Positive.Offsets)),
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(p.Negative.Offsets))),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(p.Negative.Counts))),
+		(*C.double)(unsafe.Pointer(unsafe.SliceData(p.Negative.Sums))),
+		C.uint32_t(len(p.Negative.Offsets)),
+		C.int64_t(p.Dim))
 	return HandleCStatus(&status, "merge cluster drift partial")
 }
 
-// Finalize uses historical L2 counts for this shard and returns the updated centroids.
-func (d *ClusterDrift) Finalize(ctx context.Context, historical []int64) (*clusteringpb.ClusteringCentroidsStats, bool, error) {
+// FinalizeResult holds the output of FinalizeClusterDrift.
+type FinalizeResult struct {
+	Centroids      *clusteringpb.ClusteringCentroidsStats
+	NextCounts     []int64
+	DegradedFlags  []bool
+	CentroidsMoved bool
+}
+
+// Finalize uses historical L2 counts and minSurviveRatio alpha to compute updated
+// centroids, updated counts, and degraded bucket flags (buckets that fell back
+// to convex combination due to heavy deletion).
+func (d *ClusterDrift) Finalize(ctx context.Context, historical []int64, minSurviveRatio float64) (*FinalizeResult, error) {
 	if d == nil {
-		return nil, false, merr.WrapErrParameterInvalidMsg("missing cluster drift shard")
+		return nil, merr.WrapErrParameterInvalidMsg("missing cluster drift shard")
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if d.handle == nil || uint64(len(historical)) != uint64(d.bucketCount) {
-		return nil, false, merr.WrapErrParameterInvalidMsg("invalid cluster drift finalize shape or handle")
+		return nil, merr.WrapErrParameterInvalidMsg("invalid cluster drift finalize shape or handle")
 	}
 	result := C.CreateProtoLayout()
 	defer C.ReleaseProtoLayout(result)
+	nextCounts := make([]int64, len(historical))
+	degradedRaw := make([]uint8, len(historical))
 	var changed C.uint8_t
-	status := C.FinalizeClusterDrift(d.handle, (*C.int64_t)(unsafe.Pointer(unsafe.SliceData(historical))), C.int64_t(len(historical)), result, &changed)
+	status := C.FinalizeClusterDrift(
+		d.handle,
+		(*C.int64_t)(unsafe.Pointer(unsafe.SliceData(historical))),
+		C.int64_t(len(historical)),
+		C.double(minSurviveRatio),
+		result,
+		(*C.int64_t)(unsafe.Pointer(unsafe.SliceData(nextCounts))),
+		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(degradedRaw))),
+		&changed,
+	)
 	if err := HandleCStatus(&status, "finalize cluster drift candidate"); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if result.blob == nil || result.size == 0 || uint64(result.size) > math.MaxInt32 {
-		return nil, false, merr.WrapErrDataIntegrityMsg("invalid cluster drift result size")
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster drift result size")
 	}
 	var candidate clusteringpb.ClusteringCentroidsStats
 	if err := proto.Unmarshal(unsafe.Slice((*byte)(result.blob), int(result.size)), &candidate); err != nil {
-		return nil, false, merr.WrapErrDataIntegrity(err, "decode centroid candidate")
+		return nil, merr.WrapErrDataIntegrity(err, "decode centroid candidate")
 	}
 	if len(candidate.Centroids) != len(historical) {
-		return nil, false, merr.WrapErrDataIntegrityMsg("cluster drift candidate count differs from shard")
+		return nil, merr.WrapErrDataIntegrityMsg("cluster drift candidate count differs from shard")
 	}
-	return &candidate, changed != 0, nil
+	degraded := make([]bool, len(degradedRaw))
+	for i, flag := range degradedRaw {
+		degraded[i] = flag != 0
+	}
+	return &FinalizeResult{
+		Centroids:      &candidate,
+		NextCounts:     nextCounts,
+		DegradedFlags:  degraded,
+		CentroidsMoved: changed != 0,
+	}, nil
 }
 
 func (d *ClusterDrift) Close() error {
@@ -329,6 +402,20 @@ func InitialGroupScoreVersions(snapshotVersion int64, groupIDs []int64) map[int6
 // group drift and only advances group_score_versions[gid] to candidateVersion
 // once cumulative drift reaches tolerance (or on any non-zero drift when tolerance <= 0).
 func AdvanceGroupScoreVersions(expected *clusteringpb.ClusterStatsSnapshot, candidateVersion int64, stepDrift map[int64]float64, groupIDs []int64, tolerance float64) (map[int64]float64, map[int64]int64) {
+	return AdvanceGroupScoreVersionsWithDegraded(expected, candidateVersion, stepDrift, groupIDs, tolerance, nil)
+}
+
+// AdvanceGroupScoreVersionsWithDegraded behaves like AdvanceGroupScoreVersions
+// and additionally forces group_score_versions[gid] = candidateVersion for any
+// group containing a bucket whose heavy-deletion fallback triggered.
+func AdvanceGroupScoreVersionsWithDegraded(
+	expected *clusteringpb.ClusterStatsSnapshot,
+	candidateVersion int64,
+	stepDrift map[int64]float64,
+	groupIDs []int64,
+	tolerance float64,
+	degradedGroups map[int64]bool,
+) (map[int64]float64, map[int64]int64) {
 	cumOut := make(map[int64]float64)
 	verOut := make(map[int64]int64)
 	seen := make(map[int64]struct{})
@@ -348,6 +435,11 @@ func AdvanceGroupScoreVersions(expected *clusteringpb.ClusterStatsSnapshot, cand
 		delta := stepDrift[gid]
 		if math.IsNaN(delta) || math.IsInf(delta, 0) || delta < 0 {
 			delta = 0
+		}
+		if degradedGroups[gid] {
+			verOut[gid] = candidateVersion
+			cumOut[gid] = 0
+			continue
 		}
 		nextCum := prevCum + delta
 		if tolerance <= 0 {

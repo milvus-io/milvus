@@ -17,160 +17,329 @@
 package clusterutil
 
 import (
-	"cmp"
 	"encoding/binary"
 	"hash/crc32"
-	"maps"
 	"math"
-	"slices"
+	"strings"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 const (
 	driftPartialTag        = "MCDP"
-	driftPartialHeaderSize = 28
+	driftPartialVersion    = uint32(1)
+	driftPartialHeaderSize = 44
 )
 
-// DriftPartial carries the surviving L1 centroid sums and any co-repaired L2
-// bucket migration deltas produced on DataNode during Shuffle compaction.
+const (
+	mcdpDataTypeFP32 uint16 = 1
+	mcdpDataTypeFP16 uint16 = 2
+	mcdpDataTypeBF16 uint16 = 3
+
+	mcdpMetricL2     uint8 = 1
+	mcdpMetricCosine uint8 = 2
+)
+
+// BucketSumTable stores a sparse, strictly-ordered table of unsigned row counts
+// and float64 coordinate sums for non-empty centroid buckets.
+type BucketSumTable struct {
+	Offsets []uint32
+	Counts  []uint64
+	Sums    []float64
+}
+
+func (t BucketSumTable) Empty() bool {
+	return len(t.Offsets) == 0
+}
+
+func (t BucketSumTable) TotalRows() uint64 {
+	var total uint64
+	for _, c := range t.Counts {
+		total += c
+	}
+	return total
+}
+
+// DriftPartial carries separate Positive (L1 inserts / L2 migration targets) and
+// Negative (L2 deletes / TTL expirations / L2 migration sources) bucket sums
+// produced on DataNode for asynchronous consumption by ClusterMaintenanceCompaction.
 type DriftPartial struct {
-	Dim           int64
-	Offsets       []uint32
-	Counts        []uint64
-	Sums          []float64
-	L2CountDeltas map[uint32]int64
+	TopologyVersion int64
+	CentroidCount   uint32
+	Dim             uint32
+	DataType        schemapb.DataType
+	MetricType      string
+	Positive        BucketSumTable
+	Negative        BucketSumTable
+}
+
+func (p *DriftPartial) Empty() bool {
+	return p == nil || (p.Positive.Empty() && p.Negative.Empty())
+}
+
+func encodeMCDPDataType(dt schemapb.DataType) (uint16, bool) {
+	switch dt {
+	case schemapb.DataType_FloatVector:
+		return mcdpDataTypeFP32, true
+	case schemapb.DataType_Float16Vector:
+		return mcdpDataTypeFP16, true
+	case schemapb.DataType_BFloat16Vector:
+		return mcdpDataTypeBF16, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeMCDPDataType(code uint16) (schemapb.DataType, bool) {
+	switch code {
+	case mcdpDataTypeFP32:
+		return schemapb.DataType_FloatVector, true
+	case mcdpDataTypeFP16:
+		return schemapb.DataType_Float16Vector, true
+	case mcdpDataTypeBF16:
+		return schemapb.DataType_BFloat16Vector, true
+	default:
+		return schemapb.DataType_None, false
+	}
+}
+
+func encodeMCDPMetric(metric string) (uint8, bool) {
+	switch strings.ToUpper(strings.TrimSpace(metric)) {
+	case "L2":
+		return mcdpMetricL2, true
+	case "COSINE":
+		return mcdpMetricCosine, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeMCDPMetric(code uint8) (string, bool) {
+	switch code {
+	case mcdpMetricL2:
+		return "L2", true
+	case mcdpMetricCosine:
+		return "COSINE", true
+	default:
+		return "", false
+	}
+}
+
+func validateBucketSumTable(tbl *BucketSumTable, k, dim uint32) error {
+	if len(tbl.Offsets) != len(tbl.Counts) {
+		return merr.WrapErrServiceInternalMsg("unaligned drift partial bucket offsets and counts")
+	}
+	b := uint64(len(tbl.Offsets))
+	if b > uint64(k) || b > uint64(math.MaxInt)/max(uint64(dim), 1) || uint64(len(tbl.Sums)) != b*uint64(dim) {
+		return merr.WrapErrServiceInternalMsg("invalid drift partial bucket sum shape")
+	}
+	for i, off := range tbl.Offsets {
+		if off >= k || tbl.Counts[i] == 0 || tbl.Counts[i] > math.MaxInt64 || (i > 0 && tbl.Offsets[i-1] >= off) {
+			return merr.WrapErrServiceInternalMsg("unsorted, out-of-range, zero-count, or overflowing drift partial bucket")
+		}
+	}
+	for _, s := range tbl.Sums {
+		if math.IsNaN(s) || math.IsInf(s, 0) {
+			return merr.WrapErrServiceInternalMsg("nonfinite drift partial sum")
+		}
+	}
+	return nil
+}
+
+func bucketSumSectionBytes(buckets, dim uint64) (uint64, bool) {
+	if buckets == 0 {
+		return 0, true
+	}
+	perBucket := uint64(12)
+	if dim > (math.MaxUint64-perBucket)/8 {
+		return 0, false
+	}
+	perBucket += dim * 8
+	if buckets > math.MaxUint64/perBucket {
+		return 0, false
+	}
+	return buckets * perBucket, true
+}
+
+func writeBucketSumSection(dst []byte, pos int, tbl *BucketSumTable) int {
+	for _, off := range tbl.Offsets {
+		binary.LittleEndian.PutUint32(dst[pos:], off)
+		pos += 4
+	}
+	for _, cnt := range tbl.Counts {
+		binary.LittleEndian.PutUint64(dst[pos:], cnt)
+		pos += 8
+	}
+	for _, sum := range tbl.Sums {
+		binary.LittleEndian.PutUint64(dst[pos:], math.Float64bits(sum))
+		pos += 8
+	}
+	return pos
+}
+
+func readBucketSumSection(src []byte, pos int, buckets, k, dim uint32) (BucketSumTable, int, error) {
+	if buckets == 0 {
+		return BucketSumTable{}, pos, nil
+	}
+	tbl := BucketSumTable{
+		Offsets: make([]uint32, int(buckets)),
+		Counts:  make([]uint64, int(buckets)),
+		Sums:    make([]float64, int(uint64(buckets)*uint64(dim))),
+	}
+	for i := range int(buckets) {
+		off := binary.LittleEndian.Uint32(src[pos:])
+		if off >= k || (i > 0 && tbl.Offsets[i-1] >= off) {
+			return BucketSumTable{}, 0, merr.WrapErrDataIntegrityMsg("invalid drift partial bucket offset")
+		}
+		tbl.Offsets[i] = off
+		pos += 4
+	}
+	for i := range int(buckets) {
+		cnt := binary.LittleEndian.Uint64(src[pos:])
+		if cnt == 0 || cnt > math.MaxInt64 {
+			return BucketSumTable{}, 0, merr.WrapErrDataIntegrityMsg("zero or overflowing count in drift partial bucket")
+		}
+		tbl.Counts[i] = cnt
+		pos += 8
+	}
+	for i := range tbl.Sums {
+		v := math.Float64frombits(binary.LittleEndian.Uint64(src[pos:]))
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return BucketSumTable{}, 0, merr.WrapErrDataIntegrityMsg("nonfinite drift partial sum")
+		}
+		tbl.Sums[i] = v
+		pos += 8
+	}
+	return tbl, pos, nil
 }
 
 func MarshalDriftPartial(p *DriftPartial) ([]byte, error) {
-	if p == nil || p.Dim <= 0 || len(p.Offsets) != len(p.Counts) {
-		return nil, merr.WrapErrServiceInternalMsg("invalid drift partial shape")
+	if p == nil || p.TopologyVersion <= 0 || p.CentroidCount == 0 || p.Dim == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid drift partial metadata")
 	}
-	if uint64(len(p.Offsets)) > math.MaxUint32 || uint64(p.Dim) > uint64(math.MaxInt)/max(uint64(len(p.Offsets)), 1) || len(p.Sums) != len(p.Offsets)*int(p.Dim) {
-		return nil, merr.WrapErrServiceInternalMsg("invalid drift partial shape")
+	dtCode, ok := encodeMCDPDataType(p.DataType)
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("unsupported drift partial data type %s", p.DataType)
 	}
-	for i, off := range p.Offsets {
-		if p.Counts[i] == 0 || p.Counts[i] > math.MaxInt64 || (i > 0 && p.Offsets[i-1] >= off) {
-			return nil, merr.WrapErrServiceInternalMsg("unsorted, zero-count, or overflowing drift partial bucket")
-		}
+	metricCode, ok := encodeMCDPMetric(p.MetricType)
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("unsupported drift partial metric type %q", p.MetricType)
 	}
-	for _, s := range p.Sums {
-		if math.IsNaN(s) || math.IsInf(s, 0) {
-			return nil, merr.WrapErrServiceInternalMsg("nonfinite drift partial sum")
-		}
+	if err := validateBucketSumTable(&p.Positive, p.CentroidCount, p.Dim); err != nil {
+		return nil, err
 	}
-	deltaKeys := slices.SortedFunc(maps.Keys(p.L2CountDeltas), cmp.Compare)
-	nonZeroDeltas := make([]uint32, 0, len(deltaKeys))
-	for _, k := range deltaKeys {
-		if p.L2CountDeltas[k] != 0 {
-			nonZeroDeltas = append(nonZeroDeltas, k)
-		}
+	if err := validateBucketSumTable(&p.Negative, p.CentroidCount, p.Dim); err != nil {
+		return nil, err
 	}
-	if uint64(len(nonZeroDeltas)) > math.MaxUint32 {
-		return nil, merr.WrapErrServiceInternalMsg("too many drift partial deltas")
-	}
-	b := uint64(len(p.Offsets))
-	d := uint64(p.Dim)
-	deltasU64 := uint64(len(nonZeroDeltas))
+	posBytes, ok1 := bucketSumSectionBytes(uint64(len(p.Positive.Offsets)), uint64(p.Dim))
+	negBytes, ok2 := bucketSumSectionBytes(uint64(len(p.Negative.Offsets)), uint64(p.Dim))
 	maxPayload := uint64(math.MaxInt - driftPartialHeaderSize)
-	if b > maxPayload/12 || (b > 0 && d > (maxPayload-b*12)/(b*8)) || deltasU64 > (maxPayload-b*12-b*d*8)/12 {
+	if !ok1 || !ok2 || posBytes > maxPayload || negBytes > maxPayload-posBytes {
 		return nil, merr.WrapErrServiceInternalMsg("drift partial payload too large")
 	}
-	payloadSize := int(b*12 + b*d*8 + deltasU64*12)
-	data := make([]byte, driftPartialHeaderSize+payloadSize)
-	copy(data[:4], driftPartialTag)
-	binary.LittleEndian.PutUint32(data[4:8], 1)
-	binary.LittleEndian.PutUint64(data[8:16], uint64(p.Dim))
-	binary.LittleEndian.PutUint32(data[16:20], uint32(b))
-	binary.LittleEndian.PutUint32(data[20:24], uint32(len(nonZeroDeltas)))
+
+	data := make([]byte, driftPartialHeaderSize+int(posBytes+negBytes))
+	copy(data[0:4], driftPartialTag)
+	binary.LittleEndian.PutUint32(data[4:8], driftPartialVersion)
+	binary.LittleEndian.PutUint64(data[8:16], uint64(p.TopologyVersion))
+	binary.LittleEndian.PutUint32(data[16:20], p.CentroidCount)
+	binary.LittleEndian.PutUint32(data[20:24], p.Dim)
+	binary.LittleEndian.PutUint16(data[24:26], dtCode)
+	data[26] = metricCode
+	data[27] = 0
+	binary.LittleEndian.PutUint32(data[28:32], uint32(len(p.Positive.Offsets)))
+	binary.LittleEndian.PutUint32(data[32:36], uint32(len(p.Negative.Offsets)))
+	binary.LittleEndian.PutUint32(data[36:40], 0)
+
 	pos := driftPartialHeaderSize
-	for _, off := range p.Offsets {
-		binary.LittleEndian.PutUint32(data[pos:], off)
-		pos += 4
-	}
-	for _, cnt := range p.Counts {
-		binary.LittleEndian.PutUint64(data[pos:], cnt)
-		pos += 8
-	}
-	for _, sum := range p.Sums {
-		binary.LittleEndian.PutUint64(data[pos:], math.Float64bits(sum))
-		pos += 8
-	}
-	for _, off := range nonZeroDeltas {
-		binary.LittleEndian.PutUint32(data[pos:], off)
-		binary.LittleEndian.PutUint64(data[pos+4:], uint64(p.L2CountDeltas[off]))
-		pos += 12
-	}
-	binary.LittleEndian.PutUint32(data[24:28], crc32.Checksum(data[driftPartialHeaderSize:], crc32c))
+	pos = writeBucketSumSection(data, pos, &p.Positive)
+	_ = writeBucketSumSection(data, pos, &p.Negative)
+
+	h := crc32.New(crc32c)
+	_, _ = h.Write(data[0:40])
+	_, _ = h.Write(data[driftPartialHeaderSize:])
+	binary.LittleEndian.PutUint32(data[40:44], h.Sum32())
 	return data, nil
 }
 
-func UnmarshalDriftPartial(data []byte, expectedK int, expectedDim int64) (*DriftPartial, error) {
-	if expectedK <= 0 || expectedDim <= 0 || len(data) < driftPartialHeaderSize || string(data[:4]) != driftPartialTag || binary.LittleEndian.Uint32(data[4:8]) != 1 {
+// UnmarshalDriftPartial decodes an MCDP v1 blob and validates its header against
+// the expected topology/geometry. Passing expectedTopologyVersion == 0 accepts any positive topology version.
+func UnmarshalDriftPartial(
+	data []byte,
+	expectedTopologyVersion int64,
+	expectedK int,
+	expectedDim int64,
+	expectedDataType schemapb.DataType,
+	expectedMetric string,
+) (*DriftPartial, error) {
+	if expectedK <= 0 || expectedDim <= 0 || expectedDim > math.MaxUint32 || expectedK > math.MaxUint32 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid expected drift partial geometry")
+	}
+	if len(data) < driftPartialHeaderSize || string(data[0:4]) != driftPartialTag || binary.LittleEndian.Uint32(data[4:8]) != driftPartialVersion {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid drift partial header")
 	}
-	rawDim := binary.LittleEndian.Uint64(data[8:16])
-	rawBuckets := uint64(binary.LittleEndian.Uint32(data[16:20]))
-	rawDeltas := uint64(binary.LittleEndian.Uint32(data[20:24]))
-	if rawDim != uint64(expectedDim) || rawBuckets > uint64(expectedK) || rawDeltas > uint64(expectedK) {
-		return nil, merr.WrapErrDataIntegrityMsg("drift partial shape mismatch")
-	}
-	maxPayload := uint64(math.MaxInt - driftPartialHeaderSize)
-	if rawBuckets > maxPayload/12 || (rawBuckets > 0 && rawDim > (maxPayload-rawBuckets*12)/(rawBuckets*8)) || rawDeltas > (maxPayload-rawBuckets*12-rawBuckets*rawDim*8)/12 {
-		return nil, merr.WrapErrDataIntegrityMsg("drift partial payload overflow")
-	}
-	buckets := int(rawBuckets)
-	deltas := int(rawDeltas)
-	dim := expectedDim
-	wantPayload := int(rawBuckets*12 + rawBuckets*rawDim*8 + rawDeltas*12)
-	if len(data)-driftPartialHeaderSize != wantPayload {
-		return nil, merr.WrapErrDataIntegrityMsg("truncated drift partial payload")
-	}
-	if crc32.Checksum(data[driftPartialHeaderSize:], crc32c) != binary.LittleEndian.Uint32(data[24:28]) {
+	h := crc32.New(crc32c)
+	_, _ = h.Write(data[0:40])
+	_, _ = h.Write(data[driftPartialHeaderSize:])
+	if h.Sum32() != binary.LittleEndian.Uint32(data[40:44]) {
 		return nil, merr.WrapErrDataIntegrityMsg("drift partial checksum mismatch")
 	}
-	p := &DriftPartial{
-		Dim:           dim,
-		Offsets:       make([]uint32, buckets),
-		Counts:        make([]uint64, buckets),
-		Sums:          make([]float64, int(rawBuckets*rawDim)),
-		L2CountDeltas: make(map[uint32]int64, deltas),
+
+	topoVer := int64(binary.LittleEndian.Uint64(data[8:16]))
+	rawK := binary.LittleEndian.Uint32(data[16:20])
+	rawDim := binary.LittleEndian.Uint32(data[20:24])
+	dt, okDT := decodeMCDPDataType(binary.LittleEndian.Uint16(data[24:26]))
+	metric, okMetric := decodeMCDPMetric(data[26])
+	flags := data[27]
+	posBuckets := binary.LittleEndian.Uint32(data[28:32])
+	negBuckets := binary.LittleEndian.Uint32(data[32:36])
+	reserved := binary.LittleEndian.Uint32(data[36:40])
+
+	if topoVer <= 0 || (expectedTopologyVersion > 0 && topoVer != expectedTopologyVersion) {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial topology version %d does not match expected %d", topoVer, expectedTopologyVersion)
 	}
+	if !okDT || !okMetric || flags != 0 || reserved != 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid drift partial type or flags")
+	}
+	if rawK != uint32(expectedK) || rawDim != uint32(expectedDim) {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial shape mismatch")
+	}
+	if expectedDataType != schemapb.DataType_None && dt != expectedDataType {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial data type %s does not match expected %s", dt, expectedDataType)
+	}
+	if expectedMetric != "" && !strings.EqualFold(metric, expectedMetric) {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial metric %q does not match expected %q", metric, expectedMetric)
+	}
+	if posBuckets > rawK || negBuckets > rawK {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial bucket count exceeds K")
+	}
+	posBytes, ok1 := bucketSumSectionBytes(uint64(posBuckets), uint64(rawDim))
+	negBytes, ok2 := bucketSumSectionBytes(uint64(negBuckets), uint64(rawDim))
+	maxPayload := uint64(math.MaxInt - driftPartialHeaderSize)
+	if !ok1 || !ok2 || posBytes > maxPayload || negBytes > maxPayload-posBytes {
+		return nil, merr.WrapErrDataIntegrityMsg("drift partial payload overflow")
+	}
+	if len(data)-driftPartialHeaderSize != int(posBytes+negBytes) {
+		return nil, merr.WrapErrDataIntegrityMsg("truncated drift partial payload")
+	}
+
 	pos := driftPartialHeaderSize
-	for i := range buckets {
-		off := binary.LittleEndian.Uint32(data[pos:])
-		if uint64(off) >= uint64(expectedK) || (i > 0 && p.Offsets[i-1] >= off) {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid drift partial bucket offset")
-		}
-		p.Offsets[i] = off
-		pos += 4
+	posTbl, pos, err := readBucketSumSection(data, pos, posBuckets, rawK, rawDim)
+	if err != nil {
+		return nil, err
 	}
-	for i := range buckets {
-		cnt := binary.LittleEndian.Uint64(data[pos:])
-		if cnt == 0 || cnt > math.MaxInt64 {
-			return nil, merr.WrapErrDataIntegrityMsg("zero or overflowing count in drift partial bucket")
-		}
-		p.Counts[i] = cnt
-		pos += 8
+	negTbl, _, err := readBucketSumSection(data, pos, negBuckets, rawK, rawDim)
+	if err != nil {
+		return nil, err
 	}
-	for i := range p.Sums {
-		v := math.Float64frombits(binary.LittleEndian.Uint64(data[pos:]))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, merr.WrapErrDataIntegrityMsg("nonfinite drift partial sum")
-		}
-		p.Sums[i] = v
-		pos += 8
-	}
-	prevOff := int64(-1)
-	for range deltas {
-		off := binary.LittleEndian.Uint32(data[pos:])
-		val := int64(binary.LittleEndian.Uint64(data[pos+4:]))
-		if int(off) >= expectedK || int64(off) <= prevOff || val == 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid L2 count delta entry")
-		}
-		prevOff = int64(off)
-		p.L2CountDeltas[off] = val
-		pos += 12
-	}
-	return p, nil
+	return &DriftPartial{
+		TopologyVersion: topoVer,
+		CentroidCount:   rawK,
+		Dim:             rawDim,
+		DataType:        dt,
+		MetricType:      metric,
+		Positive:        posTbl,
+		Negative:        negTbl,
+	}, nil
 }

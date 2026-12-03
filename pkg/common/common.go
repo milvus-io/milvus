@@ -197,6 +197,7 @@ const (
 	SegmentClusterStatsLogPath = `cluster_stats`
 	ClusterStatsSnapshotPath   = `cluster_snapshot`
 	ClusterAttemptPath         = `cluster_attempt`
+	ClusterDeltaPath           = `cluster_delta`
 
 	// PartitionStatsPath storage path const for partition stats files
 	PartitionStatsPath = `part_stats`
@@ -298,6 +299,7 @@ var InternalStorageRootSegments = []string{
 	SegmentClusterStatsLogPath,
 	ClusterStatsSnapshotPath,
 	ClusterAttemptPath,
+	ClusterDeltaPath,
 	PartitionStatsPath,
 	AnalyzeStatsPath,
 	TextIndexPath,
