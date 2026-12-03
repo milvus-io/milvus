@@ -2834,20 +2834,20 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
             return prefetch_count_;
         }
 
-        size_t
-        prefetch_start_chunk() const {
-            return prefetch_start_chunk_;
+        int64_t
+        prefetch_start_row() const {
+            return prefetch_start_row_;
         }
 
      private:
         void
         PrefetchRawData() override {
-            prefetch_start_chunk_ = RawDataPrefetchStartChunk();
+            prefetch_start_row_ = raw_data_prefetch_start_;
             ++prefetch_count_;
         }
 
         int prefetch_count_{0};
-        size_t prefetch_start_chunk_{0};
+        int64_t prefetch_start_row_{0};
     };
 
     auto assert_leaf_batches_to_eof = [&](bool expect_nested_index) {
@@ -2900,10 +2900,7 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
         }
         EXPECT_EQ(physical->prefetch_count(), expect_nested_index ? 0 : 1);
         if (!expect_nested_index) {
-            const auto [target_chunk, _] =
-                internal_segment->get_chunk_by_offset(int_array_fid,
-                                                      kTargetRow);
-            EXPECT_EQ(physical->prefetch_start_chunk(), target_chunk);
+            EXPECT_EQ(physical->prefetch_start_row(), kTargetRow);
         }
 
         physical->Eval(eval_context, result);
@@ -6321,6 +6318,68 @@ CheckElementNullableFilteredSearches(SegmentInterface* segment,
 
 }  // namespace
 
+// Exercise segment-row Take independently of ANN: null rows, empty/all-null
+// arrays, repeated offsets and compact element payloads must stay distinct.
+static void
+CheckVectorArrayTake(const ColumnInterface& column,
+                     const ElementNullableLayout& layout) {
+    // Row 35 has a payload in both layouts; 6 may be NULL, 3 is all-NULL, 4 empty.
+    const int64_t offsets[]{35, 6, 3, 4, 35};
+    for (auto policy : {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        auto result =
+            column.Take(nullptr,
+                        {OffsetView::From(offsets, std::size(offsets)),
+                         TargetType::VectorArrayView,
+                         nullptr,
+                         policy});
+        ASSERT_TRUE(result);
+        size_t seen = 0;
+        TakeBatch batch;
+        while (result->NextBatch(&batch)) {
+            ASSERT_GT(batch.size, 0);
+            ASSERT_LE(seen + batch.size, std::size(offsets));
+            const auto* views = batch.values.data_as<VectorArrayView>();
+            for (int64_t j = 0; j < batch.size; ++j, ++seen) {
+                const auto row = offsets[seen];
+                ASSERT_EQ(!batch.validity || batch.validity[j],
+                          layout.row_valid[row]);
+                if (layout.row_valid[row]) {
+                    EXPECT_EQ(views[j].length(),
+                              layout.element_valid[row].size());
+                }
+            }
+        }
+        ASSERT_EQ(seen, std::size(offsets));
+        const auto first = result->Get<VectorArrayView>(0);
+        ASSERT_TRUE(first.value);
+        ASSERT_GT(first.value->byte_size(), 0);
+        const auto* source = first.value->data();
+        auto owned = result->GetOwn();
+        result.reset();
+        const auto* rows = owned.values.data_as<VectorArrayView>();
+        EXPECT_NE(rows[0].data(), source);
+        for (size_t i = 0; i < std::size(offsets); ++i) {
+            const auto row = offsets[i];
+            ASSERT_EQ(!owned.validity || owned.validity[i],
+                      layout.row_valid[row]);
+            if (!layout.row_valid[row])
+                continue;
+            ASSERT_EQ(rows[i].length(), layout.element_valid[row].size());
+            const auto payload = reinterpret_cast<const float*>(rows[i].data());
+            int physical = 0;
+            for (int j = 0; j < rows[i].length(); ++j) {
+                ASSERT_EQ(rows[i].element_validity_view()[j],
+                          layout.element_valid[row][j]);
+                if (layout.element_valid[row][j]) {
+                    EXPECT_FLOAT_EQ(payload[physical * kEnDim],
+                                    layout.vectors[row][j][0]);
+                    ++physical;
+                }
+            }
+        }
+    }
+}
+
 TEST(ElementNullableVectorSearch, SealedElementFilterOnElementNullableFields) {
     auto layout = MakeElementNullableLayout(/*with_null_rows=*/false);
     auto s = MakeElementNullableFilterSchema(false);
@@ -6334,6 +6393,7 @@ TEST(ElementNullableVectorSearch, SealedElementFilterOnElementNullableFields) {
         [&segment_path] { std::filesystem::remove_all(segment_path); });
     auto segment = CreateElementNullableFilterSealed(s, layout, segment_path);
     ASSERT_GT(segment->num_chunk(s.vec), 1);
+    CheckVectorArrayTake(*segment->GetColumn(s.vec), layout);
     CheckElementNullableFilteredSearches(segment.get(), s, layout, "sealed");
 }
 
@@ -6341,6 +6401,7 @@ TEST(ElementNullableVectorSearch, GrowingElementFilterOnElementNullableFields) {
     auto layout = MakeElementNullableLayout(/*with_null_rows=*/true);
     auto s = MakeElementNullableFilterSchema(true);
     auto segment = CreateElementNullableFilterGrowing(s, layout);
+    CheckVectorArrayTake(*segment->GetColumn(s.vec), layout);
     CheckElementNullableFilteredSearches(segment.get(), s, layout, "growing");
 }
 

@@ -130,7 +130,9 @@ RawColumnPlanner::LocateBatch(OffsetView offsets) const {
     };
     return offsets.element_type == OffsetElementType::Int32
                ? locate(static_cast<const int32_t*>(offsets.data))
-               : locate(static_cast<const int64_t*>(offsets.data));
+           : offsets.element_type == OffsetElementType::Int64
+               ? locate(static_cast<const int64_t*>(offsets.data))
+               : locate(static_cast<const uint32_t*>(offsets.data));
 }
 
 int64_t

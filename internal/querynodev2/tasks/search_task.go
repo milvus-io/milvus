@@ -386,13 +386,15 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
+	releaseSegmentFrames := func() {
 		for _, df := range segDFs {
 			if df != nil {
 				df.Release()
 			}
 		}
-	}()
+		segDFs = nil
+	}
+	defer releaseSegmentFrames()
 
 	rerankTimer := taskL0Rerank.Begin()
 	err = t.applyL0Rerank(segDFs, preparedChains.l0, searchedSegments, searchReq)
@@ -418,6 +420,9 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 			if err != nil {
 				return err
 			}
+			if i == len(layout.Ranges)-1 {
+				releaseSegmentFrames()
+			}
 			if err := t.processReducedSlice(
 				i,
 				reduced,
@@ -437,6 +442,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		if err != nil {
 			return err
 		}
+		releaseSegmentFrames()
 		defer func() {
 			if reduced != nil && reduced.DF != nil {
 				reduced.DF.Release()

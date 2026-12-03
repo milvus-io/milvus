@@ -229,7 +229,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // count of chunk that has raw data
     int64_t
     num_chunk_data(FieldId field_id, OpContext* = nullptr) const final {
-        auto size = get_insert_record().ack_responder_.GetAck();
+        auto size = get_insert_record().row_count();
         return upper_div(size, segcore_config_.get_chunk_rows());
     }
 
@@ -281,7 +281,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     int64_t
     get_row_count() const override {
-        return insert_record_.ack_responder_.GetAck();
+        return insert_record_.row_count();
     }
 
     int64_t
@@ -536,6 +536,21 @@ class SegmentGrowingImpl : public SegmentGrowing {
     PinGrowingIndex(milvus::OpContext* op_ctx,
                     FieldId field_id) const override {
         return growing_indexes_.PinSnapshot(op_ctx, field_id);
+    }
+
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const override {
+        if (SystemProperty::Instance().IsSystem(field_id)) {
+            return nullptr;  // timestamps and row IDs use their dedicated vectors
+        }
+        auto column = insert_record_.get_column(field_id);
+        // Recovery can allocate a function-output field without replaying any
+        // values. A segment-wide ACK alone does not make that field readable.
+        if (column && insert_record_.row_count() && column->Storage().empty() &&
+            (!column->Validity() || column->Validity()->empty())) {
+            return nullptr;
+        }
+        return column;
     }
 
     bool

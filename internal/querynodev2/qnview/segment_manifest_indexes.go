@@ -56,6 +56,7 @@ func resolveQueryViewManifestIndexes(info *querypb.SegmentLoadInfo, metadata *qu
 			IndexType: summary.GetIndexType(), MemSize: summary.GetMemSize(), NumRows: rows,
 			CurrentIndexVersion:       summary.GetVectorEngineVersion(),
 			CurrentScalarIndexVersion: summary.GetScalarEngineVersion(),
+			EncryptionState:           summary.GetEncryptionState(),
 			IndexStorePathVersion:     indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 		}
 	}

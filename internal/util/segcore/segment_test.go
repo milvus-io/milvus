@@ -607,10 +607,10 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 		ManifestPath: pointer, StorageVersion: storage.StorageV3,
 	}
 	resolver := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(preparedCtx)
-	paths, err := resolver.BloomFilterPaths(100)
+	paths, err := resolver.BloomFilterPaths(preparedCtx, 100)
 	require.NoError(t, err)
 	require.Equal(t, []string{bloomPath}, paths)
-	memorySize, err := resolver.BloomFilterMemorySize(100)
+	memorySize, err := resolver.BloomFilterMemorySize(preparedCtx, 100)
 	require.NoError(t, err)
 	require.EqualValues(t, 128, memorySize)
 
