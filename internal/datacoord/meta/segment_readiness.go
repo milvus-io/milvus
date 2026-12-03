@@ -22,8 +22,8 @@ import (
 )
 
 // PK-ready policy values for dataCoord.segmentPKReadyPolicy (design §5.3).
-// auto is the default and falls back to the legacy sortCompaction.enable
-// switch; the other values are explicit collection-level policies.
+// auto is the default and resolves pk_indexed-preferred (decision 2026-12-03);
+// the other values are explicit collection-level policies.
 const (
 	pkReadyPolicyAuto      = "auto"
 	pkReadyPolicySorted    = "sorted"
@@ -64,9 +64,9 @@ type segmentReadiness struct {
 
 	// Sort term: how a segment earns PK-lookup readiness. The collection-level
 	// policy (design §5.3) is resolved once from dataCoord.segmentPKReadyPolicy
-	// (auto falls back to EnableSortCompaction); RequireSorted is the gate
-	// boolean — none removes the gate entirely, every other policy gates on
-	// when the collection is not external.
+	// (auto resolves pk_indexed-preferred via EnableSortCompaction);
+	// RequireSorted is the gate boolean — none removes the gate entirely, every
+	// other policy gates on when the collection is not external.
 	RequireSorted bool
 	pkPolicy      string
 
@@ -203,16 +203,25 @@ func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
 
 // resolvePKReadyPolicy returns the effective collection-level PK-ready policy
 // from dataCoord.segmentPKReadyPolicy (design §5.3). auto (or an empty value)
-// falls back to the legacy sortCompaction.enable switch: true -> sorted,
-// false -> none — byte-identical to today's gate for existing deployments.
-// An unknown value degrades to the same legacy behavior rather than guess: an
-// operator typo never over-permits readiness.
+// is the pk_indexed-preferred default (decision 2026-12-03): with sort
+// compaction enabled it resolves to either — a persisted pk_indexed artifact
+// is accepted while legacy sorted segments stay tolerated through the
+// migration window (today no artifact exists, so either == sorted
+// byte-for-byte for existing deployments); with sort compaction disabled it
+// resolves to none, preserving the legacy no-gate behavior verbatim. An
+// unknown value degrades to the legacy fallback rather than guess: an operator
+// typo never over-permits readiness.
 func resolvePKReadyPolicy() string {
 	policy := Params.DataCoordCfg.SegmentPKReadyPolicy.GetValue()
 	switch policy {
 	case pkReadyPolicySorted, pkReadyPolicyPkIndexed, pkReadyPolicyEither, pkReadyPolicyNone:
 		return policy
-	default: // empty, auto, or an unknown value -> legacy fallback
+	case pkReadyPolicyAuto, "": // auto: pk_indexed-preferred default
+		if EnableSortCompaction() {
+			return pkReadyPolicyEither
+		}
+		return pkReadyPolicyNone
+	default: // unknown value -> legacy fallback
 		if EnableSortCompaction() {
 			return pkReadyPolicySorted
 		}
