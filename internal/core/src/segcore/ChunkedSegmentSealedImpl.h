@@ -2515,6 +2515,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         CheckStructProviderNotDropped(schema, load_info, struct_name, 0);
     }
 
+    // Holds the shared side of mutex_, as Search and Retrieve do.
+    std::shared_lock<std::shared_mutex>
+    TestAcquireSharedLock() const {
+        return std::shared_lock<std::shared_mutex>(mutex_);
+    }
+
     bool
     TestReadGateWriterPending() const {
         return operation_gate_.WriterPending();

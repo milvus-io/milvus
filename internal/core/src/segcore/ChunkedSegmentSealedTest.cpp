@@ -17,6 +17,7 @@
 #include <time.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -2761,6 +2762,45 @@ TEST_P(TestChunkSegment, TestCompareExpr) {
     final = query::ExecuteQueryExpr(
         plan, segment.get(), chunk_num * test_data_count, MAX_TIMESTAMP);
     ASSERT_EQ(chunk_num * test_data_count, final.count());
+}
+
+// Search and Retrieve hold the shared side of the segment mutex for the whole
+// call. Loading a scalar index must not wait for it: with reads that overlap
+// in time the shared side is never free.
+TEST_P(TestChunkSegment, LoadScalarIndexDoesNotWaitForReaders) {
+    auto fid = fields.at("int64");
+    std::vector<int64_t> data(test_data_count * chunk_num);
+    for (int i = 0; i < chunk_num; i++) {
+        auto pw = segment->chunk_data<int64_t>(nullptr, fid, i);
+        auto d = pw.get();
+        std::copy(d.data(),
+                  d.data() + test_data_count,
+                  data.begin() + i * test_data_count);
+    }
+    auto opened =
+        test::consumer::BuildScalarReader<int64_t>(fid,
+                                                   DataType::INT64,
+                                                   index::INVERTED_INDEX_TYPE,
+                                                   data.size(),
+                                                   data.data());
+    auto load_index_info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, fid.get());
+
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto reader_lock = sealed->TestAcquireSharedLock();
+    auto loaded = std::async(std::launch::async,
+                             [&] { segment->LoadIndex(load_index_info); });
+    auto status = loaded.wait_for(std::chrono::seconds(10));
+    // Release the reader before the assertion, so that a LoadIndex that waits
+    // for the lock can return and the future can be destroyed.
+    reader_lock.unlock();
+    ASSERT_EQ(status, std::future_status::ready)
+        << "LoadIndex waited for a reader of the segment mutex";
+    loaded.get();
+    ASSERT_TRUE(segment->HasIndex(fid));
 }
 
 TEST_P(TestChunkSegment, TestPkRange) {
