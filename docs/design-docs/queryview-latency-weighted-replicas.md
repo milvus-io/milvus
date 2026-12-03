@@ -25,15 +25,16 @@ requests without restarting the proxy. This is a local proxy
 routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
-When either latency-weighted selection or hedging is enabled, legacy Search and
-batch Query (`proxy.queryView.enableReduceStream=false`) isolate attempt results
-until commit using unary adaptive execution. Supported streaming Query requests
+When either latency-weighted selection or hedging is enabled, batch Search and
+batch Query (`proxy.queryView.enableReduceStream=false`, or unsupported streaming
+cases such as batch reranking) isolate attempt results until commit using unary
+adaptive execution. Supported streaming Search and Query requests
 (`proxy.queryView.enableReduceStream=true`, the default) stay on native
-`QueryOnViewStream` Streaming Reduce (preserving streaming memory bounds,
-`QueryIterator` chunk boundaries, cross-vchannel `maxOutputSize`, and first-`Recv()`
-overload failover) without hedging; connecting `QueryStream` to latency-weighted
-replica selection is a dedicated follow-up. Requery using retained plans keeps
-its existing path.
+`SearchOnViewStream`/`QueryOnViewStream` Streaming Reduce (preserving streaming
+memory bounds, chunked reduction, `maxOutputSize` enforcement, and first-`Recv()`
+overload failover) without latency-weighted selection or hedging; connecting
+QueryView streaming paths to latency-weighted replica selection and hedging is a
+dedicated follow-up. Requery using retained plans keeps its existing path.
 
 ## Selection and feedback
 
@@ -253,10 +254,8 @@ streams may already have published results. Their receive-phase overload is
 returned to the caller. Setup-phase failover and the adaptive batch path retain
 their existing bounded retry behavior.
 
-### Streaming Query and unary Search boundaries
+### Streaming and unary boundaries
 
-With `proxy.queryView.enableReduceStream=true` (the default), supported Query requests stay on native `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without hedging. Connecting `QueryStream` to `latency_weighted` replica selection is a separate follow-up. Batch Query (`enableReduceStream=false`) uses unary adaptive execution.
+With `proxy.queryView.enableReduceStream=true` (the default), supported Search and Query requests stay on native `SearchOnViewStream` / `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without latency-weighted selection or hedging. Connecting QueryView streaming paths to `latency_weighted` replica selection and hedging is a separate follow-up. Batch Search and Query (`enableReduceStream=false`, or streaming-ineligible requests) use unary adaptive execution.
 
 A request dispatched with only one eligible replica does not arm a hedge timer or subscribe to later replica discovery. A replica published while that request is pending can be used by subsequent retries or requests, but cannot hedge the already-running attempt. Policy cleanup periodically scans all buckets during active traffic (including single-replica traffic), retains in-flight state, and does not require another request for an idle key to reclaim it.
-
-Adaptive Search still uses unary `SearchOnView`, including when `enableReduceStream` is enabled. Its per-worker response must fit `queryNode.grpc.clientMaxRecvSize`; oversized unary responses fail with gRPC `ResourceExhausted`. Search streaming support is a separate follow-up, so the defaults do not promise chunked Search responses or a streaming memory bound.

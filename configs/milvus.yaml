@@ -543,7 +543,7 @@ proxy:
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
   queryView:
-    enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Query stays on QueryOnViewStream without hedging; with latency_weighted selection or hedging enabled, Search uses unary adaptive execution.
+    enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.
     reduceStreamChunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
   partialResultRequiredDataRatio: 1 # partial result required data ratio, default to 1 which means disable partial result, otherwise, it will be used as the minimum data ratio for partial result
   http:

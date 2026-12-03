@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1095,8 +1096,9 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 }
 
 // Verify how AllowStreaming interacts with adaptive routing defaults:
-// Search uses unary adaptive execution, streaming Query stays on QueryOnViewStream
-// without hedging, and batch Query (AllowStreaming=false) uses adaptive execution.
+// streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without
+// latency-weighted selection or hedging, while batch Search and Query
+// (AllowStreaming=false) use adaptive execution.
 func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -1104,7 +1106,8 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 		allowStreaming bool
 		expectAdaptive bool
 	}{
-		{name: "search/streaming", operation: "search", allowStreaming: true, expectAdaptive: true},
+		{name: "search/streaming", operation: "search", allowStreaming: true, expectAdaptive: false},
+		{name: "search/batch", operation: "search", allowStreaming: false, expectAdaptive: true},
 		{name: "query/streaming", operation: "query", allowStreaming: true, expectAdaptive: false},
 		{name: "query/batch", operation: "query", allowStreaming: false, expectAdaptive: true},
 	} {
@@ -1121,6 +1124,9 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 					searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
 					},
+					searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+						return &fakeSearchStream{}, nil
+					},
 					queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 						return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 					},
@@ -1135,10 +1141,16 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 				}}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
 				client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
 				if tc.operation == "search" {
-					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: tc.allowStreaming, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
+					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
 					require.NoError(t, err)
-					require.Nil(t, result.Stream)
-					require.Len(t, result.Results, 1)
+					if tc.allowStreaming {
+						require.NotNil(t, result.Stream)
+						require.Empty(t, result.Results)
+						require.NoError(t, result.Stream.Close())
+					} else {
+						require.Nil(t, result.Stream)
+						require.Len(t, result.Results, 1)
+					}
 				} else {
 					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
 					require.NoError(t, err)
@@ -1161,7 +1173,7 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 				if tc.expectAdaptive {
 					require.NotEmpty(t, shard.keys, "adaptive feedback must be recorded")
 				} else {
-					require.Empty(t, shard.keys, "streaming Query stays on QueryOnViewStream without adaptive hedging")
+					require.Empty(t, shard.keys, "streaming Search/Query stays on native stream without adaptive hedging")
 				}
 			})
 		}
