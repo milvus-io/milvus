@@ -121,6 +121,8 @@ class MilvusConan(ConanFile):
         self.options["arrow"].with_azure = True
 
     def requirements(self):
+        if self.settings.os == "Linux":
+            self.requires("liburing/2.15#2c9d8dc5161de877c6542b1e1327cee9", force=True)
         # Public necessary-literal API; Arrow and gRPC must use the same RE2.
         self.requires(
             "re2/20230301-milvus-regex1@milvus/dev#836c4df4da0690eb2122225b136b04b2",
