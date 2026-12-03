@@ -56,20 +56,17 @@ const (
 	// properties and chunk payloads after the framing reserve.
 	MinWALRecordBudget = 4 * 1024
 
-	// defaultPulsarMessageReserveSize is the headroom kept outside the plaintext
-	// message body for the streaming message header, cipher metadata/expansion,
-	// properties added before WAL append, and Pulsar message metadata. Sized
-	// generously (64 KiB): the WAL-impl payload chunker slices bodies into
-	// records of at most (limit - reserve) bytes, and this reserve must absorb
-	// the per-record properties clone plus the backend envelope of every chunk.
+	// defaultPulsarMessageReserveSize is the framing headroom kept outside the
+	// record budget (limit - reserve) for broker message framing, cipher
+	// expansion, and chunk markers. Encoded WAL message properties (including
+	// the streaming message header) are charged separately against the
+	// remaining record budget by RecordPayloadBudget, doubled for Pulsar batch
+	// metadata repetition.
 	defaultPulsarMessageReserveSize = 64 * 1024
 
-	// minPulsarMessageReserveSize is the smallest headroom that can plausibly
-	// absorb one record's envelope. A reserve below this would let a full chunk
-	// plus its properties clone,
-	// streaming header, cipher metadata, and broker metadata cross the backend
-	// cap, and the rejected record would retry forever: exactly the stall the
-	// chunker exists to remove. The effective reserve is therefore clamped
+	// minPulsarMessageReserveSize is the smallest framing headroom that can
+	// plausibly absorb one record's non-property envelope (broker framing,
+	// cipher expansion, and chunk markers). The effective reserve is clamped
 	// rather than trusted.
 	minPulsarMessageReserveSize = 1024
 
@@ -1558,13 +1555,12 @@ type PulsarConfig struct {
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
 
-// GetMessageSizeLimitsFor generalizes the plaintext-body budget to an
-// arbitrary WAL backend's broker limit -- not necessarily Pulsar's own. The
-// reserve amount (streaming message header, properties added before WAL
-// append, cipher metadata/expansion, and broker message metadata) covers the
-// same envelope regardless of which backend produced maxMessageSize, so it is
-// still read from pulsar.messageReserveSize; that config item is not
-// Pulsar-specific in what it represents, only in where it is set.
+// GetMessageSizeLimitsFor generalizes the record budget to an arbitrary WAL
+// backend's broker limit -- not necessarily Pulsar's own. The framing reserve
+// (broker message framing, cipher expansion, and chunk markers) covers the
+// same non-property envelope regardless of which backend produced
+// maxMessageSize, so it is still read from pulsar.messageReserveSize; encoded
+// WAL properties are charged separately against (maxMessageSize - reserve).
 func (p *PulsarConfig) GetMessageSizeLimitsFor(maxMessageSize int) (int, int) {
 	return maxMessageSize, normalizePulsarMessageReserve(maxMessageSize, p.MessageReserveSize.GetAsInt())
 }

@@ -212,3 +212,104 @@ func TestDMLBudgetRejectsBeforeAccounting(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryAdmittedDMLPassesSecondaryAdmissionAtSameBudget(t *testing.T) {
+	const (
+		vchannel  = "p_1v0"
+		segmentID = int64(450000000000000123)
+	)
+	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	oldGate := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(oldGate) })
+
+	for _, clusterID := range []string{"primary", strings.Repeat("c", 250)} {
+		for _, kind := range []string{"insert", "upsert", "delete"} {
+			t.Run(kind+"/clusterLen="+strconv.Itoa(len(clusterID)), func(t *testing.T) {
+				clusterParam := &paramtable.Get().CommonCfg.ClusterPrefix
+				oldCluster := clusterParam.SwapTempValue(clusterID)
+				defer clusterParam.SwapTempValue(oldCluster)
+
+				buildPrimary := func() message.MutableMessage {
+					if kind == "delete" {
+						return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{}).MustBuildMutable().WithTimeTick(10).WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
+					}
+					msg := upsertForTest(vchannel)
+					if kind == "insert" {
+						u := message.MustAsMutableUpsertMessageV2(msg)
+						h := u.Header()
+						msg = message.NewInsertMessageBuilderV2().WithVChannel(vchannel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}).WithBody(&message.InsertMessageBody{Rows: u.MustBody().Rows}).MustBuildMutable().WithTimeTick(10)
+					}
+					return msg.WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
+				}
+
+				// Measure the exact final budget consumed on primary (including
+				// replication headroom reserved inside RecordPayloadBudget).
+				var primaryCost int
+				t.Run("measure", func(t *testing.T) {
+					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
+					interceptor := &shardInterceptor{shardManager: mgr}
+					interceptor.initOpTable()
+					const probe = 1024 * 1024
+					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), probe), buildPrimary(), func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
+						rem, err := interceptors.RecordPayloadBudget(appended, probe)
+						require.NoError(t, err)
+						primaryCost = probe - rem
+						return walimplstest.NewTestMessageID(2), nil
+					})
+					require.NoError(t, err)
+				})
+
+				budget := primaryCost + 1
+
+				// Primary rejects at budget-1 without mutating segment accounting.
+				t.Run("primary_rejects_below_threshold", func(t *testing.T) {
+					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
+					interceptor := &shardInterceptor{shardManager: mgr}
+					interceptor.initOpTable()
+					before := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID)
+					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget-1), buildPrimary(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+						t.Fatal("primary write below threshold must not reach append")
+						return nil, nil
+					})
+					require.ErrorContains(t, err, "properties")
+					require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+					require.Equal(t, before, resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID))
+				})
+
+				// Primary admits at exact threshold budget, and secondary admits the
+				// replicated copy at the exact same budget.
+				var persisted message.ImmutableMessage
+				t.Run("primary_admits_at_threshold", func(t *testing.T) {
+					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
+					interceptor := &shardInterceptor{shardManager: mgr}
+					interceptor.initOpTable()
+					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), buildPrimary(), func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
+						persisted = appended.IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+						return walimplstest.NewTestMessageID(2), nil
+					})
+					require.NoError(t, err)
+					require.NotNil(t, persisted)
+				})
+
+				t.Run("secondary_admits_at_same_budget", func(t *testing.T) {
+					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
+					interceptor := &shardInterceptor{shardManager: mgr}
+					interceptor.initOpTable()
+					replicated := message.MustNewReplicateMessage(clusterID, message.ImmutableMessageToMilvusMessage("test", persisted))
+					replicated.WithTimeTick(20).WithLastConfirmed(walimplstest.NewTestMessageID(10)).WithWALTerm(2)
+					appended := false
+					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), replicated, func(_ context.Context, final message.MutableMessage) (message.MessageID, error) {
+						appended = true
+						rem, err := interceptors.RecordPayloadBudget(final, budget)
+						require.NoError(t, err)
+						require.Positive(t, rem)
+						return walimplstest.NewTestMessageID(20), nil
+					})
+					require.NoError(t, err)
+					require.True(t, appended)
+				})
+			})
+		}
+	}
+}

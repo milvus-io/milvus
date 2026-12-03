@@ -20,7 +20,7 @@ A chunk is not a valid standalone body. The Produce ingress keeps its existing r
 
 `WALMaxMessageSize` selects the effective limit for Pulsar or Kafka and the configured chunk threshold for Woodpecker. RocksMQ has no chunk budget. Numeric bounded limits are normalized to at least 256 KiB. External broker/topic limits must support the effective Milvus configuration; local normalization cannot raise an external limit.
 
-The payload budget subtracts the encoded message properties as well as `pulsar.messageReserveSize`, shared across backends despite the configuration name. Properties are charged twice because Pulsar batch metadata repeats the first record's properties; this is conservative for Kafka and Woodpecker. The reserve defaults to 64 KiB and remains available for framing, trace propagation, TimeTick/Txn metadata and chunk markers. A valid reserve is at least 1 KiB and leaves at least 4 KiB under the active limit for control-message properties, interceptor growth and payload. Invalid reserve values use the existing normalized fallback. The configured budget cache refreshes within one second; property sizes are evaluated for each message.
+The record budget is `maxMessageSize - pulsar.messageReserveSize`, shared across backends despite the configuration name. `pulsar.messageReserveSize` (default 64 KiB) reserves non-property framing headroom (broker framing, cipher expansion, and chunk markers). `RecordPayloadBudget` separately subtracts twice the encoded message properties (including the streaming message header) from the remaining record budget because Pulsar batch metadata repeats the first record's properties; this is conservative for Kafka and Woodpecker. On non-replicated replicable DML writes, `RecordPayloadBudget` also reserves headroom for CDC `_rh` metadata sized from `ClusterPrefix` and `VChannel`. A valid reserve is at least 1 KiB and leaves at least 4 KiB (`MinWALRecordBudget`) under the active limit; deployments should not set `pulsar.messageReserveSize` close to `maxMessageSize` because variable-size properties must fit inside `maxMessageSize - reserve`. Invalid reserve values use the existing normalized fallback. The configured budget cache refreshes within one second; property sizes are evaluated for each message.
 
 The lock interceptor captures the active backend/config budget under the WAL lock,
 after any backend switch; it does not perform generic message admission. Shard DML
@@ -30,8 +30,7 @@ segment IDs, overwrites the header with the final binary sizes and segment IDs,
 and validates the final encoded properties with `RecordPayloadBudget` in its
 `beforeCommit` callback before charging segment or delete accounting. Delete and
 legacy Insert validate `RecordPayloadBudget` before recording deletes or
-assigning segments. No property-growth estimator or separate replication reserve
-is needed.
+assigning segments. No partition property-growth estimator is needed.
 
 AlterCollection, SchemaChange, ManualFlush and TruncateCollection fill the local
 segment list without pre-mutation size callbacks. Replicated messages replace

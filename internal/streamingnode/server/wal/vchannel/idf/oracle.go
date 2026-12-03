@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -351,7 +352,7 @@ func (r *oracleRuntime) loadInitialGrowing(ctx context.Context, walView walview.
 		}
 		for _, raw := range segment.Data.InsertMessages {
 			if err := walview.ForEachSegmentInsertMessage(ctx, raw, segment.SegmentID, func(insert walview.SegmentInsertMessage) error {
-				stats, err := r.collectInsertStatsForWriteSchema(segment.Schema, insert)
+				stats, err := r.collectInsertStatsForWriteSchema(ctx, segment.Schema, insert)
 				if err != nil {
 					return err
 				}
@@ -593,14 +594,14 @@ func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChann
 // The old oracle keeps its historical contributions after a function is
 // dropped, but must not require new writes to contain the removed input/output.
 // The resource dispatcher orders schema changes and inserts on each VChannel.
-func (r *oracleRuntime) collectLiveInsertStats(insert walview.SegmentInsertMessage) (bm25Stats, error) {
+func (r *oracleRuntime) collectLiveInsertStats(ctx context.Context, insert walview.SegmentInsertMessage) (bm25Stats, error) {
 	r.mu.RLock()
 	writeSchema := r.writeSchema
 	r.mu.RUnlock()
-	return r.collectInsertStatsForWriteSchema(writeSchema, insert)
+	return r.collectInsertStatsForWriteSchema(ctx, writeSchema, insert)
 }
 
-func (r *oracleRuntime) collectInsertStatsForWriteSchema(writeSchema *schemapb.CollectionSchema, insert walview.SegmentInsertMessage) (bm25Stats, error) {
+func (r *oracleRuntime) collectInsertStatsForWriteSchema(ctx context.Context, writeSchema *schemapb.CollectionSchema, insert walview.SegmentInsertMessage) (bm25Stats, error) {
 	stats := newBM25StatsFromSchema(r.schema, r.fieldIDs)
 	// Older inserts may need newly added derived outputs materialized. Only a
 	// later encoding schema proves that an old function has been removed.
@@ -612,7 +613,15 @@ func (r *oracleRuntime) collectInsertStatsForWriteSchema(writeSchema *schemapb.C
 			}
 		}
 	}
-	if err := r.collectGrowingInsertStats(r.ctx, stats, insert); err != nil {
+	readCtx := ctx
+	if readCtx == nil {
+		readCtx = r.ctx
+	} else if r.ctx != nil {
+		var cancel context.CancelFunc
+		readCtx, cancel = contextutil.MergeContext(readCtx, r.ctx)
+		defer cancel()
+	}
+	if err := r.collectGrowingInsertStats(readCtx, stats, insert); err != nil {
 		return nil, err
 	}
 	return stats, nil
@@ -653,7 +662,7 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 			if !r.includesPartition(insert.Assignment.GetPartitionId()) {
 				return nil
 			}
-			stats, err := r.collectLiveInsertStats(insert)
+			stats, err := r.collectLiveInsertStats(ctx, insert)
 			if err != nil {
 				return err
 			}
