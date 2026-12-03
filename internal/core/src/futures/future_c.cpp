@@ -72,3 +72,8 @@ executor_set_load_thread_num(int thread_num) {
     LOG_INFO("future executor setup load cpu executor with thread num: {}",
              thread_num);
 }
+
+extern "C" void
+executor_init_requery_thread_num(int thread_num) {
+    milvus::futures::initRequeryCPUExecutor(thread_num);
+}

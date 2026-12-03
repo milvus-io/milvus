@@ -10,9 +10,13 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <gtest/gtest.h>
+#include "futures/Executor.h"
 #include "futures/Future.h"
+#include "futures/future_c.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <stdlib.h>
+#include <future>
+#include <vector>
 #include <mutex>
 #include <exception>
 
@@ -234,6 +238,49 @@ class FutureTestEvent {
 };
 
 }  // namespace
+
+TEST(Futures, RequeryExecutorIsolation) {
+    executor_init_requery_thread_num(2);
+    auto* requery = getRequeryCPUExecutor();
+    ASSERT_NE(requery, nullptr);
+    ASSERT_EQ(requery->numThreads(), 2);
+    // Reinitialization must preserve the startup-only executor and its size.
+    executor_init_requery_thread_num(3);
+    EXPECT_EQ(getRequeryCPUExecutor(), requery);
+    EXPECT_EQ(requery->numThreads(), 2);
+
+    auto* regular = getSearchCPUExecutor();
+    ASSERT_NE(regular, requery);
+    const auto regular_threads = regular->numThreads();
+    regular->setNumThreads(1);
+
+    auto check_progress = [](folly::CPUThreadPoolExecutor* blocked,
+                             folly::CPUThreadPoolExecutor* available) {
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::vector<std::shared_ptr<FutureTestEvent>> started;
+        for (size_t i = 0; i < blocked->numThreads(); ++i) {
+            auto event = std::make_shared<FutureTestEvent>();
+            started.push_back(event);
+            blocked->add([event, released] {
+                event->signal();
+                released.wait();
+            });
+        }
+        for (const auto& event : started) {
+            EXPECT_TRUE(event->wait());
+        }
+        auto completed = std::make_shared<FutureTestEvent>();
+        available->add([completed] { completed->signal(); });
+        // All workers in the other pool remain blocked until this check ends.
+        EXPECT_TRUE(completed->wait());
+        release.set_value();
+    };
+
+    check_progress(regular, requery);
+    check_progress(requery, regular);
+    regular->setNumThreads(regular_threads);
+}
 
 TEST(Futures, ReadyBeforeQueuedProducer) {
     folly::CPUThreadPoolExecutor executor(1);

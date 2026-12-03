@@ -17,6 +17,7 @@
 package paramtable
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,6 +29,69 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/config"
 	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 )
+
+func TestRequeryPoolSettings(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	require.False(t, cfg.RequeryPoolEnabled.GetAsBool())
+	ratio := &cfg.RequeryPoolConcurrency
+	require.Equal(t, max(1, int(math.Ceil(float64(hardware.GetCPUNum())*0.5))), ratio.GetAsInt())
+	for _, invalid := range []string{"0", "-1", "NaN", "+Inf", "abc"} {
+		require.NoError(t, params.Save(ratio.Key, invalid))
+		require.Panics(t, func() { ratio.GetAsInt() })
+	}
+	require.NoError(t, params.Reset(ratio.Key))
+	require.NoError(t, params.Save(cfg.RequeryPoolEnabled.Key, "true"))
+	want := max(1, int(math.Ceil(float64(hardware.GetCPUNum())*0.5)))
+	require.True(t, cfg.RequeryPoolEnabled.GetAsBool())
+	require.Equal(t, want, cfg.RequeryPoolConcurrency.GetAsInt())
+	for _, name := range []string{"RequeryPoolEnabled", "RequeryPoolConcurrency"} {
+		field, ok := reflect.TypeOf(cfg).Elem().FieldByName(name)
+		require.True(t, ok)
+		require.Equal(t, "false", field.Tag.Get("refreshable"))
+	}
+}
+
+func TestRequeryPoolUsesOneRatio(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	require.NoError(t, params.Save(cfg.RequeryPoolEnabled.Key, "true"))
+	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "2"))
+	want := max(1, hardware.GetCPUNum()) * 2
+	require.True(t, cfg.RequeryPoolEnabled.GetAsBool())
+	require.Equal(t, want, cfg.RequeryPoolConcurrency.GetAsInt())
+}
+
+func TestRequeryPoolUsesParameterFormatter(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "2"))
+	require.Equal(t, max(1, hardware.GetCPUNum())*2, cfg.RequeryPoolConcurrency.GetAsInt())
+	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "0.5"))
+	require.Equal(t, max(1, int(math.Ceil(float64(hardware.GetCPUNum())*0.5))), cfg.RequeryPoolConcurrency.GetAsInt())
+}
+
+func TestResolveRequeryPoolSize(t *testing.T) {
+	for _, tc := range []struct{ cpu, want int }{{0, 1}, {1, 1}, {2, 1}, {3, 2}, {8, 4}} {
+		require.Equal(t, tc.want, resolveRequeryPoolSize(0.5, tc.cpu))
+	}
+	require.Equal(t, 2, resolveRequeryPoolSize(0.25, 8))
+	require.Equal(t, 6, resolveRequeryPoolSize(0.75, 8))
+	require.Equal(t, math.MaxInt32, resolveRequeryPoolSize(float64(math.MaxInt32), 1))
+	for _, ratio := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		require.Panics(t, func() { resolveRequeryPoolSize(ratio, 2) })
+	}
+	require.Panics(t, func() { resolveRequeryPoolSize(float64(math.MaxInt32), 2) })
+}
 
 func TestQueryNodeSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &ComponentParam{}

@@ -250,8 +250,15 @@ CRetrieve(CSegmentInterface c_segment,
           CRetrievePlan c_plan,
           uint64_t timestamp,
           CRetrieveResult** result) {
-    auto future = AsyncRetrieve(
-        {}, c_segment, c_plan, timestamp, DEFAULT_MAX_OUTPUT_SIZE, false, 0, 0);
+    auto future = AsyncRetrieve({},
+                                c_segment,
+                                c_plan,
+                                timestamp,
+                                DEFAULT_MAX_OUTPUT_SIZE,
+                                false,
+                                0,
+                                0,
+                                false);
     auto futurePtr = static_cast<milvus::futures::IFuture*>(
         static_cast<void*>(static_cast<CFuture*>(future)));
 

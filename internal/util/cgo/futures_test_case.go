@@ -9,6 +9,8 @@ package cgo
 #include "futures/future_c.h"
 #include <stdlib.h>
 
+extern int executor_get_requery_thread_num_for_test();
+
 */
 import "C"
 
@@ -45,4 +47,8 @@ func getCInt(p unsafe.Pointer) int {
 
 func freeCInt(p unsafe.Pointer) {
 	C.free(p)
+}
+
+func requeryExecutorThreadCountForTest() int {
+	return int(C.executor_get_requery_thread_num_for_test())
 }
