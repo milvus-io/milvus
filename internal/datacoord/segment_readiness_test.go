@@ -559,9 +559,10 @@ func TestJSONFlatPreparedReadinessWaitsForSchema(t *testing.T) {
 	}
 }
 
-func TestSegmentReadiness_SortTerm(t *testing.T) {
+func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 	// EnableSortCompaction defaults to true; keep EnableCompaction at its
-	// default true so enableSortCompaction() is true.
+	// default true so enableSortCompaction() is true. The default PK-ready
+	// policy (auto) falls back to sorted.
 	coll := readinessCollection(readinessCollID, readinessVectorSchema())
 	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, nil)
 	r := readinessMeta(coll, im).PrepareReadiness(coll)
@@ -569,20 +570,104 @@ func TestSegmentReadiness_SortTerm(t *testing.T) {
 	require.True(t, r.RequireSorted)
 
 	seg := readyFlushedSegment(1)
-	require.False(t, r.SortReady(seg), "unsorted segment is not sort-ready when sort compaction is enabled")
+	require.False(t, r.PKLookupReady(seg), "unsorted segment is not PK-lookup-ready when the sorted policy applies")
 
 	seg.IsSorted = true
-	require.True(t, r.SortReady(seg))
+	require.True(t, r.PKLookupReady(seg))
 	seg.IsSorted = false
 	seg.IsSortedByNamespace = true
-	require.True(t, r.SortReady(seg), "IsSortedByNamespace satisfies the sort term")
+	require.True(t, r.PKLookupReady(seg), "IsSortedByNamespace satisfies the sorted branch")
+	seg.IsSortedByNamespace = false
 
-	t.Run("sort compaction disabled exempts", func(t *testing.T) {
+	t.Run("auto policy defaults to sorted", func(t *testing.T) {
+		ra := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.True(t, ra.RequireSorted)
+
+		pkOnly := seg.Clone()
+		pkOnly.PkIndexed = true
+		pkOnly.PkIndexType = datapb.PKIndexType_STL_SORT
+		pkOnly.PkIndexReady = true
+		require.False(t, ra.PKLookupReady(pkOnly), "auto resolves to the strict sorted policy: a pk_indexed artifact does not exempt an unsorted segment")
+	})
+
+	t.Run("sorted policy rejects pk_indexed", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rs := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.True(t, rs.RequireSorted)
+
+		indexed := seg.Clone()
+		indexed.PkIndexed = true
+		indexed.PkIndexType = datapb.PKIndexType_STL_SORT
+		indexed.PkIndexReady = true
+		require.False(t, rs.PKLookupReady(indexed), "strict sorted: only physical PK order satisfies the access path")
+
+		indexed.IsSorted = true
+		require.True(t, rs.PKLookupReady(indexed), "a sorted segment is ready even when it also carries a pk_indexed artifact")
+	})
+
+	t.Run("either policy accepts pk_indexed or sorted", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "either")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		re := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.True(t, re.RequireSorted)
+
+		indexed := seg.Clone()
+		indexed.PkIndexed = true
+		indexed.PkIndexType = datapb.PKIndexType_STL_SORT
+		require.False(t, re.PKLookupReady(indexed), "pk_indexed but the index artifact is not yet persisted")
+
+		indexed.PkIndexReady = true
+		require.True(t, re.PKLookupReady(indexed), "persisted pk_indexed artifact satisfies the access path")
+
+		indexed.PkIndexReady = false
+		indexed.IsSorted = true
+		require.True(t, re.PKLookupReady(indexed), "data_sorted satisfies the access path under either")
+	})
+
+	t.Run("either policy UNKNOWN type grants nothing", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "either")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		re := readinessMeta(coll, im).PrepareReadiness(coll)
+		unknown := seg.Clone()
+		unknown.PkIndexed = true
+		unknown.PkIndexReady = true
+		require.False(t, re.PKLookupReady(unknown), "UNKNOWN (zero) type must not earn the pk_indexed exemption even when the artifact flag is set")
+	})
+
+	t.Run("pk_indexed policy requires the artifact", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "pk_indexed")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rp := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.True(t, rp.RequireSorted)
+
+		sortedOnly := seg.Clone()
+		sortedOnly.IsSorted = true
+		require.False(t, rp.PKLookupReady(sortedOnly), "strict pk_indexed: a data_sorted segment without the artifact is not ready")
+
+		indexed := seg.Clone()
+		indexed.PkIndexed = true
+		indexed.PkIndexType = datapb.PKIndexType_STL_SORT
+		require.False(t, rp.PKLookupReady(indexed), "pk_indexed but the artifact is not yet persisted")
+
+		indexed.PkIndexReady = true
+		require.True(t, rp.PKLookupReady(indexed), "persisted artifact satisfies the strict pk_indexed policy")
+	})
+
+	t.Run("none policy exempts all", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "none")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rn := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.False(t, rn.RequireSorted)
+		require.True(t, rn.PKLookupReady(readyFlushedSegment(2)))
+	})
+
+	t.Run("sort compaction disabled falls back to none", func(t *testing.T) {
 		Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
 		defer Params.Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
 		r2 := readinessMeta(coll, im).PrepareReadiness(coll)
 		require.False(t, r2.RequireSorted)
-		require.True(t, r2.SortReady(readyFlushedSegment(2)))
+		require.True(t, r2.PKLookupReady(readyFlushedSegment(2)))
 	})
 
 	t.Run("external collection exempts", func(t *testing.T) {
@@ -590,7 +675,7 @@ func TestSegmentReadiness_SortTerm(t *testing.T) {
 		require.True(t, ext.IsExternal())
 		r2 := readinessMeta(ext, im).PrepareReadiness(ext)
 		require.False(t, r2.RequireSorted)
-		require.True(t, r2.SortReady(readyFlushedSegment(3)))
+		require.True(t, r2.PKLookupReady(readyFlushedSegment(3)))
 	})
 }
 
