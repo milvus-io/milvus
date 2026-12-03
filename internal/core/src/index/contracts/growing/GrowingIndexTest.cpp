@@ -299,6 +299,48 @@ TEST(GrowingIndexContractTest, RejectedPublicationKeepsCurrentGeneration) {
     EXPECT_NE(&after.Reader(), &current.Reader());
 }
 
+TEST(GrowingIndexContractTest, TextElementCountIsIndependentOfRowCoverage) {
+    TantivyGrowingTextIndex owner("contract-growing-struct-text",
+                                  "milvus_tokenizer",
+                                  "{}",
+                                  DataType::VARCHAR,
+                                  1000000,
+                                  Domain::Element);
+    const std::array<std::string_view, 3> values{"new", "new york", "ignored"};
+    const std::array<bool, 3> valid{true, true, false};
+    owner.Append(0, TextBatch{2, values.data(), valid.data(), values.size()});
+    owner.Flush();
+
+    auto pin = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(pin));
+    EXPECT_EQ(pin.CoveredRowEnd(), 2);
+    EXPECT_EQ(pin.Reader().Count(), 3);
+    EXPECT_EQ(pin.Reader().CoordDomain(), Domain::Element);
+    EXPECT_TRUE(pin.Reader().Caps().nested);
+    const auto& text = dynamic_cast<const ITextMatchReader&>(pin.Reader());
+    auto hits = text.PhraseMatchQuery("new york", 99);
+    ASSERT_EQ(hits.size(), 3);
+    EXPECT_FALSE(hits[0]);
+    EXPECT_TRUE(hits[1]);
+    EXPECT_FALSE(hits[2]);
+    const auto& nulls = dynamic_cast<const INullReader&>(pin.Reader());
+    auto is_null = nulls.IsNull();
+    ASSERT_EQ(is_null.size(), 3);
+    EXPECT_FALSE(is_null[0]);
+    EXPECT_FALSE(is_null[1]);
+    EXPECT_TRUE(is_null[2]);
+
+    // A complete row can contribute no documents.
+    owner.Append(2, TextBatch{1, nullptr, nullptr, 0});
+    owner.Flush();
+    auto next = owner.PinSnapshot();
+    EXPECT_EQ(next.CoveredRowEnd(), 3);
+    EXPECT_EQ(next.Reader().Count(), 3);
+    EXPECT_EQ(next.Reader().CoordDomain(), Domain::Element);
+    EXPECT_TRUE(next.Reader().Caps().nested);
+    EXPECT_EQ(pin.CoveredRowEnd(), 2);
+}
+
 TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
     TantivyGrowingTextIndex owner("contract-growing-text",
                                   "milvus_tokenizer",
@@ -368,6 +410,36 @@ TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
     EXPECT_TRUE(latest_hits[3]);
     owner.Flush();
     EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 4);
+}
+
+TEST(GrowingIndexContractTest,
+     TextDocumentCountAndCoveredRowsAdvanceIndependently) {
+    TantivyGrowingTextIndex owner(
+        "struct-text", "milvus_tokenizer", "{}", DataType::VARCHAR, 1000000);
+    owner.Append(0, {2, nullptr, nullptr, 0});
+    owner.Flush();
+    auto empty = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(empty));
+    EXPECT_EQ(empty.CoveredRowEnd(), 2);
+    EXPECT_EQ(empty.Reader().Count(), 0);
+    const std::array<std::string_view, 4> values{"red", "", "red blue", "blue"};
+    const std::array<bool, 4> valid{true, false, true, true};
+    const TextBatch batch{1, values.data(), valid.data(), values.size()};
+    owner.Append(2, batch);
+    owner.Append(2, batch);
+    owner.Append(3, {1, nullptr, nullptr, 0});
+    owner.Flush();
+    auto latest = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(latest));
+    EXPECT_EQ(latest.CoveredRowEnd(), 4);
+    EXPECT_EQ(latest.Reader().Count(), 4);
+    const auto& reader = dynamic_cast<const TextIndexReader&>(latest.Reader());
+    const auto hits = reader.PhraseMatchQuery("red blue", 0);
+    ASSERT_EQ(hits.size(), 4);
+    EXPECT_EQ(hits.count(), 1);
+    EXPECT_TRUE(hits[2]);
+    EXPECT_TRUE(reader.IsNull()[1]);
+    EXPECT_EQ(empty.Reader().Count(), 0);
 }
 
 TEST(GrowingIndexContractTest, EmptyStringAndNullRowsStayDistinct) {

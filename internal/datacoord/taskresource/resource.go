@@ -427,7 +427,7 @@ func StatsTargetFields(schema *schemapb.CollectionSchema, subJob indexpb.StatsSu
 	var fields []int64
 	switch subJob {
 	case indexpb.StatsSubJob_TextIndexJob:
-		for _, field := range schema.GetFields() {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
 			if typeutil.IsTextMatchEnabled(field) {
 				fields = append(fields, field.GetFieldID())
 			}
