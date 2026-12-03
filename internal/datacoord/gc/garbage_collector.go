@@ -3012,10 +3012,9 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 // Process flow:
 //  1. Get all PENDING snapshots from catalog that have exceeded timeout.
 //  2. For each pending snapshot:
-//     a. Compute manifest directory and metadata file path from snapshot ID.
-//     b. Delete manifest directory using RemoveWithPrefix.
-//     c. Delete metadata file.
-//     d. Delete catalog (etcd) record.
+//     a. Try the snapshot lock; skip an active save.
+//     b. Revalidate the catalog state under that lock.
+//     c. Delete manifests, metadata, and the catalog record while still locked.
 //
 // Failure handling:
 //   - For PENDING snapshots, if any S3 cleanup step fails (b/c), GC will NOT
@@ -3058,40 +3057,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 			)
 
 			gc.ackSignal(signal)
-			// Compute paths from collection_id + snapshot_id
-			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
-				gc.Option.Cli.RootPath(),
-				snap.GetCollectionId(),
-				snap.GetId(),
-			)
-
-			snapshotLog.Info(ctx, "cleaning up pending snapshot",
-				mlog.String("manifestDir", manifestDir),
-				mlog.String("metadataPath", metadataPath))
-
-			// Delete manifest directory using RemoveWithPrefix (no list needed)
-			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
+			cleaned, err := snapshotMeta.CleanupPendingSnapshot(ctx, snap)
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to clean up pending snapshot", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot metadata file", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
-				continue
+			if cleaned {
+				snapshotLog.Info(ctx, "successfully cleaned up pending snapshot")
+				cleanedCount++
 			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupPendingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop pending snapshot from catalog", mlog.Err(err))
-				continue
-			}
-
-			snapshotLog.Info(ctx, "successfully cleaned up pending snapshot")
-			cleanedCount++
 		}
 
 		log.Info(ctx, "pending snapshots cleanup completed",
