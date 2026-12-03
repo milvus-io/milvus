@@ -213,10 +213,10 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 	if !t.preserveFieldID {
-		if err := schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
+		if err := validateCollectionArrayTextMatch(schema); err != nil {
 			return err
 		}
-		schemautil.MarkStructSubFieldsTextMatch(schema.GetStructArrayFields())
+		schemautil.MarkCollectionArrayTextMatch(schema)
 	}
 	if err := checkStructArrayFieldSchema(schema.GetStructArrayFields()); err != nil {
 		return err
@@ -656,6 +656,15 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	}
 	if t.preserveFieldID {
 		mlog.Info(ctx, "preserve field IDs from schema during create collection", mlog.FieldCollectionName(t.Req.CollectionName))
+		// Snapshots may carry bare child names. Bind them to their actual
+		// parent before field-only helpers distinguish them from top-level arrays.
+		for _, parent := range t.body.CollectionSchema.GetStructArrayFields() {
+			for _, child := range parent.GetFields() {
+				if _, err := normalizeStructSubFieldName(parent.GetName(), child); err != nil {
+					return err
+				}
+			}
+		}
 		if err := validatePreservedFieldIDs(t.body.CollectionSchema); err != nil {
 			return err
 		}
@@ -892,10 +901,13 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 }
 
 func withoutInternalStructSubFieldParams(coll *model.Collection) *model.Collection {
-	if coll == nil || len(coll.StructArrayFields) == 0 {
+	if coll == nil || (len(coll.Fields) == 0 && len(coll.StructArrayFields) == 0) {
 		return coll
 	}
 	clone := coll.Clone()
+	for _, field := range clone.Fields {
+		field.TypeParams = schemautil.StripStructSubFieldComparisonParams(field.TypeParams)
+	}
 	for _, structField := range clone.StructArrayFields {
 		for _, field := range structField.Fields {
 			field.TypeParams = schemautil.StripStructSubFieldComparisonParams(field.TypeParams)
@@ -1009,6 +1021,15 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 		return merr.WrapErrParameterInvalidMsg("multi analyzer must set default analyzer for all unknown value")
 	}
 	return nil
+}
+
+func validateCollectionArrayTextMatch(schema *schemapb.CollectionSchema) error {
+	for _, field := range schema.GetFields() {
+		if err := schemautil.ValidateVarCharArrayTextMatch(field); err != nil {
+			return err
+		}
+	}
+	return schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields())
 }
 
 func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.AnalyzerInfo, error) {

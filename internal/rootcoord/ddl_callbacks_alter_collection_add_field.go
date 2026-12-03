@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -39,9 +40,16 @@ func (c *Core) broadcastAlterCollectionForAddField(ctx context.Context, req *mil
 	if fieldSchema.GetDataType() == schemapb.DataType_Text && fieldSchema.GetDefaultValue() != nil {
 		return merr.WrapErrParameterInvalidMsg("default value is not supported when adding TEXT field, field name = %s", fieldSchema.GetName())
 	}
+	if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
+		return err
+	}
+	if err := schemautil.ValidateVarCharArrayTextMatch(fieldSchema); err != nil {
+		return err
+	}
 	if err := checkFieldSchema([]*schemapb.FieldSchema{fieldSchema}); err != nil {
 		return merr.Wrap(err, "failed to check field schema")
 	}
+	schemautil.MarkStructSubFieldTextMatch(fieldSchema)
 	if fieldSchema.GetDataType() == schemapb.DataType_Timestamptz {
 		timezone, exist := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, coll.Properties)
 		if !exist {

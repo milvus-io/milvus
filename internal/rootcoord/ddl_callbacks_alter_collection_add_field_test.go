@@ -170,6 +170,66 @@ func TestDDLCallbacksAlterCollectionAddFieldAnalyzerFileResourceRefs(t *testing.
 	assertFieldExists(t, ctx, core, dbName, collectionName, fieldName, 101)
 }
 
+func TestDDLCallbacksAlterCollectionAddVarCharArrayTextMatch(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	dbName := "testDB" + funcutil.RandomString(10)
+	collectionName := "testCollection" + funcutil.RandomString(10)
+	createCollectionForTest(t, ctx, core, dbName, collectionName)
+
+	marshalField := func(name string, params ...*commonpb.KeyValuePair) []byte {
+		b, err := proto.Marshal(&schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true,
+			TypeParams: append([]*commonpb.KeyValuePair{
+				{Key: common.MaxCapacityKey, Value: "4"},
+				{Key: common.MaxLengthKey, Value: "32"},
+			}, params...),
+		})
+		require.NoError(t, err)
+		return b
+	}
+
+	// Reject client-supplied __array_text_match__.
+	resp, err := core.AddCollectionField(ctx, &milvuspb.AddCollectionFieldRequest{
+		DbName: dbName, CollectionName: collectionName,
+		Schema: marshalField("marked_tags",
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"}),
+	})
+	addErr := merr.CheckRPCCall(resp, err)
+	require.ErrorIs(t, addErr, merr.ErrParameterInvalid)
+	require.ErrorContains(t, addErr, common.ArrayTextMatchKey)
+
+	// Reject enable_match without enable_analyzer.
+	resp, err = core.AddCollectionField(ctx, &milvuspb.AddCollectionFieldRequest{
+		DbName: dbName, CollectionName: collectionName,
+		Schema: marshalField("bad_match_tags", &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"}),
+	})
+	addErr = merr.CheckRPCCall(resp, err)
+	require.ErrorIs(t, addErr, merr.ErrParameterInvalid)
+	require.ErrorContains(t, addErr, "requires enable_analyzer")
+
+	// Admit and auto-mark VarChar array with enable_analyzer=true.
+	resp, err = core.AddCollectionField(ctx, &milvuspb.AddCollectionFieldRequest{
+		DbName: dbName, CollectionName: collectionName,
+		Schema: marshalField("tags",
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"}),
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	var added *schemapb.FieldSchema
+	for _, f := range coll.ToCollectionSchemaPB().GetFields() {
+		if f.GetName() == "tags" {
+			added = f
+			break
+		}
+	}
+	require.NotNil(t, added)
+	require.True(t, typeutil.IsTextMatchEnabled(added))
+}
+
 func TestDDLCallbacksAlterCollectionAddTextField(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 

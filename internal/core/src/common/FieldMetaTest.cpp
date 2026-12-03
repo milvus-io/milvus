@@ -59,6 +59,14 @@ TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
         const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
         EXPECT_EQ(round_trip.enable_match(), enabled);
     }
+    field.set_name("tags");
+    EXPECT_FALSE(FieldMeta::ParseFrom(field).enable_analyzer());
+    EXPECT_FALSE(FieldMeta::ParseFrom(field).enable_match());
+    auto* top_marker = field.add_type_params();
+    top_marker->set_key("__array_text_match__");
+    top_marker->set_value("true");
+    EXPECT_TRUE(FieldMeta::ParseFrom(field).enable_analyzer());
+    EXPECT_TRUE(FieldMeta::ParseFrom(field).enable_match());
     field.set_data_type(proto::schema::DataType::VarChar);
     field.clear_element_type();
     field.set_name("body");

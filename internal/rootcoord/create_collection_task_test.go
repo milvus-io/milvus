@@ -3284,6 +3284,17 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 			}
 		})
 	}
+	t.Run("restore binds bare child to its parent", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, true)
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.Name = "tag"
+		child.TypeParams = append(child.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: "invalid legacy analyzer"})
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.Equal(t, "s[tag]", child.GetName())
+		require.False(t, typeutil.IsTextMatchEnabled(child))
+	})
 	t.Run("preserve_field_ids leaves unmarked legacy children unmarked regardless of analyzer validity", func(t *testing.T) {
 		task := buildTask(common.EnableMatchKey, true)
 		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
@@ -3404,6 +3415,69 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		require.True(t, typeutil.CreateFieldSchemaHelper(child).EnableAnalyzer())
+	})
+	t.Run("top-level VarChar array mirrors struct child marker admission", func(t *testing.T) {
+		newTopTask := func(preserve bool, params ...*commonpb.KeyValuePair) (createCollectionTask, *schemapb.FieldSchema) {
+			collectionName := funcutil.GenRandomStr()
+			tags := &schemapb.FieldSchema{
+				FieldID: 102, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: append([]*commonpb.KeyValuePair{
+					{Key: common.MaxCapacityKey, Value: "4"},
+					{Key: common.MaxLengthKey, Value: "16"},
+				}, params...),
+			}
+			schema := &schemapb.CollectionSchema{
+				Name: collectionName,
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+					tags,
+				},
+			}
+			return createCollectionTask{
+				Req:             &milvuspb.CreateCollectionRequest{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection}, CollectionName: collectionName},
+				body:            &message.CreateCollectionRequest{CollectionName: collectionName, CollectionSchema: schema},
+				preserveFieldID: preserve,
+			}, tags
+		}
+
+		// Public create auto-marks top-level VarChar array with enable_analyzer=true.
+		pubTask, pubTags := newTopTask(false,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, pubTask.prepareSchema(context.TODO()))
+		require.True(t, typeutil.IsTextMatchEnabled(pubTags))
+
+		// preserve_field_ids=true keeps unmarked legacy top-level array inactive.
+		legacyTask, legacyTags := newTopTask(true,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, legacyTask.prepareSchema(context.TODO()))
+		require.False(t, typeutil.IsTextMatchEnabled(legacyTags))
+		require.False(t, typeutil.CreateFieldSchemaHelper(legacyTags).EnableAnalyzer())
+
+		// Marked top-level array stays active under preserve_field_ids=true and rejects invalid analyzer/file resources.
+		markedTask, markedTags := newTopTask(true,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		require.NoError(t, markedTask.prepareSchema(context.TODO()))
+		require.True(t, typeutil.IsTextMatchEnabled(markedTags))
+
+		badResourceTask, _ := newTopTask(true,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"missing"}`},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrParameterInvalidMsg("file resource does not exist")).Build()
+		err := badResourceTask.prepareSchema(context.TODO())
+		mockValidate.UnPatch()
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "file resource does not exist")
+
+		noAnalyzerTask, _ := newTopTask(false, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		err = noAnalyzerTask.prepareSchema(context.TODO())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "requires enable_analyzer=true")
 	})
 }
 
@@ -3642,4 +3716,36 @@ func TestValidateIfCollectionExistsIgnoresInternalStructMarkers(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("top-level VarChar array marker ignored in idempotency check", func(t *testing.T) {
+		makeTop := func(extra ...*commonpb.KeyValuePair) *schemapb.CollectionSchema {
+			params := []*commonpb.KeyValuePair{
+				{Key: common.MaxCapacityKey, Value: "4"},
+				{Key: common.MaxLengthKey, Value: "16"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+			}
+			params = append(params, extra...)
+			return &schemapb.CollectionSchema{
+				Name:       "top_idempotent",
+				Properties: []*commonpb.KeyValuePair{{Key: common.ConsistencyLevel, Value: "Strong"}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, TypeParams: params},
+				},
+			}
+		}
+		header := &message.CreateCollectionMessageHeader{DbId: 1, CollectionId: 2}
+		existing := newCollectionModel(header, &message.CreateCollectionRequest{
+			CollectionSchema: makeTop(&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"}),
+		}, 0)
+		read := mockey.Mock((*MetaTable).GetCollectionByName).Return(existing, nil).Build()
+		defer read.UnPatch()
+		task := &createCollectionTask{
+			Core:   &Core{meta: &MetaTable{}},
+			Req:    &milvuspb.CreateCollectionRequest{CollectionName: "top_idempotent"},
+			header: header,
+			body:   &message.CreateCollectionRequest{CollectionSchema: makeTop()},
+		}
+		require.ErrorIs(t, task.validateIfCollectionExists(ctx), errIgnoredCreateCollection)
+	})
 }
