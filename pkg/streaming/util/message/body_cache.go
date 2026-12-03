@@ -26,8 +26,7 @@ const (
 var bodyCacheNextShard atomic.Uint32
 
 func newBodyCacheSlot() *bodyCacheSlot {
-	shard := bodyCacheNextShard.Add(1) % bodyCacheShardCount
-	return &bodyCacheSlot{shard: shard}
+	return &bodyCacheSlot{shard: bodyCacheNextShard.Add(1) % bodyCacheShardCount}
 }
 
 // The shard is fixed at construction; all other fields are protected by that

@@ -203,9 +203,7 @@ func (c *InsertRequestViewCursor) NextEncoder(template *msgpb.InsertRequest, row
 		if err != nil {
 			return nil, 0, err
 		}
-		fits := sizeLimit <= 0 || encodedSize < sizeLimit
-
-		if consumed > 0 && !fits {
+		if consumed > 0 && sizeLimit > 0 && encodedSize >= sizeLimit {
 			c.pendingRow = row
 			copy(c.pendingFieldDataIndices, c.rowFieldDataIndices)
 			copy(c.pendingFieldDeltas, c.sizeState.rowDeltas)
