@@ -30,6 +30,11 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef __linux__
+#include <linux/ioprio.h>
+#include <sys/syscall.h>
+#endif
+
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "folly/ScopeGuard.h"
@@ -189,6 +194,89 @@ TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
 
     EXPECT_EQ(ReadFile(filename), test_data);
 }
+
+#ifdef __linux__
+TEST_F(FileWriterTest, FinishAppliesAndRestoresThreadIoPriority) {
+    const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+    ASSERT_GE(original, 0);
+    const auto restore = folly::makeGuard([&] {
+        EXPECT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, original), 0);
+    });
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriter::SetBufferSize(kBufferSize);
+    const io::Priority priorities[] = {
+        io::Priority::HIGH,
+        io::Priority::MIDDLE,
+        io::Priority::LOW,
+    };
+    // Exercise restoration of both inherited and explicitly set priorities.
+    const int previous_priorities[] = {0,
+                                       IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4),
+                                       IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)};
+    for (const int previous : previous_priorities) {
+        ASSERT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous), 0);
+        for (const auto priority : priorities) {
+            for (const bool fail_sync : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << "previous=" << previous
+                             << " priority=" << static_cast<int>(priority)
+                             << " fail_sync=" << fail_sync);
+                const auto filename =
+                    (test_dir_ / "sync_priority.txt").string();
+                FileWriter writer(filename, priority);
+                writer.SetFdatasyncOnFinish();
+                const std::string data(kBufferSize + 17, 'p');
+                writer.Write(data.data(), data.size());
+                EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
+                          previous);
+                bool synced = false;
+                FileWriterTestAccessor::SetSyncFileDataHook(writer, [&] {
+                    synced = true;
+                    EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
+                              priority == io::Priority::LOW
+                                  ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)
+                                  : previous);
+                    if (fail_sync) {
+                        throw std::runtime_error("injected sync failure");
+                    }
+                });
+                if (fail_sync) {
+                    EXPECT_THROW(writer.Finish(), std::runtime_error);
+                } else {
+                    EXPECT_EQ(writer.Finish(), data.size());
+                }
+                EXPECT_TRUE(synced);
+                EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
+                          previous);
+                EXPECT_EQ(ReadFile(filename), data);
+            }
+        }
+    }
+}
+
+TEST_F(FileWriterTest, FinishRestoresThreadIoPriorityOnIoError) {
+    const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+    ASSERT_GE(original, 0);
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriter::SetBufferSize(kBufferSize);
+    for (const bool has_tail : {false, true}) {
+        SCOPED_TRACE(has_tail ? "flush error" : "fdatasync error");
+        const auto filename = (test_dir_ / "sync_priority_error.txt").string();
+        FileWriter writer(filename, io::Priority::LOW);
+        writer.SetFdatasyncOnFinish();
+        const std::string data(2 * kBufferSize + (has_tail ? 17 : 0), 'p');
+        writer.Write(data.data(), data.size());
+        FileWriterTestAccessor::InvalidateFd(writer);
+        try {
+            writer.Finish();
+            FAIL() << "Expected file I/O failure";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
+        }
+        EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), original);
+    }
+}
+#endif
 
 TEST_F(FileWriterTest, FinishSkipsFdatasyncWritebackWithDirectIO) {
     FileWriter::SetMode(FileWriter::WriteMode::DIRECT);

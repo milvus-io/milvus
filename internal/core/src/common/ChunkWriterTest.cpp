@@ -36,6 +36,8 @@
 #include "common/Chunk.h"
 #include "common/ChunkTarget.h"
 #include "common/ChunkWriter.h"
+#include "folly/ScopeGuard.h"
+#include "storage/AsyncFileIO.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
 #include "gtest/gtest.h"
@@ -648,3 +650,136 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<VectorArrayWriterTestParam>& info) {
         return info.param.test_name;
     });
+
+TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
+    using namespace milvus;
+    using namespace milvus::storage;
+    const auto old_mode = FileWriter::GetMode();
+    const auto old_backend = AsyncFileIO::GetBackend();
+    char directory[] = "/tmp/milvus-writer-plan-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    const auto cleanup = folly::makeGuard([&] {
+        FileWriter::SetMode(old_mode);
+        AsyncFileIO::SetBackend(old_backend);
+        std::filesystem::remove_all(directory);
+    });
+    io::WriteRateLimiter::GetInstance().Configure(
+        100000, 81920, 327680, -1, -1, -1);
+
+    arrow::BinaryBuilder binary_builder;
+    ASSERT_TRUE(binary_builder.Append("prefix").ok());
+    ASSERT_TRUE(binary_builder.AppendNull().ok());
+    ASSERT_TRUE(
+        binary_builder
+            .Append(std::string(2 * ChunkWritePlan::kBlockBytes + 13, 'x'))
+            .ok());
+    ASSERT_TRUE(binary_builder.Append("tail").ok());
+    std::shared_ptr<arrow::Array> binary;
+    ASSERT_TRUE(binary_builder.Finish(&binary).ok());
+    auto check = [&](std::shared_ptr<ChunkWriterBase> writer,
+                     arrow::ArrayVector arrays) {
+        const auto [size, rows] = writer->calculate_size(arrays);
+        const auto cap = (size + 4095) & ~size_t{4095};
+        auto memory = std::make_shared<MemChunkTarget>(cap, false);
+        writer->write_to_target(arrays, memory);
+        ASSERT_EQ(memory->tell(), size);
+        const std::string expected(memory->release(), size);
+        for (auto backend :
+             {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+            AsyncFileIO::SetBackend(backend);
+            for (auto mode : {FileWriter::WriteMode::BUFFERED,
+                              FileWriter::WriteMode::DIRECT}) {
+                FileWriter::SetMode(mode);
+                auto target = std::make_shared<MmapChunkTarget>(
+                    std::string(directory) + "/data",
+                    false,
+                    cap,
+                    io::Priority::LOW);
+                target->keep_alive(writer);
+                for (const auto& array : arrays) target->keep_alive(array);
+                writer->write_to_target(arrays, target);
+                EXPECT_EQ(target->tell(), size);
+                EXPECT_EQ(std::string(target->release(), size), expected);
+            }
+        }
+    };
+    check(std::make_shared<StringChunkWriter>(true),
+          {binary->Slice(1, 2), binary->Slice(3, 1)});
+    check(std::make_shared<JSONChunkWriter>(true), {binary->Slice(1, 3)});
+    check(std::make_shared<GeometryChunkWriter>(true), {binary->Slice(1, 3)});
+    check(std::make_shared<SparseFloatVectorChunkWriter>(true),
+          {binary->Slice(1, 3)});
+
+    arrow::BooleanBuilder bool_builder;
+    ASSERT_TRUE(
+        bool_builder
+            .AppendValues(std::vector<bool>{true, false, true, false, true})
+            .ok());
+    std::shared_ptr<arrow::Array> booleans;
+    ASSERT_TRUE(bool_builder.Finish(&booleans).ok());
+    check(std::make_shared<ChunkWriter<arrow::BooleanArray, bool>>(1, true),
+          {std::make_shared<arrow::BooleanArray>(0, nullptr),
+           booleans->Slice(1, 3),
+           booleans->Slice(4, 1)});
+    arrow::Int32Builder number_builder;
+    ASSERT_TRUE(number_builder.AppendValues({1, 2, 3, 4}).ok());
+    std::shared_ptr<arrow::Array> numbers;
+    ASSERT_TRUE(number_builder.Finish(&numbers).ok());
+    check(std::make_shared<ChunkWriter<arrow::Int32Array, int32_t>>(1, true),
+          {numbers->Slice(1, 3)});
+
+    arrow::BinaryBuilder array_builder;
+    proto::schema::ScalarField row;
+    row.mutable_string_data()->add_data("one");
+    row.mutable_string_data()->add_data("two");
+    ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
+    row.mutable_string_data()->add_data("three");
+    ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
+    std::shared_ptr<arrow::Array> arrays;
+    ASSERT_TRUE(array_builder.Finish(&arrays).ok());
+    check(std::make_shared<ArrayChunkWriter>(DataType::VARCHAR, false),
+          {arrays});
+
+    auto child = std::make_shared<arrow::Int32Builder>();
+    arrow::ListBuilder lists(arrow::default_memory_pool(), child);
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(child->AppendValues({10, 20, 30}).ok());
+    ASSERT_TRUE(lists.AppendNull().ok());
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(child->Append(40).ok());
+    std::shared_ptr<arrow::Array> list_array;
+    ASSERT_TRUE(lists.Finish(&list_array).ok());
+    proto::schema::TypeSchema type;
+    type.set_nullable(true);
+    type.mutable_array_element()->set_leaf_type(proto::schema::DataType::Int32);
+    check(std::make_shared<ColumnarArrayChunkWriter>(type), {list_array});
+
+    const std::vector<FieldId> ids{FieldId(100), FieldId(101), FieldId(102)};
+    const std::vector<FieldMeta> metas{
+        FieldMeta(FieldName("n"), ids[0], DataType::INT32, true, std::nullopt),
+        FieldMeta(FieldName("b"), ids[1], DataType::BOOL, true, std::nullopt),
+        FieldMeta(FieldName("s"),
+                  ids[2],
+                  DataType::VARCHAR,
+                  4 * 1024 * 1024,
+                  true,
+                  std::nullopt)};
+    const std::vector<arrow::ArrayVector> columns{
+        {numbers->Slice(1, 3)}, {booleans->Slice(1, 3)}, {binary->Slice(1, 3)}};
+    const auto memory_chunks = create_group_chunk(ids, metas, columns, false);
+    const auto file_chunks =
+        create_group_chunk(ids,
+                           metas,
+                           columns,
+                           false,
+                           std::string(directory) + "/group",
+                           proto::common::LOW,
+                           MmapChunkWritebackMode::FdatasyncOnFinish);
+    for (const auto id : ids) {
+        const auto& expected = memory_chunks.at(id);
+        const auto& actual = file_chunks.at(id);
+        ASSERT_EQ(actual->Size(), expected->Size());
+        EXPECT_EQ(std::string(actual->RawData(), actual->Size()),
+                  std::string(expected->RawData(), expected->Size()));
+    }
+}
