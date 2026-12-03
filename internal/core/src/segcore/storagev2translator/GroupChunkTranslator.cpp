@@ -617,13 +617,15 @@ GroupChunkTranslator::load_group_chunk(
 
 int64_t
 GroupChunkTranslator::loading_overhead_bytes(int64_t cell_size) const {
-    if (!has_array_field_) {
-        return cell_size;
-    }
-    if (cell_size > std::numeric_limits<int64_t>::max() / 2) {
+    const int64_t multiplier = has_array_field_ ? 2 : 1;
+    const int64_t write_buffers =
+        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0;
+    // Reserve both staging blocks even when the selected backend uses only one.
+    if (cell_size >
+        (std::numeric_limits<int64_t>::max() - write_buffers) / multiplier) {
         return std::numeric_limits<int64_t>::max();
     }
-    return cell_size * 2;
+    return cell_size * multiplier + write_buffers;
 }
 
 }  // namespace milvus::segcore::storagev2translator

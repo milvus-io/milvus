@@ -11,6 +11,7 @@
 
 #pragma once
 #include <memory>
+#include <optional>
 #include <sys/mman.h>
 
 #ifndef MAP_POPULATE
@@ -23,6 +24,7 @@
 #include <utility>
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "common/ChunkWritePlan.h"
 
 namespace milvus {
 class ChunkTarget {
@@ -38,6 +40,23 @@ class ChunkTarget {
      */
     virtual void
     write(const void* data, size_t size) = 0;
+
+    // Stable sources may be borrowed by a planning target. Their owners must
+    // be retained with keep_alive until release has completed all writes.
+    virtual void
+    write_view(const void* data, size_t size) {
+        write(data, size);
+    }
+
+    virtual void
+    keep_alive(std::shared_ptr<const void>) {
+    }
+
+    virtual void
+    write_zeros(size_t size);
+
+    virtual void
+    write_booleans(const uint8_t* bits, size_t offset, size_t count);
 
     /**
      * @brief finish writing and return the data pointer to the caller
@@ -71,8 +90,8 @@ class MmapChunkTarget : public ChunkTarget {
                              MmapChunkWritebackMode writeback_mode =
                                  MmapChunkWritebackMode::Disabled)
         : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
-        file_writer_ =
-            std::make_unique<storage::FileWriter>(file_path_, io_prio);
+        file_writer_ = std::make_unique<storage::PositionedFileWriter>(
+            file_path_, cap_, io_prio);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
             file_writer_->SetFdatasyncOnFinish();
         }
@@ -82,6 +101,15 @@ class MmapChunkTarget : public ChunkTarget {
 
     void
     write(const void* data, size_t size) override;
+
+    void
+    write_view(const void* data, size_t size) override;
+    void
+    keep_alive(std::shared_ptr<const void> owner) override;
+    void
+    write_zeros(size_t size) override;
+    void
+    write_booleans(const uint8_t* bits, size_t offset, size_t count) override;
 
     char*
     release() override;
@@ -95,12 +123,15 @@ class MmapChunkTarget : public ChunkTarget {
 
  private:
     void
+    CheckWrite(size_t size) const;
+
+    void
     flush();
 
-    std::unique_ptr<storage::FileWriter> file_writer_{nullptr};
+    std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
+    std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};
     size_t cap_{0};
-    size_t size_{0};
     bool populate_{false};
     char* mapped_data_{nullptr};
     bool owns_file_{true};

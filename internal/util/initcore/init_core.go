@@ -558,6 +558,8 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 	middlePriorityRatio := params.CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()
 	lowPriorityRatio := params.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()
 	cMode := C.CString(mode)
+	cBackend := C.CString(params.CommonCfg.DiskWriteBackend.GetValue())
+	defer C.free(unsafe.Pointer(cBackend))
 	cBufferSize := C.uint64_t(bufferSize)
 	cNumThreads := C.int(numThreads)
 	defer C.free(unsafe.Pointer(cMode))
@@ -574,6 +576,7 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 		buffer_size_kb:      cBufferSize,
 		nr_threads:          cNumThreads,
 		rate_limiter_config: diskWriteRateLimiterConfig,
+		backend:             cBackend,
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
 	return HandleCStatus(&status, "InitDiskFileWriterConfig failed")

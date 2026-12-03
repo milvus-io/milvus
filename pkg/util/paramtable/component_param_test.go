@@ -2615,3 +2615,16 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestDiskWriteBackendConfig(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	assert.Equal(t, "pool", params.CommonCfg.DiskWriteBackend.GetValue())
+	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteBackend.Key, "io_uring"))
+	assert.Equal(t, "io_uring", params.CommonCfg.DiskWriteBackend.GetValue())
+	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteMode.Key, "direct"))
+	t.Cleanup(func() { params.Reset(params.CommonCfg.DiskWriteMode.Key) })
+	assert.Equal(t, "io_uring", params.CommonCfg.DiskWriteBackend.GetValue())
+}
