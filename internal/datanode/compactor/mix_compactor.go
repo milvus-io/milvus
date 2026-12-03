@@ -290,6 +290,51 @@ func (t *mixCompactionTask) mergeSplit(
 	return res, nil
 }
 
+// rebuildPKLookupIndex carries the pk_indexed strategy from the plan inputs
+// onto the compaction outputs and rebuilds the PK lookup index artifact for
+// pk_indexed outputs (design §Compaction). The strategy is collection-level, so
+// every input carries the same signal; the first pk_indexed input selects the
+// index type. A pk_indexed input whose type is UNKNOWN (zero) carries no usable
+// lookup index — a bug or legacy metadata — and must not fabricate an
+// implementation for the output: it stays on the legacy (data_sorted / lazy)
+// path. data_sorted plans (the default) return immediately — no builder, no
+// flag, no artifact. A nil builder leaves the output flagged pk_indexed with
+// pk_index_ready unset; the artifact build integration is a follow-up (design
+// Open question 1).
+func (t *mixCompactionTask) rebuildPKLookupIndex(
+	ctx context.Context,
+	res []*datapb.CompactionSegment,
+) error {
+	indexType := datapb.PKIndexType_PK_INDEX_TYPE_UNKNOWN
+	indexed := false
+	for _, seg := range t.plan.GetSegmentBinlogs() {
+		if seg.GetPkIndexed() && seg.GetPkIndexType() != datapb.PKIndexType_PK_INDEX_TYPE_UNKNOWN {
+			indexed = true
+			indexType = seg.GetPkIndexType()
+			break
+		}
+	}
+	if !indexed {
+		return nil
+	}
+	for _, seg := range res {
+		seg.PkIndexed = true
+		seg.PkIndexType = indexType
+		builder := compaction.NewPKIndexBuilder(indexType)
+		if builder == nil {
+			continue
+		}
+		artifact, err := builder.Build(ctx, seg)
+		if err != nil {
+			return err
+		}
+		if artifact != nil {
+			seg.PkIndexReady = true
+		}
+	}
+	return nil
+}
+
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
@@ -534,6 +579,16 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err
 		}
+	}
+
+	// Carry the pk_indexed strategy from the plan inputs onto the outputs and
+	// rebuild the PK lookup index artifact for pk_indexed outputs. data_sorted
+	// outputs (merge sort path, and the default plan) need no artifact — the
+	// PK column is the access path. The build integration lands with the
+	// in-repo indexbuild scalar channel (design Open question 1); until then a
+	// pk_indexed output stays flagged pk_indexed with pk_index_ready unset.
+	if err := t.rebuildPKLookupIndex(ctx, res); err != nil {
+		return nil, err
 	}
 
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
