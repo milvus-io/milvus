@@ -1162,8 +1162,16 @@ MakeSealedReaderBinding(
                                field.get());
                     return [snapshot, column = std::move(column)](
                                int64_t row, const auto& ctx) {
-                        return !column->IsNullable() ||
-                               column->IsValid(ctx.op_context.get(), row);
+                        if (!column->IsNullable())
+                            return true;
+                        TakeOptions options;
+                        options.offsets = OffsetView::From(&row, 1);
+                        options.target_type = TargetType::None;
+                        auto result =
+                            column->Take(ctx.op_context.get(), options);
+                        AssertInfo(result && result->Size() == 1,
+                                   "vector column must support validity Take");
+                        return result->IsValid(0);
                     };
                 });
         }
