@@ -3872,7 +3872,8 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"missing"}`},
 			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
 		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrParameterInvalidMsg("file resource does not exist")).Build()
-		err := badResourceTask.prepareSchema(context.TODO())
+		require.NoError(t, badResourceTask.prepareSchema(context.TODO()))
+		err := badResourceTask.admitCollectionAnalyzers(context.TODO(), badResourceTask.body.CollectionSchema)
 		mockValidate.UnPatch()
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		require.ErrorContains(t, err, "file resource does not exist")
