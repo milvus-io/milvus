@@ -89,6 +89,8 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         cached_index_chunk_id_ = 0;
 
         // Use ExprResCache for the full-segment bitset.
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
@@ -104,7 +106,11 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 auto res = mutable_index->Exists();
                 TargetBitmap valid(res.size(), true);
                 return {std::move(res), std::move(valid)};
-            });
+            },
+            /*enable_cache_write=*/true,
+            !expr_->column_.element_level_ && !cached_is_nested_index_
+                ? &flight_options
+                : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
     auto res = MoveOrSliceBitmap(
@@ -208,6 +214,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
         segment_->type() == SegmentType::Sealed) {
         cached_index_chunk_id_ = 0;
 
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
             IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
@@ -257,7 +265,9 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
-            });
+            },
+            /*enable_cache_write=*/true,
+            !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
 

@@ -148,7 +148,6 @@ RawExprCacheAdapter::TryServeCacheHit(EvalCtx& context, VectorPtr& result) {
         try {
             result = input_->GatherCachedResultByOffsets(
                 *state_.result, *state_.valid_result, *offsets);
-            MarkFeature(input_->feature_recorder(), FeatureBit::ExprCacheHit);
             return true;
         } catch (...) {
             abandon_hit();
@@ -184,7 +183,6 @@ RawExprCacheAdapter::TryServeCacheHit(EvalCtx& context, VectorPtr& result) {
         return false;
     }
 
-    MarkFeature(input_->feature_recorder(), FeatureBit::ExprCacheHit);
     state_.sequential_pos += actual_rows;
     input_->MoveCursor();
     result = std::move(sliced_result);

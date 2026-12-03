@@ -2704,6 +2704,14 @@ class SegmentExpr : public Expr {
             auto* index_ptr = const_cast<Index*>(scalar_index);
             cached_is_nested_index_ = index_ptr->IsNestedIndex();
 
+            // Only a complete row-domain result may join a flight. A nested
+            // reader is eligible when func performs the element-to-row fold
+            // itself; equal element and row counts do not establish this.
+            const bool flight_eligible =
+                !cached_is_nested_index_ || func_returns_row_level;
+            const ExprCacheFlightOptions flight_options{
+                op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
+
             auto cached = ExprCacheHelper::GetOrCompute(
                 IsResultCacheAllowed() ? segment_ : nullptr,
                 snapshot_,
@@ -2719,7 +2727,9 @@ class SegmentExpr : public Expr {
                         valid_res = index_ptr->IsNotNull();
                     }
                     return {std::move(res), std::move(valid_res)};
-                });
+                },
+                /*enable_cache_write=*/true,
+                    flight_eligible ? &flight_options : nullptr);
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -2778,9 +2788,8 @@ class SegmentExpr : public Expr {
             // through to the slicing branch, which bounds by active_count_
             // and asserts coverage.
             current_index_chunk_pos_ += cached_index_chunk_res_->size();
-            return std::make_shared<ColumnVector>(
-                std::move(*cached_index_chunk_res_),
-                std::move(*cached_index_chunk_valid_res_));
+            return ExprCacheHelper::MoveToColumn(
+                cached_index_chunk_res_, cached_index_chunk_valid_res_);
         } else {
             // Normal index or row-level result: batch by rows directly.
             //
@@ -3296,8 +3305,7 @@ class SegmentExpr : public Expr {
         }
         if (execute_all_at_once_) {
             MoveCursor();
-            return std::make_shared<ColumnVector>(
-                std::move(*cached_result_), std::move(*cached_valid_result_));
+            return ExprCacheHelper::MoveToColumn(cached_result_, cached_valid_result_);
         }
         TargetBitmap result;
         TargetBitmap valid_result;
