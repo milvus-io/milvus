@@ -200,3 +200,49 @@ func TestHedgeSkipsUnavailableAlternative(t *testing.T) {
 		}
 	}
 }
+
+func TestWeightedRetryClearsExclusionsWhenRemainingUnavailable(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name           string
+		nonserviceable bool
+	}{
+		{name: "two_replicas"},
+		{name: "serviceable_pool_unavailable", nonserviceable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHedgeHarness(t, 1, 2)
+			infos := []NodeInfo{{NodeID: 1, Serviceable: true}, {NodeID: 2, Serviceable: true}}
+			if tc.nonserviceable {
+				infos = append(infos, NodeInfo{NodeID: 3, Serviceable: false})
+			}
+			mgr := NewMockShardClientManager(t)
+			mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(infos, nil)
+			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil)
+			h.policy.clientMgr = mgr
+			h.balancer.RegisterNodeInfo(infos)
+			h.balancer.isNodeAvailable(2)
+			health, _ := h.balancer.metricsMap.Get(int64(2))
+			health.unavailable.Store(true)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				var calls []int64
+				err := h.policy.ExecuteWithRetry(ctx, ChannelWorkload{
+					Channel: hedgeTestChannel, StatsClass: hedgeTestClass, Nq: 1, Hedgeable: true,
+					Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+						calls = append(calls, node)
+						if len(calls) == 1 {
+							return merr.ErrChannelNotAvailable
+						}
+						return nil
+					},
+				})
+				require.NoError(t, err)
+				require.Equal(t, []int64{1, 1}, calls)
+				require.Equal(t, 200*time.Millisecond, time.Since(start))
+			})
+		})
+	}
+}
