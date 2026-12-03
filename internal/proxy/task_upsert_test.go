@@ -3489,6 +3489,13 @@ func TestUpsertTask_ArrayMaxCapacity(t *testing.T) {
 						NumRows:        1,
 					},
 				},
+				DeleteMsg: &msgstream.DeleteMsg{
+					DeleteRequest: &msgpb.DeleteRequest{
+						Base:           commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Delete)),
+						CollectionName: collectionName,
+						PartitionName:  Params.CommonCfg.DefaultPartitionName.GetValue(),
+					},
+				},
 			},
 			idAllocator: idAllocator,
 			node:        &Proxy{},
@@ -3498,15 +3505,19 @@ func TestUpsertTask_ArrayMaxCapacity(t *testing.T) {
 
 	t.Run("full_upsert_within_capacity", func(t *testing.T) {
 		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a"}), makeVectorField()}, false)
-		err := task.insertPreExecute(ctx)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
 		assert.NoError(t, err)
 	})
 
 	t.Run("full_upsert_exceeds_capacity", func(t *testing.T) {
 		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a", "b"}), makeVectorField()}, false)
-		err := task.insertPreExecute(ctx)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.ErrorContains(t, err, "exceeds max capacity")
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
 	})
 
 	t.Run("partial_upsert_within_capacity", func(t *testing.T) {
@@ -3518,9 +3529,8 @@ func TestUpsertTask_ArrayMaxCapacity(t *testing.T) {
 		defer mockRetrieve.UnPatch()
 
 		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"b"})}, true)
-		err := task.queryPreExecute(ctx)
+		err := task.prepareUpsert(ctx)
 		assert.NoError(t, err)
-		task.upsertMsg.InsertMsg.FieldsData = task.insertFieldData
 		err = task.insertPreExecute(ctx)
 		assert.NoError(t, err)
 	})
@@ -3534,11 +3544,10 @@ func TestUpsertTask_ArrayMaxCapacity(t *testing.T) {
 		defer mockRetrieve.UnPatch()
 
 		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a", "b"})}, true)
-		err := task.queryPreExecute(ctx)
+		err := task.prepareUpsert(ctx)
 		assert.NoError(t, err)
-		task.upsertMsg.InsertMsg.FieldsData = task.insertFieldData
 		err = task.insertPreExecute(ctx)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.ErrorContains(t, err, "exceeds max capacity")
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
 	})
 }

@@ -1492,7 +1492,7 @@ func (it *upsertTask) insertPreExecute(ctx context.Context) error {
 
 	if err := newValidateUtil(withNANCheck(), withOverflowCheck(), withMaxLenCheck(), withMaxCapCheck()).
 		Validate(it.upsertMsg.InsertMsg.GetFieldsData(), it.schema.schemaHelper, it.upsertMsg.InsertMsg.NRows()); err != nil {
-		return err
+		return merr.WrapErrAsInputError(err)
 	}
 
 	log.Debug("Proxy Upsert insertPreExecute done")
