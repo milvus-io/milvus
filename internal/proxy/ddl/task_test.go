@@ -6299,6 +6299,8 @@ func TestProxyStructTextMatchParamAdmission(t *testing.T) {
 	field := &schemapb.FieldSchema{
 		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
 			{Key: common.EnableAnalyzerKey, Value: "true"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
 		},
@@ -6684,6 +6686,14 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 	})
 
 	t.Run("top-level Array<VarChar> mirrors struct child admission in create", func(t *testing.T) {
+		findField := func(schema *schemapb.CollectionSchema, name string) *schemapb.FieldSchema {
+			for _, field := range schema.GetFields() {
+				if field.GetName() == name {
+					return field
+				}
+			}
+			return nil
+		}
 		topSchema := func(params ...*commonpb.KeyValuePair) *schemapb.CollectionSchema {
 			s := baseSchema()
 			s.Fields = append(s.Fields, &schemapb.FieldSchema{
@@ -6704,7 +6714,7 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		require.NoError(t, markedTask.PreExecute(ctx))
 		forwarded := &schemapb.CollectionSchema{}
 		require.NoError(t, proto.Unmarshal(markedTask.Schema, forwarded))
-		require.True(t, typeutil.IsTextMatchEnabled(forwarded.GetFields()[len(forwarded.GetFields())-1]))
+		require.True(t, typeutil.IsTextMatchEnabled(findField(forwarded, "tags")))
 
 		pub := topSchema(
 			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
@@ -6731,7 +6741,7 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		require.NoError(t, unmarkedTask.PreExecute(ctx))
 		forwardedUnmarked := &schemapb.CollectionSchema{}
 		require.NoError(t, proto.Unmarshal(unmarkedTask.Schema, forwardedUnmarked))
-		require.False(t, typeutil.IsTextMatchEnabled(forwardedUnmarked.GetFields()[len(forwardedUnmarked.GetFields())-1]))
+		require.False(t, typeutil.IsTextMatchEnabled(findField(forwardedUnmarked, "tags")))
 
 		// Marked top-level array without enable_analyzer=true is rejected.
 		err := newTask(t, topSchema(&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"}), preserve).PreExecute(ctx)
