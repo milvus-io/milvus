@@ -2537,7 +2537,7 @@ SegmentGrowingImpl::chunk_string_view_impl(
                "string views require a string field");
     const auto* values = insert_record_.get_data<std::string>(field_id);
     const auto chunk_rows = values->get_size_per_chunk();
-    const auto active_count = insert_record_.ack_responder_.GetAck();
+    const auto active_count = insert_record_.row_count();
     AssertInfo(chunk_id >= 0 && chunk_id <= active_count / chunk_rows,
                "invalid growing string chunk");
     const auto start = offset_len ? offset_len->first : 0;
