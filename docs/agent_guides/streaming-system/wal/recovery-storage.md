@@ -102,6 +102,8 @@ The former `flusher/flusherimpl` path and periodic VChannel checkpoint reporting
 have been removed. Historical DataCoord checkpoints remain readable for legacy
 recovery. Dropped-segment GC reads `WALCheckpoint.time_tick` directly from
 StreamingNode catalog once per PChannel per sweep, reusing the value for all
-its segments. Missing checkpoints and read failures prevent reclamation for
-that PChannel. Native RecoveryStorage checkpoint persistence, replay and
-truncation remain independent.
+its segments. GC uses only a published V2 checkpoint. While V1 migration can
+still rewind, GC retains the segment metadata needed to restart it. Missing
+checkpoints and read failures also prevent reclamation for that PChannel.
+Native RecoveryStorage checkpoint persistence, replay and truncation remain
+independent.
