@@ -545,3 +545,52 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	round()
 	require.ErrorContains(t, check(100), "force deny writing in database properties")
 }
+
+func TestQuotaLocalModeSwitchClearsStalePartitionLimit(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.QuotaAndLimitsEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "false")
+	setQuotaTestParam(t, &Params.QuotaConfig.VersionedRatesEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DMLLimitEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DMLMaxInsertRatePerPartition, "0")
+
+	mix := mocks.NewMixCoord(t)
+	mix.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.DataCoordTopology{}, nil)
+	mix.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.QueryCoordTopology{}, nil)
+	mix.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).Return(nil, nil)
+	manager := proxyutil.NewProxyClientManager(nil)
+	client := &quotaSyncTestClient{receiver: proxy.NewSimpleLimiter(0, 0)}
+	manager.GetProxyClients().Insert(1, client)
+	allocator := newMockTsoAllocator()
+	allocate := func(uint32) (uint64, error) { return 100, nil }
+	allocator.GenerateTSOF = allocate
+	q := NewQuotaCenter(manager, &localQuotaTestSource{MixCoord: mix}, allocator, quotaMetaForTest(1))
+	t.Cleanup(q.cancel)
+	checkInsert := func() error {
+		return client.receiver.Check(10, map[int64][]int64{100: {1000}}, internalpb.RateType_DMLInsert, 1)
+	}
+
+	require.NoError(t, q.collectMetrics())
+	require.NoError(t, q.calculateRates())
+	require.NoError(t, q.sendRatesToProxy())
+	require.ErrorIs(t, checkInsert(), merr.ErrServiceQuotaExceeded)
+
+	require.NoError(t, Params.Save(Params.QuotaConfig.DMLMaxInsertRatePerPartition.Key, "-1"))
+	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 0, merr.ErrServiceNotReady }
+	require.NoError(t, q.collectMetrics())
+	require.ErrorIs(t, q.calculateRates(), merr.ErrServiceNotReady)
+	q.retryPublishedRates()
+	require.ErrorIs(t, checkInsert(), merr.ErrServiceQuotaExceeded)
+
+	require.NoError(t, Params.Save(Params.QuotaConfig.LocalQuotaCalculationEnabled.Key, "true"))
+	allocator.GenerateTSOF = allocate
+	require.NoError(t, q.collectMetrics())
+	require.NoError(t, q.calculateRates())
+	require.NoError(t, q.sendRatesToProxy())
+	require.NoError(t, checkInsert(), "the first local publication must release the partition limit")
+
+	client.receiver = proxy.NewSimpleLimiter(0, 0)
+	require.ErrorIs(t, checkInsert(), merr.ErrServiceNotReady)
+	require.NoError(t, q.reconcilePublishedRates())
+	require.NoError(t, checkInsert(), "a restarted Proxy must accept the same insert")
+}
