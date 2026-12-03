@@ -1005,7 +1005,7 @@ func PrepareResultFieldData(sample []*schemapb.FieldData, topK int64) []*schemap
 // vectors. The other columns stay nil and are created lazily as before, so
 // the output is the same as appending into nil columns:
 //   - a nullable vector column whose rows are all null keeps its payload unset;
-//   - a sparse vector column takes its Dim from the source of its first row;
+//   - a sparse vector column derives its dimension from the selected rows;
 //   - struct arrays and payload kinds PrepareResultFieldData does not know.
 //
 // The columns follow the first source that has any. With rows <= 0, or when
@@ -1728,10 +1728,10 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 								Contents: make([][]byte, 0),
 							},
 						}
-						dstVector.Dim = srcVector.SparseFloatVector.Dim
 					}
 					vec := dstVector.Data.(*schemapb.VectorField_SparseFloatVector).SparseFloatVector
 					appendSize += appendSparseFloatArraySingleRow(vec, srcVector.SparseFloatVector, fieldIdx)
+					dstVector.Dim = vec.Dim
 				}
 			case *schemapb.VectorField_Int8Vector:
 				if !isNullRow {

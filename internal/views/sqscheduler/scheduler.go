@@ -311,15 +311,17 @@ func (s *SQScheduler) dispatchLoop() {
 		if r.search != nil {
 			nq := r.search.req.GetReq().GetNq()
 			minNQ := nq
+			topK := r.search.req.Req.Topk
 			limit := paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt()
 			probes := s.queue.visitMatches(head, limit, func(candidate *stageTask) bool {
 				next := candidate.request
 				s.checkExpired(next, now)
-				if next.err == nil && canBatch(members, next, nq, minNQ) {
+				if next.err == nil && canBatch(members, next, nq, minNQ, topK) {
 					members = append(members, candidate)
 					n := next.search.req.Req.Nq
 					nq += n
 					minNQ = min(minNQ, n)
+					topK = max(topK, next.search.req.Req.Topk)
 				}
 				return nq < int64(limit)
 			})
@@ -353,24 +355,29 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 	}
 	s.mu.Unlock()
 	head := task.members[0]
+	var memberErrors []error
 	err := context.Cause(task.ctx)
 	if err == nil {
 		if len(task.members) == 1 {
 			err = head.request.visit(task.ctx, head.index)
 		} else {
-			err = scanMergedSegment(task.ctx, task.members)
+			memberErrors, err = scanMergedSegment(task.ctx, task.members)
 		}
 	}
 	end := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, e := range task.members {
+	for i, e := range task.members {
+		memberErr := err
+		if memberErrors != nil {
+			memberErr = memberErrors[i]
+		}
 		r := e.request
 		e.running = nil
 		r.active--
 		r.observation.ExecutionDuration += end.Sub(start)
-		if err != nil && r.err == nil {
-			s.failStage(r, err, "sibling_failed")
+		if memberErr != nil && r.err == nil {
+			s.failStage(r, memberErr, "sibling_failed")
 		} else if r.pending == 0 && r.active == 0 {
 			if r.err == nil {
 				r.err = context.Cause(r.ctx)

@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -52,33 +53,123 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 		prepared, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
 		require.NoError(t, err)
 		defer prepared.Release()
-		members[i] = SegmentSearchMember{Input: prepared, Part: &ViewSearchPart{}}
+		members[i] = SegmentSearchMember{Context: ctx, Input: prepared, Part: &ViewSearchPart{}}
 		defer members[i].Part.Release()
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.ErrorIs(t, ScanMergedViewSegment(canceled, ts.Segments[0], members, false), context.Canceled)
+	memberErrs, err := ScanMergedViewSegment(canceled, ts.Segments[0], members, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, memberErrs)
 	for _, m := range members {
 		require.Nil(t, m.Part.result)
 	}
 
-	// Force the first export to fail after the split. Both member stages
-	// must already own their result, including the member never exported.
-	var slices []*segcore.SearchResult
-	for _, m := range members {
-		raw, err := ts.Segments[0].Search(ctx, m.Input.request)
+	// Simulate a member that canceled while the shared native scan was running.
+	members[0].Context = canceled
+	memberErrs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members, false)
+	require.NoError(t, err)
+	require.Len(t, memberErrs, 2)
+	require.ErrorIs(t, memberErrs[0], context.Canceled)
+	require.NoError(t, memberErrs[1])
+	require.NotNil(t, members[0].Part.result)
+	require.Nil(t, members[0].Part.frame)
+	require.NotNil(t, members[1].Part.frame)
+}
+
+func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 1, TopK: 1})
+	defer ts.Cleanup()
+	ctx := t.Context()
+	coll := ts.Collection.GetCCollection()
+	req, err := mock_segcore.GenQueryRequest(coll, ts.SegmentIDs, 1, 1, ts.Collection.ID())
+	require.NoError(t, err)
+	var plan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, &plan))
+	pk, err := typeutil.GetPrimaryFieldSchema(ts.Collection.Schema())
+	require.NoError(t, err)
+	plan.PlanOptions = &planpb.PlanOption{CollectFeatureBits: true}
+	plan.GetVectorAnns().Predicates = &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: pk.FieldID, DataType: pk.DataType, IsPrimaryKey: true},
+		Values:     []*planpb.GenericValue{{Val: &planpb.GenericValue_Int64Val{Int64Val: 1}}},
+	}}}
+	req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
+	require.NoError(t, err)
+	empty, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: coll, SegmentID: 999, SegmentType: segcore.SegmentTypeGrowing})
+	require.NoError(t, err)
+	defer empty.Release()
+	members := make([]SegmentSearchMember, 2)
+	for i := range members {
+		input, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
 		require.NoError(t, err)
-		slices = append(slices, raw)
+		defer input.Release()
+		members[i] = SegmentSearchMember{Context: ctx, Input: input, Part: &ViewSearchPart{}}
+		defer members[i].Part.Release()
 	}
-	split := mockey.Mock((*segcore.SearchResult).SplitByNQ).Return(slices, nil).Build()
-	defer split.UnPatch()
-	export := mockey.Mock((*ViewSearchPart).prepareAndExport).Return(context.Canceled).Build()
-	defer export.UnPatch()
-	require.ErrorIs(t, ScanMergedViewSegment(ctx, ts.Segments[0], members, false), context.Canceled)
-	for i, m := range members {
-		require.Same(t, slices[i], m.Part.result)
+	// Only the representative executes the predicate on the populated segment.
+	first := members[0].Input.request
+	raw, err := ts.Segments[0].Search(ctx, first)
+	require.NoError(t, err)
+	defer raw.Release()
+	require.NotZero(t, raw.ScanFeatureBits())
+	require.Equal(t, raw.ScanFeatureBits(), first.FeatureBits())
+
+	shared := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{}, empty)
+	errs, err := ScanMergedViewSegment(ctx, shared, members, false)
+	require.NoError(t, err)
+	require.Empty(t, errs)
+	for _, m := range members {
+		require.Zero(t, m.Part.result.ScanFeatureBits())
+		hits, err := ReduceViewSearch(ctx, []*ViewSearchPart{m.Part})
+		require.NoError(t, err)
+		defer hits.Release()
+		results, err := hits.Results(ctx)
+		require.NoError(t, err)
+		require.Zero(t, results[0].FeatureBits)
 	}
+	require.Zero(t, members[1].Input.request.FeatureBits())
+
+	// A feature actually used by a shared scan reaches both slices.
+	for i := range members {
+		members[i].Part = &ViewSearchPart{}
+		defer members[i].Part.Release()
+	}
+	errs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members, true)
+	require.NoError(t, err)
+	require.Empty(t, errs)
+	for _, m := range members {
+		require.NotZero(t, m.Part.result.ScanFeatureBits())
+		require.Equal(t, members[0].Part.result.ScanFeatureBits(), m.Part.result.ScanFeatureBits())
+	}
+}
+
+func TestViewSearchAssembleSparseDimension(t *testing.T) {
+	field := func(coord uint32) *schemapb.FieldData {
+		dim := int64(coord) + 1
+		row := typeutil.CreateSparseFloatRow([]uint32{coord}, []float32{1})
+		return &schemapb.FieldData{FieldId: 101, Type: schemapb.DataType_SparseFloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: dim, Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Dim: dim, Contents: [][]byte{row}}},
+		}}}
+	}
+	out := &schemapb.SearchResultData{Ids: &schemapb.IDs{}}
+	typeutil.AppendID(out.Ids, int64(10))
+	typeutil.AppendID(out.Ids, int64(20))
+	hits := &ViewSearchHits{
+		outputs:  []*schemapb.SearchResultData{out},
+		segments: []int{0, 1},
+		rows:     [][]viewHit{{{row: 1}}, {{row: 0}}},
+		fields:   [][]*schemapb.FieldData{{field(12)}, {field(7)}},
+	}
+	require.NoError(t, hits.AssembleFields(t.Context()))
+	wire, err := proto.Marshal(out)
+	require.NoError(t, err)
+	var decoded schemapb.SearchResultData
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	vec := decoded.FieldsData[0].GetVectors()
+	require.EqualValues(t, 13, vec.Dim)
+	require.Equal(t, vec.Dim, vec.GetSparseFloatVector().Dim)
+	require.Equal(t, [][]byte{field(7).GetVectors().GetSparseFloatVector().Contents[0], field(12).GetVectors().GetSparseFloatVector().Contents[0]}, vec.GetSparseFloatVector().Contents)
 }
 
 func TestViewSearchAssembleNullableVectors(t *testing.T) {
@@ -181,6 +272,64 @@ func TestViewSearchStringIDsAfterReduceRelease(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, data, 1)
 			require.Equal(t, want, data[0].GetIds().GetStrId().GetData())
+		})
+	}
+}
+
+func TestViewSearchMergedFilterAndGroupBy(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 40, executiontest.Options{NQ: 1, TopK: 3})
+	defer ts.Cleanup()
+	for _, filter := range []bool{true, false} {
+		t.Run("filterOnly="+strconv.FormatBool(filter), func(t *testing.T) {
+			ctx := t.Context()
+			var members []SegmentSearchMember
+			for _, nq := range []int64{1, 2} {
+				req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, nq, 3, ts.Collection.ID())
+				require.NoError(t, err)
+				req.FilterOnly = filter
+				if !filter {
+					var plan planpb.PlanNode
+					require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, &plan))
+					plan.GetVectorAnns().QueryInfo.GroupByFieldId = 100
+					plan.GetVectorAnns().QueryInfo.GroupSize = 2
+					req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
+					require.NoError(t, err)
+				}
+				in, err := PrepareViewSearch(ctx, ts.Collection, req, 1)
+				require.NoError(t, err)
+				defer in.Release()
+				part := &ViewSearchPart{}
+				defer part.Release()
+				members = append(members, SegmentSearchMember{Context: ctx, Input: in, Part: part})
+			}
+			es, err := ScanMergedViewSegment(ctx, ts.Segments[0], members, false)
+			require.NoError(t, err)
+			require.Empty(t, es)
+			for _, m := range members {
+				var control ViewSearchPart
+				defer control.Release()
+				require.NoError(t, control.Scan(ctx, m.Input, ts.Segments, false))
+				if filter {
+					want := ViewFilterResult([]*ViewSearchPart{&control})
+					got := ViewFilterResult([]*ViewSearchPart{m.Part})
+					require.Equal(t, want.FilterValidCounts, got.FilterValidCounts)
+					require.Positive(t, got.FilterValidCounts[0])
+					continue
+				}
+				data := func(p *ViewSearchPart) *schemapb.SearchResultData {
+					h, err := ReduceViewSearch(ctx, []*ViewSearchPart{p})
+					require.NoError(t, err)
+					defer h.Release()
+					out, err := h.Results(ctx)
+					require.NoError(t, err)
+					decoded, err := segments.DecodeSearchResults(ctx, out)
+					require.NoError(t, err)
+					return decoded[0]
+				}
+				want, got := data(&control), data(m.Part)
+				require.NotEmpty(t, got.GetScores())
+				require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+			}
 		})
 	}
 }

@@ -39,63 +39,70 @@ func (p *PreparedViewSearch) Release() { p.request.Delete() }
 // SegmentSearchMember identifies the logical input and destination for one
 // member of a physical segment scan, in vector concatenation order.
 type SegmentSearchMember struct {
-	Input *PreparedViewSearch
-	Part  *ViewSearchPart
+	Context context.Context
+	Input   *PreparedViewSearch
+	Part    *ViewSearchPart
 }
 
 // ScanMergedViewSegment uses a private native request. Other segments of any
 // member may be scanning with a different set of vectors at the same time.
-func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember, deferExport bool) error {
+// A shared scan/split failure affects every member. After a successful split,
+// errors are indexed by member and allocated only if an export fails.
+func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember, deferExport bool) ([]error, error) {
 	first := members[0].Input.search
 	merged := NewSearch(ctx, first.collection, first.req, first.serverID)
 	for _, m := range members[1:] {
 		merged.AddMember(m.Input.search)
 	}
 	if err := merged.combinePlaceHolderGroups(); err != nil {
-		return err
+		return nil, err
 	}
 	var raw *segments.SearchResult
-	var bits uint64
+	var sharedColdRead uint64
 	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
 		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
 		if err != nil {
 			return err
 		}
 		raw = results[0]
-		bits = req.FeatureBits() | segments.ColdReadFeatureBit(raw.GetMetadata().StorageCost.ScannedRemoteBytes)
+		sharedColdRead = segments.ColdReadFeatureBit(raw.GetMetadata().StorageCost.ScannedRemoteBytes)
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer raw.Release()
 	slices, err := raw.SplitByNQ(merged.originNqs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Transfer every native result before the first fallible export. Stage
 	// ownership protects even a canceled member until this worker finishes.
 	for i, m := range members {
-		*m.Part = ViewSearchPart{PreparedViewSearch: m.Input, result: slices[i], segment: segment, scanFeatures: bits}
+		*m.Part = ViewSearchPart{PreparedViewSearch: m.Input, result: slices[i], segment: segment, sharedColdRead: sharedColdRead}
 	}
-	if !deferExport {
-		for _, m := range members {
-			if err := m.Part.prepareAndExport(ctx); err != nil {
-				return err
+	var memberErrors []error
+	if !deferExport && !members[0].Input.request.FilterOnly() {
+		for i, m := range members {
+			if err := m.Part.prepareAndExport(m.Context); err != nil {
+				if memberErrors == nil {
+					memberErrors = make([]error, len(members))
+				}
+				memberErrors[i] = err
 			}
 		}
 	}
-	return nil
+	return memberErrors, nil
 }
 
 // ViewSearchPart owns just the result and frame for one segment.
 type ViewSearchPart struct {
 	*PreparedViewSearch
-	result       *segments.SearchResult
-	frame        *chain.DataFrame
-	scanFeatures uint64
-	count        int64
-	segment      segments.Segment
+	result         *segments.SearchResult
+	frame          *chain.DataFrame
+	sharedColdRead uint64 // Preserve a physical cold read even if byte apportionment rounded this slice to zero.
+	count          int64
+	segment        segments.Segment
 }
 
 func (p *ViewSearchPart) releaseFrame() {
@@ -227,7 +234,7 @@ func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
 	for i, p := range parts {
 		out.SealedSegmentIDsSearched[i] = p.segment.ID()
 		out.FilterValidCounts[i] = p.result.ValidCount()
-		out.FeatureBits |= p.request.FeatureBits()
+		out.FeatureBits |= p.result.ScanFeatureBits() | p.sharedColdRead
 		remote += p.result.GetMetadata().StorageCost.ScannedRemoteBytes
 		out.CostAggregation.TotalRelatedDataSize += segments.GetSegmentRelatedDataSize(p.segment)
 	}
@@ -253,7 +260,7 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 	hits.count = count
 	nqOffset := 0
 	for i, nq := range t.originNqs {
-		// Compatible requests share topK, and each NQ is independent.
+		// Each logical request reduces its own slice with its requested TopK.
 		reduced, err := t.executeGoReduce(frames, t.originTopks[i], groupBy, nqOffset, int(nq))
 		if err != nil {
 			return nil, err
@@ -458,7 +465,7 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 	var bits uint64
 	for i, part := range h.parts {
 		results[i] = part.result
-		bits |= part.request.FeatureBits() | part.scanFeatures
+		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
 	}
 	t.attributeStorageCost(results, bits)
 	outputs := make([]*internalpb.SearchResults, len(t.originNqs))
