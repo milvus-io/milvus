@@ -111,7 +111,8 @@ func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation u
 		result.PartitionBytes[segment.GetPartitionID()] += size
 		if isL0 {
 			result.HasL0 = true
-			result.L0Rows += segment.getDeltaCount()
+			result.L0Rows += segment.GetL0DeltaCount()
+			result.L0DeleteRows += segment.getDeltaCount()
 		}
 		index := -1
 		for i := range result.Display {

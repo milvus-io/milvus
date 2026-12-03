@@ -64,7 +64,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "write_data_count",
-			Help:      "Number of insert rows or delete entries written by flush and compaction",
+			Help:      "Number of insert rows or delete/update PK operations written by flush and compaction",
 		}, []string{
 			nodeIDLabelName,
 			dataSourceLabelName,

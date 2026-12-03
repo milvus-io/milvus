@@ -28,7 +28,8 @@ type CollectionQuotaSnapshot struct {
 	HasL0             bool
 	Bytes             int64
 	Rows              int64
-	L0Rows            int64
+	L0Rows            int64 // DELETE and UPDATE keys for write protection.
+	L0DeleteRows      int64 // DELETE keys for the L0 delete gauge.
 	L0DeltalogFiles   int64
 	PartitionBytes    map[int64]int64
 	Display           []QuotaStateStats

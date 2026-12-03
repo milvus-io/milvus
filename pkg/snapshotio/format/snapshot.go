@@ -103,6 +103,9 @@ func ManifestSchema() (avro.Schema, error) {
 				]}}}
 			]}]},
 			{"name": "stats", "type": ["null", "bytes"], "default": null},`, 1)
+		schema = strings.Replace(schema, `{"name": "entries_num", "type": "long"},`,
+			`{"name": "entries_num", "type": "long"},
+			{"name": "update_keys", "type": "long", "default": 0},`, 1)
 		manifestSchema, manifestSchemaErr = avro.Parse(schema)
 	})
 	return manifestSchema, manifestSchemaErr
@@ -296,6 +299,7 @@ type AvroFieldBinlog struct {
 // AvroBinlog represents datapb.Binlog in Avro-compatible format.
 type AvroBinlog struct {
 	EntriesNum    int64  `avro:"entries_num"`
+	UpdateKeys    int64  `avro:"update_keys"`
 	TimestampFrom int64  `avro:"timestamp_from"`
 	TimestampTo   int64  `avro:"timestamp_to"`
 	LogPath       string `avro:"log_path"`
@@ -661,6 +665,7 @@ func FieldBinlogToAvro(fb *datapb.FieldBinlog) AvroFieldBinlog {
 	for i, binlog := range fb.GetBinlogs() {
 		avroFieldBinlog.Binlogs[i] = AvroBinlog{
 			EntriesNum:    binlog.GetEntriesNum(),
+			UpdateKeys:    binlog.GetUpdateKeys(),
 			TimestampFrom: int64(binlog.GetTimestampFrom()),
 			TimestampTo:   int64(binlog.GetTimestampTo()),
 			LogPath:       binlog.GetLogPath(),
@@ -683,6 +688,7 @@ func AvroToFieldBinlog(avroFB AvroFieldBinlog) *datapb.FieldBinlog {
 	for i, avroBinlog := range avroFB.Binlogs {
 		fieldBinlog.Binlogs[i] = &datapb.Binlog{
 			EntriesNum:    avroBinlog.EntriesNum,
+			UpdateKeys:    avroBinlog.UpdateKeys,
 			TimestampFrom: uint64(avroBinlog.TimestampFrom),
 			TimestampTo:   uint64(avroBinlog.TimestampTo),
 			LogPath:       avroBinlog.LogPath,

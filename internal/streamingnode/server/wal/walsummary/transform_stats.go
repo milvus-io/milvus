@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -37,7 +38,10 @@ type TransformStats struct {
 func transformEntrySize(entry *streamingpb.TransformLogEntry) (uint64, uint64) {
 	var rows uint64
 	for _, block := range entry.GetDelete().GetBlocks() {
-		rows += uint64(len(block.GetPrimaryKeys().GetIntId().GetData()) + len(block.GetPrimaryKeys().GetStrId().GetData()))
+		rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
+	}
+	for _, block := range entry.GetUpdate().GetBlocks() {
+		rows += uint64(messageutil.PrimaryKeyCount(block.GetUpdate().GetPrimaryKeys()))
 	}
 	return rows, uint64(proto.Size(entry))
 }
@@ -49,8 +53,7 @@ func addTransformSize(indexes map[string]*streamingpb.VChannelSummaryTransformIn
 		indexes[vc] = index
 	}
 	index.EndTimeTick = entry.GetTimeTick()
-	_, size := transformEntrySize(entry)
-	index.TotalSize += size
+	index.TotalSize += uint64(proto.Size(entry))
 }
 
 func (stats *TransformStats) add(index *streamingpb.VChannelSummaryTransformIndex, after, through uint64) {
@@ -108,7 +111,7 @@ func (m *Manager) ReportMaterialized(vc string, through uint64) {
 }
 
 // requestMaterializationBacklog runs in Summary's existing background worker.
-// A partial section's oldest remaining Delete is resolved by a bounded read,
+// A partial section's oldest remaining mutation is resolved by a bounded read,
 // never by an object read from ObserveMessage or a per-materializer timer.
 func (m *Manager) requestMaterializationBacklog(ctx context.Context, now time.Time, maxAge time.Duration) {
 	if m.cfg.RequestMaterialization == nil {

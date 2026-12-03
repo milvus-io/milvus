@@ -44,7 +44,7 @@ const DroppedVChannelTimeTick = math.MaxUint64
 // contiguous dense span of the pchannel log kept in two forms:
 //
 //   - in memory: the records of the span not yet sealed into a chunk.
-//     ObserveMessage builds records for committed Inserts and Deletes
+//     ObserveMessage builds records for committed Inserts, Deletes and Updates
 //     immediately and copies them into the pending buffer; the
 //     WAL message itself is never retained.
 //   - in object storage: sealed chunks, an append-only time-ordered log of
@@ -167,7 +167,7 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		idempotency, insert, resultErr = insertSummaryOf(ctx, msg)
 	}
 	var entry *streamingpb.TransformLogEntry
-	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
+	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg).IsMutation() {
 		entry, entryErr = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
 	}
 
@@ -232,8 +232,8 @@ func (m *Manager) needsStagingLocked(msg message.ImmutableMessage) bool {
 }
 
 // stageRecordLocked appends one record to the pending span. Caller
-// holds m.mu. The entry is built here — the message payload is not retained,
-// so it must be copied before the message is released.
+// holds m.mu. ObserveMessage has already copied the entry; the source WAL
+// message is not retained.
 func (m *Manager) stageRecordLocked(
 	msg message.ImmutableMessage,
 	idempotency *streamingpb.VChannelSummaryIdempotencyRecord,
@@ -475,9 +475,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 		cs := &ChunkSections{}
 		for _, record := range staged {
 			if record.entry != nil {
-				cs.Transform = append(cs.Transform, &streamingpb.VChannelSummaryTransformRecord{
-					TimeTick: record.timeTick, Delete: record.entry.GetDelete(),
-				})
+				cs.Transform = append(cs.Transform, record.entry)
 			}
 			if record.insert != nil {
 				cs.Inserts = append(cs.Inserts, record.insert)
