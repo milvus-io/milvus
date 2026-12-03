@@ -27,7 +27,7 @@ type TransferChannelsRequest struct {
 }
 
 // TransferChannels runs in the same queue as automatic balancing. Success means
-// each selected destination has advertised its new writer term in its session.
+// each selected destination has reported RW at its new writer term.
 func (b *balancerImpl) TransferChannels(ctx context.Context, req TransferChannelsRequest) error {
 	if !b.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return status.NewOnShutdownError("balancer is closing")

@@ -39,18 +39,40 @@ func (c *Controller) Channels() []string {
 	return slices.Sorted(maps.Keys(c.desired))
 }
 
-// WriterNodes returns the destinations already reserved by durable writer grants.
-func (c *Controller) WriterNodes() map[string]int64 {
-	writers := make(map[string]int64, len(c.desired))
+func writerNodeID(t *streamingpb.WALReplicaTopology) int64 {
+	for _, m := range t.Members {
+		if m.WalReplicaId == t.WriterReplicaId {
+			return m.NodeId
+		}
+	}
+	return 0
+}
+
+// Writers pairs durable placement targets with writers confirmed by their live
+// Sync streams. A revision change on another PChannel preserves this grant.
+func (c *Controller) Writers(live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) (targets map[string]int64, confirmed map[string]types.PChannelInfoAssigned) {
+	targets = make(map[string]int64, len(c.desired))
 	for name, t := range c.desired {
-		for _, m := range t.Members {
-			if m.WalReplicaId == t.WriterReplicaId {
-				writers[name] = m.NodeId
-				break
+		targets[name] = writerNodeID(t)
+	}
+	confirmed = make(map[string]types.PChannelInfoAssigned)
+	for id, node := range live {
+		report := reports[id]
+		for _, r := range report.GetReplicas() {
+			if targets[r.Pchannel] != id || r.State != streamingpb.LocalWALReplica_RW {
+				continue
+			}
+			t := c.desired[r.Pchannel]
+			if report.ObservedRevision < t.Revision || r.WalReplicaId != t.WriterReplicaId || r.GetWriterTerm() != t.WriterTerm {
+				continue
+			}
+			confirmed[t.Pchannel] = types.PChannelInfoAssigned{
+				Channel: types.PChannelInfo{Name: t.Pchannel, WALReplicaID: r.WalReplicaId, Term: t.WriterTerm, AccessMode: types.AccessModeRW},
+				Node:    node.StreamingNodeInfo,
 			}
 		}
 	}
-	return writers
+	return targets, confirmed
 }
 
 // RetryTimer wakes the balance loop while the last broadcast is still converging.
@@ -59,7 +81,7 @@ func (c *Controller) RetryTimer() <-chan time.Time {
 }
 
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
-func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse, advertised map[string]types.PChannelInfoAssigned) error {
+func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) error {
 	if c.desired == nil {
 		desired, err := c.catalog.List(ctx)
 		if err != nil {
@@ -86,9 +108,12 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 			(!observed.complete || observed.retiring[name]) {
 			continue
 		}
-		writerResult := observed.members[current.WriterReplicaId].GetState()
+		result := observed.members[current.WriterReplicaId]
+		writerResult := result.GetState()
 		writerEnded := writerResult == streamingpb.LocalWALReplica_CLOSED || writerResult == streamingpb.LocalWALReplica_RO
-		if writerNode != 0 && !writerEnded && deferWriterChange(current, writerNode, live, advertised[name]) {
+		writerReady := writerResult == streamingpb.LocalWALReplica_RW && result.GetWriterTerm() == current.WriterTerm
+		currentNode := writerNodeID(current)
+		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !writerReady {
 			continue
 		}
 		retrying := writerNode != 0 && (writerEnded || observed.closed[name])
@@ -122,19 +147,6 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 		}
 	}
 	return nil
-}
-
-func deferWriterChange(current *streamingpb.WALReplicaTopology, nextNode int64, live map[int64]*types.StreamingNodeInfoWithResourceGroup, advertised types.PChannelInfoAssigned) bool {
-	for _, member := range current.Members {
-		if member.WalReplicaId != current.WriterReplicaId {
-			continue
-		}
-		if member.NodeId == nextNode || live[member.NodeId] == nil {
-			return false
-		}
-		return advertised.Node.ServerID != member.NodeId || advertised.Channel.WALReplicaID != member.WalReplicaId || advertised.Channel.Term != current.WriterTerm
-	}
-	return false
 }
 
 func (c *Controller) revision() int64 {

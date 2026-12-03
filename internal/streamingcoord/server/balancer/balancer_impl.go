@@ -489,16 +489,13 @@ func (b *balancerImpl) balance(ctx context.Context) (bool, error) {
 }
 
 func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[types.ChannelID]types.PChannelInfoAssigned) (bool, error) {
-	// Use a single linearizable session snapshot for loss detection, confirmation
-	// and the first-advertisement rule. A cached routing watch can lag a new
-	// registration after a Coord restart.
+	// Registrations determine liveness and placement eligibility. Sync reports confirm writer grants.
 	sessions, _, err := resource.Resource().Session().GetSessions(ctx, typeutil.StreamingNodeRole)
 	if err != nil {
 		return false, err
 	}
 	live := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
 	eligible := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
-	ads := make(discoverer.WALWriters)
 	for _, s := range sessions {
 		rg := s.GetResourceGroupName()
 		if rg == "" {
@@ -506,20 +503,13 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		}
 		node := &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: s.ServerID, Address: s.Address}, ResourceGroup: rg}
 		live[s.ServerID] = node
-		ads.Observe(&s.SessionRaw)
 		if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
 			eligible[s.ServerID] = node
 		}
 	}
-	writers := make(map[string]types.PChannelInfoAssigned, len(ads))
-	for name, w := range ads {
-		if w.Session == nil {
-			return false, status.NewInner("multiple writers at term %d for %s", w.Ad.GetWriterTerm(), name)
-		}
-		writers[name] = w.Assignment()
-	}
-	b.channelMetaManager.ObserveWriters(writers)
 	reports := b.peers.Reports()
+	desired, confirmed := b.controller.Writers(live, reports)
+	b.channelMetaManager.ObserveWriters(confirmed)
 	nodeStatus, err := b.fetchStreamingNodeStatus(ctx, paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue())
 	if err != nil {
 		return false, err
@@ -529,7 +519,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 			delete(nodeStatus, id)
 		}
 	}
-	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, b.controller.WriterNodes(), types.AccessModeRW)
+	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, desired, types.AccessModeRW)
 	next, err := b.policy.Balance(layout)
 	if err == nil {
 		targets := make(map[string]int64, len(next.ChannelAssignment))
@@ -542,7 +532,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 			}
 			targets[id.Name] = route.Node.ServerID
 		}
-		if err = b.controller.Plan(ctx, targets, eligible, live, reports, writers); err != nil {
+		if err = b.controller.Plan(ctx, targets, eligible, live, reports); err != nil {
 			return false, err
 		}
 	}
@@ -593,7 +583,7 @@ func (b *balancerImpl) fetchStreamingNodeStatus(ctx context.Context, rgName stri
 	return nodeStatus, nil
 }
 
-// generateCurrentLayout combines leased writer locations with node capacity and WAL metrics.
+// generateCurrentLayout combines confirmed writer locations with node capacity and WAL metrics.
 func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]*types.StreamingNodeStatus, desiredWriters map[string]int64, accessMode types.AccessMode) CurrentLayout {
 	channelsToNodes := make(map[types.ChannelID]int64, len(view.Channels))
 	channels := make(map[channel.ChannelID]types.PChannelInfo, len(view.Channels))
@@ -604,7 +594,7 @@ func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]
 		expectedAccessMode[id] = accessMode
 		channels[id] = meta.ChannelInfo()
 		// Count a handoff against its destination while the old writer is still
-		// advertised or neither node has a route. Other channels may still move.
+		// serving or the successor has yet to report RW. Other channels may still move.
 		if target := desiredWriters[id.Name]; target != 0 && (!meta.IsAssigned() || target != meta.CurrentServerID()) {
 			if node := allNodesStatus[target]; node != nil && node.IsHealthy() {
 				channelsToNodes[id] = target

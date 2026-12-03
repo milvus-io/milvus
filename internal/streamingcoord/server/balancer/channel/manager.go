@@ -120,7 +120,7 @@ func (cm *ChannelManager) getClusterChannels(opts ...GetClusterChannelsOpt) mess
 }
 
 // recoverChannelNames restores the physical channels. A writer enters the
-// assignment view only after its current session advertises it.
+// assignment view after its replica confirms the grant on the current Sync stream.
 func recoverChannelNames(config *replicateutil.ConfigHelper, names []string) (map[ChannelID]*PChannelMeta, *channelMetrics) {
 	metrics := newPChannelMetrics()
 	channels := make(map[ChannelID]*PChannelMeta, len(names))
@@ -381,7 +381,7 @@ func (cm *ChannelManager) sortAvailableChannelsByVChannelCount() []withVChannelC
 	return vchannelCounts
 }
 
-// ObserveWriters replaces the routing view with the current leased writer announcements.
+// ObserveWriters replaces the routing view with the writers confirmed by replica inventories.
 func (cm *ChannelManager) ObserveWriters(writers map[string]types.PChannelInfoAssigned) {
 	cm.cond.L.Lock()
 	defer cm.cond.L.Unlock()

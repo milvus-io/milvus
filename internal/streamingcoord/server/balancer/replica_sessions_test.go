@@ -39,11 +39,14 @@ func (s *balanceIDs) Allocate(context.Context) (uint64, error) { return s.next.A
 
 type balanceNodes struct {
 	manager.ManagerClient
-	mu          sync.Mutex
-	unreachable atomic.Int64
-	groups      map[int64]string
-	ads         map[int64][]*streamingpb.WALAdvertisement
-	notify      chan struct{}
+	mu           sync.Mutex
+	unreachable  atomic.Int64
+	groups       map[int64]string
+	firstWriter  *streamingpb.WALAdvertisement
+	allowReports chan struct{}
+	firstSync    chan struct{}
+	once         sync.Once
+	notify       chan struct{}
 }
 
 func (n *balanceNodes) WatchNodeChanged(context.Context) (<-chan struct{}, error) {
@@ -82,7 +85,10 @@ func (n *balanceNodes) sessions() map[string]*sessionutil.Session {
 	defer n.mu.Unlock()
 	out := map[string]*sessionutil.Session{}
 	for id, group := range n.groups {
-		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}, WALReplicas: n.ads[id]}}
+		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}}}
+		if id == 1 && n.firstWriter != nil {
+			out[fmt.Sprint(id)].WALReplicas = []*streamingpb.WALAdvertisement{n.firstWriter}
+		}
 	}
 	return out
 }
@@ -97,26 +103,31 @@ type balanceStream struct {
 
 func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
 	response := &streamingpb.SyncWALReplicasResponse{}
-	var ads []*streamingpb.WALAdvertisement
 	for _, t := range req.Topologies {
 		response.ObservedRevision = max(response.ObservedRevision, t.Revision)
 		for _, m := range t.Members {
 			if m.NodeId != s.id {
 				continue
 			}
-			a := &streamingpb.WALAdvertisement{Pchannel: t.Pchannel, WalReplicaId: m.WalReplicaId}
 			local := &streamingpb.LocalWALReplica{Pchannel: t.Pchannel, WalReplicaId: m.WalReplicaId, State: streamingpb.LocalWALReplica_RO}
 			if m.WalReplicaId == t.WriterReplicaId {
 				local.State, local.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(t.WriterTerm)
-				a.WriterTerm = proto.Int64(t.WriterTerm)
 			}
-			ads = append(ads, a)
 			response.Replicas = append(response.Replicas, local)
 		}
 	}
-	s.nodes.mu.Lock()
-	s.nodes.ads[s.id] = ads
-	s.nodes.mu.Unlock()
+	s.nodes.once.Do(func() {
+		first := req.Topologies[0]
+		s.nodes.mu.Lock()
+		s.nodes.firstWriter = &streamingpb.WALAdvertisement{Pchannel: first.Pchannel, WalReplicaId: first.WriterReplicaId, WriterTerm: proto.Int64(first.WriterTerm)}
+		s.nodes.mu.Unlock()
+		close(s.nodes.firstSync)
+	})
+	select {
+	case <-s.nodes.allowReports:
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
 	select {
 	case <-s.ctx.Done():
 		return s.ctx.Err()
@@ -139,7 +150,7 @@ type registeredSession struct{ *balanceTestSession }
 func (s *registeredSession) GetRegisteredRevision() int64 { return 1 }
 
 func TestBalanceReplicatedWALSessions(t *testing.T) {
-	mockey.PatchConvey("balance consumes session routes and persists only desired topology", t, func() {
+	mockey.PatchConvey("balance uses Sync inventories even when advertisements disagree", t, func() {
 		setupBalancerConfigSource(t)
 		cfg := &paramtable.Get().StreamingCfg
 		old := cfg.PrimaryResourceGroup.SwapTempValue("primary")
@@ -154,7 +165,7 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		catalog := catalogkv.NewCataLog(meta)
 		require.NoError(t, catalog.SaveVersion(t.Context(), &streamingpb.StreamingVersion{Version: channel.StreamingVersion300}))
 		topologies := catalogkv.NewReplicaTopologyCatalog(meta)
-		nodes := &balanceNodes{groups: map[int64]string{1: "primary", 2: "reader"}, ads: map[int64][]*streamingpb.WALAdvertisement{}, notify: make(chan struct{})}
+		nodes := &balanceNodes{groups: map[int64]string{1: "primary", 2: "reader"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})}
 		mockey.Mock(idalloc.NewIDAllocator).Return(&balanceIDs{}).Build()
 		mockey.Mock((*manager.WALReplicaClient).Sync).To(func(_ *manager.WALReplicaClient, ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
 			return &balanceStream{ctx: ctx, id: id, nodes: nodes, report: make(chan *streamingpb.SyncWALReplicasResponse, 1)}, nil
@@ -190,6 +201,17 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 			}, 12*time.Second, 20*time.Millisecond)
 			return result
 		}
+		select {
+		case <-nodes.firstSync:
+		case <-time.After(12 * time.Second):
+			t.Fatal("first topology was not sent")
+		}
+		// The first writer is already advertised. Pass a balance round while its report is held.
+		require.NoError(t, b.Trigger(t.Context()))
+		require.NoError(t, b.Trigger(t.Context()))
+		_, ok := b.GetLatestWALLocated(t.Context(), "p")
+		require.False(t, ok, "an advertisement cannot confirm the writer")
+		close(nodes.allowReports)
 		first := wait("p", 1)
 		require.Len(t, first.Members, 2)
 		provider.ch <- []string{"q"}
@@ -213,7 +235,7 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		require.Greater(t, third.WriterTerm, second.WriterTerm)
 		require.Equal(t, first.WriterReplicaId, third.WriterReplicaId)
 
-		// A manual grant takes precedence over the current session route.
+		// The destination confirms a manual transfer even while the source advertisement is stale.
 		auto := cfg.WALBalancerPolicyAllowRebalance.SwapTempValue("false")
 		defer cfg.WALBalancerPolicyAllowRebalance.SwapTempValue(auto)
 		nodes.mu.Lock()
