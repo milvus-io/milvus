@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -2622,6 +2623,57 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 
 	mlog.Debug(context.TODO(), "Finish processing upsert request in Proxy")
 	return it.Result(), nil
+}
+
+// Update accepts one literal assignment set for a list of primary keys.
+func (node *Proxy) Update(ctx context.Context, request *milvuspb.UpdateRequest) (*milvuspb.MutationResult, error) {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Update")
+	defer sp.End()
+
+	metrics.GetStats(ctx).
+		SetNodeID(paramtable.GetNodeID()).
+		SetInboundLabel(metrics.UpdateLabel).
+		SetDatabaseName(request.GetDbName()).
+		SetCollectionName(request.GetCollectionName())
+
+	if !paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool() {
+		return failedMutationResult(merr.Wrap(merr.ErrServiceUnimplemented, "PK-update admission is disabled (proxy.pkUpdate.enabled=false)")), nil
+	}
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return failedMutationResult(err), nil
+	}
+	tr := timerecord.NewTimeRecorder("Update")
+	task := dml.NewUpdateTask(ctx, node.GetMetaCache(), request)
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
+		task.EnableWriteUsage()
+	}
+	if err := node.sched.DmQueue.Enqueue(task); err != nil {
+		mlog.Warn(ctx, "Failed to enqueue update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	if err := task.WaitToFinish(); err != nil {
+		mlog.Warn(ctx, "Failed to execute update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	result := task.Result()
+
+	requestSize := proto.Size(request)
+	rateCol.Add(internalpb.RateType_DMLInsert.String(), float64(requestSize))
+
+	dbName := request.GetDbName()
+	nodeID := paramtable.GetStringNodeID()
+	// Report the same submitted PK count as the successful Update response.
+	report := map[string]any{
+		hookutil.RequestDataSizeKey: requestSize,
+		hookutil.SuccessCntKey:      result.GetUpdateCnt(),
+		hookutil.FailCntKey:         len(result.GetErrIndex()),
+	}
+	reporting.reportMutation(ctx, result.GetStatus(), hookutil.OpTypeUpdate, dbName, report, mutationUsage{writeBytes: task.WriteBytes()})
+	metrics.ProxyUpdateKeys.WithLabelValues(nodeID).Add(float64(result.GetUpdateCnt()))
+	metrics.ProxyMutationLatency.WithLabelValues(nodeID, metrics.UpdateLabel, dbName, request.GetCollectionName()).
+		Observe(float64(tr.ElapseSpan().Milliseconds()))
+	return result, nil
 }
 
 func GetCollectionRateSubLabel(req any) string {

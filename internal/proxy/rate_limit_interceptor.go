@@ -122,6 +122,10 @@ func getCollectionAndPartitionID(ctx context.Context, metaCache Cache, r reqPart
 	}
 
 	if r.GetPartitionName() == "" {
+		// An unscoped Update targets all partitions, not the default partition.
+		if _, ok := r.(*milvuspb.UpdateRequest); ok {
+			return db.DBID, map[int64][]int64{collectionID: {}}, nil
+		}
 		collectionSchema, err := metaCache.GetCollectionSchema(ctx, r.GetDbName(), r.GetCollectionName())
 		if err != nil {
 			return 0, nil, err

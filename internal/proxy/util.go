@@ -1532,6 +1532,15 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 	case *milvuspb.UpsertRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, req.(reqPartName))
 		return dbID, collToPartIDs, internalpb.RateType_DMLInsert, proto.Size(r), err
+	case *milvuspb.UpdateRequest:
+		if !Params.ProxyCfg.PKUpdateEnabled.GetAsBool() {
+			return util.InvalidDBID, map[int64][]int64{}, 0, 0, nil
+		}
+		// PK Update temporarily shares the Insert/Upsert byte-rate quota; it does not insert rows.
+		// TODO: Add independent Update rate limiting, including quota configuration,
+		// distribution, and write-admission protection.
+		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, r)
+		return dbID, collToPartIDs, internalpb.RateType_DMLInsert, proto.Size(r), err
 	case *milvuspb.DeleteRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, req.(reqPartName))
 		return dbID, collToPartIDs, internalpb.RateType_DMLDelete, proto.Size(r), err
@@ -1651,7 +1660,7 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 // GetFailedResponse returns failed response.
 func GetFailedResponse(req any, err error) any {
 	switch req.(type) {
-	case *milvuspb.InsertRequest, *milvuspb.DeleteRequest, *milvuspb.UpsertRequest:
+	case *milvuspb.InsertRequest, *milvuspb.DeleteRequest, *milvuspb.UpsertRequest, *milvuspb.UpdateRequest:
 		return failedMutationResult(err)
 	case *milvuspb.ImportRequest:
 		return &milvuspb.ImportResponse{

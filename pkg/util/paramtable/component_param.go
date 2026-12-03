@@ -2801,6 +2801,8 @@ type proxyConfig struct {
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
+	PKUpdateEnabled                   ParamItem `refreshable:"false"`
+	PKUpdateMaxPKCount                ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
@@ -3149,6 +3151,26 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableByteUsageMetrics.Init(base.mgr)
+
+	p.PKUpdateEnabled = ParamItem{
+		Key:          "proxy.pkUpdate.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Requires compatible consumers and a restart to take effect.",
+		Forbidden:    true,
+		Export:       false,
+	}
+	p.PKUpdateEnabled.Init(base.mgr)
+
+	p.PKUpdateMaxPKCount = ParamItem{
+		Key:          "proxy.pkUpdate.maxPkCount",
+		Version:      "3.0.0",
+		DefaultValue: "10000",
+		Doc:          "Maximum submitted PK count per update request, including duplicates and all VChannels. Must be positive; invalid values fall back to 10000. Message byte limits apply independently.",
+		Export:       false,
+		Formatter:    positiveProxyLimitFormatter("10000"),
+	}
+	p.PKUpdateMaxPKCount.Init(base.mgr)
 
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",
