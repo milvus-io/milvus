@@ -58,7 +58,7 @@ type fakeCommitter struct {
 	err        error
 }
 
-func (c *fakeCommitter) Current(_ context.Context, t manifest.Target) (*pkindexpb.Manifest, error) {
+func (c *fakeCommitter) Current(_ context.Context, t manifest.Target, _ int64) (*pkindexpb.Manifest, error) {
 	if c.currentErr != nil {
 		return nil, c.currentErr
 	}
@@ -195,7 +195,7 @@ func TestTaskMissingManifestBodyFails(t *testing.T) {
 	// happens after cache invalidation. Its error carries both category marks.
 	mgr = manifest.New(meta, store, "files")
 	target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
-	_, err = mgr.Current(ctx, target)
+	_, err = mgr.Current(ctx, target, 0)
 	require.True(t, errors.Is(err, pkindex.ErrCorrupted))
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
 	tbl := newTaskTable()
@@ -285,7 +285,7 @@ func TestTaskBusyManifestBacksOffThenCommits(t *testing.T) {
 	task.QueryTaskOnWorker(cluster)
 	require.Equal(t, taskcommon.Finished, task.GetTaskState())
 	require.True(t, ended)
-	current, err := mgr.Current(ctx, task.target)
+	current, err := mgr.Current(ctx, task.target, 0)
 	require.NoError(t, err)
 	require.Len(t, current.GetSsts(), 2)
 	require.EqualValues(t, 10, current.GetSsts()[0].GetId(), "concurrent flush is preserved")

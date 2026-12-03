@@ -1327,12 +1327,35 @@ func TestManagerObserverAndCurrent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2, 2}, obs.versions)
 
-	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch})
+	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cur.GetVersion())
-	none, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch + "x"})
+	none, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch + "x"}, 0)
 	require.NoError(t, err)
 	require.Nil(t, none)
+}
+
+func TestCurrentRefreshesObservedVersionAndRetriesReadFailure(t *testing.T) {
+	ctx := context.Background()
+	m, meta, store := assigned(t, 1)
+	first, err := m.CommitFlush(ctx, flush(1, 10, 1))
+	require.NoError(t, err)
+	other := New(meta, store, testRoot)
+	newer, err := other.CommitFlush(ctx, flush(1, 20, 2))
+	require.NoError(t, err)
+	target := Target{CollectionID: 1, VChannel: vch}
+	// A matching observed version uses the cache even if storage is down.
+	store.ReadErr = errors.New("temporarily unavailable")
+	cur, err := m.Current(ctx, target, first.GetVersion())
+	require.NoError(t, err)
+	require.Same(t, first, cur)
+	cur, err = m.Current(ctx, target, newer.GetVersion())
+	require.Nil(t, cur)
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	// A failed refresh must not restore the stale cache entry.
+	cur, err = m.Current(ctx, target, newer.GetVersion())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(newer, cur))
 }
 
 // A zero-output compaction that is applied a second time is an applied retry.
@@ -1375,7 +1398,7 @@ func TestStaleEditForgetsCache(t *testing.T) {
 	_, err = other.CommitFlush(ctx, flush(1, 20, 3))
 	require.NoError(t, err)
 
-	cached, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch})
+	cached, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, cached.GetVersion())
 
@@ -1383,7 +1406,7 @@ func TestStaleEditForgetsCache(t *testing.T) {
 	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{3, 2}, Outputs: runOut(7, 11)})
 	require.True(t, errors.Is(err, ErrStaleEdit))
 
-	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch})
+	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cur.GetVersion())
 	assert.ElementsMatch(t, []int64{1, 2, 3}, sstIDs(cur))

@@ -51,7 +51,7 @@ type IDAllocator interface {
 
 // Committer is the manifest manager as the compaction uses it.
 type Committer interface {
-	Current(ctx context.Context, t manifest.Target) (*pkindexpb.Manifest, error)
+	Current(ctx context.Context, t manifest.Target, observedVersion int64) (*pkindexpb.Manifest, error)
 	CommitCompaction(ctx context.Context, collectionID int64, vchannel string, c manifest.Compaction) (*pkindexpb.Manifest, error)
 }
 

@@ -46,9 +46,10 @@ type Config struct {
 func ConfigFromParams() Config {
 	p := paramtable.Get()
 	cfg := Config{
-		// Keep disposable files inside the namespace already reserved against
-		// ordinary local import sources. The old top-level path is not ours to clear.
-		LocalRoot:       filepath.Join(p.LocalStorageCfg.Path.GetValue(), common.LocalCacheRootPath, "pkindex_compaction"),
+		// pk_index is reserved against ordinary local import sources. Keep
+		// scratch outside cache/, which QueryNode clears at startup, and
+		// outside the numeric collection directories used by PK-index GC.
+		LocalRoot:       filepath.Join(p.LocalStorageCfg.Path.GetValue(), common.PKIndexPath, "_compaction"),
 		TerminalTaskTTL: p.DataNodeCfg.PKIndexCompactionTerminalTaskTTL.GetAsDuration(time.Second),
 		TaskSlot:        p.DataCoordCfg.PKIndexCompactionSlotUsage.GetAsInt64(),
 		Parallelism:     p.DataNodeCfg.PKIndexCompactionParallelism.GetAsInt(),

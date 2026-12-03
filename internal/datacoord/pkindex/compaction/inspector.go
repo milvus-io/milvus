@@ -206,7 +206,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 		seen = s.version
 	}
 	i.mu.Unlock()
-	m, err := i.committer.Current(i.ctx, target)
+	m, err := i.committer.Current(i.ctx, target, seen)
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot read the manifest", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 		i.mu.Lock()

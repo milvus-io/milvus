@@ -87,7 +87,7 @@ func New(ctx context.Context, cfg Config, store Store) (*Executor, error) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &Executor{
-		ctx: ctx, cancel: cancel, cfg: cfg, store: store,
+		ctx: ctx, cancel: cancel, cfg: cfg, store: &timedStore{Store: store, timeout: transferTimeout},
 		sem:       make(chan struct{}, max(cfg.Parallelism, 1)),
 		freeDisk:  freeDisk,
 		now:       time.Now,

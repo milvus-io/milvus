@@ -16,7 +16,19 @@
 
 package compaction
 
-import "context"
+import (
+	"context"
+	"time"
+
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/internal/pkindex"
+)
+
+// Bound each SST transfer, not the entire merge or time spent waiting for a
+// worker. A generous deadline allows large SSTs while eventually releasing
+// the worker when an object-store response stalls without returning an error.
+const transferTimeout = time.Hour
 
 // Store moves SST files between the local disk and object storage. The
 // object store of package internal/pkindex/objstore implements it.
@@ -25,4 +37,34 @@ type Store interface {
 	UploadFile(ctx context.Context, key, path string) error
 	// DownloadFile writes the object at key to the local file at path.
 	DownloadFile(ctx context.Context, key, path string) error
+}
+
+type timedStore struct {
+	Store
+	timeout time.Duration
+}
+
+func (s *timedStore) DownloadFile(ctx context.Context, key, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	return transferError(ctx, s.Store.DownloadFile(ctx, key, path))
+}
+
+func (s *timedStore) UploadFile(ctx context.Context, key, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	return transferError(ctx, s.Store.UploadFile(ctx, key, path))
+}
+
+func transferError(ctx context.Context, err error) error {
+	if err == nil {
+		// Local writes can finish after the deadline without observing ctx.
+		err = ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// lazy store initialization can return the context error directly,
+		// before objstore has a chance to mark it as a retriable failure.
+		return pkindex.MarkRemote(err, "SST transfer interrupted")
+	}
+	return err
 }

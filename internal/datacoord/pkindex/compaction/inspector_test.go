@@ -214,6 +214,40 @@ func TestInspectorKeepsDirtyMarkOfNewerSummary(t *testing.T) {
 	_, dirty := insp.dirty[target]
 	require.True(t, dirty)
 	require.EqualValues(t, 5, insp.summaries[target].version)
+	committer.current = newer
+	sched.EXPECT().Enqueue(mock.Anything).Once()
+	insp.inspect(time.Now().Add(inspectInterval))
+	require.Equal(t, 1, insp.table.len())
+}
+
+func TestInspectorRefreshesManagerBehindObservedManifest(t *testing.T) {
+	ctx := context.Background()
+	meta, store := manifest.NewFakeMetaStore(), manifest.NewFakeObjectStore()
+	meta.AssignPChannel("p", 1)
+	mgr := manifest.New(meta, store, "files")
+	_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+		AddSsts: []*pkindexpb.SSTRef{ref(3, 0, 1), ref(2, 0, 1), ref(1, 0, 1)},
+	})
+	require.NoError(t, err)
+	// Another coordinator commits after this manager has cached a version
+	// below the L0 threshold. GC observes the new version independently.
+	other := manifest.New(meta, store, "files")
+	newer, err := other.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+		AddSsts: []*pkindexpb.SSTRef{ref(4, 0, 1)},
+	})
+	require.NoError(t, err)
+	sched := task.NewMockGlobalScheduler(t)
+	cfg := testConfig()
+	insp := New(ctx, func() Config { return cfg }, &fakeAlloc{next: 100}, mgr, sched)
+	var planned *Task
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
+	insp.ManifestChanged(ctx, newer)
+	insp.inspect(time.Now())
+	require.NotNil(t, planned, "a retained dirty mark alone does not make progress")
+	require.Equal(t, newer.GetVersion(), planned.baseVersion)
+	require.Len(t, planned.inputs, 4)
 }
 
 func TestInspectorLaunchFailures(t *testing.T) {

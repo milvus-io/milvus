@@ -1853,7 +1853,7 @@ func TestValidateImportFilePaths(t *testing.T) {
 		// The node-local cache subtree is at the storage root under
 		// storageType=local, so it is denied there.
 		{"local cache dir", "/var/lib/milvus/data", "/var/lib/milvus/data/cache/1/local_chunk/x", nil, true, "local"},
-		{"pkindex compaction scratch", "/var/lib/milvus/data", "/var/lib/milvus/data/cache/pkindex_compaction/batch.csv", nil, true, "local"},
+		{"pkindex compaction scratch", "/var/lib/milvus/data", "/var/lib/milvus/data/pk_index/_compaction/batch.csv", nil, true, "local"},
 		{"former pkindex scratch is caller-owned", "/var/lib/milvus/data", "/var/lib/milvus/data/pkindex_compaction/batch.csv", nil, false, "local"},
 
 		// Everything segcore writes lives INSIDE that subtree, because its

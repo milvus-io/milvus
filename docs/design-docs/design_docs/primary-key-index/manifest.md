@@ -331,6 +331,11 @@ Cache rules:
   again.
 - The manager forgets the entry of a vchannel after a compaction that gets
   `ErrStaleEdit`. The next edit reads the pointer and the body again.
+- `Current` accepts the highest manifest version observed by its caller. If
+  the cached version is older, it discards that entry and reloads the pointer
+  and body under the vchannel lock. A failed refresh leaves the cache empty
+  for retry. This prevents compaction from planning indefinitely on an old
+  cache after GC reports another coordinator's newer commit.
 - The manager does not cache the pchannel meta. Each flush reads it, because
   the condition of the write needs its current bytes. A flush occurs once for
   each vchannel handover, so the read is rare.

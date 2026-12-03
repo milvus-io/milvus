@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -173,7 +174,7 @@ func TestExecutorScratchRootPreservesImportStaging(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, p.Save(p.LocalStorageCfg.Path.Key, oldRoot)) })
 	staging := filepath.Join(root, "pkindex_compaction", "batch.csv")
 	otherCache := filepath.Join(root, "cache", "other", "keep")
-	staleScratch := filepath.Join(root, "cache", "pkindex_compaction", "old-task", "in.sst")
+	staleScratch := filepath.Join(root, "pk_index", "_compaction", "old-task", "in.sst")
 	for _, path := range []string{staging, otherCache, staleScratch} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
@@ -193,6 +194,58 @@ func TestExecutorScratchRootPreservesImportStaging(t *testing.T) {
 		require.Equal(t, "keep", string(got))
 	}
 	require.NoFileExists(t, staleScratch, "only the reserved scratch subtree is cleared")
+}
+
+type pausedDownloadStore struct {
+	dirStore
+	downloaded chan struct{}
+	release    chan struct{}
+}
+
+func (s pausedDownloadStore) DownloadFile(ctx context.Context, key, path string) error {
+	if err := s.dirStore.DownloadFile(ctx, key, path); err != nil {
+		return err
+	}
+	close(s.downloaded)
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestExecutorScratchSurvivesQueryNodeCleanup(t *testing.T) {
+	paramtable.Init()
+	p := paramtable.Get()
+	oldRoot := p.LocalStorageCfg.Path.GetValue()
+	require.NoError(t, p.Save(p.LocalStorageCfg.Path.Key, t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, p.Save(p.LocalStorageCfg.Path.Key, oldRoot)) })
+	store := pausedDownloadStore{dirStore: dirStore{root: t.TempDir()}, downloaded: make(chan struct{}), release: make(chan struct{})}
+	in := uploadInput(t, store.dirStore, "b", 1, "a", "value")
+	cfg := ConfigFromParams()
+	cfg.DiskMargin = 0
+	e, err := New(context.Background(), cfg, store)
+	require.NoError(t, err)
+	defer e.Close()
+	req := &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
+	require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+	select {
+	case <-store.downloaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("input download did not finish")
+	}
+	// Use the same root that runQueryNode passes to cleanLocalDir. The
+	// running task's files must survive, as must admission of later tasks.
+	require.NoError(t, os.RemoveAll(pathutil.GetPath(pathutil.RootCachePath, 0)))
+	require.FileExists(t, filepath.Join(cfg.LocalRoot, "1-100", "in", "1.sst"))
+	close(store.release)
+	waitState(t, e, 1, taskcommon.Finished)
+	e.store = store.dirStore
+	req = proto.Clone(req).(*pkindexpb.CompactionRequest)
+	req.TaskId, req.OutputIdBegin, req.OutputIdEnd = 2, 200, 210
+	require.NoError(t, e.Create(context.Background(), req, taskcommon.Resource{}))
+	waitState(t, e, 2, taskcommon.Finished)
 }
 
 func TestExecutorFailsOnMissingInput(t *testing.T) {

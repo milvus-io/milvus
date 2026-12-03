@@ -206,9 +206,12 @@ as changed. Every 10 seconds (`inspectInterval`), it does these steps:
 4. It launches candidates until `maxConcurrent` tasks are in flight.
 
 To launch a task, the inspector reads the full manifest with
-`Manager.Current`. This read uses the cache of the manager, so it can lag a
-commit of another coordinator. A read error starts the failure cooldown. When
-`Current` returns no manifest, the inspector forgets the vchannel. Otherwise
+`Manager.Current`, passing the highest version it has observed. If the cached
+manifest is older, the manager reloads the pointer and body under its existing
+vchannel lock. This lets a GC notification advance planning even when another
+coordinator committed the newer version and no further flush occurs. A read
+error starts the failure cooldown. When `Current` returns no manifest, the
+inspector forgets the vchannel. Otherwise
 the inspector plans on this manifest and allocates two IDs: the task ID and
 the run ID. When `AllocN` fails, the vchannel keeps its mark, and the next
 inspection tries again. A vchannel has at most one task at a time.
@@ -441,6 +444,14 @@ message CompactionResult {
   loop checks cancellation before each input, and file copying checks between
   reads and before sync/publication. These checks stop subsequent work; they
   do not interrupt a file-system read, write or fsync already in progress.
+- **Transfer timeout.** Each SST download and upload has its own one-hour
+  deadline. This bounds stalled object-store requests without timing out a
+  whole merge or counting time waiting for a worker. Expiry is reported as a
+  retriable failure, releasing the execution slot; Drop or terminal reaping
+  removes the directory and releases its disk reservation. Store initialization
+  waiting under that transfer context follows the same error classification.
+  Local file-system calls already in progress still have to return before the
+  deadline can be observed.
 - **Unknown task.** The node reports `taskcommon.None` for a task that it does
   not know. The coordinator then dispatches the task again.
 - **Terminal TTL.** Each query refreshes the last query time of the task. The
@@ -456,7 +467,7 @@ message CompactionResult {
 ### Local directory
 
 ```
-<localStorage.path>/cache/pkindex_compaction/
+<localStorage.path>/pk_index/_compaction/
   <taskID>-<outputIdBegin>/
     in/    inputs, deleted when the run ends
     out/   outputs, each deleted after its upload
@@ -465,10 +476,14 @@ message CompactionResult {
 - The output ID begin in the name keeps two attempts of one task apart.
 - The executor clears this scratch root before its first task. The coordinator dispatches
   the lost tasks again.
-- The root is inside the reserved `cache` namespace, which ordinary local
-  import validation rejects as a source. Cleanup touches only this compaction
-  subtree, not sibling caches. The former top-level `pkindex_compaction`
-  directory is left untouched: it was not reserved against import staging.
+- The root is inside the reserved `pk_index` namespace, which ordinary local
+  import validation rejects as a source. `_compaction` is separate from numeric
+  collection directories and the per-vchannel paths scanned by PK-index GC.
+  It is also outside `cache/`, which QueryNode clears on non-POSIX startup; a
+  QueryNode restart sharing the local root cannot delete running compaction
+  files. Executor cleanup touches only `_compaction`. The former top-level
+  `pkindex_compaction` directory is left untouched: it was not reserved against
+  import staging.
   Operators of earlier development builds may inspect and remove obsolete
   scratch there manually; no automatic migration or deletion runs there.
 - The name has no node ID, because the node ID changes at each start. Thus
@@ -502,6 +517,12 @@ A failed task never deletes its outputs. The GC is the only delete path.
 
 ## Known Limits and Follow-ups
 
+- **Upgrade order.** Upgrade all DataNodes eligible for task scheduling before
+  DataCoord. Deployment orchestration must enforce this order. The scheduler does not
+  filter workers by support for the new PK-index compaction task type. If the
+  prerequisite is violated, an old worker can repeatedly reject dispatch with
+  `ServiceUnimplemented` until it is upgraded; dispatch backoff defaults to a
+  maximum of 60 seconds.
 - **Streaming node refresh.** No code makes the streaming node poll for a
   compacted manifest and install it. This is follow-up work.
 - **Reroute and purge operators.** The merge has an operator interface, but no

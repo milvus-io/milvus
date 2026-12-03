@@ -112,7 +112,8 @@ type vchannelManifest struct {
 // the caller must not change them.
 //
 // The cache of a vchannel is filled on its first use and is refreshed only
-// after a failed write and after an edit that is rejected as stale. Until
+// after a failed write, after an edit that is rejected as stale, or when
+// Current is given an observed version newer than the cached one. Until
 // then, the manager does not see the commits of another coordinator.
 // LoadPointers does not use the cache. The predicates of each write keep
 // commits safe when the cache is stale: a flush writes on the predicate that
@@ -364,12 +365,19 @@ type Observer interface {
 func (m *Manager) SetObserver(o Observer) { m.observer = o }
 
 // Current returns the current manifest of t, or nil when t has none. The
-// manifest is shared with the cache; the caller must not change it. Current
-// serves from the cache and can lag the commits of another coordinator.
-func (m *Manager) Current(ctx context.Context, t Target) (*pkindexpb.Manifest, error) {
+// manifest is shared with the cache; the caller must not change it. An
+// observedVersion newer than the cached version forces a reload: otherwise
+// GC can keep reporting a new version while compaction plans on an old one
+// forever, with no write to invalidate it. Zero allows any cached version.
+func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) (*pkindexpb.Manifest, error) {
 	key := PointerKey(t.CollectionID, t.VChannel)
 	m.locks.Lock(key)
 	defer m.locks.Unlock(key)
+	m.mu.Lock()
+	if cur := m.manifests[key]; cur != nil && cur.pb.GetVersion() < observedVersion {
+		delete(m.manifests, key)
+	}
+	m.mu.Unlock()
 	cur, err := m.load(ctx, key)
 	if err != nil || cur == nil {
 		return nil, err
